@@ -24,7 +24,26 @@ the command does not exist, repeat it with `python`, then with `py -3`.
 python3 "${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py" resume --repo "${CLAUDE_PROJECT_DIR}" --json
 ```
 
-The module answers with one JSON object. Then:
+The module answers with one JSON object.
+
+If the user now writes in another language than `state.language` of that
+answer, record the change before you go on. Write
+`.gvidanto/run/inbox/language.json` in the project directory with exactly one
+field, the tag of the language the user writes in:
+
+```json
+{"language": "de"}
+```
+
+Then run the command again with that file, and go on with its answer:
+
+```
+python3 "${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py" resume --repo "${CLAUDE_PROJECT_DIR}" --result-file .gvidanto/run/inbox/language.json --json
+```
+
+Naming a language answers no question and grants nothing.
+
+With the answer of the module:
 
 1. If `ok` is `false`, show `error.message` (and `error.problems`) to the user
    and stop. Do not work around a refusal.
@@ -37,7 +56,8 @@ The module answers with one JSON object. Then:
 
 Rules that hold for every action:
 
-- Speak to the user in the language of `state.language`. The module writes
+- Speak to the user in the language they write in now. When there is no
+  message of the user to go by, use `state.language`. The module writes
   English; translate what you show, never what you submit.
 - An agent action means: launch a **new** subagent for it, give it only the
   text in `inputs.prompt`, and copy its final message unchanged into

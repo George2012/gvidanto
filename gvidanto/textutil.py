@@ -11,22 +11,47 @@ from typing import Any
 
 MASK = "[redacted]"
 
-# Token-like strings. Nothing that matches is ever stored or printed.
+# Shapes of a credential. They are masked in what is stored as a report or
+# printed. Text that carries the meaning of the work (a request, a plan) is
+# refused when it holds one, never rewritten: see :func:`looks_secret`.
+#
+# Prose must not match. A word after "token" or after an authorization scheme
+# counts only when it looks like a value: it has a digit, a capital letter
+# after a small one, or the padding of an encoded value.
+_VALUE = r"(?=[A-Za-z0-9._~+/=-]*(?:[0-9]|[a-z][A-Z]|[+=]))[A-Za-z0-9._~+/=-]"
 _SECRETS = (
     (re.compile(r"\bgh[pousr]_[A-Za-z0-9]{16,}"), MASK),
     (re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}"), MASK),
-    (re.compile(r"(?i)\b(bearer|token)\s+[A-Za-z0-9._~+/=-]{16,}"), r"\1 " + MASK),
-    (re.compile(r"(?i)(authorization\s*[:=]\s*)\S+(\s+\S+)?"), r"\1" + MASK),
+    (re.compile(r"\b((?i:bearer|token))\s+" + _VALUE + r"{20,}"), r"\1 " + MASK),
+    (
+        re.compile(r"((?i:authorization\s*[:=]\s*(?:basic|bearer|token|digest)\s+))" + _VALUE + r"{8,}"),
+        r"\1" + MASK,
+    ),
+    (re.compile(r"((?i:authorization\s*[:=]\s*))" + _VALUE + r"{16,}"), r"\1" + MASK),
     (re.compile(r"(?<=://)[^/\s:@]+:[^/\s@]+(?=@)"), MASK),
-    (re.compile(r"(?<=://)[^/\s:@]{8,}(?=@)"), MASK),
+    (re.compile(r"(?<=://)(?=[^/\s:@]*[0-9])[^/\s:@]{16,}(?=@)"), MASK),
 )
 
 
 def redact(text: str) -> str:
-    """Mask token-like strings and credentials inside URLs."""
+    """Mask credential-shaped strings and credentials inside URLs."""
     for pattern, replacement in _SECRETS:
         text = pattern.sub(replacement, text)
     return text
+
+
+def looks_secret(text: str) -> bool:
+    """Whether ``text`` holds something :func:`redact` would mask."""
+    return redact(text) != text
+
+
+def secret_excerpt(text: str, *, around: int = 30) -> str:
+    """The surroundings of the first masked place of ``text``, with the mask in it."""
+    masked = redact(text)
+    at = masked.find(MASK)
+    if at < 0:
+        return ""
+    return squeeze(masked[max(0, at - around): at + len(MASK) + around])
 
 
 def sha256_bytes(data: bytes) -> str:

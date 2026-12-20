@@ -818,7 +818,7 @@ class EventTest(StoreCase):
                     "event": "command_failed",
                     "output": "remote: [redacted] rejected",
                     "detail": {"url": "https://[redacted]@example.invalid/a/b.git",
-                               "lines": ["ok", "Authorization: [redacted]", ["[redacted]"]]},
+                               "lines": ["ok", "Authorization: Bearer [redacted]", ["[redacted]"]]},
                     "count": 2,
                     "at": T1,
                 }

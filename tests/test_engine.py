@@ -871,6 +871,88 @@ class AnswersShapeThePlanTest(Scenario):
         self.assertEqual(result.action["inputs"]["assumptions"], ["Q1: the short text is used"])
 
 
+class SecretsTest(Scenario):
+    """A secret is never stored, and no text of the work is rewritten to keep one out."""
+
+    token = "ghp_" + "a1B2" * 9
+
+    def test_a_criterion_keeps_its_words(self) -> None:
+        """Words such as "token" or "Authorization:" do not make a criterion a secret."""
+        result = self.to_plan()
+        wording = "Authorization: only admins may call bye, and a token expiration_timestamp is stored"
+        payload = plan_payload()
+        payload["phases"][0]["criteria"][0]["text"] = wording
+        result = self.submit(result, payload)
+        self.assertEqual(result.action["action"], "SHOW_PLAN")
+        self.assertEqual(self.state()["plan"]["phases"][0]["criteria"][0]["text"], wording)
+        plan = (self.root / "projects" / result.state["project_id"] / "PLAN.md").read_text(encoding="utf-8")
+        self.assertIn(wording, plan)
+        result = self.submit(result, {})
+        brief = Path(result.action["inputs"]["brief_file"]).read_text(encoding="utf-8")
+        self.assertIn(wording, brief)
+
+    def test_a_criterion_of_a_supplied_plan_keeps_its_words(self) -> None:
+        wording = "Authorization: only admins may call bye"
+        write(self.project / "docs" / "plan-auth.md", PLAN_FILE.replace("greet still works", wording))
+        real_git(self.project, "add", "-A")
+        real_git(self.project, "commit", "--quiet", "-m", "a plan with a criterion about authorization")
+        result = self.start("Carry out the plan in docs/plan-auth.md", plan_file="docs/plan-auth.md")
+        self.assertEqual((result.action["action"], result.state["mode"]), ("PLAN", "PLAN"))
+        payload = source_plan_payload()
+        payload["phases"][0]["criteria"][1]["text"] = wording
+        result = self.submit(result, payload)
+        self.assertEqual(result.action["action"], "SHOW_PLAN")
+        self.assertEqual(
+            [item["text"] for item in self.state()["plan"]["phases"][0]["criteria"]],
+            ["bye returns the farewell text", wording],
+        )
+
+    def test_a_plan_with_a_credential_is_refused_not_rewritten(self) -> None:
+        result = self.to_plan()
+        payload = plan_payload()
+        payload["phases"][0]["criteria"][0]["text"] = "bye sends Authorization: Bearer abcDEF0123456789abcDEF"
+        error = self.assert_refused(ValidationError, lambda: self.submit(result, payload), "looks like a credential")
+        problems = "\n".join(error.problems)  # type: ignore[attr-defined]
+        self.assertIn("plan.phases[0].criteria[0].text", problems)
+        self.assertNotIn("abcDEF0123456789abcDEF", problems)
+        self.assertIsNone(self.state()["plan"])
+        # The same plan without the value is taken.
+        self.assertEqual(self.submit(result, plan_payload()).action["action"], "SHOW_PLAN")
+
+    def test_a_request_with_a_credential_starts_nothing(self) -> None:
+        self.remember()
+        request = {"text": f"Add export. Use the token {self.token} for the API", "simulate": True}
+        with self.assertRaises(ValidationError) as caught:
+            self.engine().start(request)
+        shown = caught.exception.message + "\n".join(caught.exception.problems)
+        self.assertIn("looks like a credential", shown)
+        self.assertIn("request.text", shown)
+        self.assertNotIn(self.token, shown)
+        self.assertFalse(self.root.exists())
+        self.assert_untouched()
+
+    def test_a_plan_file_with_a_credential_starts_nothing(self) -> None:
+        write(self.project / "docs" / "plan-secret.md", PLAN_FILE + f"\nDeploy with the token {self.token}.\n")
+        self.remember()
+        request = {"text": "Carry out the plan", "plan_file": "docs/plan-secret.md", "simulate": True}
+        with self.assertRaises(ValidationError) as caught:
+            self.engine().start(request)
+        shown = caught.exception.message + "\n".join(caught.exception.problems)
+        self.assertIn("the plan file holds what looks like a credential", shown)
+        self.assertNotIn(self.token, shown)
+        self.assertFalse(self.root.exists())
+
+    def test_a_credential_in_a_report_of_an_agent_is_masked(self) -> None:
+        """What an agent reports is masked; the token reaches no file of the run."""
+        result = self.start()
+        payload = survey_payload()
+        payload["understanding"] = f"The upload needs the key {self.token}."
+        result = self.submit(result, payload)
+        self.assertEqual(self.state()["survey"]["understanding"], "The upload needs the key [redacted].")
+        for name, data in tree(self.root).items():
+            self.assertNotIn(self.token.encode(), data, name)
+
+
 class PlanModeTest(Scenario):
     """P1-AC5: a supplied plan keeps its stages; a late right is asked first."""
 
@@ -1183,6 +1265,29 @@ class LanguageAndSeparationTest(Scenario):
         self.assertEqual(result.state["language"], "pt-BR")
         self.assertIn("in this language: pt-BR", Path(result.action["inputs"]["brief_file"]).read_text(encoding="utf-8"))
 
+    def test_a_language_switch_after_the_questions_is_recorded_on_resume(self) -> None:
+        """The user may change the language at any time, not only while answering."""
+        result = self.to_implement()
+        self.assertIsNone(result.state["language"])
+        for bad in ({"language": "x y"}, {"language": 7}, {"lang": "de"}, {"language": "de", "quote": "x"}, [], "de"):
+            with self.subTest(payload=bad):
+                self.assert_refused(ValidationError, lambda: self.engine().resume(bad), "language")
+        resumed = self.note(self.engine().resume({"language": "de"}))
+        self.assertEqual(
+            (resumed.action["action"], resumed.state["language"], self.state()["language"]), ("IMPLEMENT", "de", "de")
+        )
+        self.assertEqual([item["language"] for item in self.events("language_changed")], ["de"])
+        brief = Path(resumed.action["inputs"]["brief_file"]).read_text(encoding="utf-8")
+        self.assertIn("in this language: de", brief)
+        # The same language, no language and a plain resume change nothing.
+        before = tree(self.root)
+        for payload in ({"language": "de"}, {"language": None}, None):
+            self.assertEqual(self.engine().resume(payload).state["language"], "de")
+        self.assertEqual(tree(self.root), before)
+        # A switch grants nothing and answers nothing.
+        self.assertEqual(len(self.events("language_changed")), 1)
+        self.assertEqual(self.state()["revision"], resumed.action["expected_revision"])
+
     def test_a_second_run_inherits_no_question_grant_or_agreed_check(self) -> None:
         result = self.to_plan()
         first = self.state()
@@ -1452,9 +1557,10 @@ class ExecutionTest(Scenario):
         self.assertEqual(self.seen.count("ESCALATE"), 1)
         self.assertFalse([call for call in self.runner.calls if "merge" in call])
         pushes = self.runner.git_calls("push")
-        self.assertEqual(len(pushes), 2)
-        for call in pushes:
-            self.assertEqual(call[-1], f"refs/heads/{branch}:refs/heads/{branch}")
+        commits = [item["sha"] for item in self.state()["execution"]["phases"]["P1"]["commits"]]
+        self.assertEqual(len(commits), 2)
+        # Each push names the commit that was verified, not whatever the branch points at.
+        self.assertEqual([call[-1] for call in pushes], [f"{sha}:refs/heads/{branch}" for sha in commits])
 
     def test_a_failing_check_sends_the_phase_back_and_opens_no_pull_request(self) -> None:
         result = self.implement(self.to_implement(), {"app.py": APP + BYE, "tests/test_broken.py": BROKEN_TEST})
@@ -1533,11 +1639,62 @@ class ExecutionTest(Scenario):
         write(worktree / "late.txt", "pushed by somebody else\n")
         real_git(worktree, "add", "-A")
         real_git(worktree, "commit", "--quiet", "-m", "a later commit")
-        self.assert_refused(
-            StateError, lambda: self.submit(result, report(inputs, "PASS")), "a report for an old head is not accepted"
-        )
+        verified = self.state()["execution"]["phases"]["P1"]["head_sha"]
+        stopped = self.submit(result, report(inputs, "PASS"))
+        self.assertEqual((stopped.action["action"], stopped.state["wait"]), ("ESCALATE", "BLOCKED"))
+        self.assertIn("the pull request does not point at the verified commit", stopped.action["reason"])
+        self.assertIn("a report for an old head is not recorded", stopped.action["reason"])
+        self.assertTrue(stopped.action["inputs"]["resume_rechecks"])
         record = self.state()["execution"]["phases"]["P1"]
-        self.assertEqual((record["stage"], record["reviews"]), ("REVIEW", []))
+        self.assertEqual((record["stage"], record["reviews"], record["head_sha"]), ("REVIEW", [], verified))
+        self.assertEqual(self.events("review_recorded"), [])
+        # Resuming looks again. While the later commit is there the run says so, instead of
+        # sending a Reviewer to a commit whose report cannot count.
+        again = self.note(self.engine().resume())
+        self.assertEqual((again.action["action"], again.state["wait"]), ("ESCALATE", "BLOCKED"))
+        self.assertEqual(self.state()["execution"]["phases"]["P1"]["reviews"], [])
+        # With the branch back at the verified commit the review goes on, and its report counts.
+        real_git(worktree, "reset", "--quiet", "--hard", verified)
+        back = self.note(self.engine().resume())
+        self.assertEqual((back.action["action"], back.state["wait"]), ("REVIEW", None))
+        self.assertEqual(back.action["inputs"]["head_sha"], verified)
+        done = self.submit(back, report(back.action["inputs"], "PASS"))
+        self.assertEqual(done.action["action"], "ESCALATE")
+        record = self.state()["execution"]["phases"]["P1"]
+        self.assertEqual([(item["verdict"], item["head_sha"]) for item in record["reviews"]], [("PASS", verified)])
+
+    def test_a_commit_after_the_checks_is_not_published(self) -> None:
+        """Only the verified commit is pushed; a later one stops the run before the push."""
+        self.push = True
+        result = self.to_implement()
+        worktree = Path(result.action["inputs"]["worktree"])
+        write(worktree / "app.py", APP + BYE)
+
+        def late(args: list[str]) -> None:
+            if "clone" in args:
+                self.runner.after = None
+                write(worktree / "late.txt", "not verified\n")
+                real_git(worktree, "add", "-A")
+                real_git(worktree, "commit", "--quiet", "-m", "a later commit")
+
+        self.runner.after = late
+        stopped = self.submit(result, {"summary": "bye was added"})
+        self.assertIsNone(self.runner.after, "the checks did not run")
+        self.assertEqual((stopped.action["action"], stopped.state["wait"]), ("ESCALATE", "BLOCKED"))
+        self.assertIn("the pull request does not point at the verified commit", stopped.action["reason"])
+        record = self.state()["execution"]["phases"]["P1"]
+        self.assertIsNone(record["pr"])
+        self.assertEqual([item["status"] for item in record["verifications"]], ["PASS"])
+        self.assertEqual([name for name in self.branches(self.origin) if name != "main"], [])
+        self.assertFalse(self.runner.git_calls("push"))
+        # With the branch back at the verified commit, exactly that commit is published.
+        real_git(worktree, "reset", "--quiet", "--hard", record["head_sha"])
+        opened = self.note(self.engine().resume())
+        self.assertEqual(opened.action["action"], "REVIEW")
+        self.assertEqual(self.sha(record["branch"], self.origin), record["head_sha"])
+        pushed = [call for call in self.runner.git_calls("push")]
+        self.assertEqual(len(pushed), 1)
+        self.assertEqual(pushed[0][-1], f"{record['head_sha']}:refs/heads/{record['branch']}")
 
     def test_refused_checks_are_recorded_as_absent_not_as_passed(self) -> None:
         self.push = False
@@ -1606,6 +1763,35 @@ class PauseTest(Scenario):
         self.assertEqual([item["event"] for item in self.events("pause_requested") + self.events("resumed")],
                          ["pause_requested", "resumed"])
         self.assertNotIn("paused_from", self.state()["counters"])
+
+    def test_a_paused_run_takes_one_result_and_nothing_after_it(self) -> None:
+        """Only the action that was issued before the pause is answered, and only once."""
+        result = self.start()
+        self.engine().pause()
+        taken = self.submit(result, survey_payload())
+        self.assertEqual((taken.action["action"], taken.state["wait"]), ("NONE", "PAUSED"))
+        state = self.state()
+        self.assertEqual(state["prep"], "ASK")
+        revision = state["revision"]
+        answers = {
+            "answers": [
+                {"id": "Q1", "quote": "Take short", "choice": "short"},
+                {"id": "G-run_checks", "choice": "grant", "quote": "I grant run_checks"},
+            ]
+        }
+        # The run would wait for ASK_OWNER, but that action was never issued: nothing of the
+        # chain answers, plan, plan shown is recorded, at the current revision or an older one.
+        for name, payload in (("ASK_OWNER", answers), ("PLAN", plan_payload()), ("SHOW_PLAN", {}),
+                              ("SURVEY", survey_payload())):
+            with self.subTest(action=name):
+                self.assert_refused(ActionMismatch, lambda: self.engine().submit(name, revision, payload), "paused")
+                self.assert_refused(StaleRevision, lambda: self.engine().submit(name, revision - 1, payload))
+                self.assert_refused(StaleRevision, lambda: self.engine().submit(name, revision - 2, payload))
+        state = self.state()
+        self.assertEqual((state["revision"], state["prep"], state["grants"], state["plan"]), (revision, "ASK", [], None))
+        resumed = self.note(self.engine().resume())
+        self.assertEqual(resumed.action["action"], "ASK_OWNER")
+        self.assertEqual(self.answer(resumed).action["action"], "PLAN")
 
     def test_a_pause_while_asking_keeps_the_questions(self) -> None:
         result = self.to_ask()
@@ -1828,7 +2014,8 @@ class BackendTest(Scenario):
             (repo["backend"], repo["push"], repo["host"], repo["slug"]), ("rest", True, "github.com", "example/reports")
         )
         asked = [item["id"] for item in self.state()["questions"]]
-        self.assertEqual(asked, ["Q1", "G-push", "G-pull_request", "G-run_checks"])
+        # A right this version cannot use is not asked for: nothing is published without the adapter.
+        self.assertEqual(asked, ["Q1", "G-run_checks"])
 
     def test_no_remote_without_simulation_stops_before_the_first_phase(self) -> None:
         real_git(self.project, "remote", "remove", "origin")
@@ -2025,12 +2212,19 @@ class CommandLineSafetyTest(Scenario):
         ]
         result = self.submit(result, {"answers": [hostile_answer, *rights]})
         self.check(result)
-        result = self.submit(result, plan_payload())
+        hostile_plan = plan_payload()
+        hostile_plan["phases"][0]["title"] = "Add bye; $(touch ZEBRAMARKER) `id` --amend -m ZEBRAMARKER"
+        result = self.submit(result, hostile_plan)
         self.check(result)
         result = self.submit(result, {})
         self.check(result)
         result = self.implement(result, {"app.py": APP + BYE})
         self.check(result)
+        branch = self.state()["execution"]["phases"]["P1"]["branch"]
+        self.assertEqual(
+            real_git(self.project, "log", "-1", "--format=%s", branch).strip(),
+            "P1: Add bye; $(touch ZEBRAMARKER) `id` --amend -m ZEBRAMARKER",
+        )
         result = self.submit(result, report(result.action["inputs"], "PASS"))
         self.check(result)
         self.assertEqual(result.action["action"], "ESCALATE")

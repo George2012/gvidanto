@@ -20,7 +20,8 @@ the command does not exist, repeat it with `python`, then with `py -3`.
 python3 "${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py" pause --repo "${CLAUDE_PROJECT_DIR}" --json
 ```
 
-Show the user the content of `text` in the language of `state.language`, and
+Show the user the content of `text` in the language they write in (in
+`state.language` when there is no message to go by), and
 tell them that `/gvidanto:resume` continues the project. Do not launch an
 agent and do not run another step after this command.
 

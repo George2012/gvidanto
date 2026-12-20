@@ -366,8 +366,12 @@ class LocalOnlyTest(unittest.TestCase):
         self.assertEqual(first["env"]["GIT_CONFIG_GLOBAL"], os.devnull)
         self.assertEqual(first["env"]["GIT_CONFIG_NOSYSTEM"], "1")
         self.assertEqual(first["env"]["GIT_TERMINAL_PROMPT"], "0")
-        # An environment the module made itself (the one of a check) is passed on as it is.
-        self.assertIs(second["env"], own)
+        # An environment the module made itself (the one of a check or of a hook)
+        # keeps its values and gets the same isolation.
+        self.assertEqual(second["env"]["ONLY"], "this")
+        self.assertEqual(second["env"]["GIT_CONFIG_GLOBAL"], os.devnull)
+        self.assertEqual(second["env"]["GIT_CONFIG_NOSYSTEM"], "1")
+        self.assertEqual(own, {"ONLY": "this"})
 
 
 class SnapshotCase(unittest.TestCase):

@@ -69,8 +69,12 @@ The module answers with one JSON object. Then:
 
 Rules that hold for every action:
 
-- Speak to the user in the language of `state.language`. The module writes
+- Speak to the user in the language they write in now. When there is no
+  message of the user to go by, use `state.language`. The module writes
   English; translate what you show, never what you submit.
+- When the user changes the language while answering questions, name it in
+  the `language` field of the answers. At any other time `/gvidanto:resume`
+  records the change.
 - An agent action means: launch a **new** subagent for it, give it only the
   text in `inputs.prompt`, and copy its final message unchanged into
   `inputs.result_file`. Never reuse a subagent from an earlier action, never

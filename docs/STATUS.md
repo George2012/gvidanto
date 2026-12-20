@@ -38,15 +38,15 @@ commit.
 | P1-AC2 | Done | `gvidanto/intake.py`, `tests/test_intake.py` |
 | P1-AC3 | Done | `tests/test_engine.py` (`GoalOrderTest`, `NextActionTest`) |
 | P1-AC4 | Done | `tests/test_engine.py` (`AnswersShapeThePlanTest`), `tests/test_demo.py` (`AnswersTest`) |
-| P1-AC5 | Done | `tests/test_engine.py` (`PlanModeTest`), `tests/test_plan.py` |
+| P1-AC5 | Done | `tests/test_engine.py` (`PlanModeTest`; `SecretsTest`: a plan and its criteria are stored word for word or refused), `tests/test_plan.py`, `tests/test_textutil.py` |
 | P1-AC6 | Done | `tests/test_engine.py` (`AskTest`), `tests/test_survey.py` |
 | P1-AC7 | Done | `gvidanto/review.py`, `tests/test_review.py`; `tests/test_engine.py` (`ExecutionTest`: a report counts only for its head) |
-| P1-AC8 | Done | `gvidanto/verify.py`, `tests/test_verify.py` (exact commit, recorded fields, environment of a real child process, cleanup) |
+| P1-AC8 | Done | `gvidanto/verify.py`, `tests/test_verify.py` (exact commit, recorded fields, environment of a real child process, cleanup); `tests/test_workspace.py` (`CommitAllTest`: a real hook of the work tree sees no credential) |
 | P1-AC9 | Done | `python scripts/gvidanto.py demo`; `tests/test_demo.py` (two review runs on two commits of one pull request; the regression test fails before the fix and passes after it) |
 | P1-AC10 | Done | `gvidanto/render.py`, `tests/test_render.py`; `tests/test_engine.py` (`PersistenceTest`, including a child process through the launcher) |
 | P1-AC11 | Done for a local session | A live session with real agents in all three roles, described in `docs/CAPABILITIES.md` ("Manager launches the plugin's subagents"). It ended at a dispute for the owner, before a second review round. A cloud session is `NOT_RUN` |
-| P1-AC12 | Done | `tests/test_engine.py` (`LanguageAndSeparationTest`) |
-| P1-AC13 | Done | `tests/test_engine.py` (`RejectionTest`, `RecoveryTest`), `tests/test_cli.py` (`RunCommandTest`), `tests/test_store.py` |
+| P1-AC12 | Done | `tests/test_engine.py` (`LanguageAndSeparationTest`, including a change of language recorded on `resume`), `tests/test_cli.py` (`RunCommandTest`) |
+| P1-AC13 | Done | `tests/test_engine.py` (`RejectionTest`, `RecoveryTest`, `PauseTest`: a paused run takes one result; `ExecutionTest`: a moved pull request stops the run and `resume` checks again), `tests/test_cli.py` (`RunCommandTest`), `tests/test_store.py` |
 
 ## Known gaps
 
@@ -60,8 +60,16 @@ commit.
   that is a directory on the same machine.
 - Every run ends at the merge gate with a question to the owner. Merge,
   post-merge check and the next phase arrive with P3.
-- The checks of a project run without the session's credentials, but not in a
-  sandbox: a check can read whatever the user can read.
+- The checks of a project, and the hooks that run on the module's commit and
+  push, run without the session's credentials, but not in a sandbox: they can
+  read whatever the user can read.
+- A commit that has to be signed through the SSH agent cannot be made by the
+  module: the agent is not passed on, Git refuses the commit, and the run
+  stops there.
+- The tool versions recorded for a check are those of Git and of the
+  interpreter that runs Gvidanto, which need not be the one the project
+  uses. A check whose program is a relative path (`./gradlew`) is refused as
+  not found; name a program that is on `PATH`.
 - Test counts are read from the last summary a check prints. A check that
   runs two suites reports the counts of the second; its exit code decides.
 - The simulator accepts a pull request whose head is behind its base, where
@@ -70,6 +78,13 @@ commit.
   owner. The module cannot yet record the owner's ruling and continue.
 - A run is closed with `archive` on the owner's word; its branches and work
   trees stay and are not cleaned up by the module.
+- A request file may carry rights that were decided beforehand (`grants`).
+  The start skill never writes that field: in a session every right comes
+  from an answer of the owner.
+- The local store writes the state first and the generated documents after
+  it. When the process is stopped between the two, the next change keeps the
+  older generated document as if it had been edited by hand: one extra copy
+  and a `manual_edit_preserved` entry in the journal. Nothing is lost.
 - The scripted roles know one fictional project. They show the module, not
   an agent.
 - The validator's catalogue checks report that a plugin directory submission

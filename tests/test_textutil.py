@@ -46,9 +46,38 @@ class RedactTest(unittest.TestCase):
             "https://example.invalid/team/project/pull/3",
             "commit 0123456789abcdef0123456789abcdef01234567",
             "the token bucket has 5 tokens",
+            # Words that name a credential are not a credential: a criterion keeps its meaning.
+            "Authorization: only admins may call bye",
+            "Authorization: Basic Authentication is required for every call",
+            "A token expiration_timestamp is stored with every session",
+            "authorization = role_based_access_control",
+            "the bearer of the certificate signs it",
+            "https://organisation@dev.example.invalid/team/project",
         ):
             with self.subTest(text=text):
                 self.assertEqual(textutil.redact(text), text)
+                self.assertFalse(textutil.looks_secret(text))
+                self.assertEqual(textutil.secret_excerpt(text), "")
+
+    def test_a_scheme_and_its_value_are_told_apart(self):
+        value = "abcDEF0123456789abcDEF"
+        for text, expected in (
+            (f"Authorization: Bearer {value}", "Authorization: Bearer " + textutil.MASK),
+            ("authorization: basic dXNlcjpwYXNz", "authorization: basic " + textutil.MASK),
+            (f"Authorization: token {value} was sent", "Authorization: token " + textutil.MASK + " was sent"),
+            (f"authorization={value}", "authorization=" + textutil.MASK),
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(textutil.redact(text), expected)
+                self.assertTrue(textutil.looks_secret(text))
+
+    def test_the_excerpt_shows_the_place_and_not_the_secret(self):
+        secret = "ghp_" + "a1B2" * 9
+        text = "x" * 100 + f" use the key {secret} for the upload " + "y" * 100
+        excerpt = textutil.secret_excerpt(text)
+        self.assertIn(f"use the key {textutil.MASK} for the upload", excerpt)
+        self.assertNotIn(secret, excerpt)
+        self.assertLess(len(excerpt), 90)
 
 
 class TextHelpersTest(unittest.TestCase):

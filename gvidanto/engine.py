@@ -61,7 +61,7 @@ from gvidanto.state import (
     set_wait,
 )
 from gvidanto.store import LocalStore
-from gvidanto.textutil import dump_json, read_json, redact, squeeze, write_text_atomic
+from gvidanto.textutil import dump_json, looks_secret, read_json, redact, secret_excerpt, squeeze, write_text_atomic
 
 #: Fix rounds of one phase before the run stops and asks the owner.
 MAX_FIX_ROUNDS = 5
@@ -316,8 +316,36 @@ def _clean(value: Any) -> Any:
     return value
 
 
+def _secret_places(value: Any, where: str) -> list[str]:
+    """Every text inside ``value`` that holds something credential-shaped, as a problem line."""
+    if isinstance(value, str):
+        return [f"{where}: looks like a credential near {secret_excerpt(value)!r}"] if looks_secret(value) else []
+    if isinstance(value, dict):
+        return [line for key, item in value.items() for line in _secret_places(item, f"{where}.{key}")]
+    if isinstance(value, list):
+        return [line for index, item in enumerate(value) for line in _secret_places(item, f"{where}[{index}]")]
+    return []
+
+
 def _is_text(value: Any) -> bool:
     return isinstance(value, str) and bool(value.strip())
+
+
+def _language_payload(payload: Any) -> str | None:
+    """The language of ``{"language": tag}``; ``None`` when no switch is named."""
+    if isinstance(payload, str):
+        try:
+            payload, _ = agentio.parse_result(payload)
+        except ValidationError:
+            payload = None
+    language = payload.get("language") if isinstance(payload, dict) else None
+    valid = language is None or (isinstance(language, str) and len(language) <= 35 and _LANGUAGE.match(language))
+    if not isinstance(payload, dict) or set(payload) != {"language"} or not valid:
+        raise ValidationError(
+            "the language is not valid; nothing was recorded",
+            problems=["expected exactly language, a tag such as en or pt-BR, or null"],
+        )
+    return language
 
 
 def validate_request(request: Any) -> dict[str, Any]:
@@ -629,6 +657,14 @@ class Engine:
         phase branches to an ``origin`` that is a directory on this machine.
         """
         wanted = validate_request(request)
+        if looks_secret(wanted["text"]):
+            # A request is stored word for word. A secret is never stored, so
+            # the request is refused instead of rewritten.
+            raise ValidationError(
+                "the request holds what looks like a credential; nothing was started. Remove it from the "
+                "request and give the secret to the project another way",
+                problems=_secret_places(wanted["text"], "request.text"),
+            )
         git = Git(str(self.project), runner=self.runner)
         self._require_project(git, allow_self)
 
@@ -646,6 +682,12 @@ class Engine:
         source: dict[str, Any] | None = None
         if wanted["plan_file"] is not None:
             plan_text, source = intake.load_plan_file(self.project, wanted["plan_file"], runner=self.runner)
+            if looks_secret(plan_text):
+                raise ValidationError(
+                    "the plan file holds what looks like a credential; nothing was started. Remove it from the "
+                    "file and give the secret to the project another way",
+                    problems=_secret_places(plan_text, "plan_file"),
+                )
         target = self._target(git, wanted["target"])
         host, slug, backend, push = self._backend(git, wanted["simulate"], local_remote_push)
         detection = intake.detect(plan_text, from_plan_flag=True) if plan_text is not None else intake.detect(
@@ -717,13 +759,20 @@ class Engine:
         if isinstance(expected_revision, bool) or not isinstance(expected_revision, int) or expected_revision < 0:
             raise ValidationError("the revision is a whole number from 0")
         state = self.store.load(self._active())
-        accepted = {state["revision"]}
-        counters = state["counters"]
-        if state["pause_requested"] and counters.get("paused_from") == state["revision"] - 1:
-            # The pause itself moved the revision. An action that was issued
-            # just before it is still the one this result answers.
-            accepted.add(state["revision"] - 1)
-        if expected_revision not in accepted:
+        accepted = state["revision"]
+        if state["pause_requested"]:
+            # A paused run takes one thing: the result of the action that was
+            # issued just before the pause, for the revision it was issued
+            # at. The pause itself moved the revision by one. Once that
+            # result is in, or when nothing was pending, nothing is taken.
+            if expected_revision == state["revision"]:
+                raise ActionMismatch(
+                    "the run is paused: no action is issued, so no result is recorded until it is resumed",
+                    detail={"pending": "NONE", "submitted": action_name},
+                )
+            if state["counters"].get("paused_from") == state["revision"] - 1:
+                accepted = state["revision"] - 1
+        if expected_revision != accepted:
             raise StaleRevision(
                 f"the result was made for revision {expected_revision}, but the run is at revision "
                 f"{state['revision']}; ask for the next step and answer that one",
@@ -790,12 +839,20 @@ class Engine:
             self.store.save(new, expected_revision=state["revision"], events=[{"event": "pause_requested"}])
         return self._step({})
 
-    def resume(self) -> Result:
-        """Continue the run. Resuming carries no answer and grants nothing."""
+    def resume(self, payload: Any = None) -> Result:
+        """Continue the run. Resuming carries no answer and grants nothing.
+
+        ``payload`` may name the language the user writes in now, as
+        ``{"language": tag}``; nothing else can be handed in here.
+        """
+        language = _language_payload(payload) if payload is not None else None
         state = self.store.load(self._active())
         new = copy.deepcopy(state)
         now = self.clock()
         events: list[dict[str, Any]] = []
+        if language is not None and language != new["language"]:
+            new["language"] = language
+            events.append({"event": "language_changed", "language": language})
         if new["pause_requested"]:
             new["pause_requested"] = False
             events.append({"event": "resumed"})
@@ -808,8 +865,14 @@ class Engine:
             new["counters"].pop("recheck", None)
             events.append({"event": "block_rechecked", "observation": wait["observation"]})
         missing = self._missing_work(new)
-        if missing and not (new["wait"] is not None and new["wait"]["state"] == "BLOCKED"):
+        blocked = new["wait"] is not None and new["wait"]["state"] == "BLOCKED"
+        if missing and not blocked:
             events.append(_block(new, "missing_work", now=now, detail="; ".join(missing), recheck=True))
+        elif not blocked:
+            moved = self._moved_head(new)
+            if moved is not None:
+                # A review of a commit the pull request left would be refused: say so now.
+                events.append(_block(new, "pr_head", now=now, detail=moved, recheck=True))
         settle(new, now)
         if new != state:
             self.store.save(new, expected_revision=state["revision"], events=events)
@@ -978,9 +1041,10 @@ class Engine:
         self, state: dict[str, Any], kinds: list[str], checks: Any, *, ordered: bool
     ) -> list[dict[str, Any]]:
         wanted = set(kinds)
-        if state["repo"]["push"]:
+        if state["repo"]["push"] and state["repo"]["backend"] == "sim":
             wanted.update(MODULE_KINDS)
         else:
+            # Nothing is published: a right that cannot be used is not asked for.
             wanted.difference_update(REMOTE_KINDS)
         return survey.permission_questions(
             state, [kind for kind in PERMISSION_KINDS if kind in wanted], checks, execution_ordered=ordered
@@ -1004,7 +1068,7 @@ class Engine:
         state["counters"]["survey_rounds"] += 1
         number = state["counters"]["survey_rounds"]
         state["survey"] = {
-            "understanding": result["understanding"],
+            "understanding": redact(result["understanding"]),
             "facts": _clean(result["facts"]),
             "risks": _clean(result["risks"]),
             "rounds": number,
@@ -1053,7 +1117,15 @@ class Engine:
             state["questions"].extend(_clean(survey.new_questions(questions, round=number)))
             state["prep"] = "ASK"
             return [{"event": "questions_asked", "round": number, "questions": [item["id"] for item in questions]}]
-        state["plan"] = _clean(result)
+        places = _secret_places(result, "plan")
+        if places:
+            # Masking would change what a criterion says. The plan is refused instead.
+            raise ValidationError(
+                "the plan holds what looks like a credential; a plan is stored as it is written, so it was "
+                "not recorded",
+                problems=places,
+            )
+        state["plan"] = result
         state["plan_version"] += 1
         state["prep"] = "SHOW"
         return [
@@ -1188,8 +1260,13 @@ class Engine:
         record = state["execution"]["phases"][phase_id]
         phase = phase_plan(state, phase_id)
         branch, target, head = record["branch"], state["repo"]["target"], record["head_sha"]
+        tip = workspace.head_sha(self._worktree(record), runner=self.runner)
+        if tip != head:
+            # A commit that was not verified is on the branch: nothing is published.
+            detail = f"the branch of phase {phase_id} is at {_short(tip)}, verified {_short(head)}"
+            return [_block(state, "pr_head", now=now, detail=detail, recheck=True)]
         if state["repo"]["push"]:
-            workspace.push_branch(self._worktree(record), branch, runner=self.runner)
+            workspace.push_branch(self._worktree(record), branch, sha=head, runner=self.runner)
         title = squeeze(f"{phase_id}: {phase['title']}")
         body = briefs.pr_body(state, phase_id)
         # Look before creating: after an interruption the pull request may exist.
@@ -1315,10 +1392,13 @@ class Engine:
         # request still points at that commit.
         pull = self.github.get_pull(record["pr"])
         if pull.head_sha != record["head_sha"] or pull.state != "open" or pull.merged:
-            raise StateError(
+            # Nothing of the report is recorded. The run stops with the fact,
+            # and ``resume`` looks again.
+            detail = (
                 f"pull request #{record['pr']} is {pull.state} at {_short(pull.head_sha)}, but the report "
-                f"reviews {_short(record['head_sha'])}: a report for an old head is not accepted"
+                f"reviews {_short(record['head_sha'])}; a report for an old head is not recorded"
             )
+            return [_block(state, "pr_head", now=now, detail=detail, recheck=True)]
         entry = _clean(report)
         entry["review_run"] = record["review_run"]
         entry["at"] = now
@@ -1354,6 +1434,20 @@ class Engine:
         return events
 
     # -- what resume checks -------------------------------------------------------------
+
+    def _moved_head(self, state: dict[str, Any]) -> str | None:
+        """Why the review of the current phase cannot count, or ``None``."""
+        current = state["execution"]["current"]
+        record = state["execution"]["phases"].get(current) if current is not None else None
+        if record is None or record["stage"] != "REVIEW" or record["pr"] is None:
+            return None
+        pull = self.github.get_pull(record["pr"])
+        if pull.head_sha == record["head_sha"] and pull.state == "open" and not pull.merged:
+            return None
+        return (
+            f"pull request #{record['pr']} is {pull.state} at {_short(pull.head_sha)}, verified "
+            f"{_short(record['head_sha'])}"
+        )
 
     def _missing_work(self, state: dict[str, Any]) -> list[str]:
         """Recorded branch and work tree of the current phase that are gone."""

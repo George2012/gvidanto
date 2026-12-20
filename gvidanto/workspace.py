@@ -126,9 +126,12 @@ def _refspec_branch(value: str) -> str | None:
 
 
 def _phase_refspec(value: str) -> str | None:
-    name = _refspec_branch(value)
-    if name is None or not is_phase_branch(name):
-        return "only refs/heads/<b>:refs/heads/<b> of a phase branch can be pushed"
+    """A phase branch pushed from itself, or from one commit given by its full SHA."""
+    source, colon, destination = value.partition(":")
+    prefix = "refs/heads/"
+    name = destination[len(prefix):] if destination.startswith(prefix) else ""
+    if not colon or not is_phase_branch(name) or not (source == destination or is_commit_sha(source)):
+        return "only refs/heads/<b>:refs/heads/<b> or <full sha>:refs/heads/<b> of a phase branch can be pushed"
     return None
 
 
@@ -243,7 +246,8 @@ ALLOWED_FORMS: tuple[_Form, ...] = (
     _Form("add", ("add",), flags=_flags("-A"), required=_flags("-A"), place=_PHASE_TREE),
     _Form(
         "commit", ("commit",),
-        flags=_flags("--quiet"), required=_flags("-m"), valued={"-m": _message},
+        # The message comes on standard input: no text that somebody wrote is an argument.
+        flags=_flags("--quiet"), required=_flags("-F"), valued={"-F": _exactly("-")},
         place=_PHASE_TREE,
     ),
     _Form(
@@ -417,7 +421,9 @@ class GitWrite:
             if _TRANSPORT_HELPER.match(address):
                 raise ReadOnlyViolation(f"remote {name!r} uses a transport helper, which can run a program")
 
-    def run(self, args: Sequence[str], *, timeout: float | None = None) -> proc.Completed:
+    def run(
+        self, args: Sequence[str], *, timeout: float | None = None, input: str | None = None
+    ) -> proc.Completed:
         """Run an allowed write. Anything else raises and nothing is run."""
         sandbox = is_sandbox(self.directory)
         form, positional, problem = _resolve(args, sandbox=sandbox)
@@ -428,7 +434,10 @@ class GitWrite:
             raise ReadOnlyViolation(f"not an allowed git write: git {shown} ({problem})")
         if form.remote:
             self._require_configured_remote(positional[0])
-        done = self._runner(self._argv(args), env=self._env, timeout=form.timeout if timeout is None else timeout)
+        extra: dict[str, Any] = {} if input is None else {"input": input}
+        done = self._runner(
+            self._argv(args), env=self._env, timeout=form.timeout if timeout is None else timeout, **extra
+        )
         if not done.ok:
             excerpt = tail(redact((done.stderr or done.stdout).strip()), lines=20, limit=2000)
             raise GitError(
@@ -637,13 +646,34 @@ def prepare_phase(
     return PhaseWork(branch, path, base, True)
 
 
+def hook_env() -> dict[str, str]:
+    """Environment of a Git command that may run a hook of a phase work tree.
+
+    A hook can be a file the Implementer wrote a moment ago: nobody has
+    reviewed it. It gets what a check gets (:func:`proc.reduced_env`), no
+    login of the GitHub CLI and no credential helper. The user's Git
+    configuration stays in force, because the identity, the signing and the
+    line-ending settings of a commit come from it.
+    """
+    return proc.reduced_env(
+        {
+            "GH_CONFIG_DIR": os.devnull,
+            "GIT_CONFIG_COUNT": "1",
+            "GIT_CONFIG_KEY_0": "credential.helper",
+            "GIT_CONFIG_VALUE_0": "",
+        }
+    )
+
+
 def commit_all(
     worktree: os.PathLike[str] | str, message: str, *, runner: proc.Runner = proc.run
 ) -> str | None:
     """Commit every change of a phase work tree; ``None`` when there is none.
 
     The hooks and the signing settings of the repository apply as its owner
-    configured them; a refusal surfaces as :class:`GitError`.
+    configured them; a refusal surfaces as :class:`GitError`. A hook runs in
+    the environment of :func:`hook_env`, without the credentials of the
+    session. The message is handed over on standard input.
     """
     if not is_phase_tree(worktree):
         raise ReadOnlyViolation(f"commits are made only inside a phase work tree, not in {worktree}")
@@ -663,27 +693,40 @@ def commit_all(
             "no Git identity is configured for commits (" + ", ".join(missing) + " missing). Set it in the "
             'project with `git config user.name "Your Name"` and `git config user.email you@example.invalid`.'
         )
-    write = GitWrite(worktree, runner)
+    write = GitWrite(worktree, runner, env=hook_env())
     write.run(["add", "-A"])
     staged = git.read_raw(["diff", "--cached", "--quiet"])
     if staged.returncode == 0:
         return None
     if staged.returncode != 1:
         raise GitError("git diff --cached failed: " + redact((staged.stderr or staged.stdout).strip()[:500]))
-    write.run(["commit", "--quiet", "-m", message])
+    write.run(["commit", "--quiet", "-F", "-"], input=message)
     return head_sha(worktree, runner=runner)
 
 
 def push_branch(
-    worktree: os.PathLike[str] | str, branch: str, remote: str = "origin", *, runner: proc.Runner = proc.run
+    worktree: os.PathLike[str] | str,
+    branch: str,
+    remote: str = "origin",
+    *,
+    sha: str | None = None,
+    runner: proc.Runner = proc.run,
 ) -> None:
-    """Push one phase branch, never forced, and nothing else."""
+    """Push one phase branch, never forced, and nothing else.
+
+    With ``sha`` exactly that commit becomes the remote branch, whatever the
+    local branch points at by now. A hook runs in the environment of
+    :func:`hook_env`; in this version a push goes to a directory only.
+    """
     if not is_phase_branch(branch):
         raise ReadOnlyViolation(f"only a phase branch is pushed, not {branch!r}")
     if not isinstance(remote, str) or _remote_name(remote) is not None:
         raise UsageError(f"not a remote name: {remote!r}")
-    refspec = f"refs/heads/{branch}:refs/heads/{branch}"
-    GitWrite(worktree, runner).run(["push", "--quiet", "--no-follow-tags", remote, refspec])
+    if sha is not None and not is_commit_sha(sha):
+        raise UsageError("a commit to push must be given by its full SHA")
+    source = sha if sha is not None else f"refs/heads/{branch}"
+    refspec = f"{source}:refs/heads/{branch}"
+    GitWrite(worktree, runner, env=hook_env()).run(["push", "--quiet", "--no-follow-tags", remote, refspec])
 
 
 # -- clean copies and sandboxes -------------------------------------------------
@@ -805,6 +848,6 @@ def create_sandbox(
         with open(path, "w", encoding="utf-8", newline="\n") as handle:
             handle.write(text)
     write.run(["add", "-A"])
-    write.run(["commit", "--quiet", "-m", message])
+    write.run(["commit", "--quiet", "-F", "-"], input=message)
     write.run(["push", "--quiet", "--no-follow-tags", "origin", f"refs/heads/{target}:refs/heads/{target}"])
     return Sandbox(origin, project, target, head_sha(project, runner=runner))

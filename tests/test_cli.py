@@ -353,6 +353,16 @@ class RunCommandTest(unittest.TestCase):
         resumed = self.call("resume")
         self.assertEqual(resumed["action"]["action"], "ASK_OWNER")
         self.assertEqual([item["id"] for item in resumed["action"]["inputs"]["questions"]], ["Q1"])
+        # ``resume`` can carry the language the user writes in now, in a file, and nothing else.
+        self.assertEqual(resumed["state"]["language"], "en")
+        switched = self.call("resume", "--result-file", self.write("inbox/language.json", {"language": "pt-BR"}))
+        self.assertEqual((switched["action"]["action"], switched["state"]["language"]), ("ASK_OWNER", "pt-BR"))
+        refused = self.refused(
+            "INVALID", "resume", "--result-file", self.write("inbox/language.json", {"language": "de", "quote": "yes"})
+        )
+        self.assertIn("language", refused["message"])
+        resumed = self.call("resume")
+        self.assertEqual(resumed["state"]["language"], "pt-BR")
 
         answer = self.hand_in(resumed, ANSWERS)
         self.assertEqual(answer["action"]["action"], "PLAN")

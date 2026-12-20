@@ -8,6 +8,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from typing import Any, Mapping, Sequence
+from unittest import mock
 
 import _support  # noqa: F401
 from _support import FakeRunner, Reply, git_args, is_git, real_git
@@ -65,10 +66,12 @@ ACCEPTED = (
     ["worktree", "add", "--quiet", TREE, BRANCH],
     ["worktree", "add", TREE, BRANCH],
     ["add", "-A"],
-    ["commit", "--quiet", "-m", "P1: add the export"],
-    ["commit", "-m", "first line\n\nthird line\twith a tab"],
+    ["commit", "--quiet", "-F", "-"],
+    ["commit", "-F", "-"],
     [*PUSH, "origin", REFSPEC],
     ["push", "--no-follow-tags", "origin", REFSPEC],
+    [*PUSH, "origin", f"{SHA}:refs/heads/{BRANCH}"],
+    [*PUSH, "origin", f"{'a' * 64}:refs/heads/{BRANCH}"],
     [*CLONE, SOURCE, DEST],
     ["clone", "--no-checkout", "--no-hardlinks", SOURCE, DEST],
     ["init", "--quiet", "--bare", "--initial-branch=main"],
@@ -97,6 +100,15 @@ REFUSED = (
     ["push", "--force-with-lease", "--no-follow-tags", "origin", REFSPEC],
     ["push", "--force-if-includes", "--no-follow-tags", "origin", REFSPEC],
     ["push", "origin", "+x"],
+    [*PUSH, "origin", f"{SHA[:12]}:refs/heads/{BRANCH}"],
+    [*PUSH, "origin", f"{SHA}:refs/heads/main"],
+    [*PUSH, "origin", f"+{SHA}:refs/heads/{BRANCH}"],
+    [*PUSH, "origin", f"HEAD:refs/heads/{BRANCH}"],
+    [*PUSH, "origin", f"refs/heads/main:refs/heads/{BRANCH}"],
+    # commit: the message is read from standard input, never from an argument
+    ["commit", "-m", "x"],
+    ["commit", "--quiet", "-m", "P1: add the export"],
+    ["commit", "-F", "/dev/stdin"],
     ["push", "--no-follow-tags", "origin", "+x"],
     ["push", "--no-follow-tags", "origin", "+" + REFSPEC],
     ["push", "--no-follow-tags", "origin", "+" + BRANCH],
@@ -211,39 +223,39 @@ REFUSED = (
     ["branch"],
     # commits
     ["commit", "--amend"],
-    ["commit", "--amend", "-m", "x"],
-    ["commit", "-m", "x", "--amend"],
+    ["commit", "--amend", "-F", "-"],
+    ["commit", "-F", "-", "--amend"],
     ["commit", "--amend", "--no-edit"],
-    ["commit", "--no-verify", "-m", "x"],
-    ["commit", "-n", "-m", "x"],
-    ["commit", "-a", "-m", "x"],
+    ["commit", "--no-verify", "-F", "-"],
+    ["commit", "-n", "-F", "-"],
+    ["commit", "-a", "-F", "-"],
     ["commit", "-am", "x"],
-    ["commit", "--allow-empty", "-m", "x"],
-    ["commit", "-m", "x", "--author=Someone Else <someone@example.invalid>"],
-    ["commit", "-m", "x", "--date=2030-01-01T00:00:00Z"],
-    ["commit", "-m", "x", "file.txt"],
-    ["commit", "-m", "x", "--", "file.txt"],
-    ["commit", "-m", "x", "-m", "y"],
-    ["commit", "-m"],
-    ["commit", "--quiet", "-m"],
+    ["commit", "--allow-empty", "-F", "-"],
+    ["commit", "-F", "-", "--author=Someone Else <someone@example.invalid>"],
+    ["commit", "-F", "-", "--date=2030-01-01T00:00:00Z"],
+    ["commit", "-F", "-", "file.txt"],
+    ["commit", "-F", "-", "--", "file.txt"],
+    ["commit", "-F", "-", "-F", "-"],
+    ["commit", "-F"],
+    ["commit", "--quiet", "-F"],
     ["commit"],
     ["commit", "--quiet"],
-    ["commit", "-m", ""],
-    ["commit", "-m", "   "],
-    ["commit", "-m", "--amend"],
-    ["commit", "-m", "-x"],
-    ["commit", "-m", "bad\x00byte"],
-    ["commit", "-m", "bad\rreturn"],
-    ["commit", "-m", "bad\x1bescape"],
+    ["commit", "-F", ""],
+    ["commit", "-F", "   "],
+    ["commit", "-F", "--amend"],
+    ["commit", "-F", "-x"],
+    ["commit", "-F", "bad\x00byte"],
+    ["commit", "-F", "bad\rreturn"],
+    ["commit", "-F", "bad\x1bescape"],
     ["commit", "--message=x"],
     ["commit", "-mx"],
     ["commit", "-F", "message.txt"],
     ["commit", "--file=message.txt"],
     ["commit", "-C", "HEAD"],
     ["commit", "--fixup", "HEAD"],
-    ["commit", "-S", "-m", "x"],
-    ["commit", "--no-gpg-sign", "-m", "x"],
-    ["commit", "--quiet", "--quiet", "-m", "x"],
+    ["commit", "-S", "-F", "-"],
+    ["commit", "--no-gpg-sign", "-F", "-"],
+    ["commit", "--quiet", "--quiet", "-F", "-"],
     # staging
     ["add"],
     ["add", "."],
@@ -315,9 +327,9 @@ REFUSED = (
     ["config", "--unset", "user.name"],
     ["config", "--edit"],
     # options before the subcommand
-    ["-c", "x=y", "commit", "-m", "z"],
-    ["-c", "core.hooksPath=x", "commit", "-m", "z"],
-    ["-c", "user.name=Someone Else", "commit", "-m", "z"],
+    ["-c", "x=y", "commit", "-F", "-"],
+    ["-c", "core.hooksPath=x", "commit", "-F", "-"],
+    ["-c", "user.name=Someone Else", "commit", "-F", "-"],
     ["-C", SOURCE, "add", "-A"],
     ["--git-dir=" + SOURCE, "add", "-A"],
     ["--work-tree=" + SOURCE, "add", "-A"],
@@ -445,7 +457,7 @@ REFUSED = (
     ["status"],
     [],
     [""],
-    ["commit", "-m", 3],
+    ["commit", "-F", 3],
     [None],
 )
 
@@ -472,6 +484,8 @@ class Recorder:
     def __init__(self) -> None:
         self.calls: list[list[str]] = []
         self.timeouts: list[float | None] = []
+        self.envs: list[dict[str, str] | None] = []
+        self.inputs: list[str | None] = []
 
     def __call__(
         self,
@@ -484,11 +498,12 @@ class Recorder:
     ) -> Completed:
         self.calls.append([str(part) for part in argv])
         self.timeouts.append(timeout)
+        self.envs.append(None if env is None else dict(env))
+        self.inputs.append(input)
         merged = dict(proc.base_env() if env is None else env)
-        if env is None:
-            merged.update(ISOLATION)
-            for name in IDENTITY_VARIABLES:
-                merged.pop(name, None)
+        merged.update(ISOLATION)
+        for name in IDENTITY_VARIABLES:
+            merged.pop(name, None)
         return proc.run(argv, cwd=cwd, env=merged, timeout=timeout, input=input)
 
     def git(self) -> list[list[str]]:
@@ -802,7 +817,7 @@ class GitWriteTest(PlacesCase):
         self.assertEqual(
             seen, {"fetch": 600.0, "push": 600.0, "clone": 600.0, "branch": 120.0, "worktree": 120.0, "add": 120.0}
         )
-        workspace.GitWrite(self.phase_tree, runner).run(["commit", "-m", "x"], timeout=5)
+        workspace.GitWrite(self.phase_tree, runner).run(["commit", "-F", "-"], timeout=5)
         self.assertEqual(seen["commit"], 5)
 
     def test_a_failure_is_a_git_error_with_a_redacted_excerpt(self) -> None:
@@ -825,7 +840,7 @@ class GitWriteTest(PlacesCase):
         runner = FakeRunner()
         for directory in (self.plain, self.empty, self.phase_tree.parent, self.phase_tree / "deeper"):
             directory.mkdir(parents=True, exist_ok=True)
-            for args in (["add", "-A"], ["commit", "-m", "x"]):
+            for args in (["add", "-A"], ["commit", "-F", "-"]):
                 with self.subTest(place=directory.name, args=args[0]):
                     with self.assertRaises(errors.ReadOnlyViolation):
                         workspace.GitWrite(directory, runner).run(args)
@@ -877,7 +892,7 @@ class RealGuardTest(RepositoryCase):
     def test_no_refused_form_changes_anything(self) -> None:
         before = self.state()
         git = workspace.GitWrite(self.project, self.runner)
-        for args in (*REFUSED, *SANDBOX_ONLY, ["add", "-A"], ["commit", "-m", "x"], ["init", "--initial-branch=x"]):
+        for args in (*REFUSED, *SANDBOX_ONLY, ["add", "-A"], ["commit", "-F", "-"], ["init", "--initial-branch=x"]):
             with self.subTest(args=args):
                 with self.assertRaises(errors.ReadOnlyViolation):
                     git.run(args)
@@ -1220,7 +1235,60 @@ class CommitAllTest(RepositoryCase):
             "Demo Author <demo@example.invalid>|Demo Author <demo@example.invalid>",
         )
         self.assertEqual(real_git(self.tree, "status", "--porcelain"), "")
-        self.assertEqual(self.runner.writes(), [["add", "-A"], ["commit", "--quiet", "-m", message]])
+        self.assertEqual(self.runner.writes(), [["add", "-A"], ["commit", "--quiet", "-F", "-"]])
+
+    def test_the_message_is_never_an_argument(self) -> None:
+        """What a plan calls a phase reaches Git on standard input only."""
+        write(self.tree / "README.md", "two\n")
+        message = "P1: $(id) `id` --amend ; rm -rf / && ZEBRAMARKER"
+        workspace.commit_all(self.tree, message, runner=self.runner)
+        self.assertEqual(real_git(self.tree, "log", "-1", "--format=%B").strip(), message)
+        for call in self.runner.calls:
+            self.assertFalse([part for part in call if "ZEBRAMARKER" in part or "$(id)" in part], call)
+        self.assertEqual([text for text in self.runner.inputs if text is not None], [message])
+
+    def test_a_hook_of_the_work_tree_gets_no_credential(self) -> None:
+        """A hook can be a file the Implementer wrote a moment ago: it sees no token and no agent."""
+        seen = self.base / "hook saw.txt"
+        real_git(self.project, "config", "--local", "core.hooksPath", ".githooks")
+        hook = self.tree / ".githooks" / "pre-commit"
+        write(
+            hook,
+            "#!/bin/sh\n"
+            "printf '%s|%s|%s|%s|%s|%s' \"${GH_TOKEN:-none}\" \"${GITHUB_TOKEN:-none}\" \"${SSH_AUTH_SOCK:-none}\" "
+            "\"${DEPLOY_API_KEY:-none}\" \"${GIT_CONFIG_KEY_0:-none}\" \"${GIT_CONFIG_VALUE_0-unset}\" > "
+            f"'{seen.as_posix()}'\n",
+        )
+        hook.chmod(0o755)
+        write(self.tree / "README.md", "two\n")
+        session = {
+            "GH_TOKEN": "FAKE-SESSION-TOKEN-123",
+            "GITHUB_TOKEN": "FAKE-SESSION-TOKEN-456",
+            "SSH_AUTH_SOCK": "fake-agent-socket",
+            "DEPLOY_API_KEY": "fake-deploy-key",
+        }
+        with mock.patch.dict(os.environ, session):
+            sha = workspace.commit_all(self.tree, "P1: add a hook and a change", runner=self.runner)
+        self.assertEqual(sha, rev(self.tree, "HEAD"))
+        self.assertTrue(seen.is_file(), "the hook of the project did not run")
+        self.assertEqual(seen.read_text(encoding="utf-8"), "none|none|none|none|credential.helper|")
+        for env in self.runner.envs:
+            if env is not None:
+                self.assertFalse(set(session.values()) & set(env.values()))
+
+    def test_the_environment_of_a_hook(self) -> None:
+        session = {"GH_TOKEN": "t1", "GITHUB_TOKEN": "t2", "SSH_AUTH_SOCK": "s", "NPM_TOKEN": "n", "GIT_ASKPASS": "a"}
+        with mock.patch.dict(os.environ, session):
+            env = workspace.hook_env()
+        self.assertFalse(set(session) & set(env))
+        self.assertEqual(env["GH_CONFIG_DIR"], os.devnull)
+        self.assertEqual(
+            (env["GIT_CONFIG_COUNT"], env["GIT_CONFIG_KEY_0"], env["GIT_CONFIG_VALUE_0"]),
+            ("1", "credential.helper", ""),
+        )
+        self.assertEqual(env["GCM_INTERACTIVE"], "never")
+        # The identity and the signing of a commit come from the user's own configuration.
+        self.assertNotIn("GIT_CONFIG_GLOBAL", {key for key in env if key not in os.environ})
 
     def test_nothing_changed_gives_none_and_no_commit(self) -> None:
         before = repository_state(self.project)
@@ -1326,6 +1394,22 @@ class PushBranchTest(RepositoryCase):
         self.assertEqual(self.runner.timeouts[-1], 600.0)
         self.assertEqual(rev(self.project, f"refs/remotes/origin/{BRANCH}"), sha)
         self.assertEqual(rev(self.project, "refs/heads/main"), self.first)
+
+    def test_a_given_commit_is_pushed_whatever_the_branch_points_at(self) -> None:
+        """The verified commit is published, not a commit somebody added after it."""
+        work, sha = self.phase_with_commit()
+        write(work.worktree / "src" / "app.py", "VALUE = 99\n")
+        later = workspace.commit_all(work.worktree, "P1: not verified", runner=self.runner)
+        self.assertNotEqual(later, sha)
+        self.runner.calls.clear()
+        workspace.push_branch(work.worktree, BRANCH, sha=sha, runner=self.runner)
+        self.assertEqual(refs(self.origin), {"refs/heads/main": self.first, "refs/heads/" + BRANCH: sha})
+        self.assertEqual(self.runner.writes(), [[*PUSH, "origin", f"{sha}:refs/heads/{BRANCH}"]])
+        for bad in (sha[:12], "HEAD", "refs/heads/main", "", 7):
+            with self.subTest(sha=bad):
+                with self.assertRaises(errors.UsageError):
+                    workspace.push_branch(work.worktree, BRANCH, sha=bad, runner=self.runner)  # type: ignore[arg-type]
+        self.assertEqual(refs(self.origin), {"refs/heads/main": self.first, "refs/heads/" + BRANCH: sha})
 
     def test_a_fix_updates_the_same_branch(self) -> None:
         work, sha = self.phase_with_commit()
@@ -1552,7 +1636,7 @@ class SandboxTest(unittest.TestCase):
                 ["config", "--local", "core.autocrlf", "false"],
                 ["remote", "add", "origin", str(box.origin)],
                 ["add", "-A"],
-                ["commit", "--quiet", "-m", "Initial commit"],
+                ["commit", "--quiet", "-F", "-"],
                 [*PUSH, "origin", MAIN_REFSPEC],
             ],
         )

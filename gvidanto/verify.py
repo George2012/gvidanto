@@ -54,32 +54,6 @@ REMOVE_PAUSE = 0.25
 
 _CHECK_KEYS = frozenset({"id", "title", "argv", "cwd", "timeout"})
 
-#: Variables that would hand a child process a credential, a credential
-#: helper or another repository than the checkout it runs in.
-_STRIPPED = frozenset({
-    "GIT_ASKPASS",
-    "SSH_ASKPASS",
-    "SSH_AUTH_SOCK",
-    "GIT_SSH",
-    "GIT_SSH_COMMAND",
-    "GIT_CONFIG",
-    "GIT_CONFIG_COUNT",
-    "GIT_CONFIG_PARAMETERS",
-    "GIT_CONFIG_SYSTEM",
-    "GIT_DIR",
-    "GIT_WORK_TREE",
-    "GIT_INDEX_FILE",
-    "GIT_COMMON_DIR",
-    "GIT_OBJECT_DIRECTORY",
-    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-    "GIT_NAMESPACE",
-})
-_STRIPPED_PREFIXES = ("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_")
-# A token may be stored under any name (GH_PAT, NPM_TOKEN, ...): a variable whose
-# NAME says that it holds a secret is not handed to a check either.
-_SECRET_NAME = re.compile(r"TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|API_?KEY|PRIVATE_?KEY|(?:^|_)PAT$")
-
-
 @dataclass(frozen=True)
 class Verification:
     """What the checks of one commit showed."""
@@ -111,20 +85,9 @@ def child_env(config_dir: Path) -> dict[str, str]:
     that is where a credential helper is named, and the GitHub CLI is
     pointed at an empty directory instead of its stored login.
     """
-    env = proc.without_credentials(proc.base_env())
-    for key in list(env):
-        upper = key.upper()
-        if upper in _STRIPPED or upper.startswith(_STRIPPED_PREFIXES) or _SECRET_NAME.search(upper):
-            del env[key]
-    env.update(
-        {
-            "GH_CONFIG_DIR": str(config_dir),
-            "GIT_CONFIG_GLOBAL": os.devnull,
-            "GIT_CONFIG_NOSYSTEM": "1",
-            "GCM_INTERACTIVE": "never",
-        }
+    return proc.reduced_env(
+        {"GH_CONFIG_DIR": str(config_dir), "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
     )
-    return env
 
 
 # -- test counts ----------------------------------------------------------------

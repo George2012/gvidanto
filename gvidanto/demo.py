@@ -58,8 +58,11 @@ class LocalOnly:
         for part in parts[1:]:
             if any(mark in part for mark in REMOTE_MARKS):
                 raise NotPermitted(f"the offline demo never names a remote address: {redact(part)}")
-        if options.get("env") is None:
-            options["env"] = proc.base_env({"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"})
+        # The demo never reads the Git configuration of the user or the
+        # machine, also when the module made the environment itself.
+        env = dict(options["env"]) if options.get("env") is not None else proc.base_env()
+        env.update({"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"})
+        options["env"] = env
         self.calls += 1
         return self._runner(parts, **options)
 

@@ -104,6 +104,52 @@ def without_credentials(env: Mapping[str, str]) -> dict[str, str]:
     return {key: value for key, value in env.items() if key.upper() not in CREDENTIAL_VARIABLES}
 
 
+#: Variables that would hand a child process a credential, a program that asks
+#: for one, Git configuration from outside or another repository than the
+#: directory it runs in.
+UNREVIEWED_STRIPPED = frozenset({
+    "GIT_ASKPASS",
+    "SSH_ASKPASS",
+    "SSH_AUTH_SOCK",
+    "GIT_SSH",
+    "GIT_SSH_COMMAND",
+    "GIT_CONFIG",
+    "GIT_CONFIG_COUNT",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_CONFIG_SYSTEM",
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_COMMON_DIR",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_NAMESPACE",
+})
+UNREVIEWED_STRIPPED_PREFIXES = ("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_")
+# A token may be stored under any name (GH_PAT, NPM_TOKEN, ...): a variable whose
+# NAME says that it holds a secret is not handed on either.
+SECRET_NAME = re.compile(r"TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|API_?KEY|PRIVATE_?KEY|(?:^|_)PAT$")
+
+
+def reduced_env(extra: Mapping[str, str] | None = None) -> dict[str, str]:
+    """Environment for code that nobody has reviewed yet: a check, or a Git hook.
+
+    No token, no SSH agent, no program that asks for a password, no Git
+    configuration injected through the environment and no variable whose
+    name says that it holds a secret. This narrows what such code is handed.
+    It is not a sandbox: a program still reads what the user's account reads.
+    """
+    env = without_credentials(base_env())
+    for key in list(env):
+        upper = key.upper()
+        if upper in UNREVIEWED_STRIPPED or upper.startswith(UNREVIEWED_STRIPPED_PREFIXES) or SECRET_NAME.search(upper):
+            del env[key]
+    env["GCM_INTERACTIVE"] = "never"
+    if extra:
+        env.update(extra)
+    return env
+
+
 def _same_directory(first: str, second: str) -> bool:
     try:
         return os.path.samefile(first, second)

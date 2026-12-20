@@ -88,8 +88,9 @@ class SkillDefinitionsTest(unittest.TestCase):
             prefix = approved[len("Bash(") : -len("*)")]
             commands = [block.strip() for block in fenced_blocks(body) if MODULE in block]
             with self.subTest(skill=name):
-                # ``start`` also shows how an existing run is closed on the owner's word.
-                self.assertEqual(len(commands), 2 if name == "start" else 1)
+                # ``start`` also shows how an existing run is closed on the owner's word, and
+                # ``resume`` how a change of the user's language is recorded.
+                self.assertEqual(len(commands), 2 if name in ("start", "resume") else 1)
                 for command in commands:
                     self.assertTrue(command.startswith(prefix), command)
                     self.assertNotIn("\n", command)
@@ -98,6 +99,9 @@ class SkillDefinitionsTest(unittest.TestCase):
                 self.assertIn(f"{MODULE} {name} --repo ", commands[0])
                 if name == "start":
                     self.assertIn(f"{MODULE} archive --repo ", commands[1])
+                if name == "resume":
+                    self.assertIn(f"{MODULE} resume --repo ", commands[1])
+                    self.assertIn(" --result-file .gvidanto/run/inbox/language.json ", commands[1])
 
     def test_user_text_never_reaches_a_command(self) -> None:
         for name in SKILLS:

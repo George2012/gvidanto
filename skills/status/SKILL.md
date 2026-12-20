@@ -19,8 +19,8 @@ the command does not exist, repeat it with `python`, then with `py -3`.
 python3 "${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py" status --repo "${CLAUDE_PROJECT_DIR}" --json
 ```
 
-Show the user the content of `text` in the language of `state.language` (the
-user's language when it is `null`). Keep identifiers, branch names, commit
+Show the user the content of `text` in the language they write in (in
+`state.language` when there is no message to go by). Keep identifiers, branch names, commit
 hashes and the words `PASS`, `FAIL`, `NOT_RUN` as they are.
 
 A time for the next check is shown only when the module gives one. When it

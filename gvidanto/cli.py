@@ -121,11 +121,17 @@ def build_parser() -> argparse.ArgumentParser:
         "Reads only: no file and no directory is created or changed.",
     )
     _run_parser(commands, "pause", "pause the run", "Nothing is closed, deleted or undone.")
-    _run_parser(
+    cmd = _run_parser(
         commands,
         "resume",
         "continue the run from its stored state",
         "Continuing is not an answer: open questions are shown again, and no right is granted.",
+    )
+    cmd.add_argument(
+        "--result-file",
+        metavar="FILE",
+        help='optional JSON file inside the project that names the language the user writes in now: '
+        '{"language": "..."}',
     )
 
     cmd = _run_parser(
@@ -292,7 +298,8 @@ def _run_pause(args: argparse.Namespace, project: Path) -> Any:
 
 
 def _run_resume(args: argparse.Namespace, project: Path) -> Any:
-    return _engine(project).resume()
+    payload = _read_input(project, args.result_file, "language file") if args.result_file else None
+    return _engine(project).resume(payload)
 
 
 def _run_order(args: argparse.Namespace, project: Path) -> Any:
