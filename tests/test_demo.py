@@ -8,6 +8,7 @@ simulated pull requests and the stored state.
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import io
 import itertools
@@ -18,11 +19,12 @@ import tempfile
 import unittest
 from pathlib import Path
 from typing import Any, Sequence
+from unittest import mock
 
 import _support  # noqa: F401
 from _support import FakeClock, real_git, run_launcher
 
-from gvidanto import demo, proc, review, scripted, workspace
+from gvidanto import cli, demo, proc, review, scripted, workspace
 from gvidanto.errors import NotPermitted, ProjectError, UsageError
 
 SEQUENCE = ["SURVEY", "ASK_OWNER", "PLAN", "SHOW_PLAN", "IMPLEMENT", "REVIEW", "IMPLEMENT", "REVIEW", "ESCALATE"]
@@ -521,6 +523,47 @@ class ScriptedRolesTest(unittest.TestCase):
     def test_the_roles_refuse_a_phase_they_have_no_script_for(self) -> None:
         with self.assertRaises(UsageError):
             scripted.choices_of([{"id": "P2-AC1", "text": "The download refuses a user without access."}])
+
+
+class FailureTest(unittest.TestCase):
+    """A run that does not show what it claims ends as a failure, also for the caller."""
+
+    def test_a_broken_claim_fails_the_run(self) -> None:
+        def planted(result: demo.DemoResult, project: Path, runner: Any = None) -> None:
+            self.assertTrue((Path(project) / ".gvidanto" / "sim" / "pulls.json").is_file())
+            result.problems.append("planted for the test")
+
+        out = io.StringIO()
+        with mock.patch.object(demo, "check_claims", planted):
+            result = demo.run(answers="A", out=out)
+        self.assertEqual((result.ok, result.problems), (False, ["planted for the test"]))
+        lines = out.getvalue().splitlines()
+        self.assertIn("  PROBLEM:          planted for the test", lines)
+        self.assertEqual(lines[-1], "Result: FAILED")
+        self.assertIs(result.to_dict()["ok"], False)
+        self.assertFalse(result.sandbox.exists())
+
+    def test_the_command_reports_a_failed_run_with_exit_code_1(self) -> None:
+        failed = demo.DemoResult(answers="A", sandbox=Path("nowhere"), kept=False, problems=["planted for the test"])
+        passed = demo.DemoResult(answers="A", sandbox=Path("nowhere"), kept=False)
+        for arguments in (["demo"], ["demo", "--json"]):
+            for result, code in ((failed, 1), (passed, 0)):
+                with self.subTest(arguments=arguments, code=code):
+                    out = io.StringIO()
+                    with mock.patch.object(demo, "run", return_value=result) as run:
+                        with contextlib.redirect_stdout(out):
+                            self.assertEqual(cli.main(arguments), code)
+                    self.assertEqual(run.call_count, 1)
+                    if "--json" in arguments:
+                        self.assertEqual(json.loads(out.getvalue())["ok"], code == 0)
+
+    def test_the_command_passes_its_options_on(self) -> None:
+        passed = demo.DemoResult(answers="B", sandbox=Path("nowhere"), kept=True)
+        with mock.patch.object(demo, "run", return_value=passed) as run:
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(cli.main(["demo", "--answers", "B", "--keep", "some directory"]), 0)
+        self.assertEqual(run.call_args.args, ("some directory",))
+        self.assertEqual(run.call_args.kwargs["answers"], "B")
 
 
 class CommandTest(unittest.TestCase):
