@@ -37,11 +37,15 @@ Updated: 2026-12-20 (UTC)
 
 ## Next step
 
-Review round 1 of pull request #2 on `5cbaf38`. Then: fixes in the same pull
-request, a new reviewer on the new head, the whole suite on four Python
-versions for the commit that is merged, the head compared with the reviewed
-commit, a fast-forward push of that commit to `main`, the post-merge check,
-and P2 "GitHub and storage" from the new `main`.
+Review round 1 of pull request #2 on `5cbaf38` asked for changes (2 major, 5
+minor, 4 notes; report in `build/reviews/P1/round-1-5cbaf38.md`). The answers
+are in commit `9eec234`, the new head of the pull request; the whole suite
+passed for it on four Python versions.
+
+Now: review round 2 on `9eec234` by a new reviewer in a new context. Then:
+the head compared with the reviewed commit, a fast-forward push of that
+commit to `main`, the post-merge check, and P2 "GitHub and storage" from the
+new `main`.
 
 ## Continuing in a new session
 
