@@ -18,6 +18,22 @@ A Claude Code plugin. The repository root is the plugin root.
 | `docs/DECISIONS.md` | Decisions and their reasons. |
 | `docs/CAPABILITIES.md` | Verified capabilities, Local and Cloud. |
 
+## Modules of `gvidanto/`
+
+| Module | Role |
+| --- | --- |
+| `cli.py` | Commands: `doctor`, `actions`, `start`, `step`, `submit`, `status`, `pause`, `resume`, `order`, `demo`. |
+| `engine.py` | The pure rule `next_action`, the handlers of submissions, the module's own actions, pause and recovery. |
+| `actions.py` | The closed list of actions and who performs each. |
+| `state.py`, `store.py`, `render.py` | State schema; the local store under `<project>/.gvidanto/`; the generated `PLAN.md`, `DECISIONS.md`, `STATUS.md`. |
+| `intake.py`, `survey.py`, `plan.py`, `review.py`, `agentio.py` | Mode detection; questions, answers and rights; plan and review-report validation; reading an agent's result. |
+| `briefs.py`, `guide.py` | Texts for the agents and for the Manager. |
+| `workspace.py`, `verify.py` | The allowed Git writes, the phase work tree, clean checkouts; running the agreed checks. |
+| `github.py`, `sim.py`, `ghapi.py` | Pull-request interface, its simulator, the read-only REST adapter. |
+| `gitio.py`, `proc.py`, `paths.py` | Read-only Git, starting programs, locating the plugin and the project. |
+| `scripted.py`, `demo.py` | Scripted stand-ins for the roles and the offline demo. |
+| `doctor.py`, `clock.py`, `textutil.py`, `errors.py` | Diagnostics and small shared helpers. |
+
 ## Checks
 
 Run all of them from the repository root before opening or updating a pull
@@ -27,6 +43,7 @@ request, and quote the real output in the pull request.
 python -m unittest discover -s tests
 claude plugin validate .
 python scripts/gvidanto.py doctor --allow-self
+python scripts/gvidanto.py demo
 ```
 
 `claude plugin validate .` passes with one expected warning: this file sits at
@@ -35,7 +52,10 @@ the plugin root and is not loaded as plugin context, which is intended.
 Run the suite on every installed Python from 3.11 up (for example
 `py -3.12 -m unittest discover -s tests`). Never report a test that was not
 run as passed. The suite needs Git on `PATH` and nothing else: no network, no
-GitHub CLI, no account.
+GitHub CLI, no account. It builds real temporary repositories and takes a few
+minutes; while working on one module run its own tests
+(`python -m unittest discover -s tests -p "test_engine.py"`) and the whole
+suite before a pull request.
 
 ## Rules of this repository
 
@@ -45,6 +65,16 @@ GitHub CLI, no account.
   absolute `PATH` entries only, never in the current directory.
 - Git is read through `gvidanto/gitio.py`. Its read-only list names every
   allowed option; a new read needs a new entry and a test, not a wider rule.
+- Git is changed only through `GitWrite` in `gvidanto/workspace.py`. Its list
+  names every allowed command form; the user's checkout and the target branch
+  are never changed.
+- What a user wrote travels in files. A command line holds only values the
+  module made itself.
+- Every handler of the engine works on a copy and saves once; a refused
+  submission changes no byte of the run. Every module action can be repeated
+  after an interruption.
+- The scripted roles are for the demo and for tests. A run with them is never
+  reported as a check of an agent.
 - GitHub is reached only through REST with `gh api`: explicit method, host and
   repository, explicit pagination, checked status and structure. No GraphQL,
   `gh pr` or `gh issue`. Paths are built with `RepoRef.api()`, which refuses

@@ -560,10 +560,11 @@ class RunCommandTest(unittest.TestCase):
 
     def test_the_parser_lists_the_commands_of_a_run(self) -> None:
         text = cli.build_parser().format_help()
-        for name in ("start", "step", "submit", "status", "pause", "resume", "order", "doctor", "actions", "version"):
+        for name in ("start", "step", "submit", "status", "pause", "resume", "order", "doctor", "actions", "version",
+                     "demo"):
             self.assertIn(name, text)
         self.assertEqual(sorted(cli._COMMANDS), sorted(
-            ["actions", "doctor", "order", "pause", "resume", "start", "status", "step", "submit", "version"]
+            ["actions", "demo", "doctor", "order", "pause", "resume", "start", "status", "step", "submit", "version"]
         ))
 
     def test_the_launcher_answers_in_utf8_from_another_directory(self) -> None:

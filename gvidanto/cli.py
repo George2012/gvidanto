@@ -12,6 +12,7 @@ refused. What the user wrote reaches them in files, never as an argument.
 from __future__ import annotations
 
 import argparse
+import io
 import json
 import os
 import sys
@@ -137,8 +138,18 @@ def build_parser() -> argparse.ArgumentParser:
     cmd.add_argument(
         "--result-file", metavar="FILE", required=True, help='a JSON file inside the project: {"quote": "..."}'
     )
-    # A later subcommand (such as ``demo``) adds its parser here and its
-    # function to ``_COMMANDS`` below.
+
+    cmd = commands.add_parser(
+        "demo",
+        help="run one phase offline with scripted roles",
+        description="Build a fictional project in a sandbox and carry one phase from a request to the merge "
+        "gate: a review finds a defect, the fix arrives in the same simulated pull request with a regression "
+        "test, and a second review run checks the new commit. The roles are scripted: no agent is started, "
+        "no GitHub request is made and nothing leaves this machine.",
+    )
+    cmd.add_argument("--keep", metavar="DIR", help="build the sandbox in this new or empty directory and keep it")
+    cmd.add_argument("--answers", choices=("A", "B"), default="A", help="which fictional owner answers (default: A)")
+    cmd.add_argument("--json", action="store_true", help="print JSON instead of text")
     return parser
 
 
@@ -312,6 +323,17 @@ def _cmd_run(call: Callable[[argparse.Namespace, Path], Any]) -> Callable[[argpa
     return command
 
 
+def _cmd_demo(args: argparse.Namespace) -> int:
+    # Imported here: the demo pulls in the whole engine, which no other command of this table needs at import.
+    from gvidanto import demo
+
+    if not args.json:
+        return EXIT_OK if demo.run(args.keep, answers=args.answers).ok else EXIT_BLOCKED
+    result = demo.run(args.keep, answers=args.answers, out=io.StringIO())
+    _write(_dump(result.to_dict()))
+    return EXIT_OK if result.ok else EXIT_BLOCKED
+
+
 def _cmd_version(args: argparse.Namespace) -> int:
     _write(f"gvidanto {__version__}")
     return EXIT_OK
@@ -328,6 +350,7 @@ _COMMANDS: dict[str, Callable[[argparse.Namespace], int]] = {
     "pause": _cmd_run(_run_pause),
     "resume": _cmd_run(_run_resume),
     "order": _cmd_run(_run_order),
+    "demo": _cmd_demo,
 }
 
 

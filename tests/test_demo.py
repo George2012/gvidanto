@@ -1,0 +1,551 @@
+"""Tests of the offline demo and of the scripted roles (P1-AC9, P1-AC4).
+
+The demo is run twice for the whole module, once for each fictional owner,
+in directories whose names hold a space and non-ASCII letters. Every test
+reads what these two runs left behind: the Git history of the sandbox, the
+simulated pull requests and the stored state.
+"""
+
+from __future__ import annotations
+
+import copy
+import io
+import itertools
+import json
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from typing import Any, Sequence
+
+import _support  # noqa: F401
+from _support import FakeClock, real_git, run_launcher
+
+from gvidanto import demo, proc, review, scripted, workspace
+from gvidanto.errors import NotPermitted, ProjectError, UsageError
+
+SEQUENCE = ["SURVEY", "ASK_OWNER", "PLAN", "SHOW_PLAN", "IMPLEMENT", "REVIEW", "IMPLEMENT", "REVIEW", "ESCALATE"]
+BRANCH = "gvidanto/demo/p1"
+REGRESSION = {"A": "test_empty_result_keeps_header", "B": "test_empty_result_gives_message"}
+HEAD = "c" * 40
+
+#: answer set -> (result, transcript, sandbox directory)
+RUNS: dict[str, tuple[demo.DemoResult, str, Path]] = {}
+
+
+def setUpModule() -> None:
+    top = Path(tempfile.mkdtemp(prefix="gvidanto демо é ")).resolve()
+    unittest.addModuleCleanup(workspace.remove_tree, top)
+    for answers in ("A", "B"):
+        out = io.StringIO()
+        counter = itertools.count(1)
+
+        def ids(counter: Any = counter) -> str:
+            return f"review-{next(counter):04d}"
+
+        box = top / f"box {answers}"
+        result = demo.run(box, answers=answers, out=out, clock=FakeClock(), ids=ids)
+        RUNS[answers] = (result, out.getvalue(), box)
+
+
+def write(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "w", encoding="utf-8", newline="\n") as handle:
+        handle.write(text)
+
+
+def criteria_for(answers: str) -> list[dict[str, Any]]:
+    """The criteria of the first phase as the scripted Planner writes them for one owner."""
+    given = [{"id": name, "choice": choice} for name, (choice, _) in scripted.ANSWER_SETS[answers].items()]
+    return scripted.plan({"answers": given})["phases"][0]["criteria"]
+
+
+class DemoCase(unittest.TestCase):
+    answers = "A"
+
+    def setUp(self) -> None:
+        self.result, self.transcript, self.box = RUNS[self.answers]
+        self.project = self.box / "project"
+        self.origin = self.box / "origin.git"
+        self.first, self.second = self.result.reviews
+
+    def git(self, *args: str) -> str:
+        return real_git(self.project, *args)
+
+    def origin_git(self, *args: str) -> str:
+        return real_git(self.box, f"--git-dir={self.origin}", *args)
+
+    def show(self, sha: str, path: str) -> str:
+        return self.git("show", f"{sha}:{path}")
+
+
+class SequenceTest(DemoCase):
+    """One phase from the request to the merge gate (P1-AC9)."""
+
+    def test_the_run_goes_from_the_request_to_the_merge_gate(self) -> None:
+        for answers in ("A", "B"):
+            result = RUNS[answers][0]
+            self.assertEqual(result.problems, [])
+            self.assertTrue(result.ok)
+            self.assertEqual([item["action"] for item in result.actions], SEQUENCE)
+            self.assertEqual([item["n"] for item in result.actions], list(range(1, 10)))
+            last = result.actions[-1]
+            self.assertEqual((last["actor"], last["phase_id"]), ("owner", "P1"))
+            self.assertEqual(last["reason"], "the merge gate is not part of this version")
+            revisions = [item["revision"] for item in result.actions]
+            self.assertEqual(revisions, sorted(revisions))
+            self.assertEqual(result.state["execution"]["phases"]["P1"]["stage"], "MERGE_CHECK")
+
+    def test_the_second_review_is_another_run_on_another_commit_of_the_same_pull_request(self) -> None:
+        self.assertEqual((self.first["round"], self.second["round"]), (1, 2))
+        self.assertEqual((self.first["review_run"], self.second["review_run"]), ("review-0001", "review-0002"))
+        self.assertEqual((self.first["verdict"], self.second["verdict"]), ("CHANGES_REQUESTED", "PASS"))
+        self.assertEqual((self.first["findings"], self.second["findings"]), (["R1"], []))
+        self.assertNotEqual(self.first["head_sha"], self.second["head_sha"])
+        self.assertEqual((self.first["pr"], self.second["pr"]), (1, 1))
+        self.assertEqual(self.first["base_sha"], self.second["base_sha"])
+        # The history agrees: two commits on the phase branch, the second on top of the first.
+        self.assertEqual(self.git("rev-parse", f"{BRANCH}~1").strip(), self.first["head_sha"])
+        self.assertEqual(self.git("rev-parse", BRANCH).strip(), self.second["head_sha"])
+        self.assertEqual(self.git("rev-parse", f"{BRANCH}~2").strip(), self.first["base_sha"])
+        # One pull request, read from the file of the simulator itself.
+        stored = json.loads((self.project / ".gvidanto" / "sim" / "pulls.json").read_text(encoding="utf-8"))
+        self.assertEqual(
+            [(item["number"], item["head_ref"], item["base_ref"], item["state"]) for item in stored["pulls"]],
+            [(1, BRANCH, "main", "open")],
+        )
+        self.assertEqual(self.result.pulls, stored["pulls"])
+        # Both reports are stored under the commit they are about.
+        directory = self.project / ".gvidanto" / "projects" / demo.PROJECT_ID / "reviews" / "P1"
+        for review_made, number in ((self.first, 1), (self.second, 2)):
+            report = json.loads((directory / review_made["head_sha"] / f"{number}.json").read_text(encoding="utf-8"))
+            self.assertEqual((report["head_sha"], report["verdict"]), (review_made["head_sha"], review_made["verdict"]))
+
+    def test_the_fix_commit_adds_the_regression_test(self) -> None:
+        for answers in ("A", "B"):
+            result, _, box = RUNS[answers]
+            first, second = result.reviews
+            name = REGRESSION[answers]
+            self.assertEqual(result.regression_test, f"tests/test_export.py::{name}")
+            changed = real_git(box / "project", "diff", "--name-only", first["head_sha"], second["head_sha"])
+            self.assertEqual(sorted(changed.split()), ["reports/export.py", "tests/test_export.py"])
+            before = real_git(box / "project", "show", f"{first['head_sha']}:tests/test_export.py")
+            after = real_git(box / "project", "show", f"{second['head_sha']}:tests/test_export.py")
+            self.assertNotIn(name, before)
+            self.assertIn(f"    def {name}(self):", after)
+
+    def run_test(self, directory: Path, name: str) -> proc.Completed:
+        return proc.run(
+            [sys.executable, "-m", "unittest", "discover", "-s", "tests", "-k", name],
+            cwd=str(directory),
+            env=proc.base_env({"PYTHONDONTWRITEBYTECODE": "1"}),
+        )
+
+    def test_the_regression_test_fails_before_the_fix_and_passes_after_it(self) -> None:
+        for answers in ("A", "B"):
+            result, _, box = RUNS[answers]
+            first, second = result.reviews
+            name = REGRESSION[answers]
+            for label, code_from, passes in (("before", first, False), ("after", second, True)):
+                with self.subTest(answers=answers, code=label):
+                    with tempfile.TemporaryDirectory(prefix="gvidanto regression ") as tmp:
+                        work = Path(tmp)
+                        project = box / "project"
+                        write(work / "reports" / "__init__.py", "")
+                        # The test of the fix commit, against the export of one of the two commits.
+                        write(
+                            work / "reports" / "export.py",
+                            real_git(project, "show", f"{code_from['head_sha']}:reports/export.py"),
+                        )
+                        write(
+                            work / "tests" / "test_export.py",
+                            real_git(project, "show", f"{second['head_sha']}:tests/test_export.py"),
+                        )
+                        done = self.run_test(work, name)
+                    self.assertIn("Ran 1 test", done.stderr)
+                    self.assertEqual(done.returncode == 0, passes, done.stderr)
+                    self.assertIn("OK" if passes else "FAILED (", done.stderr)
+
+    def test_the_checks_ran_on_both_commits(self) -> None:
+        record = self.result.state["execution"]["phases"]["P1"]
+        directory = self.project / ".gvidanto" / "projects" / demo.PROJECT_ID
+        seen = []
+        for item in record["verifications"]:
+            stored = json.loads((directory / item["file"]).read_text(encoding="utf-8"))
+            seen.append((item["sha"], item["status"], stored["checks"][0]["counts"]["passed"]))
+        # One test of the screen, three of the export, and the regression test in the second commit.
+        self.assertEqual(seen, [(self.first["head_sha"], "PASS", 4), (self.second["head_sha"], "PASS", 5)])
+
+    def test_the_target_branch_and_the_users_files_are_left_alone(self) -> None:
+        base = self.first["base_sha"]
+        self.assertEqual(self.origin_git("rev-parse", "refs/heads/main").strip(), base)
+        self.assertEqual(self.git("rev-parse", "refs/heads/main").strip(), base)
+        self.assertEqual(self.origin_git("rev-parse", f"refs/heads/{BRANCH}").strip(), self.second["head_sha"])
+        self.assertEqual(
+            sorted(self.origin_git("for-each-ref", "--format=%(refname)", "refs/heads").split()),
+            [f"refs/heads/{BRANCH}", "refs/heads/main"],
+        )
+        # The work was done in the phase work tree: the project directory still shows the first commit.
+        self.assertFalse((self.project / "reports" / "export.py").exists())
+        self.assertEqual(self.git("status", "--porcelain").strip(), "")
+        self.assertEqual(self.git("rev-parse", "--abbrev-ref", "HEAD").strip(), "main")
+        self.assertEqual(self.git("log", "-1", "--format=%an <%ae>", BRANCH).strip(), "Demo Author <demo@example.invalid>")
+
+    def test_the_documents_of_the_run_are_written(self) -> None:
+        directory = self.project / ".gvidanto" / "projects" / demo.PROJECT_ID
+        plan = (directory / "PLAN.md").read_text(encoding="utf-8")
+        decisions = (directory / "DECISIONS.md").read_text(encoding="utf-8")
+        status = (directory / "STATUS.md").read_text(encoding="utf-8")
+        for criterion in self.result.criteria:
+            self.assertIn(criterion["text"], plan)
+        self.assertIn("Keep the headers when the result is empty.", decisions)
+        self.assertIn("the merge gate is not part of this version", status)
+
+    def test_the_transcript_names_the_roles_as_scripted(self) -> None:
+        lines = self.transcript.splitlines()
+        self.assertEqual(lines[0], "Offline demo with scripted roles, answer set A. Nothing leaves this machine.")
+        for number, name in enumerate(SEQUENCE, start=1):
+            self.assertTrue(lines[number].startswith(f"{number:>2}. {name} "), lines[number])
+        self.assertIn("Summary (scripted roles: no agent was started, nothing left this machine)", lines)
+        self.assertIn(f"  review round 1:   CHANGES_REQUESTED on {self.first['head_sha'][:12]} by run review-0001, findings: R1", lines)
+        self.assertIn(f"  review round 2:   PASS on {self.second['head_sha'][:12]} by run review-0002", lines)
+        self.assertEqual(lines[-1], "Result: OK")
+        summary = self.result.to_dict()
+        self.assertEqual((summary["ok"], summary["scripted"], summary["roles"]), (True, True, "scripted"))
+        self.assertEqual(summary["stopped_at"]["action"], "ESCALATE")
+        self.assertGreater(summary["commands"], 20)
+        json.dumps(summary)
+
+
+class ClaimsTest(DemoCase):
+    """The demo reports a failure when a run does not show what it claims."""
+
+    def doctored(self, **changes: Any) -> list[str]:
+        result = copy.deepcopy(self.result)
+        result.problems = []
+        for name, change in changes.items():
+            change(getattr(result, name))
+        demo.check_claims(result, self.project)
+        return result.problems
+
+    def test_the_real_run_has_no_problem(self) -> None:
+        self.assertEqual(self.doctored(), [])
+
+    def test_every_broken_claim_is_named(self) -> None:
+        same_run = self.doctored(reviews=lambda reviews: reviews[1].update(review_run=reviews[0]["review_run"]))
+        self.assertEqual(same_run, ["both reviews came from the same review run"])
+        swapped = self.doctored(reviews=lambda reviews: reviews[1].update(verdict="CHANGES_REQUESTED"))
+        self.assertEqual(swapped, ["expected a finding and then a pass, saw CHANGES_REQUESTED and CHANGES_REQUESTED"])
+        other_pull = self.doctored(reviews=lambda reviews: reviews[1].update(pr=2))
+        self.assertEqual(other_pull, ["the fix did not stay in the one pull request of the phase"])
+        two_pulls = self.doctored(pulls=lambda pulls: pulls.append(dict(pulls[0], number=2)))
+        self.assertEqual(two_pulls, ["the fix did not stay in the one pull request of the phase"])
+        one_review = self.doctored(reviews=lambda reviews: reviews.pop())
+        self.assertEqual(one_review, ["expected two reviews, saw 2 review actions and 1 reports"])
+        not_at_gate = self.doctored(actions=lambda actions: actions[-1].update(action="REVIEW"))
+        self.assertEqual(not_at_gate, ["expected two reviews, saw 3 review actions and 2 reports"])
+        unchecked = self.doctored(
+            state=lambda state: state["execution"]["phases"]["P1"]["verifications"][1].update(status="FAIL")
+        )
+        self.assertEqual(
+            unchecked, [f"the checks did not pass on the reviewed commit {self.second['head_sha'][:12]}"]
+        )
+
+    def test_a_second_review_of_the_same_commit_shows_no_fix(self) -> None:
+        def same_commit(reviews: list[dict[str, Any]]) -> None:
+            reviews[1].update(head_sha=reviews[0]["head_sha"], snapshot_dir=reviews[0]["snapshot_dir"])
+
+        problems = self.doctored(reviews=same_commit)
+        self.assertEqual(
+            problems,
+            [
+                "the second review did not get a new commit",
+                "the fix commit did not add the regression test test_empty_result_keeps_header",
+            ],
+        )
+
+    def test_a_run_that_stops_elsewhere_is_a_problem(self) -> None:
+        def stops_early(actions: list[dict[str, Any]]) -> None:
+            actions.append(dict(actions[-1], action="IMPLEMENT"))
+
+        self.assertEqual(self.doctored(actions=stops_early), ["the run did not stop at the merge gate but at IMPLEMENT"])
+
+
+class AnswersTest(unittest.TestCase):
+    """Two owners, two plans (P1-AC4)."""
+
+    def test_two_owners_get_different_criteria(self) -> None:
+        a, b = RUNS["A"][0], RUNS["B"][0]
+        texts_a = {item["id"]: item["text"] for item in a.criteria}
+        texts_b = {item["id"]: item["text"] for item in b.criteria}
+        self.assertEqual(sorted(texts_a), ["P1-AC1", "P1-AC2", "P1-AC3", "P1-AC4"])
+        self.assertEqual(sorted(texts_b), sorted(texts_a))
+        differing = sorted(name for name in texts_a if texts_a[name] != texts_b[name])
+        self.assertEqual(differing, ["P1-AC1", "P1-AC2", "P1-AC4"])
+        self.assertEqual(texts_a["P1-AC4"], "An empty result gives a file that holds only the header row.")
+        self.assertEqual(texts_b["P1-AC4"], "An empty result gives no file: the export answers 'No data to export'.")
+        # The later phase follows the answers too, and so does the stored plan.
+        later_a = [item["text"] for item in a.state["plan"]["phases"][1]["criteria"]]
+        later_b = [item["text"] for item in b.state["plan"]["phases"][1]["criteria"]]
+        self.assertNotEqual(later_a, later_b)
+        self.assertEqual([phase["id"] for phase in a.state["plan"]["phases"]], ["P1", "P2"])
+        stored = {item["id"]: item["text"] for item in a.state["plan"]["phases"][0]["criteria"]}
+        self.assertEqual(stored, texts_a)
+
+    def test_the_answers_are_recorded_with_the_owners_words(self) -> None:
+        for answers in ("A", "B"):
+            state = RUNS[answers][0].state
+            product = {item["id"]: item for item in state["questions"] if item["kind"] == "product"}
+            for name, (choice, words) in scripted.ANSWER_SETS[answers].items():
+                self.assertEqual((product[name]["answer"]["choice"], product[name]["answer"]["quote"]), (choice, words))
+                self.assertEqual(product[name]["status"], "resolved")
+            rights = sorted(item["permission"] for item in state["questions"] if item["kind"] == "permission")
+            self.assertEqual(rights, ["pull_request", "push", "run_checks"])
+
+    def test_an_unknown_owner_is_refused_before_anything_is_built(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="gvidanto demo ") as tmp:
+            target = Path(tmp) / "box"
+            with self.assertRaises(UsageError):
+                demo.run(target, answers="C", out=io.StringIO())
+            self.assertFalse(target.exists())
+
+    def test_a_directory_that_is_in_use_is_refused(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="gvidanto demo ") as tmp:
+            write(Path(tmp) / "kept.txt", "something of the user\n")
+            with self.assertRaises(ProjectError):
+                demo.run(tmp, out=io.StringIO())
+            self.assertEqual(sorted(os.listdir(tmp)), ["kept.txt"])
+
+
+class Recorder:
+    """An inner runner that only records what reaches it."""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[list[str], dict[str, Any]]] = []
+
+    def __call__(self, argv: Sequence[str], **options: Any) -> proc.Completed:
+        self.calls.append((list(argv), options))
+        return proc.Completed(tuple(argv), 0, "", "")
+
+
+class LocalOnlyTest(unittest.TestCase):
+    """Nothing of the demo can leave the machine."""
+
+    def test_the_github_cli_and_remote_addresses_never_run(self) -> None:
+        inner = Recorder()
+        guard = demo.LocalOnly(inner)
+        refused = [
+            ["gh", "api", "user"],
+            ["gh.exe", "auth", "status"],
+            [os.path.join("somewhere", "GH.EXE"), "api", "user"],
+            ["git", "fetch", "https://example.invalid/example/reports.git"],
+            ["git", "clone", "http://example.invalid/example/reports.git", "copy"],
+            ["git", "push", "ssh://example.invalid/example/reports.git", "main"],
+            ["git", "remote", "add", "origin", "git@example.invalid:example/reports.git"],
+            ["git", "-c", "url.https://example.invalid/.insteadOf=x", "status"],
+        ]
+        for argv in refused:
+            with self.subTest(argv=argv):
+                with self.assertRaises(NotPermitted):
+                    guard(argv)
+        self.assertEqual((inner.calls, guard.calls), ([], 0))
+
+    def test_a_local_command_runs_without_the_users_git_configuration(self) -> None:
+        inner = Recorder()
+        guard = demo.LocalOnly(inner)
+        guard(["git", "status"], cwd="here")
+        own = {"ONLY": "this"}
+        guard(["git", "status"], env=own)
+        self.assertEqual(guard.calls, 2)
+        (first_argv, first), (_, second) = inner.calls
+        self.assertEqual(first_argv, ["git", "status"])
+        self.assertEqual(first["cwd"], "here")
+        self.assertEqual(first["env"]["GIT_CONFIG_GLOBAL"], os.devnull)
+        self.assertEqual(first["env"]["GIT_CONFIG_NOSYSTEM"], "1")
+        self.assertEqual(first["env"]["GIT_TERMINAL_PROMPT"], "0")
+        # An environment the module made itself (the one of a check) is passed on as it is.
+        self.assertIs(second["env"], own)
+
+
+class SnapshotCase(unittest.TestCase):
+    def snapshot(self, answers: str, *, fixed: bool, tests_fixed: bool | None = None, checks: Any = "PASS") -> dict[str, Any]:
+        """A snapshot as the engine lays it out, written by hand."""
+        tmp = tempfile.TemporaryDirectory(prefix="gvidanto snapshot é ")
+        self.addCleanup(tmp.cleanup)
+        top = Path(tmp.name)
+        chosen = {name: choice for name, (choice, _) in scripted.ANSWER_SETS[answers].items()}
+        write(top / "tree" / "reports" / "export.py", scripted.export_source(chosen, fixed=fixed))
+        write(
+            top / "tree" / "tests" / "test_export.py",
+            scripted.test_source(chosen, fixed=fixed if tests_fixed is None else tests_fixed),
+        )
+        if checks is not None:
+            content = checks if isinstance(checks, dict) else {"status": checks, "sha": HEAD}
+            write(top / "checks.json", json.dumps(content))
+        return {
+            "snapshot_dir": str(top),
+            "pr": 7,
+            "base_sha": "b" * 40,
+            "head_sha": HEAD,
+            "round": 1,
+            "review_run": "run-1",
+        }
+
+    def review(self, answers: str, inputs: dict[str, Any]) -> dict[str, Any]:
+        criteria = criteria_for(answers)
+        report = scripted.Reviewer(inputs["review_run"]).review(inputs, criteria)
+        # Whatever the stand-in says must be a report the module accepts for exactly this request.
+        review.validate_report(
+            report,
+            phase_id="P1",
+            pr=inputs["pr"],
+            base_sha=inputs["base_sha"],
+            head_sha=inputs["head_sha"],
+            round=inputs["round"],
+            criteria=criteria,
+        )
+        return report
+
+
+class ScriptedReviewerTest(SnapshotCase):
+    """The verdict follows the files of the snapshot, not the number of the round."""
+
+    def test_the_planted_defect_is_found_where_it_is(self) -> None:
+        for answers in ("A", "B"):
+            with self.subTest(answers=answers):
+                inputs = self.snapshot(answers, fixed=False)
+                report = self.review(answers, inputs)
+                self.assertEqual(report["verdict"], "CHANGES_REQUESTED")
+                source = (Path(inputs["snapshot_dir"]) / "tree" / "reports" / "export.py").read_text(encoding="utf-8")
+                line = source.splitlines().index('        return ""') + 1
+                (finding,) = report["findings"]
+                self.assertEqual(
+                    (finding["id"], finding["severity"], finding["blocking"], finding["path"], finding["line"]),
+                    ("R1", "major", True, "reports/export.py", line),
+                )
+                self.assertIn(REGRESSION[answers], finding["expected"])
+                results = {item["id"]: item["result"] for item in report["criteria"]}
+                self.assertEqual(
+                    results, {"P1-AC1": "PASS", "P1-AC2": "PASS", "P1-AC3": "PASS", "P1-AC4": "FAIL"}
+                )
+
+    def test_the_same_files_get_the_same_verdict_in_any_round(self) -> None:
+        for round_number in (1, 2, 5):
+            broken = self.snapshot("A", fixed=False)
+            broken["round"] = round_number
+            self.assertEqual(self.review("A", broken)["verdict"], "CHANGES_REQUESTED")
+            fixed = self.snapshot("A", fixed=True)
+            fixed["round"] = round_number
+            report = self.review("A", fixed)
+            self.assertEqual((report["verdict"], report["findings"], report["unverified"]), ("PASS", [], []))
+            self.assertEqual({item["result"] for item in report["criteria"]}, {"PASS"})
+
+    def test_a_fix_without_its_test_is_not_enough(self) -> None:
+        report = self.review("A", self.snapshot("A", fixed=True, tests_fixed=False))
+        self.assertEqual(report["verdict"], "CHANGES_REQUESTED")
+        (finding,) = report["findings"]
+        self.assertEqual((finding["path"], finding["line"]), ("tests/test_export.py", 1))
+        self.assertIn("test_empty_result_keeps_header", finding["reproduce"])
+
+    def test_a_test_without_the_fix_is_not_enough(self) -> None:
+        report = self.review("A", self.snapshot("A", fixed=False, tests_fixed=True))
+        self.assertEqual(report["verdict"], "CHANGES_REQUESTED")
+        self.assertEqual(report["findings"][0]["path"], "reports/export.py")
+
+    def test_a_plan_for_the_other_owner_is_reviewed_against_its_own_criteria(self) -> None:
+        # The files of owner A do not meet what owner B asked for.
+        inputs = self.snapshot("A", fixed=True)
+        report = scripted.Reviewer("run-1").review(inputs, criteria_for("B"))
+        self.assertEqual(report["verdict"], "CHANGES_REQUESTED")
+        failed = sorted(item["id"] for item in report["criteria"] if item["result"] == "FAIL")
+        self.assertEqual(failed, ["P1-AC1", "P1-AC2", "P1-AC4"])
+        self.assertEqual([item["id"] for item in report["findings"]], ["R1", "R2", "R3"])
+
+    def test_without_passing_checks_of_this_commit_nothing_is_approved(self) -> None:
+        for checks in ("FAIL", "ABSENT", None, {"status": "PASS", "sha": "d" * 40}, {"status": "PASS"}, "not json"):
+            with self.subTest(checks=checks):
+                inputs = self.snapshot("A", fixed=True, checks=None if checks == "not json" else checks)
+                if checks == "not json":
+                    write(Path(inputs["snapshot_dir"]) / "checks.json", "{ not json")
+                report = self.review("A", inputs)
+                self.assertEqual(report["verdict"], "BLOCKED")
+                self.assertEqual({item["result"] for item in report["criteria"]}, {"UNVERIFIED"})
+                self.assertEqual(report["findings"], [])
+                self.assertEqual(len(report["unverified"]), 1)
+
+
+class ScriptedRolesTest(unittest.TestCase):
+    def test_the_owner_answers_what_is_asked_and_grants_in_words(self) -> None:
+        questions = [
+            {"id": "Q4", "kind": "product"},
+            {"id": "G-push", "kind": "permission", "permission": "push"},
+        ]
+        self.assertEqual(
+            scripted.owner_answers(questions, "B"),
+            {
+                "answers": [
+                    {"id": "Q4", "choice": "message", "quote": "Show a message, do not make a file."},
+                    {"id": "G-push", "choice": "grant", "quote": "Yes, push is allowed in this sandbox."},
+                ]
+            },
+        )
+        with self.assertRaises(UsageError):
+            scripted.owner_answers([{"id": "Q9", "kind": "product"}], "A")
+        with self.assertRaises(UsageError):
+            scripted.owner_answers(questions, "C")
+
+    def test_the_planner_refuses_an_answer_it_has_no_plan_for(self) -> None:
+        given = [{"id": name, "choice": choice} for name, (choice, _) in scripted.ANSWER_SETS["A"].items()]
+        self.assertEqual([phase["id"] for phase in scripted.plan({"answers": given})["phases"]], ["P1", "P2"])
+        for wrong in ({"id": "Q3", "choice": "xlsx"}, {"id": "Q3", "text": "PDF"}, {"id": "Q3", "delegated": True}):
+            other = [item for item in given if item["id"] != "Q3"] + [wrong]
+            with self.assertRaises(UsageError) as caught:
+                scripted.plan({"answers": other})
+            self.assertIn("Q3", caught.exception.message)
+        with self.assertRaises(UsageError):
+            scripted.plan({"answers": given[:3]})
+
+    def test_the_first_pass_differs_from_the_fix_only_in_the_empty_result(self) -> None:
+        for answers, mark in (("A", ""), ("B", "    if not rows:\n        raise NoData(NO_DATA)\n")):
+            chosen = {name: choice for name, (choice, _) in scripted.ANSWER_SETS[answers].items()}
+            first = scripted.export_source(chosen, fixed=False)
+            fixed = scripted.export_source(chosen, fixed=True)
+            self.assertEqual(first.replace('    if not rows:\n        return ""\n', mark), fixed)
+            self.assertNotEqual(first, fixed)
+            names_first = [line for line in scripted.test_source(chosen, fixed=False).splitlines() if "def test" in line]
+            names_fixed = [line for line in scripted.test_source(chosen, fixed=True).splitlines() if "def test" in line]
+            self.assertEqual(len(names_first), 3)
+            self.assertEqual(names_fixed, names_first + [f"    def {REGRESSION[answers]}(self):"])
+
+    def test_the_roles_refuse_a_phase_they_have_no_script_for(self) -> None:
+        with self.assertRaises(UsageError):
+            scripted.choices_of([{"id": "P2-AC1", "text": "The download refuses a user without access."}])
+
+
+class CommandTest(unittest.TestCase):
+    """``gvidanto demo`` in a child process, as a user starts it."""
+
+    def test_one_command_runs_the_demo_and_removes_its_sandbox(self) -> None:
+        done = run_launcher("demo", "--json")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        summary = json.loads(done.stdout.decode("utf-8"))
+        self.assertEqual((summary["ok"], summary["scripted"], summary["answers"], summary["kept"]), (True, True, "A", False))
+        self.assertEqual([item["action"] for item in summary["actions"]], SEQUENCE)
+        self.assertEqual([item["verdict"] for item in summary["reviews"]], ["CHANGES_REQUESTED", "PASS"])
+        self.assertEqual(summary["problems"], [])
+        self.assertFalse(os.path.exists(summary["sandbox"]))
+
+    def test_wrong_usage_and_a_directory_in_use(self) -> None:
+        self.assertEqual(run_launcher("demo", "--answers", "C").returncode, 2)
+        self.assertEqual(run_launcher("demo", "--unknown").returncode, 2)
+        with tempfile.TemporaryDirectory(prefix="gvidanto demo ") as tmp:
+            write(Path(tmp) / "kept.txt", "something of the user\n")
+            done = run_launcher("demo", "--keep", tmp)
+            self.assertEqual(done.returncode, 1)
+            self.assertIn("new or empty directory", done.stderr.decode("utf-8"))
+            self.assertEqual(sorted(os.listdir(tmp)), ["kept.txt"])
+
+
+if __name__ == "__main__":
+    unittest.main()

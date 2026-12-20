@@ -19,6 +19,21 @@ check. You do not relay messages between agents.
   repository. It sends only `GET` requests, runs only read-only Git commands
   and reports each capability as `PASS`, `FAIL`, `NOT_RUN` or `UNSUPPORTED`.
   A right that was not exercised is reported as unverified, never as granted.
+- `/gvidanto:start`, `/gvidanto:resume`, `/gvidanto:status`, `/gvidanto:pause`
+  — one phase, from a request to a reviewed pull request. The Manager asks
+  everything it can foresee in one round, keeps a plan with verifiable
+  criteria, has the phase implemented in a separate work tree, runs the agreed
+  checks on the exact commit in a clean checkout, and gets an independent
+  review for every new commit. Fixes go into the same pull request. A run can
+  be paused, and a new session continues it from the stored state.
+- `gvidanto demo` — the same cycle offline, with scripted stand-ins for the
+  roles, in a sandbox that is built for the purpose.
+
+What this version does **not** do yet: it writes nothing to GitHub. Pull
+requests exist only in a simulator (`--simulate`), a run without it stops
+once its plan is shown, before the first phase starts, and every run ends at
+the merge gate. The
+GitHub adapter arrives with phase P2, the merge with P3.
 
 ## Requirements
 
@@ -49,6 +64,24 @@ python "<path to the clone>/scripts/gvidanto.py" doctor --repo "<path to your pr
 python "<path to the clone>/scripts/gvidanto.py" actions
 ```
 
+## Offline demo
+
+```
+python "<path to the clone>/scripts/gvidanto.py" demo
+python "<path to the clone>/scripts/gvidanto.py" demo --answers B --keep "<a new directory>"
+```
+
+The demo builds a fictional project with a local bare repository as its
+remote and carries one phase to the merge gate: a review finds a defect, the
+fix arrives in the same pull request together with a regression test, and a
+second review run checks the new commit. The control module is the real one.
+The roles are scripted: no agent is started, no GitHub request is made, and a
+guard refuses any command that names the GitHub CLI or a remote address. The
+demo therefore shows how the module behaves, not how an agent behaves.
+`--keep` leaves the sandbox with its history, `PLAN.md`, `DECISIONS.md` and
+`STATUS.md` for inspection; `--answers B` lets a second fictional owner
+answer, which changes the criteria.
+
 ## Checks
 
 Run from the repository root:
@@ -56,6 +89,7 @@ Run from the repository root:
 ```
 python -m unittest discover -s tests
 claude plugin validate .
+python scripts/gvidanto.py demo
 ```
 
 ## Documents
