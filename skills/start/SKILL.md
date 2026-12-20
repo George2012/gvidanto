@@ -35,8 +35,11 @@ these fields:
 }
 ```
 
-- `text`: the user's own words, unchanged and untranslated. With `--plan FILE`
-  and no other text, use a short sentence such as "Carry out the plan in FILE".
+- `text`: what the user asks for, in their own words, unchanged and
+  untranslated. The options `--plan FILE`, `--target BRANCH`, `--plan-only`
+  and `--simulate` are not part of the request: leave them out of `text` and
+  set the fields below instead. With `--plan FILE` and no other text, use a
+  short sentence such as "Carry out the plan in FILE".
 - `plan_file`: the path after `--plan`, relative to the project, else `null`.
   Do not open the file yourself and do not guess a path.
 - `target`: the branch after `--target`, else `null` (the default branch).
