@@ -1,0 +1,1069 @@
+"""Diagnostics that change nothing.
+
+``doctor`` reports what the environment can do. It sends only ``GET``
+requests, runs only read-only Git commands, never fetches, and writes no
+file. A right that cannot be proven by reading is reported as unverified
+instead of being assumed.
+
+Statuses:
+
+``PASS``         verified by an actual read or program run
+``FAIL``         verified negative; ``blocking`` says whether work can start
+``NOT_RUN``      not exercised here (for example a write right)
+``UNSUPPORTED``  the environment does not offer it
+"""
+
+from __future__ import annotations
+
+import os
+import sys
+from dataclasses import asdict, dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Callable, Mapping
+
+from gvidanto import __version__, paths, proc
+from gvidanto.errors import (
+    Forbidden,
+    GitError,
+    GitHubError,
+    GvidantoError,
+    NotFound,
+    ProjectError,
+    RateLimited,
+    ToolMissing,
+    ToolTimeout,
+    TransportError,
+    Unauthorized,
+    UsageError,
+)
+from gvidanto.ghapi import DEFAULT_HOST, GhTransport, GitHubReader, RepoRef, redact_url
+from gvidanto.gitio import Git
+
+PASS = "PASS"
+FAIL = "FAIL"
+NOT_RUN = "NOT_RUN"
+UNSUPPORTED = "UNSUPPORTED"
+
+STATUSES = (PASS, FAIL, NOT_RUN, UNSUPPORTED)
+
+MIN_PYTHON = (3, 11)
+INSTRUCTION_FILES = ("CLAUDE.md", "AGENTS.md")
+
+
+@dataclass
+class Capability:
+    """One line of the diagnostic report."""
+
+    id: str
+    area: str
+    title: str
+    status: str
+    detail: str = ""
+    blocking: bool = False
+    unverified: bool = False
+    data: dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
+class Report:
+    """Collected capabilities plus the limits to agree before the first phase."""
+
+    environment: str
+    generated_at: str
+    project: dict[str, Any] | None = None
+    capabilities: list[Capability] = field(default_factory=list)
+    limits: list[dict[str, str]] = field(default_factory=list)
+
+    def add(self, capability: Capability) -> Capability:
+        if capability.status not in STATUSES:
+            raise ValueError(f"unknown status {capability.status!r}")
+        self.capabilities.append(capability)
+        return capability
+
+    def limit(self, limit_id: str, text: str) -> None:
+        self.limits.append({"id": limit_id, "text": text})
+
+    @property
+    def blocking(self) -> list[str]:
+        return [cap.id for cap in self.capabilities if cap.status == FAIL and cap.blocking]
+
+    def summary(self) -> dict[str, int]:
+        counts = {status: 0 for status in STATUSES}
+        for cap in self.capabilities:
+            counts[cap.status] += 1
+        return counts
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "gvidanto": __version__,
+            "environment": self.environment,
+            "generated_at": self.generated_at,
+            "project": self.project,
+            "capabilities": [cap.to_dict() for cap in self.capabilities],
+            "limits": list(self.limits),
+            "summary": self.summary(),
+            "blocking": self.blocking,
+            "mutations": 0,
+        }
+
+
+def _utc_now() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _short(sha: str | None) -> str:
+    return sha[:7] if sha else "unknown"
+
+
+def _first_line(text: str) -> str:
+    for line in text.splitlines():
+        if line.strip():
+            return line.strip()
+    return ""
+
+
+def _github_problem(exc: GitHubError) -> str:
+    """Short, non-sensitive description of a GitHub failure."""
+    if isinstance(exc, RateLimited):
+        wait = f"; retry after {exc.retry_after} s" if exc.retry_after is not None else ""
+        return f"rate limited{wait}"
+    if isinstance(exc, Unauthorized):
+        return "not authenticated (HTTP 401)"
+    if isinstance(exc, Forbidden):
+        return "access denied (HTTP 403)"
+    if isinstance(exc, NotFound):
+        return "not found, or hidden from this account (HTTP 404)"
+    if isinstance(exc, TransportError):
+        return exc.message
+    status = f" (HTTP {exc.status})" if exc.status else ""
+    return f"{exc.message}{status}"
+
+
+class Doctor:
+    """Builds a :class:`Report`. All collaborators can be replaced in tests."""
+
+    def __init__(
+        self,
+        *,
+        runner: proc.Runner = proc.run,
+        env: Mapping[str, str] | None = None,
+        plugin_root: Path | None = None,
+        clock: Callable[[], str] = _utc_now,
+        python_version: tuple[int, int, int] | None = None,
+    ) -> None:
+        self._runner = runner
+        self._env = dict(env) if env is not None else dict(os.environ)
+        self._plugin_root = plugin_root or paths.plugin_root()
+        self._clock = clock
+        self._python = python_version or (sys.version_info[0], sys.version_info[1], sys.version_info[2])
+        self._child_env = proc.base_env()
+
+    # -- public ------------------------------------------------------------
+
+    def run(
+        self,
+        project: str | None = None,
+        *,
+        target: str | None = None,
+        offline: bool = False,
+        allow_self: bool = False,
+        host: str | None = None,
+    ) -> Report:
+        cloud = self._env.get("CLAUDE_CODE_REMOTE", "").strip().lower() == "true"
+        report = Report(environment="cloud" if cloud else "local", generated_at=self._clock())
+        self._check_environment(report, cloud)
+        self._check_plugin(report)
+        git_ok = not any(cap.id == "env.git" and cap.status == FAIL for cap in report.capabilities)
+        gh_ok = not any(cap.id == "env.gh" and cap.status == FAIL for cap in report.capabilities)
+
+        root: str | None = None
+        repo: RepoRef | None = None
+        if git_ok:
+            root, repo = self._check_project(report, project, allow_self, host)
+        else:
+            self._skip(report, "project.repo", "project", "Git work tree", "Git is not available")
+
+        if offline:
+            self._skip(report, "github.offline", "github", "GitHub checks", "offline mode: no request was sent")
+        elif repo is None:
+            self._skip(report, "github.repo", "github", "Repository access", "no GitHub repository was determined")
+        elif not gh_ok:
+            self._skip(report, "github.repo", "github", "Repository access", "GitHub CLI is not available")
+        else:
+            self._check_github(report, repo, root, target, cloud)
+        return report
+
+    # -- helpers -----------------------------------------------------------
+
+    def _skip(self, report: Report, cap_id: str, area: str, title: str, reason: str) -> None:
+        report.add(Capability(cap_id, area, title, NOT_RUN, reason))
+
+    def _tool_version(self, name: str, args: list[str]) -> str:
+        done = self._runner([name, *args], env=self._child_env, timeout=20.0)
+        if not done.ok:
+            raise GitError(f"{name} {' '.join(args)} exited with {done.returncode}")
+        return _first_line(done.stdout) or _first_line(done.stderr)
+
+    # -- environment -------------------------------------------------------
+
+    def _check_environment(self, report: Report, cloud: bool) -> None:
+        kind = "cloud session (CLAUDE_CODE_REMOTE=true)" if cloud else "local session"
+        report.add(Capability("env.kind", "environment", "Session kind", PASS, kind))
+
+        version = ".".join(str(part) for part in self._python)
+        if self._python[:2] >= MIN_PYTHON:
+            report.add(Capability("env.python", "environment", "Python 3.11+", PASS, f"Python {version}"))
+        else:
+            report.add(
+                Capability(
+                    "env.python",
+                    "environment",
+                    "Python 3.11+",
+                    FAIL,
+                    f"Python {version} is too old; 3.11 or newer is required",
+                    blocking=True,
+                )
+            )
+
+        for cap_id, title, name, args, blocking, hint in (
+            ("env.git", "Git", "git", ["--version"], True, "install Git and put it on PATH"),
+            ("env.gh", "GitHub CLI", "gh", ["--version"], True, "install the GitHub CLI (gh) and sign in"),
+        ):
+            try:
+                report.add(Capability(cap_id, "environment", title, PASS, self._tool_version(name, args)))
+            except (ToolMissing, ToolTimeout, GitError) as exc:
+                report.add(
+                    Capability(cap_id, "environment", title, FAIL, f"{exc.message}; {hint}", blocking=blocking)
+                )
+
+        try:
+            detail = self._tool_version("claude", ["--version"])
+            report.add(Capability("env.claude_cli", "environment", "Claude Code CLI", PASS, detail))
+        except (ToolMissing, ToolTimeout, GitError):
+            report.add(
+                Capability(
+                    "env.claude_cli",
+                    "environment",
+                    "Claude Code CLI",
+                    NOT_RUN,
+                    "the claude command is not on PATH here; `claude plugin validate` and "
+                    "`--plugin-dir` checks need a local CLI",
+                )
+            )
+
+        report.add(
+            Capability(
+                "env.subagents",
+                "environment",
+                "Subagents and per-role model settings",
+                NOT_RUN,
+                "the Python module cannot see session tools; the Manager session confirms that the "
+                "agent tool works and reports whether per-role model and effort are honoured",
+                unverified=True,
+            )
+        )
+        report.add(
+            Capability(
+                "env.graphql",
+                "environment",
+                "GraphQL, `gh pr`, `gh issue`",
+                UNSUPPORTED if cloud else NOT_RUN,
+                "rejected by the cloud GitHub proxy; Gvidanto uses REST through `gh api` only"
+                if cloud
+                else "not used: Gvidanto uses REST through `gh api` only, so the same calls work in a cloud session",
+            )
+        )
+
+    # -- plugin ------------------------------------------------------------
+
+    def _check_plugin(self, report: Report) -> None:
+        root = self._plugin_root
+        try:
+            manifest = paths.read_manifest(root)
+        except ProjectError as exc:
+            report.add(Capability("plugin.manifest", "plugin", "Plugin manifest", FAIL, exc.message, blocking=True))
+            return
+        name = manifest.get("name")
+        version = manifest.get("version", "unversioned")
+        report.add(
+            Capability(
+                "plugin.manifest",
+                "plugin",
+                "Plugin manifest",
+                PASS,
+                f"{name} {version} at {root}",
+                data={"name": name, "version": version, "root": str(root)},
+            )
+        )
+        if version != __version__:
+            report.add(
+                Capability(
+                    "plugin.version",
+                    "plugin",
+                    "Manifest and module versions agree",
+                    FAIL,
+                    f"manifest says {version}, module says {__version__}",
+                )
+            )
+        skills = sorted(p.parent.name for p in root.glob("skills/*/SKILL.md"))
+        agents = sorted(p.stem for p in root.glob("agents/*.md"))
+        report.add(
+            Capability(
+                "plugin.components",
+                "plugin",
+                "Skills and agents in the package",
+                PASS if skills else FAIL,
+                f"skills: {', '.join(skills) or 'none'}; agents: {', '.join(agents) or 'none'}",
+                data={"skills": skills, "agents": agents},
+            )
+        )
+        if (root / "bin").is_dir():
+            report.add(
+                Capability(
+                    "plugin.layout",
+                    "plugin",
+                    "Layout accepted by claude.ai",
+                    FAIL,
+                    "a top-level bin/ directory prevents installation through claude.ai, "
+                    "which is the plugin route into cloud sessions",
+                )
+            )
+        else:
+            report.add(
+                Capability(
+                    "plugin.layout",
+                    "plugin",
+                    "Layout accepted by claude.ai",
+                    PASS,
+                    "no top-level bin/ directory; the module is started from scripts/",
+                )
+            )
+
+    # -- project -----------------------------------------------------------
+
+    def _check_project(
+        self, report: Report, project: str | None, allow_self: bool, host: str | None
+    ) -> tuple[str | None, RepoRef | None]:
+        start = project or os.getcwd()
+        if not os.path.isdir(start):
+            report.add(
+                Capability(
+                    "project.repo", "project", "Git work tree", FAIL, f"not a directory: {start}", blocking=True
+                )
+            )
+            return None, None
+        git = Git(start, runner=self._runner, env=self._child_env)
+        try:
+            root = git.toplevel()
+        except (ToolMissing, ToolTimeout) as exc:
+            report.add(Capability("project.repo", "project", "Git work tree", FAIL, exc.message, blocking=True))
+            return None, None
+        if root is None:
+            report.add(
+                Capability(
+                    "project.repo",
+                    "project",
+                    "Git work tree",
+                    NOT_RUN,
+                    f"{start} is not inside a Git work tree; pass --repo with the project path",
+                )
+            )
+            return None, None
+        report.project = {"root": root}
+        report.add(Capability("project.repo", "project", "Git work tree", PASS, root))
+
+        if paths.same_path(root, self._plugin_root):
+            if allow_self:
+                report.add(
+                    Capability(
+                        "project.identity",
+                        "project",
+                        "Project is not the plugin itself",
+                        PASS,
+                        "the target is the plugin's own repository, confirmed with --allow-self",
+                    )
+                )
+            else:
+                report.add(
+                    Capability(
+                        "project.identity",
+                        "project",
+                        "Project is not the plugin itself",
+                        FAIL,
+                        "the target project is the plugin's own directory; this is right only when "
+                        "developing Gvidanto itself (confirm with --allow-self)",
+                    )
+                )
+        else:
+            report.add(
+                Capability(
+                    "project.identity",
+                    "project",
+                    "Project is not the plugin itself",
+                    PASS,
+                    f"project {root}; plugin {self._plugin_root}",
+                )
+            )
+
+        fallback = Path(root) / paths.FALLBACK_MODULE_DIR
+        if fallback.is_dir() and not paths.is_inside(self._plugin_root, fallback):
+            report.add(
+                Capability(
+                    "plugin.copies",
+                    "plugin",
+                    "Only one copy of Gvidanto is active",
+                    FAIL,
+                    f"the project also contains a copy at {fallback}; enable only one of them",
+                    blocking=True,
+                )
+            )
+        else:
+            report.add(
+                Capability(
+                    "plugin.copies",
+                    "plugin",
+                    "Only one copy of Gvidanto is active",
+                    PASS,
+                    "running from the copy inside the project" if fallback.is_dir() else "no second copy in the project",
+                )
+            )
+
+        repo: RepoRef | None = None
+        try:
+            branch = git.current_branch()
+            head = git.head_sha()
+            dirty = git.dirty_paths()
+            url = git.remote_url("origin")
+        except (GvidantoError, OSError) as exc:
+            message = exc.message if isinstance(exc, GvidantoError) else str(exc)
+            report.add(Capability("project.state", "project", "Work tree state", FAIL, message))
+            return root, None
+        report.project.update({"branch": branch, "head": head, "dirty_paths": len(dirty)})
+        state = f"branch {branch or '(detached)'} at {_short(head)}"
+        state += f"; {len(dirty)} uncommitted path(s), left untouched" if dirty else "; clean"
+        report.add(Capability("project.state", "project", "Work tree state", PASS, state))
+
+        if not url:
+            report.add(
+                Capability(
+                    "project.remote",
+                    "project",
+                    "GitHub remote",
+                    FAIL,
+                    "no remote named origin; a GitHub repository is needed for pull requests",
+                    blocking=True,
+                )
+            )
+            return root, None
+        try:
+            repo = RepoRef.parse(url, default_host=host or DEFAULT_HOST)
+        except UsageError:
+            report.add(
+                Capability(
+                    "project.remote",
+                    "project",
+                    "GitHub remote",
+                    FAIL,
+                    f"origin is not a GitHub-style repository URL: {redact_url(url)}",
+                    blocking=True,
+                )
+            )
+            return root, None
+        if host and repo.host != host:
+            report.add(
+                Capability(
+                    "project.remote",
+                    "project",
+                    "GitHub remote",
+                    FAIL,
+                    f"origin points to {repo.host}, expected {host}",
+                    blocking=True,
+                )
+            )
+            return root, None
+        report.project.update({"host": repo.host, "repository": repo.slug})
+        report.add(Capability("project.remote", "project", "GitHub remote", PASS, f"{repo.slug} on {repo.host}"))
+        return root, repo
+
+    # -- GitHub ------------------------------------------------------------
+
+    def _check_github(
+        self, report: Report, repo: RepoRef, root: str | None, target: str | None, cloud: bool
+    ) -> None:
+        reader = GitHubReader(repo, GhTransport(repo.host, runner=self._runner, env=self._child_env, timeout=30.0))
+
+        try:
+            user = reader.get_user()
+            report.add(Capability("github.auth", "github", "Authenticated account", PASS, f"signed in as {user['login']}"))
+        except Unauthorized as exc:
+            report.add(
+                Capability(
+                    "github.auth",
+                    "github",
+                    "Authenticated account",
+                    FAIL,
+                    _github_problem(exc) + "; run `gh auth login --hostname " + repo.host + " --web`",
+                    blocking=True,
+                )
+            )
+            return
+        except GitHubError as exc:
+            report.add(
+                Capability(
+                    "github.auth",
+                    "github",
+                    "Authenticated account",
+                    NOT_RUN,
+                    "the profile request is unavailable (" + _github_problem(exc) + "); "
+                    "this is expected behind the cloud GitHub proxy" + ("" if cloud else " but not locally"),
+                    unverified=True,
+                )
+            )
+
+        try:
+            info = reader.get_repo()
+        except GitHubError as exc:
+            report.add(
+                Capability(
+                    "github.repo", "github", "Repository access", FAIL, _github_problem(exc), blocking=True
+                )
+            )
+            return
+        default_branch = str(info.get("default_branch"))
+        branch = target or default_branch
+        visibility = info.get("visibility") or ("private" if info.get("private") else "public")
+        facts = f"{info.get('full_name')}: {visibility}, default branch {default_branch}"
+        if info.get("fork"):
+            facts += ", fork"
+        if report.project is not None:
+            report.project.update({"visibility": visibility, "default_branch": default_branch, "target_branch": branch})
+        if info.get("archived"):
+            report.add(
+                Capability(
+                    "github.repo",
+                    "github",
+                    "Repository access",
+                    FAIL,
+                    facts + "; the repository is archived and read-only",
+                    blocking=True,
+                )
+            )
+            return
+        report.add(Capability("github.repo", "github", "Repository access", PASS, facts))
+        if visibility == "public":
+            report.limit(
+                "visibility.public",
+                "The repository is public: state, pull requests and comments written by Gvidanto are "
+                "visible to everyone. Confidential material is never copied there.",
+            )
+
+        self._check_target(report, reader, branch)
+        self._check_git_transport(report, root, branch)
+        self._check_pulls(report, reader, branch)
+        self._check_protection(report, reader, branch)
+        self._check_rules(report, reader, branch)
+        self._check_merge_methods(report, info)
+        self._check_workflows(report, reader)
+        self._check_deployment(report, reader, info)
+        self._check_write_rights(report, info)
+        self._check_state_branch(report, reader, branch)
+
+    def _check_target(self, report: Report, reader: GitHubReader, branch: str) -> None:
+        try:
+            data = reader.get_branch(branch)
+        except GitHubError as exc:
+            report.add(
+                Capability(
+                    "github.target",
+                    "github",
+                    "Target branch",
+                    FAIL,
+                    f"{branch}: {_github_problem(exc)}",
+                    blocking=True,
+                )
+            )
+            return
+        sha = data["commit"]["sha"]
+        if report.project is not None:
+            report.project["target_sha"] = sha
+        protected = "protected" if data.get("protected") else "not protected"
+        report.add(
+            Capability(
+                "github.target",
+                "github",
+                "Target branch",
+                PASS,
+                f"{branch} at {_short(sha)}, {protected}",
+                data={"branch": branch, "sha": sha, "protected": bool(data.get("protected"))},
+            )
+        )
+        try:
+            runs = reader.list_check_runs(sha)
+            status = reader.get_combined_status(sha)
+            statuses = status.get("statuses")
+            count = len(statuses) if isinstance(statuses, list) else 0
+            detail = f"{len(runs.items)} check run(s) and {count} commit status(es) visible on {_short(sha)}"
+            if not runs.complete:
+                detail += "; the list is incomplete"
+            report.add(Capability("github.checks", "github", "Check results can be read", PASS, detail))
+        except GitHubError as exc:
+            report.add(
+                Capability(
+                    "github.checks",
+                    "github",
+                    "Check results can be read",
+                    NOT_RUN,
+                    "check results could not be read: " + _github_problem(exc),
+                    unverified=True,
+                )
+            )
+
+    def _check_git_transport(self, report: Report, root: str | None, branch: str) -> None:
+        if root is None:
+            return
+        git = Git(root, runner=self._runner, env=self._child_env, timeout=30.0)
+        try:
+            sha = git.remote_branch_sha(branch)
+        except (GvidantoError, OSError) as exc:
+            message = exc.message if isinstance(exc, GvidantoError) else str(exc)
+            report.add(
+                Capability(
+                    "github.git_read",
+                    "github",
+                    "Git transport can read the remote",
+                    FAIL,
+                    message,
+                    blocking=True,
+                )
+            )
+            return
+        detail = f"{branch} at {_short(sha)} through `git ls-remote`" if sha else f"{branch} was not found on origin"
+        report.add(
+            Capability(
+                "github.git_read", "github", "Git transport can read the remote", PASS if sha else FAIL, detail
+            )
+        )
+
+    def _check_pulls(self, report: Report, reader: GitHubReader, branch: str) -> None:
+        try:
+            pulls = reader.list_pulls(state="open", base=branch)
+        except GitHubError as exc:
+            report.add(
+                Capability("github.pulls", "github", "Open pull requests can be read", FAIL, _github_problem(exc))
+            )
+            return
+        numbers = [item.get("number") for item in pulls.items if isinstance(item, dict)]
+        automerge = [
+            item.get("number") for item in pulls.items if isinstance(item, dict) and item.get("auto_merge")
+        ]
+        detail = f"{len(numbers)} open against {branch}"
+        if not pulls.complete:
+            detail += " (list incomplete)"
+        report.add(
+            Capability(
+                "github.pulls",
+                "github",
+                "Open pull requests can be read",
+                PASS,
+                detail,
+                data={"open": numbers, "auto_merge": automerge},
+            )
+        )
+        if automerge:
+            report.limit(
+                "automation.auto_merge",
+                "Auto-merge is enabled on pull request(s) "
+                + ", ".join(f"#{n}" for n in automerge)
+                + ": another mechanism may merge them. One pull request must have one performer.",
+            )
+
+    def _check_protection(self, report: Report, reader: GitHubReader, branch: str) -> None:
+        try:
+            data = reader.get_branch_protection(branch)
+        except NotFound as exc:
+            if "not protected" in exc.message.lower():
+                report.add(
+                    Capability(
+                        "github.protection",
+                        "github",
+                        "Classic branch protection",
+                        PASS,
+                        f"{branch} has no classic protection rule",
+                        data={"present": False},
+                    )
+                )
+            else:
+                report.add(
+                    Capability(
+                        "github.protection",
+                        "github",
+                        "Classic branch protection",
+                        NOT_RUN,
+                        "protection settings are not visible to this account",
+                        unverified=True,
+                    )
+                )
+            return
+        except GitHubError as exc:
+            report.add(
+                Capability(
+                    "github.protection",
+                    "github",
+                    "Classic branch protection",
+                    NOT_RUN,
+                    "protection settings could not be read: " + _github_problem(exc),
+                    unverified=True,
+                )
+            )
+            return
+        reviews = data.get("required_pull_request_reviews")
+        approvals = 0
+        if isinstance(reviews, dict):
+            count = reviews.get("required_approving_review_count")
+            approvals = count if isinstance(count, int) and not isinstance(count, bool) else 0
+        checks = data.get("required_status_checks")
+        contexts: list[str] = []
+        strict = False
+        if isinstance(checks, dict):
+            raw = checks.get("contexts")
+            contexts = [str(item) for item in raw] if isinstance(raw, list) else []
+            strict = bool(checks.get("strict"))
+
+        def enabled(key: str) -> bool:
+            value = data.get(key)
+            return bool(isinstance(value, dict) and value.get("enabled"))
+
+        summary = {
+            "present": True,
+            "required_approvals": approvals,
+            "required_checks": contexts,
+            "up_to_date_required": strict,
+            "enforce_admins": enabled("enforce_admins"),
+            "conversation_resolution": enabled("required_conversation_resolution"),
+            "linear_history": enabled("required_linear_history"),
+        }
+        parts = [f"{approvals} required approval(s)", f"{len(contexts)} required check(s)"]
+        if strict:
+            parts.append("branch must be up to date")
+        if summary["conversation_resolution"]:
+            parts.append("conversations must be resolved")
+        report.add(
+            Capability(
+                "github.protection",
+                "github",
+                "Classic branch protection",
+                PASS,
+                f"{branch}: " + ", ".join(parts),
+                data=summary,
+            )
+        )
+        if approvals:
+            report.limit(
+                "approval.required",
+                f"{branch} requires {approvals} approving review(s) from another account. Gvidanto never "
+                "approves its own pull request; a merge waits for that approval.",
+            )
+        if contexts:
+            report.limit(
+                "checks.required",
+                f"{branch} requires these checks before a merge: " + ", ".join(contexts) + ".",
+            )
+
+    def _check_rules(self, report: Report, reader: GitHubReader, branch: str) -> None:
+        try:
+            rules = reader.list_branch_rules(branch)
+        except GitHubError as exc:
+            report.add(
+                Capability(
+                    "github.rules",
+                    "github",
+                    "Repository rulesets",
+                    NOT_RUN,
+                    "rules could not be read: " + _github_problem(exc),
+                    unverified=True,
+                )
+            )
+            return
+        types = sorted({str(item.get("type")) for item in rules.items if isinstance(item, dict)})
+        report.add(
+            Capability(
+                "github.rules",
+                "github",
+                "Repository rulesets",
+                PASS,
+                f"{branch}: " + (", ".join(types) if types else "no active rule"),
+                data={"types": types},
+            )
+        )
+        for item in rules.items:
+            if not isinstance(item, dict):
+                continue
+            params = item.get("parameters") if isinstance(item.get("parameters"), dict) else {}
+            if item.get("type") == "pull_request":
+                count = params.get("required_approving_review_count")
+                if isinstance(count, int) and not isinstance(count, bool) and count > 0:
+                    report.limit(
+                        "approval.required.ruleset",
+                        f"A ruleset on {branch} requires {count} approving review(s) from another account.",
+                    )
+            if item.get("type") == "merge_queue":
+                report.limit(
+                    "merge_queue",
+                    f"A merge queue is active on {branch}. Entering the queue is not a completed merge.",
+                )
+
+    def _check_merge_methods(self, report: Report, info: Mapping[str, Any]) -> None:
+        methods = [
+            name
+            for name, key in (
+                ("merge", "allow_merge_commit"),
+                ("squash", "allow_squash_merge"),
+                ("rebase", "allow_rebase_merge"),
+            )
+            if info.get(key) is True
+        ]
+        known = any(key in info for key in ("allow_merge_commit", "allow_squash_merge", "allow_rebase_merge"))
+        if not known:
+            report.add(
+                Capability(
+                    "github.merge_methods",
+                    "github",
+                    "Merge methods",
+                    NOT_RUN,
+                    "the repository settings do not expose merge methods to this account",
+                    unverified=True,
+                )
+            )
+        elif methods:
+            report.add(
+                Capability(
+                    "github.merge_methods",
+                    "github",
+                    "Merge methods",
+                    PASS,
+                    "allowed: " + ", ".join(methods),
+                    data={"methods": methods},
+                )
+            )
+        else:
+            report.add(
+                Capability("github.merge_methods", "github", "Merge methods", FAIL, "no merge method is allowed")
+            )
+
+    def _check_workflows(self, report: Report, reader: GitHubReader) -> None:
+        try:
+            workflows = reader.list_workflows()
+        except GitHubError as exc:
+            report.add(
+                Capability(
+                    "github.workflows",
+                    "github",
+                    "Hosted CI workflows",
+                    NOT_RUN,
+                    "workflows could not be read: " + _github_problem(exc),
+                    unverified=True,
+                )
+            )
+            return
+        active = [
+            str(item.get("path") or item.get("name"))
+            for item in workflows.items
+            if isinstance(item, dict) and item.get("state", "active") == "active"
+        ]
+        if active:
+            report.add(
+                Capability(
+                    "github.workflows",
+                    "github",
+                    "Hosted CI workflows",
+                    PASS,
+                    f"{len(active)} active workflow(s)",
+                    unverified=True,
+                    data={"workflows": active},
+                )
+            )
+            report.limit(
+                "ci.workflows",
+                f"{len(active)} workflow(s) exist. Pushing branches and opening pull requests may start "
+                "runs. Whether they consume paid minutes cannot be determined by reading; agree on this "
+                "before the first phase.",
+            )
+        else:
+            report.add(
+                Capability(
+                    "github.workflows",
+                    "github",
+                    "Hosted CI workflows",
+                    PASS,
+                    "no active workflow: Gvidanto's commits start no hosted build here",
+                    data={"workflows": []},
+                )
+            )
+
+    def _check_deployment(self, report: Report, reader: GitHubReader, info: Mapping[str, Any]) -> None:
+        signals: list[str] = []
+        unknown: list[str] = []
+        if info.get("has_pages"):
+            signals.append("GitHub Pages is enabled")
+        try:
+            if reader.list_deployments(limit=1).items:
+                signals.append("deployment records exist")
+        except GitHubError as exc:
+            unknown.append("deployments: " + _github_problem(exc))
+        try:
+            environments = reader.list_environments()
+            names = [str(item.get("name")) for item in environments.items if isinstance(item, dict)]
+            if names:
+                signals.append("environments: " + ", ".join(names))
+        except GitHubError as exc:
+            unknown.append("environments: " + _github_problem(exc))
+        note = "webhooks and external apps are not visible by reading"
+        if signals:
+            report.add(
+                Capability(
+                    "github.deploy",
+                    "github",
+                    "Automatic deployment signals",
+                    PASS,
+                    "; ".join(signals) + "; " + note,
+                    unverified=True,
+                    data={"signals": signals, "unknown": unknown},
+                )
+            )
+            report.limit(
+                "deploy.possible",
+                "A merge may publish something (" + "; ".join(signals) + "). The exact repository, branch, "
+                "environment, kind of publication and phase coverage must be agreed once before the first phase.",
+            )
+        else:
+            detail = "no deployment signal found; " + note
+            if unknown:
+                detail += " (" + "; ".join(unknown) + ")"
+            report.add(
+                Capability(
+                    "github.deploy",
+                    "github",
+                    "Automatic deployment signals",
+                    PASS,
+                    detail,
+                    unverified=True,
+                    data={"signals": [], "unknown": unknown},
+                )
+            )
+
+    def _check_write_rights(self, report: Report, info: Mapping[str, Any]) -> None:
+        permissions = info.get("permissions")
+        if not isinstance(permissions, dict):
+            report.add(
+                Capability(
+                    "github.write",
+                    "github",
+                    "Rights to push, open and merge pull requests",
+                    NOT_RUN,
+                    "the API does not report permissions for this account; nothing was written to find out",
+                    unverified=True,
+                )
+            )
+            return
+        push = bool(permissions.get("push"))
+        reported = ", ".join(f"{key}={str(bool(permissions.get(key))).lower()}" for key in ("pull", "push", "admin"))
+        if push:
+            report.add(
+                Capability(
+                    "github.write",
+                    "github",
+                    "Rights to push, open and merge pull requests",
+                    NOT_RUN,
+                    f"reported by the API ({reported}); not exercised, because diagnostics never write",
+                    unverified=True,
+                    data={"permissions": {key: bool(value) for key, value in permissions.items()}},
+                )
+            )
+        else:
+            report.add(
+                Capability(
+                    "github.write",
+                    "github",
+                    "Rights to push, open and merge pull requests",
+                    FAIL,
+                    f"the API reports no push right ({reported}); only planning is possible",
+                    data={"permissions": {key: bool(value) for key, value in permissions.items()}},
+                )
+            )
+            report.limit("rights.push", "This account cannot push to the repository: only planning is possible.")
+
+    def _check_state_branch(self, report: Report, reader: GitHubReader, branch: str) -> None:
+        name = paths.state_branch(branch)
+        try:
+            refs = reader.list_matching_refs("heads/" + paths.STATE_BRANCH_PREFIX)
+        except GitHubError as exc:
+            report.add(
+                Capability(
+                    "github.state_branch",
+                    "github",
+                    "Service branch for project memory",
+                    NOT_RUN,
+                    "refs could not be listed: " + _github_problem(exc),
+                    unverified=True,
+                )
+            )
+            return
+        existing = sorted(
+            str(item.get("ref", ""))[len("refs/heads/") :] for item in refs.items if isinstance(item, dict)
+        )
+        if name in existing:
+            detail = f"{name} exists: an earlier run can be resumed"
+        else:
+            detail = f"{name} does not exist yet; it is created only after permission to write state"
+        report.add(
+            Capability(
+                "github.state_branch",
+                "github",
+                "Service branch for project memory",
+                PASS,
+                detail,
+                data={"expected": name, "existing": existing},
+            )
+        )
+
+
+def render_text(report: Report) -> str:
+    """Human-readable report. The wording is English; the Manager translates."""
+    data = report.to_dict()
+    lines = [f"Gvidanto doctor {__version__} · {report.environment} session · {report.generated_at}"]
+    project = report.project or {}
+    if project.get("root"):
+        where = project.get("repository")
+        suffix = f" ({where} → {project.get('target_branch')})" if where and project.get("target_branch") else ""
+        lines.append(f"Project: {project['root']}{suffix}")
+    lines.append("")
+    width = max((len(cap.id) for cap in report.capabilities), default=10)
+    for cap in report.capabilities:
+        marks = []
+        if cap.status == FAIL and cap.blocking:
+            marks.append("blocking")
+        if cap.unverified:
+            marks.append("unverified")
+        mark = f" [{', '.join(marks)}]" if marks else ""
+        lines.append(f"  {cap.status:<11} {cap.id:<{width}}  {cap.title}{mark}")
+        if cap.detail:
+            lines.append(f"  {'':<11} {'':<{width}}  {cap.detail}")
+    if report.limits:
+        lines.append("")
+        lines.append("Limits to agree on before the first phase:")
+        for limit in report.limits:
+            lines.append(f"  - {limit['text']}")
+    counts = data["summary"]
+    lines.append("")
+    lines.append(
+        "Summary: "
+        + ", ".join(f"{counts[status]} {status}" for status in STATUSES)
+        + ". Nothing was changed."
+    )
+    if data["blocking"]:
+        lines.append("Blocking: " + ", ".join(data["blocking"]))
+    return "\n".join(lines) + "\n"

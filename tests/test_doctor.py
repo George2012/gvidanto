@@ -1,0 +1,585 @@
+"""Diagnostics change nothing and never assume a right (P0-AC4, P0-AC7)."""
+
+from __future__ import annotations
+
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from typing import Any
+
+import _support  # noqa: F401
+from _support import (
+    ROOT,
+    FakeRunner,
+    Reply,
+    gh_method,
+    gh_reply,
+    git_args,
+    is_gh_api,
+    is_git,
+    route_gh,
+)
+
+from gvidanto import doctor, errors
+from gvidanto.gitio import is_read_only
+
+SHA = "a" * 40
+STATE_REFS = "repos/octo/demo/git/matching-refs/heads/claude/gvidanto-state/"
+
+
+def repo_info(**changes: Any) -> dict[str, Any]:
+    info: dict[str, Any] = {
+        "full_name": "octo/demo",
+        "default_branch": "main",
+        "visibility": "private",
+        "archived": False,
+        "fork": False,
+        "has_pages": False,
+        "permissions": {"pull": True, "push": True, "admin": False},
+        "allow_squash_merge": True,
+        "allow_merge_commit": False,
+        "allow_rebase_merge": False,
+    }
+    info.update(changes)
+    return info
+
+
+def default_routes() -> dict[str, Any]:
+    return {
+        "user": gh_reply(200, {"login": "someone"}),
+        "repos/octo/demo": gh_reply(200, repo_info()),
+        "repos/octo/demo/branches/main": gh_reply(200, {"name": "main", "protected": False, "commit": {"sha": SHA}}),
+        f"repos/octo/demo/commits/{SHA}/check-runs": gh_reply(200, {"total_count": 0, "check_runs": []}),
+        f"repos/octo/demo/commits/{SHA}/status": gh_reply(200, {"state": "pending", "statuses": []}),
+        "repos/octo/demo/pulls": gh_reply(200, []),
+        "repos/octo/demo/branches/main/protection": gh_reply(404, {"message": "Branch not protected"}),
+        "repos/octo/demo/rules/branches/main": gh_reply(200, []),
+        "repos/octo/demo/actions/workflows": gh_reply(200, {"total_count": 0, "workflows": []}),
+        "repos/octo/demo/deployments": gh_reply(200, []),
+        "repos/octo/demo/environments": gh_reply(200, {"total_count": 0, "environments": []}),
+        STATE_REFS: gh_reply(200, []),
+    }
+
+
+class Scenario:
+    """A fake environment: a project directory, Git answers and GitHub answers."""
+
+    def __init__(self, test: unittest.TestCase) -> None:
+        tmp = tempfile.TemporaryDirectory(prefix="gvidanto doctor ")
+        test.addCleanup(tmp.cleanup)
+        self.project = Path(tmp.name) / "my project"
+        self.project.mkdir()
+        self.routes = default_routes()
+        self.remote_url: str | None = "https://github.com/octo/demo.git"
+        self.toplevel: str | None = str(self.project)
+        self.dirty = ""
+        self.tools: dict[str, Any] = {
+            "git": Reply(0, "git version 2.45.0\n", ""),
+            "gh": Reply(0, "gh version 2.60.0 (2025-01-01)\nhttps://example.invalid\n", ""),
+            "claude": Reply(0, "2.1.300 (Claude Code)\n", ""),
+        }
+        self.runner = FakeRunner()
+        self.runner.on(lambda argv: len(argv) == 2 and argv[1] == "--version", self._version)
+        self.runner.on(is_gh_api, lambda argv: route_gh(self.routes)(argv))
+        self.runner.on(is_git, self._git)
+
+    def _version(self, argv: tuple[str, ...]) -> Any:
+        return self.tools[argv[0]]
+
+    def _git(self, argv: tuple[str, ...]) -> Reply:
+        args = git_args(argv)
+        if args[:2] == ["rev-parse", "--show-toplevel"]:
+            return Reply(0, f"{self.toplevel}\n", "") if self.toplevel else Reply(128, "", "fatal: not a git repository\n")
+        if args[:2] == ["rev-parse", "--verify"]:
+            return Reply(0, "b" * 40 + "\n", "")
+        if args[0] == "symbolic-ref":
+            return Reply(0, "feature/x\n", "")
+        if args[0] == "status":
+            return Reply(0, self.dirty, "")
+        if args[:2] == ["remote", "get-url"]:
+            return Reply(0, f"{self.remote_url}\n", "") if self.remote_url else Reply(2, "", "error: No such remote\n")
+        if args[0] == "ls-remote":
+            return Reply(0, f"{SHA}\trefs/heads/main\n", "")
+        raise AssertionError(f"unexpected git call: {args}")
+
+    def run(self, env: dict[str, str] | None = None, plugin_root: Path | None = None, **options: Any) -> doctor.Report:
+        instance = doctor.Doctor(
+            runner=self.runner,
+            env=env or {},
+            plugin_root=plugin_root or ROOT,
+            clock=lambda: "2026-01-01T00:00:00Z",
+            python_version=(3, 12, 1),
+        )
+        return instance.run(str(self.project), **options)
+
+
+def cap(report: doctor.Report, cap_id: str) -> doctor.Capability:
+    for item in report.capabilities:
+        if item.id == cap_id:
+            return item
+    raise AssertionError(f"capability {cap_id} is missing; have {[c.id for c in report.capabilities]}")
+
+
+def limit_ids(report: doctor.Report) -> set[str]:
+    return {item["id"] for item in report.limits}
+
+
+class NoMutationTest(unittest.TestCase):
+    def assert_read_only(self, runner: FakeRunner) -> None:
+        self.assertTrue(runner.calls)
+        for call in runner.calls:
+            argv = call.argv
+            if len(argv) == 2 and argv[1] == "--version":
+                self.assertIn(argv[0], ("git", "gh", "claude"))
+            elif is_gh_api(argv):
+                self.assertEqual(gh_method(argv), "GET", argv)
+                self.assertNotIn("--input", argv)
+                self.assertIsNone(call.input)
+            elif is_git(argv):
+                self.assertTrue(is_read_only(git_args(argv)), argv)
+                self.assertIn("--no-optional-locks", argv)
+            else:
+                self.fail(f"doctor started an unexpected program: {argv}")
+
+    def test_happy_path_sends_only_get_and_read_only_git(self) -> None:
+        scenario = Scenario(self)
+        report = scenario.run()
+        self.assert_read_only(scenario.runner)
+        self.assertEqual(report.blocking, [])
+        self.assertEqual(report.to_dict()["mutations"], 0)
+        self.assertGreaterEqual(len(scenario.runner.calls_to("gh")), 10)
+
+    def test_no_fetch_and_no_file_is_written_into_the_project(self) -> None:
+        scenario = Scenario(self)
+        before = sorted(p.name for p in scenario.project.rglob("*"))
+        scenario.run()
+        self.assertEqual(sorted(p.name for p in scenario.project.rglob("*")), before)
+        self.assertFalse(any(git_args(c.argv)[:1] == ["fetch"] for c in scenario.runner.calls if is_git(c.argv)))
+
+    def test_read_only_in_every_degraded_scenario(self) -> None:
+        def protected(s: Scenario) -> None:
+            s.routes["repos/octo/demo/branches/main/protection"] = gh_reply(
+                200, {"required_pull_request_reviews": {"required_approving_review_count": 1}}
+            )
+
+        def denied(s: Scenario) -> None:
+            for key in list(s.routes):
+                if key not in ("user", "repos/octo/demo"):
+                    s.routes[key] = gh_reply(403, {"message": "Resource not accessible"})
+
+        def limited(s: Scenario) -> None:
+            s.routes["repos/octo/demo/pulls"] = gh_reply(429, {"message": "slow down"}, {"Retry-After": "5"})
+
+        for change in (protected, denied, limited):
+            scenario = Scenario(self)
+            change(scenario)
+            with self.subTest(change=change.__name__):
+                scenario.run()
+                self.assert_read_only(scenario.runner)
+
+    def test_offline_sends_no_request_at_all(self) -> None:
+        scenario = Scenario(self)
+        report = scenario.run(offline=True)
+        self.assertEqual([c for c in scenario.runner.calls if is_gh_api(c.argv)], [])
+        self.assertFalse(any(git_args(c.argv)[:1] == ["ls-remote"] for c in scenario.runner.calls if is_git(c.argv)))
+        self.assertEqual(cap(report, "github.offline").status, doctor.NOT_RUN)
+
+
+class ReportShapeTest(unittest.TestCase):
+    def test_statuses_come_from_the_closed_set(self) -> None:
+        report = Scenario(self).run()
+        for item in report.capabilities:
+            self.assertIn(item.status, doctor.STATUSES)
+        self.assertEqual(sum(report.summary().values()), len(report.capabilities))
+        ids = [item.id for item in report.capabilities]
+        self.assertEqual(len(ids), len(set(ids)))
+
+    def test_json_form(self) -> None:
+        data = json.loads(json.dumps(Scenario(self).run().to_dict()))
+        self.assertEqual(
+            set(data),
+            {"gvidanto", "environment", "generated_at", "project", "capabilities", "limits", "summary", "blocking", "mutations"},
+        )
+        self.assertEqual(data["environment"], "local")
+        self.assertEqual(data["project"]["repository"], "octo/demo")
+        self.assertEqual(data["project"]["target_branch"], "main")
+        self.assertEqual(data["project"]["target_sha"], SHA)
+        for item in data["capabilities"]:
+            self.assertEqual(
+                set(item), {"id", "area", "title", "status", "detail", "blocking", "unverified", "data"}
+            )
+
+    def test_text_form_states_that_nothing_changed(self) -> None:
+        text = doctor.render_text(Scenario(self).run())
+        self.assertIn("Nothing was changed.", text)
+        self.assertIn("github.write", text)
+        self.assertIn("[unverified]", text)
+        self.assertNotIn("Blocking:", text)
+
+    def test_unknown_status_is_refused(self) -> None:
+        report = doctor.Report(environment="local", generated_at="now")
+        with self.assertRaises(ValueError):
+            report.add(doctor.Capability("x", "y", "z", "MAYBE"))
+
+
+class RightsAreNeverAssumedTest(unittest.TestCase):
+    def test_reported_write_right_is_not_a_pass(self) -> None:
+        item = cap(Scenario(self).run(), "github.write")
+        self.assertEqual(item.status, doctor.NOT_RUN)
+        self.assertTrue(item.unverified)
+        self.assertIn("not exercised", item.detail)
+
+    def test_write_right_is_never_pass_in_any_variant(self) -> None:
+        variants = [
+            {"pull": True, "push": True, "admin": True},
+            {"pull": True, "push": False, "admin": False},
+            None,
+            "weird",
+        ]
+        for permissions in variants:
+            scenario = Scenario(self)
+            scenario.routes["repos/octo/demo"] = gh_reply(200, repo_info(permissions=permissions))
+            with self.subTest(permissions=permissions):
+                self.assertNotEqual(cap(scenario.run(), "github.write").status, doctor.PASS)
+
+    def test_missing_push_right_limits_the_run_to_planning(self) -> None:
+        scenario = Scenario(self)
+        scenario.routes["repos/octo/demo"] = gh_reply(
+            200, repo_info(permissions={"pull": True, "push": False, "admin": False})
+        )
+        report = scenario.run()
+        self.assertEqual(cap(report, "github.write").status, doctor.FAIL)
+        self.assertIn("rights.push", limit_ids(report))
+
+    def test_unreadable_protection_is_unverified_not_absent(self) -> None:
+        for reply in (
+            gh_reply(403, {"message": "Resource not accessible by integration"}),
+            gh_reply(404, {"message": "Not Found"}),
+            gh_reply(500, {"message": "boom"}),
+        ):
+            scenario = Scenario(self)
+            scenario.routes["repos/octo/demo/branches/main/protection"] = reply
+            item = cap(scenario.run(), "github.protection")
+            with self.subTest(reply=reply.stdout[:20]):
+                self.assertEqual(item.status, doctor.NOT_RUN)
+                self.assertTrue(item.unverified)
+
+    def test_absent_protection_is_a_verified_fact(self) -> None:
+        item = cap(Scenario(self).run(), "github.protection")
+        self.assertEqual(item.status, doctor.PASS)
+        self.assertFalse(item.unverified)
+        self.assertEqual(item.data, {"present": False})
+
+    def test_deployment_absence_is_always_unverified(self) -> None:
+        item = cap(Scenario(self).run(), "github.deploy")
+        self.assertTrue(item.unverified)
+        self.assertIn("not visible by reading", item.detail)
+
+    def test_subagents_are_left_to_the_manager_session(self) -> None:
+        item = cap(Scenario(self).run(), "env.subagents")
+        self.assertEqual(item.status, doctor.NOT_RUN)
+        self.assertTrue(item.unverified)
+
+
+class LimitsTest(unittest.TestCase):
+    def test_required_approval_and_checks_are_limits(self) -> None:
+        scenario = Scenario(self)
+        scenario.routes["repos/octo/demo/branches/main/protection"] = gh_reply(
+            200,
+            {
+                "required_pull_request_reviews": {"required_approving_review_count": 2},
+                "required_status_checks": {"strict": True, "contexts": ["build", "lint"]},
+                "enforce_admins": {"enabled": True},
+                "required_conversation_resolution": {"enabled": True},
+            },
+        )
+        report = scenario.run()
+        item = cap(report, "github.protection")
+        self.assertEqual(item.status, doctor.PASS)
+        self.assertEqual(item.data["required_approvals"], 2)
+        self.assertEqual(item.data["required_checks"], ["build", "lint"])
+        self.assertTrue(item.data["up_to_date_required"])
+        self.assertTrue(item.data["enforce_admins"])
+        self.assertTrue(item.data["conversation_resolution"])
+        self.assertLessEqual({"approval.required", "checks.required"}, limit_ids(report))
+
+    def test_ruleset_approval_and_merge_queue_are_limits(self) -> None:
+        scenario = Scenario(self)
+        scenario.routes["repos/octo/demo/rules/branches/main"] = gh_reply(
+            200,
+            [
+                {"type": "pull_request", "parameters": {"required_approving_review_count": 1}},
+                {"type": "merge_queue", "parameters": {}},
+                {"type": "deletion"},
+            ],
+        )
+        report = scenario.run()
+        self.assertEqual(cap(report, "github.rules").data["types"], ["deletion", "merge_queue", "pull_request"])
+        self.assertLessEqual({"approval.required.ruleset", "merge_queue"}, limit_ids(report))
+
+    def test_workflows_raise_the_cost_question(self) -> None:
+        scenario = Scenario(self)
+        scenario.routes["repos/octo/demo/actions/workflows"] = gh_reply(
+            200,
+            {
+                "total_count": 2,
+                "workflows": [
+                    {"name": "CI", "path": ".github/workflows/ci.yml", "state": "active"},
+                    {"name": "Old", "path": ".github/workflows/old.yml", "state": "disabled_manually"},
+                ],
+            },
+        )
+        report = scenario.run()
+        item = cap(report, "github.workflows")
+        self.assertEqual(item.data["workflows"], [".github/workflows/ci.yml"])
+        self.assertTrue(item.unverified)
+        self.assertIn("ci.workflows", limit_ids(report))
+
+    def test_no_workflow_means_no_hosted_build(self) -> None:
+        report = Scenario(self).run()
+        self.assertFalse(cap(report, "github.workflows").unverified)
+        self.assertNotIn("ci.workflows", limit_ids(report))
+
+    def test_deployment_signals_must_be_agreed(self) -> None:
+        scenario = Scenario(self)
+        scenario.routes["repos/octo/demo"] = gh_reply(200, repo_info(has_pages=True))
+        scenario.routes["repos/octo/demo/deployments"] = gh_reply(200, [{"id": 1}])
+        scenario.routes["repos/octo/demo/environments"] = gh_reply(
+            200, {"total_count": 1, "environments": [{"name": "production"}]}
+        )
+        report = scenario.run()
+        self.assertEqual(len(cap(report, "github.deploy").data["signals"]), 3)
+        self.assertIn("deploy.possible", limit_ids(report))
+
+    def test_auto_merge_on_an_open_pull_request_is_reported(self) -> None:
+        scenario = Scenario(self)
+        scenario.routes["repos/octo/demo/pulls"] = gh_reply(
+            200, [{"number": 4, "auto_merge": {"merge_method": "squash"}}, {"number": 5, "auto_merge": None}]
+        )
+        report = scenario.run()
+        self.assertEqual(cap(report, "github.pulls").data, {"open": [4, 5], "auto_merge": [4]})
+        self.assertIn("automation.auto_merge", limit_ids(report))
+
+    def test_public_visibility_is_a_limit(self) -> None:
+        scenario = Scenario(self)
+        scenario.routes["repos/octo/demo"] = gh_reply(200, repo_info(visibility="public"))
+        self.assertIn("visibility.public", limit_ids(scenario.run()))
+        self.assertNotIn("visibility.public", limit_ids(Scenario(self).run()))
+
+    def test_existing_state_branch_is_recognised(self) -> None:
+        scenario = Scenario(self)
+        scenario.routes[STATE_REFS] = gh_reply(200, [{"ref": "refs/heads/claude/gvidanto-state/main"}])
+        item = cap(scenario.run(), "github.state_branch")
+        self.assertIn("can be resumed", item.detail)
+        self.assertEqual(item.data["expected"], "claude/gvidanto-state/main")
+
+    def test_target_option_selects_another_branch(self) -> None:
+        scenario = Scenario(self)
+        scenario.routes["repos/octo/demo/branches/release/1.x"] = gh_reply(
+            200, {"name": "release/1.x", "protected": True, "commit": {"sha": SHA}}
+        )
+        scenario.routes["repos/octo/demo/branches/release/1.x/protection"] = gh_reply(404, {"message": "Branch not protected"})
+        scenario.routes["repos/octo/demo/rules/branches/release/1.x"] = gh_reply(200, [])
+        report = scenario.run(target="release/1.x")
+        self.assertEqual(cap(report, "github.target").data["branch"], "release/1.x")
+        self.assertEqual(cap(report, "github.state_branch").data["expected"], "claude/gvidanto-state/release-1.x")
+
+
+class BlockingProblemsTest(unittest.TestCase):
+    def test_old_python_blocks(self) -> None:
+        scenario = Scenario(self)
+        instance = doctor.Doctor(runner=scenario.runner, env={}, plugin_root=ROOT, python_version=(3, 10, 9))
+        report = instance.run(str(scenario.project), offline=True)
+        self.assertEqual(cap(report, "env.python").status, doctor.FAIL)
+        self.assertIn("env.python", report.blocking)
+
+    def test_missing_github_cli_blocks_and_skips_github(self) -> None:
+        scenario = Scenario(self)
+        scenario.tools["gh"] = errors.ToolMissing("program not found on PATH: gh")
+        report = scenario.run()
+        self.assertIn("env.gh", report.blocking)
+        self.assertEqual(cap(report, "github.repo").status, doctor.NOT_RUN)
+        self.assertEqual([c for c in scenario.runner.calls if is_gh_api(c.argv)], [])
+
+    def test_missing_git_blocks_and_skips_the_project(self) -> None:
+        scenario = Scenario(self)
+        scenario.tools["git"] = errors.ToolMissing("program not found on PATH: git")
+        report = scenario.run()
+        self.assertIn("env.git", report.blocking)
+        self.assertEqual(cap(report, "project.repo").status, doctor.NOT_RUN)
+
+    def test_missing_claude_cli_does_not_block(self) -> None:
+        scenario = Scenario(self)
+        scenario.tools["claude"] = errors.ToolMissing("program not found on PATH: claude")
+        report = scenario.run()
+        self.assertEqual(cap(report, "env.claude_cli").status, doctor.NOT_RUN)
+        self.assertEqual(report.blocking, [])
+
+    def test_unauthenticated_blocks_with_the_one_needed_action(self) -> None:
+        scenario = Scenario(self)
+        scenario.routes["user"] = gh_reply(401, {"message": "Bad credentials"})
+        report = scenario.run()
+        item = cap(report, "github.auth")
+        self.assertEqual(item.status, doctor.FAIL)
+        self.assertIn("gh auth login --hostname github.com --web", item.detail)
+        self.assertIn("github.auth", report.blocking)
+
+    def test_repository_not_visible_blocks(self) -> None:
+        scenario = Scenario(self)
+        scenario.routes["repos/octo/demo"] = gh_reply(404, {"message": "Not Found"})
+        self.assertIn("github.repo", scenario.run().blocking)
+
+    def test_archived_repository_blocks(self) -> None:
+        scenario = Scenario(self)
+        scenario.routes["repos/octo/demo"] = gh_reply(200, repo_info(archived=True))
+        self.assertIn("github.repo", scenario.run().blocking)
+
+    def test_missing_target_branch_blocks(self) -> None:
+        scenario = Scenario(self)
+        report = scenario.run(target="nope")
+        self.assertIn("github.target", report.blocking)
+
+    def test_no_origin_remote_blocks(self) -> None:
+        scenario = Scenario(self)
+        scenario.remote_url = None
+        report = scenario.run()
+        self.assertIn("project.remote", report.blocking)
+        self.assertEqual(cap(report, "github.repo").status, doctor.NOT_RUN)
+
+    def test_local_path_remote_is_not_a_github_repository(self) -> None:
+        scenario = Scenario(self)
+        scenario.remote_url = "/srv/git/demo.git"
+        self.assertIn("project.remote", scenario.run().blocking)
+
+    def test_host_option_must_match_the_remote(self) -> None:
+        scenario = Scenario(self)
+        report = scenario.run(host="ghe.example.com")
+        self.assertIn("project.remote", report.blocking)
+        self.assertEqual([c for c in scenario.runner.calls if is_gh_api(c.argv)], [])
+
+    def test_blocking_problems_are_listed_in_text(self) -> None:
+        scenario = Scenario(self)
+        scenario.remote_url = None
+        text = doctor.render_text(scenario.run())
+        self.assertIn("Blocking: project.remote", text)
+        self.assertIn("[blocking]", text)
+
+
+class EnvironmentTest(unittest.TestCase):
+    def test_cloud_session_is_detected_and_profile_gap_is_tolerated(self) -> None:
+        scenario = Scenario(self)
+        scenario.routes["user"] = gh_reply(403, {"message": "Forbidden by proxy"})
+        report = scenario.run(env={"CLAUDE_CODE_REMOTE": "true"})
+        self.assertEqual(report.environment, "cloud")
+        self.assertEqual(cap(report, "env.graphql").status, doctor.UNSUPPORTED)
+        auth = cap(report, "github.auth")
+        self.assertEqual(auth.status, doctor.NOT_RUN)
+        self.assertTrue(auth.unverified)
+        self.assertEqual(report.blocking, [])
+        self.assertEqual(cap(report, "github.repo").status, doctor.PASS)
+
+    def test_local_session(self) -> None:
+        report = Scenario(self).run(env={"CLAUDE_CODE_REMOTE": "false"})
+        self.assertEqual(report.environment, "local")
+        self.assertEqual(cap(report, "env.graphql").status, doctor.NOT_RUN)
+
+    def test_outside_a_repository_project_checks_are_not_run(self) -> None:
+        scenario = Scenario(self)
+        scenario.toplevel = None
+        report = scenario.run()
+        self.assertEqual(cap(report, "project.repo").status, doctor.NOT_RUN)
+        self.assertEqual(cap(report, "github.repo").status, doctor.NOT_RUN)
+        self.assertEqual(report.blocking, [])
+
+    def test_missing_directory_blocks(self) -> None:
+        scenario = Scenario(self)
+        instance = doctor.Doctor(runner=scenario.runner, env={}, plugin_root=ROOT)
+        report = instance.run(str(scenario.project / "missing"), offline=True)
+        self.assertIn("project.repo", report.blocking)
+
+    def test_dirty_work_tree_is_reported_and_left_alone(self) -> None:
+        scenario = Scenario(self)
+        scenario.dirty = "?? notes.txt\0 M src/app.py\0"
+        report = scenario.run(offline=True)
+        item = cap(report, "project.state")
+        self.assertEqual(item.status, doctor.PASS)
+        self.assertIn("2 uncommitted path(s), left untouched", item.detail)
+
+    def test_credentials_in_the_remote_url_never_reach_the_report(self) -> None:
+        scenario = Scenario(self)
+        scenario.remote_url = "https://someone:ghp_SECRETTOKEN@github.com/octo/demo.git"
+        report = scenario.run()
+        text = doctor.render_text(report) + json.dumps(report.to_dict())
+        self.assertNotIn("ghp_SECRETTOKEN", text)
+        self.assertEqual(cap(report, "project.remote").status, doctor.PASS)
+
+    def test_unparseable_remote_is_shown_without_credentials(self) -> None:
+        scenario = Scenario(self)
+        scenario.remote_url = "https://someone:ghp_SECRETTOKEN@github.com/only-one-part"
+        report = scenario.run()
+        self.assertNotIn("ghp_SECRETTOKEN", doctor.render_text(report))
+        self.assertIn("project.remote", report.blocking)
+
+
+class PluginChecksTest(unittest.TestCase):
+    def test_real_package_is_well_formed(self) -> None:
+        report = Scenario(self).run(offline=True)
+        self.assertEqual(cap(report, "plugin.manifest").status, doctor.PASS)
+        self.assertIn("doctor", cap(report, "plugin.components").data["skills"])
+        self.assertEqual(cap(report, "plugin.layout").status, doctor.PASS)
+
+    def test_target_equal_to_plugin_needs_confirmation(self) -> None:
+        scenario = Scenario(self)
+        scenario.toplevel = str(ROOT)
+        report = scenario.run(offline=True)
+        self.assertEqual(cap(report, "project.identity").status, doctor.FAIL)
+        self.assertEqual(report.blocking, [])
+        confirmed = scenario.run(offline=True, allow_self=True)
+        self.assertEqual(cap(confirmed, "project.identity").status, doctor.PASS)
+
+    def test_ordinary_project_is_not_the_plugin(self) -> None:
+        self.assertEqual(cap(Scenario(self).run(offline=True), "project.identity").status, doctor.PASS)
+
+    def test_second_copy_in_the_project_blocks(self) -> None:
+        scenario = Scenario(self)
+        (scenario.project / ".claude" / "gvidanto").mkdir(parents=True)
+        report = scenario.run(offline=True)
+        self.assertEqual(cap(report, "plugin.copies").status, doctor.FAIL)
+        self.assertIn("plugin.copies", report.blocking)
+
+    def test_running_from_the_copy_inside_the_project_is_one_copy(self) -> None:
+        scenario = Scenario(self)
+        copy = scenario.project / ".claude" / "gvidanto"
+        (copy / ".claude-plugin").mkdir(parents=True)
+        (copy / ".claude-plugin" / "plugin.json").write_text(
+            json.dumps({"name": "gvidanto", "version": "0.1.0"}), encoding="utf-8"
+        )
+        (copy / "skills" / "doctor").mkdir(parents=True)
+        (copy / "skills" / "doctor" / "SKILL.md").write_text("---\nname: doctor\n---\n", encoding="utf-8")
+        report = scenario.run(offline=True, plugin_root=copy)
+        self.assertEqual(cap(report, "plugin.copies").status, doctor.PASS)
+
+    def test_broken_manifest_blocks(self) -> None:
+        scenario = Scenario(self)
+        broken = scenario.project.parent / "broken plugin"
+        (broken / ".claude-plugin").mkdir(parents=True)
+        (broken / ".claude-plugin" / "plugin.json").write_text("{not json", encoding="utf-8")
+        report = scenario.run(offline=True, plugin_root=broken)
+        self.assertIn("plugin.manifest", report.blocking)
+
+    def test_top_level_bin_directory_is_flagged(self) -> None:
+        scenario = Scenario(self)
+        plugin = scenario.project.parent / "plugin with bin"
+        (plugin / ".claude-plugin").mkdir(parents=True)
+        (plugin / ".claude-plugin" / "plugin.json").write_text(
+            json.dumps({"name": "gvidanto", "version": "0.1.0"}), encoding="utf-8"
+        )
+        (plugin / "bin").mkdir()
+        report = scenario.run(offline=True, plugin_root=plugin)
+        self.assertEqual(cap(report, "plugin.layout").status, doctor.FAIL)
+        self.assertEqual(cap(report, "plugin.components").status, doctor.FAIL)
+
+
+if __name__ == "__main__":
+    unittest.main()
