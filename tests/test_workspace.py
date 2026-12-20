@@ -1,0 +1,1611 @@
+"""Git writes of a phase: the allowlist and real repositories (P1-AC3, P1-AC8, P1-AC9)."""
+
+from __future__ import annotations
+
+import os
+import shutil
+import tempfile
+import unittest
+from pathlib import Path
+from typing import Any, Mapping, Sequence
+
+import _support  # noqa: F401
+from _support import FakeRunner, Reply, git_args, is_git, real_git
+
+from gvidanto import errors, proc, workspace
+from gvidanto.proc import Completed
+
+PROJECT_ID = "demo-1"
+PHASE_ID = "P1"
+BRANCH = "gvidanto/demo-1/p1"
+REFSPEC = f"refs/heads/{BRANCH}:refs/heads/{BRANCH}"
+MAIN_REFSPEC = "refs/heads/main:refs/heads/main"
+SHA = "1" * 40
+URL = "https://example.invalid/example/reports.git"
+TOKEN = "ghp_" + "a" * 36
+
+
+def absolute(*parts: str) -> str:
+    """An absolute path that exists on no machine, in the local notation."""
+    return os.path.abspath(os.path.join(os.sep, "srv", *parts))
+
+
+SOURCE = absolute("reports")
+DEST = absolute("copy of reports")
+TREE = absolute("reports", ".gvidanto", "work", PROJECT_ID, PHASE_ID)
+OTHER_TREE = absolute("reports", ".gvidanto", "work", PROJECT_ID, "P2")
+FETCH = ["fetch", "--quiet", "--no-tags", "--no-recurse-submodules"]
+PUSH = ["push", "--quiet", "--no-follow-tags"]
+CLONE = ["clone", "--quiet", "--no-checkout", "--no-hardlinks"]
+
+#: Names of the allowed forms, in order. The list is closed.
+FORM_NAMES = [
+    "fetch",
+    "branch",
+    "worktree add",
+    "add",
+    "commit",
+    "push",
+    "clone",
+    "checkout --detach",
+    "config --local user.name",
+    "config --local user.email",
+    "config --local <switch> false",
+    "init",
+    "remote add",
+    "push (sandbox)",
+]
+
+#: Accepted in every repository (the place of ``add``, ``commit`` and ``init`` is checked separately).
+ACCEPTED = (
+    [*FETCH, "origin", "main"],
+    ["fetch", "--no-tags", "--no-recurse-submodules", "upstream", "release/1.x"],
+    ["branch", "--no-track", BRANCH, SHA],
+    ["branch", "--no-track", BRANCH, "a" * 64],
+    ["worktree", "add", "--quiet", TREE, BRANCH],
+    ["worktree", "add", TREE, BRANCH],
+    ["add", "-A"],
+    ["commit", "--quiet", "-m", "P1: add the export"],
+    ["commit", "-m", "first line\n\nthird line\twith a tab"],
+    [*PUSH, "origin", REFSPEC],
+    ["push", "--no-follow-tags", "origin", REFSPEC],
+    [*CLONE, SOURCE, DEST],
+    ["clone", "--no-checkout", "--no-hardlinks", SOURCE, DEST],
+    ["init", "--quiet", "--bare", "--initial-branch=main"],
+    ["init", "--initial-branch=main"],
+)
+
+#: Accepted only inside a sandbox the module created.
+SANDBOX_ONLY = (
+    ["checkout", "--quiet", "--detach", SHA],
+    ["checkout", "--detach", "b" * 64],
+    ["config", "--local", "user.name", "Demo Author"],
+    ["config", "--local", "user.email", "demo@example.invalid"],
+    ["config", "--local", "commit.gpgsign", "false"],
+    ["config", "--local", "core.autocrlf", "false"],
+    ["remote", "add", "origin", SOURCE],
+    [*PUSH, "origin", MAIN_REFSPEC],
+)
+
+#: Refused everywhere, sandbox or not.
+REFUSED = (
+    # push
+    ["push", "--force", "origin", REFSPEC],
+    ["push", "--force", "--no-follow-tags", "origin", REFSPEC],
+    ["push", "-f", "origin", REFSPEC],
+    ["push", "-f", "--no-follow-tags", "origin", REFSPEC],
+    ["push", "--force-with-lease", "--no-follow-tags", "origin", REFSPEC],
+    ["push", "--force-if-includes", "--no-follow-tags", "origin", REFSPEC],
+    ["push", "origin", "+x"],
+    ["push", "--no-follow-tags", "origin", "+x"],
+    ["push", "--no-follow-tags", "origin", "+" + REFSPEC],
+    ["push", "--no-follow-tags", "origin", "+" + BRANCH],
+    ["push", "origin", ":x"],
+    ["push", "--no-follow-tags", "origin", ":x"],
+    ["push", "--no-follow-tags", "origin", ":" + BRANCH],
+    ["push", "--no-follow-tags", "origin", ":refs/heads/" + BRANCH],
+    ["push", "--delete", "origin", BRANCH],
+    ["push", "--delete", "--no-follow-tags", "origin", BRANCH],
+    ["push", "-d", "--no-follow-tags", "origin", BRANCH],
+    ["push", "--mirror"],
+    ["push", "--mirror", "origin"],
+    ["push", "--mirror", "--no-follow-tags", "origin"],
+    ["push", "--all"],
+    ["push", "--all", "--no-follow-tags", "origin"],
+    ["push", "--tags"],
+    ["push", "--tags", "--no-follow-tags", "origin", REFSPEC],
+    ["push", "--follow-tags", "origin", REFSPEC],
+    ["push", "--prune", "--no-follow-tags", "origin", REFSPEC],
+    ["push", "origin", "main"],
+    ["push", "--no-follow-tags", "origin", "main"],
+    ["push", "--no-follow-tags", "origin", BRANCH],
+    ["push", "--no-follow-tags", "origin", "HEAD"],
+    ["push", "--no-follow-tags", "origin", f"refs/heads/{BRANCH}:refs/heads/main"],
+    ["push", "--no-follow-tags", "origin", f"refs/heads/main:refs/heads/{BRANCH}"],
+    ["push", "--no-follow-tags", "origin", f"HEAD:refs/heads/{BRANCH}"],
+    ["push", "--no-follow-tags", "origin", "refs/heads/*:refs/heads/*"],
+    ["push", "--no-follow-tags", "origin", "refs/tags/v1:refs/tags/v1"],
+    ["push", "--no-follow-tags", "origin", REFSPEC + ":x"],
+    ["push", "--no-follow-tags", "origin", REFSPEC, REFSPEC],
+    ["push", "--no-follow-tags", "origin", REFSPEC, "main"],
+    ["push", "--no-follow-tags", "origin"],
+    ["push", "--no-follow-tags"],
+    ["push"],
+    ["push", "origin", REFSPEC],
+    ["push", "--no-follow-tags", "--no-follow-tags", "origin", REFSPEC],
+    ["push", "--no-follow-tags", URL, REFSPEC],
+    ["push", "--no-follow-tags", "../other.git", REFSPEC],
+    ["push", "--no-follow-tags", SOURCE, REFSPEC],
+    ["push", "--no-follow-tags", "ext::sh -c x", REFSPEC],
+    ["push", "--no-follow-tags", "git@example.invalid:example/reports.git", REFSPEC],
+    ["push", "--no-follow-tags", "--receive-pack=x", "origin", REFSPEC],
+    ["push", "--no-follow-tags", "--exec=x", "origin", REFSPEC],
+    ["push", "--no-follow-tags", "--repo=x", "origin", REFSPEC],
+    ["push", "--no-follow-tags", "-o", "x", "origin", REFSPEC],
+    ["push", "--no-follow-tags", "--no-verify", "origin", REFSPEC],
+    ["push", "--no-follow-tags", "-u", "origin", REFSPEC],
+    ["push", "--no-follow-tags", "--", "origin", REFSPEC],
+    ["push", "--no-follow-tags", "origin", REFSPEC + "\n"],
+    # history and work tree rewriting
+    ["reset"],
+    ["reset", "--hard"],
+    ["reset", "--hard", "HEAD~1"],
+    ["reset", "--soft", SHA],
+    ["rebase"],
+    ["rebase", "main"],
+    ["rebase", "-i", "HEAD~2"],
+    ["clean"],
+    ["clean", "-fd"],
+    ["clean", "-fdx"],
+    ["checkout", "main"],
+    ["checkout", BRANCH],
+    ["checkout", "-f"],
+    ["checkout", "-f", "main"],
+    ["checkout", "--force", "--detach", SHA],
+    ["checkout", "--detach", "-f", SHA],
+    ["checkout", "--detach"],
+    ["checkout", "--detach", "main"],
+    ["checkout", "--detach", "HEAD"],
+    ["checkout", "--detach", SHA[:12]],
+    ["checkout", "--detach", SHA.upper().replace("1", "A")],
+    ["checkout", "--detach", SHA, "extra"],
+    ["checkout", "--detach", SHA, "--", "file.txt"],
+    ["checkout", "--detach", "--detach", SHA],
+    ["checkout", SHA],
+    ["checkout", "-b", "x"],
+    ["checkout", "-B", BRANCH, SHA],
+    ["checkout", "--orphan", "x"],
+    ["checkout", "."],
+    ["checkout", "--", "file.txt"],
+    ["switch", "main"],
+    ["switch", "--detach", SHA],
+    ["restore", "."],
+    # branches
+    ["branch", "-D", BRANCH],
+    ["branch", "-d", BRANCH],
+    ["branch", "--delete", BRANCH],
+    ["branch", "-f", BRANCH, SHA],
+    ["branch", "-f", "--no-track", BRANCH, SHA],
+    ["branch", "--no-track", "-f", BRANCH, SHA],
+    ["branch", "--force", "--no-track", BRANCH, SHA],
+    ["branch", "-m", BRANCH, "x"],
+    ["branch", "-M", "--no-track", BRANCH, SHA],
+    ["branch", "-c", BRANCH, "x"],
+    ["branch", "--no-track", "main", SHA],
+    ["branch", "--no-track", "feature/x", SHA],
+    ["branch", "--no-track", "gvidanto/demo-1", SHA],
+    ["branch", "--no-track", "gvidanto/demo-1/p1/extra", SHA],
+    ["branch", "--no-track", "gvidanto/Demo/p1", SHA],
+    ["branch", "--no-track", "gvidanto/demo-1/P1", SHA],
+    ["branch", "--no-track", "other/demo-1/p1", SHA],
+    ["branch", "--no-track", BRANCH, "main"],
+    ["branch", "--no-track", BRANCH, "HEAD"],
+    ["branch", "--no-track", BRANCH, SHA[:39]],
+    ["branch", "--no-track", BRANCH],
+    ["branch", "--no-track", BRANCH, SHA, "extra"],
+    ["branch", BRANCH, SHA],
+    ["branch", "--track", BRANCH, SHA],
+    ["branch", "--no-track", "--set-upstream-to=origin/main", BRANCH, SHA],
+    ["branch", "--no-track", "-u", "origin/main", BRANCH],
+    ["branch", "--no-track", "--edit-description", BRANCH, SHA],
+    ["branch"],
+    # commits
+    ["commit", "--amend"],
+    ["commit", "--amend", "-m", "x"],
+    ["commit", "-m", "x", "--amend"],
+    ["commit", "--amend", "--no-edit"],
+    ["commit", "--no-verify", "-m", "x"],
+    ["commit", "-n", "-m", "x"],
+    ["commit", "-a", "-m", "x"],
+    ["commit", "-am", "x"],
+    ["commit", "--allow-empty", "-m", "x"],
+    ["commit", "-m", "x", "--author=Someone Else <someone@example.invalid>"],
+    ["commit", "-m", "x", "--date=2030-01-01T00:00:00Z"],
+    ["commit", "-m", "x", "file.txt"],
+    ["commit", "-m", "x", "--", "file.txt"],
+    ["commit", "-m", "x", "-m", "y"],
+    ["commit", "-m"],
+    ["commit", "--quiet", "-m"],
+    ["commit"],
+    ["commit", "--quiet"],
+    ["commit", "-m", ""],
+    ["commit", "-m", "   "],
+    ["commit", "-m", "--amend"],
+    ["commit", "-m", "-x"],
+    ["commit", "-m", "bad\x00byte"],
+    ["commit", "-m", "bad\rreturn"],
+    ["commit", "-m", "bad\x1bescape"],
+    ["commit", "--message=x"],
+    ["commit", "-mx"],
+    ["commit", "-F", "message.txt"],
+    ["commit", "--file=message.txt"],
+    ["commit", "-C", "HEAD"],
+    ["commit", "--fixup", "HEAD"],
+    ["commit", "-S", "-m", "x"],
+    ["commit", "--no-gpg-sign", "-m", "x"],
+    ["commit", "--quiet", "--quiet", "-m", "x"],
+    # staging
+    ["add"],
+    ["add", "."],
+    ["add", "-A", "."],
+    ["add", "-A", "file.txt"],
+    ["add", "-A", "-A"],
+    ["add", "-f", "-A"],
+    ["add", "--force", "-A"],
+    ["add", "--all"],
+    ["add", "-u"],
+    ["add", "-p"],
+    ["add", "-A", "--"],
+    ["add", "-A\n"],
+    ["rm", "file.txt"],
+    ["mv", "a.txt", "b.txt"],
+    # work trees
+    ["worktree", "remove", TREE],
+    ["worktree", "remove", "--force", TREE],
+    ["worktree", "prune"],
+    ["worktree", "move", TREE, OTHER_TREE],
+    ["worktree", "lock", TREE],
+    ["worktree", "repair"],
+    ["worktree"],
+    ["worktree", "add"],
+    ["worktree", "add", TREE],
+    ["worktree", "add", TREE, BRANCH, "extra"],
+    ["worktree", "add", "-f", TREE, BRANCH],
+    ["worktree", "add", "--force", TREE, BRANCH],
+    ["worktree", "add", "-b", "x", TREE],
+    ["worktree", "add", "-b", BRANCH, TREE, SHA],
+    ["worktree", "add", "-B", BRANCH, TREE, SHA],
+    ["worktree", "add", "--detach", TREE, SHA],
+    ["worktree", "add", "--orphan", TREE, BRANCH],
+    ["worktree", "add", TREE, "main"],
+    ["worktree", "add", TREE, SHA],
+    ["worktree", "add", SOURCE, BRANCH],
+    ["worktree", "add", absolute("reports", "work", PROJECT_ID, PHASE_ID), BRANCH],
+    ["worktree", "add", absolute("reports", ".gvidanto", "work", PHASE_ID), BRANCH],
+    ["worktree", "add", absolute("reports", ".gvidanto", "work", PROJECT_ID, PHASE_ID, "deeper"), BRANCH],
+    ["worktree", "add", os.path.join(".gvidanto", "work", PROJECT_ID, PHASE_ID), BRANCH],
+    ["worktree", "add", os.path.join(TREE, "..", PHASE_ID), BRANCH],
+    ["worktree", "add", OTHER_TREE, BRANCH],
+    ["worktree", "add", absolute("reports", ".gvidanto", "work", "demo-2", PHASE_ID), BRANCH],
+    ["worktree", "add", "--quiet", "--quiet", TREE, BRANCH],
+    # configuration
+    ["config", "--global", "user.name", "x"],
+    ["config", "--system", "user.name", "x"],
+    ["config", "--worktree", "user.name", "x"],
+    ["config", "user.name", "x"],
+    ["config", "--file", "other.cfg", "user.name", "x"],
+    ["config", "--local", "user.name"],
+    ["config", "--local", "user.name", "a", "b"],
+    ["config", "--local", "user.name", ""],
+    ["config", "--local", "user.name", "-x"],
+    ["config", "--local", "--unset", "user.name"],
+    ["config", "--local", "--add", "user.name", "x"],
+    ["config", "--local", "--replace-all", "user.name", "x"],
+    ["config", "--local", "--global", "user.name", "x"],
+    ["config", "--local", "core.hooksPath", absolute("hooks")],
+    ["config", "--local", "core.sshCommand", "x"],
+    ["config", "--local", "core.editor", "x"],
+    ["config", "--local", "core.autocrlf", "true"],
+    ["config", "--local", "commit.gpgsign", "true"],
+    ["config", "--local", "alias.x", "!sh"],
+    ["config", "--local", "credential.helper", "store"],
+    ["config", "--local", "remote.origin.url", URL],
+    ["config", "--local", "remote.origin.pushurl", URL],
+    ["config", "--local", "USER.NAME", "x"],
+    ["config", "--unset", "user.name"],
+    ["config", "--edit"],
+    # options before the subcommand
+    ["-c", "x=y", "commit", "-m", "z"],
+    ["-c", "core.hooksPath=x", "commit", "-m", "z"],
+    ["-c", "user.name=Someone Else", "commit", "-m", "z"],
+    ["-C", SOURCE, "add", "-A"],
+    ["--git-dir=" + SOURCE, "add", "-A"],
+    ["--work-tree=" + SOURCE, "add", "-A"],
+    ["--exec-path=" + SOURCE, *FETCH, "origin", "main"],
+    ["--no-pager", *PUSH, "origin", REFSPEC],
+    ["--bare", "init", "--initial-branch=main"],
+    # copies
+    ["clone", "--mirror", SOURCE, DEST],
+    ["clone", "--mirror", "--no-checkout", "--no-hardlinks", SOURCE, DEST],
+    ["clone", "--bare", "--no-checkout", "--no-hardlinks", SOURCE, DEST],
+    ["clone", URL],
+    ["clone", URL, DEST],
+    ["clone", "--no-checkout", "--no-hardlinks", URL, DEST],
+    ["clone", "--no-checkout", "--no-hardlinks", "http://example.invalid/x.git", DEST],
+    ["clone", "--no-checkout", "--no-hardlinks", "ssh://git@example.invalid/x.git", DEST],
+    ["clone", "--no-checkout", "--no-hardlinks", "file://" + SOURCE.replace(os.sep, "/"), DEST],
+    ["clone", "--no-checkout", "--no-hardlinks", "git@example.invalid:example/reports.git", DEST],
+    ["clone", "--no-checkout", "--no-hardlinks", "ext::sh -c x", DEST],
+    ["clone", "--no-checkout", "--no-hardlinks", "relative/source", DEST],
+    ["clone", "--no-checkout", "--no-hardlinks", ".", DEST],
+    ["clone", "--no-checkout", "--no-hardlinks", SOURCE, "relative-destination"],
+    ["clone", "--no-checkout", "--no-hardlinks", SOURCE],
+    ["clone", "--no-checkout", "--no-hardlinks", SOURCE, DEST, "extra"],
+    ["clone", "--no-checkout", SOURCE, DEST],
+    ["clone", "--no-hardlinks", SOURCE, DEST],
+    ["clone", SOURCE, DEST],
+    ["clone", "--no-checkout", "--no-hardlinks", "--recurse-submodules", SOURCE, DEST],
+    ["clone", "--no-checkout", "--no-hardlinks", "-c", "core.hooksPath=x", SOURCE, DEST],
+    ["clone", "--no-checkout", "--no-hardlinks", "--config=core.hooksPath=x", SOURCE, DEST],
+    ["clone", "--no-checkout", "--no-hardlinks", "--template=" + SOURCE, SOURCE, DEST],
+    ["clone", "--no-checkout", "--no-hardlinks", "-u", "x", SOURCE, DEST],
+    ["clone", "--no-checkout", "--no-hardlinks", "--upload-pack=x", SOURCE, DEST],
+    ["clone", "--no-checkout", "--no-hardlinks", "--shared", SOURCE, DEST],
+    ["clone", "--no-checkout", "--no-hardlinks", "--reference", SOURCE, SOURCE, DEST],
+    ["clone", "--no-checkout", "--no-hardlinks", "--origin=x", SOURCE, DEST],
+    ["clone", "--no-checkout", "--no-hardlinks", "--separate-git-dir=" + SOURCE, SOURCE, DEST],
+    # fetching
+    ["fetch"],
+    ["fetch", URL],
+    ["fetch", "origin"],
+    ["fetch", "origin", "main"],
+    ["fetch", "--no-tags", "origin", "main"],
+    ["fetch", "--no-recurse-submodules", "origin", "main"],
+    [*FETCH, URL, "main"],
+    [*FETCH, "http://example.invalid/x.git", "main"],
+    [*FETCH, "../other.git", "main"],
+    [*FETCH, SOURCE, "main"],
+    [*FETCH, ".", "main"],
+    [*FETCH, "ext::sh -c x", "main"],
+    [*FETCH, "git@example.invalid:example/reports.git", "main"],
+    [*FETCH, "origin"],
+    [*FETCH],
+    [*FETCH, "origin", "main", "other"],
+    [*FETCH, "origin", "+refs/heads/main:refs/heads/main"],
+    [*FETCH, "origin", "main:main"],
+    [*FETCH, "origin", "refs/heads/main:refs/remotes/origin/main"],
+    [*FETCH, "origin", "+main"],
+    [*FETCH, "origin", "-x"],
+    [*FETCH, "origin", "ma\nin"],
+    [*FETCH, "--force", "origin", "main"],
+    [*FETCH, "-f", "origin", "main"],
+    [*FETCH, "--prune", "origin", "main"],
+    [*FETCH, "--all"],
+    [*FETCH, "--tags", "origin", "main"],
+    [*FETCH, "--upload-pack=x", "origin", "main"],
+    [*FETCH, "-o", "x", "origin", "main"],
+    [*FETCH, "--update-head-ok", "origin", "main"],
+    [*FETCH, "--recurse-submodules", "origin", "main"],
+    [*FETCH, "--unshallow", "origin", "main"],
+    [*FETCH, "--no-tags", "origin", "main"],
+    ["pull"],
+    ["pull", "origin", "main"],
+    # new repositories and remotes
+    ["init"],
+    ["init", "--quiet"],
+    ["init", "--initial-branch"],
+    ["init", "--initial-branch=-x"],
+    ["init", "--initial-branch=a..b"],
+    ["init", "--initial-branch=main", "somewhere"],
+    ["init", "--initial-branch=main", SOURCE],
+    ["init", "--initial-branch=main", "--initial-branch=other"],
+    ["init", "--template=" + SOURCE, "--initial-branch=main"],
+    ["init", "--separate-git-dir=" + SOURCE, "--initial-branch=main"],
+    ["init", "--shared", "--initial-branch=main"],
+    ["remote", "add", "origin", URL],
+    ["remote", "add", "origin", "ext::sh -c x"],
+    ["remote", "add", "origin", "relative/path"],
+    ["remote", "add", "origin"],
+    ["remote", "add", "-f", "origin", SOURCE],
+    ["remote", "add", "--mirror=push", "origin", SOURCE],
+    ["remote", "add", URL, SOURCE],
+    ["remote", "add", "origin", SOURCE, "extra"],
+    ["remote", "set-url", "origin", SOURCE],
+    ["remote", "remove", "origin"],
+    ["remote", "rename", "origin", "x"],
+    ["remote", "prune", "origin"],
+    # everything else
+    ["merge", "main"],
+    ["tag", "v1"],
+    ["tag", "-d", "v1"],
+    ["stash"],
+    ["stash", "pop"],
+    ["gc"],
+    ["prune"],
+    ["repack"],
+    ["update-ref", "refs/heads/main", SHA],
+    ["update-ref", "-d", "refs/heads/main"],
+    ["symbolic-ref", "HEAD", "refs/heads/x"],
+    ["cherry-pick", SHA],
+    ["revert", SHA],
+    ["am"],
+    ["apply", "x.patch"],
+    ["filter-branch"],
+    ["submodule", "update"],
+    ["notes", "add"],
+    ["reflog", "expire"],
+    ["bisect", "start"],
+    ["read-tree", "HEAD"],
+    ["commit-tree", SHA],
+    ["hash-object", "-w", "x"],
+    ["update-index", "--add", "x"],
+    ["send-pack", "origin"],
+    ["credential", "fill"],
+    ["rev-parse", "HEAD"],
+    ["status"],
+    [],
+    [""],
+    ["commit", "-m", 3],
+    [None],
+)
+
+#: Commands that only read. An explicit list, independent of the module.
+READ_PREFIXES = (
+    ("rev-parse",),
+    ("status",),
+    ("worktree", "list"),
+    ("merge-base",),
+    ("check-ignore",),
+    ("remote", "get-url"),
+    ("config", "--get"),
+    ("diff",),
+    ("--version",),
+)
+
+ISOLATION = {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1", "GIT_TERMINAL_PROMPT": "0"}
+IDENTITY_VARIABLES = ("GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL")
+
+
+class Recorder:
+    """The real runner without the user's Git configuration; it records every call."""
+
+    def __init__(self) -> None:
+        self.calls: list[list[str]] = []
+        self.timeouts: list[float | None] = []
+
+    def __call__(
+        self,
+        argv: Sequence[str],
+        *,
+        cwd: str | None = None,
+        env: Mapping[str, str] | None = None,
+        timeout: float | None = None,
+        input: str | None = None,
+    ) -> Completed:
+        self.calls.append([str(part) for part in argv])
+        self.timeouts.append(timeout)
+        merged = dict(proc.base_env() if env is None else env)
+        if env is None:
+            merged.update(ISOLATION)
+            for name in IDENTITY_VARIABLES:
+                merged.pop(name, None)
+        return proc.run(argv, cwd=cwd, env=merged, timeout=timeout, input=input)
+
+    def git(self) -> list[list[str]]:
+        return [git_args(call) for call in self.calls if is_git(call)]
+
+    def writes(self) -> list[list[str]]:
+        return [args for args in self.git() if not any(tuple(args[: len(p)]) == p for p in READ_PREFIXES)]
+
+
+def write(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "w", encoding="utf-8", newline="\n") as handle:
+        handle.write(text)
+
+
+def bare_git(repo: Path, *args: str) -> str:
+    """Read a bare repository; naming it works whatever ``safe.bareRepository`` says."""
+    return real_git(repo, f"--git-dir={repo}", *args)
+
+
+def refs(repo: Path) -> dict[str, str]:
+    run = real_git if (repo / ".git").exists() else bare_git
+    lines = run(repo, "for-each-ref", "--format=%(refname) %(objectname)").splitlines()
+    return dict(line.split(" ", 1) for line in lines)
+
+
+def rev(repo: Path, name: str) -> str:
+    return real_git(repo, "rev-parse", "--verify", name).strip()
+
+
+def user_state(repo: Path) -> dict[str, Any]:
+    """What belongs to the user in a work tree: HEAD, index, status and file bytes."""
+    tracked = [name for name in real_git(repo, "ls-files", "-z").split("\0") if name]
+    return {
+        "index": (repo / ".git" / "index").read_bytes(),
+        "head": real_git(repo, "rev-parse", "HEAD"),
+        "branch": real_git(repo, "symbolic-ref", "HEAD"),
+        "status": real_git(
+            repo, "--no-optional-locks", "status", "--porcelain=v1", "-z", "--untracked-files=all"
+        ),
+        "files": {name: (repo / name).read_bytes() for name in tracked if (repo / name).is_file()},
+    }
+
+
+def repository_state(repo: Path) -> dict[str, Any]:
+    state = user_state(repo)
+    state["refs"] = refs(repo)
+    state["worktrees"] = real_git(repo, "worktree", "list", "--porcelain")
+    state["config"] = (repo / ".git" / "config").read_bytes()
+    return state
+
+
+def tree_bytes(top: Path) -> dict[str, bytes]:
+    """Every file below ``top`` except the repository data."""
+    found: dict[str, bytes] = {}
+    for path in sorted(top.rglob("*")):
+        relative = path.relative_to(top)
+        if path.is_file() and relative.parts[0] != ".git":
+            found[relative.as_posix()] = path.read_bytes()
+    return found
+
+
+class RepositoryCase(unittest.TestCase):
+    """A project with a space and non-ASCII letters in its name, and a bare remote."""
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory(prefix="gvidanto ws ")
+        self.addCleanup(tmp.cleanup)
+        self.base = Path(tmp.name)
+        self.origin = self.base / "origin repo.git"
+        self.project = self.base / "reports проект with space"
+        self.other = self.base / "other clone"
+        self.origin.mkdir()
+        self.project.mkdir()
+        real_git(self.origin, "init", "--quiet", "--bare", "--initial-branch=main")
+        real_git(self.project, "init", "--quiet", "--initial-branch=main")
+        write(self.project / "README.md", "one\n")
+        write(self.project / "src" / "app.py", "VALUE = 1\n")
+        write(self.project / "src" / "old.py", "OLD = True\n")
+        real_git(self.project, "add", "-A")
+        real_git(self.project, "commit", "--quiet", "-m", "first")
+        real_git(self.project, "remote", "add", "origin", str(self.origin))
+        real_git(self.project, "push", "--quiet", "origin", "main")
+        real_git(self.project, "config", "--local", "user.name", "Demo Author")
+        real_git(self.project, "config", "--local", "user.email", "demo@example.invalid")
+        self.first = rev(self.project, "HEAD")
+        self.tree = self.project / ".gvidanto" / "work" / PROJECT_ID / PHASE_ID
+        self.runner = Recorder()
+
+    def advance_remote(self, name: str = "second.txt") -> str:
+        """Somebody else pushes a commit to the target branch."""
+        if not self.other.exists():
+            real_git(self.base, "clone", "--quiet", str(self.origin), str(self.other))
+        real_git(self.other, "pull", "--quiet", "--ff-only", "origin", "main")
+        write(self.other / name, f"content of {name}\n")
+        real_git(self.other, "add", "-A")
+        real_git(self.other, "commit", "--quiet", "-m", f"add {name}")
+        real_git(self.other, "push", "--quiet", "origin", "main")
+        return rev(self.other, "HEAD")
+
+    def prepare(self, **options: Any) -> workspace.PhaseWork:
+        settings: dict[str, Any] = {"project_id": PROJECT_ID, "phase_id": PHASE_ID, "target": "main"}
+        settings.update(options)
+        return workspace.prepare_phase(self.project, runner=self.runner, **settings)
+
+    def phase_with_commit(self) -> tuple[workspace.PhaseWork, str]:
+        work = self.prepare()
+        write(work.worktree / "src" / "app.py", "VALUE = 2\n")
+        sha = workspace.commit_all(work.worktree, "P1: change the value", runner=self.runner)
+        assert sha is not None
+        return work, sha
+
+
+class PlacesCase(unittest.TestCase):
+    """Three directories that differ only in what Git writes may happen there."""
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory(prefix="gvidanto places ")
+        self.addCleanup(tmp.cleanup)
+        base = Path(tmp.name)
+        self.plain = base / "plain"
+        self.sandbox = base / "sandbox"
+        self.phase_tree = base / "project" / ".gvidanto" / "work" / PROJECT_ID / PHASE_ID
+        self.empty = base / "empty"
+        write(self.plain / "file.txt", "x\n")
+        write(self.sandbox / ".git" / workspace.SANDBOX_MARKER, "x\n")
+        write(self.phase_tree / ".git", "gitdir: elsewhere\n")
+        self.empty.mkdir()
+
+
+class WriteListTest(PlacesCase):
+    """The pure check: the whole vector, by allowlist."""
+
+    def test_the_list_of_forms_is_closed(self) -> None:
+        self.assertEqual([form.name for form in workspace.ALLOWED_FORMS], FORM_NAMES)
+        self.assertEqual(
+            sorted({form.words[0] for form in workspace.ALLOWED_FORMS}),
+            ["add", "branch", "checkout", "clone", "commit", "config", "fetch", "init", "push", "remote", "worktree"],
+        )
+
+    def test_accepted_forms(self) -> None:
+        for args in ACCEPTED:
+            with self.subTest(args=args):
+                self.assertIsNone(workspace.check_write(args))
+                self.assertIsNone(workspace.check_write(args, sandbox=True))
+
+    def test_sandbox_forms_are_refused_outside_a_sandbox(self) -> None:
+        for args in SANDBOX_ONLY:
+            with self.subTest(args=args):
+                self.assertIsInstance(workspace.check_write(args), str)
+                self.assertIsNone(workspace.check_write(args, sandbox=True))
+
+    def test_refused_forms(self) -> None:
+        for args in REFUSED:
+            with self.subTest(args=args):
+                self.assertIsInstance(workspace.check_write(args), str)
+                self.assertIsInstance(workspace.check_write(args, sandbox=True), str)
+
+    def test_refused_forms_never_reach_the_runner(self) -> None:
+        runner = FakeRunner()
+        for directory in (self.plain, self.sandbox, self.phase_tree, self.empty):
+            git = workspace.GitWrite(directory, runner)
+            for args in REFUSED:
+                with self.subTest(place=directory.name, args=args):
+                    with self.assertRaises(errors.ReadOnlyViolation):
+                        git.run(args)
+        self.assertEqual(runner.calls, [])
+
+    def test_sandbox_forms_never_reach_the_runner_outside_a_sandbox(self) -> None:
+        runner = FakeRunner()
+        for directory in (self.plain, self.phase_tree, self.empty):
+            git = workspace.GitWrite(directory, runner)
+            for args in SANDBOX_ONLY:
+                with self.subTest(place=directory.name, args=args):
+                    with self.assertRaises(errors.ReadOnlyViolation):
+                        git.run(args)
+        self.assertEqual(runner.calls, [])
+
+    def test_an_unknown_option_is_refused_at_every_position(self) -> None:
+        for args in (*ACCEPTED, *SANDBOX_ONLY):
+            first = 2 if args[0] in ("worktree", "config", "remote") else 1
+            for position in range(first, len(args) + 1):
+                for option in ("--force", "-f", "--", "--end-of-options", "-c", "--quiet=1"):
+                    changed = [*args[:position], option, *args[position:]]
+                    with self.subTest(args=changed):
+                        self.assertIsInstance(workspace.check_write(changed, sandbox=True), str)
+
+    def test_the_number_of_arguments_is_exact(self) -> None:
+        for args in (*ACCEPTED, *SANDBOX_ONLY):
+            with self.subTest(args=args):
+                self.assertIsInstance(workspace.check_write(args[:-1], sandbox=True), str)
+                self.assertIsInstance(workspace.check_write([*args, "extra"], sandbox=True), str)
+
+    def test_every_safety_option_is_required(self) -> None:
+        required = {
+            "fetch": ["--no-tags", "--no-recurse-submodules"],
+            "branch": ["--no-track"],
+            "add": ["-A"],
+            "push": ["--no-follow-tags"],
+            "clone": ["--no-checkout", "--no-hardlinks"],
+            "checkout": ["--detach"],
+        }
+        seen = set()
+        for args in (*ACCEPTED, *SANDBOX_ONLY):
+            for option in required.get(args[0], []):
+                seen.add((args[0], option))
+                without = [arg for arg in args if arg != option]
+                with self.subTest(args=without):
+                    self.assertIsInstance(workspace.check_write(without, sandbox=True), str)
+        self.assertEqual(len(seen), sum(len(options) for options in required.values()))
+
+    def test_phase_branch_names(self) -> None:
+        for name in (BRANCH, "gvidanto/reports-20300101t000000z/p2", "gvidanto/a/m1.2_x"):
+            with self.subTest(name=name):
+                self.assertTrue(workspace.is_phase_branch(name))
+        for name in (
+            "main", "gvidanto", "gvidanto/", "gvidanto/demo-1", "gvidanto/demo-1/", "gvidanto/demo-1/p1/x",
+            "gvidanto/Demo-1/p1", "gvidanto/demo-1/P1", "gvidanto/demo 1/p1", "gvidanto/demo-1/p1.lock",
+            "gvidanto/demo-1/..", "gvidanto/-x/p1", "Gvidanto/demo-1/p1", "x/gvidanto/demo-1/p1",
+            "refs/heads/" + BRANCH, "", None, 7,
+        ):
+            with self.subTest(name=name):
+                self.assertFalse(workspace.is_phase_branch(name))
+
+    def test_commit_names(self) -> None:
+        for value in ("0" * 40, "abcdef0123456789" * 4, "f" * 64):
+            with self.subTest(value=value):
+                self.assertTrue(workspace.is_commit_sha(value))
+        for value in ("0" * 39, "0" * 41, "0" * 63, "A" * 40, "g" * 40, "HEAD", "main", "-" + "0" * 39, "", None,
+                      "0" * 40 + "\n", "0" * 40 + "^", "0" * 40 + "~1"):
+            with self.subTest(value=value):
+                self.assertFalse(workspace.is_commit_sha(value))
+
+
+def answering(url: str | None = "elsewhere/origin.git", reply: Reply = Reply(0, "", "")) -> FakeRunner:
+    """A runner that knows one remote address and answers every write with ``reply``."""
+
+    def respond(argv: Sequence[str]) -> Reply:
+        args = git_args(argv)
+        if args[:2] == ["config", "--get"]:
+            if args[2].endswith(".url") and url is not None:
+                return Reply(0, url + "\n", "")
+            return Reply(1, "", "")
+        return reply
+
+    return FakeRunner().on(is_git, respond)
+
+
+class GitWriteTest(PlacesCase):
+    """What is handed to the runner once a command is allowed."""
+
+    def test_command_shape_and_environment(self) -> None:
+        runner = answering()
+        env = {"EXAMPLE": "1"}
+        workspace.GitWrite(self.phase_tree, runner, env).run(["add", "-A"])
+        self.assertEqual(len(runner.calls), 1)
+        self.assertEqual(
+            runner.calls[0].argv,
+            ("git", "-C", str(self.phase_tree), "--no-optional-locks", "-c", "core.quotepath=false", "add", "-A"),
+        )
+        self.assertEqual(runner.calls[0].env, env)
+        self.assertIsNone(runner.calls[0].cwd)
+
+    def test_a_remote_is_looked_up_before_it_is_used(self) -> None:
+        runner = answering()
+        workspace.GitWrite(self.plain, runner).run([*PUSH, "origin", REFSPEC])
+        self.assertEqual(
+            [git_args(call.argv) for call in runner.calls],
+            [
+                ["config", "--get", "remote.origin.url"],
+                ["config", "--get", "remote.origin.pushurl"],
+                [*PUSH, "origin", REFSPEC],
+            ],
+        )
+
+    def test_a_name_that_is_not_a_configured_remote_is_refused(self) -> None:
+        for args in ([*PUSH, "backup", REFSPEC], [*FETCH, "backup", "main"]):
+            runner = answering(url=None)
+            with self.subTest(args=args[0]):
+                with self.assertRaises(errors.ReadOnlyViolation) as caught:
+                    workspace.GitWrite(self.plain, runner).run(args)
+                self.assertIn("not a configured remote", caught.exception.message)
+                self.assertEqual(
+                    [git_args(call.argv) for call in runner.calls], [["config", "--get", "remote.backup.url"]]
+                )
+
+    def test_a_remote_that_runs_a_program_is_refused(self) -> None:
+        runner = answering(url="ext::sh -c 'touch marker'")
+        with self.assertRaises(errors.ReadOnlyViolation) as caught:
+            workspace.GitWrite(self.plain, runner).run([*FETCH, "origin", "main"])
+        self.assertIn("transport helper", caught.exception.message)
+        self.assertEqual([git_args(call.argv)[0] for call in runner.calls], ["config"])
+
+    def test_timeouts(self) -> None:
+        seen: dict[str, float | None] = {}
+
+        def runner(argv: Sequence[str], *, cwd: Any = None, env: Any = None, timeout: Any = None,
+                   input: Any = None) -> Completed:
+            args = git_args(argv)
+            if args[:2] == ["config", "--get"]:
+                return Completed(tuple(argv), 0 if args[2].endswith(".url") else 1, "elsewhere\n", "")
+            seen[args[0]] = timeout
+            return Completed(tuple(argv), 0, "", "")
+
+        workspace.GitWrite(self.plain, runner).run([*FETCH, "origin", "main"])
+        workspace.GitWrite(self.plain, runner).run([*PUSH, "origin", REFSPEC])
+        workspace.GitWrite(self.plain, runner).run([*CLONE, SOURCE, DEST])
+        workspace.GitWrite(self.plain, runner).run(["branch", "--no-track", BRANCH, SHA])
+        workspace.GitWrite(self.plain, runner).run(["worktree", "add", TREE, BRANCH])
+        workspace.GitWrite(self.phase_tree, runner).run(["add", "-A"])
+        self.assertEqual(
+            seen, {"fetch": 600.0, "push": 600.0, "clone": 600.0, "branch": 120.0, "worktree": 120.0, "add": 120.0}
+        )
+        workspace.GitWrite(self.phase_tree, runner).run(["commit", "-m", "x"], timeout=5)
+        self.assertEqual(seen["commit"], 5)
+
+    def test_a_failure_is_a_git_error_with_a_redacted_excerpt(self) -> None:
+        runner = answering(reply=Reply(1, "", f"remote: denied for {TOKEN}\nfatal: rejected\n"))
+        with self.assertRaises(errors.GitError) as caught:
+            workspace.GitWrite(self.plain, runner).run([*PUSH, "origin", REFSPEC])
+        message = caught.exception.message
+        self.assertIn("git push failed with exit code 1", message)
+        self.assertIn("fatal: rejected", message)
+        self.assertIn("[redacted]", message)
+        self.assertNotIn(TOKEN, message)
+        self.assertEqual(caught.exception.detail, {"exit_code": 1})
+
+    def test_a_refusal_does_not_repeat_a_secret(self) -> None:
+        with self.assertRaises(errors.ReadOnlyViolation) as caught:
+            workspace.GitWrite(self.plain, FakeRunner()).run(["push", f"https://user:{TOKEN}@example.invalid/x.git"])
+        self.assertNotIn(TOKEN, caught.exception.message)
+
+    def test_staging_and_committing_need_a_phase_work_tree(self) -> None:
+        runner = FakeRunner()
+        for directory in (self.plain, self.empty, self.phase_tree.parent, self.phase_tree / "deeper"):
+            directory.mkdir(parents=True, exist_ok=True)
+            for args in (["add", "-A"], ["commit", "-m", "x"]):
+                with self.subTest(place=directory.name, args=args[0]):
+                    with self.assertRaises(errors.ReadOnlyViolation):
+                        workspace.GitWrite(directory, runner).run(args)
+        self.assertEqual(runner.calls, [])
+
+    def test_a_directory_without_a_git_file_is_not_a_phase_work_tree(self) -> None:
+        (self.phase_tree / ".git").unlink()
+        self.assertFalse(workspace.is_phase_tree(self.phase_tree))
+        runner = FakeRunner()
+        with self.assertRaises(errors.ReadOnlyViolation):
+            workspace.GitWrite(self.phase_tree, runner).run(["add", "-A"])
+        self.assertEqual(runner.calls, [])
+
+    def test_init_needs_an_empty_directory(self) -> None:
+        runner = FakeRunner()
+        for directory in (self.plain, self.sandbox, self.phase_tree, self.empty / "missing"):
+            with self.subTest(place=directory.name):
+                with self.assertRaises(errors.ReadOnlyViolation):
+                    workspace.GitWrite(directory, runner).run(["init", "--initial-branch=main"])
+        self.assertEqual(runner.calls, [])
+        accepting = answering()
+        workspace.GitWrite(self.empty, accepting).run(["init", "--initial-branch=main"])
+        self.assertEqual([git_args(call.argv) for call in accepting.calls], [["init", "--initial-branch=main"]])
+
+    def test_a_sandbox_is_recognised_by_its_marker_only(self) -> None:
+        self.assertTrue(workspace.is_sandbox(self.sandbox))
+        for directory in (self.plain, self.phase_tree, self.empty, self.sandbox / ".git"):
+            with self.subTest(place=directory.name):
+                self.assertFalse(workspace.is_sandbox(directory))
+        runner = answering()
+        workspace.GitWrite(self.sandbox, runner).run(["checkout", "--detach", SHA])
+        self.assertEqual([git_args(call.argv) for call in runner.calls], [["checkout", "--detach", SHA]])
+
+
+class RealGuardTest(RepositoryCase):
+    """The refused forms would change a real repository; none of them runs."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        real_git(self.project, "branch", "other")
+        real_git(self.project, "branch", BRANCH)
+        real_git(self.project, "push", "--quiet", "origin", "other")
+        write(self.project / "README.md", "edited by the user\n")
+        write(self.project / "notes заметки.txt", "untracked\n")
+
+    def state(self) -> dict[str, Any]:
+        return {"project": repository_state(self.project), "origin": refs(self.origin)}
+
+    def test_no_refused_form_changes_anything(self) -> None:
+        before = self.state()
+        git = workspace.GitWrite(self.project, self.runner)
+        for args in (*REFUSED, *SANDBOX_ONLY, ["add", "-A"], ["commit", "-m", "x"], ["init", "--initial-branch=x"]):
+            with self.subTest(args=args):
+                with self.assertRaises(errors.ReadOnlyViolation):
+                    git.run(args)
+        self.assertEqual(self.runner.calls, [])
+        self.assertEqual(self.state(), before)
+
+    def test_the_comparison_would_notice_what_the_guard_prevents(self) -> None:
+        """Run through plain Git, the same commands do change the repositories."""
+        before = self.state()
+        real_git(self.project, "push", "--quiet", "origin", ":other")
+        self.assertNotEqual(self.state()["origin"], before["origin"])
+        before = self.state()
+        real_git(self.project, "branch", "-D", "other")
+        self.assertNotEqual(self.state()["project"]["refs"], before["project"]["refs"])
+        before = self.state()
+        real_git(self.project, "add", "-A")
+        self.assertNotEqual(self.state()["project"]["index"], before["project"]["index"])
+        before = self.state()
+        real_git(self.project, "config", "--local", "user.name", "Somebody Else")
+        self.assertNotEqual(self.state()["project"]["config"], before["project"]["config"])
+
+    def test_a_directory_cannot_stand_in_for_a_remote(self) -> None:
+        backup = self.project / "backup"
+        backup.mkdir()
+        real_git(backup, "init", "--quiet", "--bare", "--initial-branch=main")
+        before = self.state()
+        with self.assertRaises(errors.ReadOnlyViolation):
+            workspace.GitWrite(self.project, self.runner).run([*PUSH, "backup", REFSPEC])
+        self.assertEqual(self.runner.writes(), [])
+        self.assertEqual(refs(backup), {})
+        self.assertEqual(self.state(), before)
+        # Plain Git reads the same name as a path and pushes into it.
+        real_git(self.project, "push", "--quiet", "backup", REFSPEC)
+        self.assertEqual(refs(backup), {"refs/heads/" + BRANCH: self.first})
+
+    def test_a_transport_helper_remote_is_never_contacted(self) -> None:
+        marker = self.base / "marker"
+        real_git(self.project, "remote", "add", "evil", f"ext::sh -c 'touch \"{marker.as_posix()}\"'")
+        before = self.state()
+        with self.assertRaises(errors.ReadOnlyViolation):
+            workspace.GitWrite(self.project, self.runner).run([*FETCH, "evil", "main"])
+        self.assertEqual(self.runner.writes(), [])
+        self.assertFalse(marker.exists())
+        self.assertEqual(self.state(), before)
+
+    def test_the_main_branch_cannot_be_pushed_from_the_project(self) -> None:
+        real_git(self.project, "commit", "--quiet", "-am", "local only")
+        before = refs(self.origin)
+        with self.assertRaises(errors.ReadOnlyViolation):
+            workspace.GitWrite(self.project, self.runner).run([*PUSH, "origin", MAIN_REFSPEC])
+        with self.assertRaises(errors.ReadOnlyViolation):
+            workspace.push_branch(self.project, "main", runner=self.runner)
+        self.assertEqual(self.runner.calls, [])
+        self.assertEqual(refs(self.origin), before)
+        self.assertEqual(before["refs/heads/main"], self.first)
+
+
+class EnsureExcludedTest(RepositoryCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.exclude = self.project / ".git" / "info" / "exclude"
+
+    def test_the_line_is_added_once(self) -> None:
+        old = self.exclude.read_bytes() if self.exclude.exists() else b""
+        write(self.project / ".gvidanto" / "gvidanto.json", "{}\n")
+        self.assertIn("?? .gvidanto/", real_git(self.project, "status", "--porcelain"))
+        self.assertIs(workspace.ensure_excluded(self.project, runner=self.runner), True)
+        expected = old + (b"" if not old or old.endswith(b"\n") else b"\n") + b"/.gvidanto/\n"
+        self.assertEqual(self.exclude.read_bytes(), expected)
+        self.assertEqual(real_git(self.project, "status", "--porcelain"), "")
+        self.assertIs(workspace.ensure_excluded(self.project, runner=self.runner), False)
+        self.assertEqual(self.exclude.read_bytes(), expected)
+        self.assertEqual([p.name for p in self.exclude.parent.iterdir() if p.name != "exclude"], [])
+
+    def test_only_two_reads_are_run(self) -> None:
+        workspace.ensure_excluded(self.project, runner=self.runner)
+        self.assertEqual(
+            self.runner.git(), [["check-ignore", "-q", ".gvidanto/"], ["rev-parse", "--git-common-dir"]]
+        )
+        self.assertEqual(self.runner.writes(), [])
+
+    def test_it_works_before_the_directory_exists(self) -> None:
+        self.assertFalse((self.project / ".gvidanto").exists())
+        self.assertIs(workspace.ensure_excluded(self.project, runner=self.runner), True)
+        self.assertIs(workspace.ensure_excluded(self.project, runner=self.runner), False)
+        self.assertFalse((self.project / ".gvidanto").exists())
+
+    def test_existing_content_is_kept_byte_for_byte(self) -> None:
+        self.exclude.parent.mkdir(exist_ok=True)
+        self.exclude.write_bytes(b"*.tmp\r\n# no newline at the end")
+        self.assertIs(workspace.ensure_excluded(self.project, runner=self.runner), True)
+        self.assertEqual(self.exclude.read_bytes(), b"*.tmp\r\n# no newline at the end\n/.gvidanto/\n")
+
+    def test_a_missing_info_directory_is_created(self) -> None:
+        shutil.rmtree(self.exclude.parent, ignore_errors=True)
+        self.assertIs(workspace.ensure_excluded(self.project, runner=self.runner), True)
+        self.assertEqual(self.exclude.read_bytes(), b"/.gvidanto/\n")
+
+    def test_a_project_that_ignores_the_directory_itself_is_left_alone(self) -> None:
+        write(self.project / ".gitignore", ".gvidanto/\n")
+        old = self.exclude.read_bytes() if self.exclude.exists() else None
+        self.assertIs(workspace.ensure_excluded(self.project, runner=self.runner), False)
+        self.assertEqual(self.exclude.read_bytes() if self.exclude.exists() else None, old)
+
+    def test_a_linked_work_tree_uses_the_shared_exclude_file(self) -> None:
+        linked = self.base / "linked tree"
+        real_git(self.project, "worktree", "add", "--quiet", "-b", "side", str(linked))
+        self.assertIs(workspace.ensure_excluded(linked, runner=self.runner), True)
+        self.assertTrue(self.exclude.read_bytes().endswith(b"/.gvidanto/\n"))
+        self.assertIs(workspace.ensure_excluded(linked, runner=self.runner), False)
+        self.assertIs(workspace.ensure_excluded(self.project, runner=self.runner), False)
+
+    def test_the_user_work_tree_is_not_touched(self) -> None:
+        write(self.project / "README.md", "edited by the user\n")
+        before = user_state(self.project)
+        workspace.ensure_excluded(self.project, runner=self.runner)
+        self.assertEqual(user_state(self.project), before)
+
+    def test_outside_a_repository_it_fails_and_writes_nothing(self) -> None:
+        outside = self.base / "no repository"
+        outside.mkdir()
+        with self.assertRaises(errors.GitError):
+            workspace.ensure_excluded(outside, runner=self.runner)
+        self.assertEqual(list(outside.iterdir()), [])
+
+
+class PreparePhaseTest(RepositoryCase):
+    def test_the_branch_starts_at_the_fresh_remote_target(self) -> None:
+        second = self.advance_remote()
+        self.assertEqual(rev(self.project, "refs/heads/main"), self.first)
+        self.assertEqual(rev(self.project, "refs/remotes/origin/main"), self.first)
+        work = self.prepare()
+        self.assertEqual(work, workspace.PhaseWork(BRANCH, self.tree, second, True))
+        self.assertNotEqual(second, self.first)
+        self.assertEqual(rev(self.project, "refs/heads/" + BRANCH), second)
+        self.assertEqual(rev(self.project, "refs/heads/main"), self.first)
+        self.assertEqual(rev(self.tree, "HEAD"), second)
+        self.assertEqual(real_git(self.tree, "symbolic-ref", "HEAD").strip(), "refs/heads/" + BRANCH)
+        self.assertEqual((self.tree / "second.txt").read_bytes(), b"content of second.txt\n")
+        self.assertEqual(real_git(self.tree, "status", "--porcelain"), "")
+
+    def test_the_writes_are_exactly_these(self) -> None:
+        second = self.advance_remote()
+        self.prepare()
+        self.assertEqual(
+            self.runner.writes(),
+            [
+                [*FETCH, "origin", "main"],
+                ["branch", "--no-track", BRANCH, second],
+                ["worktree", "add", "--quiet", str(self.tree), BRANCH],
+            ],
+        )
+        self.assertEqual(
+            set(refs(self.project)),
+            {"refs/heads/main", "refs/remotes/origin/main", "refs/heads/" + BRANCH},
+        )
+        self.assertNotIn("[branch", (self.project / ".git" / "config").read_text(encoding="utf-8"))
+
+    def test_a_dirty_user_work_tree_stays_byte_identical(self) -> None:
+        self.advance_remote()
+        write(self.project / "README.md", "edited by the user\n")
+        write(self.project / "src" / "app.py", "VALUE = 'staged'\n")
+        real_git(self.project, "add", "src/app.py")
+        write(self.project / "notes заметки.txt", "untracked\n")
+        before = user_state(self.project)
+        self.assertIn("README.md", before["status"])
+        self.assertIn("notes заметки.txt", before["status"])
+        self.prepare()
+        self.assertEqual(user_state(self.project), before)
+        self.assertEqual((self.project / "notes заметки.txt").read_bytes(), b"untracked\n")
+        self.assertEqual((self.project / "README.md").read_bytes(), b"edited by the user\n")
+        self.assertEqual(before["branch"].strip(), "refs/heads/main")
+        self.assertEqual(before["head"].strip(), self.first)
+        self.assertEqual((self.tree / "README.md").read_bytes(), b"one\n")
+
+    def test_a_second_call_finds_everything_and_creates_nothing(self) -> None:
+        second = self.advance_remote()
+        first_call = self.prepare()
+        before = repository_state(self.project)
+        self.runner.calls.clear()
+        again = self.prepare()
+        self.assertEqual(again, workspace.PhaseWork(BRANCH, self.tree, second, False))
+        self.assertEqual((again.branch, again.worktree, again.base_sha), (first_call.branch, first_call.worktree,
+                                                                           first_call.base_sha))
+        self.assertEqual(self.runner.writes(), [])
+        self.assertEqual(repository_state(self.project), before)
+
+    def test_a_later_call_keeps_the_base_when_the_target_moved_on(self) -> None:
+        second = self.advance_remote()
+        self.prepare()
+        third = self.advance_remote("third.txt")
+        write(self.tree / "work.txt", "in progress\n")
+        before = repository_state(self.project)
+        self.runner.calls.clear()
+        again = self.prepare()
+        self.assertEqual(again, workspace.PhaseWork(BRANCH, self.tree, second, False))
+        self.assertNotEqual(third, second)
+        self.assertEqual(self.runner.writes(), [])
+        self.assertEqual(repository_state(self.project), before)
+        self.assertEqual(rev(self.project, "refs/remotes/origin/main"), second)
+        self.assertEqual((self.tree / "work.txt").read_bytes(), b"in progress\n")
+
+    def test_the_base_survives_commits_on_the_phase_branch(self) -> None:
+        work, sha = self.phase_with_commit()
+        again = self.prepare()
+        self.assertEqual(again.base_sha, self.first)
+        self.assertEqual(rev(self.project, "refs/heads/" + BRANCH), sha)
+        self.assertFalse(again.created)
+        self.assertEqual(work.base_sha, self.first)
+
+    def test_without_fetch_the_known_remote_state_is_used(self) -> None:
+        self.advance_remote()
+        work = self.prepare(fetch=False)
+        self.assertEqual(work.base_sha, self.first)
+        self.assertEqual(
+            self.runner.writes(),
+            [["branch", "--no-track", BRANCH, self.first], ["worktree", "add", "--quiet", str(self.tree), BRANCH]],
+        )
+        self.assertEqual(rev(self.project, "refs/remotes/origin/main"), self.first)
+
+    def test_without_a_remote_the_local_target_is_used(self) -> None:
+        real_git(self.project, "remote", "remove", "origin")
+        write(self.project / "local.txt", "local\n")
+        real_git(self.project, "add", "local.txt")
+        real_git(self.project, "commit", "--quiet", "-m", "local")
+        local = rev(self.project, "HEAD")
+        work = self.prepare()
+        self.assertEqual(work, workspace.PhaseWork(BRANCH, self.tree, local, True))
+        self.assertEqual(
+            self.runner.writes(),
+            [["branch", "--no-track", BRANCH, local], ["worktree", "add", "--quiet", str(self.tree), BRANCH]],
+        )
+
+    def test_an_existing_branch_without_a_work_tree_is_reused(self) -> None:
+        real_git(self.project, "branch", BRANCH, self.first)
+        self.advance_remote()
+        work = self.prepare()
+        self.assertEqual(work, workspace.PhaseWork(BRANCH, self.tree, self.first, True))
+        self.assertEqual(self.runner.writes(), [["worktree", "add", "--quiet", str(self.tree), BRANCH]])
+        self.assertEqual(rev(self.project, "refs/heads/" + BRANCH), self.first)
+
+    def test_an_occupied_directory_is_never_overwritten(self) -> None:
+        write(self.tree / "kept.txt", "somebody's file\n")
+        before = refs(self.project)
+        with self.assertRaises(errors.ProjectError):
+            self.prepare()
+        self.assertEqual(self.runner.writes(), [])
+        self.assertEqual(refs(self.project), before)
+        self.assertEqual(tree_bytes(self.tree), {"kept.txt": b"somebody's file\n"})
+
+    def test_a_work_tree_on_another_branch_is_refused(self) -> None:
+        real_git(self.project, "worktree", "add", "--quiet", "-b", "something-else", str(self.tree), self.first)
+        before = repository_state(self.project)
+        with self.assertRaises(errors.ProjectError) as caught:
+            self.prepare()
+        self.assertIn(BRANCH, caught.exception.message)
+        self.assertEqual(self.runner.writes(), [])
+        self.assertEqual(repository_state(self.project), before)
+
+    def test_a_target_that_the_remote_does_not_have(self) -> None:
+        before = refs(self.project)
+        with self.assertRaises(errors.GitError):
+            self.prepare(target="release")
+        self.assertEqual(refs(self.project), before)
+        self.assertFalse(self.tree.exists())
+        self.assertEqual(self.runner.writes(), [[*FETCH, "origin", "release"]])
+
+    def test_a_fetch_that_leaves_the_tracking_branch_behind_is_an_error(self) -> None:
+        real_git(self.project, "config", "remote.origin.fetch", "+refs/heads/other:refs/remotes/origin/other")
+        self.advance_remote()
+        with self.assertRaises(errors.GitError) as caught:
+            self.prepare()
+        self.assertIn("refs/remotes/origin/main", caught.exception.message)
+        self.assertNotIn("refs/heads/" + BRANCH, refs(self.project))
+        self.assertFalse(self.tree.exists())
+        self.assertEqual(self.runner.writes(), [[*FETCH, "origin", "main"]])
+
+    def test_only_the_top_directory_of_a_work_tree_is_a_project(self) -> None:
+        outside = self.base / "no repository"
+        outside.mkdir()
+        for directory in (self.project / "src", outside):
+            with self.subTest(directory=directory.name):
+                with self.assertRaises(errors.ProjectError):
+                    workspace.prepare_phase(
+                        directory, project_id=PROJECT_ID, phase_id=PHASE_ID, target="main", runner=self.runner
+                    )
+        self.assertEqual(self.runner.writes(), [])
+        self.assertFalse((self.project / "src" / ".gvidanto").exists())
+
+    def test_malformed_names_stop_before_any_command(self) -> None:
+        runner = FakeRunner()
+        good = {"project_id": PROJECT_ID, "phase_id": PHASE_ID, "target": "main", "remote": "origin"}
+        bad = (
+            ("project_id", "Demo"), ("project_id", "../x"), ("project_id", ""), ("project_id", "a/b"),
+            ("phase_id", "P1/.."), ("phase_id", ""), ("phase_id", "a b"), ("phase_id", ".."), ("phase_id", "p.lock"),
+            ("target", "--upload-pack=x"), ("target", "a..b"), ("target", "main\n"), ("target", ""),
+            ("target", "+main"), ("target", "main:main"),
+            ("remote", URL), ("remote", "../x"), ("remote", "-x"), ("remote", "ext::sh"), ("remote", ""),
+            ("remote", None),
+        )
+        for key, value in bad:
+            with self.subTest(key=key, value=value):
+                with self.assertRaises(errors.UsageError):
+                    workspace.prepare_phase(self.project, runner=runner, **{**good, key: value})
+        self.assertEqual(runner.calls, [])
+        self.assertFalse((self.project / ".gvidanto").exists())
+
+    def test_worktree_path(self) -> None:
+        self.assertEqual(workspace.worktree_path(self.project, PROJECT_ID, PHASE_ID), self.tree)
+        for project_id, phase_id in (("Demo", "P1"), ("demo-1", "a/b"), ("..", "P1"), ("demo-1", "..")):
+            with self.subTest(project_id=project_id, phase_id=phase_id):
+                with self.assertRaises(errors.UsageError):
+                    workspace.worktree_path(self.project, project_id, phase_id)
+
+
+class CommitAllTest(RepositoryCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.work = self.prepare()
+        self.runner.calls.clear()
+
+    def test_every_change_becomes_one_commit(self) -> None:
+        write(self.tree / "README.md", "two\n")
+        write(self.tree / "new file.txt", "new\n")
+        write(self.tree / "отчёт файл.txt", "данные\n")
+        (self.tree / "src" / "old.py").unlink()
+        message = "P1: change the report\n\nSecond paragraph."
+        sha = workspace.commit_all(self.tree, message, runner=self.runner)
+        self.assertEqual(sha, rev(self.tree, "HEAD"))
+        self.assertEqual(rev(self.project, "refs/heads/" + BRANCH), sha)
+        self.assertEqual(rev(self.tree, "HEAD~1"), self.first)
+        changed = real_git(self.tree, "-c", "core.quotepath=false", "show", "--name-status", "--format=", "HEAD")
+        self.assertEqual(
+            sorted(changed.splitlines()),
+            ["A\tnew file.txt", "A\tотчёт файл.txt", "D\tsrc/old.py", "M\tREADME.md"],
+        )
+        self.assertEqual(real_git(self.tree, "log", "-1", "--format=%B").strip(), message)
+        self.assertEqual(
+            real_git(self.tree, "log", "-1", "--format=%an <%ae>|%cn <%ce>").strip(),
+            "Demo Author <demo@example.invalid>|Demo Author <demo@example.invalid>",
+        )
+        self.assertEqual(real_git(self.tree, "status", "--porcelain"), "")
+        self.assertEqual(self.runner.writes(), [["add", "-A"], ["commit", "--quiet", "-m", message]])
+
+    def test_nothing_changed_gives_none_and_no_commit(self) -> None:
+        before = repository_state(self.project)
+        index = (self.project / ".git" / "worktrees" / PHASE_ID / "index").read_bytes()
+        self.assertIsNone(workspace.commit_all(self.tree, "nothing to say", runner=self.runner))
+        self.assertEqual(self.runner.writes(), [])
+        self.assertEqual(repository_state(self.project), before)
+        self.assertEqual((self.project / ".git" / "worktrees" / PHASE_ID / "index").read_bytes(), index)
+        self.assertEqual(rev(self.tree, "HEAD"), self.first)
+        self.assertEqual(real_git(self.project, "rev-list", "--count", "--all").strip(), "1")
+
+    def test_a_change_that_cancels_itself_gives_none(self) -> None:
+        write(self.tree / "README.md", "two\n")
+        sha = workspace.commit_all(self.tree, "P1: two", runner=self.runner)
+        self.assertIsNotNone(sha)
+        write(self.tree / "README.md", "two\n")
+        self.assertIsNone(workspace.commit_all(self.tree, "P1: again", runner=self.runner))
+        self.assertEqual(rev(self.tree, "HEAD"), sha)
+
+    def test_the_user_work_tree_is_not_committed_from(self) -> None:
+        write(self.project / "README.md", "edited by the user\n")
+        write(self.project / "notes заметки.txt", "untracked\n")
+        before = user_state(self.project)
+        write(self.tree / "README.md", "two\n")
+        sha = workspace.commit_all(self.tree, "P1: two", runner=self.runner)
+        self.assertEqual(user_state(self.project), before)
+        names = real_git(self.tree, "show", "--name-only", "--format=", str(sha)).split()
+        self.assertEqual(names, ["README.md"])
+        self.assertEqual(real_git(self.tree, "show", f"{sha}:README.md"), "two\n")
+
+    def test_without_an_identity_nothing_is_staged_or_committed(self) -> None:
+        real_git(self.project, "config", "--local", "--unset", "user.name")
+        real_git(self.project, "config", "--local", "--unset", "user.email")
+        write(self.tree / "README.md", "two\n")
+        with self.assertRaises(errors.ProjectError) as caught:
+            workspace.commit_all(self.tree, "P1: two", runner=self.runner)
+        for expected in ("user.name", "user.email", "git config user.name", "git config user.email"):
+            self.assertIn(expected, caught.exception.message)
+        self.assertEqual(self.runner.writes(), [])
+        self.assertEqual(real_git(self.tree, "diff", "--cached", "--name-only"), "")
+        self.assertEqual(rev(self.tree, "HEAD"), self.first)
+
+    def test_half_an_identity_is_not_enough(self) -> None:
+        real_git(self.project, "config", "--local", "--unset", "user.email")
+        write(self.tree / "README.md", "two\n")
+        with self.assertRaises(errors.ProjectError) as caught:
+            workspace.commit_all(self.tree, "P1: two", runner=self.runner)
+        self.assertIn("(user.email missing)", caught.exception.message)
+        self.assertEqual(self.runner.writes(), [])
+        self.assertEqual(rev(self.tree, "HEAD"), self.first)
+
+    def test_only_a_phase_work_tree_is_committed(self) -> None:
+        write(self.project / "README.md", "edited by the user\n")
+        plain = self.project / ".gvidanto" / "work" / PROJECT_ID / "P9"
+        write(plain / "file.txt", "not a work tree\n")
+        elsewhere = self.base / "linked tree"
+        real_git(self.project, "worktree", "add", "--quiet", "-b", "side", str(elsewhere))
+        write(elsewhere / "README.md", "changed\n")
+        before = repository_state(self.project)
+        for directory in (self.project, plain, elsewhere, self.tree / "src", self.project / ".gvidanto"):
+            with self.subTest(directory=directory.name):
+                with self.assertRaises(errors.ReadOnlyViolation):
+                    workspace.commit_all(directory, "x", runner=self.runner)
+        self.assertEqual(self.runner.calls, [])
+        self.assertEqual(repository_state(self.project), before)
+        self.assertEqual(rev(elsewhere, "HEAD"), self.first)
+
+    def test_a_message_that_git_could_misread_is_refused(self) -> None:
+        write(self.tree / "README.md", "two\n")
+        for message in ("", "   ", "--amend", "-m", "bad\x00byte", "bad\rreturn", None, 7):
+            with self.subTest(message=message):
+                with self.assertRaises(errors.UsageError):
+                    workspace.commit_all(self.tree, message, runner=self.runner)  # type: ignore[arg-type]
+        self.assertEqual(self.runner.calls, [])
+        self.assertEqual(rev(self.tree, "HEAD"), self.first)
+
+    def test_a_hook_that_rejects_the_commit_is_reported_without_secrets(self) -> None:
+        hook = self.project / ".git" / "hooks" / "pre-commit"
+        write(hook, f"#!/bin/sh\necho \"policy says no {TOKEN}\" >&2\nexit 1\n")
+        os.chmod(hook, 0o755)
+        write(self.tree / "README.md", "two\n")
+        with self.assertRaises(errors.GitError) as caught:
+            workspace.commit_all(self.tree, "P1: two", runner=self.runner)
+        message = caught.exception.message
+        self.assertIn("git commit failed with exit code 1", message)
+        self.assertIn("policy says no [redacted]", message)
+        self.assertNotIn(TOKEN, message)
+        self.assertEqual(rev(self.tree, "HEAD"), self.first)
+        hook.unlink()
+        sha = workspace.commit_all(self.tree, "P1: two", runner=self.runner)
+        self.assertEqual(sha, rev(self.tree, "HEAD"))
+        self.assertNotEqual(sha, self.first)
+
+
+class PushBranchTest(RepositoryCase):
+    def test_exactly_the_phase_branch_is_pushed(self) -> None:
+        work, sha = self.phase_with_commit()
+        self.assertEqual(refs(self.origin), {"refs/heads/main": self.first})
+        self.runner.calls.clear()
+        self.assertIsNone(workspace.push_branch(work.worktree, BRANCH, runner=self.runner))
+        self.assertEqual(refs(self.origin), {"refs/heads/main": self.first, "refs/heads/" + BRANCH: sha})
+        self.assertEqual(self.runner.writes(), [[*PUSH, "origin", REFSPEC]])
+        self.assertEqual(self.runner.timeouts[-1], 600.0)
+        self.assertEqual(rev(self.project, f"refs/remotes/origin/{BRANCH}"), sha)
+        self.assertEqual(rev(self.project, "refs/heads/main"), self.first)
+
+    def test_a_fix_updates_the_same_branch(self) -> None:
+        work, sha = self.phase_with_commit()
+        workspace.push_branch(work.worktree, BRANCH, runner=self.runner)
+        write(work.worktree / "src" / "app.py", "VALUE = 3\n")
+        fix = workspace.commit_all(work.worktree, "P1: fix the value", runner=self.runner)
+        workspace.push_branch(work.worktree, BRANCH, runner=self.runner)
+        self.assertNotEqual(fix, sha)
+        self.assertEqual(refs(self.origin), {"refs/heads/main": self.first, "refs/heads/" + BRANCH: fix})
+
+    def test_other_branches_are_refused_before_any_command(self) -> None:
+        work, _ = self.phase_with_commit()
+        real_git(self.project, "branch", "feature/x", self.first)
+        self.runner.calls.clear()
+        for branch in ("main", "feature/x", "gvidanto/demo-1", "gvidanto/demo-1/p1/x", "+" + BRANCH, ":" + BRANCH,
+                       REFSPEC, "refs/heads/" + BRANCH, "--all", "", None):
+            with self.subTest(branch=branch):
+                with self.assertRaises(errors.ReadOnlyViolation):
+                    workspace.push_branch(work.worktree, branch, runner=self.runner)  # type: ignore[arg-type]
+        for remote in (URL, "../other", str(self.origin), "-x", "", None):
+            with self.subTest(remote=remote):
+                with self.assertRaises(errors.UsageError):
+                    workspace.push_branch(work.worktree, BRANCH, remote, runner=self.runner)  # type: ignore[arg-type]
+        self.assertEqual(self.runner.calls, [])
+        self.assertEqual(refs(self.origin), {"refs/heads/main": self.first})
+
+    def test_a_rewritten_branch_is_not_forced_onto_the_remote(self) -> None:
+        work, sha = self.phase_with_commit()
+        workspace.push_branch(work.worktree, BRANCH, runner=self.runner)
+        real_git(work.worktree, "commit", "--quiet", "--amend", "-m", "rewritten")
+        self.assertNotEqual(rev(work.worktree, "HEAD"), sha)
+        with self.assertRaises(errors.GitError):
+            workspace.push_branch(work.worktree, BRANCH, runner=self.runner)
+        self.assertEqual(refs(self.origin), {"refs/heads/main": self.first, "refs/heads/" + BRANCH: sha})
+
+    def test_tags_are_not_pushed_even_when_the_project_asks_for_it(self) -> None:
+        work, sha = self.phase_with_commit()
+        real_git(self.project, "config", "--local", "push.followTags", "true")
+        real_git(work.worktree, "tag", "-a", "v-local", "-m", "a local tag")
+        workspace.push_branch(work.worktree, BRANCH, runner=self.runner)
+        self.assertEqual(refs(self.origin), {"refs/heads/main": self.first, "refs/heads/" + BRANCH: sha})
+
+    def test_an_unknown_remote_name_pushes_nowhere(self) -> None:
+        work, _ = self.phase_with_commit()
+        self.runner.calls.clear()
+        with self.assertRaises(errors.ReadOnlyViolation):
+            workspace.push_branch(work.worktree, BRANCH, "upstream", runner=self.runner)
+        self.assertEqual(self.runner.writes(), [])
+        self.assertEqual(refs(self.origin), {"refs/heads/main": self.first})
+
+
+class CleanCheckoutTest(RepositoryCase):
+    def setUp(self) -> None:
+        super().setUp()
+        write(self.project / "README.md", "two\n")
+        write(self.project / "data файл.txt", "данные\n")
+        real_git(self.project, "add", "-A")
+        real_git(self.project, "commit", "--quiet", "-m", "second")
+        self.second = rev(self.project, "HEAD")
+        write(self.project / "README.md", "not committed\n")
+        write(self.project / "untracked.txt", "not committed either\n")
+        self.dest = self.base / "clean copy копия"
+        self.first_files = {"README.md": b"one\n", "src/app.py": b"VALUE = 1\n", "src/old.py": b"OLD = True\n"}
+
+    def test_exactly_the_commit_without_repository_data(self) -> None:
+        before = repository_state(self.project)
+        found = workspace.clean_checkout(self.project, self.first, self.dest, keep_git=False, runner=self.runner)
+        self.assertEqual(found, self.dest)
+        self.assertEqual(tree_bytes(self.dest), self.first_files)
+        self.assertFalse((self.dest / ".git").exists())
+        self.assertEqual(repository_state(self.project), before)
+        self.assertEqual(
+            self.runner.writes(),
+            [[*CLONE, str(self.project), str(self.dest)], ["checkout", "--quiet", "--detach", self.first]],
+        )
+
+    def test_newer_commits_and_uncommitted_changes_stay_out(self) -> None:
+        workspace.clean_checkout(self.project, self.second, self.dest, keep_git=True, runner=self.runner)
+        expected = dict(self.first_files)
+        expected.update({"README.md": b"two\n", "data файл.txt": "данные\n".encode("utf-8")})
+        self.assertEqual(tree_bytes(self.dest), expected)
+        self.assertEqual((self.dest / ".git" / "HEAD").read_text(encoding="utf-8"), self.second + "\n")
+        self.assertEqual(real_git(self.dest, "status", "--porcelain"), "")
+        self.assertTrue(workspace.is_sandbox(self.dest))
+        self.assertEqual((self.project / "README.md").read_bytes(), b"not committed\n")
+
+    def test_a_phase_work_tree_can_be_the_source(self) -> None:
+        work, sha = self.phase_with_commit()
+        write(work.worktree / "src" / "app.py", "VALUE = 'not committed'\n")
+        workspace.clean_checkout(work.worktree, sha, self.dest, keep_git=False, runner=self.runner)
+        self.assertEqual(tree_bytes(self.dest)["src/app.py"], b"VALUE = 2\n")
+        workspace.clean_checkout(self.project, sha, self.base / "second copy", keep_git=False, runner=self.runner)
+        self.assertEqual(tree_bytes(self.base / "second copy"), tree_bytes(self.dest))
+
+    def test_an_existing_destination_is_never_used(self) -> None:
+        write(self.dest / "kept.txt", "kept\n")
+        empty = self.base / "empty"
+        empty.mkdir()
+        for dest in (self.dest, empty):
+            with self.subTest(dest=dest.name):
+                with self.assertRaises(errors.ProjectError):
+                    workspace.clean_checkout(self.project, self.first, dest, keep_git=False, runner=self.runner)
+        self.assertEqual(self.runner.calls, [])
+        self.assertEqual(tree_bytes(self.dest), {"kept.txt": b"kept\n"})
+        self.assertEqual(list(empty.iterdir()), [])
+
+    def test_only_a_full_commit_name_is_accepted(self) -> None:
+        for sha in (self.first[:12], "main", "HEAD", "-x", "--upload-pack=x", "", None, self.first + "^"):
+            with self.subTest(sha=sha):
+                with self.assertRaises(errors.UsageError):
+                    workspace.clean_checkout(self.project, sha, self.dest, keep_git=False,  # type: ignore[arg-type]
+                                             runner=self.runner)
+        self.assertEqual(self.runner.calls, [])
+        self.assertFalse(self.dest.exists())
+
+    def test_an_unknown_commit_leaves_nothing_behind(self) -> None:
+        before = repository_state(self.project)
+        with self.assertRaises(errors.GitError):
+            workspace.clean_checkout(self.project, "0" * 40, self.dest, keep_git=True, runner=self.runner)
+        self.assertFalse(self.dest.exists())
+        self.assertEqual(repository_state(self.project), before)
+
+    def test_a_directory_that_is_no_repository_leaves_nothing_behind(self) -> None:
+        plain = self.base / "plain"
+        plain.mkdir()
+        with self.assertRaises(errors.GitError):
+            workspace.clean_checkout(plain, self.first, self.dest, keep_git=True, runner=self.runner)
+        self.assertFalse(self.dest.exists())
+
+
+class ReadHelpersTest(RepositoryCase):
+    def setUp(self) -> None:
+        super().setUp()
+        write(self.project / "README.md", "two\n")
+        write(self.project / "data файл.txt", "данные\n")
+        real_git(self.project, "mv", "src/old.py", "src/renamed.py")
+        real_git(self.project, "add", "-A")
+        real_git(self.project, "commit", "--quiet", "-m", "second")
+        self.second = rev(self.project, "HEAD")
+
+    def test_changed_paths(self) -> None:
+        found = workspace.changed_paths(self.project, self.first, self.second, runner=self.runner)
+        self.assertEqual(sorted(found), ["README.md", "data файл.txt", "src/old.py", "src/renamed.py"])
+        self.assertEqual(workspace.changed_paths(self.project, self.second, self.second, runner=self.runner), [])
+        self.assertEqual(self.runner.writes(), [])
+
+    def test_diff_text(self) -> None:
+        text = workspace.diff_text(self.project, self.first, self.second, runner=self.runner)
+        for expected in ("diff --git a/README.md b/README.md", "-one", "+two", "+данные", "deleted file mode",
+                         "+++ b/src/renamed.py"):
+            self.assertIn(expected, text)
+        self.assertEqual(workspace.diff_text(self.project, self.second, self.second, runner=self.runner), "")
+        self.assertEqual(self.runner.writes(), [])
+        for args in self.runner.git():
+            self.assertEqual(args[:3], ["diff", "--no-ext-diff", "--no-textconv"])
+
+    def test_only_full_commit_names_are_compared(self) -> None:
+        runner = FakeRunner()
+        for function in (workspace.changed_paths, workspace.diff_text):
+            for base, head in (("main", self.second), (self.first, "HEAD"), ("--output=x", self.second),
+                               (self.first[:10], self.second), (self.first, None)):
+                with self.subTest(function=function.__name__, base=base, head=head):
+                    with self.assertRaises(errors.UsageError):
+                        function(self.project, base, head, runner=runner)
+        self.assertEqual(runner.calls, [])
+
+    def test_head_sha(self) -> None:
+        self.assertEqual(workspace.head_sha(self.project, runner=self.runner), self.second)
+        empty = self.base / "unborn"
+        empty.mkdir()
+        real_git(empty, "init", "--quiet", "--initial-branch=main")
+        with self.assertRaises(errors.GitError):
+            workspace.head_sha(empty, runner=self.runner)
+
+
+class RemoveTreeTest(unittest.TestCase):
+    def test_read_only_files_are_removed_and_a_missing_path_is_fine(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="gvidanto rm ") as name:
+            top = Path(name) / "tree with space"
+            write(top / "a" / "locked.txt", "x\n")
+            os.chmod(top / "a" / "locked.txt", 0o444)
+            keep = Path(name) / "keep.txt"
+            write(keep, "kept\n")
+            workspace.remove_tree(top)
+            self.assertFalse(top.exists())
+            workspace.remove_tree(top)
+            self.assertEqual(sorted(p.name for p in Path(name).iterdir()), ["keep.txt"])
+
+
+class SandboxTest(unittest.TestCase):
+    """The fictional project of the offline run, and one phase inside it."""
+
+    FILES = {"reports/export.py": "def to_csv(rows, columns):\n    return ''\n", "README.md": "Reports\n"}
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory(prefix="gvidanto box ")
+        self.addCleanup(tmp.cleanup)
+        self.base = Path(tmp.name) / "sand box песочница"
+        self.runner = Recorder()
+
+    def test_a_sandbox_is_a_project_with_a_local_remote(self) -> None:
+        box = workspace.create_sandbox(self.base, self.FILES, runner=self.runner)
+        self.assertEqual((box.origin, box.project, box.target), (self.base / "origin.git", self.base / "project",
+                                                                  "main"))
+        self.assertEqual(box.base_sha, rev(box.project, "HEAD"))
+        self.assertEqual(refs(box.origin), {"refs/heads/main": box.base_sha})
+        self.assertEqual(bare_git(box.origin, "rev-parse", "--is-bare-repository").strip(), "true")
+        self.assertEqual(real_git(box.project, "symbolic-ref", "HEAD").strip(), "refs/heads/main")
+        self.assertEqual(tree_bytes(box.project), {name: text.encode("utf-8") for name, text in self.FILES.items()})
+        self.assertEqual(
+            real_git(box.project, "log", "-1", "--format=%an <%ae>|%cn <%ce>|%s").strip(),
+            "Demo Author <demo@example.invalid>|Demo Author <demo@example.invalid>|Initial commit",
+        )
+        self.assertTrue(Path(real_git(box.project, "remote", "get-url", "origin").strip()).samefile(box.origin))
+        self.assertTrue(workspace.is_sandbox(box.project))
+        self.assertEqual(
+            self.runner.writes(),
+            [
+                ["init", "--quiet", "--bare", "--initial-branch=main"],
+                ["init", "--quiet", "--initial-branch=main"],
+                ["config", "--local", "user.name", "Demo Author"],
+                ["config", "--local", "user.email", "demo@example.invalid"],
+                ["config", "--local", "commit.gpgsign", "false"],
+                ["config", "--local", "core.autocrlf", "false"],
+                ["remote", "add", "origin", str(box.origin)],
+                ["add", "-A"],
+                ["commit", "--quiet", "-m", "Initial commit"],
+                [*PUSH, "origin", MAIN_REFSPEC],
+            ],
+        )
+
+    def test_no_command_names_an_address_outside_the_machine(self) -> None:
+        workspace.create_sandbox(self.base, self.FILES, runner=self.runner)
+        self.assertTrue(self.runner.calls)
+        for call in self.runner.calls:
+            self.assertEqual(os.path.basename(call[0]).lower().removesuffix(".exe"), "git")
+            for part in call:
+                for marker in ("http://", "https://", "ssh://", "git@"):
+                    self.assertNotIn(marker, part)
+
+    def test_one_phase_from_work_tree_to_pushed_branch(self) -> None:
+        box = workspace.create_sandbox(self.base, self.FILES, runner=self.runner)
+        work = workspace.prepare_phase(
+            box.project, project_id=PROJECT_ID, phase_id=PHASE_ID, target="main", runner=self.runner
+        )
+        self.assertEqual(work.base_sha, box.base_sha)
+        write(work.worktree / "reports" / "export.py", "def to_csv(rows, columns):\n    return ','.join(columns)\n")
+        sha = workspace.commit_all(work.worktree, "P1: write the header", runner=self.runner)
+        workspace.push_branch(work.worktree, work.branch, runner=self.runner)
+        self.assertEqual(refs(box.origin), {"refs/heads/main": box.base_sha, "refs/heads/" + BRANCH: sha})
+        self.assertEqual(workspace.changed_paths(box.project, box.base_sha, str(sha), runner=self.runner),
+                         ["reports/export.py"])
+        self.assertEqual(real_git(box.project, "status", "--porcelain"), "")
+        with self.assertRaises(errors.ReadOnlyViolation):
+            workspace.push_branch(box.project, "main", runner=self.runner)
+
+    def test_an_occupied_directory_is_refused(self) -> None:
+        write(self.base / "kept.txt", "kept\n")
+        with self.assertRaises(errors.ProjectError):
+            workspace.create_sandbox(self.base, self.FILES, runner=self.runner)
+        self.assertEqual(self.runner.calls, [])
+        self.assertEqual(tree_bytes(self.base), {"kept.txt": b"kept\n"})
+
+    def test_bad_input_is_refused_before_anything_is_created(self) -> None:
+        cases: tuple[tuple[Mapping[str, str], str], ...] = (
+            ({}, "main"),
+            ({"../escape.txt": "x"}, "main"),
+            ({os.path.abspath(os.path.join(os.sep, "srv", "x.txt")): "x"}, "main"),
+            ({".git/hooks/pre-commit": "x"}, "main"),
+            ({".gvidanto/state.json": "x"}, "main"),
+            (self.FILES, "--upload-pack=x"),
+            (self.FILES, "a..b"),
+        )
+        for files, target in cases:
+            with self.subTest(files=sorted(files), target=target):
+                with self.assertRaises(errors.UsageError):
+                    workspace.create_sandbox(self.base, files, target=target, runner=self.runner)
+        self.assertEqual(self.runner.calls, [])
+        self.assertFalse(self.base.exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

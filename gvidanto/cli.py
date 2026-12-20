@@ -2,22 +2,36 @@
 
 Exit codes: ``0`` success, ``1`` a blocking problem was found, ``2`` wrong
 usage, ``3`` unexpected internal error.
+
+The commands of a run (``start``, ``step``, ``submit``, ``status``,
+``pause``, ``resume``, ``order``) print one JSON object with ``--json``:
+the next action, or ``{"ok": false, "error": {...}}`` when the module
+refused. What the user wrote reaches them in files, never as an argument.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
-from typing import Any, Sequence
+from pathlib import Path
+from typing import Any, Callable, Sequence
 
-from gvidanto import __version__, actions, doctor
-from gvidanto.errors import GvidantoError, UsageError
+from gvidanto import __version__, actions, doctor, paths
+from gvidanto.errors import GvidantoError, ProjectError, SourceMissing, UsageError, ValidationError
 
 EXIT_OK = 0
 EXIT_BLOCKED = 1
 EXIT_USAGE = 2
 EXIT_INTERNAL = 3
+
+#: The largest request, result or order file that is read.
+MAX_INPUT_BYTES = 4 * 1024 * 1024
+
+#: Options of ``start`` that describe the request. They belong to ``--text``;
+#: a request file carries them itself.
+_REQUEST_OPTIONS = ("plan", "target", "project", "language", "plan_only", "simulate")
 
 
 class _Parser(argparse.ArgumentParser):
@@ -58,7 +72,88 @@ def build_parser() -> argparse.ArgumentParser:
     cmd.add_argument("--json", action="store_true", help="print JSON instead of text")
 
     commands.add_parser("version", help="print the version")
+
+    cmd = _run_parser(
+        commands,
+        "start",
+        "start a run, or show the next step of the active one",
+        "Start a run in the project. With a run already active nothing is replaced: its next step is shown.",
+    )
+    source = cmd.add_mutually_exclusive_group(required=True)
+    source.add_argument("--request-json", metavar="FILE", help="the request as a JSON file inside the project")
+    source.add_argument("--text", metavar="TEXT", help="the request in words (for use by hand)")
+    cmd.add_argument("--plan", metavar="FILE", help="a plan file inside the project to carry out")
+    cmd.add_argument("--target", metavar="BRANCH", help="target branch (default: the repository default branch)")
+    cmd.add_argument("--project", metavar="ID", help="identifier of the run (default: made from the request)")
+    cmd.add_argument("--language", metavar="TAG", help="language of the user, such as en or pt-BR")
+    cmd.add_argument("--plan-only", action="store_true", help="plan only; nothing is implemented without an order")
+    cmd.add_argument("--simulate", action="store_true", help="simulate pull requests; nothing leaves this machine")
+    cmd.add_argument(
+        "--allow-self",
+        action="store_true",
+        help="accept the plugin's own repository as the project (for developing Gvidanto itself)",
+    )
+
+    _run_parser(
+        commands,
+        "step",
+        "perform the module's own actions and print the next one",
+        "Repeatable: without a submission the same action with the same revision is printed.",
+    )
+
+    cmd = _run_parser(
+        commands,
+        "submit",
+        "hand in the result of the pending action",
+        "The result must name the pending action and the revision it was issued for.",
+    )
+    cmd.add_argument("--action", metavar="NAME", required=True, help="the action the result answers")
+    cmd.add_argument("--revision", metavar="N", required=True, type=_revision, help="the revision of that action")
+    result = cmd.add_mutually_exclusive_group(required=True)
+    result.add_argument("--result-file", metavar="FILE", help="the result as a file inside the project")
+    result.add_argument("--empty", action="store_true", help="the action has no result (SHOW_PLAN)")
+
+    _run_parser(
+        commands,
+        "status",
+        "show where the run stands",
+        "Reads only: no file and no directory is created or changed.",
+    )
+    _run_parser(commands, "pause", "pause the run", "Nothing is closed, deleted or undone.")
+    _run_parser(
+        commands,
+        "resume",
+        "continue the run from its stored state",
+        "Continuing is not an answer: open questions are shown again, and no right is granted.",
+    )
+
+    cmd = _run_parser(
+        commands,
+        "order",
+        "record the owner's order to execute a plan",
+        "For a run that was started for a plan only.",
+    )
+    cmd.add_argument("--execute", action="store_true", required=True, help="execute the plan that is ready")
+    cmd.add_argument(
+        "--result-file", metavar="FILE", required=True, help='a JSON file inside the project: {"quote": "..."}'
+    )
+    # A later subcommand (such as ``demo``) adds its parser here and its
+    # function to ``_COMMANDS`` below.
     return parser
+
+
+def _revision(value: str) -> int:
+    if not value.isascii() or not value.isdigit():
+        raise argparse.ArgumentTypeError("expected a whole number from 0")
+    return int(value)
+
+
+def _run_parser(commands: Any, name: str, summary: str, description: str) -> argparse.ArgumentParser:
+    """A subcommand that works on the run of one project."""
+    cmd = commands.add_parser(name, help=summary, description=description)
+    cmd.add_argument("--repo", metavar="PATH", required=True, help="project directory")
+    cmd.add_argument("--json", action="store_true", help="print JSON instead of text")
+    return cmd
 
 
 def _write(text: str) -> None:
@@ -95,6 +190,147 @@ def _cmd_actions(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+# -- the commands of a run ---------------------------------------------------------
+
+
+def _project(args: argparse.Namespace) -> Path:
+    project = Path(os.path.abspath(args.repo))
+    if not project.is_dir():
+        raise ProjectError(f"the project directory does not exist: {args.repo}")
+    return project
+
+
+def _read_input(project: Path, name: str, what: str) -> str:
+    """The text of a file the Manager wrote. It must lie inside the project."""
+    path = Path(name)
+    if not path.is_absolute():
+        path = project / path
+    if not paths.is_inside(path, project):
+        raise ProjectError(f"the {what} must be inside the project directory: {name}")
+    try:
+        if path.stat().st_size > MAX_INPUT_BYTES:
+            raise ValidationError(f"the {what} is larger than {MAX_INPUT_BYTES} bytes: {name}")
+        data = path.read_bytes()
+    except FileNotFoundError:
+        raise SourceMissing(f"the {what} does not exist: {name}") from None
+    except OSError as exc:
+        raise SourceMissing(f"the {what} cannot be read: {name}: {exc.strerror or type(exc).__name__}") from exc
+    try:
+        return data.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        raise ValidationError(f"the {what} is not UTF-8 text: {name}") from None
+
+
+def _engine(project: Path) -> Any:
+    # Imported here, so that the diagnostics start without the engine.
+    from gvidanto.engine import Engine
+
+    return Engine(project)
+
+
+def _request(args: argparse.Namespace, project: Path) -> Any:
+    if args.request_json is not None:
+        given = [name for name in _REQUEST_OPTIONS if getattr(args, name) not in (None, False)]
+        if given:
+            names = ", ".join("--" + name.replace("_", "-") for name in given)
+            raise UsageError(f"a request file carries its own options; leave out {names}")
+        from gvidanto import agentio
+
+        request, _ = agentio.parse_result(_read_input(project, args.request_json, "request file"))
+        return request
+    return {
+        "text": args.text,
+        "plan_file": args.plan,
+        "target": args.target,
+        "project": args.project,
+        "language": args.language,
+        "plan_only": args.plan_only,
+        "simulate": args.simulate,
+    }
+
+
+def _run_start(args: argparse.Namespace, project: Path) -> Any:
+    return _engine(project).start(_request(args, project), allow_self=args.allow_self)
+
+
+def _run_step(args: argparse.Namespace, project: Path) -> Any:
+    return _engine(project).step()
+
+
+def _run_submit(args: argparse.Namespace, project: Path) -> Any:
+    payload: Any = {} if args.empty else _read_input(project, args.result_file, "result file")
+    return _engine(project).submit(args.action, args.revision, payload)
+
+
+def _run_status(args: argparse.Namespace, project: Path) -> Any:
+    return _engine(project).status()
+
+
+def _run_pause(args: argparse.Namespace, project: Path) -> Any:
+    return _engine(project).pause()
+
+
+def _run_resume(args: argparse.Namespace, project: Path) -> Any:
+    return _engine(project).resume()
+
+
+def _run_order(args: argparse.Namespace, project: Path) -> Any:
+    return _engine(project).order_execute(_read_input(project, args.result_file, "order file"))
+
+
+def _human(result: Any) -> str:
+    action = result.action
+    who = result.actor if result.role is None else f"{result.actor}: {result.role}"
+    lines = [result.text.rstrip("\n"), "", f"Next: {action['action']} ({who}) - {action['reason']}"]
+    return "\n".join(lines)
+
+
+def _error(exc: GvidantoError) -> dict[str, Any]:
+    problems = getattr(exc, "problems", None) or []
+    return {"ok": False, "error": {"code": exc.code, "message": exc.message, "problems": list(problems)}}
+
+
+def _cmd_run(call: Callable[[argparse.Namespace, Path], Any]) -> Callable[[argparse.Namespace], int]:
+    """A command of a run: one answer on standard output, also for a refusal."""
+
+    def command(args: argparse.Namespace) -> int:
+        try:
+            result = call(args, _project(args))
+        except UsageError:
+            raise
+        except GvidantoError as exc:
+            if args.json:
+                _write(_dump(_error(exc)))
+            else:
+                sys.stderr.write(f"gvidanto: {exc.code}: {exc.message}\n")
+                for problem in getattr(exc, "problems", None) or []:
+                    sys.stderr.write(f"  - {problem}\n")
+            return EXIT_BLOCKED
+        _write(_dump(result.to_dict()) if args.json else _human(result))
+        return EXIT_OK
+
+    return command
+
+
+def _cmd_version(args: argparse.Namespace) -> int:
+    _write(f"gvidanto {__version__}")
+    return EXIT_OK
+
+
+_COMMANDS: dict[str, Callable[[argparse.Namespace], int]] = {
+    "version": _cmd_version,
+    "doctor": _cmd_doctor,
+    "actions": _cmd_actions,
+    "start": _cmd_run(_run_start),
+    "step": _cmd_run(_run_step),
+    "submit": _cmd_run(_run_submit),
+    "status": _cmd_run(_run_status),
+    "pause": _cmd_run(_run_pause),
+    "resume": _cmd_run(_run_resume),
+    "order": _cmd_run(_run_order),
+}
+
+
 def _configure_streams() -> None:
     """Emit UTF-8 regardless of the console code page."""
     for stream in (sys.stdout, sys.stderr):
@@ -114,14 +350,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.command is None:
             parser.print_help()
             return EXIT_USAGE
-        if args.command == "version":
-            _write(f"gvidanto {__version__}")
-            return EXIT_OK
-        if args.command == "doctor":
-            return _cmd_doctor(args)
-        if args.command == "actions":
-            return _cmd_actions(args)
-        raise UsageError(f"unknown command: {args.command}")
+        command = _COMMANDS.get(args.command)
+        if command is None:
+            raise UsageError(f"unknown command: {args.command}")
+        return command(args)
     except UsageError as exc:
         sys.stderr.write(f"gvidanto: {exc.message}\n")
         return EXIT_USAGE

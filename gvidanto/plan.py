@@ -1,0 +1,459 @@
+"""Validation of the Planner's plan and the rights a plan needs.
+
+A plan is accepted only as a whole. Every mandatory result maps to a phase
+and a criterion (R-GOALMODE-4); a plan the user supplied keeps its stages,
+their order and their criteria (R-PLANMODE-1); and the rights of every
+phase, the last one included, are known before the first phase starts
+(R-SURVEY-1).
+"""
+
+from __future__ import annotations
+
+import re
+from typing import Any
+
+from gvidanto import survey
+from gvidanto.errors import StateError, ValidationError
+from gvidanto.gitio import is_branch_name
+from gvidanto.state import PERMISSION_KINDS, grant_for, is_phase_id, phase_branch
+from gvidanto.textutil import squeeze
+
+#: Rounds of questions a run may have before it stops and says so.
+MAX_SURVEY_ROUNDS = 3
+
+ORIGINS = ("source", "added")
+
+_PLAN_REQUIRED = {"goal", "phases"}
+_PLAN_OPTIONAL = {"included", "excluded", "assumptions", "coverage", "questions"}
+_PHASE_REQUIRED = {"id", "title", "result", "boundaries", "criteria"}
+_PHASE_OPTIONAL = {"depends_on", "checks", "permissions", "merge_conditions", "post_merge"}
+_CRITERION_REQUIRED = {"id", "text"}
+_CRITERION_OPTIONAL = {"mandatory", "origin"}
+_COVERAGE_KEYS = {"requirement", "phase", "criteria"}
+
+_AC_NUMBER = re.compile(r"^[1-9][0-9]{0,3}$")
+
+
+def _is_text(value: Any) -> bool:
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _keys(problems: list[str], where: str, value: dict[str, Any], required: set[str], optional: set[str]) -> None:
+    missing = sorted(required - set(value))
+    unknown = sorted(str(key) for key in set(value) - required - optional)
+    if missing:
+        problems.append(f"{where}: missing {', '.join(missing)}")
+    if unknown:
+        problems.append(f"{where}: unknown {', '.join(unknown)}")
+
+
+def _starts_with_id(text: str, identifier: str) -> bool:
+    """Whether ``text`` begins with ``identifier`` as a whole word ("Q1: ...")."""
+    return re.match(rf"\s*{re.escape(identifier)}(?![0-9A-Za-z_])", text) is not None
+
+
+def rounds_exhausted(state: dict[str, Any], *, limit: int = MAX_SURVEY_ROUNDS) -> bool:
+    """Whether another round of questions would exceed the limit of rounds."""
+    return state["counters"]["survey_rounds"] >= limit
+
+
+# -- one phase ----------------------------------------------------------------
+
+
+def _criteria(problems: list[str], where: str, raw: Any, phase_id: str | None, used: set[str]) -> list[dict[str, Any]]:
+    if not isinstance(raw, list) or not raw:
+        problems.append(f"{where}: a phase needs at least one criterion")
+        return []
+    found: list[dict[str, Any]] = []
+    for index, item in enumerate(raw):
+        place = f"{where}[{index}]"
+        if not isinstance(item, dict):
+            problems.append(f"{place}: expected an object")
+            continue
+        before = len(problems)
+        _keys(problems, place, item, _CRITERION_REQUIRED, _CRITERION_OPTIONAL)
+        identifier = item.get("id")
+        if "id" in item:
+            prefix = f"{phase_id}-AC" if phase_id is not None else None
+            if not isinstance(identifier, str):
+                problems.append(f"{place}.id: expected a text")
+            elif prefix is not None and not (
+                identifier.startswith(prefix) and _AC_NUMBER.match(identifier[len(prefix):])
+            ):
+                problems.append(f"{place}.id: expected {prefix} and a number, found {identifier!r}")
+            elif identifier in used:
+                problems.append(f"{place}.id: {identifier} is used twice")
+            else:
+                used.add(identifier)
+        if "text" in item and not _is_text(item["text"]):
+            problems.append(f"{place}.text: expected a verifiable criterion")
+        mandatory = item.get("mandatory", True)
+        if not isinstance(mandatory, bool):
+            problems.append(f"{place}.mandatory: expected true or false")
+        origin = item.get("origin", "added")
+        if origin not in ORIGINS:
+            problems.append(f"{place}.origin: expected one of {', '.join(ORIGINS)}")
+        if len(problems) == before:
+            found.append({"id": identifier, "text": item["text"].strip(), "mandatory": mandatory, "origin": origin})
+    return found
+
+
+def _phase_ids(raw_phases: list[Any], project_id: str) -> list[tuple[str | None, str | None]]:
+    """For every phase its usable identifier, or why it has none.
+
+    Read before anything else, so that a reference to a phase is judged
+    against the real list and one unreadable phase does not make every
+    reference to it look wrong as well.
+    """
+    found: list[tuple[str | None, str | None]] = []
+    lowered: set[str] = set()
+    for item in raw_phases:
+        if not isinstance(item, dict) or "id" not in item:
+            found.append((None, None))
+            continue
+        identifier = item["id"]
+        if not is_phase_id(identifier) or not is_branch_name(phase_branch(project_id, identifier)):
+            found.append((None, "invalid"))
+        elif identifier.lower() in lowered:
+            found.append((None, "repeated"))
+        else:
+            lowered.add(identifier.lower())
+            found.append((identifier, None))
+    return found
+
+
+def _phase(
+    problems: list[str],
+    where: str,
+    item: Any,
+    *,
+    ids: list[tuple[str | None, str | None]],
+    index: int,
+    used: set[str],
+) -> dict[str, Any] | None:
+    if not isinstance(item, dict):
+        problems.append(f"{where}: expected an object")
+        return None
+    before = len(problems)
+    _keys(problems, where, item, _PHASE_REQUIRED, _PHASE_OPTIONAL)
+    usable, trouble = ids[index]
+    if trouble == "invalid":
+        problems.append(
+            f"{where}.id: expected a phase identifier of letters, digits, dots, dashes or underscores "
+            "that can also name a branch"
+        )
+    elif trouble == "repeated":
+        problems.append(f"{where}.id: {item['id']} is used twice (identifiers differ by more than case)")
+    for key in ("title", "result", "boundaries"):
+        if key in item and not _is_text(item[key]):
+            problems.append(f"{where}.{key}: expected a non-empty text")
+
+    earlier = [identifier for identifier, _ in ids[:index] if identifier is not None]
+    others = [identifier for identifier, _ in ids[index:] if identifier is not None]
+    unreadable_earlier = any(identifier is None for identifier, _ in ids[:index])
+    depends: list[str] = []
+    raw_depends = item.get("depends_on", [])
+    if not isinstance(raw_depends, list):
+        problems.append(f"{where}.depends_on: expected a list of phase identifiers")
+    else:
+        for position, other in enumerate(raw_depends):
+            if isinstance(other, str) and other in earlier:
+                if other not in depends:
+                    depends.append(other)
+            elif not isinstance(other, str) or other in others or not unreadable_earlier:
+                problems.append(
+                    f"{where}.depends_on[{position}]: {other!r} is not an earlier phase; "
+                    "a phase depends only on phases before it"
+                )
+
+    criteria: list[dict[str, Any]] = []
+    if "criteria" in item:
+        raw_criteria = item["criteria"]
+        criteria = _criteria(problems, f"{where}.criteria", raw_criteria, usable, used)
+        readable = isinstance(raw_criteria, list) and len(criteria) == len(raw_criteria)
+        if readable and criteria and not any(entry["mandatory"] for entry in criteria):
+            problems.append(f"{where}.criteria: a phase needs at least one mandatory criterion")
+    checks = survey.validate_checks(item.get("checks", []), problems=problems, where=f"{where}.checks")
+    permissions = survey.kind_list(item.get("permissions", []), problems=problems, where=f"{where}.permissions")
+    merge_conditions = survey.text_list(
+        item.get("merge_conditions", []), problems=problems, where=f"{where}.merge_conditions"
+    )
+    post_merge = survey.text_list(item.get("post_merge", []), problems=problems, where=f"{where}.post_merge")
+    if len(problems) != before or usable is None:
+        return None
+    return {
+        "id": usable,
+        "title": item["title"].strip(),
+        "result": item["result"].strip(),
+        "boundaries": item["boundaries"].strip(),
+        "depends_on": depends,
+        "criteria": criteria,
+        "checks": checks,
+        "permissions": permissions,
+        "merge_conditions": merge_conditions,
+        "post_merge": post_merge,
+    }
+
+
+# -- the plan as a whole --------------------------------------------------------
+
+
+def _source_stages(state: dict[str, Any]) -> list[dict[str, Any]]:
+    stages = state["detection"].get("stages")
+    if not isinstance(stages, list) or not stages:
+        raise StateError("the run is in PLAN mode but records no stages of the supplied plan")
+    for stage in stages:
+        if (
+            not isinstance(stage, dict)
+            or not isinstance(stage.get("id"), str)
+            or not isinstance(stage.get("criteria"), list)
+            or not all(isinstance(entry, str) for entry in stage["criteria"])
+        ):
+            raise StateError("the recorded stages of the supplied plan are damaged")
+    return stages
+
+
+def _check_preservation(problems: list[str], stages: list[dict[str, Any]], raw_phases: list[Any]) -> None:
+    """A supplied plan keeps its stages, their order and their criteria."""
+    expected = [stage["id"] for stage in stages]
+    by_id: dict[str, dict[str, Any]] = {}
+    found: list[str] = []
+    for phase in raw_phases:
+        if isinstance(phase, dict) and isinstance(phase.get("id"), str):
+            found.append(phase["id"])
+            by_id.setdefault(phase["id"], phase)
+    for identifier in expected:
+        if identifier not in found:
+            problems.append(
+                f"stage {identifier}: the supplied plan has this stage and the plan does not; "
+                "stages are not dropped, merged or renamed without the owner"
+            )
+    for identifier in found:
+        if identifier not in expected:
+            problems.append(
+                f"stage {identifier}: the supplied plan has no such stage; "
+                "stages are not added, split or renamed without the owner"
+            )
+    if sorted(found) == sorted(expected) and found != expected:
+        moved = next(have for have, want in zip(found, expected) if have != want)
+        problems.append(
+            f"stage {moved}: out of order; the supplied plan has {', '.join(expected)} "
+            f"and the plan has {', '.join(found)}"
+        )
+
+    def texts(phase: dict[str, Any], origin: str | None) -> set[str]:
+        raw = phase.get("criteria")
+        return {
+            squeeze(entry["text"])
+            for entry in (raw if isinstance(raw, list) else [])
+            if isinstance(entry, dict)
+            and isinstance(entry.get("text"), str)
+            and (origin is None or entry.get("origin", "added") == origin)
+        }
+
+    for stage in stages:
+        phase = by_id.get(stage["id"])
+        if phase is None:
+            continue
+        wanted = [squeeze(entry) for entry in stage["criteria"]]
+        for text in wanted:
+            if text in texts(phase, "source"):
+                continue
+            if text in texts(phase, None):
+                problems.append(
+                    f"stage {stage['id']}: the criterion {text!r} comes from the supplied plan "
+                    "and must have origin source"
+                )
+                continue
+            elsewhere = [other for other, entry in by_id.items() if other != stage["id"] and text in texts(entry, None)]
+            if elsewhere:
+                problems.append(
+                    f"stage {stage['id']}: its criterion {text!r} was moved to phase {elsewhere[0]}; "
+                    "criteria stay in their stage"
+                )
+            else:
+                problems.append(
+                    f"stage {stage['id']}: its criterion {text!r} is missing or reworded; copy it exactly"
+                )
+        raw = phase.get("criteria")
+        for entry in raw if isinstance(raw, list) else []:
+            if (
+                isinstance(entry, dict)
+                and entry.get("origin") == "source"
+                and isinstance(entry.get("text"), str)
+                and squeeze(entry["text"]) not in wanted
+            ):
+                problems.append(
+                    f"stage {stage['id']}: criterion {entry.get('id')!r} has origin source, but the supplied "
+                    "plan has no such criterion in this stage; mark it added or copy the source text exactly"
+                )
+
+
+def validate_plan(obj: Any, *, state: dict[str, Any]) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
+    """``(plan, [])`` for a valid plan, or ``(None, questions)`` for a new round.
+
+    A result that carries questions asks them instead of planning: its plan
+    body is ignored, and each question must give its reason. Every problem
+    of a rejected result is reported at once.
+    """
+    if not isinstance(obj, dict):
+        raise ValidationError("the plan is not a JSON object", problems=["plan: expected an object"])
+    problems: list[str] = []
+    unknown = sorted(str(key) for key in set(obj) - _PLAN_REQUIRED - _PLAN_OPTIONAL)
+    if unknown:
+        problems.append(f"plan: unknown {', '.join(unknown)}")
+    raw_questions = obj.get("questions", [])
+    if raw_questions != []:
+        questions = survey.validate_questions(
+            raw_questions,
+            problems=problems,
+            where="plan.questions",
+            require_reason=True,
+            existing_ids=[item["id"] for item in state["questions"]],
+        )
+        if problems:
+            raise ValidationError("the questions of the Planner are not valid", problems=problems)
+        return None, questions
+
+    missing = sorted(_PLAN_REQUIRED - set(obj))
+    if missing:
+        problems.append(f"plan: missing {', '.join(missing)}")
+    if "goal" in obj and not _is_text(obj["goal"]):
+        problems.append("plan.goal: expected the goal in one or two sentences")
+    included = survey.text_list(obj.get("included", []), problems=problems, where="plan.included")
+    excluded = survey.text_list(obj.get("excluded", []), problems=problems, where="plan.excluded")
+    assumptions = survey.text_list(obj.get("assumptions", []), problems=problems, where="plan.assumptions")
+
+    raw_phases = obj.get("phases")
+    phases: list[dict[str, Any]] = []
+    phase_names: list[str] = []
+    criteria_of: dict[str, set[str]] = {}
+    # False when a phase could not be read: a reference to "some phase" is
+    # then not judged, because the phase it names may be the unreadable one.
+    phases_readable = False
+    if "phases" in obj:
+        if not isinstance(raw_phases, list) or not raw_phases:
+            problems.append("plan.phases: a plan needs at least one phase")
+            raw_phases = []
+        else:
+            ids = _phase_ids(raw_phases, state["project_id"])
+            phase_names = [identifier for identifier, _ in ids if identifier is not None]
+            phases_readable = len(phase_names) == len(raw_phases)
+            used: set[str] = set()
+            for index, item in enumerate(raw_phases):
+                phase = _phase(problems, f"plan.phases[{index}]", item, ids=ids, index=index, used=used)
+                if phase is not None:
+                    phases.append(phase)
+                    criteria_of[phase["id"]] = {entry["id"] for entry in phase["criteria"]}
+
+    coverage: list[dict[str, Any]] = []
+    raw_coverage = obj.get("coverage", [])
+    if not isinstance(raw_coverage, list):
+        problems.append("plan.coverage: expected a list")
+        raw_coverage = []
+    for index, item in enumerate(raw_coverage):
+        place = f"plan.coverage[{index}]"
+        if not isinstance(item, dict) or set(item) != _COVERAGE_KEYS:
+            problems.append(f"{place}: expected exactly requirement, phase and criteria")
+            continue
+        before = len(problems)
+        if not _is_text(item["requirement"]):
+            problems.append(f"{place}.requirement: expected the requirement that is covered")
+        if not isinstance(item["phase"], str):
+            problems.append(f"{place}.phase: expected the identifier of a phase")
+        elif phases_readable and item["phase"] not in phase_names:
+            problems.append(f"{place}.phase: {item['phase']!r} is not a phase of this plan")
+        if not isinstance(item["criteria"], list) or not item["criteria"]:
+            problems.append(f"{place}.criteria: name at least one criterion that proves the requirement")
+        else:
+            known = criteria_of.get(item["phase"]) if isinstance(item["phase"], str) else None
+            for position, identifier in enumerate(item["criteria"]):
+                if not isinstance(identifier, str):
+                    problems.append(f"{place}.criteria[{position}]: expected a criterion identifier")
+                elif known is not None and identifier not in known:
+                    problems.append(
+                        f"{place}.criteria[{position}]: {identifier} is not a criterion of phase {item['phase']}"
+                    )
+        if len(problems) == before:
+            coverage.append(
+                {
+                    "requirement": item["requirement"].strip(),
+                    "phase": item["phase"],
+                    "criteria": list(dict.fromkeys(item["criteria"])),
+                }
+            )
+
+    # Every answer of the owner is visible in the plan (R-GOALMODE-4).
+    requirements = [
+        item["requirement"]
+        for item in raw_coverage
+        if isinstance(item, dict) and isinstance(item.get("requirement"), str)
+    ]
+    for question in state["questions"]:
+        if question["kind"] != "product" or question["status"] != "resolved":
+            continue
+        identifier = question["id"]
+        if not any(_starts_with_id(text, identifier) for text in [*requirements, *excluded]):
+            problems.append(
+                f"plan.coverage: the answer to {identifier} is not covered; start a coverage requirement "
+                f"with {identifier}, or an entry of excluded when the answer removed the work"
+            )
+        if question["answer"]["delegated"] and not any(_starts_with_id(text, identifier) for text in assumptions):
+            problems.append(
+                f"plan.assumptions: {identifier} was delegated; list the decision that was taken "
+                f"as an assumption that starts with {identifier}"
+            )
+
+    if state["mode"] == "PLAN":
+        _check_preservation(problems, _source_stages(state), raw_phases if isinstance(raw_phases, list) else [])
+
+    if problems:
+        raise ValidationError("the plan is not valid", problems=problems)
+    return (
+        {
+            "goal": obj["goal"].strip(),
+            "included": included,
+            "excluded": excluded,
+            "assumptions": assumptions,
+            "phases": phases,
+            "coverage": coverage,
+        },
+        [],
+    )
+
+
+# -- what a plan needs ------------------------------------------------------------
+
+
+def check_argvs(plan: dict[str, Any] | None) -> list[list[str]]:
+    """Every distinct check command of every phase, in plan order."""
+    found: list[list[str]] = []
+    for phase in plan["phases"] if plan else []:
+        for check in phase.get("checks", []):
+            if check["argv"] not in found:
+                found.append(list(check["argv"]))
+    return found
+
+
+def undecided_permissions(state: dict[str, Any]) -> list[str]:
+    """Rights the plan needs and the owner has not decided, in a fixed order.
+
+    The rights of all phases are collected, so that a decision of the last
+    phase is asked before the first one starts. ``run_checks`` follows the
+    commands rather than the lists: it is undecided while a check command of
+    the plan is not agreed, unless the owner's latest word on running checks
+    was a refusal.
+    """
+    plan = state["plan"]
+    if not plan:
+        return []
+    needed: set[str] = set()
+    for phase in plan["phases"]:
+        needed.update(phase.get("permissions", []))
+    needed.discard("run_checks")
+    undecided = {kind for kind in needed if grant_for(state, kind) is None}
+    latest = grant_for(state, "run_checks")
+    refused = latest is not None and latest["decision"] == "refused"
+    if not refused and any(argv not in state["agreed_checks"] for argv in check_argvs(plan)):
+        undecided.add("run_checks")
+    return [kind for kind in PERMISSION_KINDS if kind in undecided]

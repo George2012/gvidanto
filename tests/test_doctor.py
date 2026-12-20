@@ -502,6 +502,56 @@ class BlockingProblemsTest(unittest.TestCase):
         self.assertIn("project.remote", report.blocking)
         self.assertEqual([c for c in scenario.runner.calls if is_gh_api(c.argv)], [])
 
+    def test_relative_path_remote_is_not_read_as_a_repository(self) -> None:
+        for url in ("backup/mirror.git", "some/dir", "../backup/mirror"):
+            scenario = Scenario(self)
+            scenario.remote_url = url
+            report = scenario.run()
+            with self.subTest(url=url):
+                self.assertEqual(cap(report, "project.remote").status, doctor.FAIL)
+                self.assertIn("project.remote", report.blocking)
+                self.assertNotIn("repository", report.project)
+                self.assertEqual([c for c in scenario.runner.calls if is_gh_api(c.argv)], [])
+
+    def test_ssh_host_alias_needs_the_api_host(self) -> None:
+        scenario = Scenario(self)
+        scenario.remote_url = "git@github-work:octo/demo.git"
+        report = scenario.run()
+        self.assertEqual(cap(report, "project.remote").status, doctor.FAIL)
+        self.assertIn("--host", cap(report, "project.remote").detail)
+        self.assertIn("project.remote", report.blocking)
+        self.assertEqual([c for c in scenario.runner.calls if is_gh_api(c.argv)], [])
+
+    def test_host_option_names_the_api_host_of_an_ssh_remote(self) -> None:
+        for url in ("git@github-work:octo/demo.git", "ssh://git@git.internal.example/octo/demo.git"):
+            scenario = Scenario(self)
+            scenario.remote_url = url
+            report = scenario.run(host="github.com")
+            with self.subTest(url=url):
+                self.assertEqual(cap(report, "project.remote").status, doctor.PASS)
+                self.assertIn("--host", cap(report, "project.remote").detail)
+                self.assertEqual(report.project["host"], "github.com")
+                self.assertEqual(report.project["repository"], "octo/demo")
+                requests = [c.argv for c in scenario.runner.calls if is_gh_api(c.argv)]
+                self.assertTrue(requests)
+                for argv in requests:
+                    self.assertEqual(argv[argv.index("--hostname") + 1], "github.com")
+
+    def test_ssh_endpoint_on_port_443_is_the_main_host(self) -> None:
+        scenario = Scenario(self)
+        scenario.remote_url = "ssh://git@ssh.github.com:443/octo/demo.git"
+        report = scenario.run()
+        self.assertEqual(cap(report, "project.remote").status, doctor.PASS)
+        self.assertEqual(report.project["host"], "github.com")
+
+    def test_host_option_does_not_override_an_https_remote(self) -> None:
+        scenario = Scenario(self)
+        scenario.remote_url = "https://ghe.example.com/octo/demo.git"
+        report = scenario.run(host="github.com")
+        self.assertIn("project.remote", report.blocking)
+        self.assertIn("ghe.example.com", cap(report, "project.remote").detail)
+        self.assertEqual([c for c in scenario.runner.calls if is_gh_api(c.argv)], [])
+
     def test_blocking_problems_are_listed_in_text(self) -> None:
         scenario = Scenario(self)
         scenario.remote_url = None
@@ -592,6 +642,25 @@ class PluginChecksTest(unittest.TestCase):
         confirmed = scenario.run(offline=True, allow_self=True)
         self.assertEqual(cap(confirmed, "project.identity").status, doctor.PASS)
         self.assertEqual(confirmed.blocking, [])
+
+    def test_start_inside_the_plugin_is_refused_even_when_another_repository_encloses_it(self) -> None:
+        for inside in (ROOT, ROOT / "skills"):
+            scenario = Scenario(self)
+            scenario.project = inside
+            scenario.toplevel = str(ROOT.parent)
+            report = scenario.run()
+            with self.subTest(start=inside.name):
+                self.assertEqual(cap(report, "project.identity").status, doctor.FAIL)
+                self.assertEqual(report.blocking, ["project.identity"])
+                self.assertEqual([c for c in scenario.runner.calls if is_gh_api(c.argv)], [])
+                git_calls = [git_args(c.argv) for c in scenario.runner.calls if is_git(c.argv) and len(c.argv) > 2]
+                self.assertEqual(git_calls, [["rev-parse", "--show-toplevel"]])
+        confirmed = Scenario(self)
+        confirmed.project = ROOT
+        confirmed.toplevel = str(ROOT.parent)
+        self.assertEqual(
+            cap(confirmed.run(offline=True, allow_self=True), "project.identity").status, doctor.PASS
+        )
 
     def test_ordinary_project_is_not_the_plugin(self) -> None:
         self.assertEqual(cap(Scenario(self).run(offline=True), "project.identity").status, doctor.PASS)

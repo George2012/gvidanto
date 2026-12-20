@@ -9,7 +9,7 @@ import _support  # noqa: F401
 from _support import FakeRunner, Reply, gh_method, gh_path, gh_query, gh_reply, is_gh_api
 
 from gvidanto import errors
-from gvidanto.ghapi import GhTransport, GitHubReader, RepoRef, redact_url
+from gvidanto.ghapi import GhTransport, GitHubReader, RepoRef, is_ssh_remote, redact_url
 
 REPO = RepoRef("github.com", "octo", "demo")
 
@@ -105,6 +105,67 @@ class RepoRefTest(unittest.TestCase):
 
     def test_slug(self) -> None:
         self.assertEqual(REPO.slug, "octo/demo")
+
+
+class RemoteUrlTest(unittest.TestCase):
+    """The URL of a remote is read more strictly than a reference typed by a user."""
+
+    def test_remote_urls_are_accepted(self) -> None:
+        table = {
+            "https://github.com/octo/demo.git": ("github.com", "octo/demo"),
+            "https://ghe.example.com/octo/demo": ("ghe.example.com", "octo/demo"),
+            "ssh://git@github.com/octo/demo.git": ("github.com", "octo/demo"),
+            "git@github.com:octo/demo.git": ("github.com", "octo/demo"),
+            "github-work:octo/demo.git": ("github-work", "octo/demo"),
+        }
+        for url, (host, slug) in table.items():
+            with self.subTest(url=url):
+                repo = RepoRef.from_remote(url)
+                self.assertEqual((repo.host, repo.slug), (host, slug))
+
+    def test_a_local_path_is_never_read_as_a_repository_on_the_default_host(self) -> None:
+        for url in (
+            "backup/mirror.git",
+            "some/dir",
+            "./backup/mirror",
+            "../backup/mirror",
+            "/srv/git/demo.git",
+            "~/git/demo.git",
+            "C:/git/demo.git",
+            "C:\\git\\demo.git",
+            "..\\backup\\mirror",
+            "demo.git",
+            "",
+        ):
+            with self.subTest(url=url):
+                with self.assertRaises(errors.UsageError):
+                    RepoRef.from_remote(url)
+
+    def test_a_reference_typed_by_a_user_may_still_be_short(self) -> None:
+        repo = RepoRef.parse("octo/demo")
+        self.assertEqual((repo.host, repo.slug), ("github.com", "octo/demo"))
+
+    def test_the_ssh_endpoint_on_port_443_maps_to_the_api_host(self) -> None:
+        for url in ("ssh://git@ssh.github.com:443/octo/demo.git", "git@ssh.github.com:octo/demo.git"):
+            with self.subTest(url=url):
+                self.assertEqual(RepoRef.from_remote(url).host, "github.com")
+
+    def test_ssh_remotes_are_recognised(self) -> None:
+        table = {
+            "ssh://git@github.com/octo/demo.git": True,
+            "SSH://git@github.com/octo/demo.git": True,
+            "git@github.com:octo/demo.git": True,
+            "github-work:octo/demo.git": True,
+            "https://github.com/octo/demo.git": False,
+            "git://github.com/octo/demo.git": False,
+            "C:/git/demo.git": False,
+            "backup/mirror.git": False,
+            "/srv/git/demo.git": False,
+            "": False,
+        }
+        for url, expected in table.items():
+            with self.subTest(url=url):
+                self.assertEqual(is_ssh_remote(url), expected)
 
 
 class TransportRequestTest(unittest.TestCase):

@@ -1,0 +1,2051 @@
+"""The action engine, driven through whole runs (P1-AC3 to AC6, AC10, AC12, AC13).
+
+Every scenario uses a real temporary Git project with a bare ``origin`` next
+to it, the pull-request simulator, a runner that refuses ``gh`` and
+anything that looks like a network address, a fake clock and counted
+identifiers. The roles are played by the small doubles of this module:
+canned JSON results, and direct file edits in the phase work tree for the
+Implementer. Every engine call is made on a NEW ``Engine``, as the command
+line does it, so nothing here can depend on memory between two calls.
+"""
+
+from __future__ import annotations
+
+import copy
+import json
+import os
+import shutil
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from typing import Any, Callable, Sequence
+from unittest import mock
+
+import _support  # noqa: F401
+from _support import ROOT, FakeClock, real_git, run_launcher
+
+from gvidanto import actions, proc, render, workspace
+from gvidanto import engine as engine_module
+from gvidanto.engine import BLOCKS, Engine, block_for, next_action, settle, validate_implementation, validate_request
+from gvidanto.errors import (
+    ActionMismatch,
+    NoActiveRun,
+    ProjectError,
+    SourceMissing,
+    StaleRevision,
+    StateError,
+    ValidationError,
+)
+from gvidanto.state import new_phase_exec, new_state, validate_state
+from gvidanto.store import LocalStore
+
+#: Git settings that keep the user's and the machine's configuration out of a test.
+ISOLATION = {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1", "GIT_TERMINAL_PROMPT": "0"}
+
+NETWORK_MARKERS = ("http://", "https://", "ssh://", "git@")
+SAFE_ARGUMENT = r"^[A-Za-z0-9._/-]+\Z"
+
+REQUEST = "Add a farewell function next to greet in the example app"
+NOW = "2030-01-01T00:00:00Z"
+
+APP = "def greet(name):\n    return 'Hello, ' + name\n"
+APP_TEST = (
+    "import unittest\n\nimport app\n\n\nclass GreetTest(unittest.TestCase):\n"
+    "    def test_greet(self):\n        self.assertEqual(app.greet('Ada'), 'Hello, Ada')\n"
+)
+BYE = "\n\ndef bye(name):\n    return 'Bye, ' + name\n"
+BYE_TEST = (
+    "import unittest\n\nimport app\n\n\nclass ByeTest(unittest.TestCase):\n"
+    "    def test_bye(self):\n        self.assertEqual(app.bye('Ada'), 'Bye, Ada')\n"
+)
+BROKEN_TEST = (
+    "import unittest\n\n\nclass BrokenTest(unittest.TestCase):\n"
+    "    def test_broken(self):\n        self.assertEqual(1, 2)\n"
+)
+PLAN_FILE = """# Plan: farewell
+
+## Phase 1: Add the farewell
+
+Add bye to app.py.
+
+Acceptance criteria:
+- bye returns the farewell text
+- greet still works
+
+## Phase 2: Publish the notes
+
+Acceptance criteria:
+- the notes name the new function
+"""
+FILES = {
+    "README.md": "# Example reports\n",
+    "app.py": APP,
+    "tests/test_app.py": APP_TEST,
+    "docs/plan.md": PLAN_FILE,
+}
+
+#: The one check of the fictional project: its own unit tests.
+CHECK = {"id": "unit", "title": "Unit tests", "argv": [sys.executable, "-m", "unittest", "discover", "-s", "tests"]}
+
+WORDING = {
+    "id": "Q1",
+    "text": "Which farewell text is wanted?",
+    "options": [
+        {"id": "short", "text": "Bye, <name>", "consequence": "A short text."},
+        {"id": "long", "text": "Goodbye, <name>!", "consequence": "A longer text."},
+    ],
+    "recommended": "short",
+}
+NOTES = {"id": "Q2", "text": "Shall the README mention the new function?", "material": False}
+
+CRITERION = {"short": "bye(name) returns 'Bye, <name>'", "long": "bye(name) returns 'Goodbye, <name>!'"}
+
+
+class Interrupted(Exception):
+    """Stands for a process that died in the middle of an action."""
+
+
+#: The fictional project as ``workspace.create_sandbox`` built it once; every test works on its own copy.
+TEMPLATE: dict[str, Any] = {}
+
+
+def setUpModule() -> None:
+    isolation = mock.patch.dict(os.environ, ISOLATION)
+    isolation.start()
+    unittest.addModuleCleanup(isolation.stop)
+    top = Path(tempfile.mkdtemp(prefix="gvidanto-template-")).resolve()
+    unittest.addModuleCleanup(workspace.remove_tree, top)
+    box = workspace.create_sandbox(top / "box", FILES)
+    TEMPLATE.update({"box": top / "box", "base_sha": box.base_sha})
+
+
+def copy_sandbox(base: Path) -> tuple[Path, Path, str]:
+    """An own copy of the template: the project, its bare ``origin`` and the first commit.
+
+    Copying is several times faster than building, and the result is the
+    same but for one setting: the project of the copy must point at the
+    ``origin`` of the copy.
+    """
+    shutil.copytree(TEMPLATE["box"], base / "box")
+    project, origin = base / "box" / "project", base / "box" / "origin.git"
+    real_git(project, "remote", "set-url", "origin", str(origin))
+    return project, origin, TEMPLATE["base_sha"]
+
+
+def write(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "w", encoding="utf-8", newline="\n") as handle:
+        handle.write(text)
+
+
+def tree(directory: Path, skip: Sequence[str] = ()) -> dict[str, bytes]:
+    """Every file below ``directory`` with its bytes, and every directory."""
+    found: dict[str, bytes] = {}
+    if not directory.exists():
+        return found
+    for path in sorted(directory.rglob("*")):
+        relative = path.relative_to(directory)
+        if relative.parts[0] in skip:
+            continue
+        if path.is_dir():
+            found[relative.as_posix() + "/"] = b""
+        else:
+            found[relative.as_posix()] = path.read_bytes()
+    return found
+
+
+class Guard:
+    """The real runner, refusing ``gh`` and every network address."""
+
+    def __init__(self) -> None:
+        self.calls: list[list[str]] = []
+        self.after: Callable[[list[str]], None] | None = None
+
+    def __call__(self, argv: Sequence[str], **options: Any) -> proc.Completed:
+        args = [str(part) for part in argv]
+        program = os.path.basename(args[0]).lower().removesuffix(".exe")
+        if program == "gh":
+            raise AssertionError(f"gh was called: {args}")
+        for arg in args:
+            if any(marker in arg for marker in NETWORK_MARKERS):
+                raise AssertionError(f"a network address reached a command: {args}")
+        self.calls.append(args)
+        done = proc.run(argv, **options)
+        if self.after is not None:
+            self.after(args)
+        return done
+
+    def git_calls(self, word: str) -> list[list[str]]:
+        return [call for call in self.calls if word in call]
+
+
+class FlakyStore(LocalStore):
+    """A store whose n-th save dies before anything is written."""
+
+    def __init__(self, root: Path, clock: Any, fail_on: int) -> None:
+        super().__init__(root, clock)
+        self.saves = 0
+        self.fail_on = fail_on
+
+    def save(self, state: dict[str, Any], **options: Any) -> dict[str, Any]:
+        self.saves += 1
+        if self.saves == self.fail_on:
+            raise Interrupted("save")
+        return super().save(state, **options)
+
+
+# -- the doubles of the roles ------------------------------------------------------
+
+
+def survey_payload(
+    questions: Sequence[dict[str, Any]] = (WORDING,),
+    permissions: Sequence[str] = ("push", "pull_request"),
+    checks: Sequence[dict[str, Any]] = (CHECK,),
+) -> dict[str, Any]:
+    return {
+        "understanding": "A farewell function is added next to greet.",
+        "questions": [copy.deepcopy(item) for item in questions],
+        "facts": ["app.py holds greet"],
+        "risks": [],
+        "permissions_needed": list(permissions),
+        "proposed_checks": [copy.deepcopy(item) for item in checks],
+    }
+
+
+def plan_payload(
+    wording: str = "short",
+    checks: Sequence[dict[str, Any]] = (CHECK,),
+    permissions: Sequence[str] = ("push", "pull_request"),
+    covered: Sequence[str] = ("Q1",),
+    assumptions: Sequence[str] = (),
+) -> dict[str, Any]:
+    return {
+        "goal": "The example app can say goodbye.",
+        "assumptions": list(assumptions),
+        "phases": [
+            {
+                "id": "P1",
+                "title": "Add the farewell",
+                "result": "app.bye exists and is tested",
+                "boundaries": "only app.py and tests",
+                "criteria": [{"id": "P1-AC1", "text": CRITERION[wording]}],
+                "checks": [copy.deepcopy(item) for item in checks],
+                "permissions": list(permissions),
+            }
+        ],
+        "coverage": [
+            {"requirement": f"{name}: as answered", "phase": "P1", "criteria": ["P1-AC1"]} for name in covered
+        ],
+    }
+
+
+def planner(inputs: dict[str, Any]) -> dict[str, Any]:
+    """A Planner double: the plan follows the owner's answer to Q1."""
+    answers = {item["id"]: item for item in inputs["answers"]}
+    return plan_payload(wording=answers["Q1"]["choice"], covered=sorted(answers))
+
+
+def source_plan_payload(last: Sequence[str] = ()) -> dict[str, Any]:
+    """The plan of ``docs/plan.md`` with its stages kept as they are."""
+    return {
+        "goal": "The example app can say goodbye, and the notes say so.",
+        "phases": [
+            {
+                "id": "P1",
+                "title": "Add the farewell",
+                "result": "app.bye exists",
+                "boundaries": "only app.py",
+                "criteria": [
+                    {"id": "P1-AC1", "text": "bye returns the farewell text", "origin": "source"},
+                    {"id": "P1-AC2", "text": "greet still works", "origin": "source"},
+                ],
+                "permissions": ["push", "pull_request"],
+            },
+            {
+                "id": "P2",
+                "title": "Publish the notes",
+                "result": "README.md names bye",
+                "boundaries": "only README.md",
+                "depends_on": ["P1"],
+                "criteria": [{"id": "P2-AC1", "text": "the notes name the new function", "origin": "source"}],
+                "permissions": ["push", "pull_request", *last],
+            },
+        ],
+    }
+
+
+FINDING = {
+    "id": "R1",
+    "severity": "major",
+    "blocking": True,
+    "path": "app.py",
+    "line": 5,
+    "impact": "bye has no test",
+    "reproduce": "read tests/",
+    "expected": "a test of bye",
+}
+
+
+def report(
+    inputs: dict[str, Any],
+    verdict: str = "PASS",
+    findings: Sequence[dict[str, Any]] = (),
+    unverified: Sequence[str] = (),
+    criteria: Sequence[str] = ("P1-AC1",),
+) -> dict[str, Any]:
+    """A Reviewer double: a report bound to what the action names."""
+    result = {"PASS": "PASS", "CHANGES_REQUESTED": "FAIL", "BLOCKED": "UNVERIFIED"}[verdict]
+    return {
+        "phase_id": "P1",
+        "pr": inputs["pr"],
+        "base_sha": inputs["base_sha"],
+        "head_sha": inputs["head_sha"],
+        "round": inputs["round"],
+        "verdict": verdict,
+        "criteria": [{"id": name, "result": result, "evidence": "app.py and tests/"} for name in criteria],
+        "findings": [copy.deepcopy(item) for item in findings],
+        "unverified": list(unverified),
+    }
+
+
+# -- the pure rule ---------------------------------------------------------------------
+
+
+def blank_state(mode: str = "GOAL", **options: Any) -> dict[str, Any]:
+    return new_state(
+        project_id="demo-1",
+        request_text=REQUEST,
+        mode=mode,
+        detection={"mode": mode, "evidence": [], "ambiguous_order": False, "stages": []},
+        target="main",
+        now=NOW,
+        backend="sim",
+        **options,
+    )
+
+
+def stored_question(identifier: str, kind: str = "product", material: bool = True) -> dict[str, Any]:
+    return {
+        "id": identifier,
+        "kind": kind,
+        "permission": "push" if kind == "permission" else None,
+        "text": "A question?",
+        "options": [],
+        "recommended": None,
+        "material": material,
+        "round": 1,
+        "reason": None,
+        "status": "open",
+        "answer": None,
+    }
+
+
+def planned_state(stage: str | None = None) -> dict[str, Any]:
+    state = blank_state()
+    state["survey"] = {"understanding": "x", "facts": [], "risks": [], "rounds": 1}
+    state["plan"] = {
+        "goal": "g",
+        "included": [],
+        "excluded": [],
+        "assumptions": [],
+        "coverage": [],
+        "phases": [
+            {
+                "id": name,
+                "title": "t",
+                "result": "r",
+                "boundaries": "b",
+                "depends_on": [],
+                "criteria": [{"id": f"{name}-AC1", "text": "c", "mandatory": True, "origin": "added"}],
+                "checks": [],
+                "permissions": [],
+                "merge_conditions": [],
+                "post_merge": [],
+            }
+            for name in ("P1", "P2")
+        ],
+    }
+    state["plan_version"] = 1
+    state["prep"] = "EXEC"
+    if stage is not None:
+        record = new_phase_exec()
+        record.update({"stage": stage, "branch": "gvidanto/demo-1/p1", "head_sha": "1" * 40, "base_sha": "2" * 40})
+        record.update({"pr": 7, "round": 2})
+        state["execution"] = {"current": "P1", "phases": {"P1": record}}
+    return validate_state(state)
+
+
+class NextActionTest(unittest.TestCase):
+    """``next_action`` is a pure function of the state."""
+
+    def name(self, state: dict[str, Any], **options: Any) -> tuple[str, str | None]:
+        before = copy.deepcopy(state)
+        pending = next_action(state, **options)
+        self.assertEqual(state, before, "next_action changed the state")
+        self.assertEqual(next_action(state, **options), pending)
+        return pending.name, pending.phase_id
+
+    def test_preparation_follows_the_stage(self) -> None:
+        state = blank_state()
+        self.assertEqual(self.name(state), ("SURVEY", None))
+        state["survey"] = {"understanding": "x"}
+        for prep, expected in (("PLAN", "PLAN"), ("SHOW", "SHOW_PLAN"), ("ORDER", "NONE"), ("DONE", "NONE")):
+            state["prep"] = prep
+            with self.subTest(prep=prep):
+                self.assertEqual(self.name(state), (expected, None))
+        self.assertEqual(self.name(blank_state("PLAN")), ("PLAN", None))
+
+    def test_an_open_question_comes_before_everything_else(self) -> None:
+        for prep in ("SURVEY", "ASK", "PLAN", "SHOW", "ORDER"):
+            for material in (True, False):
+                state = blank_state()
+                state["survey"] = {"understanding": "x"}
+                state["prep"] = prep
+                state["questions"] = [stored_question("Q1", material=material)]
+                with self.subTest(prep=prep, material=material):
+                    self.assertEqual(self.name(state), ("ASK_OWNER", None))
+        state = planned_state("IMPLEMENT")
+        state["questions"] = [stored_question("G-push", "permission")]
+        self.assertEqual(self.name(state), ("ASK_OWNER", None))
+        self.assertIn("G-push", next_action(state).reason)
+
+    def test_a_goal_is_never_planned_without_its_survey(self) -> None:
+        state = blank_state()
+        state["prep"] = "PLAN"
+        self.assertEqual(self.name(state), ("ESCALATE", None))
+        state["prep"] = "ASK"
+        self.assertEqual(self.name(state), ("ESCALATE", None))
+        self.assertEqual(next_action(state).reason, BLOCKS["inconsistent"].reason)
+
+    def test_execution_follows_the_stage_of_the_phase(self) -> None:
+        self.assertEqual(self.name(planned_state()), ("PREPARE_PHASE", "P1"))
+        expected = {
+            "READY": "PREPARE_PHASE",
+            "IMPLEMENT": "IMPLEMENT",
+            "FIX": "IMPLEMENT",
+            "VERIFY": "VERIFY",
+            "PR": "OPEN_PR",
+            "REVIEW": "REVIEW",
+            "MERGE_CHECK": "ESCALATE",
+            "MERGING": "ESCALATE",
+            "POST_MERGE": "ESCALATE",
+        }
+        for stage, action in expected.items():
+            with self.subTest(stage=stage):
+                self.assertEqual(self.name(planned_state(stage)), (action, "P1"))
+        self.assertEqual(next_action(planned_state("MERGE_CHECK")).reason, "the merge gate is not part of this version")
+        done = planned_state("DONE")
+        self.assertEqual(self.name(done), ("PREPARE_PHASE", "P2"))
+
+    def test_a_pause_hides_the_action_and_a_block_wins_over_a_question(self) -> None:
+        state = planned_state("IMPLEMENT")
+        state["pause_requested"] = True
+        self.assertEqual(self.name(state), ("NONE", "P1"))
+        self.assertEqual(self.name(state, ignore_pause=True), ("IMPLEMENT", "P1"))
+        state["pause_requested"] = False
+        state["questions"] = [stored_question("Q9")]
+        state["wait"] = {
+            "state": "BLOCKED", "since": NOW, "observation": "loop protection: 6 fix rounds", "next_step": "x",
+            "wake": "manual",
+        }
+        self.assertEqual(self.name(state), ("ESCALATE", "P1"))
+        self.assertEqual(next_action(state).reason, "loop protection: 6 fix rounds")
+        self.assertIs(block_for(next_action(state).reason), BLOCKS["loop"])
+
+    def test_settle_names_what_the_run_waits_for(self) -> None:
+        state = blank_state()
+        state["survey"] = {"understanding": "x"}
+        state["prep"] = "ASK"
+        state["questions"] = [stored_question("Q1"), stored_question("G-push", "permission")]
+        settle(state, NOW)
+        self.assertEqual(state["wait"]["state"], "NEEDS_OWNER")
+        self.assertEqual(state["wait"]["wake"], "manual")
+        state["questions"] = [stored_question("G-push", "permission")]
+        settle(state, NOW)
+        self.assertEqual(state["wait"]["state"], "WAIT_PERMISSION")
+        state["questions"] = []
+        state["prep"] = "PLAN"
+        settle(state, NOW)
+        self.assertIsNone(state["wait"])
+        state["pause_requested"] = True
+        settle(state, NOW)
+        self.assertEqual(state["wait"]["state"], "PAUSED")
+        done = planned_state("MERGE_CHECK")
+        settle(done, NOW)
+        self.assertEqual((done["wait"]["state"], done["wait"]["observation"]), ("BLOCKED", BLOCKS["merge_gate"].reason))
+        validate_state(done)
+
+    def test_every_block_is_found_again_from_its_observation(self) -> None:
+        for code, block in BLOCKS.items():
+            with self.subTest(code=code):
+                self.assertIs(block_for(block.reason + ": some detail"), block)
+                self.assertTrue(block.recommendation and block.question.endswith("?"))
+        self.assertNotIn(block_for("something else"), BLOCKS.values())
+
+
+class ValidatorTest(unittest.TestCase):
+    def test_request_fills_the_optional_fields(self) -> None:
+        self.assertEqual(
+            validate_request({"text": "Do it"}),
+            {
+                "text": "Do it", "plan_file": None, "target": None, "project": None, "language": None,
+                "plan_only": False, "simulate": False, "grants": [],
+            },
+        )
+
+    def test_request_problems_are_reported_together(self) -> None:
+        bad = {
+            "text": " ",
+            "target": "bad..name",
+            "project": "Not A Slug",
+            "language": "english please",
+            "plan_only": "yes",
+            "extra": 1,
+            "grants": [
+                {"kind": "push", "decision": "granted", "quote": ""},
+                {"kind": "fly", "decision": "maybe", "quote": "x"},
+                {"kind": "merge", "decision": "granted"},
+            ],
+        }
+        with self.assertRaises(ValidationError) as caught:
+            validate_request(bad)
+        text = "\n".join(caught.exception.problems)
+        for part in ("unknown extra", "request.text", "request.target", "request.project", "request.language",
+                     "request.plan_only", "grants[0].quote", "grants[1].kind", "grants[1].decision", "grants[2]"):
+            self.assertIn(part, text)
+        for value in (None, [], "text"):
+            with self.assertRaises(ValidationError):
+                validate_request(value)
+
+    def test_implementation_result(self) -> None:
+        findings = [dict(FINDING), dict(FINDING, id="R2", blocking=False)]
+        good = {
+            "summary": " added bye ",
+            "criteria": [{"id": "P1-AC1", "how": "call it"}],
+            "findings": [{"id": "R1", "resolution": "fixed", "regression_test": "tests\\test_bye.py"}],
+        }
+        result = validate_implementation(good, criteria_ids=["P1-AC1"], findings=findings)
+        self.assertEqual(result["summary"], "added bye")
+        self.assertEqual(result["findings"][0]["regression_test"], "tests/test_bye.py")
+        self.assertEqual(result["proposed_checks"], [])
+
+    def test_implementation_result_problems(self) -> None:
+        cases = {
+            "missing summary": {},
+            "unknown extra": {"summary": "x", "extra": 1},
+            "result.summary": {"summary": " "},
+            "is not a criterion": {"summary": "x", "criteria": [{"id": "P9-AC1", "how": "x"}]},
+            "is not an open finding": {"summary": "x", "findings": [{"id": "R7", "resolution": "fixed"}]},
+            "expected one of fixed, disputed": {"summary": "x", "findings": [{"id": "R1", "resolution": "done"}]},
+            "needs the evidence": {"summary": "x", "findings": [{"id": "R1", "resolution": "disputed"}]},
+            "relative to the work tree": {
+                "summary": "x", "findings": [{"id": "R1", "resolution": "fixed", "regression_test": "../x.py"}],
+            },
+            "the blocking finding R1 is not answered": {"summary": "x"},
+        }
+        for expected, payload in cases.items():
+            with self.subTest(expected=expected), self.assertRaises(ValidationError) as caught:
+                validate_implementation(payload, criteria_ids=["P1-AC1"], findings=[dict(FINDING)])
+            self.assertIn(expected, "\n".join(caught.exception.problems))
+        with self.assertRaises(ValidationError):
+            validate_implementation(["summary"], criteria_ids=[], findings=[])
+
+
+# -- scenarios ---------------------------------------------------------------------------
+
+
+class Scenario(unittest.TestCase):
+    """A fictional project in a directory with spaces and non-ASCII letters."""
+
+    #: Whether the simulation pushes its phase branches to the local ``origin``.
+    push = False
+
+    def setUp(self) -> None:
+        self.base = Path(tempfile.mkdtemp(prefix="gvidanto тест é ")).resolve()
+        self.addCleanup(workspace.remove_tree, self.base)
+        self.project, self.origin, self.base_sha = copy_sandbox(self.base)
+        self.root = self.project / ".gvidanto"
+        self.runner = Guard()
+        self.clock = FakeClock()
+        self._counter = 0
+        self._runs = 0
+        self.seen: list[str] = []
+
+    # -- the engine ---------------------------------------------------------
+
+    def ids(self) -> str:
+        self._counter += 1
+        return f"review-{self._counter:04d}"
+
+    def engine(self, **options: Any) -> Engine:
+        """A new engine, as every call of the command line makes one."""
+        options.setdefault("runner", self.runner)
+        return Engine(self.project, clock=self.clock, plugin_root=ROOT, ids=self.ids, **options)
+
+    def store(self) -> LocalStore:
+        return LocalStore(self.root, self.clock)
+
+    def state(self) -> dict[str, Any]:
+        store = self.store()
+        return store.load(str(store.active_project()))
+
+    def spy_on_loads(self, engine: Engine) -> list[tuple[dict[str, Any], dict[str, Any]]]:
+        """Every state the store hands out from now on, with a copy of how it was handed out."""
+        loaded: list[tuple[dict[str, Any], dict[str, Any]]] = []
+        real_load = engine.store.load
+
+        def load(project_id: str) -> dict[str, Any]:
+            state = real_load(project_id)
+            loaded.append((state, copy.deepcopy(state)))
+            return state
+
+        engine.store.load = load  # type: ignore[method-assign]
+        return loaded
+
+    def note(self, result: engine_module.Result) -> engine_module.Result:
+        actions.validate_action(result.action)
+        self.assertEqual(set(result.action), set(actions.ACTION_FIELDS))
+        self.seen.append(result.action["action"])
+        return result
+
+    def start(self, text: str = REQUEST, **request: Any) -> engine_module.Result:
+        """Start a simulated run. Its identifier is short unless ``project=None`` asks for the derived one."""
+        self._runs += 1
+        request = {"text": text, "simulate": True, "project": f"demo-{self._runs}", **request}
+        return self.note(self.engine().start(request, local_remote_push=self.push))
+
+    def step(self) -> engine_module.Result:
+        return self.note(self.engine().step())
+
+    def submit(self, result: engine_module.Result, payload: Any) -> engine_module.Result:
+        action = result.action
+        text = payload if isinstance(payload, str) else json.dumps(payload)
+        return self.note(self.engine().submit(action["action"], action["expected_revision"], text))
+
+    def answer(
+        self,
+        result: engine_module.Result,
+        product: dict[str, str] | None = None,
+        rights: str = "grant",
+        only: Sequence[str] | None = None,
+        language: str | None = None,
+    ) -> engine_module.Result:
+        """The owner's double: an answer to the open questions, in "their" words."""
+        self.assertEqual(result.action["action"], "ASK_OWNER")
+        answers = []
+        for question in result.action["inputs"]["questions"]:
+            if only is not None and question["id"] not in only:
+                continue
+            if question["kind"] == "permission":
+                answers.append({"id": question["id"], "choice": rights, "quote": f"I {rights} {question['permission']}"})
+            else:
+                choice = (product or {}).get(question["id"], "short")
+                answer: dict[str, Any] = {"id": question["id"], "quote": f"Take {choice}"}
+                answer.update({"choice": choice} if question["options"] else {"text": choice})
+                answers.append(answer)
+        payload: dict[str, Any] = {"answers": answers}
+        if language is not None:
+            payload["language"] = language
+        return self.submit(result, payload)
+
+    # -- driving a run to a stage ------------------------------------------------
+
+    def to_ask(self, **survey: Any) -> engine_module.Result:
+        return self.submit(self.start(), survey_payload(**survey))
+
+    def to_plan(self, product: dict[str, str] | None = None, **survey: Any) -> engine_module.Result:
+        return self.answer(self.to_ask(**survey), product)
+
+    def to_show(self, **plan: Any) -> engine_module.Result:
+        return self.submit(self.to_plan(), plan_payload(**plan))
+
+    def to_implement(self, **plan: Any) -> engine_module.Result:
+        result = self.submit(self.to_show(**plan), {})
+        self.assertEqual(result.action["action"], "IMPLEMENT", result.action)
+        return result
+
+    def implement(
+        self, result: engine_module.Result, files: dict[str, str], payload: dict[str, Any] | None = None
+    ) -> engine_module.Result:
+        """The Implementer's double: edits in the work tree, then the result."""
+        worktree = Path(result.action["inputs"]["worktree"])
+        for name, text in files.items():
+            write(worktree / name, text)
+        return self.submit(result, payload if payload is not None else {"summary": "bye was added"})
+
+    def to_review(self) -> engine_module.Result:
+        result = self.implement(self.to_implement(), {"app.py": APP + BYE})
+        self.assertEqual(result.action["action"], "REVIEW", result.action)
+        return result
+
+    # -- observations --------------------------------------------------------------
+
+    def projects(self) -> dict[str, bytes]:
+        return tree(self.root / "projects")
+
+    def product(self) -> dict[str, bytes]:
+        return tree(self.project, skip=(".git", ".gvidanto"))
+
+    def git(self, repo: Path | None, *args: str) -> str:
+        """Git in the project, or in the bare ``origin`` named as the repository."""
+        if repo is None:
+            return real_git(self.project, *args)
+        return real_git(self.base, f"--git-dir={repo}", *args)
+
+    def branches(self, repo: Path | None = None) -> list[str]:
+        return self.git(repo, "for-each-ref", "--format=%(refname:short)", "refs/heads").split()
+
+    def worktrees(self) -> int:
+        listing = real_git(self.project, "worktree", "list", "--porcelain")
+        return sum(1 for line in listing.splitlines() if line.startswith("worktree "))
+
+    def sha(self, ref: str, repo: Path | None = None) -> str:
+        return self.git(repo, "rev-parse", "--verify", ref).strip()
+
+    def pulls(self) -> list[dict[str, Any]]:
+        path = self.root / "sim" / "pulls.json"
+        return json.loads(path.read_text(encoding="utf-8"))["pulls"] if path.exists() else []
+
+    def events(self, name: str) -> list[dict[str, Any]]:
+        store = self.store()
+        return [item for item in store.events(str(store.active_project())) if item.get("event") == name]
+
+    def assert_refused(self, error: type[BaseException], call: Callable[[], Any], *parts: str) -> BaseException:
+        """``call`` raises ``error`` and no stored file of the run changes."""
+        before, refs = self.projects(), real_git(self.project, "for-each-ref")
+        with self.assertRaises(error) as caught:
+            call()
+        self.assertIs(type(caught.exception), error)
+        self.assertEqual(self.projects(), before, "a refused call changed a stored file")
+        self.assertEqual(real_git(self.project, "for-each-ref"), refs, "a refused call changed a ref")
+        message = str(caught.exception) + "\n" + "\n".join(getattr(caught.exception, "problems", []))
+        for part in parts:
+            self.assertIn(part, message)
+        return caught.exception
+
+    def assert_untouched(self) -> None:
+        """No branch, no work tree, no commit; the product and the remote as they were."""
+        self.assertEqual(self.branches(), ["main"])
+        self.assertEqual(self.worktrees(), 1)
+        self.assertEqual(self.sha("HEAD"), self.base_sha)
+        self.assertEqual(self.product(), self.product_before)
+        self.assertEqual(tree(self.origin), self.origin_before)
+        self.assertEqual(real_git(self.project, "status", "--porcelain"), "")
+        self.assertFalse((self.root / "work").exists())
+        self.assertEqual(self.pulls(), [])
+
+    def remember(self) -> None:
+        self.product_before, self.origin_before = self.product(), tree(self.origin)
+
+
+class GoalOrderTest(Scenario):
+    """P1-AC3: a goal is surveyed, asked and planned before anything is built."""
+
+    push = True
+
+    def test_nothing_is_built_before_the_answers(self) -> None:
+        self.remember()
+        result = self.start()
+        self.assertEqual((result.action["action"], result.actor, result.role), ("SURVEY", "agent", "planner"))
+        self.assertEqual(result.state["prep"], "SURVEY")
+        self.assertEqual(self.state()["mode"], "GOAL")
+        revision = result.action["expected_revision"]
+        for name, payload in (("PLAN", plan_payload()), ("IMPLEMENT", {"summary": "done"}), ("SHOW_PLAN", {})):
+            with self.subTest(before="survey", action=name):
+                call = lambda: self.engine().submit(name, revision, payload)  # noqa: E731
+                self.assert_refused(ActionMismatch, call, "the run waits for SURVEY")
+        self.assert_untouched()
+
+        result = self.submit(result, survey_payload())
+        self.assertEqual((result.action["action"], result.actor), ("ASK_OWNER", "owner"))
+        self.assertEqual(
+            [item["id"] for item in result.action["inputs"]["questions"]],
+            ["Q1", "G-push", "G-pull_request", "G-run_checks"],
+        )
+        revision = result.action["expected_revision"]
+        for name, payload in (("PLAN", plan_payload()), ("IMPLEMENT", {"summary": "done"})):
+            with self.subTest(before="answers", action=name):
+                call = lambda: self.engine().submit(name, revision, payload)  # noqa: E731
+                self.assert_refused(ActionMismatch, call, "the run waits for ASK_OWNER")
+        self.assertIsNone(self.state()["plan"])
+        self.assert_untouched()
+
+        result = self.answer(result)
+        self.assertEqual((result.action["action"], result.role), ("PLAN", "planner"))
+        self.assert_untouched()
+        result = self.submit(result, plan_payload())
+        self.assertEqual((result.action["action"], result.actor), ("SHOW_PLAN", "manager"))
+        self.assert_untouched()
+        self.assertEqual(self.seen, ["SURVEY", "ASK_OWNER", "PLAN", "SHOW_PLAN"])
+
+    def test_a_goal_needs_a_question_and_a_plan_needs_every_answer(self) -> None:
+        result = self.start()
+        self.assert_refused(
+            ValidationError, lambda: self.submit(result, survey_payload(questions=())), "at least one clarification"
+        )
+        result = self.submit(result, survey_payload(questions=(WORDING, NOTES)))
+        # The question that is not material stays a question: it is answered too.
+        result = self.answer(result, only=["Q1", "G-push", "G-pull_request", "G-run_checks"])
+        self.assertEqual(result.action["action"], "ASK_OWNER")
+        self.assertEqual([item["id"] for item in result.action["inputs"]["questions"]], ["Q2"])
+        self.assert_refused(
+            ActionMismatch,
+            lambda: self.engine().submit("PLAN", result.action["expected_revision"], plan_payload()),
+        )
+        result = self.answer(result, {"Q2": "yes, one line"})
+        self.assertEqual(result.action["action"], "PLAN")
+        # Every answer has to be visible in the plan.
+        self.assert_refused(ValidationError, lambda: self.submit(result, plan_payload()), "the answer to Q2")
+        result = self.submit(result, plan_payload(covered=("Q1", "Q2")))
+        self.assertEqual(result.action["action"], "SHOW_PLAN")
+
+    def test_the_plan_handler_itself_refuses_without_survey_and_answers(self) -> None:
+        """A second lock behind the rule of the next action: the handler looks for itself."""
+        pending = engine_module.Pending("PLAN", None, "a reason")
+        started = self.start()
+        for label, state in (("no survey", self.state()), ("an open question", None)):
+            if state is None:
+                self.submit(started, survey_payload())
+                state = self.state()
+                self.assertTrue(any(item["status"] == "open" for item in state["questions"]))
+            with self.subTest(case=label):
+                before = copy.deepcopy(state)
+                with self.assertRaises(ActionMismatch):
+                    self.engine()._on_plan(state, pending, plan_payload(), NOW)
+                self.assertEqual(state, before)
+
+    def test_new_questions_of_the_planner_and_the_limit_of_rounds(self) -> None:
+        result = self.to_plan()
+        number = 2
+        while True:
+            question = {"id": f"Q{number}", "text": "One more thing?", "reason": "the answer left a gap"}
+            result = self.submit(result, {"questions": [question]})
+            if result.action["action"] != "ASK_OWNER":
+                break
+            self.assertEqual([item["id"] for item in result.action["inputs"]["questions"]], [f"Q{number}"])
+            result = self.answer(result, {f"Q{number}": "as you like"})
+            self.assertEqual(result.action["action"], "PLAN")
+            number += 1
+        self.assertEqual(result.action["action"], "ESCALATE")
+        self.assertEqual(result.action["reason"], "clarification did not converge")
+        self.assertEqual(result.state["wait"], "BLOCKED")
+        self.assertEqual(self.state()["counters"]["survey_rounds"], 3)
+        self.assertEqual(number, 4)
+        self.assertEqual(self.branches(), ["main"])
+
+
+class AnswersShapeThePlanTest(Scenario):
+    """P1-AC4: the same request with other answers gives another plan."""
+
+    def run_with(self, choice: str) -> dict[str, Any]:
+        result = self.answer(self.to_ask(), {"Q1": choice})
+        self.assertEqual(result.action["action"], "PLAN")
+        self.assertEqual([item["id"] for item in result.action["inputs"]["answers"]], ["Q1"])
+        brief = Path(result.action["inputs"]["brief_file"]).read_text(encoding="utf-8")
+        self.assertIn(f"option {choice}", brief)
+        self.assertIn(f"Take {choice}", brief)
+        result = self.submit(result, planner(result.action["inputs"]))
+        self.assertEqual(result.action["action"], "SHOW_PLAN")
+        state = self.state()
+        self.assertEqual(state["request"]["text"], REQUEST)
+        self.engine().archive()
+        return state
+
+    def test_two_answer_sets_give_different_criteria(self) -> None:
+        short, long = self.run_with("short"), self.run_with("long")
+        criteria = [[item["text"] for item in state["plan"]["phases"][0]["criteria"]] for state in (short, long)]
+        self.assertEqual(criteria, [[CRITERION["short"]], [CRITERION["long"]]])
+        self.assertNotEqual(short["plan"], long["plan"])
+        for state, choice in ((short, "short"), (long, "long")):
+            answer = state["questions"][0]["answer"]
+            self.assertEqual((answer["choice"], answer["quote"]), (choice, f"Take {choice}"))
+            self.assertTrue(state["plan"]["coverage"][0]["requirement"].startswith("Q1"))
+
+    def test_a_delegated_decision_must_become_a_visible_assumption(self) -> None:
+        result = self.to_ask(permissions=(), checks=())
+        result = self.submit(result, {"answers": [{"id": "Q1", "quote": "you decide", "delegated": True}]})
+        self.assertEqual(result.action["action"], "PLAN")
+        self.assert_refused(ValidationError, lambda: self.submit(result, plan_payload(checks=())), "Q1 was delegated")
+        result = self.submit(result, plan_payload(checks=(), assumptions=["Q1: the short text is used"]))
+        self.assertEqual(result.action["inputs"]["assumptions"], ["Q1: the short text is used"])
+
+
+class PlanModeTest(Scenario):
+    """P1-AC5: a supplied plan keeps its stages; a late right is asked first."""
+
+    push = True
+    grants = [
+        {"kind": "push", "decision": "granted", "quote": "You may push the phase branches"},
+        {"kind": "pull_request", "decision": "granted", "quote": "Open the pull requests"},
+    ]
+
+    def start_plan(self, **request: Any) -> engine_module.Result:
+        request.setdefault("grants", self.grants)
+        return self.start("Carry out the plan in docs/plan.md", plan_file="docs/plan.md", **request)
+
+    def test_complete_stages_and_rights_need_no_survey_and_no_question(self) -> None:
+        self.remember()
+        result = self.start_plan()
+        self.assertEqual((result.action["action"], result.state["mode"]), ("PLAN", "PLAN"))
+        state = self.state()
+        source = state["request"]["plan_source"]
+        self.assertEqual(source["path"], "docs/plan.md")
+        self.assertEqual(source["commit"], self.base_sha)
+        copy_path = self.root / "projects" / state["project_id"] / "source-plan.md"
+        self.assertEqual(copy_path.read_text(encoding="utf-8"), PLAN_FILE)
+        self.assertEqual([item["id"] for item in result.action["inputs"]["stages"]], ["P1", "P2"])
+        brief = Path(result.action["inputs"]["brief_file"]).read_text(encoding="utf-8")
+        for part in (str(copy_path), "criterion (copy exactly): greet still works", "push: granted",
+                     "You may push the phase branches"):
+            self.assertIn(part, brief)
+        self.assert_untouched()
+
+        result = self.submit(result, source_plan_payload())
+        self.assertEqual(result.action["action"], "SHOW_PLAN")
+        result = self.submit(result, {})
+        self.assertEqual((result.action["action"], result.action["phase_id"]), ("IMPLEMENT", "P1"))
+        self.assertEqual(self.seen, ["PLAN", "SHOW_PLAN", "IMPLEMENT"])
+        plan = self.state()["plan"]
+        self.assertEqual([phase["id"] for phase in plan["phases"]], ["P1", "P2"])
+        self.assertEqual(
+            [[(item["text"], item["origin"]) for item in phase["criteria"]] for phase in plan["phases"]],
+            [
+                [("bye returns the farewell text", "source"), ("greet still works", "source")],
+                [("the notes name the new function", "source")],
+            ],
+        )
+        self.assertEqual(self.state()["questions"], [])
+
+    def test_a_right_of_the_last_phase_is_asked_before_the_first_phase(self) -> None:
+        self.remember()
+        result = self.submit(self.start_plan(), source_plan_payload(last=["deploy"]))
+        result = self.submit(result, {})
+        self.assertEqual(result.action["action"], "ASK_OWNER")
+        self.assertEqual([item["id"] for item in result.action["inputs"]["questions"]], ["G-deploy"])
+        self.assertEqual(result.state["wait"], "WAIT_PERMISSION")
+        self.assertEqual(self.events("phase_prepared"), [])
+        self.assert_untouched()
+        # Stepping and resuming carry no answer.
+        for call in (self.engine().step, self.engine().resume):
+            again = call()
+            self.assertEqual(again.action["action"], "ASK_OWNER")
+            self.assertEqual(again.action["expected_revision"], result.action["expected_revision"])
+        self.assert_untouched()
+        result = self.answer(result, rights="refuse")
+        self.assertEqual((result.action["action"], result.action["phase_id"]), ("IMPLEMENT", "P1"))
+        grants = {item["kind"]: item["decision"] for item in self.state()["grants"]}
+        self.assertEqual(grants, {"push": "granted", "pull_request": "granted", "deploy": "refused"})
+        self.assertEqual(self.seen, ["PLAN", "SHOW_PLAN", "ASK_OWNER", "IMPLEMENT"])
+
+    def test_a_changed_stage_is_refused(self) -> None:
+        result = self.start_plan()
+        dropped = source_plan_payload()
+        del dropped["phases"][1]
+        self.assert_refused(ValidationError, lambda: self.submit(result, dropped), "stage P2")
+        reworded = source_plan_payload()
+        reworded["phases"][0]["criteria"][1]["text"] = "greet keeps working"
+        self.assert_refused(ValidationError, lambda: self.submit(result, reworded), "missing or reworded")
+        self.assertIsNone(self.state()["plan"])
+
+    def test_a_missing_plan_file_creates_nothing(self) -> None:
+        self.remember()
+        for name in ("docs/absent.md", "../outside.md"):
+            with self.subTest(name=name), self.assertRaises(SourceMissing):
+                self.engine().start({"text": "Carry it out", "plan_file": name, "simulate": True})
+            self.assertFalse(self.root.exists())
+        self.assert_untouched()
+
+    def test_a_lost_copy_is_restored_only_from_identical_bytes(self) -> None:
+        result = self.start_plan()
+        copy_path = self.root / "projects" / result.state["project_id"] / "source-plan.md"
+        copy_path.unlink()
+        self.assertEqual(self.step().action["action"], "PLAN")
+        self.assertEqual(copy_path.read_text(encoding="utf-8"), PLAN_FILE)
+        copy_path.unlink()
+        write(self.project / "docs" / "plan.md", PLAN_FILE + "\n## Phase 3: More\n")
+        with self.assertRaises(SourceMissing):
+            self.engine().step()
+        self.assertFalse(copy_path.exists())
+
+    def test_a_refused_right_of_every_phase_stops_before_the_first_branch(self) -> None:
+        self.remember()
+        refused = [dict(self.grants[0], decision="refused", quote="Do not push"), self.grants[1]]
+        result = self.submit(self.start_plan(grants=refused), source_plan_payload())
+        result = self.submit(result, {})
+        self.assertEqual(result.action["action"], "ESCALATE")
+        self.assertEqual(result.action["reason"], "a right that every phase needs was not granted: push")
+        self.assertEqual(result.state["wait"], "BLOCKED")
+        self.assert_untouched()
+
+
+class AskTest(Scenario):
+    """P1-AC6: answers are the owner's; nothing else decides anything."""
+
+    def test_partial_answers_leave_exactly_the_rest_open(self) -> None:
+        result = self.to_ask(questions=(WORDING, NOTES))
+        self.assertEqual([item["id"] for item in result.action["inputs"]["questions"]], ["Q1", "Q2", "G-run_checks"])
+        self.assertEqual(result.state["wait"], "NEEDS_OWNER")
+        first = result.action["inputs"]["result_file"]
+        result = self.answer(result, only=["Q2"])
+        self.assertEqual(result.action["action"], "ASK_OWNER")
+        self.assertEqual([item["id"] for item in result.action["inputs"]["questions"]], ["Q1", "G-run_checks"])
+        self.assertNotEqual(result.action["inputs"]["result_file"], first)
+        state = self.state()
+        self.assertEqual([item["status"] for item in state["questions"]], ["open", "resolved", "open"])
+        self.assertEqual((state["grants"], state["agreed_checks"]), ([], []))
+        result = self.answer(result, only=["Q1"])
+        self.assertEqual([item["id"] for item in result.action["inputs"]["questions"]], ["G-run_checks"])
+        self.assertEqual(result.state["wait"], "WAIT_PERMISSION")
+        result = self.answer(result)
+        self.assertEqual(result.action["action"], "PLAN")
+        self.assertEqual(self.state()["agreed_checks"], [CHECK["argv"]])
+
+    def test_step_resume_and_a_repeated_start_carry_no_answer(self) -> None:
+        result = self.to_ask()
+        before = tree(self.root)
+        calls = {
+            "step": lambda: self.engine().step(),
+            "resume": lambda: self.engine().resume(),
+            "start": lambda: self.engine().start({"text": "Something else entirely", "simulate": True}),
+            "start with grants": lambda: self.engine().start(
+                {"text": REQUEST, "grants": [{"kind": "run_checks", "decision": "granted", "quote": "run them"}]}
+            ),
+        }
+        for name, call in calls.items():
+            with self.subTest(call=name):
+                again = call()
+                expected = dict(result.action)
+                if name.startswith("start"):
+                    expected["inputs"] = {**expected["inputs"], "resumed_existing": True}
+                self.assertEqual(again.action, expected)
+                self.assertEqual(again.to_dict()["state"], result.to_dict()["state"])
+                self.assertEqual(tree(self.root), before, f"{name} changed a file")
+        state = self.state()
+        self.assertEqual((state["grants"], state["agreed_checks"]), ([], []))
+        self.assertEqual(state["request"]["text"], REQUEST)
+
+    def test_a_delegated_or_silent_answer_grants_nothing(self) -> None:
+        result = self.to_ask()
+        payloads = {
+            "delegating technical decisions grants no right": [
+                {"id": "Q1", "quote": "Take short", "choice": "short"},
+                {"id": "G-run_checks", "quote": "decide the technical details yourself", "delegated": True},
+            ],
+            "never decided by free text": [{"id": "G-run_checks", "quote": "ok", "text": "yes, go on"}],
+            "decided only by grant or refuse": [{"id": "G-run_checks", "quote": "ok", "choice": "short"}],
+            "silence answers nothing": [],
+            "the owner's own words are required": [{"id": "G-run_checks", "choice": "grant", "quote": " "}],
+        }
+        for expected, answers in payloads.items():
+            with self.subTest(expected=expected):
+                self.assert_refused(ValidationError, lambda: self.submit(result, {"answers": answers}), expected)
+        state = self.state()
+        self.assertEqual((state["grants"], state["agreed_checks"]), ([], []))
+        self.assertEqual([item["status"] for item in state["questions"]], ["open", "open"])
+        # A delegated product question is an answer; the right stays open.
+        result = self.submit(result, {"answers": [{"id": "Q1", "quote": "you decide", "delegated": True}]})
+        self.assertEqual([item["id"] for item in result.action["inputs"]["questions"]], ["G-run_checks"])
+        self.assertEqual(self.state()["grants"], [])
+
+    def test_a_plan_only_run_never_implements_without_an_order(self) -> None:
+        self.push = True
+        self.remember()
+        result = self.submit(self.start(plan_only=True), survey_payload())
+        # No right of execution is asked while only a plan is wanted.
+        self.assertEqual([item["id"] for item in result.action["inputs"]["questions"]], ["Q1"])
+        result = self.submit(self.answer(result), plan_payload())
+        self.assertIn("nothing is implemented until the owner orders", result.action["inputs"]["next"])
+        result = self.submit(result, {})
+        self.assertEqual((result.action["action"], result.actor), ("NONE", "none"))
+        self.assertEqual(result.action["reason"], "the plan is ready; execution was not ordered")
+        self.assertEqual((result.state["prep"], result.state["wait"]), ("ORDER", "DONE"))
+        self.assertEqual(result.action["inputs"]["order_args"][:2], ["order", "--execute"])
+        before = tree(self.root)
+        for call in (self.engine().step, self.engine().resume, self.engine().step):
+            again = self.note(call())
+            self.assertEqual(again.action, result.action)
+        self.assertEqual(tree(self.root), before)
+        self.assert_untouched()
+        self.assertEqual(self.seen, ["SURVEY", "ASK_OWNER", "PLAN", "SHOW_PLAN", "NONE", "NONE", "NONE", "NONE"])
+        for name in ("SHOW_PLAN", "NONE", "IMPLEMENT"):
+            self.assert_refused(
+                ActionMismatch, lambda: self.engine().submit(name, result.action["expected_revision"], {})
+            )
+
+        for bad in ({}, {"quote": " "}, {"quote": "go", "extra": 1}, ["go"], None):
+            self.assert_refused(ValidationError, lambda: self.engine().order_execute(bad), "the owner's own words")
+        for bad in ("", "[]", "go ahead"):
+            self.assert_refused(ValidationError, lambda: self.engine().order_execute(bad))
+        # An order whose save dies is not recorded, and the state that was read stays as it was read.
+        flaky = self.engine(store=FlakyStore(self.root, self.clock, fail_on=1))
+        loaded, stored = self.spy_on_loads(flaky), self.projects()
+        with self.assertRaises(Interrupted):
+            flaky.order_execute({"quote": "Now carry out the plan"})
+        self.assertEqual(self.projects(), stored)
+        self.assertEqual(loaded[0][0], loaded[0][1])
+        self.assertEqual(self.engine().step().action, result.action)
+
+        result = self.note(self.engine().order_execute({"quote": "Now carry out the plan"}))
+        self.assertEqual(result.action["action"], "ASK_OWNER")
+        self.assertEqual(
+            [item["id"] for item in result.action["inputs"]["questions"]], ["G-push", "G-pull_request", "G-run_checks"]
+        )
+        self.assertEqual(self.events("execution_ordered")[0]["quote"], "Now carry out the plan")
+        self.assertIs(self.state()["request"]["plan_only"], True)
+        self.assert_untouched()
+        self.assert_refused(StateError, lambda: self.engine().order_execute({"quote": "again"}), "no plan of this run")
+        result = self.answer(result)
+        self.assertEqual(result.action["action"], "IMPLEMENT")
+        self.assertNotIn("IMPLEMENT", self.seen[:-1])
+
+
+class PersistenceTest(Scenario):
+    """P1-AC10: the run lives in its files and is continued from them."""
+
+    def test_the_views_are_the_rendered_state_at_every_stage(self) -> None:
+        stages = [self.start]
+        stages.append(lambda: self.submit(self.step(), survey_payload()))
+        stages.append(lambda: self.answer(self.step()))
+        stages.append(lambda: self.submit(self.step(), plan_payload()))
+        stages.append(lambda: self.submit(self.step(), {}))
+        stages.append(lambda: self.implement(self.step(), {"app.py": APP + BYE}))
+        for advance in stages:
+            result = advance()
+            state = self.state()
+            directory = self.root / "projects" / state["project_id"]
+            with self.subTest(action=result.action["action"]):
+                views = render.views(state)
+                self.assertEqual(sorted(views), ["DECISIONS.md", "PLAN.md", "STATUS.md"])
+                for name, text in views.items():
+                    self.assertEqual((directory / name).read_bytes(), text.encode("utf-8"), name)
+                self.assertEqual(result.text, render.status_text(state))
+        self.assertEqual(result.action["action"], "REVIEW")
+
+    def test_a_new_engine_and_store_continue_with_the_same_action(self) -> None:
+        for advance in (self.to_ask, lambda: self.answer(self.step()), lambda: self.submit(self.step(), plan_payload())):
+            result = advance()
+            before = tree(self.root)
+            fresh = Engine(
+                self.project, store=LocalStore(self.root, FakeClock("2031-05-05T00:00:00Z")), runner=Guard(),
+                clock=FakeClock("2031-05-05T00:00:00Z"), plugin_root=ROOT,
+            )
+            again = fresh.step()
+            with self.subTest(action=result.action["action"]):
+                self.assertEqual(again.to_dict(), result.to_dict())
+                self.assertEqual(tree(self.root), before)
+
+    def test_the_launcher_starts_and_continues_a_run_in_a_child_process(self) -> None:
+        request = {"text": REQUEST, "plan_file": None, "target": None, "plan_only": False, "simulate": True,
+                   "language": "en"}
+        write(self.root / "run" / "inbox" / "request.json", json.dumps(request))
+        answers = []
+        for arguments in (
+            ("start", "--request-json", ".gvidanto/run/inbox/request.json"),
+            ("status",),
+            ("step",),
+        ):
+            done = run_launcher(arguments[0], "--repo", str(self.project), *arguments[1:], "--json", cwd=self.base)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertEqual(done.stderr, b"")
+            answers.append(json.loads(done.stdout.decode("utf-8")))
+        started, status, step = answers
+        for answer in answers:
+            self.assertIs(answer["ok"], True)
+            self.assertEqual(answer["action"]["action"], "SURVEY")
+            self.assertEqual(answer["action"]["expected_revision"], started["action"]["expected_revision"])
+            self.assertEqual(answer["state"]["language"], "en")
+        self.assertEqual(step, started)
+        self.assertEqual(status["action"]["inputs"], {"read_only": True})
+        self.assertTrue(Path(started["action"]["inputs"]["brief_file"]).is_file())
+        self.assertEqual(self.state()["request"]["text"], REQUEST)
+        self.assertEqual(real_git(self.project, "status", "--porcelain"), "")
+
+
+class LanguageAndSeparationTest(Scenario):
+    """P1-AC12: the language follows the user; a new run inherits nothing."""
+
+    def test_the_language_is_stored_and_follows_an_answer(self) -> None:
+        result = self.start(language="ru")
+        self.assertEqual((result.state["language"], self.state()["language"]), ("ru", "ru"))
+        brief = Path(result.action["inputs"]["brief_file"]).read_text(encoding="utf-8")
+        self.assertIn("in this language: ru", brief)
+        result = self.submit(result, survey_payload())
+        self.assertEqual(result.state["language"], "ru")
+        self.assert_refused(
+            ValidationError,
+            lambda: self.submit(result, {"answers": [{"id": "Q1", "quote": "a", "choice": "short"}], "language": "x y"}),
+            "payload.language",
+        )
+        result = self.answer(result, only=["Q1"], language="pt-BR")
+        self.assertEqual((result.state["language"], self.state()["language"]), ("pt-BR", "pt-BR"))
+        result = self.answer(result)
+        self.assertEqual(result.state["language"], "pt-BR")
+        self.assertIn("in this language: pt-BR", Path(result.action["inputs"]["brief_file"]).read_text(encoding="utf-8"))
+
+    def test_a_second_run_inherits_no_question_grant_or_agreed_check(self) -> None:
+        result = self.to_plan()
+        first = self.state()
+        self.assertTrue(first["questions"] and first["grants"] and first["agreed_checks"])
+        self.assert_refused(
+            StateError, lambda: self.engine().start({"text": "Other work", "simulate": True, "target": "other"}),
+            first["project_id"],
+        )
+        self.assertEqual(self.engine().archive(), first["project_id"])
+        with self.assertRaises(NoActiveRun):
+            self.engine().step()
+        with self.assertRaises(StateError):
+            self.engine().start({"text": "Other work", "simulate": True, "project": first["project_id"]})
+        second = self.start("Rename greet to hello")
+        self.assertEqual(second.action["action"], "SURVEY")
+        state = self.state()
+        self.assertNotEqual(state["project_id"], first["project_id"])
+        self.assertEqual((state["questions"], state["grants"], state["agreed_checks"]), ([], [], []))
+        self.assertIsNone(state["language"])
+        self.assertIsNone(state["survey"])
+        self.assertEqual(state["revision"], 0)
+        brief = Path(second.action["inputs"]["brief_file"]).read_text(encoding="utf-8")
+        self.assertNotIn("Take short", brief)
+        self.assertNotIn("run_checks: granted", brief)
+        # The check has to be agreed again, although the first run agreed to it.
+        asked = self.submit(second, survey_payload())
+        self.assertIn("G-run_checks", [item["id"] for item in asked.action["inputs"]["questions"]])
+        self.assertEqual(result.action["action"], "PLAN")
+
+
+class RejectionTest(Scenario):
+    """P1-AC13: a stale, misplaced or invalid result changes nothing."""
+
+    def refusals(self, result: engine_module.Result, valid: Any, wrong: str, invalid: Sequence[Any]) -> None:
+        name, revision = result.action["action"], result.action["expected_revision"]
+        text = valid if isinstance(valid, str) else json.dumps(valid)
+        for stale in (number for number in (revision - 1, revision + 1, revision + 100) if number >= 0):
+            with self.subTest(action=name, revision=stale):
+                error = self.assert_refused(StaleRevision, lambda: self.engine().submit(name, stale, text))
+                self.assertEqual(error.code, "STALE_REVISION")
+                self.assertEqual(error.detail, {"expected": stale, "stored": revision})
+        with self.subTest(action=name, wrong=wrong):
+            error = self.assert_refused(ActionMismatch, lambda: self.engine().submit(wrong, revision, text))
+            self.assertEqual(error.detail, {"pending": name, "submitted": wrong})
+        for payload in invalid:
+            with self.subTest(action=name, payload=payload):
+                self.assert_refused(ValidationError, lambda: self.engine().submit(name, revision, payload))
+        for bad in ("FROBNICATE", None):
+            with self.subTest(action=bad):
+                self.assert_refused(ValidationError, lambda: self.engine().submit(bad, revision, text))
+        for bad in (True, "3", -1, 1.0, None):
+            with self.subTest(revision=bad):
+                self.assert_refused(ValidationError, lambda: self.engine().submit(name, bad, text))
+        again = self.engine().step()
+        self.assertEqual(again.action, result.action)
+
+    def test_a_handler_works_on_a_copy_and_a_failure_leaves_the_loaded_state_alone(self) -> None:
+        def handler(state: dict[str, Any], pending: Any, obj: Any, now: str) -> list[dict[str, Any]]:
+            state["prep"] = "EXEC"
+            state["counters"]["survey_rounds"] += 7
+            raise ValidationError("refused after the state was changed")
+
+        result = self.start()
+        engine = self.engine()
+        loaded = self.spy_on_loads(engine)
+        with mock.patch.object(Engine, "_handlers", lambda self: {"SURVEY": handler}):
+            self.assert_refused(
+                ValidationError, lambda: engine.submit("SURVEY", result.action["expected_revision"], survey_payload())
+            )
+        self.assertEqual(len(loaded), 1)
+        self.assertEqual(loaded[0][0], loaded[0][1], "the handler changed the state it was not given a copy of")
+
+    def test_a_module_action_works_on_a_copy_and_an_interruption_stores_nothing(self) -> None:
+        def performer(self: Engine, state: dict[str, Any], pending: Any, now: str) -> list[dict[str, Any]]:
+            state["execution"]["current"] = "P1"
+            state["prep"] = "DONE"
+            raise Interrupted("in the middle of the action")
+
+        self.push = True
+        shown = self.to_show()
+        engine = self.engine()
+        loaded = self.spy_on_loads(engine)
+        with mock.patch.object(Engine, "_prepare_phase", performer):
+            with self.assertRaises(Interrupted):
+                engine.submit("SHOW_PLAN", shown.action["expected_revision"], {})
+        for state, before in loaded:
+            self.assertEqual(state, before, "a module action changed the state it was not given a copy of")
+        # The submission itself was stored; the interrupted action was not.
+        stored = self.state()
+        self.assertEqual((stored["prep"], stored["execution"]["current"]), ("EXEC", None))
+        self.assertEqual(self.branches(), ["main"])
+        self.assertEqual(self.step().action["action"], "IMPLEMENT")
+
+    def test_every_stage_refuses_without_writing(self) -> None:
+        junk = ["", "not json", "[]", '{"a": 1} trailing', 7, None, ["x"]]
+        result = self.start()
+        self.refusals(result, survey_payload(), "PLAN", [*junk, {}, {"understanding": "x", "questions": "none"}])
+        result = self.submit(result, survey_payload())
+        answers = {"answers": [{"id": "Q1", "quote": "short", "choice": "short"}]}
+        unknown = {"answers": [{"id": "Q7", "quote": "x", "choice": "short"}]}
+        self.refusals(result, answers, "SURVEY", [*junk, {}, unknown, {"answers": answers["answers"], "more": 1}])
+        result = self.answer(result)
+        no_criteria = plan_payload()
+        no_criteria["phases"][0]["criteria"] = []
+        self.refusals(result, plan_payload(), "SHOW_PLAN", [*junk, {}, {"goal": "g"}, no_criteria])
+        result = self.submit(result, plan_payload())
+        self.refusals(result, {}, "PLAN", [*junk, {"approved": True}])
+
+    def test_execution_refuses_without_writing_or_committing(self) -> None:
+        result = self.to_implement()
+        worktree = Path(result.action["inputs"]["worktree"])
+        branch = self.state()["execution"]["phases"]["P1"]["branch"]
+        self.assert_refused(ValidationError, lambda: self.submit(result, {"summary": "nothing"}), "changed nothing")
+        write(worktree / "app.py", APP + BYE)
+        self.refusals(
+            result,
+            {"summary": "bye was added"},
+            "REVIEW",
+            ["", "not json", {}, {"summary": ""}, {"summary": "x", "criteria": [{"id": "P7-AC1", "how": "x"}]},
+             {"summary": "x", "findings": [{"id": "R1", "resolution": "fixed"}]}],
+        )
+        self.assertEqual(self.sha(branch), self.base_sha)
+        self.assertEqual(real_git(worktree, "status", "--porcelain").strip(), "M app.py")
+
+        result = self.submit(result, {"summary": "bye was added"})
+        self.assertEqual(result.action["action"], "REVIEW")
+        inputs = result.action["inputs"]
+        other = [
+            dict(report(inputs), head_sha=self.base_sha),
+            dict(report(inputs), base_sha=inputs["head_sha"]),
+            dict(report(inputs), pr=inputs["pr"] + 1),
+            dict(report(inputs), round=2),
+            dict(report(inputs), phase_id="P2"),
+            dict(report(inputs), verdict="APPROVED"),
+            dict(report(inputs), criteria=[]),
+            dict(report(inputs, "PASS", findings=[FINDING])),
+            dict(report(inputs), summary="fine"),
+        ]
+        self.refusals(result, report(inputs), "IMPLEMENT", ["", "{}", *other])
+        record = self.state()["execution"]["phases"]["P1"]
+        self.assertEqual((record["stage"], record["reviews"]), ("REVIEW", []))
+        self.assertFalse((self.root / "projects" / result.state["project_id"] / "reviews").exists())
+
+
+class ExecutionTest(Scenario):
+    """One phase from its branch to the merge gate, with the simulator."""
+
+    push = True
+
+    def test_one_phase_with_a_fix_round_ends_at_the_merge_gate(self) -> None:
+        self.remember()
+        result = self.to_implement()
+        record = self.state()["execution"]["phases"]["P1"]
+        branch = record["branch"]
+        self.assertEqual(branch, f"gvidanto/{result.state['project_id']}/p1")
+        self.assertEqual((record["base_sha"], record["head_sha"], record["pr"]), (self.base_sha, None, None))
+        self.assertEqual(self.branches(), [branch, "main"])
+        self.assertEqual(self.branches(self.origin), ["main"])
+        inputs = result.action["inputs"]
+        self.assertEqual((inputs["kind"], inputs["findings"], inputs["failures"]), ("implement", [], []))
+        self.assertEqual(Path(inputs["worktree"]), self.project / record["worktree"])
+        self.assertIn(inputs["worktree"], Path(inputs["brief_file"]).read_text(encoding="utf-8"))
+
+        result = self.implement(result, {"app.py": APP + BYE})
+        self.assertEqual((result.action["action"], result.role), ("REVIEW", "reviewer"))
+        first = dict(result.action["inputs"])
+        head_one = first["head_sha"]
+        self.assertEqual((first["pr"], first["round"], first["review_run"]), (1, 1, "review-0001"))
+        self.assertEqual(first["base_sha"], self.base_sha)
+        self.assertEqual(self.sha(branch), head_one)
+        self.assertEqual(self.sha(branch, self.origin), head_one)
+        snapshot = Path(first["snapshot_dir"])
+        self.assertEqual((snapshot / "tree" / "app.py").read_text(encoding="utf-8"), APP + BYE)
+        self.assertFalse((snapshot / "tree" / ".git").exists())
+        self.assertIn("+def bye(name):", (snapshot / "diff.patch").read_text(encoding="utf-8"))
+        checks = json.loads((snapshot / "checks.json").read_text(encoding="utf-8"))
+        self.assertEqual((checks["status"], checks["sha"], checks["checks"][0]["counts"]["passed"]), ("PASS", head_one, 1))
+        state = self.state()
+        verification = state["execution"]["phases"]["P1"]["verifications"][0]
+        self.assertEqual((verification["status"], verification["sha"]), ("PASS", head_one))
+        self.assertTrue((self.root / "projects" / state["project_id"] / verification["file"]).is_file())
+        old_report = report(first, "CHANGES_REQUESTED", findings=[FINDING])
+
+        result = self.submit(result, old_report)
+        self.assertEqual((result.action["action"], result.role), ("IMPLEMENT", "implementer"))
+        inputs = result.action["inputs"]
+        self.assertEqual((inputs["kind"], [item["id"] for item in inputs["findings"]]), ("fix", ["R1"]))
+        self.assertIn("review round 1", result.action["reason"])
+        self.assertEqual(self.sha(branch), head_one)
+        self.assert_refused(
+            ValidationError, lambda: self.submit(result, {"summary": "no answer to R1"}), "R1 is not answered"
+        )
+        unlisted = {"summary": "x", "findings": [{"id": "R1", "resolution": "fixed", "regression_test": "tests/no.py"}]}
+        write(Path(inputs["worktree"]) / "tests" / "test_bye.py", BYE_TEST)
+        self.assert_refused(ValidationError, lambda: self.submit(result, unlisted), "tests/no.py is not a file")
+        self.assertEqual(self.sha(branch), head_one)
+        fixed = {
+            "summary": "a test of bye was added",
+            "findings": [{"id": "R1", "resolution": "fixed", "regression_test": "tests/test_bye.py"}],
+        }
+        result = self.submit(result, fixed)
+        self.assertEqual(result.action["action"], "REVIEW")
+        second = dict(result.action["inputs"])
+        head_two = second["head_sha"]
+        self.assertNotEqual(head_two, head_one)
+        self.assertEqual((second["pr"], second["round"], second["review_run"]), (1, 2, "review-0002"))
+        self.assertEqual(second["base_sha"], self.base_sha)
+        self.assertEqual(self.sha(branch, self.origin), head_two)
+        brief = Path(second["brief_file"]).read_text(encoding="utf-8")
+        self.assertIn("The whole change is reviewed again", brief)
+        self.assertIn("R1 (major, blocking) at app.py:5", brief)
+
+        # The report of round 1 is about the old head: it is not a review of the new one.
+        self.assert_refused(
+            ValidationError, lambda: self.submit(result, old_report), "report.head_sha", "report.round"
+        )
+        self.assert_refused(
+            ValidationError, lambda: self.submit(result, report(first, "PASS")), "report.head_sha", "report.round"
+        )
+        result = self.submit(result, report(second, "PASS"))
+        self.assertEqual((result.action["action"], result.actor, result.action["phase_id"]), ("ESCALATE", "owner", "P1"))
+        self.assertEqual(result.action["reason"], "the merge gate is not part of this version")
+        self.assertEqual(result.state["wait"], "BLOCKED")
+        evidence = "\n".join(result.action["inputs"]["evidence"])
+        for part in ("pull request #1, review round 2", head_two, "last review: round 2", "PASS"):
+            self.assertIn(part, evidence)
+        self.assertIs(result.action["inputs"]["resume_rechecks"], False)
+
+        # One branch, one pull request, two review runs, and an untouched target.
+        self.assertEqual(self.branches(), [branch, "main"])
+        self.assertEqual(self.branches(self.origin), [branch, "main"])
+        self.assertEqual(self.sha("main", self.origin), self.base_sha)
+        self.assertEqual(self.sha("main"), self.base_sha)
+        self.assertEqual(self.product(), self.product_before)
+        self.assertEqual(self.worktrees(), 2)
+        self.assertEqual(real_git(self.project, "rev-list", "--count", f"main..{branch}").strip(), "2")
+        pulls = self.pulls()
+        self.assertEqual([(item["number"], item["head_ref"], item["base_ref"], item["state"]) for item in pulls],
+                         [(1, branch, "main", "open")])
+        self.assertEqual(pulls[0]["title"], "P1: Add the farewell")
+        self.assertIn(head_two, pulls[0]["body"])
+        self.assertNotIn("a test of bye was added", pulls[0]["body"])
+        runs = [item["review_run"] for item in self.events("review_recorded")]
+        self.assertEqual(runs, ["review-0001", "review-0002"])
+        self.assertEqual([item["event"] for item in self.events("pr_opened") + self.events("pr_updated")],
+                         ["pr_opened", "pr_updated"])
+        record = self.state()["execution"]["phases"]["P1"]
+        self.assertEqual((record["stage"], record["open_findings"], record["pending_fix"]), ("MERGE_CHECK", [], None))
+        self.assertEqual([item["verdict"] for item in record["reviews"]], ["CHANGES_REQUESTED", "PASS"])
+        self.assertEqual([(item["kind"], item["adopted"]) for item in record["commits"]],
+                         [("implement", False), ("fix", False)])
+        directory = self.root / "projects" / result.state["project_id"]
+        for head, number, verdict in ((head_one, 1, "CHANGES_REQUESTED"), (head_two, 2, "PASS")):
+            stored = json.loads((directory / "reviews" / "P1" / head / f"{number}.json").read_text(encoding="utf-8"))
+            self.assertEqual((stored["verdict"], stored["head_sha"], stored["round"]), (verdict, head, number))
+
+        # Nothing can be submitted at the merge gate, and stepping changes nothing.
+        before = tree(self.root)
+        for name in ("ESCALATE", "MERGE_CHECK", "REVIEW", "IMPLEMENT"):
+            self.assert_refused(
+                ActionMismatch,
+                lambda: self.engine().submit(name, result.action["expected_revision"], report(second, "PASS")),
+            )
+        for call in (self.engine().step, self.engine().resume):
+            self.assertEqual(call().action, result.action)
+        self.assertEqual(tree(self.root), before)
+        self.assertEqual(self.seen.count("ESCALATE"), 1)
+        self.assertFalse([call for call in self.runner.calls if "merge" in call])
+        pushes = self.runner.git_calls("push")
+        self.assertEqual(len(pushes), 2)
+        for call in pushes:
+            self.assertEqual(call[-1], f"refs/heads/{branch}:refs/heads/{branch}")
+
+    def test_a_failing_check_sends_the_phase_back_and_opens_no_pull_request(self) -> None:
+        result = self.implement(self.to_implement(), {"app.py": APP + BYE, "tests/test_broken.py": BROKEN_TEST})
+        self.assertEqual((result.action["action"], result.action["inputs"]["kind"]), ("IMPLEMENT", "fix"))
+        self.assertEqual(result.action["reason"], "the failed checks have to be fixed")
+        failure = result.action["inputs"]["failures"][0]
+        self.assertEqual((failure["id"], failure["exit_code"]), ("unit", 1))
+        self.assertIn("test_broken", failure["excerpt"])
+        record = self.state()["execution"]["phases"]["P1"]
+        self.assertEqual((record["stage"], record["pr"], record["round"], record["fix_rounds"]), ("FIX", None, 0, 1))
+        self.assertEqual(record["verifications"][0]["status"], "FAIL")
+        self.assertEqual(record["pending_fix"]["source"], "verify")
+        self.assertEqual(self.pulls(), [])
+        self.assertEqual(self.branches(self.origin), ["main"])
+        brief = Path(result.action["inputs"]["brief_file"]).read_text(encoding="utf-8")
+        self.assertIn("What to fix: the failed checks", brief)
+        self.assertIn("AssertionError: 1 != 2", brief)
+
+        worktree = Path(result.action["inputs"]["worktree"])
+        (worktree / "tests" / "test_broken.py").unlink()
+        result = self.submit(result, {"summary": "the broken test was removed"})
+        self.assertEqual(result.action["action"], "REVIEW")
+        record = self.state()["execution"]["phases"]["P1"]
+        self.assertEqual([item["status"] for item in record["verifications"]], ["FAIL", "PASS"])
+        self.assertEqual([item["kind"] for item in record["commits"]], ["implement", "fix"])
+        self.assertEqual(len(self.pulls()), 1)
+
+    def test_fix_rounds_are_limited_and_the_limit_approves_nothing(self) -> None:
+        self.assertEqual(engine_module.MAX_FIX_ROUNDS, 5)
+        with mock.patch.object(engine_module, "MAX_FIX_ROUNDS", 1):
+            result = self.implement(self.to_implement(), {"tests/test_broken.py": BROKEN_TEST})
+            self.assertEqual(result.action["action"], "IMPLEMENT")
+            result = self.implement(result, {"README.md": "# Still broken\n"})
+        self.assertEqual(result.action["action"], "ESCALATE")
+        self.assertEqual(result.action["reason"], "loop protection: 2 fix rounds in P1")
+        record = self.state()["execution"]["phases"]["P1"]
+        self.assertEqual((record["stage"], record["fix_rounds"], record["pr"]), ("FIX", 2, None))
+        self.assertEqual(self.pulls(), [])
+        self.assertEqual(self.engine().resume().action["action"], "ESCALATE")
+
+    def test_a_blocked_review_goes_to_the_owner(self) -> None:
+        result = self.to_review()
+        head = result.action["inputs"]["head_sha"]
+        blocked = report(result.action["inputs"], "BLOCKED", unverified=["the check results could not be read"])
+        halted = self.submit(result, blocked)
+        self.assertEqual(halted.action["action"], "ESCALATE")
+        self.assertEqual(
+            halted.action["reason"], "the Reviewer could not verify the change: the check results could not be read"
+        )
+        self.assertIn("not verified by the Reviewer: the check results could not be read",
+                      halted.action["inputs"]["evidence"])
+        self.assertEqual(self.state()["execution"]["phases"]["P1"]["stage"], "REVIEW")
+        self.assertEqual(self.sha(self.state()["execution"]["phases"]["P1"]["branch"]), head)
+
+    def test_a_disputed_finding_commits_nothing(self) -> None:
+        result = self.to_review()
+        head = result.action["inputs"]["head_sha"]
+        result = self.submit(result, report(result.action["inputs"], "CHANGES_REQUESTED", findings=[FINDING]))
+        write(Path(result.action["inputs"]["worktree"]) / "notes.txt", "half a fix\n")
+        disputed = {
+            "summary": "R1 is wrong",
+            "findings": [{"id": "R1", "resolution": "disputed", "note": "tests/test_app.py covers it"}],
+        }
+        result = self.submit(result, disputed)
+        self.assertEqual(result.action["action"], "ESCALATE")
+        self.assertEqual(result.action["reason"], "dispute handling is not part of this version: P1: R1")
+        record = self.state()["execution"]["phases"]["P1"]
+        self.assertEqual((record["stage"], record["head_sha"], len(record["commits"])), ("FIX", head, 1))
+        self.assertEqual(self.sha(record["branch"]), head)
+
+    def test_a_report_counts_only_while_the_pull_request_points_at_its_head(self) -> None:
+        self.push = False
+        result = self.to_review()
+        inputs = result.action["inputs"]
+        worktree = self.project / self.state()["execution"]["phases"]["P1"]["worktree"]
+        write(worktree / "late.txt", "pushed by somebody else\n")
+        real_git(worktree, "add", "-A")
+        real_git(worktree, "commit", "--quiet", "-m", "a later commit")
+        self.assert_refused(
+            StateError, lambda: self.submit(result, report(inputs, "PASS")), "a report for an old head is not accepted"
+        )
+        record = self.state()["execution"]["phases"]["P1"]
+        self.assertEqual((record["stage"], record["reviews"]), ("REVIEW", []))
+
+    def test_refused_checks_are_recorded_as_absent_not_as_passed(self) -> None:
+        self.push = False
+        result = self.answer(self.to_ask(), rights="refuse")
+        result = self.submit(self.submit(result, plan_payload()), {})
+        self.assertEqual(result.action["action"], "IMPLEMENT")
+        brief = Path(result.action["inputs"]["brief_file"]).read_text(encoding="utf-8")
+        self.assertIn("No check command is agreed for this phase", brief)
+        result = self.implement(result, {"tests/test_broken.py": BROKEN_TEST})
+        self.assertEqual(result.action["action"], "REVIEW")
+        verification = self.state()["execution"]["phases"]["P1"]["verifications"][0]
+        self.assertEqual((verification["status"], verification["checks"], verification["not_agreed"]),
+                         ("ABSENT", [], ["unit"]))
+        checks = json.loads((Path(result.action["inputs"]["snapshot_dir"]) / "checks.json").read_text(encoding="utf-8"))
+        self.assertEqual((checks["status"], checks["ok"]), ("ABSENT", False))
+        self.assertIn("not agree", self.pulls()[0]["body"])
+        self.assertFalse(self.runner.git_calls("unittest"))
+        self.assertFalse(self.runner.git_calls("push"))
+        self.assertEqual(self.branches(self.origin), ["main"])
+
+    def test_no_phase_starts_while_a_right_of_the_plan_is_undecided(self) -> None:
+        """The stored state says "execute", but a right was never decided: the module looks again."""
+        self.remember()
+        result = self.to_show(permissions=("push", "pull_request", "deploy"))
+        self.assertEqual(result.action["action"], "SHOW_PLAN")
+        store = self.store()
+        state = self.state()
+        self.assertIsNone(next((item for item in state["grants"] if item["kind"] == "deploy"), None))
+        state["prep"] = "EXEC"
+        store.save(state, expected_revision=state["revision"])
+        result = self.step()
+        self.assertEqual(result.action["action"], "ESCALATE")
+        self.assertTrue(result.action["reason"].startswith(BLOCKS["right_undecided"].reason), result.action["reason"])
+        self.assertIn("deploy", result.action["reason"])
+        self.assertEqual(result.state["wait"], "BLOCKED")
+        self.assert_untouched()
+
+
+class PauseTest(Scenario):
+    def test_a_pause_before_the_first_phase_creates_no_branch(self) -> None:
+        self.remember()
+        result = self.to_show()
+        paused = self.note(self.engine().pause())
+        self.assertEqual((paused.action["action"], paused.state["wait"]), ("NONE", "PAUSED"))
+        self.assertIn("paused", paused.action["reason"])
+        self.assertEqual(paused.action["inputs"], {})
+        revision = paused.action["expected_revision"]
+        self.assertEqual(revision, result.action["expected_revision"] + 1)
+        # A second pause and a step change nothing.
+        before = tree(self.root)
+        for call in (self.engine().pause, self.engine().step, self.engine().status):
+            self.assertEqual(call().action["action"], "NONE")
+        self.assertEqual(tree(self.root), before)
+        # The result of the action that was issued before the pause is still taken.
+        self.assert_refused(StaleRevision, lambda: self.engine().submit("SHOW_PLAN", revision - 2, {}))
+        self.assert_refused(ActionMismatch, lambda: self.engine().submit("PLAN", revision, plan_payload()))
+        after = self.submit(result, {})
+        self.assertEqual((after.action["action"], after.state["wait"], after.state["prep"]), ("NONE", "PAUSED", "EXEC"))
+        self.assertEqual(self.step().action["action"], "NONE")
+        self.assert_untouched()
+        # The exception is used once: an older result is stale again.
+        self.assert_refused(StaleRevision, lambda: self.submit(result, {}))
+        resumed = self.note(self.engine().resume())
+        self.assertEqual((resumed.action["action"], resumed.action["phase_id"]), ("IMPLEMENT", "P1"))
+        self.assertEqual(len(self.branches()), 2)
+        self.assertEqual([item["event"] for item in self.events("pause_requested") + self.events("resumed")],
+                         ["pause_requested", "resumed"])
+        self.assertNotIn("paused_from", self.state()["counters"])
+
+    def test_a_pause_while_asking_keeps_the_questions(self) -> None:
+        result = self.to_ask()
+        paused = self.engine().pause()
+        self.assertEqual((paused.action["action"], paused.state["wait"]), ("NONE", "PAUSED"))
+        self.assertEqual(self.engine().status().action["action"], "NONE")
+        taken = self.answer(result, only=["Q1"])
+        self.assertEqual(taken.action["action"], "NONE")
+        self.assertEqual([item["status"] for item in self.state()["questions"]], ["resolved", "open"])
+        resumed = self.engine().resume()
+        self.assertEqual(resumed.action["action"], "ASK_OWNER")
+        self.assertEqual([item["id"] for item in resumed.action["inputs"]["questions"]], ["G-run_checks"])
+        self.assertEqual(self.state()["grants"], [])
+
+    def test_a_pause_keeps_a_stop_that_needs_the_owner(self) -> None:
+        result = self.to_review()
+        result = self.submit(result, report(result.action["inputs"], "PASS"))
+        self.assertEqual(result.action["action"], "ESCALATE")
+        paused = self.engine().pause()
+        self.assertEqual((paused.action["action"], paused.state["wait"]), ("NONE", "BLOCKED"))
+        resumed = self.engine().resume()
+        self.assertEqual((resumed.action["action"], resumed.state["wait"]), ("ESCALATE", "BLOCKED"))
+
+
+class RecoveryTest(Scenario):
+    """An interrupted action is repeated without a second branch, commit or pull request."""
+
+    push = True
+
+    def interrupt_after(self, word: str) -> None:
+        def hook(args: list[str]) -> None:
+            if word in args:
+                self.runner.after = None
+                raise Interrupted(word)
+
+        self.runner.after = hook
+
+    def test_interrupted_between_the_branch_and_the_work_tree(self) -> None:
+        result = self.to_show()
+        self.interrupt_after("--no-track")
+        with self.assertRaises(Interrupted):
+            self.submit(result, {})
+        self.assertEqual(len(self.branches()), 2)
+        self.assertEqual(self.worktrees(), 1)
+        state = self.state()
+        self.assertEqual((state["prep"], state["execution"]["phases"]), ("EXEC", {}))
+        result = self.step()
+        self.assertEqual(result.action["action"], "IMPLEMENT")
+        self.assertEqual((len(self.branches()), self.worktrees()), (2, 2))
+        self.assertEqual(len(self.events("phase_prepared")), 1)
+        self.assertEqual(len(self.runner.git_calls("--no-track")), 1)
+
+    def test_interrupted_after_the_commit_and_before_the_save(self) -> None:
+        result = self.to_implement()
+        branch = self.state()["execution"]["phases"]["P1"]["branch"]
+        write(Path(result.action["inputs"]["worktree"]) / "app.py", APP + BYE)
+        self.interrupt_after("commit")
+        with self.assertRaises(Interrupted):
+            self.submit(result, {"summary": "bye was added"})
+        head = self.sha(branch)
+        self.assertNotEqual(head, self.base_sha)
+        record = self.state()["execution"]["phases"]["P1"]
+        self.assertEqual((record["stage"], record["head_sha"], record["commits"]), ("IMPLEMENT", None, []))
+
+        again = self.step()
+        self.assertEqual(again.action, result.action)
+        after = self.submit(again, {"summary": "bye was added"})
+        self.assertEqual(after.action["action"], "REVIEW")
+        self.assertEqual(after.action["inputs"]["head_sha"], head)
+        self.assertEqual(real_git(self.project, "rev-list", "--count", f"main..{branch}").strip(), "1")
+        record = self.state()["execution"]["phases"]["P1"]
+        self.assertEqual([(item["sha"], item["adopted"]) for item in record["commits"]], [(head, True)])
+        self.assertEqual(len(self.runner.git_calls("commit")), 1)
+
+    def test_interrupted_while_the_checks_run(self) -> None:
+        result = self.to_implement()
+        write(Path(result.action["inputs"]["worktree"]) / "app.py", APP + BYE)
+        self.interrupt_after("clone")
+        with self.assertRaises(Interrupted):
+            self.submit(result, {"summary": "bye was added"})
+        record = self.state()["execution"]["phases"]["P1"]
+        self.assertEqual((record["stage"], record["verifications"]), ("VERIFY", []))
+        verify_dir = self.root / "run" / result.state["project_id"] / "verify"
+        self.assertEqual(list(verify_dir.iterdir()) if verify_dir.exists() else [], [])
+        after = self.step()
+        self.assertEqual(after.action["action"], "REVIEW")
+        record = self.state()["execution"]["phases"]["P1"]
+        self.assertEqual([item["status"] for item in record["verifications"]], ["PASS"])
+        self.assertEqual(len(record["commits"]), 1)
+
+    def test_interrupted_after_the_push_and_before_the_pull_request(self) -> None:
+        result = self.to_implement()
+        branch = self.state()["execution"]["phases"]["P1"]["branch"]
+        write(Path(result.action["inputs"]["worktree"]) / "app.py", APP + BYE)
+        self.interrupt_after("push")
+        with self.assertRaises(Interrupted):
+            self.submit(result, {"summary": "bye was added"})
+        head = self.sha(branch)
+        self.assertEqual(self.sha(branch, self.origin), head)
+        self.assertEqual(self.pulls(), [])
+        record = self.state()["execution"]["phases"]["P1"]
+        self.assertEqual((record["stage"], record["pr"], record["round"]), ("PR", None, 0))
+
+        after = self.step()
+        self.assertEqual(after.action["action"], "REVIEW")
+        self.assertEqual((after.action["inputs"]["pr"], after.action["inputs"]["round"]), (1, 1))
+        self.assertEqual(len(self.pulls()), 1)
+        self.assertEqual(self.branches(self.origin), [branch, "main"])
+        self.assertEqual(self.sha(branch, self.origin), head)
+
+    def test_interrupted_after_the_pull_request_and_before_the_save(self) -> None:
+        result = self.to_implement()
+        write(Path(result.action["inputs"]["worktree"]) / "app.py", APP + BYE)
+        # Saves of this submission: the commit, the verification, the pull request.
+        flaky = FlakyStore(self.root, self.clock, fail_on=3)
+        with self.assertRaises(Interrupted):
+            self.engine(store=flaky).submit("IMPLEMENT", result.action["expected_revision"], {"summary": "bye was added"})
+        self.assertEqual(flaky.saves, 3)
+        self.assertEqual([item["number"] for item in self.pulls()], [1])
+        record = self.state()["execution"]["phases"]["P1"]
+        self.assertEqual((record["stage"], record["pr"], record["round"], record["review_run"]), ("PR", None, 0, None))
+
+        after = self.step()
+        self.assertEqual(after.action["action"], "REVIEW")
+        inputs = after.action["inputs"]
+        self.assertEqual((inputs["pr"], inputs["round"]), (1, 1))
+        self.assertEqual([item["number"] for item in self.pulls()], [1])
+        self.assertEqual([item["event"] for item in self.events("pr_opened") + self.events("pr_updated")], ["pr_updated"])
+        self.assertEqual(len(self.state()["execution"]["phases"]["P1"]["commits"]), 1)
+        result = self.submit(after, report(inputs, "PASS"))
+        self.assertEqual(result.action["action"], "ESCALATE")
+
+    def test_a_second_pull_request_of_the_branch_is_never_written_to(self) -> None:
+        result = self.to_review()
+        result = self.submit(result, report(result.action["inputs"], "CHANGES_REQUESTED", findings=[FINDING]))
+        # Somebody closed the pull request of the phase and opened another one.
+        path = self.root / "sim" / "pulls.json"
+        data = json.loads(path.read_text(encoding="utf-8"))
+        data["pulls"][0]["state"] = "closed"
+        write(path, json.dumps(data))
+        stray = self.engine().github.create_pull(data["pulls"][0]["head_ref"], "main", "Not ours", "untouched")
+        fixed = {"summary": "tested", "findings": [{"id": "R1", "resolution": "fixed", "regression_test": None}]}
+        result = self.implement(result, {"tests/test_bye.py": BYE_TEST}, fixed)
+        self.assertEqual(result.action["action"], "ESCALATE")
+        self.assertIn("the pull request does not point at the verified commit", result.action["reason"])
+        self.assertIn(f"#{stray.number}", result.action["reason"])
+        self.assertIs(result.action["inputs"]["resume_rechecks"], True)
+        pulls = {item["number"]: item for item in self.pulls()}
+        self.assertEqual((pulls[stray.number]["title"], pulls[stray.number]["body"]), ("Not ours", "untouched"))
+        record = self.state()["execution"]["phases"]["P1"]
+        self.assertEqual((record["stage"], record["pr"], record["round"]), ("PR", 1, 1))
+
+    def test_resume_names_missing_work_and_recreates_nothing(self) -> None:
+        result = self.to_implement()
+        record = self.state()["execution"]["phases"]["P1"]
+        worktree = self.project / record["worktree"]
+        self.engine().pause()
+        workspace.remove_tree(worktree)
+        resumed = self.note(self.engine().resume())
+        self.assertEqual(resumed.action["action"], "ESCALATE")
+        self.assertEqual(
+            resumed.action["reason"], f"the recorded work of the phase is missing: work tree {record['worktree']}"
+        )
+        self.assertIs(resumed.action["inputs"]["resume_rechecks"], True)
+        self.assertFalse(worktree.exists())
+        self.assert_refused(
+            ActionMismatch,
+            lambda: self.engine().submit("IMPLEMENT", resumed.action["expected_revision"], {"summary": "x"}),
+        )
+        # Still missing: the stop is looked at again and stays.
+        again = self.engine().resume()
+        self.assertEqual((again.action["action"], again.action["reason"]), ("ESCALATE", resumed.action["reason"]))
+        self.assertFalse(worktree.exists())
+        self.assertEqual(result.action["action"], "IMPLEMENT")
+
+    def test_lost_exchange_files_are_made_again_from_the_state(self) -> None:
+        result = self.to_review()
+        run = self.root / "run" / result.state["project_id"]
+        snapshot = Path(result.action["inputs"]["snapshot_dir"])
+        before = tree(snapshot)
+        workspace.remove_tree(run)
+        again = self.step()
+        self.assertEqual(again.action, result.action)
+        self.assertEqual(tree(snapshot), before)
+        self.assertTrue(Path(again.action["inputs"]["brief_file"]).is_file())
+        result = self.submit(again, report(again.action["inputs"], "PASS"))
+        review = self.root / "projects" / result.state["project_id"] / "reviews" / "P1"
+        stored = tree(review)
+        workspace.remove_tree(review)
+        self.step()
+        self.assertEqual(tree(review), stored)
+
+
+class BackendTest(Scenario):
+    """Without the simulator the plan is made and nothing is executed."""
+
+    def drive_to_the_stop(self) -> engine_module.Result:
+        result = self.note(self.engine().start({"text": REQUEST}))
+        result = self.submit(result, survey_payload())
+        result = self.submit(self.answer(result), plan_payload())
+        self.assertEqual(result.action["action"], "SHOW_PLAN")
+        self.remember()
+        result = self.submit(result, {})
+        self.assertEqual(result.action["action"], "ESCALATE")
+        self.assertEqual(
+            result.action["reason"],
+            "execution against GitHub arrives with the GitHub adapter; use --simulate or the demo",
+        )
+        self.assertEqual(result.state["wait"], "BLOCKED")
+        self.assert_untouched()
+        self.assertFalse((self.root / "sim").exists())
+        self.assertFalse(self.runner.git_calls("fetch") or self.runner.git_calls("push"))
+        return result
+
+    def test_a_github_remote_without_simulation_stops_before_the_first_phase(self) -> None:
+        real_git(self.project, "remote", "set-url", "origin", "https://github.com/example/reports.git")
+        self.drive_to_the_stop()
+        repo = self.state()["repo"]
+        self.assertEqual(
+            (repo["backend"], repo["push"], repo["host"], repo["slug"]), ("rest", True, "github.com", "example/reports")
+        )
+        asked = [item["id"] for item in self.state()["questions"]]
+        self.assertEqual(asked, ["Q1", "G-push", "G-pull_request", "G-run_checks"])
+
+    def test_no_remote_without_simulation_stops_before_the_first_phase(self) -> None:
+        real_git(self.project, "remote", "remove", "origin")
+        self.drive_to_the_stop()
+        repo = self.state()["repo"]
+        self.assertEqual((repo["backend"], repo["push"], repo["slug"]), ("none", False, None))
+        self.assertEqual([item["id"] for item in self.state()["questions"]], ["Q1", "G-run_checks"])
+
+    def test_a_simulation_pushes_only_to_a_directory_on_this_machine(self) -> None:
+        self.remember()
+        with self.assertRaises(ProjectError):
+            self.engine().start({"text": REQUEST}, local_remote_push=True)
+        real_git(self.project, "remote", "set-url", "origin", "https://github.com/example/reports.git")
+        for request in ({"text": REQUEST, "simulate": True}, {"text": REQUEST}):
+            with self.subTest(request=request), self.assertRaises(ProjectError):
+                self.engine().start(request, local_remote_push=True)
+        self.assertFalse(self.root.exists())
+        result = self.start()
+        repo = self.state()["repo"]
+        self.assertEqual((repo["backend"], repo["push"], repo["slug"]), ("sim", False, "example/reports"))
+        self.assertEqual(result.action["action"], "SURVEY")
+
+
+class StartTest(Scenario):
+    def test_what_start_records(self) -> None:
+        self.remember()
+        result = self.start(project="farewell-1", language="en")
+        state = self.state()
+        self.assertEqual(result.state, {
+            "project_id": "farewell-1", "revision": 0, "mode": "GOAL", "prep": "SURVEY", "wait": None, "language": "en",
+        })
+        self.assertEqual(state["repo"], {"host": None, "slug": None, "target": "main", "backend": "sim", "push": False})
+        self.assertEqual(state["request"], {"text": REQUEST, "plan_source": None, "plan_only": False, "requester": None})
+        self.assertEqual(self.events("run_started")[0]["backend"], "sim")
+        # Nothing outside .gvidanto/ changed, and Git does not see the directory.
+        self.assert_untouched()
+        self.assertEqual(sorted(path.name for path in self.root.iterdir()), ["gvidanto.json", "projects", "run"])
+        inputs = result.action["inputs"]
+        self.assertEqual(inputs["agent"], "gvidanto:planner")
+        self.assertEqual(inputs["agent_fallback"], "gvidanto-planner")
+        self.assertIs(inputs["fresh_context"], True)
+        self.assertEqual(
+            inputs["prompt"],
+            f"Read the brief at {inputs['brief_file']} and follow it. Reply with the JSON object it describes "
+            "and nothing else.",
+        )
+        self.assertEqual(Path(inputs["brief_file"]), self.root / "run" / "farewell-1" / "briefs" / "survey-r1.md")
+        self.assertEqual(
+            inputs["submit_args"],
+            ["submit", "--action", "SURVEY", "--revision", "0", "--result-file",
+             ".gvidanto/run/farewell-1/results/survey-r1.json", "--json"],
+        )
+        self.assertEqual(Path(inputs["result_file"]), self.project / inputs["submit_args"][6])
+        self.assertTrue(Path(inputs["result_file"]).parent.is_dir())
+
+    def test_the_target_branch(self) -> None:
+        real_git(self.project, "branch", "release/1.x")
+        real_git(self.project, "checkout", "--quiet", "-b", "feature")
+        self.assertEqual(self.start().action["action"], "SURVEY")
+        self.assertEqual(self.state()["repo"]["target"], "feature")
+        self.engine().archive()
+        real_git(self.project, "remote", "set-head", "origin", "main")
+        self.start("Second request")
+        self.assertEqual(self.state()["repo"]["target"], "main")
+        self.engine().archive()
+        self.start("Third request", target="release/1.x")
+        self.assertEqual(self.state()["repo"]["target"], "release/1.x")
+        self.engine().archive()
+        with self.assertRaises(ProjectError):
+            self.engine().start({"text": "Fourth request", "simulate": True, "target": "absent"})
+        self.assertIsNone(self.store().active_project())
+
+    def test_refusals_create_nothing(self) -> None:
+        self.remember()
+        plain = self.base / "no repository"
+        plain.mkdir()
+        cases: list[tuple[type[BaseException], Callable[[], Any]]] = [
+            (ValidationError, lambda: self.engine().start({"text": REQUEST, "surprise": True})),
+            (ValidationError, lambda: self.engine().start({"text": ""})),
+            (ValidationError, lambda: self.engine().start({"text": REQUEST, "target": "a..b"})),
+            (ValidationError, lambda: self.engine().start(
+                {"text": REQUEST, "grants": [{"kind": "push", "decision": "granted", "quote": ""}]})),
+            (ProjectError, lambda: Engine(plain, runner=self.runner, plugin_root=ROOT).start({"text": REQUEST})),
+            (ProjectError, lambda: Engine(self.base / "absent", runner=self.runner, plugin_root=ROOT).start(
+                {"text": REQUEST})),
+            (ProjectError, lambda: Engine(self.project / "tests", runner=self.runner, plugin_root=ROOT).start(
+                {"text": REQUEST})),
+            (ProjectError, lambda: Engine(self.project, runner=self.runner, plugin_root=self.base).start(
+                {"text": REQUEST, "simulate": True})),
+        ]
+        for error, call in cases:
+            with self.subTest(error=error.__name__), self.assertRaises(error):
+                call()
+        self.assertFalse(self.root.exists())
+        self.assertEqual(list(plain.iterdir()), [])
+        self.assertFalse((self.project / "tests" / ".gvidanto").exists())
+        self.assert_untouched()
+        # The plugin's own directory is a project only on request.
+        own = Engine(self.project, runner=self.runner, clock=self.clock, plugin_root=self.base)
+        self.assertEqual(own.start({"text": REQUEST, "simulate": True}, allow_self=True).action["action"], "SURVEY")
+
+    def test_no_command_runs_without_a_run(self) -> None:
+        for call in (self.engine().step, self.engine().pause, self.engine().resume, self.engine().archive,
+                     lambda: self.engine().submit("SURVEY", 0, {}), lambda: self.engine().order_execute({"quote": "go"})):
+            with self.assertRaises(NoActiveRun):
+                call()
+        self.assertFalse(self.root.exists())
+
+
+class StatusTest(Scenario):
+    """``status`` reads. It creates and changes nothing, at any stage."""
+
+    def look(self, expected: str) -> None:
+        before = tree(self.base)
+        step = self.engine().step()
+        self.assertEqual(tree(self.base), before, "step changed a file")
+        result = self.engine().status()
+        self.assertEqual(tree(self.base), before, "status changed a file")
+        self.assertEqual(result.action["action"], expected)
+        self.assertEqual(
+            (result.action["action"], result.action["reason"], result.action["phase_id"],
+             result.action["expected_revision"]),
+            (step.action["action"], step.action["reason"], step.action["phase_id"], step.action["expected_revision"]),
+        )
+        self.assertIs(result.action["inputs"]["read_only"], True)
+        self.assertNotIn("submit_args", result.action["inputs"])
+        self.assertEqual((result.text, result.state), (step.text, step.state))
+        self.assertIn("Start nothing", " ".join(result.guide))
+
+    def test_without_a_run_nothing_is_created(self) -> None:
+        before = tree(self.base)
+        result = self.engine().status()
+        self.assertEqual((result.action["action"], result.action["reason"]), ("NONE", "there is no Gvidanto run in this project"))
+        self.assertEqual(result.state["project_id"], None)
+        self.assertIn("There is no Gvidanto run", result.text)
+        self.assertEqual(tree(self.base), before)
+        self.assertFalse(self.root.exists())
+
+    def test_every_stage(self) -> None:
+        result = self.start(plan_only=True)
+        self.look("SURVEY")
+        result = self.submit(result, survey_payload())
+        self.look("ASK_OWNER")
+        self.assertEqual([item["id"] for item in self.engine().status().action["inputs"]["questions"]], ["Q1"])
+        result = self.answer(result)
+        self.look("PLAN")
+        result = self.submit(result, plan_payload())
+        self.look("SHOW_PLAN")
+        result = self.submit(result, {})
+        self.look("NONE")
+        result = self.answer(self.note(self.engine().order_execute({"quote": "carry it out"})))
+        self.look("IMPLEMENT")
+        result = self.implement(result, {"app.py": APP + BYE})
+        self.look("REVIEW")
+        result = self.submit(result, report(result.action["inputs"], "PASS"))
+        self.look("ESCALATE")
+        self.engine().pause()
+        self.look("NONE")
+
+
+class CommandLineSafetyTest(Scenario):
+    """Nothing the user typed becomes part of a command."""
+
+    push = True
+    hostile = (
+        'Add a farewell function; $(touch ZEBRAMARKER) `id` "quoted" && rm -rf / | --repo /elsewhere '
+        "https://example.invalid/x git@example.invalid:x ssh://example.invalid/x\n--action IMPLEMENT ZEBRAMARKER"
+    )
+
+    def check(self, result: engine_module.Result) -> None:
+        inputs = result.action["inputs"]
+        for key in ("submit_args", "order_args"):
+            for arg in inputs.get(key, []):
+                self.assertRegex(arg, SAFE_ARGUMENT)
+                self.assertNotIn("ZEBRAMARKER", arg)
+        for line in result.guide:
+            self.assertNotIn("ZEBRAMARKER", line)
+            self.assertNotIn("example.invalid", line)
+        self.assertNotIn("ZEBRAMARKER", result.state["project_id"])
+
+    def test_a_hostile_request_reaches_no_command_line(self) -> None:
+        result = self.start(self.hostile, project=None)
+        self.check(result)
+        self.assertTrue(result.state["project_id"].startswith("add-a-farewell-function-2030"))
+        self.assertEqual(self.state()["request"]["text"], self.hostile)
+        brief = Path(result.action["inputs"]["brief_file"]).read_text(encoding="utf-8")
+        self.assertIn("$(touch ZEBRAMARKER) `id`", brief)
+        hostile_answer = {"id": "Q1", "quote": "short; $(touch ZEBRAMARKER) https://example.invalid", "choice": "short"}
+        result = self.submit(result, survey_payload())
+        self.check(result)
+        rights = [
+            {"id": item["id"], "choice": "grant", "quote": "yes ZEBRAMARKER"}
+            for item in result.action["inputs"]["questions"] if item["kind"] == "permission"
+        ]
+        result = self.submit(result, {"answers": [hostile_answer, *rights]})
+        self.check(result)
+        result = self.submit(result, plan_payload())
+        self.check(result)
+        result = self.submit(result, {})
+        self.check(result)
+        result = self.implement(result, {"app.py": APP + BYE})
+        self.check(result)
+        result = self.submit(result, report(result.action["inputs"], "PASS"))
+        self.check(result)
+        self.assertEqual(result.action["action"], "ESCALATE")
+        for call in self.runner.calls:
+            for arg in call:
+                self.assertNotIn("ZEBRAMARKER", arg)
+        self.assertFalse((self.project / "ZEBRAMARKER").exists())
+        self.assertFalse(list(self.base.rglob("ZEBRAMARKER")))
+
+    def test_an_argument_with_an_unexpected_character_is_never_issued(self) -> None:
+        for bad in (["submit", "--action", "PLAN; rm"], ["order", "$(x)"], ["a b"], ["--result-file", "..\\x"]):
+            with self.subTest(args=bad), self.assertRaises(StateError):
+                Engine._safe(bad)
+        self.assertEqual(Engine._safe(["submit", "--revision", "7", ".gvidanto/run/a-1/results/P1.x_y-r1.json"])[0], "submit")
+
+
+if __name__ == "__main__":
+    unittest.main()

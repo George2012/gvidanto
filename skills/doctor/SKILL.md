@@ -2,6 +2,10 @@
 name: doctor
 description: Read-only diagnostics for Gvidanto. Use when the user runs /gvidanto:doctor, or asks whether Gvidanto can work in this environment or repository, or asks to "run the Gvidanto doctor". Reports capabilities, external dependencies and blocking limits. Changes nothing.
 argument-hint: "[--target BRANCH] [--offline]"
+allowed-tools:
+  - Bash(python3 "${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py" doctor *)
+  - Bash(python "${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py" doctor *)
+  - Bash(py -3 "${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py" doctor *)
 ---
 
 # Gvidanto doctor

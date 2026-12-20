@@ -1,0 +1,116 @@
+"""Tests for the shared text, file and time helpers."""
+
+from __future__ import annotations
+
+import tempfile
+import unittest
+from pathlib import Path
+
+from gvidanto import clock, textutil
+
+from _support import FakeClock
+
+
+class RedactTest(unittest.TestCase):
+    SECRETS = (
+        "ghp_" + "a1B2" * 9,
+        "gho_" + "Z9y8" * 9,
+        "ghs_" + "0123456789abcdef" * 2,
+        "github_pat_" + "11AAAA_bbbb" * 4,
+    )
+
+    def test_token_like_strings_are_masked(self):
+        for secret in self.SECRETS:
+            with self.subTest(secret=secret[:6]):
+                text = textutil.redact(f"before {secret} after")
+                self.assertNotIn(secret, text)
+                self.assertEqual(text, f"before {textutil.MASK} after")
+
+    def test_bearer_and_authorization_values_are_masked(self):
+        value = "abcDEF0123456789abcDEF"
+        self.assertNotIn(value, textutil.redact(f"Authorization: Bearer {value}"))
+        self.assertNotIn(value, textutil.redact(f"sent bearer {value} to the server"))
+        self.assertNotIn(value, textutil.redact(f"authorization={value}"))
+
+    def test_credentials_inside_a_url_are_masked(self):
+        text = textutil.redact("fetch https://x-access-token:s3cretvalue@example.invalid/a/b.git done")
+        self.assertNotIn("s3cretvalue", text)
+        self.assertIn("example.invalid/a/b.git", text)
+        text = textutil.redact("https://abcdefgh12345678@example.invalid/a/b.git")
+        self.assertNotIn("abcdefgh12345678", text)
+
+    def test_ordinary_text_is_untouched(self):
+        for text in (
+            "Ran 12 tests in 0.5s",
+            "git@example.invalid:team/project.git",
+            "https://example.invalid/team/project/pull/3",
+            "commit 0123456789abcdef0123456789abcdef01234567",
+            "the token bucket has 5 tokens",
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(textutil.redact(text), text)
+
+
+class TextHelpersTest(unittest.TestCase):
+    def test_squeeze_makes_copies_comparable(self):
+        self.assertEqual(textutil.squeeze("  a\tb\n\n c  "), "a b c")
+
+    def test_tail_limits_lines_and_characters(self):
+        text = "\n".join(f"line {number}" for number in range(100))
+        kept = textutil.tail(text, lines=3)
+        self.assertEqual(kept.splitlines(), ["line 97", "line 98", "line 99"])
+        self.assertEqual(len(textutil.tail("x" * 50, limit=10)), 10)
+
+    def test_hashes_are_sha256(self):
+        self.assertEqual(
+            textutil.sha256_text(""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        )
+
+
+class FileHelpersTest(unittest.TestCase):
+    def test_atomic_write_keeps_utf8_and_unix_newlines(self):
+        with tempfile.TemporaryDirectory() as temp:
+            target = Path(temp) / "dir with space" / "файл.md"
+            textutil.write_text_atomic(target, "первая\nвторая\n")
+            self.assertEqual(target.read_bytes(), "первая\nвторая\n".encode("utf-8"))
+            self.assertEqual([item.name for item in target.parent.iterdir()], ["файл.md"])
+
+    def test_json_round_trip_is_stable(self):
+        with tempfile.TemporaryDirectory() as temp:
+            target = Path(temp) / "value.json"
+            value = {"b": [1, 2], "a": "текст"}
+            textutil.write_json_atomic(target, value)
+            first = target.read_bytes()
+            self.assertEqual(textutil.read_json(target), value)
+            textutil.write_json_atomic(target, {"a": "текст", "b": [1, 2]})
+            self.assertEqual(target.read_bytes(), first)
+            self.assertIn("текст".encode("utf-8"), first)
+
+
+class ClockTest(unittest.TestCase):
+    def test_times_round_trip(self):
+        text = "2030-02-03T04:05:06Z"
+        self.assertEqual(clock.format_time(clock.parse_time(text)), text)
+        self.assertTrue(clock.is_time(text))
+        for bad in ("2030-02-03", "2030-02-03T04:05:06+00:00", "", None, 5):
+            with self.subTest(bad=bad):
+                self.assertFalse(clock.is_time(bad))
+
+    def test_now_has_the_stored_form(self):
+        self.assertTrue(clock.is_time(clock.utc_now()))
+
+    def test_arithmetic(self):
+        self.assertEqual(clock.shifted("2030-01-01T00:00:00Z", 90), "2030-01-01T00:01:30Z")
+        self.assertEqual(clock.seconds_between("2030-01-01T00:00:00Z", "2030-01-01T00:01:30Z"), 90)
+        self.assertEqual(clock.compact("2030-01-01T00:01:30Z"), "20300101T000130Z")
+
+    def test_fake_clock_advances(self):
+        fake = FakeClock("2030-01-01T00:00:00Z")
+        self.assertEqual([fake(), fake()], ["2030-01-01T00:00:00Z", "2030-01-01T00:00:01Z"])
+        fake.advance(60)
+        self.assertEqual(fake(), "2030-01-01T00:01:02Z")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -8,6 +8,7 @@ import sys
 import tempfile
 import time
 import unittest
+import unittest.mock
 from pathlib import Path
 
 import _support  # noqa: F401
@@ -64,6 +65,29 @@ class EnvironmentTest(unittest.TestCase):
         self.assertEqual(env["GIT_OPTIONAL_LOCKS"], "0")
         self.assertEqual(env["GH_PROMPT_DISABLED"], "1")
         self.assertEqual(env["EXTRA"], "1")
+
+    def test_base_env_drops_variables_that_redirect_git(self) -> None:
+        inherited = {name: "elsewhere" for name in proc.REPOSITORY_VARIABLES}
+        self.assertEqual(len(inherited), 8)
+        with unittest.mock.patch.dict(os.environ, {**inherited, "GVIDANTO_TEST_MARKER": "kept"}):
+            env = proc.base_env()
+        for name in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY",
+                     "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE", "GIT_PREFIX"):
+            self.assertNotIn(name, env)
+        self.assertEqual(env["GVIDANTO_TEST_MARKER"], "kept")
+
+    def test_git_answers_for_the_named_directory_when_the_session_names_another(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="gvidanto env ") as tmp:
+            named = Path(tmp) / "named"
+            other = Path(tmp) / "other"
+            for repo in (named, other):
+                repo.mkdir()
+                _support.real_git(repo, "init", "--quiet", "--initial-branch=main")
+            _support.real_git(other, "commit", "--quiet", "--allow-empty", "-m", "only here")
+            hostile = {"GIT_DIR": str(other / ".git"), "GIT_WORK_TREE": str(other)}
+            with unittest.mock.patch.dict(os.environ, hostile):
+                done = proc.run(["git", "-C", str(named), "rev-list", "--all", "--count"])
+        self.assertEqual(done.stdout.strip(), "0")
 
     def test_without_credentials_removes_tokens_only(self) -> None:
         env = {"GH_TOKEN": "a", "GITHUB_TOKEN": "b", "gh_enterprise_token": "c", "PATH": "/bin", "HOME": "/h"}
@@ -131,6 +155,44 @@ class ProgramLookupTest(unittest.TestCase):
     def test_search_directories_drops_empty_and_relative_entries(self) -> None:
         raw = os.pathsep.join(["", ".", "bin", str(self.tools), str(self.tools), str(self.project)])
         self.assertEqual(proc.search_directories(raw), [str(self.tools)])
+
+    def test_only_paths_independent_of_the_current_directory_are_absolute(self) -> None:
+        if os.name == "nt":
+            table = {
+                "C:\\tools": True,
+                "c:/tools": True,
+                "\\\\server\\share\\bin": True,
+                "\\tools": False,
+                "/usr/bin": False,
+                "C:tools": False,
+                "tools": False,
+                ".": False,
+                "": False,
+            }
+        else:
+            table = {"/usr/bin": True, "usr/bin": False, ".": False, "": False}
+        for path, expected in table.items():
+            with self.subTest(path=path):
+                self.assertEqual(proc.is_absolute(path), expected)
+
+    @unittest.skipUnless(os.name == "nt", "drive letters exist on Windows only")
+    def test_rooted_entries_without_a_drive_are_not_searched(self) -> None:
+        self.assertEqual(proc.search_directories(os.pathsep.join(["\\tools", "C:x", "/usr/bin"])), [])
+
+    def test_a_program_found_only_in_a_skipped_directory_is_explained(self) -> None:
+        self._program(self.project)
+        path = os.pathsep.join([str(self.project), str(self.tools)])
+        self.assertIn("never searched", proc.why_missing(self.NAME, path=path))
+        with unittest.mock.patch.dict(os.environ, {"PATH": path}):
+            with self.assertRaises(errors.ToolMissing) as caught:
+                proc.run([self.NAME])
+        self.assertIn("never searched", caught.exception.message)
+        self.assertIn("run from another directory", caught.exception.message)
+
+    def test_a_program_that_exists_nowhere_gets_the_plain_message(self) -> None:
+        path = os.pathsep.join([str(self.project), str(self.tools)])
+        self.assertEqual(proc.why_missing(self.NAME, path=path), f"program not found on PATH: {self.NAME}")
+        self.assertIn("absolute path", proc.why_missing(os.path.join("some dir", self.NAME), path=path))
 
     @unittest.skipUnless(os.name == "nt", "batch files exist on Windows only")
     def test_batch_file_gets_no_argument_the_command_interpreter_would_parse(self) -> None:

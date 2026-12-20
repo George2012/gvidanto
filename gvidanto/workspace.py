@@ -1,0 +1,810 @@
+"""Git writes for the work of one phase.
+
+This is the only module that runs a Git command which changes a repository.
+Every such command goes through :class:`GitWrite`, which accepts a command
+only when its whole argument vector matches one entry of
+:data:`ALLOWED_FORMS`: the subcommand, each option, the number of positional
+arguments and the shape of each one. Nothing is refused by a deny-list, so
+an option that is not named here (``--force``, ``--amend``, ``--mirror``) is
+refused without being known.
+
+A form also says *where* it may run. Staging and committing happen only in
+a phase work tree, and the forms that rewrite ``HEAD`` or the configuration
+happen only in a sandbox this module created itself (a marker file inside
+its ``.git`` directory says so). The user's own work tree, index and
+current branch are never touched.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import shutil
+import stat
+import sys
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable, Mapping, Sequence
+
+from gvidanto import proc
+from gvidanto.errors import GitError, ProjectError, ReadOnlyViolation, UsageError
+from gvidanto.gitio import Git, is_branch_name
+from gvidanto.paths import same_path
+from gvidanto.state import is_phase_id, is_project_id, phase_branch
+from gvidanto.textutil import redact, tail
+
+#: Directory of the run inside the user's project, and the work trees in it.
+RUN_DIRECTORY = ".gvidanto"
+WORK_DIRECTORY = "work"
+#: Line added to ``<git-common-dir>/info/exclude`` (local, never committed).
+EXCLUDE_LINE = "/" + RUN_DIRECTORY + "/"
+#: Every branch this module creates or pushes for a user starts with this.
+BRANCH_PREFIX = "gvidanto/"
+#: File inside ``.git`` that marks a repository created by this module.
+SANDBOX_MARKER = "gvidanto-sandbox"
+
+#: Seconds for a command that stays on this machine.
+LOCAL_TIMEOUT = 120.0
+#: Seconds for a command that talks to a remote or copies a repository.
+REMOTE_TIMEOUT = 600.0
+
+_SHA = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})\Z")
+_REMOTE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
+_PHASE_PART = re.compile(r"[a-z0-9][a-z0-9._-]{0,31}\Z")
+_TRANSPORT_HELPER = re.compile(r"^[A-Za-z0-9+.-]+::")
+_CONTROL = re.compile(r"[\x00-\x1f\x7f]")
+#: A commit message may have tabs and line breaks, nothing else of that kind.
+_MESSAGE_CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
+
+_Check = Callable[[str], "str | None"]
+
+# Where a form may run.
+_ANYWHERE = "anywhere"
+_PHASE_TREE = "phase work tree"
+_EMPTY = "empty directory"
+
+
+def is_commit_sha(value: object) -> bool:
+    """Whether ``value`` is a full commit name (40 or 64 hexadecimal digits)."""
+    return isinstance(value, str) and bool(_SHA.match(value))
+
+
+def _is_project_id(value: object) -> bool:
+    # ``$`` in the shared patterns also matches before a final line break.
+    return is_project_id(value) and not _CONTROL.search(str(value))
+
+
+def _is_phase_id(value: object) -> bool:
+    return is_phase_id(value) and not _CONTROL.search(str(value))
+
+
+def is_phase_branch(name: object) -> bool:
+    """Whether ``name`` is ``gvidanto/<project-id>/<phase-id in lower case>``."""
+    if not isinstance(name, str) or not is_branch_name(name):
+        return False
+    parts = name.split("/")
+    return (
+        len(parts) == 3
+        and parts[0] + "/" == BRANCH_PREFIX
+        and _is_project_id(parts[1])
+        and bool(_PHASE_PART.match(parts[2]))
+    )
+
+
+# -- checks of single arguments ---------------------------------------------
+
+
+def _remote_name(value: str) -> str | None:
+    if not _REMOTE_NAME.match(value) or ".." in value:
+        return "a remote must be given by its configured name, not by a URL or a path"
+    return None
+
+
+def _branch(value: str) -> str | None:
+    # A leading plus is legal in a ref name, but as an argument it forces a refspec.
+    if not is_branch_name(value) or value.startswith("+"):
+        return "not a branch name that can be used as an argument"
+    return None
+
+
+def _phase_branch_name(value: str) -> str | None:
+    return None if is_phase_branch(value) else "not a phase branch (gvidanto/<project-id>/<phase-id>)"
+
+
+def _commit(value: str) -> str | None:
+    return None if is_commit_sha(value) else "a commit must be given by its full SHA"
+
+
+def _refspec_branch(value: str) -> str | None:
+    """Branch of the one accepted refspec ``refs/heads/<b>:refs/heads/<b>``."""
+    source, colon, destination = value.partition(":")
+    prefix = "refs/heads/"
+    if not colon or source != destination or not source.startswith(prefix):
+        return None
+    name = source[len(prefix):]
+    return name if is_branch_name(name) else None
+
+
+def _phase_refspec(value: str) -> str | None:
+    name = _refspec_branch(value)
+    if name is None or not is_phase_branch(name):
+        return "only refs/heads/<b>:refs/heads/<b> of a phase branch can be pushed"
+    return None
+
+
+def _same_branch_refspec(value: str) -> str | None:
+    if _refspec_branch(value) is None:
+        return "only the refspec refs/heads/<b>:refs/heads/<b> can be pushed"
+    return None
+
+
+def _local_path(value: str) -> str | None:
+    if "://" in value or _TRANSPORT_HELPER.match(value) or not os.path.isabs(value):
+        return "a repository must be given as an absolute local path"
+    return None
+
+
+def _phase_tree_parts(path: str) -> tuple[str, str] | None:
+    """Project and phase identifiers of a phase work tree path, or ``None``."""
+    parts = Path(path).parts
+    if len(parts) < 5 or ".." in parts or parts[-4] != RUN_DIRECTORY or parts[-3] != WORK_DIRECTORY:
+        return None
+    if not _is_project_id(parts[-2]) or not _is_phase_id(parts[-1]):
+        return None
+    return parts[-2], parts[-1]
+
+
+def _phase_tree_path(value: str) -> str | None:
+    if _local_path(value) is not None or _phase_tree_parts(value) is None:
+        return "a work tree is created only at <project>/.gvidanto/work/<project-id>/<phase-id>"
+    return None
+
+
+def _message(value: str) -> str | None:
+    if not value.strip():
+        return "a commit message must not be empty"
+    if value.startswith("-"):
+        return "a commit message must not start with a dash"
+    if _MESSAGE_CONTROL.search(value):
+        return "a commit message contains a control character"
+    return None
+
+
+def _plain_value(value: str) -> str | None:
+    return None if value.strip() else "the value must not be empty"
+
+
+def _exactly(*expected: str) -> _Check:
+    def check(value: str) -> str | None:
+        return None if value in expected else "expected " + " or ".join(expected)
+
+    return check
+
+
+def _tree_holds_its_branch(positional: Sequence[str]) -> str | None:
+    parts = _phase_tree_parts(positional[0])
+    if parts is None or phase_branch(parts[0], parts[1]) != positional[1]:
+        return "the work tree of a phase holds the branch of that phase only"
+    return None
+
+
+# -- the allowlist -----------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class _Form:
+    """One allowed command form. What is not named here is refused."""
+
+    name: str
+    #: Leading words that select the form, e.g. ``("worktree", "add")``.
+    words: tuple[str, ...]
+    #: Options without a value, each accepted at most once.
+    flags: frozenset[str] = frozenset()
+    #: Options that must be present.
+    required: frozenset[str] = frozenset()
+    #: Options whose value is the next argument (``-m <message>``).
+    valued: Mapping[str, _Check] = field(default_factory=dict)
+    #: Options written as ``--name=<value>``.
+    assigned: Mapping[str, _Check] = field(default_factory=dict)
+    #: One check per positional argument; the count is exact.
+    positional: tuple[_Check, ...] = ()
+    #: A rule that looks at all positional arguments together.
+    relation: Callable[[Sequence[str]], "str | None"] | None = None
+    place: str = _ANYWHERE
+    #: Accepted only inside a sandbox created by this module.
+    sandbox_only: bool = False
+    #: The first positional argument names a remote.
+    remote: bool = False
+    timeout: float = LOCAL_TIMEOUT
+
+
+def _flags(*names: str) -> frozenset[str]:
+    return frozenset(names)
+
+
+ALLOWED_FORMS: tuple[_Form, ...] = (
+    _Form(
+        "fetch", ("fetch",),
+        flags=_flags("--quiet", "--no-tags", "--no-recurse-submodules"),
+        required=_flags("--no-tags", "--no-recurse-submodules"),
+        positional=(_remote_name, _branch), remote=True, timeout=REMOTE_TIMEOUT,
+    ),
+    # Create only: without ``-f`` Git refuses a name that exists.
+    _Form(
+        "branch", ("branch",),
+        flags=_flags("--no-track"), required=_flags("--no-track"),
+        positional=(_phase_branch_name, _commit),
+    ),
+    _Form(
+        "worktree add", ("worktree", "add"),
+        flags=_flags("--quiet"),
+        positional=(_phase_tree_path, _phase_branch_name), relation=_tree_holds_its_branch,
+    ),
+    _Form("add", ("add",), flags=_flags("-A"), required=_flags("-A"), place=_PHASE_TREE),
+    _Form(
+        "commit", ("commit",),
+        flags=_flags("--quiet"), required=_flags("-m"), valued={"-m": _message},
+        place=_PHASE_TREE,
+    ),
+    _Form(
+        "push", ("push",),
+        flags=_flags("--quiet", "--no-follow-tags"), required=_flags("--no-follow-tags"),
+        positional=(_remote_name, _phase_refspec), remote=True, timeout=REMOTE_TIMEOUT,
+    ),
+    _Form(
+        "clone", ("clone",),
+        flags=_flags("--quiet", "--no-checkout", "--no-hardlinks"),
+        required=_flags("--no-checkout", "--no-hardlinks"),
+        positional=(_local_path, _local_path), timeout=REMOTE_TIMEOUT,
+    ),
+    _Form(
+        "checkout --detach", ("checkout",),
+        flags=_flags("--quiet", "--detach"), required=_flags("--detach"),
+        positional=(_commit,), sandbox_only=True,
+    ),
+    _Form(
+        "config --local user.name", ("config", "--local"),
+        positional=(_exactly("user.name"), _plain_value), sandbox_only=True,
+    ),
+    _Form(
+        "config --local user.email", ("config", "--local"),
+        positional=(_exactly("user.email"), _plain_value), sandbox_only=True,
+    ),
+    # Keeps a sandbox independent of signing and line-ending settings.
+    _Form(
+        "config --local <switch> false", ("config", "--local"),
+        positional=(_exactly("commit.gpgsign", "core.autocrlf"), _exactly("false")), sandbox_only=True,
+    ),
+    _Form(
+        "init", ("init",),
+        flags=_flags("--quiet", "--bare"), required=_flags("--initial-branch"),
+        assigned={"--initial-branch": _branch}, place=_EMPTY,
+    ),
+    _Form(
+        "remote add", ("remote", "add"),
+        positional=(_remote_name, _local_path), sandbox_only=True,
+    ),
+    _Form(
+        "push (sandbox)", ("push",),
+        flags=_flags("--quiet", "--no-follow-tags"), required=_flags("--no-follow-tags"),
+        positional=(_remote_name, _same_branch_refspec), sandbox_only=True, remote=True, timeout=REMOTE_TIMEOUT,
+    ),
+)
+
+
+def _parse(form: _Form, rest: Sequence[str]) -> tuple[list[str], str | None]:
+    """Positional arguments of ``rest`` and why it does not fit ``form``."""
+    seen: set[str] = set()
+    positional: list[str] = []
+    index = 0
+    while index < len(rest):
+        arg = name = rest[index]
+        index += 1
+        problem = None
+        if arg in form.valued:
+            if index >= len(rest):
+                return positional, f"option {arg} needs a value"
+            problem = form.valued[arg](rest[index])
+            index += 1
+        elif _CONTROL.search(arg):
+            return positional, "an argument contains a control character"
+        elif not arg.startswith("-"):
+            positional.append(arg)
+            continue
+        elif arg not in form.flags:
+            name, equals, value = arg.partition("=")
+            if not equals or name not in form.assigned:
+                return positional, f"option {name} is not on the write list for git {form.name}"
+            problem = form.assigned[name](value)
+        if problem is not None:
+            return positional, f"{name}: {problem}"
+        if name in seen:
+            return positional, f"option {name} is given twice"
+        seen.add(name)
+    missing = sorted(form.required - seen)
+    if missing:
+        return positional, f"git {form.name} must be run with {' '.join(missing)}"
+    if len(positional) != len(form.positional):
+        return positional, f"git {form.name} takes exactly {len(form.positional)} argument(s), not {len(positional)}"
+    for value, check in zip(positional, form.positional):
+        problem = check(value)
+        if problem is not None:
+            return positional, problem
+    if form.relation is not None:
+        return positional, form.relation(positional)
+    return positional, None
+
+
+def _resolve(args: Sequence[str], *, sandbox: bool) -> tuple[_Form | None, list[str], str | None]:
+    """The form ``args`` matches with its positional arguments, or the reason."""
+    if not args:
+        return None, [], "empty command"
+    if not all(isinstance(arg, str) for arg in args):
+        return None, [], "arguments must be strings"
+    if args[0].startswith("-"):
+        return None, [], "options before the subcommand are not allowed"
+    candidates = [form for form in ALLOWED_FORMS if tuple(args[: len(form.words)]) == form.words]
+    if not candidates:
+        return None, [], f"git {args[0]} is not on the write list"
+    reasons: list[str] = []
+    for form in candidates:
+        if form.sandbox_only and not sandbox:
+            reasons.append(f"git {form.name} is allowed only inside a sandbox created by the module")
+            continue
+        positional, problem = _parse(form, args[len(form.words):])
+        if problem is None:
+            return form, positional, None
+        reasons.insert(0, problem)
+    return None, [], reasons[0]
+
+
+def check_write(args: Sequence[str], *, sandbox: bool = False) -> str | None:
+    """Why ``git <args>`` is not an allowed write, or ``None`` when it is.
+
+    The whole vector is checked. ``sandbox`` adds the forms that are allowed
+    only inside a repository this module created.
+    """
+    return _resolve(args, sandbox=sandbox)[2]
+
+
+def is_sandbox(directory: os.PathLike[str] | str) -> bool:
+    """Whether ``directory`` is the top of a repository this module created."""
+    return os.path.isfile(os.path.join(str(directory), ".git", SANDBOX_MARKER))
+
+
+def is_phase_tree(directory: os.PathLike[str] | str) -> bool:
+    """Whether ``directory`` is a linked work tree at a phase work tree path.
+
+    The ``.git`` file matters: in a plain directory below the project, Git
+    would act on the user's own work tree and index.
+    """
+    path = os.path.abspath(str(directory))
+    return _phase_tree_parts(path) is not None and os.path.isfile(os.path.join(path, ".git"))
+
+
+def _place_violation(form: _Form, directory: str, sandbox: bool) -> str | None:
+    if form.place == _PHASE_TREE and not sandbox and not is_phase_tree(directory):
+        return f"git {form.name} runs only inside a phase work tree (.gvidanto/work/<project-id>/<phase-id>)"
+    if form.place == _EMPTY and not (os.path.isdir(directory) and not os.listdir(directory)):
+        return f"git {form.name} runs only in an empty directory"
+    return None
+
+
+class GitWrite:
+    """The one door for Git commands that change something."""
+
+    def __init__(
+        self,
+        directory: os.PathLike[str] | str,
+        runner: proc.Runner = proc.run,
+        env: Mapping[str, str] | None = None,
+    ) -> None:
+        self.directory = str(directory)
+        self._runner = runner
+        self._env = env
+
+    def _argv(self, args: Sequence[str]) -> list[str]:
+        return ["git", "-C", self.directory, "--no-optional-locks", "-c", "core.quotepath=false", *args]
+
+    def _require_configured_remote(self, name: str) -> None:
+        """A name that is not configured would be read by Git as a path."""
+        reader = Git(self.directory, runner=self._runner, env=self._env)
+        for key in (f"remote.{name}.url", f"remote.{name}.pushurl"):
+            done = reader.read_raw(["config", "--get", key])
+            address = done.stdout.strip() if done.ok else ""
+            if key.endswith(".url") and not address:
+                raise ReadOnlyViolation(f"{name!r} is not a configured remote of this repository")
+            if _TRANSPORT_HELPER.match(address):
+                raise ReadOnlyViolation(f"remote {name!r} uses a transport helper, which can run a program")
+
+    def run(self, args: Sequence[str], *, timeout: float | None = None) -> proc.Completed:
+        """Run an allowed write. Anything else raises and nothing is run."""
+        sandbox = is_sandbox(self.directory)
+        form, positional, problem = _resolve(args, sandbox=sandbox)
+        if form is not None:
+            problem = _place_violation(form, self.directory, sandbox)
+        if form is None or problem is not None:
+            shown = redact(" ".join(str(arg) for arg in args))[:200]
+            raise ReadOnlyViolation(f"not an allowed git write: git {shown} ({problem})")
+        if form.remote:
+            self._require_configured_remote(positional[0])
+        done = self._runner(self._argv(args), env=self._env, timeout=form.timeout if timeout is None else timeout)
+        if not done.ok:
+            excerpt = tail(redact((done.stderr or done.stdout).strip()), lines=20, limit=2000)
+            raise GitError(
+                f"git {form.name} failed with exit code {done.returncode}: {excerpt or 'no output'}",
+                detail={"exit_code": done.returncode},
+            )
+        return done
+
+
+# -- reading helpers ----------------------------------------------------------
+
+
+def _reader(directory: os.PathLike[str] | str, runner: proc.Runner) -> Git:
+    return Git(str(directory), runner=runner)
+
+
+def _commit_of(git: Git, ref: str) -> str | None:
+    done = git.read_raw(["rev-parse", "--verify", "--quiet", ref + "^{commit}"])
+    found = done.stdout.strip()
+    return found if done.ok and is_commit_sha(found) else None
+
+
+def _require_sha(value: object, what: str) -> str:
+    if not is_commit_sha(value):
+        raise UsageError(f"{what} must be a full commit SHA, not {value!r}")
+    return str(value)
+
+
+def head_sha(directory: os.PathLike[str] | str, *, runner: proc.Runner = proc.run) -> str:
+    """Commit that is checked out in ``directory``."""
+    found = _reader(directory, runner).head_sha()
+    if not is_commit_sha(found):
+        raise GitError(f"no commit is checked out in {directory}")
+    return str(found)
+
+
+def changed_paths(
+    repo: os.PathLike[str] | str, base: str, head: str, *, runner: proc.Runner = proc.run
+) -> list[str]:
+    """Paths that differ between two commits; a rename counts as both names."""
+    base, head = _require_sha(base, "base"), _require_sha(head, "head")
+    out = _reader(repo, runner).read(["diff", "--name-only", "-z", "--no-renames", base, head, "--"])
+    return [path for path in out.split("\0") if path]
+
+
+def diff_text(repo: os.PathLike[str] | str, base: str, head: str, *, runner: proc.Runner = proc.run) -> str:
+    """The patch from ``base`` to ``head``, without external diff programs."""
+    base, head = _require_sha(base, "base"), _require_sha(head, "head")
+    return _reader(repo, runner).read(["diff", "--patch", "--no-color", "--full-index", "--no-renames", base, head, "--"])
+
+
+# -- the run directory and the phase work tree --------------------------------
+
+
+def _write_bytes_atomic(path: Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    with open(temporary, "wb") as handle:
+        handle.write(data)
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.replace(temporary, path)
+
+
+def ensure_excluded(project: os.PathLike[str] | str, *, runner: proc.Runner = proc.run) -> bool:
+    """Keep ``.gvidanto/`` out of ``git status``; ``True`` when a line was added.
+
+    The line goes into the repository's own exclude file, which is local
+    and never committed, so the project's ``.gitignore`` stays as it is.
+    """
+    git = _reader(project, runner)
+    # The trailing slash asks about a directory even before it exists.
+    probe = git.read_raw(["check-ignore", "-q", RUN_DIRECTORY + "/"])
+    if probe.returncode == 0:
+        return False
+    if probe.returncode != 1:
+        reason = (probe.stderr or probe.stdout).strip().splitlines()
+        raise GitError("git check-ignore failed: " + (redact(reason[0]) if reason else "unknown error"))
+    common = git.read(["rev-parse", "--git-common-dir"]).strip()
+    exclude = Path(str(project)) / common / "info" / "exclude"
+    old = exclude.read_bytes() if exclude.is_file() else b""
+    separator = b"" if not old or old.endswith(b"\n") else b"\n"
+    _write_bytes_atomic(exclude, old + separator + EXCLUDE_LINE.encode("utf-8") + b"\n")
+    return True
+
+
+def worktree_path(project: os.PathLike[str] | str, project_id: str, phase_id: str) -> Path:
+    """Where the work tree of a phase lives inside the project."""
+    if not _is_project_id(project_id):
+        raise UsageError(f"not a project identifier: {project_id!r}")
+    if not _is_phase_id(phase_id):
+        raise UsageError(f"not a phase identifier: {phase_id!r}")
+    return Path(os.path.abspath(str(project))) / RUN_DIRECTORY / WORK_DIRECTORY / project_id / phase_id
+
+
+@dataclass(frozen=True)
+class PhaseWork:
+    """The branch and the work tree of one phase."""
+
+    branch: str
+    worktree: Path
+    #: Commit of the target branch the phase branch started from.
+    base_sha: str
+    #: Whether this call created the branch or the work tree.
+    created: bool
+
+
+_ABSENT = object()
+
+
+def _registered_branch(git: Git, path: Path) -> Any:
+    """Branch of the work tree registered at ``path``; ``_ABSENT`` when none is."""
+    found: Any = _ABSENT
+    current: str | None = None
+    for line in git.read(["worktree", "list", "--porcelain"]).splitlines():
+        if line.startswith("worktree "):
+            current = line[len("worktree "):]
+            if same_path(current, path):
+                found = None
+        elif line.startswith("branch refs/heads/") and current is not None and same_path(current, path):
+            found = line[len("branch refs/heads/"):]
+    return found
+
+
+def _fresh_target(project: str, git: Git, target: str, remote: str, fetch: bool, runner: proc.Runner) -> str:
+    """Commit a new phase branch starts from."""
+    tracking = f"refs/remotes/{remote}/{target}"
+    if git.remote_url(remote) is not None and fetch:
+        GitWrite(project, runner).run(["fetch", "--quiet", "--no-tags", "--no-recurse-submodules", remote, target])
+        fetched = _commit_of(git, "FETCH_HEAD")
+        tracked = _commit_of(git, tracking)
+        if fetched is None or tracked != fetched:
+            # A narrowed fetch configuration leaves the tracking ref behind.
+            raise GitError(f"git fetch {remote} {target} did not bring {tracking} up to date")
+        return fetched
+    found = _commit_of(git, tracking) or _commit_of(git, f"refs/heads/{target}")
+    if found is None:
+        raise GitError(f"target branch {target!r} was not found")
+    return found
+
+
+def _fork_point(git: Git, branch: str, target: str, remote: str) -> str:
+    """Where an existing phase branch left the target branch."""
+    for ref in (f"refs/remotes/{remote}/{target}", f"refs/heads/{target}"):
+        if _commit_of(git, ref) is None:
+            continue
+        done = git.read_raw(["merge-base", f"refs/heads/{branch}", ref])
+        found = done.stdout.strip()
+        if done.ok and is_commit_sha(found):
+            return found
+        break
+    raise GitError(f"branch {branch} has no common commit with the target branch {target!r}")
+
+
+def prepare_phase(
+    project: os.PathLike[str] | str,
+    *,
+    project_id: str,
+    phase_id: str,
+    target: str,
+    remote: str = "origin",
+    fetch: bool = True,
+    runner: proc.Runner = proc.run,
+) -> PhaseWork:
+    """Create or find the single branch and work tree of a phase.
+
+    A new branch starts at the freshly fetched target branch of the remote,
+    or at the local target branch when there is no remote. A second call
+    finds what the first one made and creates nothing, so it needs no
+    network. The user's work tree, index and current branch are not used.
+    """
+    path = worktree_path(project, project_id, phase_id)
+    branch = phase_branch(project_id, phase_id)
+    if not is_phase_branch(branch):
+        raise UsageError(f"these identifiers do not give a valid branch name: {branch!r}")
+    if not isinstance(target, str) or _branch(target) is not None:
+        raise UsageError(f"not a valid target branch name: {target!r}")
+    if not isinstance(remote, str) or _remote_name(remote) is not None:
+        raise UsageError(f"not a remote name: {remote!r}")
+    root = os.path.abspath(str(project))
+    git = _reader(root, runner)
+    top = git.toplevel()
+    if top is None or not same_path(top, root):
+        raise ProjectError(f"not the top directory of a Git work tree: {root}")
+
+    registered = _registered_branch(git, path)
+    exists = _commit_of(git, f"refs/heads/{branch}") is not None
+    if registered is not _ABSENT:
+        if registered != branch or not exists:
+            raise ProjectError(f"the work tree at {path} is not on the phase branch {branch}")
+        if not path.is_dir():
+            raise ProjectError(f"the work tree at {path} is registered but missing; run `git worktree prune`")
+        return PhaseWork(branch, path, _fork_point(git, branch, target, remote), False)
+    if os.path.lexists(path) and (not path.is_dir() or any(path.iterdir())):
+        raise ProjectError(f"{path} exists and is not the work tree of this phase")
+
+    write = GitWrite(root, runner)
+    if exists:
+        base = _fork_point(git, branch, target, remote)
+        ensure_excluded(root, runner=runner)
+    else:
+        base = _fresh_target(root, git, target, remote, fetch, runner)
+        ensure_excluded(root, runner=runner)
+        write.run(["branch", "--no-track", branch, base])
+    write.run(["worktree", "add", "--quiet", str(path), branch])
+    return PhaseWork(branch, path, base, True)
+
+
+def commit_all(
+    worktree: os.PathLike[str] | str, message: str, *, runner: proc.Runner = proc.run
+) -> str | None:
+    """Commit every change of a phase work tree; ``None`` when there is none.
+
+    The hooks and the signing settings of the repository apply as its owner
+    configured them; a refusal surfaces as :class:`GitError`.
+    """
+    if not is_phase_tree(worktree):
+        raise ReadOnlyViolation(f"commits are made only inside a phase work tree, not in {worktree}")
+    problem = _message(message) if isinstance(message, str) else "a commit message must be text"
+    if problem is not None:
+        raise UsageError(problem)
+    git = _reader(worktree, runner)
+    if not git.dirty_paths():
+        return None
+    missing = []
+    for key in ("user.name", "user.email"):
+        done = git.read_raw(["config", "--get", key])
+        if not (done.ok and done.stdout.strip()):
+            missing.append(key)
+    if missing:
+        raise ProjectError(
+            "no Git identity is configured for commits (" + ", ".join(missing) + " missing). Set it in the "
+            'project with `git config user.name "Your Name"` and `git config user.email you@example.invalid`.'
+        )
+    write = GitWrite(worktree, runner)
+    write.run(["add", "-A"])
+    staged = git.read_raw(["diff", "--cached", "--quiet"])
+    if staged.returncode == 0:
+        return None
+    if staged.returncode != 1:
+        raise GitError("git diff --cached failed: " + redact((staged.stderr or staged.stdout).strip()[:500]))
+    write.run(["commit", "--quiet", "-m", message])
+    return head_sha(worktree, runner=runner)
+
+
+def push_branch(
+    worktree: os.PathLike[str] | str, branch: str, remote: str = "origin", *, runner: proc.Runner = proc.run
+) -> None:
+    """Push one phase branch, never forced, and nothing else."""
+    if not is_phase_branch(branch):
+        raise ReadOnlyViolation(f"only a phase branch is pushed, not {branch!r}")
+    if not isinstance(remote, str) or _remote_name(remote) is not None:
+        raise UsageError(f"not a remote name: {remote!r}")
+    refspec = f"refs/heads/{branch}:refs/heads/{branch}"
+    GitWrite(worktree, runner).run(["push", "--quiet", "--no-follow-tags", remote, refspec])
+
+
+# -- clean copies and sandboxes -------------------------------------------------
+
+
+def remove_tree(path: os.PathLike[str] | str) -> None:
+    """Delete a directory this module created, read-only files included.
+
+    Git marks its object files read-only, which stops a plain removal on
+    Windows.
+    """
+
+    def retry(function: Callable[[str], Any], target: str, _error: object) -> None:
+        if not os.path.islink(target):
+            os.chmod(target, stat.S_IRWXU)
+        function(target)
+
+    if not os.path.lexists(path):
+        return
+    if sys.version_info >= (3, 12):
+        shutil.rmtree(path, onexc=retry)
+    else:
+        shutil.rmtree(path, onerror=retry)
+
+
+def _mark_sandbox(top: Path) -> None:
+    with open(top / ".git" / SANDBOX_MARKER, "w", encoding="utf-8", newline="\n") as handle:
+        handle.write("This repository was created by Gvidanto and may be deleted.\n")
+
+
+def clean_checkout(
+    repo: os.PathLike[str] | str,
+    sha: str,
+    dest: Path,
+    *,
+    keep_git: bool,
+    runner: proc.Runner = proc.run,
+) -> Path:
+    """A fresh copy of exactly ``sha`` in the new directory ``dest``.
+
+    Nothing of the source work tree is copied: uncommitted changes cannot
+    reach a check or a review. The source repository is only read.
+    """
+    sha = _require_sha(sha, "sha")
+    source = os.path.abspath(str(repo))
+    target = Path(os.path.abspath(str(dest)))
+    if os.path.lexists(target):
+        raise ProjectError(f"the directory for a clean checkout already exists: {target}")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        GitWrite(source, runner).run(["clone", "--quiet", "--no-checkout", "--no-hardlinks", source, str(target)])
+        _mark_sandbox(target)
+        GitWrite(target, runner).run(["checkout", "--quiet", "--detach", sha])
+        if head_sha(target, runner=runner) != sha:
+            raise GitError(f"the clean checkout is not at {sha}")
+        if not keep_git:
+            remove_tree(target / ".git")
+    except BaseException:
+        remove_tree(target)
+        raise
+    return target
+
+
+@dataclass(frozen=True)
+class Sandbox:
+    """A throw-away project with its own remote, both on this machine."""
+
+    #: Bare repository that plays the remote; reached through its path.
+    origin: Path
+    #: Work tree with one commit on ``target``, already pushed.
+    project: Path
+    target: str
+    base_sha: str
+
+
+def create_sandbox(
+    base: os.PathLike[str] | str,
+    files: Mapping[str, str],
+    *,
+    target: str = "main",
+    message: str = "Initial commit",
+    author_name: str = "Demo Author",
+    author_email: str = "demo@example.invalid",
+    runner: proc.Runner = proc.run,
+) -> Sandbox:
+    """Build a fictional project for the offline demo and for tests.
+
+    ``base`` must be new or empty. The remote is a bare repository given as
+    a local path, so no command leaves the machine.
+    """
+    top = Path(os.path.abspath(str(base)))
+    if os.path.lexists(top) and (not top.is_dir() or any(top.iterdir())):
+        raise ProjectError(f"a sandbox needs a new or empty directory, not {top}")
+    if not isinstance(target, str) or _branch(target) is not None:
+        raise UsageError(f"not a valid target branch name: {target!r}")
+    if not files:
+        raise UsageError("a sandbox needs at least one file for its first commit")
+    for name in files:
+        parts = Path(name).parts
+        if not parts or Path(name).is_absolute() or ".." in parts or parts[0] in (".git", RUN_DIRECTORY):
+            raise UsageError(f"not a file path inside the sandbox project: {name!r}")
+    origin, project = top / "origin.git", top / "project"
+    origin.mkdir(parents=True)
+    project.mkdir()
+    GitWrite(origin, runner).run(["init", "--quiet", "--bare", f"--initial-branch={target}"])
+    write = GitWrite(project, runner)
+    write.run(["init", "--quiet", f"--initial-branch={target}"])
+    _mark_sandbox(project)
+    settings = (
+        ("user.name", author_name), ("user.email", author_email),
+        ("commit.gpgsign", "false"), ("core.autocrlf", "false"),
+    )
+    for key, value in settings:
+        write.run(["config", "--local", key, value])
+    write.run(["remote", "add", "origin", str(origin)])
+    for name, text in files.items():
+        path = project / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(text)
+    write.run(["add", "-A"])
+    write.run(["commit", "--quiet", "-m", message])
+    write.run(["push", "--quiet", "--no-follow-tags", "origin", f"refs/heads/{target}:refs/heads/{target}"])
+    return Sandbox(origin, project, target, head_sha(project, runner=runner))

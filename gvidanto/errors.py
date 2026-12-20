@@ -31,9 +31,23 @@ class UsageError(GvidantoError):
 
 
 class ValidationError(GvidantoError):
-    """A document does not match its schema."""
+    """A document does not match its schema.
+
+    ``problems`` lists every problem that was found, so that the author of
+    the document can fix all of them in one pass.
+    """
 
     code = "INVALID"
+
+    def __init__(self, message: str, *, problems: list[str] | None = None, detail: object | None = None) -> None:
+        super().__init__(message, detail=detail)
+        self.problems = list(problems) if problems else []
+
+    def to_dict(self) -> dict[str, object]:
+        data = super().to_dict()
+        if self.problems:
+            data["problems"] = list(self.problems)
+        return data
 
 
 class ProjectError(GvidantoError):
@@ -64,6 +78,54 @@ class ReadOnlyViolation(GvidantoError):
     """A read-only component was asked to change something."""
 
     code = "READ_ONLY"
+
+
+class StateError(GvidantoError):
+    """The stored run does not allow the requested step."""
+
+    code = "STATE"
+
+
+class StaleRevision(StateError):
+    """A result was computed for an older revision of the state."""
+
+    code = "STALE_REVISION"
+
+
+class ActionMismatch(StateError):
+    """A result answers an action that is not the pending one."""
+
+    code = "ACTION_MISMATCH"
+
+
+class NoActiveRun(StateError):
+    """There is no active run for this project and target branch."""
+
+    code = "NO_ACTIVE_RUN"
+
+
+class StoreConflict(StateError):
+    """Another writer changed the stored state first."""
+
+    code = "STORE_CONFLICT"
+
+
+class SourceMissing(GvidantoError):
+    """A document the user referred to cannot be read."""
+
+    code = "SOURCE_MISSING"
+
+
+class NotPermitted(GvidantoError):
+    """The owner has not permitted this operation for this project."""
+
+    code = "NOT_PERMITTED"
+
+
+class Unsupported(GvidantoError):
+    """This version or this environment cannot do what was asked."""
+
+    code = "UNSUPPORTED"
 
 
 class GitHubError(GvidantoError):

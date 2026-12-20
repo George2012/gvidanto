@@ -47,6 +47,9 @@ _STATUS_LINE = re.compile(r"^HTTP/\S+\s+(\d{3})\b")
 #: and the ones that start a query, a fragment or a ``gh`` placeholder.
 _UNSAFE_PATH = re.compile(r"[\x00-\x20\x7f?#{}\\]")
 _CONTROL = re.compile(r"[\x00-\x1f\x7f]")
+#: GitHub accepts SSH on port 443 under this name; it is not an API host.
+SSH_OVER_HTTPS_HOST = "ssh.github.com"
+
 _SCP_LIKE = re.compile(r"^(?:[^@/\s]+@)?([^:/\s]+):(?!//)(.+)$")
 
 
@@ -69,6 +72,21 @@ def _checked_path(path: str) -> str:
     if segments[0].lower() == "graphql":
         raise UsageError("GraphQL is not used: only REST paths are accepted")
     return target
+
+
+def is_scp_like(value: str) -> bool:
+    """Whether a remote is written as ``[user@]host:path`` (SSH short form)."""
+    if value.startswith(("/", ".", "~")) or "\\" in value:
+        return False
+    match = _SCP_LIKE.match(value)
+    # A single letter before the colon is a Windows drive, not a host.
+    return bool(match and "/" in match.group(2) and len(match.group(1)) > 1)
+
+
+def is_ssh_remote(url: str) -> bool:
+    """Whether a remote URL is reached over SSH, where the host may be an alias."""
+    value = (url or "").strip()
+    return value.lower().startswith("ssh://") or ("://" not in value and is_scp_like(value))
 
 
 def redact_url(url: str) -> str:
@@ -156,7 +174,23 @@ class RepoRef:
         owner, name = segments
         if name.endswith(".git"):
             name = name[: -len(".git")]
+        if host.lower() == SSH_OVER_HTTPS_HOST:
+            # GitHub's SSH endpoint on port 443; the API lives on the main host.
+            host = DEFAULT_HOST
         return cls(host=host, owner=owner, name=name)
+
+    @classmethod
+    def from_remote(cls, url: str, default_host: str = DEFAULT_HOST) -> "RepoRef":
+        """Parse the URL of a Git remote.
+
+        Unlike :meth:`parse`, a bare ``owner/name`` is refused: as a remote
+        that text is a relative local path, and reading it as a repository
+        on the default host would point every request at a stranger.
+        """
+        value = (url or "").strip()
+        if "://" not in value and not is_scp_like(value):
+            raise UsageError("the remote is a local path, not a repository URL")
+        return cls.parse(value, default_host)
 
 
 @dataclass(frozen=True)

@@ -39,7 +39,7 @@ from gvidanto.errors import (
     Unauthorized,
     UsageError,
 )
-from gvidanto.ghapi import DEFAULT_HOST, GhTransport, GitHubReader, RepoRef, redact_url
+from gvidanto.ghapi import DEFAULT_HOST, GhTransport, GitHubReader, RepoRef, is_ssh_remote, redact_url
 from gvidanto.gitio import Git, is_branch_name
 
 PASS = "PASS"
@@ -395,7 +395,9 @@ class Doctor:
         report.project = {"root": root}
         report.add(Capability("project.repo", "project", "Git work tree", PASS, root))
 
-        if paths.same_path(root, self._plugin_root):
+        # The plugin directory itself, also as a copy without its own
+        # repository that lies inside another one, is never a silent target.
+        if paths.same_path(root, self._plugin_root) or paths.is_inside(start, self._plugin_root):
             if allow_self:
                 report.add(
                     Capability(
@@ -482,7 +484,7 @@ class Doctor:
             )
             return root, None
         try:
-            repo = RepoRef.parse(url, default_host=host or DEFAULT_HOST)
+            repo = RepoRef.from_remote(url, default_host=host or DEFAULT_HOST)
         except UsageError:
             report.add(
                 Capability(
@@ -495,6 +497,26 @@ class Doctor:
                 )
             )
             return root, None
+        note = ""
+        if is_ssh_remote(url):
+            # An SSH host can be an alias from the user's SSH configuration.
+            # The API host cannot be derived from it, only stated.
+            if host and repo.host != host:
+                note = f" (SSH host {repo.host} of origin, API host given with --host)"
+                repo = RepoRef(host=host, owner=repo.owner, name=repo.name)
+            elif not host and "." not in repo.host:
+                report.add(
+                    Capability(
+                        "project.remote",
+                        "project",
+                        "GitHub remote",
+                        FAIL,
+                        f"origin uses the SSH host alias {repo.host}; pass --host with the name of the "
+                        "GitHub host so that the API can be reached",
+                        blocking=True,
+                    )
+                )
+                return root, None
         if host and repo.host != host:
             report.add(
                 Capability(
@@ -508,7 +530,9 @@ class Doctor:
             )
             return root, None
         report.project.update({"host": repo.host, "repository": repo.slug})
-        report.add(Capability("project.remote", "project", "GitHub remote", PASS, f"{repo.slug} on {repo.host}"))
+        report.add(
+            Capability("project.remote", "project", "GitHub remote", PASS, f"{repo.slug} on {repo.host}{note}")
+        )
         return root, repo
 
     # -- GitHub ------------------------------------------------------------

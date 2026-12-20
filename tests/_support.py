@@ -145,6 +145,7 @@ def real_git(directory: os.PathLike[str] | str, *args: str) -> str:
             "GIT_COMMITTER_NAME": "Test Author",
             "GIT_COMMITTER_EMAIL": "author@example.invalid",
             "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_CONFIG_GLOBAL": os.devnull,
             "GIT_TERMINAL_PROMPT": "0",
         }
     )
@@ -171,3 +172,22 @@ def run_launcher(*args: str, cwd: os.PathLike[str] | str | None = None, env: Map
         capture_output=True,
         check=False,
     )
+
+
+class FakeClock:
+    """A clock for tests: every call returns the next second."""
+
+    def __init__(self, start: str = "2030-01-01T00:00:00Z", step: float = 1.0) -> None:
+        from gvidanto import clock
+
+        self._clock = clock
+        self.now = start
+        self.step = step
+
+    def __call__(self) -> str:
+        current = self.now
+        self.now = self._clock.shifted(current, self.step)
+        return current
+
+    def advance(self, seconds: float) -> None:
+        self.now = self._clock.shifted(self.now, seconds)

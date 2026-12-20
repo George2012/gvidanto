@@ -1,0 +1,615 @@
+"""The stored state of one run: plain data and the rules it must satisfy.
+
+``state.json`` is the single source of truth. Everything else on disk
+(``PLAN.md``, ``STATUS.md``, briefs for agents) is generated from it. This
+module does no input or output.
+"""
+
+from __future__ import annotations
+
+import re
+from typing import Any
+
+from gvidanto.clock import compact, is_time, parse_time
+from gvidanto.errors import StateError, ValidationError
+
+SCHEMA = 1
+
+#: Rights the owner decides one by one. Nothing here is implied by another.
+PERMISSION_KINDS = (
+    "state_write",
+    "push",
+    "pull_request",
+    "merge",
+    "comment",
+    "deploy",
+    "paid",
+    "background",
+    "run_checks",
+)
+
+MODES = ("GOAL", "PLAN")
+BACKENDS = ("sim", "rest", "none")
+
+#: Where the preparation of a run stands. ``EXEC`` means phases are executed.
+PREP_STAGES = ("SURVEY", "ASK", "PLAN", "SHOW", "ORDER", "EXEC", "DONE")
+
+PHASE_STAGES = (
+    "READY",
+    "IMPLEMENT",
+    "VERIFY",
+    "PR",
+    "REVIEW",
+    "FIX",
+    "MERGE_CHECK",
+    "MERGING",
+    "POST_MERGE",
+    "DONE",
+)
+
+WAIT_STATES = (
+    "NEEDS_OWNER",
+    "WAIT_PERMISSION",
+    "WAIT_CHECKS",
+    "WAIT_EXTERNAL_REVIEW",
+    "WAIT_LIMIT",
+    "PAUSED",
+    "BLOCKED",
+    "DONE",
+)
+
+QUESTION_KINDS = ("product", "permission")
+GRANT_DECISIONS = ("granted", "refused")
+
+#: Names of the generated views, in the order they are written.
+VIEW_NAMES = ("PLAN.md", "DECISIONS.md", "STATUS.md")
+
+# ``\Z`` and not ``$``: a trailing line break is not part of an identifier.
+_PROJECT_ID = re.compile(r"^[a-z0-9][a-z0-9-]{0,47}\Z")
+_PHASE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,31}\Z")
+
+# Both identifiers become directory names. Windows treats these names as
+# devices, with or without an extension, and may drop what is written there.
+_DEVICE_NAMES = frozenset(
+    ["con", "prn", "aux", "nul"] + [f"com{n}" for n in range(1, 10)] + [f"lpt{n}" for n in range(1, 10)]
+)
+
+_TOP_LEVEL = {
+    "schema": int,
+    "project_id": str,
+    "revision": int,
+    "created_at": str,
+    "updated_at": str,
+    "language": (str, type(None)),
+    "timezone": (str, type(None)),
+    "repo": dict,
+    "request": dict,
+    "mode": str,
+    "detection": dict,
+    "prep": str,
+    "survey": (dict, type(None)),
+    "questions": list,
+    "grants": list,
+    "agreed_checks": list,
+    "plan": (dict, type(None)),
+    "plan_version": int,
+    "execution": dict,
+    "wait": (dict, type(None)),
+    "pause_requested": bool,
+    "counters": dict,
+    "views": dict,
+}
+
+_QUESTION_KEYS = {
+    "id",
+    "kind",
+    "permission",
+    "text",
+    "options",
+    "recommended",
+    "material",
+    "round",
+    "reason",
+    "status",
+    "answer",
+}
+_ANSWER_KEYS = {"choice", "text", "delegated", "quote", "at"}
+_GRANT_KEYS = {"kind", "decision", "scope", "question_id", "quote", "at", "expires_at"}
+_PHASE_EXEC_KEYS = {
+    "stage",
+    "branch",
+    "worktree",
+    "base_sha",
+    "head_sha",
+    "pr",
+    "round",
+    "review_run",
+    "commits",
+    "verifications",
+    "reviews",
+    "open_findings",
+    "fix_rounds",
+    "pending_fix",
+}
+_WAIT_KEYS = {"state", "since", "observation", "next_step", "wake"}
+
+
+def _is_device_name(value: str) -> bool:
+    return value.split(".", 1)[0].lower() in _DEVICE_NAMES
+
+
+def is_project_id(value: object) -> bool:
+    return isinstance(value, str) and bool(_PROJECT_ID.match(value)) and not _is_device_name(value)
+
+
+def is_phase_id(value: object) -> bool:
+    """Whether ``value`` can name a phase.
+
+    A phase identifier ends up in a directory name and, in lower case, in
+    the name of the phase branch, so it must be valid as both.
+    """
+    if not isinstance(value, str) or not _PHASE_ID.match(value) or _is_device_name(value):
+        return False
+    return not value.endswith(".") and ".." not in value and not value.lower().endswith(".lock")
+
+
+def make_project_id(text: str, now: str) -> str:
+    """A readable identifier from the first words of a request and the time."""
+    words = re.findall(r"[a-z0-9]+", text.lower())
+    stem = "-".join(words[:4])[:24].strip("-") or "run"
+    return f"{stem}-{compact(now).lower()}"[:48]
+
+
+def new_phase_exec() -> dict[str, Any]:
+    return {
+        "stage": "READY",
+        "branch": None,
+        "worktree": None,
+        "base_sha": None,
+        "head_sha": None,
+        "pr": None,
+        "round": 0,
+        "review_run": None,
+        "commits": [],
+        "verifications": [],
+        "reviews": [],
+        "open_findings": [],
+        "fix_rounds": 0,
+        "pending_fix": None,
+    }
+
+
+def new_state(
+    *,
+    project_id: str,
+    request_text: str,
+    mode: str,
+    detection: dict[str, Any],
+    target: str,
+    now: str,
+    host: str | None = None,
+    slug: str | None = None,
+    backend: str = "none",
+    push: bool = False,
+    plan_source: dict[str, Any] | None = None,
+    plan_only: bool = False,
+    requester: str | None = None,
+    language: str | None = None,
+    timezone: str | None = None,
+) -> dict[str, Any]:
+    """The state of a run that has just been started."""
+    state: dict[str, Any] = {
+        "schema": SCHEMA,
+        "project_id": project_id,
+        "revision": 0,
+        "created_at": now,
+        "updated_at": now,
+        "language": language,
+        "timezone": timezone,
+        "repo": {"host": host, "slug": slug, "target": target, "backend": backend, "push": push},
+        "request": {
+            "text": request_text,
+            "plan_source": plan_source,
+            "plan_only": plan_only,
+            "requester": requester,
+        },
+        "mode": mode,
+        "detection": detection,
+        "prep": "SURVEY" if mode == "GOAL" else "PLAN",
+        "survey": None,
+        "questions": [],
+        "grants": [],
+        "agreed_checks": [],
+        "plan": None,
+        "plan_version": 0,
+        "execution": {"current": None, "phases": {}},
+        "wait": None,
+        "pause_requested": False,
+        "counters": {"survey_rounds": 0, "actions": 0},
+        "views": {},
+    }
+    return validate_state(state)
+
+
+# -- questions and grants ---------------------------------------------------
+
+
+def open_questions(state: dict[str, Any]) -> list[dict[str, Any]]:
+    return [item for item in state["questions"] if item["status"] == "open"]
+
+
+def find_question(state: dict[str, Any], question_id: str) -> dict[str, Any] | None:
+    for item in state["questions"]:
+        if item["id"] == question_id:
+            return item
+    return None
+
+
+def grant_for(state: dict[str, Any], kind: str) -> dict[str, Any] | None:
+    """The latest decision of the owner about one right, or ``None``."""
+    found = None
+    for item in state["grants"]:
+        if item["kind"] == kind:
+            found = item
+    return found
+
+
+def is_granted(state: dict[str, Any], kind: str, *, now: str | None = None) -> bool:
+    """True only for an explicit grant that has not expired.
+
+    Without ``now`` a grant with an expiry time is treated as expired: a
+    caller that cannot say what time it is cannot rely on it.
+    """
+    grant = grant_for(state, kind)
+    if grant is None or grant["decision"] != "granted":
+        return False
+    expires = grant.get("expires_at")
+    if expires is None:
+        return True
+    if now is None:
+        return False
+    try:
+        # Compared as moments: two spellings of a time do not sort as text.
+        return parse_time(now) < parse_time(expires)
+    except (TypeError, ValueError):
+        return False
+
+
+# -- plan and execution -----------------------------------------------------
+
+
+def phase_ids(state: dict[str, Any]) -> list[str]:
+    plan = state.get("plan")
+    return [phase["id"] for phase in plan["phases"]] if plan else []
+
+
+def phase_plan(state: dict[str, Any], phase_id: str) -> dict[str, Any]:
+    plan = state.get("plan")
+    for phase in plan["phases"] if plan else []:
+        if phase["id"] == phase_id:
+            return phase
+    raise StateError(f"the plan has no phase {phase_id!r}")
+
+
+def phase_exec(state: dict[str, Any], phase_id: str) -> dict[str, Any]:
+    """The execution record of a phase; it is created on first use."""
+    phase_plan(state, phase_id)
+    phases = state["execution"]["phases"]
+    if phase_id not in phases:
+        phases[phase_id] = new_phase_exec()
+    return phases[phase_id]
+
+
+def current_phase(state: dict[str, Any]) -> str | None:
+    return state["execution"]["current"]
+
+
+def next_phase(state: dict[str, Any]) -> str | None:
+    """The first phase of the plan that is not done, in plan order."""
+    phases = state["execution"]["phases"]
+    for phase_id in phase_ids(state):
+        if phases.get(phase_id, {}).get("stage") != "DONE":
+            return phase_id
+    return None
+
+
+def phase_branch(project_id: str, phase_id: str) -> str:
+    """The single branch of a phase. Its name follows from the identifiers."""
+    return f"gvidanto/{project_id}/{phase_id.lower()}"
+
+
+# -- waiting ----------------------------------------------------------------
+
+
+def set_wait(
+    state: dict[str, Any],
+    wait_state: str,
+    *,
+    now: str,
+    observation: str,
+    next_step: str,
+    wake: str = "manual",
+) -> None:
+    """Record why nothing happens now and what continues the run.
+
+    ``since`` is kept while the same wait state lasts, so that the length
+    of a wait stays visible.
+    """
+    if wait_state not in WAIT_STATES:
+        raise StateError(f"unknown wait state: {wait_state!r}")
+    previous = state.get("wait")
+    since = previous["since"] if previous and previous["state"] == wait_state else now
+    state["wait"] = {
+        "state": wait_state,
+        "since": since,
+        "observation": observation,
+        "next_step": next_step,
+        "wake": wake,
+    }
+
+
+def clear_wait(state: dict[str, Any]) -> None:
+    state["wait"] = None
+
+
+# -- validation -------------------------------------------------------------
+
+
+def _type_name(expected: Any) -> str:
+    if isinstance(expected, tuple):
+        return " or ".join("null" if item is type(None) else item.__name__ for item in expected)
+    return expected.__name__
+
+
+def _is(value: Any, expected: Any) -> bool:
+    if isinstance(value, bool) and expected is int:
+        return False
+    return isinstance(value, expected)
+
+
+def _keys(problems: list[str], where: str, value: dict[str, Any], expected: set[str]) -> bool:
+    missing = sorted(expected - set(value))
+    unknown = sorted(str(key) for key in set(value) - expected)
+    if missing:
+        problems.append(f"{where}: missing {', '.join(missing)}")
+    if unknown:
+        problems.append(f"{where}: unknown {', '.join(unknown)}")
+    return not missing and not unknown
+
+
+def _optional_text(problems: list[str], where: str, value: Any) -> None:
+    if value is not None and not isinstance(value, str):
+        problems.append(f"{where}: expected text or null")
+
+
+def _check_question(problems: list[str], where: str, item: Any) -> None:
+    if not isinstance(item, dict):
+        problems.append(f"{where}: expected an object")
+        return
+    if not _keys(problems, where, item, _QUESTION_KEYS):
+        return
+    if not isinstance(item["id"], str) or not item["id"]:
+        problems.append(f"{where}.id: expected text")
+    if item["kind"] not in QUESTION_KINDS:
+        problems.append(f"{where}.kind: expected one of {', '.join(QUESTION_KINDS)}")
+    if item["kind"] == "permission":
+        if item["permission"] not in PERMISSION_KINDS:
+            problems.append(f"{where}.permission: unknown right")
+    elif item["permission"] is not None:
+        problems.append(f"{where}.permission: only a permission question names a right")
+    if not isinstance(item["text"], str) or not item["text"].strip():
+        problems.append(f"{where}.text: expected text")
+    if not isinstance(item["options"], list):
+        problems.append(f"{where}.options: expected a list")
+    else:
+        for index, option in enumerate(item["options"]):
+            if not isinstance(option, dict) or set(option) != {"id", "text", "consequence"}:
+                problems.append(f"{where}.options[{index}]: expected id, text and consequence")
+            elif not all(isinstance(part, str) for part in option.values()):
+                problems.append(f"{where}.options[{index}]: id, text and consequence are texts")
+    _optional_text(problems, f"{where}.recommended", item["recommended"])
+    _optional_text(problems, f"{where}.reason", item["reason"])
+    if not isinstance(item["material"], bool):
+        problems.append(f"{where}.material: expected true or false")
+    if not _is(item["round"], int) or item["round"] < 0:
+        problems.append(f"{where}.round: expected a number")
+    answer = item["answer"]
+    if item["status"] == "open":
+        if answer is not None:
+            problems.append(f"{where}: an open question has no answer")
+    elif item["status"] == "resolved":
+        if not isinstance(answer, dict) or set(answer) != _ANSWER_KEYS:
+            problems.append(f"{where}.answer: expected {', '.join(sorted(_ANSWER_KEYS))}")
+        else:
+            if not isinstance(answer["quote"], str) or not answer["quote"].strip():
+                problems.append(f"{where}.answer.quote: the owner's words are required")
+            if not isinstance(answer["delegated"], bool):
+                problems.append(f"{where}.answer.delegated: expected true or false")
+            elif answer["delegated"] and item["kind"] == "permission":
+                problems.append(f"{where}.answer: a right cannot be delegated")
+            if not is_time(answer["at"]):
+                problems.append(f"{where}.answer.at: expected a time")
+            _optional_text(problems, f"{where}.answer.choice", answer["choice"])
+            _optional_text(problems, f"{where}.answer.text", answer["text"])
+    else:
+        problems.append(f"{where}.status: expected open or resolved")
+
+
+def _check_grant(problems: list[str], where: str, item: Any, project_id: Any) -> None:
+    if not isinstance(item, dict):
+        problems.append(f"{where}: expected an object")
+        return
+    if not _keys(problems, where, item, _GRANT_KEYS):
+        return
+    if item["kind"] not in PERMISSION_KINDS:
+        problems.append(f"{where}.kind: unknown right")
+    if item["decision"] not in GRANT_DECISIONS:
+        problems.append(f"{where}.decision: expected granted or refused")
+    scope = item["scope"]
+    if not isinstance(scope, dict) or set(scope) != {"project_id", "repo", "branch"}:
+        problems.append(f"{where}.scope: expected project_id, repo and branch")
+    elif scope["project_id"] != project_id:
+        problems.append(f"{where}.scope: a decision made for another task does not apply here")
+    else:
+        _optional_text(problems, f"{where}.scope.repo", scope["repo"])
+        if not isinstance(scope["branch"], str) or not scope["branch"]:
+            problems.append(f"{where}.scope.branch: expected a branch name")
+    if not isinstance(item["quote"], str) or not item["quote"].strip():
+        problems.append(f"{where}.quote: the owner's words are required")
+    if not is_time(item["at"]):
+        problems.append(f"{where}.at: expected a time")
+    if item["expires_at"] is not None and not is_time(item["expires_at"]):
+        problems.append(f"{where}.expires_at: expected a time or null")
+    _optional_text(problems, f"{where}.question_id", item["question_id"])
+
+
+def _check_phase_exec(problems: list[str], where: str, item: Any) -> None:
+    if not isinstance(item, dict):
+        problems.append(f"{where}: expected an object")
+        return
+    if not _keys(problems, where, item, _PHASE_EXEC_KEYS):
+        return
+    if item["stage"] not in PHASE_STAGES:
+        problems.append(f"{where}.stage: unknown stage")
+    for key in ("branch", "worktree", "base_sha", "head_sha", "review_run"):
+        _optional_text(problems, f"{where}.{key}", item[key])
+    if item["pr"] is not None and (not _is(item["pr"], int) or item["pr"] < 1):
+        problems.append(f"{where}.pr: expected a pull-request number or null")
+    for key in ("round", "fix_rounds"):
+        if not _is(item[key], int) or item[key] < 0:
+            problems.append(f"{where}.{key}: expected a number")
+    for key in ("commits", "verifications", "reviews", "open_findings"):
+        if not isinstance(item[key], list):
+            problems.append(f"{where}.{key}: expected a list")
+    if item["pending_fix"] is not None and not isinstance(item["pending_fix"], dict):
+        problems.append(f"{where}.pending_fix: expected an object or null")
+
+
+def _check_plan(problems: list[str], plan: dict[str, Any]) -> None:
+    """Only what the helpers of this module rely on; ``plan.py`` checks the rest."""
+    phases = plan.get("phases")
+    if not isinstance(phases, list):
+        problems.append("plan.phases: expected a list")
+        return
+    seen: set[str] = set()
+    for index, phase in enumerate(phases):
+        identifier = phase.get("id") if isinstance(phase, dict) else None
+        if not is_phase_id(identifier):
+            problems.append(f"plan.phases[{index}].id: expected a phase identifier")
+        elif identifier.lower() in seen:
+            # The branch and, on some file systems, the directory ignore case.
+            problems.append(f"plan.phases[{index}].id: {identifier!r} is used twice")
+        else:
+            seen.add(identifier.lower())
+
+
+def validate_state(value: Any) -> dict[str, Any]:
+    """Return ``value`` when it is a well-formed state; raise otherwise.
+
+    Every problem is reported at once (``ValidationError.problems``).
+    """
+    if not isinstance(value, dict):
+        raise ValidationError("the state is not an object", problems=["expected an object"])
+    problems: list[str] = []
+    if not _keys(problems, "state", value, set(_TOP_LEVEL)):
+        raise ValidationError("the state has the wrong fields", problems=problems)
+    for key, expected in _TOP_LEVEL.items():
+        if not _is(value[key], expected):
+            problems.append(f"{key}: expected {_type_name(expected)}")
+    if problems:
+        raise ValidationError("the state has fields of the wrong type", problems=problems)
+
+    if value["schema"] != SCHEMA:
+        problems.append(f"schema: this version reads schema {SCHEMA}, found {value['schema']}")
+    if not is_project_id(value["project_id"]):
+        problems.append("project_id: expected lower-case letters, digits and dashes")
+    if value["revision"] < 0:
+        problems.append("revision: expected a number from 0")
+    for key in ("created_at", "updated_at"):
+        if not is_time(value[key]):
+            problems.append(f"{key}: expected a time")
+    if value["mode"] not in MODES:
+        problems.append(f"mode: expected one of {', '.join(MODES)}")
+    if value["prep"] not in PREP_STAGES:
+        problems.append(f"prep: expected one of {', '.join(PREP_STAGES)}")
+
+    repo = value["repo"]
+    if _keys(problems, "repo", repo, {"host", "slug", "target", "backend", "push"}):
+        _optional_text(problems, "repo.host", repo["host"])
+        _optional_text(problems, "repo.slug", repo["slug"])
+        if not isinstance(repo["target"], str) or not repo["target"]:
+            problems.append("repo.target: expected a branch name")
+        if repo["backend"] not in BACKENDS:
+            problems.append(f"repo.backend: expected one of {', '.join(BACKENDS)}")
+        if not isinstance(repo["push"], bool):
+            problems.append("repo.push: expected true or false")
+
+    request = value["request"]
+    if _keys(problems, "request", request, {"text", "plan_source", "plan_only", "requester"}):
+        if not isinstance(request["text"], str) or not request["text"].strip():
+            problems.append("request.text: expected the text of the request")
+        source = request["plan_source"]
+        if source is not None and (not isinstance(source, dict) or set(source) != {"path", "sha256", "commit"}):
+            problems.append("request.plan_source: expected path, sha256 and commit")
+        elif source is not None:
+            for key in ("path", "sha256"):
+                if not isinstance(source[key], str) or not source[key]:
+                    problems.append(f"request.plan_source.{key}: expected text")
+            _optional_text(problems, "request.plan_source.commit", source["commit"])
+        if not isinstance(request["plan_only"], bool):
+            problems.append("request.plan_only: expected true or false")
+        _optional_text(problems, "request.requester", request["requester"])
+
+    seen: set[str] = set()
+    for index, item in enumerate(value["questions"]):
+        _check_question(problems, f"questions[{index}]", item)
+        identifier = item.get("id") if isinstance(item, dict) else None
+        if isinstance(identifier, str):
+            if identifier in seen:
+                problems.append(f"questions[{index}].id: {identifier!r} is used twice")
+            seen.add(identifier)
+    for index, item in enumerate(value["grants"]):
+        _check_grant(problems, f"grants[{index}]", item, value["project_id"])
+    for index, item in enumerate(value["agreed_checks"]):
+        if not isinstance(item, list) or not item or not all(isinstance(part, str) for part in item):
+            problems.append(f"agreed_checks[{index}]: expected a command as a list of texts")
+
+    execution = value["execution"]
+    if _keys(problems, "execution", execution, {"current", "phases"}):
+        _optional_text(problems, "execution.current", execution["current"])
+        phases = execution["phases"]
+        if not isinstance(phases, dict):
+            problems.append("execution.phases: expected an object")
+        else:
+            for phase_id, item in phases.items():
+                if not is_phase_id(phase_id):
+                    problems.append(f"execution.phases[{phase_id}]: not a phase identifier")
+                _check_phase_exec(problems, f"execution.phases[{phase_id}]", item)
+            current = execution["current"]
+            if isinstance(current, str) and current not in phases:
+                problems.append("execution.current: names a phase without a record")
+
+    wait = value["wait"]
+    if wait is not None and _keys(problems, "wait", wait, _WAIT_KEYS):
+        if wait["state"] not in WAIT_STATES:
+            problems.append("wait.state: unknown wait state")
+        if not is_time(wait["since"]):
+            problems.append("wait.since: expected a time")
+        for key in ("observation", "next_step", "wake"):
+            if not isinstance(wait[key], str):
+                problems.append(f"wait.{key}: expected text")
+
+    for key, count in value["counters"].items():
+        if not _is(count, int) or count < 0:
+            problems.append(f"counters.{key}: expected a number from 0")
+    for name, digest in value["views"].items():
+        if name not in VIEW_NAMES or not isinstance(digest, str):
+            problems.append(f"views.{name}: expected the hash of a generated view")
+    if value["plan"] is None and value["prep"] in ("SHOW", "ORDER", "EXEC", "DONE"):
+        problems.append("plan: a run cannot be past planning without a plan")
+    if value["plan"] is not None:
+        _check_plan(problems, value["plan"])
+
+    if problems:
+        raise ValidationError("the state is not valid", problems=problems)
+    return value

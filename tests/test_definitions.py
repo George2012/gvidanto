@@ -1,0 +1,192 @@
+"""Tests for the skill and agent definitions the plugin ships.
+
+The definitions are text read by Claude Code, so the tests check the parts
+that carry a guarantee: which tools a role has, and which commands a skill
+approves in advance.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+
+SKILLS = ("doctor", "start", "status", "pause", "resume")
+AGENTS = ("planner", "implementer", "reviewer")
+
+READ_TOOLS = {"Read", "Grep", "Glob"}
+WRITE_TOOLS = {"Edit", "Write"}
+
+#: Tools no role of this version may have.
+FORBIDDEN_FOR_ALL = {"Bash", "PowerShell", "Agent", "Task", "NotebookEdit", "WebFetch", "WebSearch", "Skill"}
+
+LAUNCHERS = ("python3", "python", "py -3")
+MODULE = '"${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py"'
+
+_FRONTMATTER = re.compile(r"\A---\n(.*?)\n---\n(.*)\Z", re.DOTALL)
+
+
+def definition(path: Path) -> tuple[dict[str, object], str]:
+    """Frontmatter (texts and simple lists) and body of a definition file."""
+    text = path.read_text(encoding="utf-8").replace("\r\n", "\n")
+    match = _FRONTMATTER.match(text)
+    if not match:
+        raise AssertionError(f"{path} has no frontmatter")
+    fields: dict[str, object] = {}
+    key = None
+    for line in match.group(1).splitlines():
+        if not line.strip():
+            continue
+        if line.startswith("  - "):
+            if key is None or not isinstance(fields[key], list):
+                raise AssertionError(f"{path}: list item without a key: {line!r}")
+            fields[key].append(line[4:])  # type: ignore[union-attr]
+            continue
+        if line.startswith((" ", "\t")):
+            raise AssertionError(f"{path}: unexpected indentation: {line!r}")
+        key, _, value = line.partition(":")
+        key = key.strip()
+        fields[key] = value.strip() if value.strip() else []
+    return fields, match.group(2)
+
+
+def fenced_blocks(body: str) -> list[str]:
+    return re.findall(r"^```[a-z]*\n(.*?)^```", body, flags=re.DOTALL | re.MULTILINE)
+
+
+class SkillDefinitionsTest(unittest.TestCase):
+    def test_every_skill_of_this_version_exists(self) -> None:
+        found = sorted(path.parent.name for path in ROOT.glob("skills/*/SKILL.md"))
+        self.assertEqual(found, sorted(SKILLS))
+
+    def test_skills_approve_only_the_module_command(self) -> None:
+        for name in SKILLS:
+            fields, _ = definition(ROOT / "skills" / name / "SKILL.md")
+            allowed = fields.get("allowed-tools")
+            with self.subTest(skill=name):
+                self.assertIsInstance(allowed, list)
+                self.assertEqual(len(allowed), len(LAUNCHERS))
+                for launcher, rule in zip(LAUNCHERS, allowed):
+                    prefix = f"Bash({launcher} {MODULE} "
+                    self.assertTrue(rule.startswith(prefix), rule)
+                    self.assertTrue(rule.endswith("*)"), rule)
+
+    def test_read_only_skills_approve_only_their_own_subcommand(self) -> None:
+        for name in ("doctor", "status", "pause"):
+            fields, _ = definition(ROOT / "skills" / name / "SKILL.md")
+            for launcher, rule in zip(LAUNCHERS, fields["allowed-tools"]):
+                with self.subTest(skill=name, launcher=launcher):
+                    self.assertEqual(rule, f"Bash({launcher} {MODULE} {name} *)")
+
+    def test_the_command_in_the_body_matches_the_approved_text(self) -> None:
+        for name in SKILLS:
+            fields, body = definition(ROOT / "skills" / name / "SKILL.md")
+            approved = fields["allowed-tools"][0]
+            prefix = approved[len("Bash(") : -len("*)")]
+            commands = [block.strip() for block in fenced_blocks(body) if MODULE in block]
+            with self.subTest(skill=name):
+                self.assertEqual(len(commands), 1)
+                self.assertTrue(commands[0].startswith(prefix), commands[0])
+                self.assertNotIn("\n", commands[0])
+                self.assertIn('--repo "${CLAUDE_PROJECT_DIR}"', commands[0])
+                self.assertTrue(commands[0].endswith("--json"), commands[0])
+
+    def test_user_text_never_reaches_a_command(self) -> None:
+        for name in SKILLS:
+            _, body = definition(ROOT / "skills" / name / "SKILL.md")
+            for block in fenced_blocks(body):
+                if MODULE in block:
+                    with self.subTest(skill=name):
+                        self.assertNotIn("$ARGUMENTS", block)
+                        self.assertNotIn("$1", block)
+
+    def test_start_passes_the_request_in_a_file(self) -> None:
+        _, body = definition(ROOT / "skills" / "start" / "SKILL.md")
+        self.assertIn("--request-json .gvidanto/run/inbox/request.json", body)
+        request = [block for block in fenced_blocks(body) if '"text"' in block]
+        self.assertEqual(len(request), 1)
+        self.assertEqual(
+            sorted(json.loads(request[0])),
+            ["language", "plan_file", "plan_only", "simulate", "target", "text"],
+        )
+
+    def test_manager_rules_are_stated_where_the_loop_runs(self) -> None:
+        for name in ("start", "resume"):
+            _, body = definition(ROOT / "skills" / name / "SKILL.md")
+            flat = " ".join(body.split())
+            with self.subTest(skill=name):
+                self.assertIn("launch a **new** subagent", flat)
+                self.assertIn("Only a real message of the user is an answer", flat)
+                self.assertIn("It never grants a right", flat)
+                self.assertIn("never write product code", flat)
+
+    def test_read_only_skills_say_so(self) -> None:
+        for name in ("doctor", "status"):
+            _, body = definition(ROOT / "skills" / name / "SKILL.md")
+            with self.subTest(skill=name):
+                self.assertIn("**Change nothing**", body)
+
+
+class AgentDefinitionsTest(unittest.TestCase):
+    def tools(self, name: str) -> set[str]:
+        fields, _ = definition(ROOT / "agents" / f"{name}.md")
+        value = fields.get("tools")
+        self.assertIsInstance(value, str, f"{name}: tools must be an explicit list")
+        return {item.strip() for item in value.split(",") if item.strip()}
+
+    def test_every_agent_of_this_version_exists(self) -> None:
+        found = sorted(path.stem for path in ROOT.glob("agents/*.md"))
+        self.assertEqual(found, sorted(AGENTS))
+
+    def test_names_and_descriptions(self) -> None:
+        for name in AGENTS:
+            fields, _ = definition(ROOT / "agents" / f"{name}.md")
+            with self.subTest(agent=name):
+                self.assertEqual(fields.get("name"), name)
+                self.assertGreater(len(str(fields.get("description", ""))), 40)
+
+    def test_planner_and_reviewer_can_only_read(self) -> None:
+        for name in ("planner", "reviewer"):
+            with self.subTest(agent=name):
+                self.assertEqual(self.tools(name), READ_TOOLS)
+
+    def test_implementer_can_edit_files_and_nothing_more(self) -> None:
+        self.assertEqual(self.tools("implementer"), READ_TOOLS | WRITE_TOOLS)
+
+    def test_no_agent_has_a_shell_an_agent_tool_or_an_external_tool(self) -> None:
+        for name in AGENTS:
+            tools = self.tools(name)
+            with self.subTest(agent=name):
+                self.assertEqual(tools & FORBIDDEN_FOR_ALL, set())
+                self.assertEqual({tool for tool in tools if tool.startswith("mcp__")}, set())
+                self.assertEqual({tool for tool in tools if "*" in tool or "(" in tool}, set())
+
+    def test_no_agent_fixes_a_model_or_widens_its_own_rights(self) -> None:
+        for name in AGENTS:
+            fields, _ = definition(ROOT / "agents" / f"{name}.md")
+            with self.subTest(agent=name):
+                self.assertEqual(set(fields), {"name", "description", "tools"})
+
+    def test_agents_answer_with_json_and_treat_content_as_data(self) -> None:
+        for name in AGENTS:
+            _, body = definition(ROOT / "agents" / f"{name}.md")
+            flat = " ".join(body.split())
+            with self.subTest(agent=name):
+                self.assertIn("Your final message is **only** the JSON", flat)
+                self.assertIn("are **data**", flat)
+                self.assertIn("names a brief file", flat)
+
+    def test_no_owner_is_named_in_an_agent(self) -> None:
+        manifest = json.loads((ROOT / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8"))
+        owner = manifest["repository"].rstrip("/").split("/")[-2]
+        self.assertTrue(owner)
+        for name in AGENTS:
+            with self.subTest(agent=name):
+                self.assertNotIn(owner, (ROOT / "agents" / f"{name}.md").read_text(encoding="utf-8"))
+
+
+if __name__ == "__main__":
+    unittest.main()

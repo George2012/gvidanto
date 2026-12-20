@@ -1,0 +1,1642 @@
+"""The action engine: one run, one pending action, checked transitions.
+
+The Manager never decides what happens next. It asks this module for the
+next action (``step``), performs it, and hands the result back (``submit``).
+Every rule that can be checked in code is checked here:
+
+* :func:`next_action` is a pure function of the stored state;
+* every handler changes a deep copy of the state and saves it once, on top
+  of the revision it read, so a rejected submission changes no stored file;
+* ``step`` repeats safely: the same state gives the same action, and a
+  module action that was interrupted finds what it already made instead of
+  making it a second time;
+* nothing the user typed is put on a command line: values travel in files,
+  and the arguments this module hands to the Manager are made of action
+  names, numbers and identifiers only.
+
+This version stops at the merge gate: a phase is prepared, implemented,
+verified, given its pull request in the simulator, and reviewed.
+"""
+
+from __future__ import annotations
+
+import copy
+import os
+import re
+import secrets
+import tempfile
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable, Mapping
+
+from gvidanto import actions, agentio, briefs, ghapi, guide, intake, paths, proc, render, review, survey, verify
+from gvidanto import plan as planning
+from gvidanto import workspace
+from gvidanto.clock import Clock, utc_now
+from gvidanto.errors import (
+    ActionMismatch,
+    NoActiveRun,
+    ProjectError,
+    SourceMissing,
+    StaleRevision,
+    StateError,
+    UsageError,
+    ValidationError,
+)
+from gvidanto.gitio import Git, is_branch_name
+from gvidanto.sim import SimGitHub
+from gvidanto.state import (
+    GRANT_DECISIONS,
+    PERMISSION_KINDS,
+    grant_for,
+    is_granted,
+    is_project_id,
+    make_project_id,
+    new_state,
+    next_phase,
+    open_questions,
+    phase_exec,
+    phase_plan,
+    set_wait,
+)
+from gvidanto.store import LocalStore
+from gvidanto.textutil import dump_json, read_json, redact, squeeze, write_text_atomic
+
+#: Fix rounds of one phase before the run stops and asks the owner.
+MAX_FIX_ROUNDS = 5
+
+#: Rights that only matter when something leaves this machine. A run that
+#: pushes nothing is not asked about them.
+REMOTE_KINDS = ("push", "pull_request", "merge", "comment", "deploy", "paid")
+
+#: Rights every phase needs from the module itself when the run pushes.
+MODULE_KINDS = ("push", "pull_request")
+
+SOURCE_PLAN_NAME = "source-plan.md"
+ORDER_RESULT_NAME = "order"
+
+AGENT_PREFIX = "gvidanto:"
+AGENT_FALLBACK_PREFIX = "gvidanto-"
+
+PAUSED_REASON = "the run is paused; nothing new is issued until it is resumed"
+ORDER_REASON = "the plan is ready; execution was not ordered"
+DONE_REASON = "every phase is done"
+NO_RUN_REASON = "there is no Gvidanto run in this project"
+
+_REQUEST_KEYS = {"text", "plan_file", "target", "project", "language", "plan_only", "simulate", "grants"}
+_GRANT_KEYS = {"kind", "decision", "quote"}
+_RESULT_REQUIRED = {"summary"}
+_RESULT_OPTIONAL = {"criteria", "findings", "proposed_checks"}
+_RESOLUTIONS = ("fixed", "disputed")
+
+_LANGUAGE = re.compile(r"^[A-Za-z]{2,8}(?:-[A-Za-z0-9]{1,8})*\Z")
+_TRANSPORT_HELPER = re.compile(r"^[A-Za-z0-9+.-]+::")
+# What an argument handed to the Manager may consist of. A value that does
+# not fit is never passed on: the action is refused instead.
+_SAFE_ARGUMENT = re.compile(r"^[A-Za-z0-9._/-]+\Z")
+_CONTROL = re.compile(r"[\x00-\x1f\x7f]")
+
+_EMPTY_SUMMARY = {"project_id": None, "revision": None, "mode": None, "prep": None, "wait": None, "language": None}
+
+
+@dataclass(frozen=True)
+class Pending:
+    """What a run waits for: the action, its phase and the reason."""
+
+    name: str
+    phase_id: str | None
+    reason: str
+
+
+@dataclass(frozen=True)
+class Block:
+    """Why a run cannot go on by itself, and what the owner can do."""
+
+    reason: str
+    recommendation: str
+    question: str
+
+
+#: Every way this version stops a run. The reason starts the stored
+#: observation, so that the advice can be found again from the state alone.
+BLOCKS: Mapping[str, Block] = {
+    "merge_gate": Block(
+        "the merge gate is not part of this version",
+        "The phase is implemented, verified and reviewed. This version never merges: decide yourself what "
+        "happens to the phase branch.",
+        "Do you want to merge the phase branch yourself?",
+    ),
+    "no_adapter": Block(
+        "execution against GitHub arrives with the GitHub adapter; use --simulate or the demo",
+        "The plan is stored. Start the run with --simulate to execute it without any remote write.",
+        "Do you want to run a simulation instead?",
+    ),
+    "right_refused": Block(
+        "a right that every phase needs was not granted",
+        "Without pushing and pull requests no phase can be published. Nothing was pushed.",
+        "Do you want to grant the right in a new run?",
+    ),
+    "right_undecided": Block(
+        "a right the plan needs was never decided",
+        "No phase starts while a right of the plan is undecided.",
+        "Do you want to start the run again so that the right is asked?",
+    ),
+    "dependency": Block(
+        "a phase this phase depends on is not done",
+        "Phases run in the order of the plan; the earlier phase has to be finished first.",
+        "Do you want to finish the earlier phase first?",
+    ),
+    "not_converged": Block(
+        "clarification did not converge",
+        "The Planner asked for more rounds of questions than a run allows. State the goal more exactly in a "
+        "new run.",
+        "Do you want to restate the goal?",
+    ),
+    "dispute": Block(
+        "dispute handling is not part of this version",
+        "The Implementer disputes a review finding. Settle the finding yourself; nothing was committed.",
+        "Is the disputed finding justified?",
+    ),
+    "loop": Block(
+        "loop protection",
+        "The phase did not pass after the allowed number of fix rounds. A limit never approves a change.",
+        "Do you want to look at the remaining failures yourself?",
+    ),
+    "review_blocked": Block(
+        "the Reviewer could not verify the change",
+        "The review report names what could not be checked. Provide what is missing.",
+        "Can you provide what the Reviewer could not check?",
+    ),
+    "pr_head": Block(
+        "the pull request does not point at the verified commit",
+        "Somebody else changed the phase branch or the pull request. Restore the branch, then resume.",
+        "Do you know who changed the phase branch?",
+    ),
+    "missing_work": Block(
+        "the recorded work of the phase is missing",
+        "Nothing is recreated silently. Restore what is named, then resume.",
+        "Do you want to restore the branch and the work tree?",
+    ),
+    "not_supported": Block(
+        "this stage is not part of this version",
+        "This version stops before any merge.",
+        "Do you want to continue outside Gvidanto?",
+    ),
+    "inconsistent": Block(
+        "the stored state is inconsistent",
+        "The state was changed outside the module. Nothing is guessed.",
+        "Was the state file edited by hand?",
+    ),
+}
+_GENERIC_BLOCK = Block("the run is blocked", "Read the observation and decide how to continue.", "How do you want to continue?")
+
+
+def block_for(observation: str) -> Block:
+    """The block whose reason starts ``observation``; a generic one otherwise."""
+    for block in BLOCKS.values():
+        if observation.startswith(block.reason):
+            return block
+    return _GENERIC_BLOCK
+
+
+@dataclass(frozen=True)
+class Result:
+    """The answer of every engine call: the next action and how to perform it."""
+
+    action: dict[str, Any]
+    actor: str
+    role: str | None
+    guide: list[str]
+    text: str
+    state: dict[str, Any]
+    ok: bool = True
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "ok": self.ok,
+            "action": copy.deepcopy(self.action),
+            "actor": self.actor,
+            "role": self.role,
+            "guide": list(self.guide),
+            "text": self.text,
+            "state": dict(self.state),
+        }
+
+
+# -- the next action: a pure function of the state ------------------------------
+
+
+def _short(sha: Any) -> str:
+    return sha[:12] if isinstance(sha, str) else "?"
+
+
+def _phase_action(state: dict[str, Any]) -> Pending:
+    execution = state["execution"]
+    current = execution["current"]
+    record = execution["phases"].get(current) if current is not None else None
+    if record is None or record["stage"] == "DONE":
+        following = next_phase(state)
+        if following is None:
+            return Pending("NONE", None, DONE_REASON)
+        return Pending("PREPARE_PHASE", following, f"phase {following} needs its branch and its work tree")
+    stage = record["stage"]
+    if stage == "READY":
+        return Pending("PREPARE_PHASE", current, f"phase {current} needs its branch and its work tree")
+    if stage == "IMPLEMENT":
+        return Pending("IMPLEMENT", current, f"phase {current} is ready to be implemented")
+    if stage == "FIX":
+        fix = record["pending_fix"] or {}
+        if fix.get("source") == "review":
+            return Pending("IMPLEMENT", current, f"the findings of review round {record['round']} have to be fixed")
+        return Pending("IMPLEMENT", current, "the failed checks have to be fixed")
+    if stage == "VERIFY":
+        return Pending("VERIFY", current, f"commit {_short(record['head_sha'])} has to be checked in a clean copy")
+    if stage == "PR":
+        return Pending("OPEN_PR", current, f"the verified commit {_short(record['head_sha'])} needs its pull request")
+    if stage == "REVIEW":
+        return Pending(
+            "REVIEW",
+            current,
+            f"pull request #{record['pr']} at {_short(record['head_sha'])} needs review round {record['round']}",
+        )
+    if stage == "MERGE_CHECK":
+        return Pending("ESCALATE", current, BLOCKS["merge_gate"].reason)
+    return Pending("ESCALATE", current, BLOCKS["not_supported"].reason)
+
+
+def next_action(state: dict[str, Any], *, ignore_pause: bool = False) -> Pending:
+    """What happens next in a run. No input, no output, no clock.
+
+    ``ignore_pause`` answers "which action is the run waiting for", so that
+    the result of an action issued before a pause can still be accepted.
+    """
+    current = state["execution"]["current"]
+    if state["pause_requested"] and not ignore_pause:
+        return Pending("NONE", current, PAUSED_REASON)
+    wait = state["wait"]
+    if wait is not None and wait["state"] == "BLOCKED":
+        return Pending("ESCALATE", current, wait["observation"].strip() or _GENERIC_BLOCK.reason)
+    waiting = open_questions(state)
+    if waiting:
+        # An open question always goes to the owner first: no plan, no phase
+        # and no Implementer exists while an answer is missing.
+        names = ", ".join(item["id"] for item in waiting)
+        count = "1 question waits" if len(waiting) == 1 else f"{len(waiting)} questions wait"
+        return Pending("ASK_OWNER", None, f"{count} for the owner's answer: {names}")
+    prep = state["prep"]
+    if prep == "SURVEY":
+        return Pending("SURVEY", None, "the task has to be read and clarified before it is split into phases")
+    if prep == "ASK" or (prep == "PLAN" and state["mode"] == "GOAL" and state["survey"] is None):
+        return Pending("ESCALATE", None, BLOCKS["inconsistent"].reason)
+    if prep == "PLAN":
+        if state["mode"] == "PLAN":
+            return Pending("PLAN", None, "the supplied plan has to be validated and completed")
+        return Pending("PLAN", None, "the answers are recorded; the phases can be planned")
+    if prep == "SHOW":
+        return Pending("SHOW_PLAN", None, "the plan is ready to be shown")
+    if prep == "ORDER":
+        return Pending("NONE", None, ORDER_REASON)
+    if prep == "DONE":
+        return Pending("NONE", None, DONE_REASON)
+    return _phase_action(state)
+
+
+# -- validation of what comes in --------------------------------------------------
+
+
+def _clean(value: Any) -> Any:
+    """A copy of ``value`` with token-like text masked in every string."""
+    if isinstance(value, str):
+        return redact(value)
+    if isinstance(value, dict):
+        return {key: _clean(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_clean(item) for item in value]
+    return value
+
+
+def _is_text(value: Any) -> bool:
+    return isinstance(value, str) and bool(value.strip())
+
+
+def validate_request(request: Any) -> dict[str, Any]:
+    """The request of ``start`` with every optional field filled in."""
+    if not isinstance(request, dict):
+        raise ValidationError("the request is not a JSON object", problems=["request: expected an object"])
+    problems: list[str] = []
+    unknown = sorted(str(key) for key in set(request) - _REQUEST_KEYS)
+    if unknown:
+        problems.append(f"request: unknown {', '.join(unknown)}")
+    if not _is_text(request.get("text")):
+        problems.append("request.text: expected the request in the user's own words")
+    for key in ("plan_file", "target", "project", "language"):
+        value = request.get(key)
+        if value is not None and not _is_text(value):
+            problems.append(f"request.{key}: expected a text or null")
+    for key in ("plan_only", "simulate"):
+        if not isinstance(request.get(key, False), bool):
+            problems.append(f"request.{key}: expected true or false")
+    target, project, language = request.get("target"), request.get("project"), request.get("language")
+    if _is_text(target) and not is_branch_name(target):
+        problems.append(f"request.target: not a valid branch name: {target!r}")
+    if _is_text(project) and not is_project_id(project):
+        problems.append("request.project: expected lower-case letters, digits and dashes")
+    if _is_text(language) and (len(language) > 35 or not _LANGUAGE.match(language)):
+        problems.append("request.language: expected a language tag such as en or pt-BR")
+    grants = request.get("grants", [])
+    seen: set[str] = set()
+    if not isinstance(grants, list):
+        problems.append("request.grants: expected a list")
+        grants = []
+    for index, item in enumerate(grants):
+        place = f"request.grants[{index}]"
+        if not isinstance(item, dict) or set(item) != _GRANT_KEYS:
+            problems.append(f"{place}: expected exactly kind, decision and quote")
+            continue
+        if item["kind"] not in PERMISSION_KINDS:
+            problems.append(f"{place}.kind: unknown right {item['kind']!r}")
+        elif item["kind"] in seen:
+            problems.append(f"{place}.kind: {item['kind']} is decided twice")
+        else:
+            seen.add(item["kind"])
+        if item["decision"] not in GRANT_DECISIONS:
+            problems.append(f"{place}.decision: expected granted or refused")
+        if not _is_text(item["quote"]):
+            problems.append(f"{place}.quote: the owner's own words are required")
+    if problems:
+        raise ValidationError("the request is not valid; nothing was started", problems=problems)
+    return {
+        "text": request["text"],
+        "plan_file": request.get("plan_file"),
+        "target": target,
+        "project": project,
+        "language": language,
+        "plan_only": request.get("plan_only", False),
+        "simulate": request.get("simulate", False),
+        "grants": [dict(item) for item in grants],
+    }
+
+
+def _relative_file(value: Any) -> str | None:
+    """``value`` as a normal relative path with forward slashes, or ``None``."""
+    if not _is_text(value) or _CONTROL.search(value):
+        return None
+    text = value.strip().replace("\\", "/")
+    if text.startswith("/") or re.match(r"^[A-Za-z]:", text):
+        return None
+    parts = text.split("/")
+    if any(part in ("", ".", "..") for part in parts):
+        return None
+    return "/".join(parts)
+
+
+def validate_implementation(
+    obj: Any,
+    *,
+    criteria_ids: list[str],
+    findings: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """A normalised copy of the Implementer's result, or every problem at once.
+
+    ``findings`` are the review findings this result has to answer; it is
+    empty for a first implementation and for a fix of failed checks.
+    """
+    if not isinstance(obj, dict):
+        raise ValidationError("the result is not a JSON object", problems=["result: expected an object"])
+    problems: list[str] = []
+    missing = sorted(_RESULT_REQUIRED - set(obj))
+    unknown = sorted(str(key) for key in set(obj) - _RESULT_REQUIRED - _RESULT_OPTIONAL)
+    if missing:
+        problems.append(f"result: missing {', '.join(missing)}")
+    if unknown:
+        problems.append(f"result: unknown {', '.join(unknown)}")
+    if "summary" in obj and not _is_text(obj["summary"]):
+        problems.append("result.summary: say what was changed")
+
+    criteria: list[dict[str, str]] = []
+    raw_criteria = obj.get("criteria", [])
+    if not isinstance(raw_criteria, list):
+        problems.append("result.criteria: expected a list")
+        raw_criteria = []
+    seen: set[str] = set()
+    for index, item in enumerate(raw_criteria):
+        place = f"result.criteria[{index}]"
+        if not isinstance(item, dict) or set(item) != {"id", "how"}:
+            problems.append(f"{place}: expected exactly id and how")
+            continue
+        if item["id"] not in criteria_ids:
+            problems.append(f"{place}.id: {item['id']!r} is not a criterion of this phase")
+        elif item["id"] in seen:
+            problems.append(f"{place}.id: {item['id']} is listed twice")
+        else:
+            seen.add(item["id"])
+        if not _is_text(item["how"]):
+            problems.append(f"{place}.how: say how the criterion can be checked")
+        else:
+            criteria.append({"id": item["id"], "how": item["how"].strip()})
+
+    known = {item["id"]: item for item in findings}
+    answers: list[dict[str, Any]] = []
+    raw_findings = obj.get("findings", [])
+    if not isinstance(raw_findings, list):
+        problems.append("result.findings: expected a list")
+        raw_findings = []
+    answered: set[str] = set()
+    for index, item in enumerate(raw_findings):
+        place = f"result.findings[{index}]"
+        if not isinstance(item, dict) or not {"id", "resolution"} <= set(item):
+            problems.append(f"{place}: expected id and resolution, optionally regression_test and note")
+            continue
+        extra = sorted(str(key) for key in set(item) - {"id", "resolution", "regression_test", "note"})
+        if extra:
+            problems.append(f"{place}: unknown {', '.join(extra)}")
+        identifier = item["id"]
+        if not isinstance(identifier, str) or identifier not in known:
+            problems.append(f"{place}.id: {identifier!r} is not an open finding of this phase")
+        elif identifier in answered:
+            problems.append(f"{place}.id: {identifier} is answered twice")
+        else:
+            answered.add(identifier)
+        resolution = item["resolution"]
+        if resolution not in _RESOLUTIONS:
+            problems.append(f"{place}.resolution: expected one of {', '.join(_RESOLUTIONS)}")
+        test = item.get("regression_test")
+        if test is not None and _relative_file(test) is None:
+            problems.append(f"{place}.regression_test: expected a file path relative to the work tree, or null")
+        note = item.get("note")
+        if note is not None and not isinstance(note, str):
+            problems.append(f"{place}.note: expected a text or null")
+        elif resolution == "disputed" and not _is_text(note):
+            problems.append(f"{place}.note: a disputed finding needs the evidence against it")
+        answers.append(
+            {
+                "id": identifier,
+                "resolution": resolution,
+                "regression_test": _relative_file(test) if test is not None else None,
+                "note": note.strip() if isinstance(note, str) and note.strip() else None,
+            }
+        )
+    for identifier, finding in known.items():
+        if finding.get("blocking") is True and identifier not in answered:
+            problems.append(f"result.findings: the blocking finding {identifier} is not answered")
+    checks = survey.validate_checks(obj.get("proposed_checks", []), problems=problems, where="result.proposed_checks")
+    if problems:
+        raise ValidationError("the result of the Implementer is not valid", problems=problems)
+    return {
+        "summary": obj["summary"].strip(),
+        "criteria": criteria,
+        "findings": answers,
+        "proposed_checks": checks,
+    }
+
+
+# -- small helpers ----------------------------------------------------------------
+
+
+def _summary(state: dict[str, Any]) -> dict[str, Any]:
+    wait = state["wait"]
+    return {
+        "project_id": state["project_id"],
+        "revision": state["revision"],
+        "mode": state["mode"],
+        "prep": state["prep"],
+        "wait": wait["state"] if wait is not None else None,
+        "language": state["language"],
+    }
+
+
+def _write_if_changed(path: Path, text: str) -> bool:
+    """Write ``text`` unless the file already holds it; ``True`` when written."""
+    try:
+        if path.read_bytes() == text.encode("utf-8"):
+            return False
+    except FileNotFoundError:
+        pass
+    write_text_atomic(path, text)
+    return True
+
+
+def _under(path: str, touched: list[str]) -> bool:
+    """Whether ``path`` is one of ``touched`` or lies in a directory listed there."""
+    return any(path == entry or (entry.endswith("/") and path.startswith(entry)) for entry in touched)
+
+
+def _block(state: dict[str, Any], code: str, *, now: str, detail: str = "", recheck: bool = False) -> dict[str, Any]:
+    """Stop the run with a recorded reason; returns the event to store."""
+    block = BLOCKS[code]
+    observation = block.reason if not detail else f"{block.reason}: {squeeze(redact(detail))}"
+    set_wait(state, "BLOCKED", now=now, observation=observation, next_step=block.recommendation)
+    if recheck:
+        # The reason is a fact that can change: ``resume`` looks again.
+        state["counters"]["recheck"] = 1
+    else:
+        state["counters"].pop("recheck", None)
+    return {"event": "blocked", "code": code, "observation": observation}
+
+
+def settle(state: dict[str, Any], now: str) -> None:
+    """Make the recorded wait state say what the run is waiting for."""
+    if state["prep"] == "EXEC" and state["plan"] is not None and next_phase(state) is None:
+        state["prep"] = "DONE"
+        state["execution"]["current"] = None
+    wait = state["wait"]
+    if state["pause_requested"]:
+        # A pause hides an ordinary wait and keeps a stop that needs the owner.
+        if wait is None or wait["state"] not in ("PAUSED", "BLOCKED", "DONE"):
+            set_wait(
+                state,
+                "PAUSED",
+                now=now,
+                observation="a pause was requested",
+                next_step=f"the run is paused; continue with {render.RESUME_COMMAND}",
+            )
+        return
+    pending = next_action(state)
+    if pending.name == "ESCALATE":
+        if wait is None or wait["state"] != "BLOCKED":
+            block = block_for(pending.reason)
+            set_wait(state, "BLOCKED", now=now, observation=pending.reason, next_step=block.recommendation)
+    elif pending.name == "NONE":
+        ordered = state["prep"] != "ORDER"
+        set_wait(
+            state,
+            "DONE",
+            now=now,
+            observation=pending.reason,
+            next_step="nothing: the run is finished" if ordered else "the owner orders the execution",
+        )
+    elif pending.name == "ASK_OWNER":
+        waiting = open_questions(state)
+        product = any(item["kind"] == "product" for item in waiting)
+        set_wait(
+            state,
+            "NEEDS_OWNER" if product else "WAIT_PERMISSION",
+            now=now,
+            observation=pending.reason,
+            next_step="the owner answers the open questions",
+        )
+    else:
+        state["wait"] = None
+
+
+class Engine:
+    """One project directory and the run stored in it."""
+
+    def __init__(
+        self,
+        project: os.PathLike[str] | str,
+        *,
+        store: LocalStore | None = None,
+        github: Any = None,
+        runner: proc.Runner = proc.run,
+        clock: Clock = utc_now,
+        plugin_root: os.PathLike[str] | str | None = None,
+        ids: Callable[[], str] | None = None,
+    ) -> None:
+        self.project = Path(os.path.abspath(str(project)))
+        self.root = self.project / workspace.RUN_DIRECTORY
+        self.store = store if store is not None else LocalStore(self.root, clock)
+        self._github = github
+        self.runner = runner
+        self.clock = clock
+        self.plugin_root = Path(plugin_root) if plugin_root is not None else paths.plugin_root()
+        self._ids = ids if ids is not None else (lambda: secrets.token_hex(8))
+
+    #: The pure rule of the engine, also reachable from an instance.
+    next_action = staticmethod(next_action)
+
+    @property
+    def github(self) -> Any:
+        """Pull requests of the run: the simulator unless another one was given."""
+        if self._github is None:
+            self._github = SimGitHub(self.root / "sim" / "pulls.json", self.project, self.runner)
+        return self._github
+
+    # -- public calls ---------------------------------------------------------
+
+    def start(
+        self,
+        request: Any,
+        *,
+        local_remote_push: bool = False,
+        allow_self: bool = False,
+    ) -> Result:
+        """Start a run, or show the next step of the one that is active.
+
+        Everything that can refuse the request is checked before the first
+        file is written. ``local_remote_push`` lets a simulation push its
+        phase branches to an ``origin`` that is a directory on this machine.
+        """
+        wanted = validate_request(request)
+        git = Git(str(self.project), runner=self.runner)
+        self._require_project(git, allow_self)
+
+        active = self.store.active_project()
+        if active is not None:
+            state = self.store.load(active)
+            if wanted["target"] is not None and wanted["target"] != state["repo"]["target"]:
+                raise StateError(
+                    f"the run {active!r} for target branch {state['repo']['target']!r} is active in this "
+                    "project; one run at a time is supported, so no second run was started"
+                )
+            return self._step({"resumed_existing": True})
+
+        plan_text: str | None = None
+        source: dict[str, Any] | None = None
+        if wanted["plan_file"] is not None:
+            plan_text, source = intake.load_plan_file(self.project, wanted["plan_file"], runner=self.runner)
+        target = self._target(git, wanted["target"])
+        host, slug, backend, push = self._backend(git, wanted["simulate"], local_remote_push)
+        detection = intake.detect(plan_text, from_plan_flag=True) if plan_text is not None else intake.detect(
+            wanted["text"]
+        )
+        now = self.clock()
+        project_id = wanted["project"] or make_project_id(wanted["text"], now)
+        if self.store.exists(project_id) or project_id in self.store.read_index()["archived"]:
+            raise StateError(f"the project identifier {project_id!r} was used before; choose another one")
+        state = new_state(
+            project_id=project_id,
+            request_text=wanted["text"],
+            mode=detection.mode,
+            detection=detection.to_dict(),
+            target=target,
+            now=now,
+            host=host,
+            slug=slug,
+            backend=backend,
+            push=push,
+            plan_source=source,
+            plan_only=wanted["plan_only"],
+            language=wanted["language"],
+        )
+        for item in wanted["grants"]:
+            # A decision given with the request is stored like an answer:
+            # for this run only, with the owner's words.
+            state["grants"].append(
+                {
+                    "kind": item["kind"],
+                    "decision": item["decision"],
+                    "scope": {"project_id": project_id, "repo": slug, "branch": target},
+                    "question_id": None,
+                    "quote": redact(item["quote"].strip()),
+                    "at": now,
+                    "expires_at": None,
+                }
+            )
+        settle(state, now)
+
+        workspace.ensure_excluded(self.project, runner=self.runner)
+        event = {
+            "event": "run_started",
+            "mode": detection.mode,
+            "backend": backend,
+            "push": push,
+            "target": target,
+            "plan_only": wanted["plan_only"],
+            "grants": [f"{item['kind']}={item['decision']}" for item in wanted["grants"]],
+        }
+        self.store.create(state, events=[event])
+        if plan_text is not None:
+            write_text_atomic(self.store.project_dir(project_id) / SOURCE_PLAN_NAME, plan_text)
+        return self._step({})
+
+    def step(self) -> Result:
+        """Perform the module's own actions and return the first one for somebody else."""
+        return self._step({})
+
+    def submit(self, action_name: Any, expected_revision: Any, payload: Any) -> Result:
+        """Hand in the result of the pending action.
+
+        The result must name the pending action and the revision it was
+        issued for. Anything else is refused before a single byte changes.
+        """
+        if not isinstance(action_name, str):
+            raise ValidationError("the action name is not a text")
+        actions.spec_for(action_name)
+        if isinstance(expected_revision, bool) or not isinstance(expected_revision, int) or expected_revision < 0:
+            raise ValidationError("the revision is a whole number from 0")
+        state = self.store.load(self._active())
+        accepted = {state["revision"]}
+        counters = state["counters"]
+        if state["pause_requested"] and counters.get("paused_from") == state["revision"] - 1:
+            # The pause itself moved the revision. An action that was issued
+            # just before it is still the one this result answers.
+            accepted.add(state["revision"] - 1)
+        if expected_revision not in accepted:
+            raise StaleRevision(
+                f"the result was made for revision {expected_revision}, but the run is at revision "
+                f"{state['revision']}; ask for the next step and answer that one",
+                detail={"expected": expected_revision, "stored": state["revision"]},
+            )
+        pending = next_action(state, ignore_pause=True)
+        if action_name != pending.name:
+            raise ActionMismatch(
+                f"the run waits for {pending.name}, not for {action_name}; nothing was recorded",
+                detail={"pending": pending.name, "submitted": action_name},
+            )
+        handler = self._handlers().get(action_name)
+        if handler is None:
+            raise ActionMismatch(f"nothing can be submitted for {action_name} in this version")
+        if isinstance(payload, str):
+            obj, notes = agentio.parse_result(payload)
+        elif isinstance(payload, dict):
+            obj, notes = copy.deepcopy(payload), []
+        else:
+            raise ValidationError("the result is not a JSON object", problems=["expected the text of a JSON object"])
+
+        new = copy.deepcopy(state)
+        now = self.clock()
+        events = handler(new, pending, obj, now)
+        if notes:
+            events.append({"event": "result_repaired", "action": action_name, "notes": notes})
+        settle(new, now)
+        self.store.save(new, expected_revision=state["revision"], events=events)
+        self._ensure_records(new)
+        return self._step({})
+
+    def status(self) -> Result:
+        """Where the run stands. Reads only: no file or directory is created."""
+        active = self.store.read_index()["active"]
+        if active is None:
+            action = actions.make_action("NONE", NO_RUN_REASON, phase_id=None, expected_revision=0)
+            text = "There is no Gvidanto run in this project. Start one with /gvidanto:start\n"
+            return Result(action, actions.ACTOR_NONE, None, guide.for_status(), text, dict(_EMPTY_SUMMARY))
+        state = self.store.read_only_load(active)
+        pending = next_action(state)
+        inputs: dict[str, Any] = {"read_only": True}
+        if pending.name == "ASK_OWNER":
+            inputs.update(self._question_inputs(state))
+        action = actions.make_action(
+            pending.name, pending.reason, phase_id=pending.phase_id, expected_revision=state["revision"], inputs=inputs
+        )
+        return Result(
+            action,
+            actions.actor_of(action),
+            actions.role_of(action),
+            guide.for_status(),
+            render.status_text(state),
+            _summary(state),
+        )
+
+    def pause(self) -> Result:
+        """Store a pause request. Nothing is closed, deleted or undone."""
+        state = self.store.load(self._active())
+        if not state["pause_requested"]:
+            new = copy.deepcopy(state)
+            new["pause_requested"] = True
+            new["counters"]["paused_from"] = state["revision"]
+            settle(new, self.clock())
+            self.store.save(new, expected_revision=state["revision"], events=[{"event": "pause_requested"}])
+        return self._step({})
+
+    def resume(self) -> Result:
+        """Continue the run. Resuming carries no answer and grants nothing."""
+        state = self.store.load(self._active())
+        new = copy.deepcopy(state)
+        now = self.clock()
+        events: list[dict[str, Any]] = []
+        if new["pause_requested"]:
+            new["pause_requested"] = False
+            events.append({"event": "resumed"})
+        new["counters"].pop("paused_from", None)
+        wait = new["wait"]
+        if wait is not None and wait["state"] == "PAUSED":
+            new["wait"] = None
+        elif wait is not None and wait["state"] == "BLOCKED" and new["counters"].get("recheck"):
+            new["wait"] = None
+            new["counters"].pop("recheck", None)
+            events.append({"event": "block_rechecked", "observation": wait["observation"]})
+        missing = self._missing_work(new)
+        if missing and not (new["wait"] is not None and new["wait"]["state"] == "BLOCKED"):
+            events.append(_block(new, "missing_work", now=now, detail="; ".join(missing), recheck=True))
+        settle(new, now)
+        if new != state:
+            self.store.save(new, expected_revision=state["revision"], events=events)
+        return self._step({})
+
+    def order_execute(self, payload: Any) -> Result:
+        """The owner's explicit order to execute a plan that was only requested."""
+        if isinstance(payload, str):
+            payload, _ = agentio.parse_result(payload)
+        if not isinstance(payload, dict) or set(payload) != {"quote"} or not _is_text(payload["quote"]):
+            raise ValidationError(
+                "the order is not valid; nothing was recorded",
+                problems=["order: expected exactly quote, with the owner's own words"],
+            )
+        state = self.store.load(self._active())
+        if state["prep"] != "ORDER":
+            raise StateError("no plan of this run waits for an order to execute; nothing was recorded")
+        new = copy.deepcopy(state)
+        now = self.clock()
+        self._to_execution(new)
+        settle(new, now)
+        event = {"event": "execution_ordered", "quote": redact(payload["quote"].strip())}
+        self.store.save(new, expected_revision=state["revision"], events=[event])
+        return self._step({})
+
+    def archive(self) -> str:
+        """Close the active run, so that a new one can be started; returns its id."""
+        active = self._active()
+        self.store.append_event(active, {"event": "archived"})
+        self.store.archive(active)
+        return active
+
+    # -- the loop ---------------------------------------------------------------
+
+    def _active(self) -> str:
+        active = self.store.active_project()
+        if active is None:
+            raise NoActiveRun(f"{NO_RUN_REASON}; start one with /gvidanto:start")
+        return active
+
+    def _step(self, extra: dict[str, Any]) -> Result:
+        active = self._active()
+        for _ in range(64):
+            state = self.store.load(active)
+            pending = next_action(state)
+            if actions.spec_for(pending.name).actor == actions.ACTOR_MODULE:
+                # The state was read just now, so a pause that arrived in the
+                # meantime is seen before the action, not after it.
+                self._perform(state, pending)
+                continue
+            settled = copy.deepcopy(state)
+            settle(settled, self.clock())
+            if settled != state:
+                self.store.save(settled, expected_revision=state["revision"])
+                continue
+            return self._issue(state, pending, extra)
+        raise StateError("the run does not reach an action for anybody; the stored state needs a look")
+
+    def _perform(self, state: dict[str, Any], pending: Pending) -> None:
+        performers = {
+            "PREPARE_PHASE": self._prepare_phase,
+            "VERIFY": self._verify,
+            "OPEN_PR": self._open_pr,
+        }
+        performer = performers.get(pending.name)
+        if performer is None:
+            raise StateError(f"the module action {pending.name} is not part of this version")
+        new = copy.deepcopy(state)
+        now = self.clock()
+        events = performer(new, pending, now)
+        settle(new, now)
+        self.store.save(new, expected_revision=state["revision"], events=events)
+
+    def _handlers(self) -> dict[str, Callable[[dict[str, Any], Pending, dict[str, Any], str], list[dict[str, Any]]]]:
+        return {
+            "SURVEY": self._on_survey,
+            "ASK_OWNER": self._on_answers,
+            "PLAN": self._on_plan,
+            "SHOW_PLAN": self._on_show,
+            "IMPLEMENT": self._on_implement,
+            "REVIEW": self._on_review,
+        }
+
+    # -- start: facts about the project -----------------------------------------
+
+    def _require_project(self, git: Git, allow_self: bool) -> None:
+        if not self.project.is_dir():
+            raise ProjectError(f"the project directory does not exist: {self.project}")
+        top = git.toplevel()
+        if top is None:
+            raise ProjectError(f"{self.project} is not a Git work tree; Gvidanto works in a Git repository")
+        if not paths.same_path(top, self.project):
+            raise ProjectError(f"{self.project} is not the top directory of its Git work tree; pass {top}")
+        if paths.is_inside(self.project, self.plugin_root) and not allow_self:
+            raise ProjectError(
+                "the project is the plugin's own directory; pass --allow-self only when Gvidanto itself is "
+                "the project to work on"
+            )
+
+    def _target(self, git: Git, given: str | None) -> str:
+        target = given
+        if target is None:
+            done = git.read_raw(["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"])
+            name = done.stdout.strip()
+            if done.ok and name.startswith("origin/"):
+                target = name[len("origin/"):]
+        if target is None:
+            target = git.current_branch()
+        if target is None or not is_branch_name(target):
+            raise ProjectError("the target branch is not known; name it with --target")
+        for ref in (f"refs/remotes/origin/{target}", f"refs/heads/{target}"):
+            found = git.read_raw(["rev-parse", "--verify", "--quiet", ref + "^{commit}"])
+            if found.ok and found.stdout.strip():
+                return target
+        raise ProjectError(f"the target branch {target!r} has no commit in this repository")
+
+    def _backend(self, git: Git, simulate: bool, local_remote_push: bool) -> tuple[str | None, str | None, str, bool]:
+        """Host, repository, backend and whether phase branches are pushed."""
+        url = git.remote_url("origin")
+        host = slug = None
+        if url is not None:
+            try:
+                ref = ghapi.RepoRef.from_remote(url)
+            except UsageError:
+                pass
+            else:
+                host, slug = ref.host, ref.slug
+        if local_remote_push:
+            local = (
+                simulate
+                and url is not None
+                and "://" not in url
+                and not ghapi.is_scp_like(url)
+                and not _TRANSPORT_HELPER.match(url)
+                and (self.project / url).is_dir()
+            )
+            if not local:
+                raise ProjectError(
+                    "pushing in a simulation needs --simulate and an origin that is a directory on this machine"
+                )
+            return host, slug, "sim", True
+        if simulate:
+            return host, slug, "sim", False
+        if slug is not None:
+            return host, slug, "rest", True
+        return host, slug, "none", False
+
+    # -- preparation: survey, answers, plan --------------------------------------
+
+    def _permission_questions(
+        self, state: dict[str, Any], kinds: list[str], checks: Any, *, ordered: bool
+    ) -> list[dict[str, Any]]:
+        wanted = set(kinds)
+        if state["repo"]["push"]:
+            wanted.update(MODULE_KINDS)
+        else:
+            wanted.difference_update(REMOTE_KINDS)
+        return survey.permission_questions(
+            state, [kind for kind in PERMISSION_KINDS if kind in wanted], checks, execution_ordered=ordered
+        )
+
+    def _to_execution(self, state: dict[str, Any]) -> None:
+        """Leave preparation: ask every undecided right of the whole plan first."""
+        questions = self._permission_questions(
+            state, planning.undecided_permissions(state), planning.check_argvs(state["plan"]), ordered=True
+        )
+        if questions:
+            state["questions"].extend(questions)
+            state["prep"] = "ASK"
+        else:
+            state["prep"] = "EXEC"
+
+    def _on_survey(self, state: dict[str, Any], pending: Pending, obj: dict[str, Any], now: str) -> list[dict[str, Any]]:
+        result = survey.validate_survey(
+            obj, mode=state["mode"], existing_ids=[item["id"] for item in state["questions"]]
+        )
+        state["counters"]["survey_rounds"] += 1
+        number = state["counters"]["survey_rounds"]
+        state["survey"] = {
+            "understanding": result["understanding"],
+            "facts": _clean(result["facts"]),
+            "risks": _clean(result["risks"]),
+            "rounds": number,
+            "permissions_needed": result["permissions_needed"],
+            "proposed_checks": result["proposed_checks"],
+        }
+        state["questions"].extend(_clean(survey.new_questions(result["questions"], round=number)))
+        kinds = list(result["permissions_needed"])
+        if result["proposed_checks"]:
+            kinds.append("run_checks")
+        state["questions"].extend(self._permission_questions(state, kinds, result["proposed_checks"], ordered=False))
+        state["prep"] = "ASK" if open_questions(state) else "PLAN"
+        asked = [item["id"] for item in open_questions(state)]
+        return [{"event": "survey_recorded", "round": number, "questions": asked}]
+
+    def _on_answers(self, state: dict[str, Any], pending: Pending, obj: dict[str, Any], now: str) -> list[dict[str, Any]]:
+        before = {item["id"] for item in open_questions(state)}
+        # The commands a granted run_checks agrees to are the ones its
+        # question listed: what the owner saw, and nothing else.
+        grants = survey.apply_answers(state, obj, now=now)
+        still = [item["id"] for item in open_questions(state)]
+        if still:
+            state["prep"] = "ASK"
+        elif state["plan"] is None:
+            state["prep"] = "PLAN"
+        else:
+            self._to_execution(state)
+        return [
+            {
+                "event": "answers_recorded",
+                "answered": sorted(before - set(still)),
+                "open": still,
+                "grants": [f"{item['kind']}={item['decision']}" for item in grants],
+            }
+        ]
+
+    def _on_plan(self, state: dict[str, Any], pending: Pending, obj: dict[str, Any], now: str) -> list[dict[str, Any]]:
+        if open_questions(state) or (state["mode"] == "GOAL" and state["survey"] is None):
+            raise ActionMismatch("a plan is not accepted before the survey and the owner's answers")
+        result, questions = planning.validate_plan(obj, state=state)
+        if result is None:
+            if planning.rounds_exhausted(state):
+                return [_block(state, "not_converged", now=now)]
+            state["counters"]["survey_rounds"] += 1
+            number = state["counters"]["survey_rounds"]
+            state["questions"].extend(_clean(survey.new_questions(questions, round=number)))
+            state["prep"] = "ASK"
+            return [{"event": "questions_asked", "round": number, "questions": [item["id"] for item in questions]}]
+        state["plan"] = _clean(result)
+        state["plan_version"] += 1
+        state["prep"] = "SHOW"
+        return [
+            {
+                "event": "plan_recorded",
+                "version": state["plan_version"],
+                "phases": [phase["id"] for phase in result["phases"]],
+            }
+        ]
+
+    def _on_show(self, state: dict[str, Any], pending: Pending, obj: dict[str, Any], now: str) -> list[dict[str, Any]]:
+        if obj != {}:
+            raise ValidationError(
+                "showing the plan is confirmed with an empty object", problems=["result: expected {}"]
+            )
+        if state["request"]["plan_only"]:
+            # Only a plan was asked for: nothing is implemented without an order.
+            state["prep"] = "ORDER"
+        else:
+            self._to_execution(state)
+        return [{"event": "plan_shown", "version": state["plan_version"], "next": state["prep"]}]
+
+    # -- execution: module actions ------------------------------------------------
+
+    def _worktree(self, record: dict[str, Any]) -> Path:
+        return self.project / record["worktree"]
+
+    def _rights_problem(self, state: dict[str, Any], now: str) -> tuple[str, str] | None:
+        """Why no phase may start, as a block code and a detail; ``None`` when it may."""
+        if state["repo"]["backend"] != "sim":
+            return "no_adapter", ""
+        undecided = set(planning.undecided_permissions(state))
+        if state["repo"]["push"]:
+            undecided.update(kind for kind in MODULE_KINDS if grant_for(state, kind) is None)
+        else:
+            undecided.difference_update(REMOTE_KINDS)
+        if undecided:
+            return "right_undecided", ", ".join(kind for kind in PERMISSION_KINDS if kind in undecided)
+        if state["repo"]["push"]:
+            refused = [kind for kind in MODULE_KINDS if not is_granted(state, kind, now=now)]
+            if refused:
+                return "right_refused", ", ".join(refused)
+        return None
+
+    def _prepare_phase(self, state: dict[str, Any], pending: Pending, now: str) -> list[dict[str, Any]]:
+        phase_id = str(pending.phase_id)
+        problem = self._rights_problem(state, now)
+        if problem is not None:
+            return [_block(state, problem[0], now=now, detail=problem[1])]
+        phase = phase_plan(state, phase_id)
+        records = state["execution"]["phases"]
+        waiting = [other for other in phase["depends_on"] if records.get(other, {}).get("stage") != "DONE"]
+        if waiting:
+            return [_block(state, "dependency", now=now, detail=f"{phase_id} needs {', '.join(waiting)}")]
+        work = workspace.prepare_phase(
+            self.project,
+            project_id=state["project_id"],
+            phase_id=phase_id,
+            target=state["repo"]["target"],
+            fetch=state["repo"]["push"],
+            runner=self.runner,
+        )
+        record = phase_exec(state, phase_id)
+        record["branch"] = work.branch
+        record["worktree"] = work.worktree.relative_to(self.project).as_posix()
+        record["base_sha"] = work.base_sha
+        record["stage"] = "IMPLEMENT"
+        state["execution"]["current"] = phase_id
+        return [
+            {
+                "event": "phase_prepared",
+                "phase": phase_id,
+                "branch": work.branch,
+                "base_sha": work.base_sha,
+                "created": work.created,
+            }
+        ]
+
+    def _verify(self, state: dict[str, Any], pending: Pending, now: str) -> list[dict[str, Any]]:
+        phase_id = str(pending.phase_id)
+        record = state["execution"]["phases"][phase_id]
+        head = record["head_sha"]
+        planned = phase_plan(state, phase_id)["checks"]
+        agreed = [check for check in planned if check["argv"] in state["agreed_checks"]]
+        verification = verify.run_checks(
+            self.project,
+            head,
+            agreed,
+            agreed=state["agreed_checks"],
+            workdir=self.store.run_dir(state["project_id"]) / "verify",
+            runner=self.runner,
+            clock=self.clock,
+        )
+        full = verification.to_dict()
+        full["phase_id"] = phase_id
+        full["not_agreed"] = [check["id"] for check in planned if check not in agreed]
+        path = self.store.write_verification(state["project_id"], phase_id, head, full)
+        record["verifications"].append(
+            {
+                "status": verification.status,
+                "sha": head,
+                "reason": verification.reason,
+                "at": now,
+                "file": path.relative_to(self.store.project_dir(state["project_id"])).as_posix(),
+                "not_agreed": full["not_agreed"],
+                "checks": [
+                    {key: check[key] for key in ("id", "title", "argv", "cwd", "exit_code", "timed_out", "counts")}
+                    for check in verification.checks
+                ],
+            }
+        )
+        events = [{"event": "verified", "phase": phase_id, "sha": head, "status": verification.status}]
+        if verification.status == verify.STATUS_FAIL:
+            failures = [
+                {key: check[key] for key in ("id", "title", "argv", "exit_code", "timed_out", "error", "excerpt")}
+                for check in verification.checks
+                if check["exit_code"] != 0
+            ]
+            record["pending_fix"] = {"source": "verify", "sha": head, "failures": failures}
+            record["fix_rounds"] += 1
+            record["stage"] = "FIX"
+            if record["fix_rounds"] > MAX_FIX_ROUNDS:
+                events.append(_block(state, "loop", now=now, detail=f"{record['fix_rounds']} fix rounds in {phase_id}"))
+        else:
+            # ABSENT is not a pass: it is recorded as what it is, and the
+            # review sees that no check ran.
+            record["stage"] = "PR"
+        return events
+
+    def _open_pr(self, state: dict[str, Any], pending: Pending, now: str) -> list[dict[str, Any]]:
+        phase_id = str(pending.phase_id)
+        record = state["execution"]["phases"][phase_id]
+        phase = phase_plan(state, phase_id)
+        branch, target, head = record["branch"], state["repo"]["target"], record["head_sha"]
+        if state["repo"]["push"]:
+            workspace.push_branch(self._worktree(record), branch, runner=self.runner)
+        title = squeeze(f"{phase_id}: {phase['title']}")
+        body = briefs.pr_body(state, phase_id)
+        # Look before creating: after an interruption the pull request may exist.
+        pull = self.github.find_pull(branch, target)
+        if record["pr"] is not None and (pull is None or pull.number != record["pr"]):
+            # The phase has its pull request. Another one, or none, is not
+            # written to and not replaced by a second one.
+            found = "no pull request" if pull is None else f"#{pull.number}"
+            detail = f"phase {phase_id} has pull request #{record['pr']}, but {found} is open for {branch}"
+            return [_block(state, "pr_head", now=now, detail=detail, recheck=True)]
+        created = pull is None
+        if pull is None:
+            pull = self.github.create_pull(branch, target, title, body)
+        else:
+            pull = self.github.update_pull(pull.number, title=title, body=body)
+        if pull.head_sha != head or pull.state != "open" or pull.merged:
+            detail = f"pull request #{pull.number} is {pull.state} at {_short(pull.head_sha)}, verified {_short(head)}"
+            return [_block(state, "pr_head", now=now, detail=detail, recheck=True)]
+        record["pr"] = pull.number
+        record["round"] += 1
+        record["review_run"] = self._ids()
+        record["stage"] = "REVIEW"
+        self._ensure_snapshot(state, phase_id)
+        return [
+            {
+                "event": "pr_opened" if created else "pr_updated",
+                "phase": phase_id,
+                "pr": pull.number,
+                "head_sha": head,
+                "round": record["round"],
+                "review_run": record["review_run"],
+                "pushed": state["repo"]["push"],
+            }
+        ]
+
+    # -- execution: results of the agents -------------------------------------------
+
+    def _on_implement(self, state: dict[str, Any], pending: Pending, obj: dict[str, Any], now: str) -> list[dict[str, Any]]:
+        phase_id = str(pending.phase_id)
+        record = state["execution"]["phases"][phase_id]
+        phase = phase_plan(state, phase_id)
+        fix = record["pending_fix"] or {}
+        kind = "fix" if record["stage"] == "FIX" else "implement"
+        reviewed = record["open_findings"] if fix.get("source") == "review" else []
+        result = _clean(
+            validate_implementation(
+                obj, criteria_ids=[item["id"] for item in phase["criteria"]], findings=reviewed
+            )
+        )
+        disputed = [answer["id"] for answer in result["findings"] if answer["resolution"] == "disputed"]
+        if disputed:
+            # Nothing is committed: a dispute is settled first, with evidence.
+            return [_block(state, "dispute", now=now, detail=f"{phase_id}: {', '.join(disputed)}")]
+
+        worktree = self._worktree(record)
+        git = Git(str(worktree), runner=self.runner)
+        if git.current_branch() != record["branch"]:
+            raise StateError(f"the work tree of phase {phase_id} is not on its branch {record['branch']}")
+        recorded = record["head_sha"] or record["base_sha"]
+        before = workspace.head_sha(worktree, runner=self.runner)
+        if not git.read_raw(["merge-base", "--is-ancestor", recorded, before]).ok:
+            raise StateError(f"the branch of phase {phase_id} no longer contains the recorded commit {_short(recorded)}")
+        touched = git.dirty_paths()
+        if before != recorded:
+            touched += workspace.changed_paths(self.project, recorded, before, runner=self.runner)
+        if not touched:
+            raise ValidationError(
+                "the Implementer changed nothing", problems=["the work tree has no change to commit"]
+            )
+        problems = []
+        for answer in result["findings"]:
+            test = answer["regression_test"]
+            if test is not None and not (_under(test, touched) and (worktree / test).is_file()):
+                problems.append(f"{answer['id']}: the regression test {test} is not a file this change touches")
+        if problems:
+            raise ValidationError("the result of the Implementer is not valid", problems=problems)
+
+        if kind == "implement":
+            message = squeeze(f"{phase_id}: {phase['title']}")
+        elif fix.get("source") == "review":
+            named = ", ".join(answer["id"] for answer in result["findings"])
+            message = f"{phase_id}: fix the findings of review round {record['round']} ({named})"
+        else:
+            message = f"{phase_id}: fix the failed checks"
+        # ``None`` when the work tree is clean: the change was committed
+        # before an interruption and is adopted instead of repeated.
+        head = workspace.commit_all(worktree, _CONTROL.sub(" ", message), runner=self.runner) or before
+        if head == recorded:
+            raise ValidationError(
+                "the Implementer changed nothing", problems=["the work tree has no change to commit"]
+            )
+        record["head_sha"] = head
+        record["commits"].append(
+            {
+                "sha": head,
+                "kind": kind,
+                "at": now,
+                "summary": result["summary"],
+                "criteria": result["criteria"],
+                "fixes": result["findings"],
+                "proposed_checks": result["proposed_checks"],
+                "adopted": head == before,
+            }
+        )
+        record["pending_fix"] = None
+        record["stage"] = "VERIFY"
+        return [{"event": "implemented", "phase": phase_id, "kind": kind, "sha": head, "adopted": head == before}]
+
+    def _on_review(self, state: dict[str, Any], pending: Pending, obj: dict[str, Any], now: str) -> list[dict[str, Any]]:
+        phase_id = str(pending.phase_id)
+        record = state["execution"]["phases"][phase_id]
+        phase = phase_plan(state, phase_id)
+        report = review.validate_report(
+            obj,
+            phase_id=phase_id,
+            pr=record["pr"],
+            base_sha=record["base_sha"],
+            head_sha=record["head_sha"],
+            round=record["round"],
+            criteria=phase["criteria"],
+        )
+        # The report is about one commit. It counts only while the pull
+        # request still points at that commit.
+        pull = self.github.get_pull(record["pr"])
+        if pull.head_sha != record["head_sha"] or pull.state != "open" or pull.merged:
+            raise StateError(
+                f"pull request #{record['pr']} is {pull.state} at {_short(pull.head_sha)}, but the report "
+                f"reviews {_short(record['head_sha'])}: a report for an old head is not accepted"
+            )
+        entry = _clean(report)
+        entry["review_run"] = record["review_run"]
+        entry["at"] = now
+        record["reviews"].append(entry)
+        verdict = report["verdict"]
+        events = [
+            {
+                "event": "review_recorded",
+                "phase": phase_id,
+                "pr": record["pr"],
+                "head_sha": record["head_sha"],
+                "round": record["round"],
+                "review_run": record["review_run"],
+                "verdict": verdict,
+            }
+        ]
+        if verdict == "PASS":
+            record["open_findings"] = []
+            record["stage"] = "MERGE_CHECK"
+        elif verdict == "CHANGES_REQUESTED":
+            record["open_findings"] = entry["findings"]
+            record["pending_fix"] = {
+                "source": "review",
+                "round": record["round"],
+                "findings": [item["id"] for item in entry["findings"]],
+            }
+            record["fix_rounds"] += 1
+            record["stage"] = "FIX"
+            if record["fix_rounds"] > MAX_FIX_ROUNDS:
+                events.append(_block(state, "loop", now=now, detail=f"{record['fix_rounds']} fix rounds in {phase_id}"))
+        else:
+            events.append(_block(state, "review_blocked", now=now, detail="; ".join(entry["unverified"])))
+        return events
+
+    # -- what resume checks -------------------------------------------------------------
+
+    def _missing_work(self, state: dict[str, Any]) -> list[str]:
+        """Recorded branch and work tree of the current phase that are gone."""
+        current = state["execution"]["current"]
+        record = state["execution"]["phases"].get(current) if current is not None else None
+        if record is None or record["branch"] is None or record["stage"] in ("READY", "DONE"):
+            return []
+        missing: list[str] = []
+        git = Git(str(self.project), runner=self.runner)
+        found = git.read_raw(["rev-parse", "--verify", "--quiet", f"refs/heads/{record['branch']}^{{commit}}"])
+        if not (found.ok and found.stdout.strip()):
+            missing.append(f"branch {record['branch']}")
+        if not self._worktree(record).is_dir():
+            missing.append(f"work tree {record['worktree']}")
+        return missing
+
+    # -- files around the state -----------------------------------------------------------
+
+    def _ensure_source_plan(self, state: dict[str, Any]) -> Path | None:
+        """The stored copy of the plan file; restored only from identical bytes."""
+        source = state["request"]["plan_source"]
+        if source is None:
+            return None
+        path = self.store.project_dir(state["project_id"]) / SOURCE_PLAN_NAME
+        if not path.is_file():
+            text, found = intake.load_plan_file(self.project, source["path"], runner=self.runner)
+            if found["sha256"] != source["sha256"]:
+                raise SourceMissing(
+                    f"the stored copy of the plan is missing and {source['path']} changed since the run "
+                    "was started; nothing is assumed about its content"
+                )
+            write_text_atomic(path, text)
+        return path
+
+    def _ensure_records(self, state: dict[str, Any]) -> None:
+        """Review reports as files. The state holds them; a missing file is written again."""
+        project_id = state["project_id"]
+        directory = self.store.project_dir(project_id)
+        for phase_id, record in state["execution"]["phases"].items():
+            for entry in record["reviews"]:
+                path = directory / "reviews" / phase_id / entry["head_sha"] / f"{entry['round']}.json"
+                if not path.is_file():
+                    report = {key: entry[key] for key in sorted(review.REPORT_KEYS)}
+                    self.store.write_review(project_id, phase_id, entry["head_sha"], entry["round"], report)
+
+    def _snapshot_dir(self, state: dict[str, Any], phase_id: str) -> Path:
+        record = state["execution"]["phases"][phase_id]
+        run = self.store.run_dir(state["project_id"])
+        return run / "review" / phase_id / record["head_sha"][:12] / f"r{record['round']}"
+
+    def _ensure_snapshot(self, state: dict[str, Any], phase_id: str) -> Path:
+        """What the Reviewer reads: the files at the head, the diff and the check results."""
+        record = state["execution"]["phases"][phase_id]
+        final = self._snapshot_dir(state, phase_id)
+        marker = {
+            "phase_id": phase_id,
+            "round": record["round"],
+            "base_sha": record["base_sha"],
+            "head_sha": record["head_sha"],
+        }
+        try:
+            if read_json(final / "snapshot.json") == marker:
+                return final
+        except (OSError, ValueError):
+            pass
+        run = self.store.run_dir(state["project_id"])
+        run.mkdir(parents=True, exist_ok=True)
+        # Built next to its place and moved there when complete, so that a
+        # half-made snapshot is never taken for a whole one.
+        temporary = Path(tempfile.mkdtemp(prefix="snapshot-", dir=run))
+        try:
+            workspace.clean_checkout(
+                self.project, record["head_sha"], temporary / "tree", keep_git=False, runner=self.runner
+            )
+            diff = workspace.diff_text(self.project, record["base_sha"], record["head_sha"], runner=self.runner)
+            write_text_atomic(temporary / "diff.patch", diff)
+            write_text_atomic(temporary / "checks.json", dump_json(self._check_results(state, phase_id)))
+            write_text_atomic(temporary / "snapshot.json", dump_json(marker))
+            workspace.remove_tree(final)
+            final.parent.mkdir(parents=True, exist_ok=True)
+            for attempt in range(20):
+                try:
+                    os.replace(temporary, final)
+                    break
+                except PermissionError:
+                    # A scanner may hold a new file for a moment.
+                    if attempt == 19:
+                        raise
+                    time.sleep(0.25)
+        except BaseException:
+            workspace.remove_tree(temporary)
+            raise
+        return final
+
+    def _check_results(self, state: dict[str, Any], phase_id: str) -> dict[str, Any]:
+        """The recorded verification of the head commit, for the Reviewer."""
+        record = state["execution"]["phases"][phase_id]
+        for item in reversed(record["verifications"]):
+            if item["sha"] != record["head_sha"]:
+                continue
+            try:
+                stored = read_json(self.store.project_dir(state["project_id"]) / item["file"])
+            except (OSError, ValueError):
+                stored = None
+            return stored if isinstance(stored, dict) else dict(item)
+        return {
+            "status": verify.STATUS_ABSENT,
+            "sha": record["head_sha"],
+            "reason": "no verification is recorded for this commit",
+            "checks": [],
+        }
+
+    # -- issuing an action -------------------------------------------------------------------
+
+    def _relative(self, path: Path) -> str:
+        return path.relative_to(self.project).as_posix()
+
+    def _submit_args(self, name: str, revision: int, result: Path | None) -> list[str]:
+        args = ["submit", "--action", name, "--revision", str(revision)]
+        args += ["--result-file", self._relative(result)] if result is not None else ["--empty"]
+        args.append("--json")
+        return self._safe(args)
+
+    @staticmethod
+    def _safe(args: list[str]) -> list[str]:
+        for arg in args:
+            if not _SAFE_ARGUMENT.match(arg):
+                raise StateError("an argument for the Manager would contain an unexpected character; nothing is issued")
+        return args
+
+    def _question_inputs(self, state: dict[str, Any]) -> dict[str, Any]:
+        keys = ("id", "kind", "permission", "text", "options", "recommended", "material", "reason")
+        return {
+            "understanding": (state["survey"] or {}).get("understanding"),
+            "questions": [{key: copy.deepcopy(item[key]) for key in keys} for item in open_questions(state)],
+        }
+
+    def _agent_inputs(self, role: str, brief: Path, result: Path) -> dict[str, Any]:
+        return {
+            "agent": AGENT_PREFIX + role,
+            "agent_fallback": AGENT_FALLBACK_PREFIX + role,
+            "brief_file": str(brief),
+            "result_file": str(result),
+            "prompt": briefs.prompt(str(brief)),
+            "fresh_context": True,
+        }
+
+    def _issue(self, state: dict[str, Any], pending: Pending, extra: dict[str, Any]) -> Result:
+        """The action as the Manager gets it. Writes a file only when it is missing or differs."""
+        name, revision = pending.name, state["revision"]
+        project_id = state["project_id"]
+        run = self.store.run_dir(project_id)
+        counters = state["counters"]
+        inputs: dict[str, Any] = {}
+        brief_text: str | None = None
+        stem: str | None = None
+
+        if name == "SURVEY":
+            stem = f"survey-r{counters['survey_rounds'] + 1}"
+            brief_text = briefs.survey(state, {"project": str(self.project)})
+        elif name == "PLAN":
+            stem = f"plan-v{state['plan_version'] + 1}-r{counters['survey_rounds']}"
+            source = self._ensure_source_plan(state)
+            brief_text = briefs.plan(
+                state, {"project": str(self.project), "source_plan": str(source) if source is not None else None}
+            )
+            inputs["stages"] = copy.deepcopy(state["detection"].get("stages", [])) if state["mode"] == "PLAN" else []
+            inputs["answers"] = [
+                {"id": item["id"], "question": item["text"], **item["answer"]}
+                for item in state["questions"]
+                if item["kind"] == "product" and item["status"] == "resolved"
+            ]
+        elif name == "ASK_OWNER":
+            resolved = sum(1 for item in state["questions"] if item["status"] == "resolved")
+            stem = f"answers-r{counters['survey_rounds']}-{resolved}"
+            inputs.update(self._question_inputs(state))
+            inputs["answer_format"] = copy.deepcopy(briefs.ANSWER_FORMAT)
+            inputs["wait_state"] = state["wait"]["state"] if state["wait"] is not None else None
+        elif name == "SHOW_PLAN":
+            inputs["plan_file"] = str(self.store.project_dir(project_id) / "PLAN.md")
+            inputs["compact"] = render.compact_plan(state)
+            inputs["assumptions"] = list(state["plan"]["assumptions"])
+            inputs["next"] = (
+                "Only a plan was requested: nothing is implemented until the owner orders the execution."
+                if state["request"]["plan_only"]
+                else "The rights the plan needs are asked next; with every right decided the first phase starts."
+            )
+        elif name == "IMPLEMENT":
+            phase_id = str(pending.phase_id)
+            record = state["execution"]["phases"][phase_id]
+            fix = record["pending_fix"] or {}
+            stem = f"{phase_id}-implement-{len(record['commits'])}"
+            worktree = self._worktree(record)
+            brief_text = briefs.implement(state, phase_id, {"worktree": str(worktree)})
+            inputs["worktree"] = str(worktree)
+            inputs["kind"] = "fix" if record["stage"] == "FIX" else "implement"
+            inputs["findings"] = copy.deepcopy(record["open_findings"]) if fix.get("source") == "review" else []
+            inputs["failures"] = copy.deepcopy(fix.get("failures", [])) if fix.get("source") == "verify" else []
+        elif name == "REVIEW":
+            phase_id = str(pending.phase_id)
+            record = state["execution"]["phases"][phase_id]
+            stem = f"{phase_id}-review-r{record['round']}"
+            snapshot = self._ensure_snapshot(state, phase_id)
+            brief_text = briefs.review(
+                state,
+                phase_id,
+                {
+                    "snapshot_dir": str(snapshot),
+                    "tree": str(snapshot / "tree"),
+                    "diff": str(snapshot / "diff.patch"),
+                    "checks": str(snapshot / "checks.json"),
+                },
+            )
+            inputs["snapshot_dir"] = str(snapshot)
+            for key in ("round", "review_run", "base_sha", "head_sha", "pr"):
+                inputs[key] = record[key]
+        elif name == "ESCALATE":
+            block = block_for(pending.reason)
+            wait = state["wait"] or {}
+            inputs["evidence"] = self._evidence(state)
+            inputs["recommendation"] = wait.get("next_step") or block.recommendation
+            inputs["question"] = block.question
+            inputs["resume_rechecks"] = bool(counters.get("recheck"))
+        elif name == "NONE" and state["prep"] == "ORDER" and not state["pause_requested"]:
+            result = run / "results" / f"{ORDER_RESULT_NAME}.json"
+            inputs["result_file"] = str(result)
+            inputs["order_format"] = {"quote": "the user's own words that order the execution"}
+            inputs["order_args"] = self._safe(
+                ["order", "--execute", "--result-file", self._relative(result), "--json"]
+            )
+
+        role = actions.spec_for(name).role
+        if role is not None and stem is not None and brief_text is not None:
+            brief, result = run / "briefs" / f"{stem}.md", run / "results" / f"{stem}.json"
+            inputs = {**self._agent_inputs(role, brief, result), **inputs}
+            inputs["submit_args"] = self._submit_args(name, revision, result)
+            _write_if_changed(brief, brief_text)
+        elif name == "ASK_OWNER":
+            result = run / "results" / f"{stem}.json"
+            inputs["result_file"] = str(result)
+            inputs["submit_args"] = self._submit_args(name, revision, result)
+        elif name == "SHOW_PLAN":
+            inputs["submit_args"] = self._submit_args(name, revision, None)
+        if "result_file" in inputs:
+            (run / "results").mkdir(parents=True, exist_ok=True)
+        self._ensure_records(state)
+        inputs.update(extra)
+
+        action = actions.make_action(
+            name, pending.reason, phase_id=pending.phase_id, expected_revision=revision, inputs=inputs
+        )
+        return Result(
+            action,
+            actions.actor_of(action),
+            actions.role_of(action),
+            guide.for_action(action),
+            render.status_text(state),
+            _summary(state),
+        )
+
+    def _evidence(self, state: dict[str, Any]) -> list[str]:
+        """Recorded facts behind a stop. Nothing here is a retelling."""
+        lines = [f"run {state['project_id']}, mode {state['mode']}, preparation stage {state['prep']}"]
+        wait = state["wait"]
+        if wait is not None:
+            lines.append(f"waiting since {wait['since']}: {wait['observation']}")
+        current = state["execution"]["current"]
+        record = state["execution"]["phases"].get(current) if current is not None else None
+        if record is None:
+            return lines
+        lines.append(f"phase {current}, stage {record['stage']}, branch {record['branch']}")
+        if record["pr"] is not None:
+            lines.append(f"pull request #{record['pr']}, review round {record['round']}")
+        if record["head_sha"] is not None:
+            lines.append(f"base {record['base_sha']}, head {record['head_sha']}")
+        if record["verifications"]:
+            last = record["verifications"][-1]
+            lines.append(f"last verification: {last['status']} on {last['sha']}")
+        if record["reviews"]:
+            last = record["reviews"][-1]
+            lines.append(f"last review: round {last['round']} on {last['head_sha']}: {last['verdict']}")
+            lines.extend(f"not verified by the Reviewer: {item}" for item in last["unverified"])
+        if record["open_findings"]:
+            names = ", ".join(str(item.get("id")) for item in record["open_findings"])
+            lines.append(f"open findings: {names}")
+        return lines
+
+
+__all__ = [
+    "BLOCKS",
+    "Block",
+    "Engine",
+    "MAX_FIX_ROUNDS",
+    "Pending",
+    "Result",
+    "block_for",
+    "next_action",
+    "settle",
+    "validate_implementation",
+    "validate_request",
+]

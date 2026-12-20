@@ -292,5 +292,131 @@ class RealGuardTest(unittest.TestCase):
         self.assertEqual(Git(str(self.repo)).dirty_paths(), ["renamed file.txt"])
 
 
+class CheckIgnoreRuleTest(unittest.TestCase):
+    """``check-ignore`` asks about exactly one path and answers with its exit code."""
+
+    ACCEPTED = (
+        ["check-ignore", "-q", ".gvidanto/"],
+        ["check-ignore", "--quiet", ".gvidanto/"],
+        ["check-ignore", ".gvidanto/"],
+        ["check-ignore", "-q", "build/output file.txt"],
+        ["check-ignore", "build/output file.txt", "-q"],
+        ["check-ignore", "-q", "--", "notes.txt"],
+        # After ``--`` everything is a path, whatever it looks like.
+        ["check-ignore", "-q", "--", "-odd name.txt"],
+        ["check-ignore", "-q", "--", "--stdin"],
+        ["check-ignore", "--", "-z"],
+    )
+
+    REFUSED = (
+        # no path, or more than one
+        ["check-ignore"],
+        ["check-ignore", "-q"],
+        ["check-ignore", "--quiet"],
+        ["check-ignore", "-q", "--"],
+        ["check-ignore", "a.txt", "b.txt"],
+        ["check-ignore", "-q", "a.txt", "b.txt"],
+        ["check-ignore", "-q", "a.txt", "b.txt", "c.txt"],
+        ["check-ignore", "-q", "--", "a.txt", "b.txt"],
+        ["check-ignore", "a.txt", "-q", "b.txt"],
+        # paths from standard input
+        ["check-ignore", "--stdin"],
+        ["check-ignore", "-q", "--stdin"],
+        ["check-ignore", "--stdin", "a.txt"],
+        ["check-ignore", "a.txt", "--stdin"],
+        ["check-ignore", "--stdin", "-z"],
+        ["check-ignore", "--std", "a.txt"],
+        ["check-ignore", "--stdin=x", "a.txt"],
+        # another output or another source of rules
+        ["check-ignore", "-z", "a.txt"],
+        ["check-ignore", "-q", "-z", "a.txt"],
+        ["check-ignore", "-qz", "a.txt"],
+        ["check-ignore", "-zq", "a.txt"],
+        ["check-ignore", "--no-index", "a.txt"],
+        ["check-ignore", "-q", "--no-index", "a.txt"],
+        ["check-ignore", "--no-ind", "a.txt"],
+        ["check-ignore", "-v", "a.txt"],
+        ["check-ignore", "--verbose", "a.txt"],
+        ["check-ignore", "-n", "a.txt"],
+        ["check-ignore", "-v", "-n", "a.txt"],
+        ["check-ignore", "--non-matching", "a.txt"],
+        ["check-ignore", "--qui", "a.txt"],
+        ["check-ignore", "-h"],
+        ["check-ignore", "--help", "a.txt"],
+        # an option after ``--`` is one more path, not a way around the list
+        ["check-ignore", "-q", "--", "a.txt", "--stdin"],
+        ["check-ignore", "-q", "--", "--stdin", "a.txt"],
+        ["check-ignore", "--", "--stdin", "-z"],
+        ["check-ignore", "a.txt", "--", "--no-index"],
+        ["check-ignore", "--", "-q", "a.txt"],
+        ["check-ignore", "-q", "--end-of-options", "a.txt", "-z"],
+        # options of Git itself in front, and what is no single line of text
+        ["-c", "core.excludesFile=x", "check-ignore", "-q", "a.txt"],
+        ["--git-dir=x", "check-ignore", "-q", "a.txt"],
+        ["check-ignore", "-q", "a.txt\nb.txt"],
+        ["check-ignore", "-q", "a.txt\0"],
+        ["check-ignore", "-q", "\ta.txt"],
+        ["check-ignore", "-q", 5],
+        ["check-ignore", "-q", None],
+    )
+
+    def test_accepted_forms_reach_git_as_they_are(self) -> None:
+        for args in self.ACCEPTED:
+            with self.subTest(args=args):
+                runner = FakeRunner().on(is_git, Reply(1, "", ""))
+                done = Git("some dir", runner=runner).read_raw(args)
+                self.assertEqual(done.returncode, 1)
+                self.assertEqual([git_args(call.argv) for call in runner.calls], [args])
+                self.assertIsNone(check_read_only(args))
+                self.assertTrue(is_read_only(args))
+
+    def test_refused_forms_never_reach_the_runner(self) -> None:
+        runner = FakeRunner()
+        git = Git("some dir", runner=runner)
+        for args in self.REFUSED:
+            with self.subTest(args=args):
+                self.assertIsInstance(check_read_only(args), str)
+                self.assertFalse(is_read_only(args))
+                with self.assertRaises(errors.ReadOnlyViolation):
+                    git.read_raw(args)
+                with self.assertRaises(errors.ReadOnlyViolation):
+                    git.read(args)
+        self.assertEqual(runner.calls, [])
+
+    def test_real_git_answers_for_one_path_with_the_exit_code(self) -> None:
+        import os
+
+        from gvidanto import proc
+
+        tmp = tempfile.TemporaryDirectory(prefix="gvidanto ignore ")
+        self.addCleanup(tmp.cleanup)
+        repo = Path(tmp.name) / "reports проект with space"
+        repo.mkdir()
+        real_git(repo, "init", "--quiet", "--initial-branch=main")
+        with open(repo / ".gitignore", "w", encoding="utf-8", newline="\n") as handle:
+            handle.write("ignored.txt\n.gvidanto/\n--stdin\nname with space/\n")
+        env = proc.base_env({"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"})
+        git = Git(str(repo), env=env)
+        expected = (
+            (["check-ignore", "-q", "ignored.txt"], 0),
+            (["check-ignore", "--quiet", "ignored.txt"], 0),
+            (["check-ignore", "-q", "kept.txt"], 1),
+            # The directory does not exist yet; the trailing slash says what it will be.
+            (["check-ignore", "-q", ".gvidanto/"], 0),
+            (["check-ignore", "-q", ".gvidanto"], 1),
+            (["check-ignore", "-q", "name with space/"], 0),
+            # A path that looks like an option is still a path: nothing is read from standard input.
+            (["check-ignore", "-q", "--", "--stdin"], 0),
+            (["check-ignore", "-q", "--", "--no-index"], 1),
+        )
+        for args, code in expected:
+            with self.subTest(args=args):
+                done = git.read_raw(args)
+                self.assertEqual((done.returncode, done.stdout, done.stderr), (code, "", ""))
+        shown = git.read_raw(["check-ignore", "ignored.txt"])
+        self.assertEqual((shown.returncode, shown.stdout), (0, "ignored.txt\n"))
+        self.assertEqual(sorted(path.name for path in repo.iterdir()), [".git", ".gitignore"])
+
+
 if __name__ == "__main__":
     unittest.main()

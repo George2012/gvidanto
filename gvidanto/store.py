@@ -1,0 +1,522 @@
+"""The local store of runs: the directory ``<project>/.gvidanto``.
+
+``state.json`` is the single source of truth of a run. Every change goes
+through :meth:`LocalStore.save`, which compares the stored revision with the
+one the caller read and writes nothing when they differ. The readable views
+are generated from the state and never parsed back; a view somebody edited
+by hand is copied aside before it is regenerated.
+
+Reading never creates a file or a directory, so ``status`` stays read-only.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import copy
+import json
+import os
+import re
+import secrets
+import time
+from pathlib import Path
+from typing import Any, Iterable, Iterator
+
+from gvidanto import render
+from gvidanto.clock import Clock, compact, is_time, seconds_between, utc_now
+from gvidanto.errors import NoActiveRun, StoreConflict, ValidationError
+from gvidanto.state import VIEW_NAMES, is_phase_id, is_project_id, validate_state
+from gvidanto.textutil import dump_json, redact, sha256_bytes, sha256_text, write_text_atomic
+
+INDEX_NAME = "gvidanto.json"
+INDEX_SCHEMA = 1
+STATE_NAME = "state.json"
+EVENTS_NAME = "events.jsonl"
+LOCK_NAME = "store.lock"
+LOCK_GUARD_NAME = "store.lock.break"
+
+#: A lock older than this was left behind by a writer that died.
+LOCK_STALE_SECONDS = 60
+
+_INDEX_KEYS = {"schema", "target", "active", "archived"}
+_SHA = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})\Z")
+_BINARY = getattr(os, "O_BINARY", 0)  # without it Windows rewrites every "\n"
+
+
+def _read_bytes(path: Path) -> bytes | None:
+    try:
+        return path.read_bytes()
+    except FileNotFoundError:
+        return None
+
+
+def _create_exclusive(path: Path, data: bytes) -> bool:
+    """Create ``path`` with ``data``; ``False`` when the name is taken."""
+    try:
+        handle = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | _BINARY)
+    except FileExistsError:
+        return False
+    try:
+        os.write(handle, data)
+    finally:
+        os.close(handle)
+    return True
+
+
+def _remove(path: Path) -> None:
+    with contextlib.suppress(FileNotFoundError):
+        os.unlink(path)
+
+
+def _lock_fields(data: bytes) -> dict[str, Any]:
+    """What a lock file says about its holder; empty when it cannot be read."""
+    try:
+        value = json.loads(data.decode("utf-8"))
+    except ValueError:
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+def _redacted(value: Any) -> Any:
+    """A copy of ``value`` with every text inside it passed through ``redact``."""
+    if isinstance(value, str):
+        return redact(value)
+    if isinstance(value, dict):
+        return {key: _redacted(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_redacted(item) for item in value]
+    return value
+
+
+def _json_text(value: Any, what: str) -> str:
+    """``value`` as stored JSON; anything JSON cannot hold is refused."""
+    try:
+        json.dumps(value, allow_nan=False)
+        return dump_json(value)
+    except (TypeError, ValueError, RecursionError) as error:
+        raise ValidationError(f"{what} cannot be stored as JSON", problems=[str(error)]) from None
+
+
+def _is_revision(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+class LocalStore:
+    """Runs kept in one directory of the user's project.
+
+    ``root`` is ``<project>/.gvidanto``. Every operation that needs the time
+    asks ``clock`` exactly once.
+    """
+
+    def __init__(self, root: Path, clock: Clock = utc_now) -> None:
+        self.root = Path(root)
+        self._clock = clock
+
+    # -- places ---------------------------------------------------------------
+
+    def project_dir(self, project_id: str) -> Path:
+        """Where a run is kept. A malformed identifier never becomes a path."""
+        if not is_project_id(project_id):
+            raise ValidationError(f"not a project identifier: {project_id!r}")
+        return self.root / "projects" / project_id
+
+    def run_dir(self, project_id: str) -> Path:
+        """The exchange area between the module, the Manager and the agents."""
+        if not is_project_id(project_id):
+            raise ValidationError(f"not a project identifier: {project_id!r}")
+        return self.root / "run" / project_id
+
+    def _state_path(self, project_id: str) -> Path:
+        return self.project_dir(project_id) / STATE_NAME
+
+    def _require(self, project_id: str) -> Path:
+        directory = self.project_dir(project_id)
+        if not (directory / STATE_NAME).is_file():
+            raise NoActiveRun(f"there is no stored run {project_id!r}")
+        return directory
+
+    # -- reading --------------------------------------------------------------
+
+    def read_index(self) -> dict[str, Any]:
+        """The list of runs. A missing file is an empty index; nothing is created."""
+        data = _read_bytes(self.root / INDEX_NAME)
+        if data is None:
+            return {"schema": INDEX_SCHEMA, "target": None, "active": None, "archived": []}
+        try:
+            value = json.loads(data.decode("utf-8"))
+        except ValueError as error:
+            raise ValidationError(f"{INDEX_NAME} is damaged", problems=[str(error)]) from None
+        problems: list[str] = []
+        if not isinstance(value, dict) or set(value) != _INDEX_KEYS:
+            problems.append("expected exactly: " + ", ".join(sorted(_INDEX_KEYS)))
+        else:
+            if isinstance(value["schema"], bool) or value["schema"] != INDEX_SCHEMA:
+                problems.append(f"schema: this version reads schema {INDEX_SCHEMA}")
+            if value["target"] is not None and (not isinstance(value["target"], str) or not value["target"]):
+                problems.append("target: expected a branch name or null")
+            if value["active"] is not None and not is_project_id(value["active"]):
+                problems.append("active: expected a project identifier or null")
+            archived = value["archived"]
+            if not isinstance(archived, list) or not all(is_project_id(item) for item in archived):
+                problems.append("archived: expected a list of project identifiers")
+        if problems:
+            raise ValidationError(f"{INDEX_NAME} is not valid", problems=problems)
+        return value
+
+    def active_project(self) -> str | None:
+        return self.read_index()["active"]
+
+    def exists(self, project_id: str) -> bool:
+        return is_project_id(project_id) and self._state_path(project_id).is_file()
+
+    def load(self, project_id: str) -> dict[str, Any]:
+        """The validated state of a run.
+
+        A missing run is :class:`NoActiveRun`. A damaged file is a
+        :class:`ValidationError`: it is reported, never repaired silently.
+        """
+        data = _read_bytes(self._state_path(project_id))
+        if data is None:
+            raise NoActiveRun(f"there is no stored run {project_id!r}")
+        try:
+            value = json.loads(data.decode("utf-8"))
+        except ValueError as error:
+            raise ValidationError(f"{STATE_NAME} of {project_id!r} is damaged", problems=[str(error)]) from None
+        state = validate_state(value)
+        if state["project_id"] != project_id:
+            raise ValidationError(
+                f"{STATE_NAME} of {project_id!r} belongs to another run",
+                problems=[f"project_id: found {state['project_id']!r}"],
+            )
+        return state
+
+    def read_only_load(self, project_id: str) -> dict[str, Any]:
+        """The same as :meth:`load`, under the name read-only commands use.
+
+        Loading creates nothing: no directory, no lock, no view.
+        """
+        return self.load(project_id)
+
+    def events(self, project_id: str) -> list[dict[str, Any]]:
+        """The journal of a run, oldest entry first."""
+        data = _read_bytes(self._require(project_id) / EVENTS_NAME)
+        if data is None:
+            return []
+        entries: list[dict[str, Any]] = []
+        try:
+            # Not ``splitlines``: it also splits at characters JSON leaves as they are.
+            lines = data.decode("utf-8").split("\n")
+            for number, line in enumerate(lines, start=1):
+                if not line.strip():
+                    continue
+                entry = json.loads(line)
+                if not isinstance(entry, dict):
+                    raise ValueError(f"line {number} is not an object")
+                entries.append(entry)
+        except ValueError as error:
+            raise ValidationError(f"{EVENTS_NAME} of {project_id!r} is damaged", problems=[str(error)]) from None
+        return entries
+
+    # -- writing --------------------------------------------------------------
+
+    def create(self, state: dict[str, Any], *, events: Iterable[dict[str, Any]] = ()) -> dict[str, Any]:
+        """Store a new run at revision 0 and make it the active one.
+
+        :class:`StoreConflict` when the identifier was used before or another
+        run is active: a second run never replaces the first.
+        """
+        fresh = validate_state(copy.deepcopy(state))
+        if fresh["revision"] != 0:
+            raise ValidationError("a new run starts at revision 0", problems=[f"revision: {fresh['revision']}"])
+        project_id = fresh["project_id"]
+        directory = self.project_dir(project_id)
+        records = self._event_records(events)
+        with self._locked() as now:
+            index = self.read_index()
+            if index["active"] is not None:
+                raise StoreConflict(f"another run is active: {index['active']!r}")
+            if project_id in index["archived"] or os.path.lexists(directory):
+                raise StoreConflict(f"the project identifier {project_id!r} is already used")
+            self._commit(fresh, {}, now, records)
+            index = {
+                "schema": INDEX_SCHEMA,
+                "target": fresh["repo"]["target"],
+                "active": project_id,
+                "archived": index["archived"],
+            }
+            write_text_atomic(self.root / INDEX_NAME, dump_json(index))
+        state["views"] = fresh["views"]
+        return state
+
+    def save(
+        self,
+        state: dict[str, Any],
+        *,
+        expected_revision: int,
+        events: Iterable[dict[str, Any]] = (),
+    ) -> dict[str, Any]:
+        """Store ``state`` as the successor of revision ``expected_revision``.
+
+        The stored revision is read again under the lock. When it is not the
+        expected one, another writer was first: :class:`StoreConflict`, and
+        no file is touched. On success ``state`` itself gets the new
+        revision, time and view hashes and is returned; after a failure it
+        is unchanged.
+        """
+        if not isinstance(state, dict):
+            raise ValidationError("the state is not an object", problems=["expected an object"])
+        if not _is_revision(expected_revision):
+            raise ValidationError("the expected revision is a number from 0")
+        project_id = state.get("project_id")
+        if not is_project_id(project_id):
+            raise ValidationError(f"not a project identifier: {project_id!r}")
+        self._require(project_id)
+        records = self._event_records(events)
+        with self._locked() as now:
+            stored = self.load(project_id)
+            if stored["revision"] != expected_revision:
+                raise StoreConflict(
+                    f"the stored state is at revision {stored['revision']}, not {expected_revision}",
+                    detail={"stored": stored["revision"], "expected": expected_revision},
+                )
+            if not _is_revision(state.get("revision")) or state["revision"] != expected_revision:
+                raise StoreConflict(
+                    f"the state to save was not read at revision {expected_revision}",
+                    detail={"given": state.get("revision"), "expected": expected_revision},
+                )
+            fresh = copy.deepcopy(state)
+            fresh["revision"] = expected_revision + 1
+            fresh["updated_at"] = now
+            self._commit(fresh, stored["views"], now, records)
+        for key in ("revision", "updated_at", "views"):
+            state[key] = fresh[key]
+        return state
+
+    def archive(self, project_id: str) -> None:
+        """Close the active run: the index keeps its identifier as history."""
+        if self.read_index()["active"] != project_id or not is_project_id(project_id):
+            raise NoActiveRun(f"{project_id!r} is not the active run")
+        with self._locked():
+            index = self.read_index()
+            if index["active"] != project_id:
+                raise NoActiveRun(f"{project_id!r} is not the active run")
+            index["active"] = None
+            if project_id not in index["archived"]:
+                index["archived"].append(project_id)
+            write_text_atomic(self.root / INDEX_NAME, dump_json(index))
+
+    def append_event(self, project_id: str, event: dict[str, Any]) -> None:
+        """Add one entry to the journal. Token-like text never reaches the file."""
+        self._require(project_id)
+        records = self._event_records([event])
+        with self._locked() as now:
+            self._append(project_id, records, now)
+
+    def write_review(
+        self,
+        project_id: str,
+        phase_id: str,
+        head_sha: str,
+        round: int,  # noqa: A002 - the name is part of the shared contract
+        report: dict[str, Any],
+    ) -> Path:
+        """Keep a review report under ``reviews/<phase>/<head>/<round>.json``.
+
+        A stored report is evidence: writing the same report again is
+        accepted, a different one for the same round is a conflict.
+        """
+        directory = self._require(project_id)
+        problems: list[str] = []
+        if not is_phase_id(phase_id):
+            problems.append(f"phase_id: not a phase identifier: {phase_id!r}")
+        if not isinstance(head_sha, str) or not _SHA.match(head_sha):
+            problems.append("head_sha: expected a full commit SHA in lower case")
+        if isinstance(round, bool) or not isinstance(round, int) or round < 1:
+            problems.append("round: expected a number from 1")
+        if not isinstance(report, dict):
+            problems.append("report: expected an object")
+        else:
+            # A report filed under another phase, head or round would be a false record.
+            for key, expected in (("phase_id", phase_id), ("head_sha", head_sha), ("round", round)):
+                if key in report and report[key] != expected:
+                    problems.append(f"report.{key}: {report[key]!r} does not match {expected!r}")
+        if problems:
+            raise ValidationError("the review report cannot be stored", problems=problems)
+        text = _json_text(_redacted(report), "the review report")
+        path = directory / "reviews" / phase_id / head_sha / f"{round}.json"
+        with self._locked():
+            found = _read_bytes(path)
+            if found is None:
+                write_text_atomic(path, text)
+            elif found != text.encode("utf-8"):
+                raise StoreConflict(f"another report is already stored for round {round} of {phase_id}")
+        return path
+
+    def write_verification(self, project_id: str, phase_id: str, sha: str, record: dict[str, Any]) -> Path:
+        """Keep a verification record as ``verifications/<phase>/<sha>-<n>.json``.
+
+        ``n`` counts up, so a repeated run for the same commit never replaces
+        an earlier result.
+        """
+        directory = self._require(project_id)
+        problems: list[str] = []
+        if not is_phase_id(phase_id):
+            problems.append(f"phase_id: not a phase identifier: {phase_id!r}")
+        if not isinstance(sha, str) or not _SHA.match(sha):
+            problems.append("sha: expected a full commit SHA in lower case")
+        if not isinstance(record, dict):
+            problems.append("record: expected an object")
+        elif "sha" in record and record["sha"] != sha:
+            problems.append(f"record.sha: {record['sha']!r} does not match {sha!r}")
+        if problems:
+            raise ValidationError("the verification record cannot be stored", problems=problems)
+        text = _json_text(_redacted(record), "the verification record")
+        folder = directory / "verifications" / phase_id
+        name = re.compile(rf"^{sha}-([1-9][0-9]*)\.json\Z")
+        with self._locked():
+            taken = [0]
+            if folder.is_dir():
+                for entry in os.listdir(folder):
+                    match = name.match(entry)
+                    if match:
+                        taken.append(int(match.group(1)))
+            path = folder / f"{sha}-{max(taken) + 1}.json"
+            write_text_atomic(path, text)
+        return path
+
+    # -- one change set -------------------------------------------------------
+
+    def _commit(self, fresh: dict[str, Any], known_views: dict[str, Any], now: str, records: list[dict[str, Any]]) -> None:
+        """Write the state, the views and the journal entries of one change.
+
+        Everything that can fail on bad input happens before the first
+        write. ``fresh["views"]`` receives the hashes of the new views.
+        """
+        fresh["views"] = {}  # the hashes are the store's to set, never the caller's
+        validate_state(fresh)
+        directory = self.project_dir(fresh["project_id"])
+        texts = render.views(fresh)
+        fresh["views"] = {name: sha256_text(texts[name]) for name in VIEW_NAMES}
+        validate_state(fresh)
+        state_text = _json_text(fresh, "the state")
+
+        preserved: list[dict[str, Any]] = []
+        for name in VIEW_NAMES:
+            found = _read_bytes(directory / name)
+            if found is None or sha256_bytes(found) == known_views.get(name):
+                continue
+            # Somebody edited a generated view: keep their text before it is replaced.
+            kept = self._keep_copy(directory, name, found, now)
+            preserved.append(
+                {"event": "manual_edit_preserved", "file": name, "copy": kept, "sha256": sha256_bytes(found)}
+            )
+
+        write_text_atomic(directory / STATE_NAME, state_text)
+        for name in VIEW_NAMES:
+            write_text_atomic(directory / name, texts[name])
+        self._append(fresh["project_id"], preserved + records, now)
+
+    @staticmethod
+    def _keep_copy(directory: Path, name: str, data: bytes, now: str) -> str:
+        stem, _, suffix = name.rpartition(".")
+        base = f"{stem}.manual-{compact(now)}"
+        number = 1
+        while True:
+            candidate = f"{base}.{suffix}" if number == 1 else f"{base}-{number}.{suffix}"
+            if _create_exclusive(directory / candidate, data):
+                return candidate
+            number += 1
+
+    # -- journal --------------------------------------------------------------
+
+    @staticmethod
+    def _event_records(events: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Redacted copies of ``events``, checked before anything is written."""
+        records: list[dict[str, Any]] = []
+        for event in events:
+            if not isinstance(event, dict) or not all(isinstance(key, str) for key in event):
+                raise ValidationError("an event is an object with text keys")
+            record = _redacted(event)
+            if "at" in record and not is_time(record["at"]):
+                raise ValidationError("an event carries a UTC time in 'at'", problems=[f"at: {record['at']!r}"])
+            _json_text(record, "an event")
+            records.append(record)
+        return records
+
+    def _append(self, project_id: str, records: list[dict[str, Any]], now: str) -> None:
+        if not records:
+            return
+        lines = []
+        for record in records:
+            entry = dict(record)
+            entry.setdefault("at", now)
+            lines.append(json.dumps(entry, ensure_ascii=False, sort_keys=True, allow_nan=False) + "\n")
+        path = self.project_dir(project_id) / EVENTS_NAME
+        handle = os.open(path, os.O_CREAT | os.O_APPEND | os.O_WRONLY | _BINARY)
+        try:
+            os.write(handle, "".join(lines).encode("utf-8"))
+        finally:
+            os.close(handle)
+
+    # -- lock -----------------------------------------------------------------
+
+    @contextlib.contextmanager
+    def _locked(self) -> Iterator[str]:
+        """Hold the lock of the store; yields the time of this operation."""
+        now = self._clock()
+        self.root.mkdir(parents=True, exist_ok=True)
+        token = self._acquire(now)
+        try:
+            yield now
+        finally:
+            self._release(token)
+
+    def _acquire(self, now: str) -> str:
+        path = self.root / LOCK_NAME
+        token = secrets.token_hex(8)
+        data = dump_json({"created_at": now, "pid": os.getpid(), "token": token}).encode("utf-8")
+        if _create_exclusive(path, data):
+            return token
+        seen = _read_bytes(path)
+        if seen is None:  # released between the two calls
+            if _create_exclusive(path, data):
+                return token
+            raise StoreConflict("another writer holds the lock of the store")
+        if not self._is_stale(path, seen, now):
+            since = _lock_fields(seen).get("created_at")
+            raise StoreConflict(
+                "another writer holds the lock of the store; read the state again and retry",
+                detail={"since": since if is_time(since) else None},
+            )
+        # Only one writer at a time may remove a stale lock, and only the one
+        # it examined; otherwise two of them could each remove the other's.
+        guard = self.root / LOCK_GUARD_NAME
+        if not _create_exclusive(guard, data):
+            abandoned = _read_bytes(guard)
+            if abandoned is not None and self._is_stale(guard, abandoned, now):
+                _remove(guard)
+            raise StoreConflict("another writer is replacing a stale lock; retry")
+        try:
+            if _read_bytes(path) != seen:
+                raise StoreConflict("another writer took the lock of the store first")
+            _remove(path)
+            if not _create_exclusive(path, data):
+                raise StoreConflict("another writer took the lock of the store first")
+        finally:
+            _remove(guard)
+        return token
+
+    def _is_stale(self, path: Path, data: bytes, now: str) -> bool:
+        created = _lock_fields(data).get("created_at")
+        if is_time(created):
+            return seconds_between(created, now) > LOCK_STALE_SECONDS
+        # No readable time inside: a writer died while creating the file.
+        try:
+            return time.time() - path.stat().st_mtime > LOCK_STALE_SECONDS
+        except OSError:
+            return False
+
+    def _release(self, token: str) -> None:
+        path = self.root / LOCK_NAME
+        data = _read_bytes(path)
+        if data is not None and _lock_fields(data).get("token") == token:
+            _remove(path)

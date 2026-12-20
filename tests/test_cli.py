@@ -2,19 +2,23 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import os
 import shutil
 import tempfile
 import unittest
 from pathlib import Path
+from typing import Any
+from unittest import mock
 
 import _support  # noqa: F401
 from _support import ROOT, real_git, run_launcher
 
-from gvidanto import __version__, cli
+from gvidanto import __version__, cli, workspace
 
-PACKAGE_PARTS = (".claude-plugin", "gvidanto", "scripts", "skills")
+PACKAGE_PARTS = (".claude-plugin", "agents", "gvidanto", "scripts", "skills")
 
 #: Checks whose result depends on the tools installed on the test machine.
 TOOL_CHECKS = {"env.git", "env.gh"}
@@ -121,12 +125,36 @@ class LauncherTest(unittest.TestCase):
         self.assertTrue(Path(data["project"]["root"]).samefile(project))
 
     def test_own_directory_is_refused_unless_confirmed(self) -> None:
-        done = run_launcher("doctor", "--offline", "--json", "--repo", str(ROOT), cwd=self.tmp)
-        self.assertEqual(done.returncode, cli.EXIT_BLOCKED)
+        # A copy with its own repository, so that the test does not depend
+        # on how the sources under test were obtained.
+        plugin = copy_package(self.tmp / "own copy")
+        real_git(plugin, "init", "--quiet", "--initial-branch=main")
+        launcher = plugin / "scripts" / "gvidanto.py"
+        done = run_launcher("doctor", "--offline", "--json", "--repo", str(plugin), cwd=self.tmp, launcher=launcher)
+        self.assertEqual(done.returncode, cli.EXIT_BLOCKED, done.stderr)
         data = json.loads(done.stdout.decode("utf-8"))
         self.assertIn("project.identity", data["blocking"])
-        confirmed = run_launcher("doctor", "--offline", "--json", "--allow-self", "--repo", str(ROOT), cwd=self.tmp)
+        confirmed = run_launcher(
+            "doctor", "--offline", "--json", "--allow-self", "--repo", str(plugin), cwd=self.tmp, launcher=launcher
+        )
         self.assertNotIn("project.identity", json.loads(confirmed.stdout.decode("utf-8"))["blocking"])
+
+    def test_copy_inside_another_repository_is_refused_as_a_target(self) -> None:
+        outer = self.tmp / "outer repo"
+        outer.mkdir()
+        real_git(outer, "init", "--quiet", "--initial-branch=main")
+        plugin = copy_package(outer / "tools" / "plug in")
+        launcher = plugin / "scripts" / "gvidanto.py"
+        for start in (plugin, plugin / "skills"):
+            done = run_launcher("doctor", "--offline", "--json", "--repo", str(start), cwd=self.tmp, launcher=launcher)
+            with self.subTest(start=start.name):
+                self.assertEqual(done.returncode, cli.EXIT_BLOCKED, done.stderr)
+                data = json.loads(done.stdout.decode("utf-8"))
+                self.assertIn("project.identity", data["blocking"])
+                self.assertNotIn("project.state", [item["id"] for item in data["capabilities"]])
+        # The enclosing project itself stays an ordinary target.
+        whole = run_launcher("doctor", "--offline", "--json", "--repo", str(outer), cwd=self.tmp, launcher=launcher)
+        self.assertNotIn("project.identity", json.loads(whole.stdout.decode("utf-8"))["blocking"])
 
     def test_empty_project_and_malformed_target_are_usage_errors(self) -> None:
         for arguments in (
@@ -183,6 +211,374 @@ class InProcessTest(unittest.TestCase):
         text = cli.build_parser().format_help()
         for name in ("doctor", "actions", "version"):
             self.assertIn(name, text)
+
+
+# -- the commands of a run ----------------------------------------------------------
+
+#: Git settings that keep the user's and the machine's configuration out of a test.
+ISOLATION = {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1", "GIT_TERMINAL_PROMPT": "0"}
+
+REQUEST = "Add a farewell function next to greet"
+FILES = {"README.md": "# Example reports\n", "app.py": "def greet(name):\n    return 'Hello, ' + name\n"}
+
+SURVEY = {
+    "understanding": "A farewell function is added next to greet.",
+    "questions": [
+        {
+            "id": "Q1",
+            "text": "Which farewell text is wanted?",
+            "options": [
+                {"id": "short", "text": "Bye", "consequence": "A short text."},
+                {"id": "long", "text": "Goodbye", "consequence": "A longer text."},
+            ],
+        }
+    ],
+}
+ANSWERS = {"answers": [{"id": "Q1", "quote": "the short one", "choice": "short"}], "language": "en"}
+PLAN = {
+    "goal": "The example app can say goodbye.",
+    "phases": [
+        {
+            "id": "P1",
+            "title": "Add the farewell",
+            "result": "app.bye exists",
+            "boundaries": "only app.py",
+            "criteria": [{"id": "P1-AC1", "text": "bye(name) returns 'Bye, <name>'"}],
+        }
+    ],
+    "coverage": [{"requirement": "Q1: the short text", "phase": "P1", "criteria": ["P1-AC1"]}],
+}
+
+
+def files_of(directory: Path) -> dict[str, bytes]:
+    """Every file and directory below ``directory`` outside ``.git``."""
+    found: dict[str, bytes] = {}
+    for path in sorted(directory.rglob("*")):
+        relative = path.relative_to(directory)
+        if relative.parts[0] == ".git":
+            continue
+        found[relative.as_posix()] = b"" if path.is_dir() else path.read_bytes()
+    return found
+
+
+class RunCommandTest(unittest.TestCase):
+    """``start``, ``step``, ``submit``, ``status``, ``pause``, ``resume`` and ``order``.
+
+    The commands run in this process, on a real Git project with a bare
+    ``origin`` on this machine. Pull requests are simulated; nothing is sent.
+    """
+
+    def setUp(self) -> None:
+        isolation = mock.patch.dict(os.environ, ISOLATION)
+        isolation.start()
+        self.addCleanup(isolation.stop)
+        self._tmp = tempfile.TemporaryDirectory(prefix="gvidanto cli é ")
+        self.addCleanup(self._tmp.cleanup)
+        self.tmp = Path(self._tmp.name)
+        self.project = workspace.create_sandbox(self.tmp / "box", FILES).project
+
+    def run_cli(self, *args: str) -> tuple[int, str, str]:
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = cli.main(list(args))
+        return code, out.getvalue(), err.getvalue()
+
+    def call(self, command: str, *args: str) -> dict[str, Any]:
+        """A command that must succeed; its JSON answer."""
+        code, out, err = self.run_cli(command, "--repo", str(self.project), *args, "--json")
+        self.assertEqual(code, cli.EXIT_OK, out + err)
+        self.assertEqual(err, "")
+        answer = json.loads(out)
+        self.assertIs(answer["ok"], True)
+        self.assertEqual(sorted(answer), ["action", "actor", "guide", "ok", "role", "state", "text"])
+        return answer
+
+    def refused(self, code_name: str, command: str, *args: str) -> dict[str, Any]:
+        """A command the module must refuse: exit 1 and one JSON error on standard output."""
+        code, out, err = self.run_cli(command, "--repo", str(self.project), *args, "--json")
+        self.assertEqual(code, cli.EXIT_BLOCKED, out + err)
+        self.assertEqual(err, "")
+        answer = json.loads(out)
+        self.assertIs(answer["ok"], False)
+        self.assertEqual(sorted(answer), ["error", "ok"])
+        self.assertEqual(sorted(answer["error"]), ["code", "message", "problems"])
+        self.assertEqual(answer["error"]["code"], code_name)
+        self.assertIsInstance(answer["error"]["problems"], list)
+        return answer["error"]
+
+    def write(self, relative: str, value: Any) -> str:
+        path = self.project / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        text = value if isinstance(value, str) else json.dumps(value)
+        with open(path, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(text)
+        return relative
+
+    def hand_in(self, answer: dict[str, Any], payload: Any) -> dict[str, Any]:
+        """Do what the guide says: write the result file, then run the issued arguments."""
+        inputs = answer["action"]["inputs"]
+        args = inputs["submit_args"]
+        self.assertEqual(args[0], "submit")
+        self.assertEqual(args[-1], "--json")
+        if payload is not None:
+            Path(inputs["result_file"]).write_text(json.dumps(payload), encoding="utf-8")
+        return self.call(args[0], *args[1:-1])
+
+    def start(self, *options: str) -> dict[str, Any]:
+        return self.call("start", "--text", REQUEST, "--simulate", "--project", "demo-1", *options)
+
+    def test_a_plan_only_run_through_every_command(self) -> None:
+        answer = self.start("--plan-only", "--language", "en")
+        self.assertEqual(answer["action"]["action"], "SURVEY")
+        self.assertEqual((answer["actor"], answer["role"]), ("agent", "planner"))
+        self.assertEqual(answer["state"]["project_id"], "demo-1")
+        self.assertEqual(answer["state"]["language"], "en")
+        self.assertTrue(any("exactly this command" in line for line in answer["guide"]))
+        self.assertTrue(Path(answer["action"]["inputs"]["brief_file"]).is_file())
+
+        # ``step`` and a second ``start`` repeat the action; they change nothing.
+        before = files_of(self.project / ".gvidanto" / "projects")
+        self.assertEqual(self.call("step")["action"], answer["action"])
+        again = self.start("--plan-only", "--language", "en")
+        self.assertEqual(again["action"]["expected_revision"], answer["action"]["expected_revision"])
+        self.assertEqual(files_of(self.project / ".gvidanto" / "projects"), before)
+
+        answer = self.hand_in(answer, SURVEY)
+        self.assertEqual(answer["action"]["action"], "ASK_OWNER")
+        self.assertEqual([item["id"] for item in answer["action"]["inputs"]["questions"]], ["Q1"])
+
+        paused = self.call("pause")
+        self.assertEqual(paused["action"]["action"], "NONE")
+        self.assertEqual(self.call("status")["action"]["action"], "NONE")
+        resumed = self.call("resume")
+        self.assertEqual(resumed["action"]["action"], "ASK_OWNER")
+        self.assertEqual([item["id"] for item in resumed["action"]["inputs"]["questions"]], ["Q1"])
+
+        answer = self.hand_in(resumed, ANSWERS)
+        self.assertEqual(answer["action"]["action"], "PLAN")
+        answer = self.hand_in(answer, PLAN)
+        self.assertEqual(answer["action"]["action"], "SHOW_PLAN")
+        self.assertIn("--empty", answer["action"]["inputs"]["submit_args"])
+        answer = self.hand_in(answer, None)
+        self.assertEqual(answer["action"]["action"], "NONE")
+
+        # Only a plan was asked for: the run waits for the owner's order.
+        order = answer["action"]["inputs"]["order_args"]
+        self.assertEqual(order[:2], ["order", "--execute"])
+        self.assertEqual(self.call("step")["action"]["action"], "NONE")
+        Path(answer["action"]["inputs"]["result_file"]).write_text(
+            json.dumps({"quote": "yes, carry the plan out"}), encoding="utf-8"
+        )
+        # Until the order, no branch and no work tree were made.
+        self.assertEqual(real_git(self.project, "branch", "--list", "gvidanto/*").strip(), "")
+        answer = self.call(order[0], *order[1:-1])
+        self.assertEqual((answer["action"]["action"], answer["action"]["phase_id"]), ("IMPLEMENT", "P1"))
+        self.assertTrue(Path(answer["action"]["inputs"]["worktree"]).is_dir())
+        self.assertIn("gvidanto/demo-1/p1", real_git(self.project, "branch", "--list", "gvidanto/*"))
+        status = self.call("status")
+        self.assertEqual(status["action"]["action"], "IMPLEMENT")
+        self.assertIs(status["action"]["inputs"]["read_only"], True)
+        self.assertNotIn("submit_args", status["action"]["inputs"])
+        # A command line started by hand pushes nowhere: the bare origin has no new branch.
+        origin = self.tmp / "box" / "origin.git"
+        self.assertEqual(real_git(self.tmp, f"--git-dir={origin}", "branch", "--list", "gvidanto/*").strip(), "")
+
+    def test_start_reads_the_request_from_a_file_of_the_project(self) -> None:
+        request = {
+            "text": REQUEST,
+            "plan_file": None,
+            "target": None,
+            "plan_only": False,
+            "simulate": True,
+            "language": "pt-BR",
+        }
+        name = self.write(".gvidanto/run/inbox/request.json", request)
+        answer = self.call("start", "--request-json", name)
+        self.assertEqual(answer["action"]["action"], "SURVEY")
+        self.assertEqual(answer["state"]["language"], "pt-BR")
+        self.assertEqual(answer["state"]["mode"], "GOAL")
+        # The same file by its absolute path, as a repeated start: the run is shown, not replaced.
+        again = self.call("start", "--request-json", str(self.project / name))
+        self.assertEqual(again["state"]["project_id"], answer["state"]["project_id"])
+        self.assertEqual(again["action"]["expected_revision"], answer["action"]["expected_revision"])
+
+    def test_a_request_file_with_a_byte_order_mark_or_inside_a_fence(self) -> None:
+        body = json.dumps({"text": REQUEST, "simulate": True})
+        name = self.write("request.json", "\ufeff```json\n" + body + "\n```\n")
+        self.assertEqual(self.call("start", "--request-json", name)["action"]["action"], "SURVEY")
+
+    def test_a_file_outside_the_project_is_refused_and_nothing_is_created(self) -> None:
+        outside = self.tmp / "request.json"
+        outside.write_text(json.dumps({"text": REQUEST, "simulate": True}), encoding="utf-8")
+        before = files_of(self.project)
+        for name in (str(outside), "../request.json", "../box/../request.json"):
+            with self.subTest(name=name):
+                error = self.refused("PROJECT", "start", "--request-json", name)
+                self.assertIn("must be inside the project directory", error["message"])
+        self.assertEqual(files_of(self.project), before)
+        self.assertFalse((self.project / ".gvidanto").exists())
+
+    def test_unreadable_input_is_refused_and_nothing_is_created(self) -> None:
+        before = files_of(self.project)
+        self.refused("SOURCE_MISSING", "start", "--request-json", "missing.json")
+        (self.project / "latin.json").write_bytes(b'{"text": "caf\xe9"}')
+        self.refused("INVALID", "start", "--request-json", "latin.json")
+        self.write("not-json.json", "start the work, please")
+        self.refused("INVALID", "start", "--request-json", "not-json.json")
+        self.write("big.json", json.dumps({"text": "x" * 64, "simulate": True}))
+        with mock.patch.object(cli, "MAX_INPUT_BYTES", 32):
+            error = self.refused("INVALID", "start", "--request-json", "big.json")
+        self.assertIn("larger than 32 bytes", error["message"])
+        self.assertFalse((self.project / ".gvidanto").exists())
+        self.assertEqual(
+            {name for name in files_of(self.project) if name not in before},
+            {"latin.json", "not-json.json", "big.json"},
+        )
+
+    def test_an_invalid_request_names_its_problems(self) -> None:
+        name = self.write("request.json", {"text": "", "simulate": "yes", "surprise": 1})
+        error = self.refused("INVALID", "start", "--request-json", name)
+        self.assertGreaterEqual(len(error["problems"]), 2)
+        self.assertFalse((self.project / ".gvidanto" / "projects").exists())
+
+    def test_a_project_directory_that_does_not_exist(self) -> None:
+        code, out, err = self.run_cli("status", "--repo", str(self.tmp / "nowhere"), "--json")
+        self.assertEqual(code, cli.EXIT_BLOCKED)
+        self.assertEqual(json.loads(out)["error"]["code"], "PROJECT")
+        self.assertEqual(err, "")
+        self.assertFalse((self.tmp / "nowhere").exists())
+
+    def test_status_without_a_run_creates_nothing(self) -> None:
+        before = files_of(self.project)
+        answer = self.call("status")
+        self.assertEqual(answer["action"]["action"], "NONE")
+        self.assertIsNone(answer["state"]["project_id"])
+        self.assertEqual(files_of(self.project), before)
+        # The other commands need a run, and say so without creating one.
+        self.refused("NO_ACTIVE_RUN", "step")
+        self.refused("NO_ACTIVE_RUN", "pause")
+        self.refused("NO_ACTIVE_RUN", "resume")
+        self.refused("NO_ACTIVE_RUN", "submit", "--action", "SURVEY", "--revision", "0", "--empty")
+        self.assertEqual(files_of(self.project), before)
+
+    def test_a_refused_submission_changes_no_byte_of_the_run(self) -> None:
+        answer = self.start()
+        revision = answer["action"]["expected_revision"]
+        result = self.write(".gvidanto/run/demo-1/results/mine.json", SURVEY)
+        before = files_of(self.project / ".gvidanto" / "projects")
+
+        error = self.refused("STALE_REVISION", "submit", "--action", "SURVEY", "--revision", str(revision + 1),
+                             "--result-file", result)
+        self.assertIn(str(revision), error["message"])
+        self.refused("ACTION_MISMATCH", "submit", "--action", "PLAN", "--revision", str(revision),
+                     "--result-file", result)
+        self.refused("INVALID", "submit", "--action", "NO_SUCH_ACTION", "--revision", str(revision),
+                     "--result-file", result)
+        self.refused("SOURCE_MISSING", "submit", "--action", "SURVEY", "--revision", str(revision),
+                     "--result-file", "nothing.json")
+        self.refused("PROJECT", "submit", "--action", "SURVEY", "--revision", str(revision),
+                     "--result-file", str(self.tmp / "elsewhere.json"))
+        bad = self.write("bad.json", {"understanding": "x", "questions": []})
+        error = self.refused("INVALID", "submit", "--action", "SURVEY", "--revision", str(revision),
+                             "--result-file", bad)
+        self.assertTrue(error["problems"])
+        self.refused("INVALID", "submit", "--action", "SURVEY", "--revision", str(revision), "--empty")
+        self.refused("INVALID", "order", "--execute", "--result-file", result)
+        order = self.write("order.json", {"quote": "carry it out"})
+        self.refused("STATE", "order", "--execute", "--result-file", order)
+        self.assertEqual(files_of(self.project / ".gvidanto" / "projects"), before)
+
+        # The run is still where it was, and the right result is accepted.
+        self.assertEqual(self.call("step")["action"]["expected_revision"], revision)
+        accepted = self.call("submit", "--action", "SURVEY", "--revision", str(revision), "--result-file", result)
+        self.assertEqual(accepted["action"]["action"], "ASK_OWNER")
+
+    def test_wrong_usage_exits_with_2_and_prints_no_answer(self) -> None:
+        repo = ["--repo", str(self.project)]
+        submit = ["submit", *repo, "--action", "SURVEY"]
+        cases = [
+            ["start", "--text", REQUEST],
+            ["step"],
+            ["status", "--json"],
+            ["start", *repo],
+            ["start", *repo, "--text", REQUEST, "--request-json", "request.json"],
+            [*submit, "--revision", "0"],
+            [*submit, "--revision", "0", "--result-file", "r.json", "--empty"],
+            [*submit, "--result-file", "r.json"],
+            ["submit", *repo, "--revision", "0", "--empty"],
+            [*submit, "--revision", "-1", "--empty"],
+            [*submit, "--revision", "1.5", "--empty"],
+            [*submit, "--revision", "one", "--empty"],
+            [*submit, "--revision", "\u0663", "--empty"],
+            ["order", *repo, "--result-file", "order.json"],
+            ["order", *repo, "--execute"],
+            ["pause", *repo, "--force"],
+            ["resume", *repo, "extra"],
+        ]
+        before = files_of(self.project)
+        for arguments in cases:
+            with self.subTest(arguments=arguments[:1] + arguments[3:]):
+                code, out, err = self.run_cli(*arguments)
+                self.assertEqual(code, cli.EXIT_USAGE)
+                self.assertEqual(out, "")
+                self.assertTrue(err.startswith("gvidanto: "))
+        self.assertEqual(files_of(self.project), before)
+
+    def test_a_request_file_carries_its_own_options(self) -> None:
+        name = self.write("request.json", {"text": REQUEST, "simulate": True})
+        for option in (["--simulate"], ["--plan-only"], ["--target", "main"], ["--language", "en"], ["--plan", "p.md"]):
+            with self.subTest(option=option[0]):
+                code, out, err = self.run_cli(
+                    "start", "--repo", str(self.project), "--request-json", name, *option, "--json"
+                )
+                self.assertEqual(code, cli.EXIT_USAGE)
+                self.assertEqual(out, "")
+                self.assertIn(f"leave out {option[0]}", err)
+        self.assertFalse((self.project / ".gvidanto").exists())
+
+    def test_without_json_a_person_can_read_the_answer(self) -> None:
+        code, out, err = self.run_cli("status", "--repo", str(self.project))
+        self.assertEqual((code, err), (cli.EXIT_OK, ""))
+        self.assertIn("\nNext: NONE (none) - ", out)
+        self.assertFalse(out.lstrip().startswith("{"))
+
+        code, out, err = self.run_cli(
+            "start", "--repo", str(self.project), "--text", REQUEST, "--simulate", "--project", "demo-1"
+        )
+        self.assertEqual((code, err), (cli.EXIT_OK, ""))
+        self.assertIn("\nNext: SURVEY (agent: planner) - ", out)
+
+        name = self.write("bad.json", {"understanding": "x", "questions": []})
+        revision = str(self.call("step")["action"]["expected_revision"])
+        code, out, err = self.run_cli(
+            "submit", "--repo", str(self.project), "--action", "SURVEY", "--revision", revision, "--result-file", name
+        )
+        self.assertEqual(code, cli.EXIT_BLOCKED)
+        self.assertEqual(out, "")
+        self.assertTrue(err.startswith("gvidanto: INVALID: "))
+        self.assertIn("\n  - ", err)
+
+    def test_the_parser_lists_the_commands_of_a_run(self) -> None:
+        text = cli.build_parser().format_help()
+        for name in ("start", "step", "submit", "status", "pause", "resume", "order", "doctor", "actions", "version"):
+            self.assertIn(name, text)
+        self.assertEqual(sorted(cli._COMMANDS), sorted(
+            ["actions", "doctor", "order", "pause", "resume", "start", "status", "step", "submit", "version"]
+        ))
+
+    def test_the_launcher_answers_in_utf8_from_another_directory(self) -> None:
+        env = dict(os.environ)
+        env["PYTHONIOENCODING"] = "ascii"
+        env.pop("PYTHONUTF8", None)
+        done = run_launcher("status", "--repo", str(self.project), "--json", cwd=self.tmp, env=env)
+        self.assertEqual(done.returncode, cli.EXIT_OK, done.stderr)
+        answer = json.loads(done.stdout.decode("utf-8"))
+        self.assertEqual(answer["action"]["action"], "NONE")
+        self.assertIs(answer["ok"], True)
+        missing = run_launcher("step", "--repo", str(self.project), "--json", cwd=self.tmp, env=env)
+        self.assertEqual(missing.returncode, cli.EXIT_BLOCKED)
+        self.assertEqual(json.loads(missing.stdout.decode("utf-8"))["error"]["code"], "NO_ACTIVE_RUN")
+        self.assertEqual(missing.stderr, b"")
 
 
 if __name__ == "__main__":

@@ -32,6 +32,19 @@ CREDENTIAL_VARIABLES = (
     "GITHUB_ENTERPRISE_TOKEN",
 )
 
+# Variables that point Git at another repository than the directory a command
+# is run in. A session started from a Git hook or an alias has them set.
+REPOSITORY_VARIABLES = (
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_COMMON_DIR",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_NAMESPACE",
+    "GIT_PREFIX",
+)
+
 
 @dataclass(frozen=True)
 class Completed:
@@ -66,9 +79,10 @@ def base_env(extra: Mapping[str, str] | None = None) -> dict[str, str]:
 
     Prompts are disabled so that a missing credential fails fast instead of
     hanging, and Git is told not to take optional locks, which keeps
-    read-only commands from touching the index.
+    read-only commands from touching the index. Variables that would make
+    Git work on another repository than the one a command names are left out.
     """
-    env = dict(os.environ)
+    env = {key: value for key, value in os.environ.items() if key.upper() not in REPOSITORY_VARIABLES}
     env.update(
         {
             "GIT_TERMINAL_PROMPT": "0",
@@ -106,18 +120,40 @@ def search_directories(path: str | None = None, *, avoid: Sequence[str | None] =
     never run in place of the real tool. For the same reason an entry that
     *is* the current directory, or one of ``avoid``, is skipped.
     """
+    return _split_path(path, avoid)[0]
+
+
+def is_absolute(path: str) -> bool:
+    """Whether a path names one place whatever the current directory is.
+
+    On Windows a rooted path without a drive (``\\tools``) and a drive
+    without a root (``C:tools``) depend on the current drive or directory,
+    and ``os.path.isabs`` judges them differently from one Python version
+    to the next. Both are treated as relative here.
+    """
+    if os.name == "nt":
+        drive, rest = os.path.splitdrive(path)
+        return bool(drive) and (rest.startswith(("\\", "/")) or drive.startswith(("\\\\", "//")))
+    return os.path.isabs(path)
+
+
+def _split_path(path: str | None, avoid: Sequence[str | None]) -> tuple[list[str], list[str]]:
+    """Entries of ``PATH`` that are searched, and existing ones that are not."""
     raw = os.environ.get("PATH", os.defpath) if path is None else path
     skipped = [os.getcwd(), *[item for item in avoid if item]]
-    found: list[str] = []
+    used: list[str] = []
+    unused: list[str] = []
     for entry in raw.split(os.pathsep):
         entry = entry.strip().strip('"')
-        if not entry or not os.path.isabs(entry):
+        if not entry:
             continue
-        if any(_same_directory(entry, other) for other in skipped):
+        if not is_absolute(entry) or any(_same_directory(entry, other) for other in skipped):
+            if entry not in unused:
+                unused.append(entry)
             continue
-        if entry not in found:
-            found.append(entry)
-    return found
+        if entry not in used:
+            used.append(entry)
+    return used, unused
 
 
 def _candidate_names(name: str) -> list[str]:
@@ -141,13 +177,35 @@ def which(name: str, *, path: str | None = None, avoid: Sequence[str | None] = (
     A name that contains a directory is accepted only as an absolute path.
     """
     if os.path.dirname(name):
-        return name if os.path.isabs(name) and _is_program(name) else None
-    for directory in search_directories(path, avoid=avoid):
+        return name if is_absolute(name) and _is_program(name) else None
+    return _find_in(name, search_directories(path, avoid=avoid))
+
+
+def _find_in(name: str, directories: Sequence[str]) -> str | None:
+    for directory in directories:
         for candidate in _candidate_names(name):
             full = os.path.join(directory, candidate)
             if _is_program(full):
                 return full
     return None
+
+
+def why_missing(name: str, *, path: str | None = None, avoid: Sequence[str | None] = ()) -> str:
+    """Say why a program was not found, in words a user can act on.
+
+    The lookup skips the current directory on purpose. When the program
+    exists only there (or in another skipped entry), saying just "not found"
+    would send the user looking for an installation problem.
+    """
+    if os.path.dirname(name):
+        return f"program not found: {name} (a program with a directory must be an absolute path)"
+    unused = _split_path(path, avoid)[1]
+    if _find_in(name, [entry for entry in unused if os.path.isdir(entry)]):
+        return (
+            f"program not found on PATH: {name} (it exists only in the current directory, the project "
+            "directory or a relative PATH entry, which are never searched; run from another directory)"
+        )
+    return f"program not found on PATH: {name}"
 
 
 def _is_batch_file(path: str) -> bool:
@@ -208,7 +266,7 @@ def run(
         raise ToolMissing(f"working directory does not exist: {cwd}")
     resolved = which(args[0], avoid=(cwd,))
     if resolved is None:
-        raise ToolMissing(f"program not found on PATH: {args[0]}")
+        raise ToolMissing(why_missing(args[0], avoid=(cwd,)))
     if _is_batch_file(resolved) and not all(_BATCH_SAFE.match(arg) for arg in args[1:]):
         # A batch file is run by the command interpreter, which would read
         # special characters in an argument as syntax.

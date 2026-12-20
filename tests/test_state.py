@@ -1,0 +1,1076 @@
+"""Tests for the state schema and its helpers (P1-AC10, P1-AC12, R-SCOPE-1)."""
+
+from __future__ import annotations
+
+import copy
+import unittest
+
+import _support  # noqa: F401
+
+from gvidanto import state
+from gvidanto.errors import StateError, ValidationError
+
+NOW = "2030-01-01T00:00:00Z"
+LATER = "2030-01-02T00:00:00Z"
+SHA_A = "1" * 40
+SHA_B = "2" * 40
+
+
+def minimal() -> dict:
+    """A valid state written out by hand, so that it does not depend on ``new_state``."""
+    return {
+        "schema": 1,
+        "project_id": "reports-export",
+        "revision": 0,
+        "created_at": NOW,
+        "updated_at": NOW,
+        "language": None,
+        "timezone": None,
+        "repo": {"host": None, "slug": None, "target": "main", "backend": "none", "push": False},
+        "request": {"text": "Add report export", "plan_source": None, "plan_only": False, "requester": None},
+        "mode": "GOAL",
+        "detection": {"mode": "GOAL", "stages": [], "evidence": [], "ambiguous_order": False},
+        "prep": "SURVEY",
+        "survey": None,
+        "questions": [],
+        "grants": [],
+        "agreed_checks": [],
+        "plan": None,
+        "plan_version": 0,
+        "execution": {"current": None, "phases": {}},
+        "wait": None,
+        "pause_requested": False,
+        "counters": {"survey_rounds": 0, "actions": 0},
+        "views": {},
+    }
+
+
+def open_question(identifier: str = "Q1") -> dict:
+    return {
+        "id": identifier,
+        "kind": "product",
+        "permission": None,
+        "text": "Which rows are exported?",
+        "options": [
+            {"id": "all", "text": "All rows that match the filters", "consequence": "Larger files"},
+            {"id": "page", "text": "Only the open page", "consequence": "Several downloads"},
+        ],
+        "recommended": "all",
+        "material": True,
+        "round": 1,
+        "reason": None,
+        "status": "open",
+        "answer": None,
+    }
+
+
+def resolved_question(identifier: str = "Q2") -> dict:
+    item = open_question(identifier)
+    item["status"] = "resolved"
+    item["answer"] = {"choice": "all", "text": None, "delegated": False, "quote": "All pages by filter.", "at": NOW}
+    return item
+
+
+def permission_question(kind: str = "push") -> dict:
+    return {
+        "id": f"G-{kind}",
+        "kind": "permission",
+        "permission": kind,
+        "text": "May the phase branch be pushed to example/reports?",
+        "options": [
+            {"id": "grant", "text": "Yes", "consequence": "The branch appears on the server"},
+            {"id": "refuse", "text": "No", "consequence": "The work stays local"},
+        ],
+        "recommended": None,
+        "material": True,
+        "round": 1,
+        "reason": None,
+        "status": "open",
+        "answer": None,
+    }
+
+
+def grant(kind: str = "push", decision: str = "granted", *, expires_at: str | None = None) -> dict:
+    return {
+        "kind": kind,
+        "decision": decision,
+        "scope": {"project_id": "reports-export", "repo": "example/reports", "branch": "main"},
+        "question_id": f"G-{kind}",
+        "quote": "Yes, push the branch.",
+        "at": NOW,
+        "expires_at": expires_at,
+    }
+
+
+def phase_record(stage: str = "READY") -> dict:
+    return {
+        "stage": stage,
+        "branch": None,
+        "worktree": None,
+        "base_sha": None,
+        "head_sha": None,
+        "pr": None,
+        "round": 0,
+        "review_run": None,
+        "commits": [],
+        "verifications": [],
+        "reviews": [],
+        "open_findings": [],
+        "fix_rounds": 0,
+        "pending_fix": None,
+    }
+
+
+def two_phase_plan() -> dict:
+    return {
+        "goal": "Export of the report",
+        "phases": [
+            {"id": "P1", "title": "CSV generation", "criteria": []},
+            {"id": "P2", "title": "Download", "criteria": []},
+        ],
+    }
+
+
+def rich() -> dict:
+    value = minimal()
+    value["prep"] = "EXEC"
+    value["language"] = "en"
+    value["repo"] = {"host": "github.example", "slug": "example/reports", "target": "main", "backend": "sim", "push": True}
+    value["request"]["plan_source"] = {"path": "docs/EXPORT_PLAN.md", "sha256": "a" * 64, "commit": None}
+    value["survey"] = {"understanding": "Export on the report screen", "facts": [], "risks": [], "rounds": 1}
+    value["questions"] = [open_question("Q1"), resolved_question("Q2"), permission_question("push")]
+    value["grants"] = [grant("push"), grant("deploy", "refused")]
+    value["agreed_checks"] = [["python", "-m", "unittest"]]
+    value["plan"] = two_phase_plan()
+    value["plan_version"] = 1
+    record = phase_record("REVIEW")
+    record.update({"branch": "gvidanto/reports-export/p1", "base_sha": SHA_A, "head_sha": SHA_B, "pr": 3, "round": 1})
+    value["execution"] = {"current": "P1", "phases": {"P1": record}}
+    value["wait"] = {"state": "WAIT_CHECKS", "since": NOW, "observation": "o", "next_step": "n", "wake": "manual"}
+    value["views"] = {"PLAN.md": "0" * 64}
+    return value
+
+
+class Base(unittest.TestCase):
+    def problems(self, value) -> list[str]:
+        with self.assertRaises(ValidationError) as caught:
+            state.validate_state(value)
+        self.assertEqual(caught.exception.code, "INVALID")
+        self.assertTrue(caught.exception.problems, "a refusal must say what is wrong")
+        return caught.exception.problems
+
+    def assert_one_problem(self, value, fragment: str) -> None:
+        """Exactly one rule objects, and it names the field."""
+        found = self.problems(value)
+        self.assertEqual(len(found), 1, found)
+        self.assertIn(fragment, found[0])
+
+
+class ValidFormsTest(Base):
+    def test_handwritten_states_are_accepted_and_returned_unchanged(self):
+        for value in (minimal(), rich()):
+            before = copy.deepcopy(value)
+            self.assertIs(state.validate_state(value), value)
+            self.assertEqual(value, before)
+
+    def test_every_stage_name_is_accepted(self):
+        for prep in ("SURVEY", "ASK", "PLAN"):
+            value = minimal()
+            value["prep"] = prep
+            state.validate_state(value)
+        for prep in ("SHOW", "ORDER", "EXEC", "DONE"):
+            value = rich()
+            value["prep"] = prep
+            state.validate_state(value)
+        for stage in ("READY", "IMPLEMENT", "VERIFY", "PR", "REVIEW", "FIX", "MERGE_CHECK", "MERGING",
+                      "POST_MERGE", "DONE"):
+            value = rich()
+            value["execution"]["phases"]["P1"]["stage"] = stage
+            state.validate_state(value)
+        for wait in ("NEEDS_OWNER", "WAIT_PERMISSION", "WAIT_CHECKS", "WAIT_EXTERNAL_REVIEW", "WAIT_LIMIT",
+                     "PAUSED", "BLOCKED", "DONE"):
+            value = rich()
+            value["wait"]["state"] = wait
+            state.validate_state(value)
+
+    def test_the_constants_are_the_documented_lists(self):
+        self.assertEqual(state.SCHEMA, 1)
+        self.assertEqual(
+            state.PERMISSION_KINDS,
+            ("state_write", "push", "pull_request", "merge", "comment", "deploy", "paid", "background", "run_checks"),
+        )
+        self.assertEqual(state.PREP_STAGES, ("SURVEY", "ASK", "PLAN", "SHOW", "ORDER", "EXEC", "DONE"))
+        self.assertEqual(
+            state.PHASE_STAGES,
+            ("READY", "IMPLEMENT", "VERIFY", "PR", "REVIEW", "FIX", "MERGE_CHECK", "MERGING", "POST_MERGE", "DONE"),
+        )
+        self.assertEqual(
+            state.WAIT_STATES,
+            ("NEEDS_OWNER", "WAIT_PERMISSION", "WAIT_CHECKS", "WAIT_EXTERNAL_REVIEW", "WAIT_LIMIT", "PAUSED",
+             "BLOCKED", "DONE"),
+        )
+        self.assertEqual(state.VIEW_NAMES, ("PLAN.md", "DECISIONS.md", "STATUS.md"))
+
+
+class TopLevelTest(Base):
+    def test_only_an_object_is_a_state(self):
+        for value in (None, [], "state", 5, True):
+            with self.subTest(value=value):
+                self.assertEqual(self.problems(value), ["expected an object"])
+
+    def test_every_field_is_required(self):
+        for key in minimal():
+            with self.subTest(key=key):
+                value = minimal()
+                del value[key]
+                self.assert_one_problem(value, f"missing {key}")
+
+    def test_an_unknown_field_is_refused(self):
+        value = minimal()
+        value["approved"] = True
+        self.assert_one_problem(value, "unknown approved")
+
+    def test_a_key_that_is_not_text_is_a_validation_error(self):
+        value = minimal()
+        value[7] = "x"
+        value[("a", "b")] = "y"
+        found = self.problems(value)
+        self.assertEqual(len(found), 1)
+        self.assertIn("unknown", found[0])
+        self.assertIn("7", found[0])
+
+    def test_every_field_has_one_type(self):
+        wrong = {
+            "schema": "1",
+            "project_id": 5,
+            "revision": "0",
+            "created_at": 5,
+            "updated_at": None,
+            "language": 5,
+            "timezone": 5,
+            "repo": [],
+            "request": "text",
+            "mode": None,
+            "detection": [],
+            "prep": 1,
+            "survey": [],
+            "questions": {},
+            "grants": {},
+            "agreed_checks": {},
+            "plan": [],
+            "plan_version": "1",
+            "execution": [],
+            "wait": "PAUSED",
+            "pause_requested": 0,
+            "counters": [],
+            "views": [],
+        }
+        self.assertEqual(set(wrong), set(minimal()))
+        for key, bad in wrong.items():
+            with self.subTest(key=key):
+                value = minimal()
+                value[key] = bad
+                found = self.problems(value)
+                self.assertEqual(len(found), 1, found)
+                self.assertTrue(found[0].startswith(f"{key}: expected "), found[0])
+
+    def test_true_and_false_are_not_numbers(self):
+        for key in ("schema", "revision", "plan_version"):
+            with self.subTest(key=key):
+                value = minimal()
+                value[key] = True
+                self.assert_one_problem(value, f"{key}: expected int")
+
+    def test_a_number_is_not_a_flag(self):
+        value = minimal()
+        value["pause_requested"] = 1
+        self.assert_one_problem(value, "pause_requested: expected bool")
+
+    def test_all_wrong_types_are_reported_together(self):
+        value = minimal()
+        value["revision"] = "0"
+        value["mode"] = 3
+        value["views"] = None
+        found = self.problems(value)
+        self.assertEqual(len(found), 3)
+        self.assertEqual({item.split(":")[0] for item in found}, {"revision", "mode", "views"})
+
+    def test_all_broken_rules_are_reported_together(self):
+        value = minimal()
+        value["mode"] = "FREE"
+        value["revision"] = -1
+        value["repo"]["backend"] = "ftp"
+        found = self.problems(value)
+        self.assertEqual(len(found), 3)
+
+    def test_another_schema_is_refused(self):
+        for schema in (0, 2):
+            with self.subTest(schema=schema):
+                value = minimal()
+                value["schema"] = schema
+                self.assert_one_problem(value, "schema:")
+
+    def test_project_identifier_must_be_well_formed(self):
+        for bad in ("", "Reports", "reports export", "../reports", "-reports", "a" * 49, "reports/export", "nul"):
+            with self.subTest(bad=bad):
+                value = minimal()
+                value["project_id"] = bad
+                self.assert_one_problem(value, "project_id:")
+
+    def test_revision_is_not_negative(self):
+        value = minimal()
+        value["revision"] = -1
+        self.assert_one_problem(value, "revision:")
+
+    def test_times_have_the_stored_form(self):
+        for key in ("created_at", "updated_at"):
+            for bad in ("", "yesterday", "2030-01-01", "2030-01-01T00:00:00+00:00", "2030-13-01T00:00:00Z"):
+                with self.subTest(key=key, bad=bad):
+                    value = minimal()
+                    value[key] = bad
+                    self.assert_one_problem(value, f"{key}: expected a time")
+
+    def test_mode_and_preparation_stage_are_closed_lists(self):
+        value = minimal()
+        value["mode"] = "goal"
+        self.assert_one_problem(value, "mode:")
+        value = minimal()
+        value["prep"] = "IMPLEMENT"
+        self.assert_one_problem(value, "prep:")
+
+    def test_counters_are_numbers_from_zero(self):
+        for bad in (-1, True, "3", 1.5, None):
+            with self.subTest(bad=bad):
+                value = minimal()
+                value["counters"]["survey_rounds"] = bad
+                self.assert_one_problem(value, "counters.survey_rounds:")
+
+    def test_views_hold_hashes_of_the_generated_files_only(self):
+        value = minimal()
+        value["views"] = {"NOTES.md": "0" * 64}
+        self.assert_one_problem(value, "views.NOTES.md:")
+        value = minimal()
+        value["views"] = {"PLAN.md": 5}
+        self.assert_one_problem(value, "views.PLAN.md:")
+
+
+class RepoAndRequestTest(Base):
+    def test_repo_fields_are_exact(self):
+        value = minimal()
+        del value["repo"]["push"]
+        self.assert_one_problem(value, "repo: missing push")
+        value = minimal()
+        value["repo"]["token"] = "x"
+        self.assert_one_problem(value, "repo: unknown token")
+
+    def test_repo_values(self):
+        cases = (
+            ("host", 5, "repo.host:"),
+            ("slug", ["example", "reports"], "repo.slug:"),
+            ("target", "", "repo.target:"),
+            ("target", None, "repo.target:"),
+            ("backend", "github", "repo.backend:"),
+            ("backend", None, "repo.backend:"),
+            ("push", "yes", "repo.push:"),
+            ("push", 1, "repo.push:"),
+        )
+        for key, bad, fragment in cases:
+            with self.subTest(key=key, bad=bad):
+                value = minimal()
+                value["repo"][key] = bad
+                self.assert_one_problem(value, fragment)
+
+    def test_every_backend_name_is_accepted(self):
+        for backend in ("sim", "rest", "none"):
+            value = minimal()
+            value["repo"]["backend"] = backend
+            state.validate_state(value)
+
+    def test_request_fields_are_exact(self):
+        value = minimal()
+        del value["request"]["requester"]
+        self.assert_one_problem(value, "request: missing requester")
+        value = minimal()
+        value["request"]["approved"] = True
+        self.assert_one_problem(value, "request: unknown approved")
+
+    def test_request_values(self):
+        cases = (
+            ("text", "", "request.text:"),
+            ("text", "   \n", "request.text:"),
+            ("text", None, "request.text:"),
+            ("plan_only", "no", "request.plan_only:"),
+            ("plan_only", 0, "request.plan_only:"),
+            ("requester", 7, "request.requester:"),
+            ("plan_source", "docs/PLAN.md", "request.plan_source:"),
+            ("plan_source", {"path": "docs/PLAN.md"}, "request.plan_source:"),
+            ("plan_source", {"path": "a", "sha256": "b", "commit": None, "extra": 1}, "request.plan_source:"),
+            ("plan_source", {"path": 5, "sha256": "b", "commit": None}, "request.plan_source.path:"),
+            ("plan_source", {"path": "", "sha256": "b", "commit": None}, "request.plan_source.path:"),
+            ("plan_source", {"path": "a", "sha256": None, "commit": None}, "request.plan_source.sha256:"),
+            ("plan_source", {"path": "a", "sha256": "b", "commit": 5}, "request.plan_source.commit:"),
+        )
+        for key, bad, fragment in cases:
+            with self.subTest(key=key, bad=bad):
+                value = minimal()
+                value["request"][key] = bad
+                self.assert_one_problem(value, fragment)
+
+    def test_a_plan_source_with_or_without_a_commit_is_accepted(self):
+        for commit in (None, SHA_A):
+            value = minimal()
+            value["request"]["plan_source"] = {"path": "docs/PLAN.md", "sha256": "a" * 64, "commit": commit}
+            state.validate_state(value)
+
+
+class QuestionTest(Base):
+    def with_question(self, item) -> dict:
+        value = minimal()
+        value["questions"] = [item]
+        return value
+
+    def test_a_question_is_an_object_with_exact_fields(self):
+        self.assert_one_problem(self.with_question("Q1"), "questions[0]: expected an object")
+        item = open_question()
+        del item["material"]
+        self.assert_one_problem(self.with_question(item), "questions[0]: missing material")
+        item = open_question()
+        item["approved"] = True
+        self.assert_one_problem(self.with_question(item), "questions[0]: unknown approved")
+
+    def test_question_values(self):
+        cases = (
+            ("id", "", "questions[0].id:"),
+            ("id", 1, "questions[0].id:"),
+            ("kind", "technical", "questions[0].kind:"),
+            ("permission", "push", "questions[0].permission:"),
+            ("text", "  ", "questions[0].text:"),
+            ("text", None, "questions[0].text:"),
+            ("options", None, "questions[0].options:"),
+            ("options", ["all"], "questions[0].options[0]:"),
+            ("options", [{"id": "all", "text": "All"}], "questions[0].options[0]:"),
+            ("options", [{"id": "a", "text": "A", "consequence": "c", "extra": 1}], "questions[0].options[0]:"),
+            ("options", [{"id": 1, "text": "A", "consequence": "c"}], "questions[0].options[0]:"),
+            ("options", [{"id": "a", "text": None, "consequence": "c"}], "questions[0].options[0]:"),
+            ("options", [{"id": "a", "text": "A", "consequence": ["c"]}], "questions[0].options[0]:"),
+            ("recommended", 1, "questions[0].recommended:"),
+            ("reason", ["because"], "questions[0].reason:"),
+            ("material", "yes", "questions[0].material:"),
+            ("material", 1, "questions[0].material:"),
+            ("round", -1, "questions[0].round:"),
+            ("round", True, "questions[0].round:"),
+            ("round", "1", "questions[0].round:"),
+            ("status", "answered", "questions[0].status:"),
+            ("status", None, "questions[0].status:"),
+        )
+        for key, bad, fragment in cases:
+            with self.subTest(key=key, bad=bad):
+                item = open_question()
+                item[key] = bad
+                self.assert_one_problem(self.with_question(item), fragment)
+
+    def test_the_second_option_is_checked_too(self):
+        item = open_question()
+        item["options"][1] = {"id": "page"}
+        self.assert_one_problem(self.with_question(item), "questions[0].options[1]:")
+
+    def test_a_permission_question_names_a_known_right(self):
+        for bad in (None, "admin", "PUSH"):
+            with self.subTest(bad=bad):
+                item = permission_question()
+                item["permission"] = bad
+                self.assert_one_problem(self.with_question(item), "questions[0].permission:")
+
+    def test_every_right_can_be_asked(self):
+        for kind in state.PERMISSION_KINDS:
+            state.validate_state(self.with_question(permission_question(kind)))
+
+    def test_an_open_question_has_no_answer(self):
+        item = open_question()
+        item["answer"] = resolved_question()["answer"]
+        self.assert_one_problem(self.with_question(item), "an open question has no answer")
+
+    def test_a_resolved_question_needs_a_complete_answer(self):
+        item = resolved_question()
+        item["answer"] = None
+        self.assert_one_problem(self.with_question(item), "questions[0].answer:")
+        item = resolved_question()
+        del item["answer"]["quote"]
+        self.assert_one_problem(self.with_question(item), "questions[0].answer:")
+        item = resolved_question()
+        item["answer"]["approved"] = True
+        self.assert_one_problem(self.with_question(item), "questions[0].answer:")
+
+    def test_answer_values(self):
+        cases = (
+            ("quote", "", "questions[0].answer.quote:"),
+            ("quote", "   ", "questions[0].answer.quote:"),
+            ("quote", None, "questions[0].answer.quote:"),
+            ("delegated", "no", "questions[0].answer.delegated:"),
+            ("delegated", 0, "questions[0].answer.delegated:"),
+            ("at", "now", "questions[0].answer.at:"),
+            ("at", None, "questions[0].answer.at:"),
+            ("choice", 1, "questions[0].answer.choice:"),
+            ("text", ["free"], "questions[0].answer.text:"),
+        )
+        for key, bad, fragment in cases:
+            with self.subTest(key=key, bad=bad):
+                item = resolved_question()
+                item["answer"][key] = bad
+                self.assert_one_problem(self.with_question(item), fragment)
+
+    def test_a_product_question_may_be_delegated(self):
+        item = resolved_question()
+        item["answer"] = {"choice": None, "text": None, "delegated": True, "quote": "Decide it yourself.", "at": NOW}
+        state.validate_state(self.with_question(item))
+
+    def test_a_right_cannot_be_delegated(self):
+        """R-SURVEY-3: delegation grants no additional right."""
+        item = permission_question()
+        item["status"] = "resolved"
+        item["answer"] = {"choice": None, "text": None, "delegated": True, "quote": "Decide it yourself.", "at": NOW}
+        self.assert_one_problem(self.with_question(item), "a right cannot be delegated")
+
+    def test_question_identifiers_are_unique(self):
+        value = minimal()
+        value["questions"] = [open_question("Q1"), resolved_question("Q1")]
+        self.assert_one_problem(value, "questions[1].id: 'Q1' is used twice")
+
+    def test_a_problem_names_the_position_of_the_question(self):
+        value = minimal()
+        bad = open_question("Q3")
+        bad["material"] = None
+        value["questions"] = [open_question("Q1"), open_question("Q2"), bad]
+        self.assert_one_problem(value, "questions[2].material:")
+
+
+class GrantTest(Base):
+    def with_grant(self, item) -> dict:
+        value = minimal()
+        value["grants"] = [item]
+        return value
+
+    def test_a_grant_is_an_object_with_exact_fields(self):
+        self.assert_one_problem(self.with_grant("push"), "grants[0]: expected an object")
+        item = grant()
+        del item["quote"]
+        self.assert_one_problem(self.with_grant(item), "grants[0]: missing quote")
+        item = grant()
+        item["by"] = "the reviewer"
+        self.assert_one_problem(self.with_grant(item), "grants[0]: unknown by")
+
+    def test_grant_values(self):
+        cases = (
+            ("kind", "admin", "grants[0].kind:"),
+            ("kind", None, "grants[0].kind:"),
+            ("decision", "yes", "grants[0].decision:"),
+            ("decision", True, "grants[0].decision:"),
+            ("scope", None, "grants[0].scope:"),
+            ("scope", {"project_id": "reports-export"}, "grants[0].scope:"),
+            ("scope", {"project_id": "reports-export", "repo": None, "branch": "main", "all": True}, "grants[0].scope:"),
+            ("scope", {"project_id": "reports-export", "repo": 5, "branch": "main"}, "grants[0].scope.repo:"),
+            ("scope", {"project_id": "reports-export", "repo": None, "branch": ""}, "grants[0].scope.branch:"),
+            ("scope", {"project_id": "reports-export", "repo": None, "branch": None}, "grants[0].scope.branch:"),
+            ("quote", "", "grants[0].quote:"),
+            ("quote", "  ", "grants[0].quote:"),
+            ("quote", None, "grants[0].quote:"),
+            ("at", "today", "grants[0].at:"),
+            ("expires_at", "never", "grants[0].expires_at:"),
+            ("expires_at", 5, "grants[0].expires_at:"),
+            ("question_id", 5, "grants[0].question_id:"),
+        )
+        for key, bad, fragment in cases:
+            with self.subTest(key=key, bad=bad):
+                item = grant()
+                item[key] = bad
+                self.assert_one_problem(self.with_grant(item), fragment)
+
+    def test_a_decision_made_for_another_task_does_not_apply(self):
+        """R-SCOPE-1: permissions are not carried into a new task."""
+        item = grant()
+        item["scope"]["project_id"] = "other-task"
+        self.assert_one_problem(self.with_grant(item), "another task")
+
+    def test_a_grant_may_have_no_repository_no_question_and_an_expiry(self):
+        item = grant(expires_at=LATER)
+        item["scope"]["repo"] = None
+        item["question_id"] = None
+        state.validate_state(self.with_grant(item))
+
+    def test_a_command_is_a_list_of_texts(self):
+        for bad in ("python -m unittest", [], ["python", 3], [["python"]], None):
+            with self.subTest(bad=bad):
+                value = minimal()
+                value["agreed_checks"] = [["python", "-m", "unittest"], bad]
+                self.assert_one_problem(value, "agreed_checks[1]:")
+
+
+class ExecutionTest(Base):
+    def with_record(self, record, phase_id: str = "P1", current=None) -> dict:
+        value = minimal()
+        value["execution"] = {"current": current, "phases": {phase_id: record}}
+        return value
+
+    def test_execution_fields_are_exact(self):
+        value = minimal()
+        value["execution"] = {"current": None}
+        self.assert_one_problem(value, "execution: missing phases")
+        value = minimal()
+        value["execution"]["merged"] = True
+        self.assert_one_problem(value, "execution: unknown merged")
+
+    def test_execution_values(self):
+        value = minimal()
+        value["execution"]["current"] = 1
+        self.assert_one_problem(value, "execution.current:")
+        value = minimal()
+        value["execution"]["phases"] = []
+        self.assert_one_problem(value, "execution.phases:")
+
+    def test_the_current_phase_has_a_record(self):
+        self.assert_one_problem(self.with_record(phase_record(), current="P2"), "execution.current:")
+        state.validate_state(self.with_record(phase_record(), current="P1"))
+
+    def test_a_phase_key_is_a_phase_identifier(self):
+        for bad in ("../P1", "P 1", "", "a/b", "NUL", "P1.", "a..b", "x.lock"):
+            with self.subTest(bad=bad):
+                self.assert_one_problem(self.with_record(phase_record(), bad), "not a phase identifier")
+
+    def test_a_record_is_an_object_with_exact_fields(self):
+        self.assert_one_problem(self.with_record("READY"), "execution.phases[P1]: expected an object")
+        for key in phase_record():
+            with self.subTest(key=key):
+                record = phase_record()
+                del record[key]
+                self.assert_one_problem(self.with_record(record), f"execution.phases[P1]: missing {key}")
+        record = phase_record()
+        record["approved"] = True
+        self.assert_one_problem(self.with_record(record), "execution.phases[P1]: unknown approved")
+
+    def test_record_values(self):
+        cases = (
+            ("stage", "MERGED", ".stage:"),
+            ("stage", None, ".stage:"),
+            ("branch", 5, ".branch:"),
+            ("worktree", 5, ".worktree:"),
+            ("base_sha", 5, ".base_sha:"),
+            ("head_sha", 5, ".head_sha:"),
+            ("review_run", 5, ".review_run:"),
+            ("pr", 0, ".pr:"),
+            ("pr", -3, ".pr:"),
+            ("pr", "12", ".pr:"),
+            ("pr", True, ".pr:"),
+            ("round", -1, ".round:"),
+            ("round", True, ".round:"),
+            ("round", None, ".round:"),
+            ("fix_rounds", -1, ".fix_rounds:"),
+            ("fix_rounds", "0", ".fix_rounds:"),
+            ("commits", None, ".commits:"),
+            ("verifications", {}, ".verifications:"),
+            ("reviews", "PASS", ".reviews:"),
+            ("open_findings", 0, ".open_findings:"),
+            ("pending_fix", "review", ".pending_fix:"),
+            ("pending_fix", [], ".pending_fix:"),
+        )
+        for key, bad, fragment in cases:
+            with self.subTest(key=key, bad=bad):
+                record = phase_record()
+                record[key] = bad
+                self.assert_one_problem(self.with_record(record), "execution.phases[P1]" + fragment)
+
+    def test_a_record_with_values_is_accepted(self):
+        record = phase_record("FIX")
+        record.update({"pr": 1, "round": 2, "fix_rounds": 1, "pending_fix": {"source": "review"},
+                       "review_run": "run-1", "worktree": "work/p1"})
+        state.validate_state(self.with_record(record))
+
+
+class WaitTest(Base):
+    def with_wait(self, **changes) -> dict:
+        value = minimal()
+        value["wait"] = {"state": "NEEDS_OWNER", "since": NOW, "observation": "o", "next_step": "n", "wake": "manual"}
+        value["wait"].update(changes)
+        return value
+
+    def test_wait_fields_are_exact(self):
+        value = self.with_wait()
+        del value["wait"]["wake"]
+        self.assert_one_problem(value, "wait: missing wake")
+        self.assert_one_problem(self.with_wait(approved=True), "wait: unknown approved")
+
+    def test_wait_values(self):
+        cases = (
+            ("state", "WAITING", "wait.state:"),
+            ("state", None, "wait.state:"),
+            ("since", "today", "wait.since:"),
+            ("since", None, "wait.since:"),
+            ("observation", None, "wait.observation:"),
+            ("next_step", 5, "wait.next_step:"),
+            ("wake", None, "wait.wake:"),
+        )
+        for key, bad, fragment in cases:
+            with self.subTest(key=key, bad=bad):
+                self.assert_one_problem(self.with_wait(**{key: bad}), fragment)
+
+
+class PlanTest(Base):
+    def test_a_run_cannot_be_past_planning_without_a_plan(self):
+        """R-GOALMODE-5: no implementation state can exist before a plan."""
+        for prep in ("SHOW", "ORDER", "EXEC", "DONE"):
+            with self.subTest(prep=prep):
+                value = minimal()
+                value["prep"] = prep
+                self.assert_one_problem(value, "plan:")
+
+    def test_the_stored_plan_lists_its_phases(self):
+        for bad in ({}, {"phases": None}, {"phases": {"P1": {}}}):
+            with self.subTest(bad=bad):
+                value = minimal()
+                value["plan"] = bad
+                self.assert_one_problem(value, "plan.phases: expected a list")
+
+    def test_every_phase_of_the_plan_has_an_identifier(self):
+        for bad in ("P1", {}, {"id": None}, {"id": "a/b"}, {"id": "../x"}, {"id": "con"}):
+            with self.subTest(bad=bad):
+                value = minimal()
+                value["plan"] = {"phases": [{"id": "P1"}, bad]}
+                self.assert_one_problem(value, "plan.phases[1].id:")
+
+    def test_phase_identifiers_differ_by_more_than_case(self):
+        """``P1`` and ``p1`` would share one branch and one directory."""
+        for second in ("P1", "p1"):
+            with self.subTest(second=second):
+                value = minimal()
+                value["plan"] = {"phases": [{"id": "P1"}, {"id": second}]}
+                self.assert_one_problem(value, "plan.phases[1].id:")
+
+    def test_the_helpers_work_on_every_plan_the_validator_accepts(self):
+        value = minimal()
+        value["plan"] = {"phases": []}
+        state.validate_state(value)
+        self.assertEqual(state.phase_ids(value), [])
+        self.assertIsNone(state.next_phase(value))
+
+
+class NewStateTest(unittest.TestCase):
+    def test_a_new_goal_run(self):
+        detection = {"mode": "GOAL", "stages": [], "evidence": [], "ambiguous_order": False}
+        value = state.new_state(
+            project_id="reports-export",
+            request_text="Add report export",
+            mode="GOAL",
+            detection=detection,
+            target="main",
+            now=NOW,
+        )
+        self.assertEqual(value, minimal())
+
+    def test_a_new_plan_run_starts_at_planning_and_keeps_what_it_was_given(self):
+        source = {"path": "docs/EXPORT_PLAN.md", "sha256": "b" * 64, "commit": SHA_A}
+        value = state.new_state(
+            project_id="reports-export",
+            request_text="Phase 1: CSV",
+            mode="PLAN",
+            detection={"mode": "PLAN"},
+            target="release/1.x",
+            now=NOW,
+            host="github.example",
+            slug="example/reports",
+            backend="sim",
+            push=True,
+            plan_source=source,
+            plan_only=True,
+            requester="demo",
+            language="ru",
+            timezone="Europe/Rome",
+        )
+        expected = minimal()
+        expected.update({"mode": "PLAN", "prep": "PLAN", "language": "ru", "timezone": "Europe/Rome",
+                         "detection": {"mode": "PLAN"}})
+        expected["repo"] = {"host": "github.example", "slug": "example/reports", "target": "release/1.x",
+                            "backend": "sim", "push": True}
+        expected["request"] = {"text": "Phase 1: CSV", "plan_source": source, "plan_only": True, "requester": "demo"}
+        self.assertEqual(value, expected)
+
+    def test_a_new_run_inherits_nothing(self):
+        """P1-AC12: a task of another user starts without decisions or permissions."""
+        value = state.new_state(project_id="other-task", request_text="Another task", mode="GOAL",
+                                detection={}, target="main", now=LATER)
+        for key in ("questions", "grants", "agreed_checks"):
+            self.assertEqual(value[key], [], key)
+        self.assertIsNone(value["plan"])
+        self.assertIsNone(value["survey"])
+        self.assertIsNone(value["language"])
+        for kind in state.PERMISSION_KINDS:
+            self.assertFalse(state.is_granted(value, kind, now=LATER))
+
+    def test_wrong_arguments_are_refused(self):
+        cases = (
+            {"mode": "FREE"},
+            {"project_id": "Bad Id"},
+            {"request_text": " "},
+            {"target": ""},
+            {"backend": "ftp"},
+            {"now": "today"},
+        )
+        for change in cases:
+            arguments = {"project_id": "reports-export", "request_text": "Add report export", "mode": "GOAL",
+                         "detection": {}, "target": "main", "now": NOW}
+            arguments.update(change)
+            with self.subTest(change=change), self.assertRaises(ValidationError):
+                state.new_state(**arguments)
+
+
+class QuestionHelpersTest(unittest.TestCase):
+    def test_open_questions_keeps_order_and_skips_resolved_ones(self):
+        value = rich()
+        self.assertEqual([item["id"] for item in state.open_questions(value)], ["Q1", "G-push"])
+        self.assertEqual(state.open_questions(minimal()), [])
+
+    def test_find_question(self):
+        value = rich()
+        self.assertIs(state.find_question(value, "Q2"), value["questions"][1])
+        self.assertIsNone(state.find_question(value, "Q9"))
+        self.assertIsNone(state.find_question(value, "q2"))
+
+
+class GrantHelpersTest(unittest.TestCase):
+    def test_the_latest_decision_about_a_right_counts(self):
+        value = minimal()
+        value["grants"] = [grant("push", "granted"), grant("merge", "granted"), grant("push", "refused")]
+        self.assertIs(state.grant_for(value, "push"), value["grants"][2])
+        self.assertIs(state.grant_for(value, "merge"), value["grants"][1])
+        self.assertIsNone(state.grant_for(value, "deploy"))
+        self.assertFalse(state.is_granted(value, "push", now=NOW))
+        value["grants"].append(grant("push", "granted"))
+        self.assertTrue(state.is_granted(value, "push", now=NOW))
+
+    def test_only_an_explicit_grant_is_a_grant(self):
+        value = minimal()
+        value["grants"] = [grant("push", "granted"), grant("deploy", "refused")]
+        self.assertTrue(state.is_granted(value, "push"))
+        self.assertFalse(state.is_granted(value, "deploy"))
+        for kind in ("state_write", "pull_request", "merge", "comment", "paid", "background", "run_checks"):
+            with self.subTest(kind=kind):
+                self.assertFalse(state.is_granted(value, kind))
+
+    def test_one_right_implies_no_other(self):
+        value = minimal()
+        value["grants"] = [grant("merge", "granted")]
+        for kind in state.PERMISSION_KINDS:
+            with self.subTest(kind=kind):
+                self.assertEqual(state.is_granted(value, kind), kind == "merge")
+
+    def test_a_grant_ends_at_its_expiry(self):
+        value = minimal()
+        value["grants"] = [grant("push", expires_at="2030-06-01T00:00:00Z")]
+        self.assertTrue(state.is_granted(value, "push", now="2030-05-31T23:59:59Z"))
+        self.assertFalse(state.is_granted(value, "push", now="2030-06-01T00:00:00Z"))
+        self.assertFalse(state.is_granted(value, "push", now="2030-06-01T00:00:01Z"))
+        self.assertFalse(state.is_granted(value, "push", now="2031-01-01T00:00:00Z"))
+
+    def test_without_the_time_a_limited_grant_cannot_be_relied_on(self):
+        value = minimal()
+        value["grants"] = [grant("push", expires_at="2999-01-01T00:00:00Z")]
+        self.assertFalse(state.is_granted(value, "push"))
+        self.assertFalse(state.is_granted(value, "push", now=None))
+
+    def test_an_expiry_is_compared_as_a_moment_not_as_text(self):
+        """Another spelling of a time that the validator accepts must not outlive its moment."""
+        for expires in ("2030-3-01T00:00:00Z", "2030-03-01t00:00:00z"):
+            with self.subTest(expires=expires):
+                value = minimal()
+                value["grants"] = [grant("push", expires_at=expires)]
+                state.validate_state(value)
+                self.assertTrue(state.is_granted(value, "push", now="2030-02-28T23:59:59Z"))
+                self.assertFalse(state.is_granted(value, "push", now="2030-03-01T00:00:00Z"))
+                self.assertFalse(state.is_granted(value, "push", now="2030-03-01T12:00:00Z"))
+                self.assertFalse(state.is_granted(value, "push", now="2030-10-01T00:00:00Z"))
+
+    def test_an_unreadable_time_grants_nothing(self):
+        value = minimal()
+        value["grants"] = [grant("push", expires_at="2999-01-01T00:00:00Z")]
+        for now in ("1", "soon", "", 5):
+            with self.subTest(now=now):
+                self.assertFalse(state.is_granted(value, "push", now=now))
+
+
+class PhaseHelpersTest(unittest.TestCase):
+    def test_phase_ids_follow_the_plan(self):
+        self.assertEqual(state.phase_ids(rich()), ["P1", "P2"])
+        self.assertEqual(state.phase_ids(minimal()), [])
+
+    def test_phase_plan_returns_the_phase_or_refuses(self):
+        value = rich()
+        self.assertIs(state.phase_plan(value, "P2"), value["plan"]["phases"][1])
+        for unknown in ("P3", "p1", ""):
+            with self.subTest(unknown=unknown), self.assertRaises(StateError):
+                state.phase_plan(value, unknown)
+        with self.assertRaises(StateError):
+            state.phase_plan(minimal(), "P1")
+
+    def test_phase_exec_creates_the_record_once(self):
+        value = rich()
+        existing = value["execution"]["phases"]["P1"]
+        self.assertIs(state.phase_exec(value, "P1"), existing)
+        created = state.phase_exec(value, "P2")
+        self.assertEqual(created, phase_record("READY"))
+        self.assertIs(state.phase_exec(value, "P2"), created)
+        self.assertEqual(list(value["execution"]["phases"]), ["P1", "P2"])
+        state.validate_state(value)
+
+    def test_phase_exec_refuses_a_phase_outside_the_plan(self):
+        value = rich()
+        before = copy.deepcopy(value)
+        with self.assertRaises(StateError):
+            state.phase_exec(value, "P9")
+        self.assertEqual(value, before)
+        value = minimal()
+        with self.assertRaises(StateError):
+            state.phase_exec(value, "P1")
+        self.assertEqual(value, minimal())
+
+    def test_new_records_do_not_share_lists(self):
+        first, second = state.new_phase_exec(), state.new_phase_exec()
+        first["commits"].append("x")
+        self.assertEqual(second["commits"], [])
+
+    def test_current_phase(self):
+        self.assertEqual(state.current_phase(rich()), "P1")
+        self.assertIsNone(state.current_phase(minimal()))
+
+    def test_next_phase_is_the_first_that_is_not_done(self):
+        value = rich()
+        self.assertEqual(state.next_phase(value), "P1")
+        value["execution"]["phases"]["P1"]["stage"] = "DONE"
+        self.assertEqual(state.next_phase(value), "P2")
+        value["execution"]["phases"]["P2"] = phase_record("POST_MERGE")
+        self.assertEqual(state.next_phase(value), "P2")
+        value["execution"]["phases"]["P2"]["stage"] = "DONE"
+        self.assertIsNone(state.next_phase(value))
+        self.assertIsNone(state.next_phase(minimal()))
+
+    def test_next_phase_follows_plan_order_not_record_order(self):
+        value = rich()
+        value["execution"]["phases"] = {"P2": phase_record("READY"), "P1": phase_record("READY")}
+        value["execution"]["current"] = None
+        self.assertEqual(state.next_phase(value), "P1")
+
+    def test_phase_branch(self):
+        self.assertEqual(state.phase_branch("reports-export", "P1"), "gvidanto/reports-export/p1")
+        self.assertEqual(state.phase_branch("run-1", "M2.b"), "gvidanto/run-1/m2.b")
+
+
+class WaitHelpersTest(unittest.TestCase):
+    def test_set_wait_records_everything(self):
+        value = minimal()
+        state.set_wait(value, "NEEDS_OWNER", now=NOW, observation="Four questions are open", next_step="Answer them")
+        self.assertEqual(
+            value["wait"],
+            {"state": "NEEDS_OWNER", "since": NOW, "observation": "Four questions are open",
+             "next_step": "Answer them", "wake": "manual"},
+        )
+        state.validate_state(value)
+
+    def test_since_is_kept_while_the_same_wait_lasts(self):
+        value = minimal()
+        state.set_wait(value, "WAIT_CHECKS", now=NOW, observation="first", next_step="look again")
+        state.set_wait(value, "WAIT_CHECKS", now=LATER, observation="second", next_step="look again", wake="timer")
+        self.assertEqual(value["wait"]["since"], NOW)
+        self.assertEqual(value["wait"]["observation"], "second")
+        self.assertEqual(value["wait"]["wake"], "timer")
+
+    def test_since_restarts_with_another_wait_state(self):
+        value = minimal()
+        state.set_wait(value, "WAIT_CHECKS", now=NOW, observation="o", next_step="n")
+        state.set_wait(value, "BLOCKED", now=LATER, observation="o", next_step="n")
+        self.assertEqual(value["wait"]["since"], LATER)
+        self.assertEqual(value["wait"]["state"], "BLOCKED")
+
+    def test_an_unknown_wait_state_is_refused_and_changes_nothing(self):
+        value = minimal()
+        state.set_wait(value, "PAUSED", now=NOW, observation="o", next_step="n")
+        before = copy.deepcopy(value)
+        for unknown in ("WAITING", "paused", "", None):
+            with self.subTest(unknown=unknown), self.assertRaises(StateError):
+                state.set_wait(value, unknown, now=LATER, observation="x", next_step="y")
+        self.assertEqual(value, before)
+
+    def test_every_wait_state_can_be_set(self):
+        for name in state.WAIT_STATES:
+            value = minimal()
+            state.set_wait(value, name, now=NOW, observation="o", next_step="n")
+            self.assertEqual(value["wait"]["state"], name)
+            state.validate_state(value)
+
+    def test_clear_wait(self):
+        value = minimal()
+        state.set_wait(value, "PAUSED", now=NOW, observation="o", next_step="n")
+        state.clear_wait(value)
+        self.assertIsNone(value["wait"])
+
+
+class IdentifierTest(unittest.TestCase):
+    def test_project_identifiers(self):
+        for good in ("a", "reports-export", "run-20300101t000000z", "0", "a" * 48, "console", "com0", "null"):
+            with self.subTest(good=good):
+                self.assertTrue(state.is_project_id(good))
+        for bad in ("", "A", "Reports", "-a", "a b", "a_b", "a.b", "a/b", "..", "a" * 49, "é", "a\n", None, 5,
+                    ["a"], "con", "prn", "aux", "nul", "com1", "com9", "lpt1", "lpt9"):
+            with self.subTest(bad=bad):
+                self.assertFalse(state.is_project_id(bad))
+
+    def test_phase_identifiers(self):
+        for good in ("P1", "p1", "M2", "S3", "1", "P1.a", "phase-2", "A_b", "a" * 32, "CONSOLE", "COM0", "P1.locked"):
+            with self.subTest(good=good):
+                self.assertTrue(state.is_phase_id(good))
+        for bad in ("", ".", "..", ".P1", "-P1", "_P1", "P1.", "P 1", "P/1", "P\\1", "P:1", "a" * 33, "Этап1", "P1\n",
+                    None, 1, "a..b", "P1.lock", "P1.LOCK", "NUL", "nul", "Con", "AUX", "PRN", "COM1", "lpt5",
+                    "nul.txt", "CON.P1"):
+            with self.subTest(bad=bad):
+                self.assertFalse(state.is_phase_id(bad))
+
+    def test_make_project_id_uses_the_first_words_and_the_time(self):
+        self.assertEqual(
+            state.make_project_id("Add CSV export of the report, with tests", NOW),
+            "add-csv-export-of-20300101t000000z",
+        )
+        self.assertEqual(state.make_project_id("Fix: login!", "2031-12-31T23:59:58Z"), "fix-login-20311231t235958z")
+
+    def test_make_project_id_with_text_that_has_no_latin_letters(self):
+        for text in ("Добавить экспорт отчёта", "报告导出", "レポートのエクスポート", "", "   ", "!!! ???", "—"):
+            with self.subTest(text=text):
+                self.assertEqual(state.make_project_id(text, NOW), "run-20300101t000000z")
+
+    def test_make_project_id_keeps_the_latin_part_of_mixed_text(self):
+        self.assertEqual(state.make_project_id("Добавить экспорт CSV в отчёт v2", NOW), "csv-v2-20300101t000000z")
+        self.assertEqual(state.make_project_id("Añadir exportación", NOW), "a-adir-exportaci-n-20300101t000000z")
+
+    def test_make_project_id_is_always_a_project_identifier(self):
+        texts = (
+            "x" * 200,
+            "a-" * 100,
+            "word " * 50,
+            "antidisestablishmentarianism supercalifragilistic expialidocious again",
+            "İstanbul İhracat",
+            "CON",
+            "nul",
+            "../../etc/passwd",
+            "UPPER CASE REQUEST",
+            "tab\tseparated\nlines",
+        )
+        for text in texts:
+            with self.subTest(text=text[:20]):
+                identifier = state.make_project_id(text, NOW)
+                self.assertTrue(state.is_project_id(identifier), identifier)
+                self.assertLessEqual(len(identifier), 48)
+                self.assertTrue(identifier.endswith("-20300101t000000z"), identifier)
+
+    def test_make_project_id_differs_by_time(self):
+        first = state.make_project_id("Add report export", NOW)
+        second = state.make_project_id("Add report export", "2030-01-01T00:00:01Z")
+        self.assertNotEqual(first, second)
+
+
+if __name__ == "__main__":
+    unittest.main()

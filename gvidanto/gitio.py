@@ -89,6 +89,8 @@ _LOG_OPTIONS = (
 #: Read-only commands keyed by subcommand.
 READ_ONLY_RULES: Mapping[str, _Rule] = {
     "cat-file": _rule("-e", "-t", "-s", "-p", max_positional=2, min_positional=1),
+    # One path, answered by the exit code. ``--stdin`` is deliberately absent.
+    "check-ignore": _rule("-q", "--quiet", max_positional=1, min_positional=1),
     "diff": _rule(*_DIFF_OPTIONS, "--quiet", "--exit-code", "--cached", "--staged", "--merge-base"),
     "for-each-ref": _rule("--format", "--sort", "--count", "--points-at", "--merged", "--no-merged", "--contains"),
     "log": _rule(*_DIFF_OPTIONS, *_LOG_OPTIONS, "--follow", numeric=True),

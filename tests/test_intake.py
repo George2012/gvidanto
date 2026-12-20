@@ -1,0 +1,817 @@
+"""Input-mode detection and the plan file (P1-AC2, R-ZERO-3, R-ZERO-4).
+
+Expected modes, identifiers, labels and criteria are written out by hand:
+no expectation is computed with the module under test.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import hashlib
+import os
+import tempfile
+import unittest
+from pathlib import Path
+
+import _support
+from _support import FakeRunner, Reply, git_args, real_git
+
+from gvidanto import intake, proc, state
+from gvidanto.errors import SourceMissing, ToolMissing, ValidationError
+
+EXAMPLE_TABLE = """The plan for the report export:
+
+| Phase | Result | How to check |
+| --- | --- | --- |
+| P1 | CSV generation honouring current rights and filters | Tests exclude foreign rows and cover the header of an empty file |
+| P2 | Download from the report screen | An end-to-end test compares the downloaded CSV with the expected data |
+"""
+
+HEADINGS_EN = """# Export plan
+
+Some introduction.
+
+## Phase 1: CSV generation
+Build the generator.
+
+Acceptance criteria:
+- The header is kept   for an empty result
+- [ ] Foreign rows are excluded
+
+## Phase 2: Download
+Add the button to the report screen.
+"""
+
+HEADINGS_RU = """# План экспорта
+
+## Этап 1. Генерация CSV
+Сделать генератор.
+
+Критерии приёмки:
+- Заголовок сохраняется для пустого результата
+- Чужие строки исключены
+
+## Этап 2. Скачивание
+Добавить кнопку на экран отчёта.
+"""
+
+# name, text, from_plan_flag, expected mode, expected stage ids, expected ambiguous_order
+MODE_TABLE = (
+    ("goal in one sentence", "Add CSV export of the report, with tests and documentation", False, "GOAL", [], False),
+    ("goal in one sentence, Russian", "Добавь экспорт отчёта в CSV с тестами и документацией", False, "GOAL", [], False),
+    ("numbered wish list", "1. Export to CSV\n2. A download button\n3. Documentation", False, "GOAL", [], True),
+    ("numbered wish list, brackets", "1) Export to CSV\n2) A download button", False, "GOAL", [], True),
+    ("numbered wish list, Russian", "Хочу:\n1. Экспорт в CSV\n2. Кнопку скачивания\n3. Документацию", False, "GOAL", [], True),
+    ("bulleted wish list", "- Export to CSV\n- A download button", False, "GOAL", [], False),
+    ("one numbered item is not a list", "1. Export to CSV", False, "GOAL", [], False),
+    (
+        "specification with headings",
+        "# Report export\n\n## Background\nUsers ask for it.\n\n## Requirements\n- CSV\n- All pages\n",
+        False, "GOAL", [], False,
+    ),
+    (
+        "specification given as a plan file",
+        "# Report export\n\n## Background\nUsers ask for it.\n\n## Requirements\n- CSV\n- All pages\n",
+        True, "GOAL", [], False,
+    ),
+    (
+        "specification, Russian, given as a plan file",
+        "# Экспорт отчёта\n\n## Контекст\nПользователи просят.\n\n## Требования\n1. CSV\n2. Все страницы\n",
+        True, "GOAL", [], True,
+    ),
+    ("stages as headings", HEADINGS_EN, False, "PLAN", ["P1", "P2"], False),
+    ("stages as headings, Russian", HEADINGS_RU, False, "PLAN", ["P1", "P2"], False),
+    ("stages as headings, from a plan file", HEADINGS_EN, True, "PLAN", ["P1", "P2"], False),
+    ("stages as list items", "The plan:\n- Phase 1: export\n- Phase 2: button\n", False, "PLAN", ["P1", "P2"], False),
+    (
+        "stages as numbered list items",
+        "1. Phase 1: export\n2. Phase 2: button\n3. Phase 3: documentation\n",
+        False, "PLAN", ["P1", "P2", "P3"], False,
+    ),
+    ("stages as list items, Russian", "* Шаг 1 — экспорт\n* Шаг 2 — кнопка\n", False, "PLAN", ["P1", "P2"], False),
+    (
+        "stages as bold lines",
+        "**Stage 1: Export**\nBuild it.\n\n**Stage 2: Button**\nAdd it.\n",
+        False, "PLAN", ["P1", "P2"], False,
+    ),
+    (
+        "stages as bold lines, bold label only",
+        "**Этап 1.** Экспорт\n\n__Этап 2__ Кнопка\n",
+        False, "PLAN", ["P1", "P2"], False,
+    ),
+    ("stages as plain lines", "Phase 1: build the export\nPhase 2: add the button", False, "PLAN", ["P1", "P2"], False),
+    ("stages as plain lines, Russian", "Этап 1. Экспорт CSV\nЭтап 2. Кнопка скачивания", False, "PLAN", ["P1", "P2"], False),
+    ("stages as plain labels on their own line", "Phase 1\nExport.\n\nPhase 2\nButton.", False, "PLAN", ["P1", "P2"], False),
+    ("stages as a table", EXAMPLE_TABLE, False, "PLAN", ["P1", "P2"], False),
+    (
+        "stages as a numbered table, Russian",
+        "| № | Этап | Критерии |\n|---|---|---|\n| 1 | Экспорт | Тесты проходят |\n| 2 | Кнопка | |\n",
+        False, "PLAN", ["P1", "P2"], False,
+    ),
+    (
+        "stages as a table with a plural header and numbers",
+        "| Phases | Result |\n| --- | --- |\n| 1 | Export |\n| 2 | Button |\n",
+        False, "PLAN", ["P1", "P2"], False,
+    ),
+    (
+        "table rows that begin with a stage word",
+        "| What | Result |\n| --- | --- |\n| Phase 1 | Export |\n| Phase 2 | Button |\n",
+        False, "PLAN", ["P1", "P2"], False,
+    ),
+    ("bare ids in headings", "## P1 CSV generation\nText.\n\n## M2 Download\n", False, "PLAN", ["P1", "M2"], False),
+    (
+        "bare ids in a table without a stage header",
+        "| ID | Result |\n| --- | --- |\n| P1 | Export |\n| P2 | Button |\n",
+        False, "PLAN", ["P1", "P2"], False,
+    ),
+    ("stage words with their own ids", "## Milestone M1: export\n## Milestone M2: button\n", False, "PLAN", ["M1", "M2"], False),
+    ("lettered stages", "## Phase A: export\n## Phase B: button\n", False, "PLAN", ["PA", "PB"], False),
+    ("a single numbered stage as a heading", "## Phase 1: Export\nDo it.\n", False, "PLAN", ["P1"], False),
+    ("a single numbered stage as a list item", "- Этап 1: экспорт\n", False, "PLAN", ["P1"], False),
+    ("a single numbered stage as a bold line", "**Phase 1** Export\n", False, "PLAN", ["P1"], False),
+    (
+        "a single numbered stage as a table row",
+        "| Phase | Result |\n| --- | --- |\n| 1 | Export |\n",
+        False, "PLAN", ["P1"], False,
+    ),
+    ("a single plain line is not a plan", "Phase 1: export everything", False, "GOAL", [], False),
+    ("a single bare id is not a plan", "## P1 bugs\nFix them.\n", False, "GOAL", [], False),
+    ("a single lettered stage is not a plan", "## Phase A: export\n", False, "GOAL", [], False),
+    (
+        "prose that mentions a phase",
+        "We finished the first phase last year. In phase 2 of the project we want an export of the report.",
+        False, "GOAL", [], False,
+    ),
+    (
+        "prose that mentions a phase, Russian",
+        "Первый этап мы закончили в прошлом году, теперь на этапе 2 нужен экспорт отчёта.",
+        False, "GOAL", [], False,
+    ),
+    ("prose in a heading", "## The next phase of the product\nAdd the export.\n", False, "GOAL", [], False),
+    (
+        "list items that only start like a stage",
+        "- Step 1 of the wizard fails\n- Step 2 of the wizard is slow\n",
+        False, "GOAL", [], False,
+    ),
+    ("a product name is not a stage id", "## S3-compatible storage\n## S3.example upload\n", False, "GOAL", [], False),
+    ("a ratio is not a stage number", "Phase 1.5x faster\nPhase 2.5x faster", False, "GOAL", [], False),
+    ("other letters are not stage ids", "## Q3 goals\n## Q4 goals\n", False, "GOAL", [], False),
+    ("plurals are not markers", "## Phases 1 and 2\n## Stages 3 and 4\n", False, "GOAL", [], False),
+    (
+        "markers inside a code block",
+        "Example of a plan file:\n```\n## Phase 1: a\n## Phase 2: b\n```\nPlease add an export.",
+        False, "GOAL", [], False,
+    ),
+    ("empty text", "  \n", False, "GOAL", [], False),
+    ("Spanish", "Fase 1: exportar\nFase 2: descargar", False, "PLAN", ["P1", "P2"], False),
+    ("French", "## Étape 1 : export\n## Étape 2 : bouton\n", False, "PLAN", ["P1", "P2"], False),
+    ("German", "- Schritt 1: Export\n- Schritt 2: Knopf\n", False, "PLAN", ["P1", "P2"], False),
+    ("Chinese", "阶段1：导出\n阶段2：下载", False, "PLAN", ["P1", "P2"], False),
+    ("Japanese", "## フェーズ 1 エクスポート\n## フェーズ 2 ダウンロード\n", False, "PLAN", ["P1", "P2"], False),
+)
+
+
+class ModeTest(unittest.TestCase):
+    def test_table_of_inputs(self) -> None:
+        for name, text, flag, mode, ids, ambiguous in MODE_TABLE:
+            with self.subTest(case=name):
+                found = intake.detect(text, from_plan_flag=flag)
+                self.assertEqual(found.mode, mode)
+                self.assertEqual([stage.id for stage in found.stages], ids)
+                self.assertIs(found.ambiguous_order, ambiguous)
+                self.assertTrue(found.evidence)
+                self.assertTrue(all(isinstance(item, str) and item for item in found.evidence))
+
+    def test_the_plan_flag_never_changes_the_mode(self) -> None:
+        for name, text, _flag, mode, ids, _ambiguous in MODE_TABLE:
+            with self.subTest(case=name):
+                for flag in (False, True):
+                    found = intake.detect(text, from_plan_flag=flag)
+                    self.assertEqual((found.mode, [stage.id for stage in found.stages]), (mode, ids))
+
+    def test_the_same_text_always_gives_the_same_answer(self) -> None:
+        for name, text, flag, _mode, _ids, _ambiguous in MODE_TABLE:
+            with self.subTest(case=name):
+                first = intake.detect(text, from_plan_flag=flag)
+                self.assertEqual(intake.detect(text, from_plan_flag=flag), first)
+                windows = text.replace("\n", "\r\n")
+                self.assertEqual(intake.detect(windows, from_plan_flag=flag).to_dict(), first.to_dict())
+
+    def test_every_stage_id_can_name_a_phase(self) -> None:
+        for name, text, flag, _mode, _ids, _ambiguous in MODE_TABLE:
+            for stage in intake.detect(text, from_plan_flag=flag).stages:
+                with self.subTest(case=name, stage=stage.id):
+                    self.assertTrue(state.is_phase_id(stage.id))
+
+    def test_a_goal_has_no_stages_and_says_why(self) -> None:
+        found = intake.detect("1. Export to CSV\n2. A download button")
+        self.assertEqual(found.stages, [])
+        self.assertIn("no line marks a stage with a stage word and a number or with a stage identifier", found.evidence)
+        self.assertTrue(any("numbered list of 2 items" in item for item in found.evidence))
+
+    def test_the_reasons_for_a_goal_are_exactly_these(self) -> None:
+        nothing = "no line marks a stage with a stage word and a number or with a stage identifier"
+        cases = (
+            ("Just a goal.", [nothing], False),
+            (
+                "# Export\n- one\n- two\n",
+                [nothing, "a list of 2 items without stage words", "1 heading(s), none of which marks a stage"],
+                False,
+            ),
+            ("- one\ntext\n", [nothing], False),
+            (
+                "1. a\n2. b\n- c\n- d\n",
+                [nothing, "a numbered list of 2 items without stage words: whether the order is mandatory is not known"],
+                True,
+            ),
+            ("", [nothing, "the text is empty"], False),
+            ("  \n\n", [nothing, "the text is empty"], False),
+            # A table inside a code block is not read, and its stage word is not reported.
+            (
+                "```\n| Phase | Result |\n|---|---|\n| 1 | x |\n| 2 | y |\n```\n- a\n- b\n",
+                [nothing, "a list of 2 items without stage words"],
+                False,
+            ),
+            # The head of a table without rows is not a line of text.
+            (
+                "Phase 1: a | b\n---|---",
+                [nothing, "a stage word occurs in the text, but not as the marker of a stage"],
+                False,
+            ),
+        )
+        for text, evidence, ambiguous in cases:
+            with self.subTest(text=text):
+                found = intake.detect(text)
+                self.assertEqual((found.mode, found.stages), ("GOAL", []))
+                self.assertEqual(found.evidence, evidence)
+                self.assertIs(found.ambiguous_order, ambiguous)
+
+    def test_a_specification_given_as_a_plan_is_named_as_such(self) -> None:
+        text = "# Report export\n\n## Requirements\n- CSV\n"
+        with_flag = intake.detect(text, from_plan_flag=True)
+        without = intake.detect(text, from_plan_flag=False)
+        note = "the text was given as a plan but names no stages: it is treated as a specification"
+        self.assertIn(note, with_flag.evidence)
+        self.assertNotIn(note, without.evidence)
+        self.assertEqual(with_flag.mode, "GOAL")
+
+    def test_a_mention_in_prose_is_reported_as_a_mention(self) -> None:
+        found = intake.detect("In this phase we need an export.")
+        self.assertEqual(found.mode, "GOAL")
+        self.assertIn("a stage word occurs in the text, but not as the marker of a stage", found.evidence)
+
+    def test_a_rejected_single_marker_is_explained(self) -> None:
+        found = intake.detect("Phase 1: export everything")
+        self.assertEqual((found.mode, found.stages), ("GOAL", []))
+        self.assertTrue(any("only one line looks like a stage marker ('Phase 1')" in item for item in found.evidence))
+
+    def test_evidence_names_the_line_of_every_stage(self) -> None:
+        found = intake.detect(HEADINGS_EN)
+        self.assertIn("line 5: heading 'Phase 1' marks stage P1", found.evidence)
+        self.assertIn("line 12: heading 'Phase 2' marks stage P2", found.evidence)
+
+    def test_text_that_is_not_text_is_refused(self) -> None:
+        for value in (None, 5, b"Phase 1", ["Phase 1"]):
+            with self.subTest(value=value), self.assertRaises(ValidationError):
+                intake.detect(value)  # type: ignore[arg-type]
+
+
+class StageTest(unittest.TestCase):
+    def test_ids_labels_and_titles_are_taken_from_the_source(self) -> None:
+        cases = (
+            ("## Phase 1: CSV generation\n## Phase 2: Download\n", [("P1", "Phase 1", "CSV generation"), ("P2", "Phase 2", "Download")]),
+            ("## Этап 1. Генерация CSV\n## Этап 2. Скачивание\n", [("P1", "Этап 1", "Генерация CSV"), ("P2", "Этап 2", "Скачивание")]),
+            ("## PHASE 3 - Export\n## PHASE 4 - Button\n", [("P3", "PHASE 3", "Export"), ("P4", "PHASE 4", "Button")]),
+            ("## Phase #1: a\n## Phase №2: b\n", [("P1", "Phase #1", "a"), ("P2", "Phase №2", "b")]),
+            ("## Stage 1.1: a\n## Stage 1.2: b\n", [("P1.1", "Stage 1.1", "a"), ("P1.2", "Stage 1.2", "b")]),
+            ("## Step 2a) x\n## Step 2b) y\n", [("P2a", "Step 2a", "x"), ("P2b", "Step 2b", "y")]),
+            ("## P1 CSV generation\n## M2: Download\n", [("P1", "P1", "CSV generation"), ("M2", "M2", "Download")]),
+            ("## Milestone M2 — export\n## Milestone M3 — button\n", [("M2", "Milestone M2", "export"), ("M3", "Milestone M3", "button")]),
+            ("## Phase II: a\n## Phase IV: b\n", [("PII", "Phase II", "a"), ("PIV", "Phase IV", "b")]),
+            ("**Phase 1: Export**\n**Phase 2** — Button\n", [("P1", "Phase 1", "Export"), ("P2", "Phase 2", "Button")]),
+            ("- Phase 7: only this\n- Phase 9: and this\n", [("P7", "Phase 7", "only this"), ("P9", "Phase 9", "and this")]),
+            ("## Phase 1\n## Phase 2\n", [("P1", "Phase 1", ""), ("P2", "Phase 2", "")]),
+        )
+        for text, expected in cases:
+            with self.subTest(text=text):
+                found = intake.detect(text)
+                self.assertEqual([(stage.id, stage.label, stage.title) for stage in found.stages], expected)
+
+    def test_source_order_is_kept_even_when_it_is_not_numeric(self) -> None:
+        found = intake.detect("## Phase 3: last things first\n## Phase 1: then this\n## Phase 2: and this\n")
+        self.assertEqual([stage.id for stage in found.stages], ["P3", "P1", "P2"])
+
+    def test_table_rows_give_id_label_title_and_criteria(self) -> None:
+        found = intake.detect(EXAMPLE_TABLE)
+        self.assertEqual(
+            [stage.to_dict() for stage in found.stages],
+            [
+                {
+                    "id": "P1",
+                    "label": "P1",
+                    "title": "CSV generation honouring current rights and filters",
+                    "criteria": ["Tests exclude foreign rows and cover the header of an empty file"],
+                },
+                {
+                    "id": "P2",
+                    "label": "P2",
+                    "title": "Download from the report screen",
+                    "criteria": ["An end-to-end test compares the downloaded CSV with the expected data"],
+                },
+            ],
+        )
+        self.assertEqual(
+            found.stages[0].body,
+            "Result: CSV generation honouring current rights and filters\n"
+            "How to check: Tests exclude foreign rows and cover the header of an empty file",
+        )
+
+    def test_a_numbered_table_takes_the_title_from_the_stage_column(self) -> None:
+        text = "| № | Этап | Критерии |\n|---|---|---|\n| 1 | Экспорт | Тесты проходят |\n| 2 | Кнопка | |\n"
+        found = intake.detect(text)
+        self.assertEqual(
+            [stage.to_dict() for stage in found.stages],
+            [
+                {"id": "P1", "label": "1", "title": "Экспорт", "criteria": ["Тесты проходят"]},
+                {"id": "P2", "label": "2", "title": "Кнопка", "criteria": []},
+            ],
+        )
+
+    def test_a_line_with_a_bar_is_a_table_only_above_a_rule(self) -> None:
+        found = intake.detect("Phase 1: a | b\nPhase 2: c | d\n")
+        self.assertEqual(
+            [(stage.id, stage.label, stage.title) for stage in found.stages],
+            [("P1", "Phase 1", "a | b"), ("P2", "Phase 2", "c | d")],
+        )
+
+    def test_table_rows_in_every_spelling(self) -> None:
+        cases = (
+            # No spaces around the bars and no line break at the end.
+            (
+                "|Phase|Result|\n|---|---|\n|1|Generator|\n|2|Button|",
+                [("P1", "1", "Generator", "Result: Generator"), ("P2", "2", "Button", "Result: Button")],
+            ),
+            # No closing bar, and a cell that ends with an escaped bar.
+            (
+                "| Phase | Result |\n|---|---|\n| 1 | Generator\n| 2 | Uses a \\| b \\|\n",
+                [("P1", "1", "Generator", "Result: Generator"), ("P2", "2", "Uses a | b |", "Result: Uses a | b |")],
+            ),
+            # The criteria column does not give the title, wherever it stands.
+            (
+                "| Phase | Done when | Result |\n|---|---|---|\n| 1 | Header kept | Generator |\n| 2 | File equal | Button |\n",
+                [
+                    ("P1", "1", "Generator", "Done when: Header kept\nResult: Generator"),
+                    ("P2", "2", "Button", "Done when: File equal\nResult: Button"),
+                ],
+            ),
+            # A row that has only its number.
+            ("| # | Stage |\n|---|---|\n| 1 |\n| 2 | Button |\n", [("P1", "1", "", ""), ("P2", "2", "Button", "Stage: Button")]),
+            # A marker in the first cell needs no delimiter and no stage header.
+            (
+                "| Work | Result |\n|---|---|\n| Phase 1 Export | CSV |\n| Phase 2: Button | UI |\n",
+                [("P1", "Phase 1", "Export", "Result: CSV"), ("P2", "Phase 2", "Button", "Result: UI")],
+            ),
+            # A marker without a title of its own is titled by the next cell.
+            (
+                "| What | Result |\n|---|---|\n| Phase 1 | Generator |\n| Phase 2 | Button |\n",
+                [("P1", "Phase 1", "Generator", "Result: Generator"), ("P2", "Phase 2", "Button", "Result: Button")],
+            ),
+            # A first cell that cannot name a phase is not a stage.
+            (
+                "| Stage | Result |\n|---|---|\n| Not started | x |\n| Design | A sketch |\n| Build | The code |\n",
+                [("Design", "Design", "A sketch", "Result: A sketch"), ("Build", "Build", "The code", "Result: The code")],
+            ),
+            # In a numbered table only a number counts.
+            (
+                "| # | Stage |\n|---|---|\n| a | Export |\n| 1 | Build |\n| 2 | Ship |\n",
+                [("P1", "1", "Build", "Stage: Build"), ("P2", "2", "Ship", "Stage: Ship")],
+            ),
+        )
+        for text, expected in cases:
+            with self.subTest(text=text):
+                found = intake.detect(text)
+                self.assertEqual(found.mode, "PLAN")
+                self.assertEqual([(stage.id, stage.label, stage.title, stage.body) for stage in found.stages], expected)
+
+    def test_a_table_with_a_single_row(self) -> None:
+        cases = (
+            ("| Work | Result |\n|---|---|\n| Phase 1 | Generator |\n", "PLAN", ["P1"]),
+            ("| Phase | Result |\n|---|---|\n| P1 | Generator |\n", "PLAN", ["P1"]),
+            ("| Phase | Result |\n|---|---|\n| R2 | Generator |\n", "PLAN", ["R2"]),
+            # Without a stage word anywhere, one identifier alone is not a plan.
+            ("| Work | Result |\n|---|---|\n| P1 | Generator |\n", "GOAL", []),
+        )
+        for text, mode, ids in cases:
+            with self.subTest(text=text):
+                found = intake.detect(text)
+                self.assertEqual((found.mode, [stage.id for stage in found.stages]), (mode, ids))
+
+    def test_any_heading_ends_a_stage_that_is_not_a_heading(self) -> None:
+        found = intake.detect("- Phase 1: a\n- Phase 2: b\n\n## Notes\nNot part of a phase.\n")
+        self.assertEqual([(stage.id, stage.body) for stage in found.stages], [("P1", ""), ("P2", "")])
+        found = intake.detect("**Phase 1: a**\nOne.\n**Phase 2: b**\nTwo.\n### Notes\nNot part of a phase.\n")
+        self.assertEqual([(stage.id, stage.body) for stage in found.stages], [("P1", "One."), ("P2", "Two.")])
+
+    def test_named_rows_of_a_stage_table_keep_their_names(self) -> None:
+        text = "| Stage | Result |\n| --- | --- |\n| Design | A sketch |\n| Build | The code |\n"
+        found = intake.detect(text)
+        self.assertEqual([(stage.id, stage.label) for stage in found.stages], [("Design", "Design"), ("Build", "Build")])
+
+    def test_a_table_without_a_stage_header_or_stage_ids_is_not_a_plan(self) -> None:
+        text = "| Name | Result |\n| --- | --- |\n| Design | A sketch |\n| 2 | The code |\n"
+        self.assertEqual(intake.detect(text).mode, "GOAL")
+
+    def test_body_runs_to_the_next_marker(self) -> None:
+        found = intake.detect(HEADINGS_EN)
+        self.assertEqual(
+            found.stages[0].body,
+            "Build the generator.\n\nAcceptance criteria:\n- The header is kept   for an empty result\n"
+            "- [ ] Foreign rows are excluded",
+        )
+        self.assertEqual(found.stages[1].body, "Add the button to the report screen.")
+
+    def test_two_stages_are_kept_when_one_has_no_criteria(self) -> None:
+        for text, first in (
+            (HEADINGS_EN, ["The header is kept for an empty result", "Foreign rows are excluded"]),
+            (HEADINGS_RU, ["Заголовок сохраняется для пустого результата", "Чужие строки исключены"]),
+        ):
+            with self.subTest(text=text[:12]):
+                found = intake.detect(text)
+                self.assertEqual(found.mode, "PLAN")
+                self.assertEqual([stage.id for stage in found.stages], ["P1", "P2"])
+                self.assertEqual(found.stages[0].criteria, first)
+                self.assertEqual(found.stages[1].criteria, [])
+
+    def test_a_stage_without_any_detail_is_kept(self) -> None:
+        found = intake.detect("## Phase 1: Export\nWith details.\n## Phase 2\n")
+        self.assertEqual([(stage.id, stage.title, stage.body) for stage in found.stages],
+                         [("P1", "Export", "With details."), ("P2", "", "")])
+
+    def test_a_section_after_the_stages_does_not_belong_to_the_last_stage(self) -> None:
+        text = "## Phase 1: a\nOne.\n## Phase 2: b\nTwo.\n## Definition of done\n- Everything is documented\n"
+        found = intake.detect(text)
+        self.assertEqual(found.stages[1].body, "Two.")
+        self.assertEqual(found.stages[1].criteria, [])
+
+    def test_a_deeper_heading_stays_inside_its_stage(self) -> None:
+        text = "## Phase 1: a\n### Notes\nKeep this.\n### Phase 1.1: detail\nAnd this.\n## Phase 2: b\n"
+        found = intake.detect(text)
+        self.assertEqual([stage.id for stage in found.stages], ["P1", "P2"])
+        self.assertEqual(found.stages[0].body, "### Notes\nKeep this.\n### Phase 1.1: detail\nAnd this.")
+        self.assertTrue(any(item.startswith("line 4: heading 'Phase 1.1' looks like a stage marker") for item in found.evidence))
+
+    def test_steps_inside_phases_are_text_of_their_phase(self) -> None:
+        text = "## Phase 1: Export\n- Step 1: write\n- Step 2: test\n## Phase 2: Button\n- Step 1: draw\n"
+        found = intake.detect(text)
+        self.assertEqual([stage.id for stage in found.stages], ["P1", "P2"])
+        self.assertEqual(found.stages[0].body, "- Step 1: write\n- Step 2: test")
+        self.assertEqual(found.stages[1].body, "- Step 1: draw")
+        self.assertTrue(any(item.startswith("line 2: list item 'Step 1' looks like a stage marker") for item in found.evidence))
+
+    def test_a_marker_with_another_stage_word_is_text_and_is_reported(self) -> None:
+        found = intake.detect("Phase 1: export\nStep 1: write\nStep 2: test\nPhase 2: button\nStep 1: draw")
+        self.assertEqual([(stage.id, stage.label) for stage in found.stages], [("P1", "Phase 1"), ("P2", "Phase 2")])
+        self.assertEqual(found.stages[0].body, "Step 1: write\nStep 2: test")
+        noted = [item for item in found.evidence if "looks like a stage marker in another form" in item]
+        self.assertEqual([item.split(":")[0] for item in noted], ["line 2", "line 3", "line 5"])
+
+    def test_a_stage_named_twice_is_one_stage(self) -> None:
+        text = (
+            "| Phase | How to check |\n| --- | --- |\n| P1 | The table criterion |\n| P2 | Another one |\n\n"
+            "## P1 Export\nDetails.\n\nDone when:\n- The list criterion\n\n## P2 Button\nMore.\n\n## P3 Unknown\n"
+        )
+        found = intake.detect(text)
+        self.assertEqual([stage.id for stage in found.stages], ["P1", "P2"])
+        self.assertEqual(found.stages[0].criteria, ["The table criterion", "The list criterion"])
+        self.assertEqual(found.stages[1].criteria, ["Another one"])
+        self.assertIn("Details.", found.stages[0].body)
+        self.assertTrue(any("line 6: heading 'P1' names stage P1 again" in item for item in found.evidence))
+        self.assertTrue(any(item.startswith("line 15: heading 'P3' looks like a stage marker") for item in found.evidence))
+
+    def test_to_dict_is_what_the_state_stores(self) -> None:
+        found = intake.detect(HEADINGS_EN)
+        self.assertEqual(
+            found.to_dict(),
+            {
+                "mode": "PLAN",
+                "evidence": [
+                    "2 stages are marked explicitly",
+                    "line 5: heading 'Phase 1' marks stage P1",
+                    "line 12: heading 'Phase 2' marks stage P2",
+                ],
+                "ambiguous_order": False,
+                "stages": [
+                    {
+                        "id": "P1",
+                        "label": "Phase 1",
+                        "title": "CSV generation",
+                        "criteria": ["The header is kept for an empty result", "Foreign rows are excluded"],
+                    },
+                    {"id": "P2", "label": "Phase 2", "title": "Download", "criteria": []},
+                ],
+            },
+        )
+        goal = intake.detect("Add an export").to_dict()
+        self.assertEqual(sorted(goal), ["ambiguous_order", "evidence", "mode", "stages"])
+        self.assertEqual((goal["mode"], goal["stages"], goal["ambiguous_order"]), ("GOAL", [], False))
+
+    def test_a_detection_fits_into_a_valid_state(self) -> None:
+        for text in (HEADINGS_EN, EXAMPLE_TABLE, "Add an export"):
+            found = intake.detect(text)
+            with self.subTest(mode=found.mode):
+                made = state.new_state(
+                    project_id="demo-run",
+                    request_text=text,
+                    mode=found.mode,
+                    detection=found.to_dict(),
+                    target="main",
+                    now="2030-01-01T00:00:00Z",
+                )
+                self.assertEqual(state.validate_state(made)["detection"]["stages"], found.to_dict()["stages"])
+
+    def test_results_cannot_be_reassigned(self) -> None:
+        found = intake.detect(HEADINGS_EN)
+        with self.assertRaises(dataclasses.FrozenInstanceError):
+            found.mode = "GOAL"  # type: ignore[misc]
+        with self.assertRaises(dataclasses.FrozenInstanceError):
+            found.stages[0].id = "X"  # type: ignore[misc]
+
+
+class CriteriaTest(unittest.TestCase):
+    def criteria(self, body: str) -> list[str]:
+        found = intake.detect("## Phase 1: a\n" + body + "\n## Phase 2: b\n")
+        self.assertEqual([stage.id for stage in found.stages], ["P1", "P2"])
+        self.assertEqual(found.stages[1].criteria, [])
+        return found.stages[0].criteria
+
+    def test_labels_in_english_and_russian(self) -> None:
+        labels = (
+            "Criteria:",
+            "Acceptance criteria:",
+            "Acceptance:",
+            "**Done when:**",
+            "**Definition of done**",
+            "### How to check",
+            "Exit criteria for this phase:",
+            "Критерии:",
+            "Критерии приёмки:",
+            "Приёмка:",
+            "Приемка:",
+            "**Готово, когда:**",
+            "### Как проверить",
+        )
+        for label in labels:
+            with self.subTest(label=label):
+                self.assertEqual(self.criteria(f"Text.\n\n{label}\n- First\n- Second"), ["First", "Second"])
+
+    def test_items_are_kept_verbatim_apart_from_white_space(self) -> None:
+        body = "Criteria:\n\n1. The   file has\n   a header\n2) [x] `to_csv([])` returns **one** line\n* [ ] Чужие\tстроки исключены"
+        self.assertEqual(
+            self.criteria(body),
+            ["The file has a header", "`to_csv([])` returns **one** line", "Чужие строки исключены"],
+        )
+
+    def test_the_block_ends_at_a_blank_line_or_at_other_text(self) -> None:
+        self.assertEqual(self.criteria("Criteria:\n- One\n\n- Not a criterion"), ["One"])
+        self.assertEqual(self.criteria("Criteria:\n- One\nA closing remark.\n- Not a criterion"), ["One"])
+
+    def test_a_list_without_a_label_holds_no_criteria(self) -> None:
+        self.assertEqual(self.criteria("Tasks:\n- Write the generator\n- Write the tests"), [])
+        self.assertEqual(self.criteria("- Write the generator\n- Write the tests"), [])
+
+    def test_a_sentence_that_contains_a_criteria_word_is_not_a_label(self) -> None:
+        body = "The acceptance team asked us for the following features:\n- Feature one\n- Feature two"
+        self.assertEqual(self.criteria(body), [])
+        self.assertEqual(self.criteria("We met the criteria of the audit\n- Item"), [])
+
+    def test_a_label_has_at_most_six_words(self) -> None:
+        self.assertEqual(intake.LABEL_WORD_LIMIT, 6)
+        self.assertEqual(self.criteria("Criteria we all agreed on today:\n- Item"), ["Item"])
+        self.assertEqual(self.criteria("Criteria we all agreed on yesterday evening:\n- Item"), [])
+        self.assertEqual(self.criteria("### Criteria we all agreed on today\n- Item"), ["Item"])
+        self.assertEqual(self.criteria("### Criteria we all agreed on yesterday evening\n- Item"), [])
+
+    def test_a_sentence_that_begins_in_bold_is_not_a_label(self) -> None:
+        self.assertEqual(self.criteria("**Criteria** are listed below\n- Item"), [])
+        self.assertEqual(self.criteria("See the **criteria**\n- Item"), [])
+
+    def test_a_label_without_a_list_holds_no_criteria(self) -> None:
+        self.assertEqual(self.criteria("Text.\n\nCriteria:"), [])
+        self.assertEqual(self.criteria("Criteria:\nJust a sentence."), [])
+
+    def test_a_label_right_after_a_label(self) -> None:
+        self.assertEqual(self.criteria("Done when:\nAcceptance criteria:\n- a"), ["a"])
+
+    def test_a_continuation_line_needs_only_one_space(self) -> None:
+        self.assertEqual(self.criteria("Criteria:\n- The file has\n a header"), ["The file has a header"])
+        self.assertEqual(self.criteria("Criteria:\n- The file has\na header\n- Not a criterion"), ["The file has"])
+
+    def test_a_label_inside_a_list_takes_only_its_nested_items(self) -> None:
+        body = "- Tasks:\n  - Write code\n- Criteria:\n  - The header is kept\n  - Rows are filtered\n- Later"
+        self.assertEqual(self.criteria(body), ["The header is kept", "Rows are filtered"])
+
+    def test_two_blocks_in_one_stage_are_joined_without_repeats(self) -> None:
+        body = "Criteria:\n- One\n- Two\n\nText.\n\nHow to check:\n- Two\n- Three"
+        self.assertEqual(self.criteria(body), ["One", "Two", "Three"])
+
+    def test_a_table_column_inside_a_stage(self) -> None:
+        body = "| Case | Acceptance criteria |\n| --- | --- |\n| Empty | The header   is kept |\n| Many | |\n| Big | Paged |"
+        self.assertEqual(self.criteria(body), ["The header is kept", "Paged"])
+
+    def test_a_table_column_of_a_stage_table_in_russian(self) -> None:
+        text = "| Этап | Результат | Как проверить |\n| --- | --- | --- |\n| 1 | Экспорт | Тест заголовка |\n| 2 | Кнопка | Сквозной тест |\n"
+        found = intake.detect(text)
+        self.assertEqual([(stage.id, stage.criteria) for stage in found.stages],
+                         [("P1", ["Тест заголовка"]), ("P2", ["Сквозной тест"])])
+
+    def test_criteria_of_list_stages(self) -> None:
+        text = "1. Phase 1: export\n   Acceptance:\n   - The header is kept\n2. Phase 2: button\n"
+        found = intake.detect(text)
+        self.assertEqual([(stage.id, stage.criteria) for stage in found.stages], [("P1", ["The header is kept"]), ("P2", [])])
+
+
+def isolated_git(argv, *, cwd=None, env=None, timeout=None, input=None):
+    """The real runner, without the configuration of the machine it runs on."""
+    child = dict(env) if env is not None else proc.base_env()
+    child.update({"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"})
+    return proc.run(argv, cwd=cwd, env=child, timeout=timeout, input=input)
+
+
+def no_repository() -> FakeRunner:
+    return FakeRunner().on(_support.is_git, Reply(128, "", "fatal: not a git repository\n"))
+
+
+def tree(root: Path) -> list[str]:
+    return sorted(str(path.relative_to(root)) for path in root.rglob("*") if ".git" not in path.parts)
+
+
+class LoadPlanFileTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self._directory = tempfile.TemporaryDirectory(prefix="gvidanto план ")
+        self.addCleanup(self._directory.cleanup)
+        self.project = Path(self._directory.name) / "мой проект"
+        (self.project / "docs").mkdir(parents=True)
+        self.content = "## Phase 1: Export\n## Phase 2: Кнопка\n"
+        (self.project / "docs" / "EXPORT PLAN.md").write_bytes(self.content.encode("utf-8"))
+
+    def test_text_path_and_hash(self) -> None:
+        text, source = intake.load_plan_file(self.project, "docs/EXPORT PLAN.md", runner=no_repository())
+        self.assertEqual(text, self.content)
+        self.assertEqual(
+            source,
+            {
+                "path": "docs/EXPORT PLAN.md",
+                "sha256": hashlib.sha256(self.content.encode("utf-8")).hexdigest(),
+                "commit": None,
+            },
+        )
+
+    def test_an_absolute_path_inside_the_project_is_stored_relative(self) -> None:
+        full = str(self.project / "docs" / "EXPORT PLAN.md")
+        _, source = intake.load_plan_file(self.project, full, runner=no_repository())
+        self.assertEqual(source["path"], "docs/EXPORT PLAN.md")
+
+    def test_line_endings_and_byte_order_mark(self) -> None:
+        raw = b"\xef\xbb\xbf## Phase 1: a\r\n## Phase 2: b\r\n"
+        (self.project / "plan.md").write_bytes(raw)
+        text, source = intake.load_plan_file(self.project, "plan.md", runner=no_repository())
+        self.assertEqual(text, "## Phase 1: a\n## Phase 2: b\n")
+        self.assertEqual(source["sha256"], hashlib.sha256(raw).hexdigest())
+
+    def test_a_missing_file_names_the_source_and_invents_nothing(self) -> None:
+        before = tree(self.project)
+        runner = FakeRunner()
+        with self.assertRaises(SourceMissing) as caught:
+            intake.load_plan_file(self.project, "docs/OTHER_PLAN.md", runner=runner)
+        self.assertEqual(caught.exception.code, "SOURCE_MISSING")
+        self.assertIn("the plan file was not found: docs/OTHER_PLAN.md", caught.exception.message)
+        self.assertIn("nothing is assumed about its content", caught.exception.message)
+        self.assertEqual(tree(self.project), before)
+        self.assertEqual(runner.calls, [])
+
+    def test_a_path_outside_the_project_is_refused(self) -> None:
+        outside = Path(self._directory.name) / "outside.md"
+        outside.write_text("## Phase 1: a\n## Phase 2: b\n", encoding="utf-8")
+        for path in ("../outside.md", "docs/../../outside.md", str(outside)):
+            with self.subTest(path=path), self.assertRaises(SourceMissing) as caught:
+                intake.load_plan_file(self.project, path, runner=FakeRunner())
+            self.assertIn("must be a file inside the project", caught.exception.message)
+
+    def test_what_is_not_a_readable_plan_is_refused(self) -> None:
+        (self.project / "empty.md").write_bytes(b" \n\n")
+        (self.project / "binary.md").write_bytes(b"\xff\xfe\x00plan")
+        cases = (
+            ("docs", "the plan file was not found: docs"),
+            (".", "must be a file inside the project"),
+            ("empty.md", "the plan file is empty: empty.md"),
+            ("binary.md", "the plan file is not UTF-8 text: binary.md"),
+            ("", "no plan file was named"),
+            ("   ", "no plan file was named"),
+            ("a\x00b", "no plan file was named"),
+        )
+        for path, message in cases:
+            with self.subTest(path=path), self.assertRaises(SourceMissing) as caught:
+                intake.load_plan_file(self.project, path, runner=FakeRunner())
+            self.assertIn(message, caught.exception.message)
+        with self.assertRaises(SourceMissing):
+            intake.load_plan_file(self.project, None, runner=FakeRunner())  # type: ignore[arg-type]
+
+    def test_a_missing_project_directory_is_a_missing_source(self) -> None:
+        with self.assertRaises(SourceMissing):
+            intake.load_plan_file(self.project / "nowhere", "plan.md", runner=FakeRunner())
+
+    def test_only_these_read_only_git_commands_are_run(self) -> None:
+        sha = "0123456789abcdef0123456789abcdef01234567"
+        runner = FakeRunner()
+        runner.on(lambda argv: "log" in argv, Reply(0, sha + "\n"))
+        runner.on(_support.is_git, Reply(0, ""))
+        _, source = intake.load_plan_file(self.project, "docs/EXPORT PLAN.md", runner=runner)
+        self.assertEqual(source["commit"], sha)
+        self.assertEqual(
+            [git_args(call.argv) for call in runner.calls],
+            [
+                ["ls-files", "--error-unmatch", "--", "docs/EXPORT PLAN.md"],
+                ["status", "--porcelain", "--untracked-files=no", "--", "docs/EXPORT PLAN.md"],
+                ["log", "--no-ext-diff", "--no-textconv", "-1", "--format=%H", "--", "docs/EXPORT PLAN.md"],
+            ],
+        )
+        for call in runner.calls:
+            self.assertEqual(call.program, "git")
+            self.assertEqual(call.argv[1:3], ("-C", str(self.project.resolve())))
+            self.assertEqual(call.env["GIT_LITERAL_PATHSPECS"], "1")
+
+    def test_no_commit_is_named_without_proof(self) -> None:
+        sha = "0123456789abcdef0123456789abcdef01234567"
+        cases = {
+            "untracked": FakeRunner().on(lambda argv: "ls-files" in argv, Reply(1, "", "error: pathspec\n")),
+            "modified": FakeRunner()
+            .on(lambda argv: "status" in argv, Reply(0, " M docs/EXPORT PLAN.md\n"))
+            .on(_support.is_git, Reply(0, sha + "\n")),
+            "status fails": FakeRunner()
+            .on(lambda argv: "status" in argv, Reply(1, "", "fatal\n"))
+            .on(_support.is_git, Reply(0, sha + "\n")),
+            "log fails": FakeRunner()
+            .on(lambda argv: "log" in argv, Reply(128, sha + "\n", "fatal\n"))
+            .on(_support.is_git, Reply(0, "")),
+            "log prints something else": FakeRunner()
+            .on(lambda argv: "log" in argv, Reply(0, "not a commit\n"))
+            .on(_support.is_git, Reply(0, "")),
+            "log prints nothing": FakeRunner().on(_support.is_git, Reply(0, "")),
+            "git is missing": FakeRunner().on(_support.is_git, ToolMissing("program not found on PATH: git")),
+        }
+        for name, runner in cases.items():
+            with self.subTest(case=name):
+                text, source = intake.load_plan_file(self.project, "docs/EXPORT PLAN.md", runner=runner)
+                self.assertEqual(text, self.content)
+                self.assertIsNone(source["commit"])
+
+    def test_the_commit_that_last_changed_the_file_in_a_real_repository(self) -> None:
+        odd = self.project / "docs" / "plan [v2] x.md"
+        odd.write_bytes(b"## Phase 1: a\n## Phase 2: b\n")
+        real_git(self.project, "init", "-q")
+        real_git(self.project, "add", "--", "docs/EXPORT PLAN.md", "docs/plan [v2] x.md")
+        real_git(self.project, "commit", "-q", "-m", "add the plans")
+        first = real_git(self.project, "rev-parse", "HEAD").strip()
+        (self.project / "other.txt").write_bytes(b"something else\n")
+        real_git(self.project, "add", "--", "other.txt")
+        real_git(self.project, "commit", "-q", "-m", "another file")
+        second = real_git(self.project, "rev-parse", "HEAD").strip()
+        self.assertNotEqual(first, second)
+        (self.project / "untracked.md").write_bytes(b"## Phase 1: a\n## Phase 2: b\n")
+        status_before = real_git(self.project, "status", "--porcelain")
+
+        for path in ("docs/EXPORT PLAN.md", "docs/plan [v2] x.md"):
+            with self.subTest(path=path):
+                _, source = intake.load_plan_file(self.project, path, runner=isolated_git)
+                self.assertEqual(source["commit"], first)
+        _, source = intake.load_plan_file(self.project, "other.txt", runner=isolated_git)
+        self.assertEqual(source["commit"], second)
+        _, source = intake.load_plan_file(self.project, "untracked.md", runner=isolated_git)
+        self.assertIsNone(source["commit"])
+
+        (self.project / "docs" / "EXPORT PLAN.md").write_bytes(b"## Phase 1: changed\n## Phase 2: b\n")
+        text, source = intake.load_plan_file(self.project, "docs/EXPORT PLAN.md", runner=isolated_git)
+        self.assertEqual(text, "## Phase 1: changed\n## Phase 2: b\n")
+        self.assertIsNone(source["commit"])
+        real_git(self.project, "checkout", "-q", "--", "docs/EXPORT PLAN.md")
+        self.assertEqual(real_git(self.project, "status", "--porcelain"), status_before)
+        self.assertEqual(real_git(self.project, "rev-parse", "HEAD").strip(), second)
+
+    def test_a_loaded_plan_goes_through_detection_and_into_the_state(self) -> None:
+        text, source = intake.load_plan_file(self.project, "docs/EXPORT PLAN.md", runner=no_repository())
+        found = intake.detect(text, from_plan_flag=True)
+        self.assertEqual((found.mode, [stage.id for stage in found.stages]), ("PLAN", ["P1", "P2"]))
+        made = state.new_state(
+            project_id="demo-run",
+            request_text=text,
+            mode=found.mode,
+            detection=found.to_dict(),
+            target="main",
+            now="2030-01-01T00:00:00Z",
+            plan_source=source,
+        )
+        self.assertEqual(state.validate_state(made)["request"]["plan_source"], source)
+
+
+if __name__ == "__main__":
+    unittest.main()
