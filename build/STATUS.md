@@ -21,7 +21,7 @@ Updated: 2026-12-20 (UTC)
 
 | Phase | Branch | PR | Head | Review | Local checks | Merge | Post-merge check |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| P0 Environment check | `phase-0/environment-check` | [#1](https://github.com/George2012/gvidanto/pull/1) | `6dc4445` | round 1 on `54eb162`: CHANGES_REQUESTED (4 blocking, 8 non-blocking), fixed in `6dc4445`; round 2 running | 195/195 on Python 3.12, 3.13, 3.14, 3.15rc2; `claude plugin validate .` passes with one expected warning; 25 of 25 review mutants caught | pending | pending |
+| P0 Environment check | `phase-0/environment-check` (deleted after the merge) | [#1](https://github.com/George2012/gvidanto/pull/1) | `6dc4445` | 2 rounds: round 1 on `54eb162` CHANGES_REQUESTED (4 blocking, 8 non-blocking); round 2 on `6dc4445` PASS (6 minor follow-ups) | 195/195 on Python 3.12, 3.13, 3.14, 3.15rc2; `claude plugin validate .` passes with one expected warning; live `/gvidanto:doctor` session on `6dc4445` | merged 2026-12-20: `main` moved fast-forward to `6dc4445`, pull request shows as merged | on fresh `main`: 195/195 on Python 3.12 and 3.14, `doctor` 25 PASS / 3 NOT_RUN, validator passes |
 | P1 Working minimum | - | - | - | - | - | - | - |
 | P2 GitHub and storage | - | - | - | - | - | - | - |
 | P3 Full cycle | - | - | - | - | - | - | - |
@@ -29,20 +29,19 @@ Updated: 2026-12-20 (UTC)
 
 ## Open points
 
-- None. The merge method for development pull requests is decided
-  (`docs/DECISIONS.md`, D-019 on the phase branch): after a passing review the
-  default branch is moved fast-forward to the reviewed commit, never forced.
+- Follow-ups from review round 2 of P0 (minor, not blocking), to be handled in
+  the pull request of P1: S1 a launcher test needs a Git work tree; S2 the
+  own-directory guard for an installed copy inside another repository; S3 a
+  relative local path as `origin` read as `owner/name`; S4 SSH host alias and
+  `ssh.github.com`; S5 `PATH` entry equal to the current directory and rooted
+  entries without a drive on Windows. Details: `build/reviews/P0/round-2-6dc4445.md`.
 
 ## Next step
 
-1. Read the round 2 review of PR #1 (head `6dc4445`). Findings are fixed in
-   the same pull request and need a fresh review of the new head.
-2. After a passing review of the exact head: compare the head SHA of the pull
-   request with the reviewed one, then
-   `git push origin <sha>:refs/heads/main` (fast-forward only).
-3. Verify: the pull request is `merged`, `main` points at the reviewed
-   commit, and the checks pass on `main`. Then start P1 from the refreshed
-   `main`.
+P1 "Working minimum" on branch `phase-1/working-minimum`, started from `main`
+at `6dc4445`: state and store, input modes, survey and plan, engine, review
+validation, verification, simulator, scripted demo, skills and agents. One
+pull request, independent review per round, same merge method.
 
 ## Continuing in a new session
 

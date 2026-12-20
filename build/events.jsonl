@@ -4,3 +4,7 @@
 {"at":"2026-12-20T07:05:00Z","event":"review_finished","phase":"P0","pr":1,"round":1,"head":"54eb162267814938c366d6a9d63acc63d16c2609","verdict":"CHANGES_REQUESTED","blocking":4,"non_blocking":8,"report":"build/reviews/P0/round-1-54eb162.md"}
 {"at":"2026-12-20T08:10:00Z","event":"fixes_pushed","phase":"P0","pr":1,"head":"6dc4445aa744d41e490060691ff2bbb3461731af","tests":"195 passed on Python 3.12, 3.13, 3.14, 3.15rc2"}
 {"at":"2026-12-20T08:15:00Z","event":"review_started","phase":"P0","pr":1,"round":2,"head":"6dc4445aa744d41e490060691ff2bbb3461731af"}
+{"at":"2026-12-20T11:05:00Z","event":"review_finished","phase":"P0","pr":1,"round":2,"head":"6dc4445aa744d41e490060691ff2bbb3461731af","verdict":"PASS","blocking":0,"non_blocking":6,"report":"build/reviews/P0/round-2-6dc4445.md"}
+{"at":"2026-12-20T11:12:00Z","event":"live_check","phase":"P0","head":"6dc4445aa744d41e490060691ff2bbb3461731af","what":"headless session with --plugin-dir ran /gvidanto:doctor against a fresh clone","result":"PASS","target_unchanged":true}
+{"at":"2026-12-20T11:16:49Z","event":"merged","phase":"P0","pr":1,"method":"fast-forward push of the reviewed head","reviewed_head":"6dc4445aa744d41e490060691ff2bbb3461731af","main":"6dc4445aa744d41e490060691ff2bbb3461731af","pull_request_merged":true}
+{"at":"2026-12-20T11:20:00Z","event":"post_merge_check","phase":"P0","main":"6dc4445aa744d41e490060691ff2bbb3461731af","tests":"195 passed on Python 3.12 and 3.14","doctor":"25 PASS, 0 FAIL, 3 NOT_RUN","validator":"passed with one expected warning","result":"PASS"}
