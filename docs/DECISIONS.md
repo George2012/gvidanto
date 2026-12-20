@@ -36,6 +36,7 @@ stays in force until an entry below replaces it.
 | D-029 | A review report counts only for the pull request, base, head and round it was requested for, and only while the pull request still points at that head. Every round is a new review run. After five fix rounds without a pass the phase goes to the owner; the limit approves nothing. | An old review must never pass a new commit, and a loop must end with a person. | Engine, review |
 | D-030 | Planner and Reviewer have the tools Read, Grep and Glob; the Implementer adds Edit and Write. No definition names a model or an effort: an agent inherits the session's. | The tool list is the control, not the prompt. Model and effort are the user's choice. | Agent definitions |
 | D-031 | A pause closes, deletes and undoes nothing. The result of an action that was issued before the pause is still accepted; no new action is issued until `resume`. | Work that is already paid for is not thrown away, and a pause is always safe to give. | Engine |
+| D-032 | A project has one active run. Starting again shows the existing run; it is closed only by `archive` with the owner's own words, and closing deletes nothing. A closed identifier is not given out again. | Two runs in one project would compete for branches and for the owner's answers, and a run must not disappear because a new request arrived. | Engine, store |
 
 ## Open questions
 

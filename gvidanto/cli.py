@@ -4,7 +4,7 @@ Exit codes: ``0`` success, ``1`` a blocking problem was found, ``2`` wrong
 usage, ``3`` unexpected internal error.
 
 The commands of a run (``start``, ``step``, ``submit``, ``status``,
-``pause``, ``resume``, ``order``) print one JSON object with ``--json``:
+``pause``, ``resume``, ``order``, ``archive``) print one JSON object with ``--json``:
 the next action, or ``{"ok": false, "error": {...}}`` when the module
 refused. What the user wrote reaches them in files, never as an argument.
 """
@@ -135,6 +135,16 @@ def build_parser() -> argparse.ArgumentParser:
         "For a run that was started for a plan only.",
     )
     cmd.add_argument("--execute", action="store_true", required=True, help="execute the plan that is ready")
+    cmd.add_argument(
+        "--result-file", metavar="FILE", required=True, help='a JSON file inside the project: {"quote": "..."}'
+    )
+
+    cmd = _run_parser(
+        commands,
+        "archive",
+        "close the run, so that another one can be started",
+        "Nothing is deleted: the branches, the work trees and the records of the run stay where they are.",
+    )
     cmd.add_argument(
         "--result-file", metavar="FILE", required=True, help='a JSON file inside the project: {"quote": "..."}'
     )
@@ -289,6 +299,12 @@ def _run_order(args: argparse.Namespace, project: Path) -> Any:
     return _engine(project).order_execute(_read_input(project, args.result_file, "order file"))
 
 
+def _run_archive(args: argparse.Namespace, project: Path) -> Any:
+    engine = _engine(project)
+    engine.archive(_read_input(project, args.result_file, "order file"))
+    return engine.status()
+
+
 def _human(result: Any) -> str:
     action = result.action
     who = result.actor if result.role is None else f"{result.actor}: {result.role}"
@@ -350,6 +366,7 @@ _COMMANDS: dict[str, Callable[[argparse.Namespace], int]] = {
     "pause": _cmd_run(_run_pause),
     "resume": _cmd_run(_run_resume),
     "order": _cmd_run(_run_order),
+    "archive": _cmd_run(_run_archive),
     "demo": _cmd_demo,
 }
 

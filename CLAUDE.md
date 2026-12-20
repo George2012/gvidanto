@@ -22,7 +22,7 @@ A Claude Code plugin. The repository root is the plugin root.
 
 | Module | Role |
 | --- | --- |
-| `cli.py` | Commands: `doctor`, `actions`, `start`, `step`, `submit`, `status`, `pause`, `resume`, `order`, `demo`. |
+| `cli.py` | Commands: `doctor`, `actions`, `start`, `step`, `submit`, `status`, `pause`, `resume`, `order`, `archive`, `demo`. |
 | `engine.py` | The pure rule `next_action`, the handlers of submissions, the module's own actions, pause and recovery. |
 | `actions.py` | The closed list of actions and who performs each. |
 | `state.py`, `store.py`, `render.py` | State schema; the local store under `<project>/.gvidanto/`; the generated `PLAN.md`, `DECISIONS.md`, `STATUS.md`. |

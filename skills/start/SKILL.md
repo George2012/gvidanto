@@ -80,3 +80,20 @@ Rules that hold for every action:
   or background work.
 - When the module rejects a submission, show the reason. Do not edit the
   state files and do not retry with invented content.
+
+## 3. When the project already has a run
+
+If the answer to `start` has `action.inputs.resumed_existing` set to `true`,
+nothing new was started: the project has a run, and the answer shows what that
+run waits for. Tell the user so. A project has one run at a time.
+
+Close the existing run only when the user then says, in their own words, that
+it is to be closed. Write `.gvidanto/run/inbox/close.json` with exactly
+`{"quote": "the user's own words"}` and run:
+
+```
+python3 "${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py" archive --repo "${CLAUDE_PROJECT_DIR}" --result-file .gvidanto/run/inbox/close.json --json
+```
+
+Closing deletes nothing: branches, work trees and records of the closed run
+stay where they are. After that, hand the new request in as in section 1.

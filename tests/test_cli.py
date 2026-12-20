@@ -558,13 +558,56 @@ class RunCommandTest(unittest.TestCase):
         self.assertTrue(err.startswith("gvidanto: INVALID: "))
         self.assertIn("\n  - ", err)
 
+    def test_a_run_is_closed_only_with_the_owners_words_and_nothing_is_deleted(self) -> None:
+        index = self.project / ".gvidanto" / "gvidanto.json"
+        self.refused("NO_ACTIVE_RUN", "archive", "--result-file", self.write("close.json", {"quote": "Close it."}))
+        self.assertFalse(index.exists())
+
+        first = self.start()
+        self.assertEqual(first["state"]["project_id"], "demo-1")
+        run = self.project / ".gvidanto" / "projects" / "demo-1"
+        before = {path.name: path.read_bytes() for path in run.iterdir() if path.is_file()}
+        index_before = index.read_bytes()
+        for wrong in ({}, {"quote": ""}, {"quote": "   "}, {"quote": 7}, {"quote": "Close it.", "also": 1}):
+            error = self.refused("INVALID", "archive", "--result-file", self.write("close.json", wrong))
+            self.assertEqual(error["problems"], ["archive: expected exactly quote, with the owner's own words"])
+        for wrong in (["Close it."], "Close it.", "{ not json"):
+            self.refused("INVALID", "archive", "--result-file", self.write("close.json", wrong))
+        self.refused("PROJECT", "archive", "--result-file", str(self.tmp / "outside.json"))
+        self.assertEqual(index.read_bytes(), index_before)
+        self.assertEqual({path.name: path.read_bytes() for path in run.iterdir() if path.is_file()}, before)
+        code, _, err = self.run_cli("archive", "--repo", str(self.project), "--json")
+        self.assertEqual(code, cli.EXIT_USAGE)
+        self.assertIn("--result-file", err)
+
+        answer = self.call("archive", "--result-file", self.write("close.json", {"quote": "  Close it, I start over. "}))
+        self.assertEqual((answer["action"]["action"], answer["actor"]), ("NONE", "none"))
+        self.assertEqual(json.loads(index.read_text(encoding="utf-8"))["active"], None)
+        self.assertEqual(json.loads(index.read_text(encoding="utf-8"))["archived"], ["demo-1"])
+        journal = [json.loads(line) for line in (run / "events.jsonl").read_text(encoding="utf-8").splitlines()]
+        self.assertEqual((journal[-1]["event"], journal[-1]["quote"]), ("archived", "Close it, I start over."))
+        # The records of the closed run stay, apart from the journal that got its last entry.
+        after = {path.name: path.read_bytes() for path in run.iterdir() if path.is_file()}
+        self.assertEqual({name: data for name, data in after.items() if name != "events.jsonl"},
+                         {name: data for name, data in before.items() if name != "events.jsonl"})
+
+        # Now another run can start; the identifier of the closed one is not given out again.
+        self.refused("NO_ACTIVE_RUN", "archive", "--result-file", "close.json")
+        code, out, _ = self.run_cli(
+            "start", "--repo", str(self.project), "--text", REQUEST, "--simulate", "--project", "demo-1", "--json"
+        )
+        self.assertEqual(code, cli.EXIT_BLOCKED, out)
+        second = self.call("start", "--text", REQUEST, "--simulate", "--project", "demo-2")
+        self.assertEqual((second["state"]["project_id"], second["action"]["action"]), ("demo-2", "SURVEY"))
+        self.assertNotIn("resumed_existing", second["action"]["inputs"])
+
     def test_the_parser_lists_the_commands_of_a_run(self) -> None:
         text = cli.build_parser().format_help()
         for name in ("start", "step", "submit", "status", "pause", "resume", "order", "doctor", "actions", "version",
-                     "demo"):
+                     "demo", "archive"):
             self.assertIn(name, text)
         self.assertEqual(sorted(cli._COMMANDS), sorted(
-            ["actions", "demo", "doctor", "order", "pause", "resume", "start", "status", "step", "submit", "version"]
+            ["actions", "archive", "demo", "doctor", "order", "pause", "resume", "start", "status", "step", "submit", "version"]
         ))
 
     def test_the_launcher_answers_in_utf8_from_another_directory(self) -> None:

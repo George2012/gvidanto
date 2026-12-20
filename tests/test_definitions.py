@@ -88,11 +88,16 @@ class SkillDefinitionsTest(unittest.TestCase):
             prefix = approved[len("Bash(") : -len("*)")]
             commands = [block.strip() for block in fenced_blocks(body) if MODULE in block]
             with self.subTest(skill=name):
-                self.assertEqual(len(commands), 1)
-                self.assertTrue(commands[0].startswith(prefix), commands[0])
-                self.assertNotIn("\n", commands[0])
-                self.assertIn('--repo "${CLAUDE_PROJECT_DIR}"', commands[0])
-                self.assertTrue(commands[0].endswith("--json"), commands[0])
+                # ``start`` also shows how an existing run is closed on the owner's word.
+                self.assertEqual(len(commands), 2 if name == "start" else 1)
+                for command in commands:
+                    self.assertTrue(command.startswith(prefix), command)
+                    self.assertNotIn("\n", command)
+                    self.assertIn('--repo "${CLAUDE_PROJECT_DIR}"', command)
+                    self.assertTrue(command.endswith("--json"), command)
+                self.assertIn(f"{MODULE} {name} --repo ", commands[0])
+                if name == "start":
+                    self.assertIn(f"{MODULE} archive --repo ", commands[1])
 
     def test_user_text_never_reaches_a_command(self) -> None:
         for name in SKILLS:

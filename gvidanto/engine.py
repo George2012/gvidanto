@@ -835,10 +835,25 @@ class Engine:
         self.store.save(new, expected_revision=state["revision"], events=[event])
         return self._step({})
 
-    def archive(self) -> str:
-        """Close the active run, so that a new one can be started; returns its id."""
+    def archive(self, payload: Any = None) -> str:
+        """Close the active run, so that a new one can be started; returns its id.
+
+        Nothing is deleted: the branches, the work trees and the records of
+        the run stay where they are. A payload is the owner's order in their
+        own words; it is kept in the journal of the run.
+        """
+        event: dict[str, Any] = {"event": "archived"}
+        if payload is not None:
+            if isinstance(payload, str):
+                payload, _ = agentio.parse_result(payload)
+            if not isinstance(payload, dict) or set(payload) != {"quote"} or not _is_text(payload["quote"]):
+                raise ValidationError(
+                    "the order to close the run is not valid; nothing was changed",
+                    problems=["archive: expected exactly quote, with the owner's own words"],
+                )
+            event["quote"] = redact(payload["quote"].strip())
         active = self._active()
-        self.store.append_event(active, {"event": "archived"})
+        self.store.append_event(active, event)
         self.store.archive(active)
         return active
 
