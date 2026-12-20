@@ -79,6 +79,30 @@ class RepoRefTest(unittest.TestCase):
         self.assertEqual(REPO.api("branches", "a b?c#d"), "repos/octo/demo/branches/a%20b%3Fc%23d")
         self.assertEqual(REPO.api("branches", "ветка"), "repos/octo/demo/branches/%D0%B2%D0%B5%D1%82%D0%BA%D0%B0")
 
+    def test_api_path_cannot_leave_the_repository(self) -> None:
+        for parts in (
+            ("branches", "../../../../repos/octo/other/branches/main"),
+            ("branches", ".."),
+            ("branches", "."),
+            ("branches", "a/../b"),
+            ("branches", "a//b"),
+            ("branches", "/absolute"),
+            ("branches", "trailing/"),
+            ("..",),
+            ("commits", "x\ny", "status"),
+        ):
+            with self.subTest(parts=parts), self.assertRaises(errors.UsageError):
+                REPO.api(*parts)
+
+    def test_api_path_quotes_placeholders_and_separators(self) -> None:
+        self.assertEqual(REPO.api("branches", "{owner}"), "repos/octo/demo/branches/%7Bowner%7D")
+        self.assertEqual(REPO.api("branches", "%2e%2e"), "repos/octo/demo/branches/%252e%252e")
+
+    def test_unparseable_port_or_host_is_a_usage_error(self) -> None:
+        for text in ("https://github.com:abc/octo/demo.git", "https://[::1/octo/demo.git", "https://github.com:99999999/o/n"):
+            with self.subTest(text=text), self.assertRaises(errors.UsageError):
+                RepoRef.parse(text)
+
     def test_slug(self) -> None:
         self.assertEqual(REPO.slug, "octo/demo")
 
@@ -125,6 +149,17 @@ class TransportRequestTest(unittest.TestCase):
             ("GET", "repos/o/r with space", None),
             ("GET", "repos/o/r\n--method DELETE", None),
             ("GET", "user", {"x": 1}),
+            ("POST", "graphql", {"query": "{}"}),
+            ("GET", "/graphql", None),
+            ("GET", "https://example.invalid/repos/o/r", None),
+            ("GET", "repos/{owner}/{repo}/pulls", None),
+            ("GET", "repos/o/r/pulls?state=closed", None),
+            ("GET", "repos/o/r#fragment", None),
+            ("GET", "repos/o/r/branches/../../../user", None),
+            ("GET", "repos/o/r/./pulls", None),
+            ("GET", "repos/o//pulls", None),
+            ("GET", "repos/o/r/branches/%2e%2e/x", None),
+            ("GET", "repos\\o\\r", None),
         ]
         for method, path, body in bad:
             with self.subTest(method=method, path=path), self.assertRaises(errors.UsageError):
@@ -184,6 +219,16 @@ class TransportResponseTest(unittest.TestCase):
             self.assertEqual(caught.exception.retry_after, retry_after)
             self.assertEqual(caught.exception.reset_at, reset_at)
 
+    def test_exhausted_quota_alone_means_rate_limited(self) -> None:
+        with self.assertRaises(errors.RateLimited):
+            self._request(gh_reply(403, {"message": "Forbidden"}, {"X-RateLimit-Remaining": "0"}))
+
+    def test_redirect_and_not_modified_are_not_successes(self) -> None:
+        for status in (301, 302, 304, 307):
+            with self.subTest(status=status), self.assertRaises(errors.GitHubError) as caught:
+                self._request(gh_reply(status, {"message": "Moved"}))
+            self.assertEqual(caught.exception.status, status)
+
     def test_plain_403_with_quota_left_is_forbidden(self) -> None:
         with self.assertRaises(errors.Forbidden):
             self._request(gh_reply(403, {"message": "Resource not accessible"}, {"X-RateLimit-Remaining": "4000"}))
@@ -216,6 +261,35 @@ class ReaderTest(unittest.TestCase):
         for method in ("POST", "PUT", "PATCH", "DELETE", "post"):
             with self.subTest(method=method), self.assertRaises(errors.ReadOnlyViolation):
                 reader.request(method, "repos/octo/demo/pulls")
+        self.assertEqual(runner.calls, [])
+
+    def test_reader_request_forwards_the_query_and_refuses_a_body(self) -> None:
+        runner = FakeRunner().on(is_gh_api, gh_reply(200, []))
+        reader = _reader(runner)
+        reader.request("GET", "repos/octo/demo/pulls", query={"state": "closed"})
+        self.assertEqual(gh_query(runner.calls[-1].argv), {"state": "closed"})
+        with self.assertRaises(errors.ReadOnlyViolation):
+            reader.request("GET", "repos/octo/demo/pulls", body={"title": "x"})
+        with self.assertRaises(TypeError):
+            reader.request("GET", "repos/octo/demo/pulls", unknown=True)  # type: ignore[call-arg]
+        self.assertEqual(len(runner.calls), 1)
+
+    def test_matching_refs_keeps_the_trailing_slash_of_a_prefix(self) -> None:
+        runner = FakeRunner().on(is_gh_api, gh_reply(200, []))
+        reader = _reader(runner)
+        reader.list_matching_refs("heads/claude/gvidanto-state/")
+        self.assertEqual(gh_path(runner.calls[-1].argv), "repos/octo/demo/git/matching-refs/heads/claude/gvidanto-state/")
+        reader.list_matching_refs("heads/x")
+        self.assertEqual(gh_path(runner.calls[-1].argv), "repos/octo/demo/git/matching-refs/heads/x")
+        with self.assertRaises(errors.UsageError):
+            reader.list_matching_refs("heads/../../x/")
+
+    def test_branch_reads_cannot_be_pointed_at_another_repository(self) -> None:
+        runner = FakeRunner().on(is_gh_api, gh_reply(200, {"name": "main", "commit": {"sha": "a" * 40}}))
+        reader = _reader(runner)
+        for call in (reader.get_branch, reader.get_branch_protection, reader.list_branch_rules):
+            with self.subTest(call=call.__name__), self.assertRaises(errors.UsageError):
+                call("../../../../repos/octo/other/branches/main")
         self.assertEqual(runner.calls, [])
 
     def test_every_reader_call_is_a_get(self) -> None:

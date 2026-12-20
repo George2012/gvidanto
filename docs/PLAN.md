@@ -15,7 +15,9 @@ decisions are in [DECISIONS.md](DECISIONS.md).
   round. The reviewer gets the specification, the criteria of the phase, base
   and head SHA, and the diff. A new head invalidates an earlier pass.
 - A merge happens only after a passing review of the exact head, green local
-  checks on that head, and a comparison of the head SHA at merge time.
+  checks on that head, and a comparison of the head SHA at merge time. The
+  default branch is then moved fast-forward to exactly that commit, never
+  forced (decision D-019).
 - The next phase starts from the refreshed default branch after the merge is
   confirmed in its history.
 - No hosted CI is configured. The repository has no workflow files, so no

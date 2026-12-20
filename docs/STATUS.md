@@ -23,12 +23,12 @@ commit.
 | P0-AC1 | Done | `README.md`, `CLAUDE.md`, `docs/SPEC.md`, `docs/PLAN.md`, `docs/STATUS.md`, `docs/DECISIONS.md`; `tests/test_package.py` checks presence and cross-references |
 | P0-AC2 | Done | `claude plugin validate .` passes with one expected warning: the root `CLAUDE.md` is a note for working on this repository and is not shipped as plugin context |
 | P0-AC3 | Done | A separate Claude Code session started with `--plugin-dir` ran `/gvidanto:doctor` against a fresh clone; see `docs/CAPABILITIES.md` |
-| P0-AC4 | Done | `tests/test_doctor.py` (`NoMutationTest`), `tests/test_gitio.py`, `tests/test_ghapi.py` (`ReaderTest`) |
+| P0-AC4 | Done | `tests/test_doctor.py` (`NoMutationTest` compares every Git call with an explicit list of expected commands), `tests/test_gitio.py` (argument forms that write or execute are refused, also against a real repository), `tests/test_ghapi.py` (`ReaderTest`) |
 | P0-AC5 | Done | `gvidanto/actions.py`, `tests/test_actions.py`; a test compares the code with the table in `docs/SPEC.md` |
-| P0-AC6 | Done | `gvidanto/ghapi.py`, `tests/test_ghapi.py` |
-| P0-AC7 | Done | `gvidanto/doctor.py`, `tests/test_doctor.py`, `docs/CAPABILITIES.md` |
-| P0-AC8 | Done | `tests/test_cli.py`, `tests/test_proc.py`, `tests/test_gitio.py` |
-| P0-AC9 | Done | Commands in `CLAUDE.md`; suite run on Python 3.12, 3.13, 3.14 and 3.15rc2; grammar test for 3.11 |
+| P0-AC6 | Done | `gvidanto/ghapi.py`, `tests/test_ghapi.py` (including paths that try to leave the repository), `tests/test_proc.py` (program lookup, process tree on timeout) |
+| P0-AC7 | Done | `gvidanto/doctor.py`, `tests/test_doctor.py` (`UnansweredRequestTest`: an unanswered request is `NOT_RUN`), `docs/CAPABILITIES.md` |
+| P0-AC8 | Done | `tests/test_cli.py` (own directory refused with exit code 1, decoy tools in the project not executed), `tests/test_proc.py`, `tests/test_gitio.py` |
+| P0-AC9 | Done | Commands in `CLAUDE.md`; suite run on Python 3.12, 3.13, 3.14 and 3.15rc2; grammar test for 3.11 plus a tokenizer check for f-string syntax newer than 3.11 |
 
 ## Known gaps
 

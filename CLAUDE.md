@@ -34,16 +34,21 @@ the plugin root and is not loaded as plugin context, which is intended.
 
 Run the suite on every installed Python from 3.11 up (for example
 `py -3.12 -m unittest discover -s tests`). Never report a test that was not
-run as passed.
+run as passed. The suite needs Git on `PATH` and nothing else: no network, no
+GitHub CLI, no account.
 
 ## Rules of this repository
 
 - Standard library only. A dependency needs an entry in `docs/DECISIONS.md`.
 - External programs are started through `gvidanto/proc.py` with an argument
-  vector. No shell, no command built from strings.
+  vector. No shell, no command built from strings. Programs are found through
+  absolute `PATH` entries only, never in the current directory.
+- Git is read through `gvidanto/gitio.py`. Its read-only list names every
+  allowed option; a new read needs a new entry and a test, not a wider rule.
 - GitHub is reached only through REST with `gh api`: explicit method, host and
   repository, explicit pagination, checked status and structure. No GraphQL,
-  `gh pr` or `gh issue`.
+  `gh pr` or `gh issue`. Paths are built with `RepoRef.api()`, which refuses
+  dot segments.
 - No top-level `bin/` directory: claude.ai refuses such a plugin.
 - The module finds its own files relative to itself and receives the user's
   project as a separate, validated path.

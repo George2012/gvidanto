@@ -28,9 +28,11 @@ from gvidanto.errors import (
     GitError,
     GitHubError,
     GvidantoError,
+    MalformedResponse,
     NotFound,
     ProjectError,
     RateLimited,
+    ServerError,
     ToolMissing,
     ToolTimeout,
     TransportError,
@@ -38,7 +40,7 @@ from gvidanto.errors import (
     UsageError,
 )
 from gvidanto.ghapi import DEFAULT_HOST, GhTransport, GitHubReader, RepoRef, redact_url
-from gvidanto.gitio import Git
+from gvidanto.gitio import Git, is_branch_name
 
 PASS = "PASS"
 FAIL = "FAIL"
@@ -89,7 +91,8 @@ class Report:
 
     @property
     def blocking(self) -> list[str]:
-        return [cap.id for cap in self.capabilities if cap.status == FAIL and cap.blocking]
+        """Mandatory checks that failed, or that could not be carried out."""
+        return [cap.id for cap in self.capabilities if cap.blocking and cap.status in (FAIL, NOT_RUN)]
 
     def summary(self) -> dict[str, int]:
         counts = {status: 0 for status in STATUSES}
@@ -143,6 +146,15 @@ def _github_problem(exc: GitHubError) -> str:
     return f"{exc.message}{status}"
 
 
+def _no_answer(exc: GitHubError) -> bool:
+    """Whether the request failed without GitHub answering the question.
+
+    A rate limit, a server error or a broken connection verifies nothing,
+    so the check counts as not run. "Not found" and "forbidden" are answers.
+    """
+    return isinstance(exc, (RateLimited, ServerError, TransportError, MalformedResponse))
+
+
 class Doctor:
     """Builds a :class:`Report`. All collaborators can be replaced in tests."""
 
@@ -173,6 +185,10 @@ class Doctor:
         allow_self: bool = False,
         host: str | None = None,
     ) -> Report:
+        if project is not None and not str(project).strip():
+            raise UsageError("--repo was given an empty value; pass the project directory")
+        if target is not None and not is_branch_name(target):
+            raise UsageError(f"--target is not a valid branch name: {target!r}")
         cloud = self._env.get("CLAUDE_CODE_REMOTE", "").strip().lower() == "true"
         report = Report(environment="cloud" if cloud else "local", generated_at=self._clock())
         self._check_environment(report, cloud)
@@ -187,7 +203,10 @@ class Doctor:
         else:
             self._skip(report, "project.repo", "project", "Git work tree", "Git is not available")
 
-        if offline:
+        refused = any(cap.id == "project.identity" and cap.status == FAIL for cap in report.capabilities)
+        if refused:
+            self._skip(report, "github.repo", "github", "Repository access", "the target project was refused")
+        elif offline:
             self._skip(report, "github.offline", "github", "GitHub checks", "offline mode: no request was sent")
         elif repo is None:
             self._skip(report, "github.repo", "github", "Repository access", "no GitHub repository was determined")
@@ -395,9 +414,12 @@ class Doctor:
                         "Project is not the plugin itself",
                         FAIL,
                         "the target project is the plugin's own directory; this is right only when "
-                        "developing Gvidanto itself (confirm with --allow-self)",
+                        "developing Gvidanto itself (confirm with --allow-self). Nothing else was read "
+                        "for this target.",
+                        blocking=True,
                     )
                 )
+                return root, None
         else:
             report.add(
                 Capability(
@@ -529,7 +551,13 @@ class Doctor:
         except GitHubError as exc:
             report.add(
                 Capability(
-                    "github.repo", "github", "Repository access", FAIL, _github_problem(exc), blocking=True
+                    "github.repo",
+                    "github",
+                    "Repository access",
+                    NOT_RUN if _no_answer(exc) else FAIL,
+                    _github_problem(exc),
+                    blocking=True,
+                    unverified=_no_answer(exc),
                 )
             )
             return
@@ -581,9 +609,10 @@ class Doctor:
                     "github.target",
                     "github",
                     "Target branch",
-                    FAIL,
+                    NOT_RUN if _no_answer(exc) else FAIL,
                     f"{branch}: {_github_problem(exc)}",
                     blocking=True,
+                    unverified=_no_answer(exc),
                 )
             )
             return
@@ -653,7 +682,14 @@ class Doctor:
             pulls = reader.list_pulls(state="open", base=branch)
         except GitHubError as exc:
             report.add(
-                Capability("github.pulls", "github", "Open pull requests can be read", FAIL, _github_problem(exc))
+                Capability(
+                    "github.pulls",
+                    "github",
+                    "Open pull requests can be read",
+                    NOT_RUN if _no_answer(exc) else FAIL,
+                    _github_problem(exc),
+                    unverified=_no_answer(exc),
+                )
             )
             return
         numbers = [item.get("number") for item in pulls.items if isinstance(item, dict)]
@@ -899,7 +935,9 @@ class Doctor:
                     "github",
                     "Hosted CI workflows",
                     PASS,
-                    "no active workflow: Gvidanto's commits start no hosted build here",
+                    "no active GitHub Actions workflow is listed; builds started by external "
+                    "applications or webhooks are not visible by reading",
+                    unverified=True,
                     data={"workflows": []},
                 )
             )
@@ -938,6 +976,18 @@ class Doctor:
                 "deploy.possible",
                 "A merge may publish something (" + "; ".join(signals) + "). The exact repository, branch, "
                 "environment, kind of publication and phase coverage must be agreed once before the first phase.",
+            )
+        elif len(unknown) == 2:
+            report.add(
+                Capability(
+                    "github.deploy",
+                    "github",
+                    "Automatic deployment signals",
+                    NOT_RUN,
+                    "deployments and environments could not be read (" + "; ".join(unknown) + "); " + note,
+                    unverified=True,
+                    data={"signals": [], "unknown": unknown},
+                )
             )
         else:
             detail = "no deployment signal found; " + note
@@ -997,7 +1047,15 @@ class Doctor:
             report.limit("rights.push", "This account cannot push to the repository: only planning is possible.")
 
     def _check_state_branch(self, report: Report, reader: GitHubReader, branch: str) -> None:
-        name = paths.state_branch(branch)
+        try:
+            name = paths.state_branch(branch)
+        except ProjectError as exc:
+            report.add(
+                Capability(
+                    "github.state_branch", "github", "Service branch for project memory", FAIL, exc.message
+                )
+            )
+            return
         try:
             refs = reader.list_matching_refs("heads/" + paths.STATE_BRANCH_PREFIX)
         except GitHubError as exc:

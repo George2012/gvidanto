@@ -14,6 +14,7 @@ from _support import (
     FakeRunner,
     Reply,
     gh_method,
+    gh_query,
     gh_reply,
     git_args,
     is_gh_api,
@@ -74,6 +75,7 @@ class Scenario:
         self.remote_url: str | None = "https://github.com/octo/demo.git"
         self.toplevel: str | None = str(self.project)
         self.dirty = ""
+        self.ls_remote: Any = Reply(0, f"{SHA}\trefs/heads/main\n", "")
         self.tools: dict[str, Any] = {
             "git": Reply(0, "git version 2.45.0\n", ""),
             "gh": Reply(0, "gh version 2.60.0 (2025-01-01)\nhttps://example.invalid\n", ""),
@@ -100,7 +102,7 @@ class Scenario:
         if args[:2] == ["remote", "get-url"]:
             return Reply(0, f"{self.remote_url}\n", "") if self.remote_url else Reply(2, "", "error: No such remote\n")
         if args[0] == "ls-remote":
-            return Reply(0, f"{SHA}\trefs/heads/main\n", "")
+            return self.ls_remote
         raise AssertionError(f"unexpected git call: {args}")
 
     def run(self, env: dict[str, str] | None = None, plugin_root: Path | None = None, **options: Any) -> doctor.Report:
@@ -125,6 +127,18 @@ def limit_ids(report: doctor.Report) -> set[str]:
     return {item["id"] for item in report.limits}
 
 
+#: Every Git command the diagnostics may issue, spelled out. This list is the
+#: oracle of the no-mutation tests; it does not rely on the module's own guard.
+EXPECTED_GIT_CALLS = (
+    ["rev-parse", "--show-toplevel"],
+    ["rev-parse", "--verify", "--quiet", "HEAD"],
+    ["symbolic-ref", "--quiet", "--short", "HEAD"],
+    ["status", "--porcelain=v1", "-z", "--untracked-files=normal"],
+    ["remote", "get-url", "origin"],
+    ["ls-remote", "--heads", "origin", "refs/heads/main"],
+)
+
+
 class NoMutationTest(unittest.TestCase):
     def assert_read_only(self, runner: FakeRunner) -> None:
         self.assertTrue(runner.calls)
@@ -137,10 +151,21 @@ class NoMutationTest(unittest.TestCase):
                 self.assertNotIn("--input", argv)
                 self.assertIsNone(call.input)
             elif is_git(argv):
+                self.assertIn(git_args(argv), EXPECTED_GIT_CALLS, argv)
                 self.assertTrue(is_read_only(git_args(argv)), argv)
                 self.assertIn("--no-optional-locks", argv)
             else:
                 self.fail(f"doctor started an unexpected program: {argv}")
+
+    def test_children_run_without_prompts(self) -> None:
+        scenario = Scenario(self)
+        scenario.run()
+        for call in scenario.runner.calls:
+            with self.subTest(argv=call.argv[:3]):
+                self.assertIsNotNone(call.env)
+                self.assertEqual(call.env["GIT_TERMINAL_PROMPT"], "0")
+                self.assertEqual(call.env["GH_PROMPT_DISABLED"], "1")
+                self.assertEqual(call.env["GIT_OPTIONAL_LOCKS"], "0")
 
     def test_happy_path_sends_only_get_and_read_only_git(self) -> None:
         scenario = Scenario(self)
@@ -336,10 +361,29 @@ class LimitsTest(unittest.TestCase):
         self.assertTrue(item.unverified)
         self.assertIn("ci.workflows", limit_ids(report))
 
-    def test_no_workflow_means_no_hosted_build(self) -> None:
+    def test_no_listed_workflow_is_not_proof_that_nothing_builds(self) -> None:
         report = Scenario(self).run()
-        self.assertFalse(cap(report, "github.workflows").unverified)
+        item = cap(report, "github.workflows")
+        self.assertEqual(item.status, doctor.PASS)
+        self.assertTrue(item.unverified)
+        self.assertIn("not visible", item.detail)
         self.assertNotIn("ci.workflows", limit_ids(report))
+
+    def test_deployment_check_without_a_successful_read_is_not_run(self) -> None:
+        scenario = Scenario(self)
+        denied = gh_reply(403, {"message": "Resource not accessible"})
+        scenario.routes["repos/octo/demo/deployments"] = denied
+        scenario.routes["repos/octo/demo/environments"] = denied
+        item = cap(scenario.run(), "github.deploy")
+        self.assertEqual(item.status, doctor.NOT_RUN)
+        self.assertTrue(item.unverified)
+
+        partly = Scenario(self)
+        partly.routes["repos/octo/demo/deployments"] = denied
+        item = cap(partly.run(), "github.deploy")
+        self.assertEqual(item.status, doctor.PASS)
+        self.assertTrue(item.unverified)
+        self.assertEqual(len(item.data["unknown"]), 1)
 
     def test_deployment_signals_must_be_agreed(self) -> None:
         scenario = Scenario(self)
@@ -529,14 +573,25 @@ class PluginChecksTest(unittest.TestCase):
         self.assertIn("doctor", cap(report, "plugin.components").data["skills"])
         self.assertEqual(cap(report, "plugin.layout").status, doctor.PASS)
 
-    def test_target_equal_to_plugin_needs_confirmation(self) -> None:
+    def test_target_equal_to_plugin_is_refused_without_confirmation(self) -> None:
         scenario = Scenario(self)
         scenario.toplevel = str(ROOT)
-        report = scenario.run(offline=True)
+        report = scenario.run()
         self.assertEqual(cap(report, "project.identity").status, doctor.FAIL)
-        self.assertEqual(report.blocking, [])
+        self.assertEqual(report.blocking, ["project.identity"])
+        # Nothing else is read for a refused target: no request, no further Git command.
+        self.assertEqual([c for c in scenario.runner.calls if is_gh_api(c.argv)], [])
+        git_calls = [git_args(c.argv) for c in scenario.runner.calls if is_git(c.argv) and len(c.argv) > 2]
+        self.assertEqual(git_calls, [["rev-parse", "--show-toplevel"]])
+        self.assertEqual(cap(report, "github.repo").status, doctor.NOT_RUN)
+        self.assertNotIn("project.state", [item.id for item in report.capabilities])
+
+    def test_target_equal_to_plugin_is_accepted_when_confirmed(self) -> None:
+        scenario = Scenario(self)
+        scenario.toplevel = str(ROOT)
         confirmed = scenario.run(offline=True, allow_self=True)
         self.assertEqual(cap(confirmed, "project.identity").status, doctor.PASS)
+        self.assertEqual(confirmed.blocking, [])
 
     def test_ordinary_project_is_not_the_plugin(self) -> None:
         self.assertEqual(cap(Scenario(self).run(offline=True), "project.identity").status, doctor.PASS)
@@ -579,6 +634,122 @@ class PluginChecksTest(unittest.TestCase):
         report = scenario.run(offline=True, plugin_root=plugin)
         self.assertEqual(cap(report, "plugin.layout").status, doctor.FAIL)
         self.assertEqual(cap(report, "plugin.components").status, doctor.FAIL)
+
+
+class InputValidationTest(unittest.TestCase):
+    def test_empty_project_value_is_a_usage_error(self) -> None:
+        scenario = Scenario(self)
+        instance = doctor.Doctor(runner=scenario.runner, env={}, plugin_root=ROOT)
+        for value in ("", "   "):
+            with self.subTest(value=value), self.assertRaises(errors.UsageError):
+                instance.run(value)
+        self.assertEqual(scenario.runner.calls, [])
+
+    def test_target_must_be_a_branch_name(self) -> None:
+        for target in ("../../../../repos/octo/other/branches/main", "...", "a b", "-x", "a..b", ""):
+            scenario = Scenario(self)
+            with self.subTest(target=target), self.assertRaises(errors.UsageError):
+                scenario.run(target=target)
+            self.assertEqual(scenario.runner.calls, [])
+
+    def test_branch_without_a_usable_identifier_keeps_the_report(self) -> None:
+        scenario = Scenario(self)
+        scenario.routes["repos/octo/demo/branches/%2B"] = gh_reply(
+            200, {"name": "+", "protected": False, "commit": {"sha": SHA}}
+        )
+        scenario.ls_remote = Reply(0, f"{SHA}\trefs/heads/+\n", "")
+        report = scenario.run(target="+")
+        self.assertEqual(cap(report, "github.target").status, doctor.PASS)
+        self.assertEqual(cap(report, "github.state_branch").status, doctor.FAIL)
+        self.assertGreater(len(report.capabilities), 20)
+
+    def test_remote_with_a_bad_port_is_reported_not_raised(self) -> None:
+        scenario = Scenario(self)
+        scenario.remote_url = "https://someone:ghp_SECRETTOKEN@github.com:abc/octo/demo.git"
+        report = scenario.run()
+        self.assertEqual(cap(report, "project.remote").status, doctor.FAIL)
+        self.assertIn("project.remote", report.blocking)
+        self.assertNotIn("ghp_SECRETTOKEN", doctor.render_text(report))
+
+
+class UnansweredRequestTest(unittest.TestCase):
+    """A request GitHub did not answer verifies nothing: NOT_RUN, never FAIL or PASS."""
+
+    def test_pull_request_list(self) -> None:
+        for reply, expected in (
+            (gh_reply(429, {"message": "slow down"}, {"Retry-After": "5"}), doctor.NOT_RUN),
+            (gh_reply(502, {"message": "Bad gateway"}), doctor.NOT_RUN),
+            (Reply(1, "", "dial tcp: lookup failed\n"), doctor.NOT_RUN),
+            (gh_reply(403, {"message": "Resource not accessible"}), doctor.FAIL),
+        ):
+            scenario = Scenario(self)
+            scenario.routes["repos/octo/demo/pulls"] = reply
+            item = cap(scenario.run(), "github.pulls")
+            with self.subTest(expected=expected, detail=item.detail):
+                self.assertEqual(item.status, expected)
+                self.assertEqual(item.unverified, expected == doctor.NOT_RUN)
+
+    def test_target_branch(self) -> None:
+        scenario = Scenario(self)
+        scenario.routes["repos/octo/demo/branches/main"] = gh_reply(500, {"message": "Server error"})
+        report = scenario.run()
+        self.assertEqual(cap(report, "github.target").status, doctor.NOT_RUN)
+        self.assertIn("github.target", report.blocking)
+        missing = Scenario(self)
+        del missing.routes["repos/octo/demo/branches/main"]
+        self.assertEqual(cap(missing.run(), "github.target").status, doctor.FAIL)
+
+    def test_repository(self) -> None:
+        scenario = Scenario(self)
+        scenario.routes["repos/octo/demo"] = gh_reply(429, {"message": "slow down"}, {"Retry-After": "5"})
+        report = scenario.run()
+        self.assertEqual(cap(report, "github.repo").status, doctor.NOT_RUN)
+        self.assertIn("github.repo", report.blocking)
+
+
+class ReadDetailsTest(unittest.TestCase):
+    """What exactly is read (each of these once regressed unnoticed in review)."""
+
+    def test_pull_requests_are_filtered_by_the_target_branch(self) -> None:
+        scenario = Scenario(self)
+        scenario.run()
+        calls = [c for c in scenario.runner.calls if is_gh_api(c.argv) and c.argv[-1].startswith("repos/octo/demo/pulls")]
+        self.assertTrue(calls)
+        for call in calls:
+            query = gh_query(call.argv)
+            self.assertEqual(query["base"], "main")
+            self.assertEqual(query["state"], "open")
+
+    def test_checks_are_read_for_the_commit_of_the_target_branch(self) -> None:
+        scenario = Scenario(self)
+        report = scenario.run()
+        item = cap(report, "github.checks")
+        self.assertEqual(item.status, doctor.PASS)
+        self.assertIn(SHA[:7], item.detail)
+        paths_read = [c.argv[-1].split("?", 1)[0] for c in scenario.runner.calls if is_gh_api(c.argv)]
+        self.assertIn(f"repos/octo/demo/commits/{SHA}/check-runs", paths_read)
+        self.assertIn(f"repos/octo/demo/commits/{SHA}/status", paths_read)
+        self.assertFalse(any("commits/main/" in path for path in paths_read))
+
+    def test_git_transport_found_missing_and_failing(self) -> None:
+        found = Scenario(self)
+        item = cap(found.run(), "github.git_read")
+        self.assertEqual(item.status, doctor.PASS)
+        self.assertIn("ls-remote", item.detail)
+        calls = [git_args(c.argv) for c in found.runner.calls if is_git(c.argv)]
+        self.assertIn(["ls-remote", "--heads", "origin", "refs/heads/main"], calls)
+
+        missing = Scenario(self)
+        missing.ls_remote = Reply(0, "", "")
+        item = cap(missing.run(), "github.git_read")
+        self.assertEqual(item.status, doctor.FAIL)
+        self.assertIn("not found", item.detail)
+
+        failing = Scenario(self)
+        failing.ls_remote = Reply(128, "", "fatal: could not read from remote repository\n")
+        report = failing.run()
+        self.assertEqual(cap(report, "github.git_read").status, doctor.FAIL)
+        self.assertIn("github.git_read", report.blocking)
 
 
 if __name__ == "__main__":

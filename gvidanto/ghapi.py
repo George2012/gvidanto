@@ -15,7 +15,7 @@ import json
 import re
 from dataclasses import dataclass, field
 from typing import Any, Mapping, Sequence
-from urllib.parse import quote, urlencode, urlsplit
+from urllib.parse import quote, unquote, urlencode, urlsplit
 
 from gvidanto import proc
 from gvidanto.errors import (
@@ -43,7 +43,32 @@ MAX_PAGES = 20
 _NAME = re.compile(r"^[A-Za-z0-9_.-]+$")
 _HOST = re.compile(r"^[A-Za-z0-9.-]+(:[0-9]+)?$")
 _STATUS_LINE = re.compile(r"^HTTP/\S+\s+(\d{3})\b")
+#: Characters that never belong in a REST path: control characters, spaces
+#: and the ones that start a query, a fragment or a ``gh`` placeholder.
+_UNSAFE_PATH = re.compile(r"[\x00-\x20\x7f?#{}\\]")
+_CONTROL = re.compile(r"[\x00-\x1f\x7f]")
 _SCP_LIKE = re.compile(r"^(?:[^@/\s]+@)?([^:/\s]+):(?!//)(.+)$")
+
+
+def _checked_path(path: str) -> str:
+    """A REST path that ``gh api`` sends as written, or a :class:`UsageError`.
+
+    ``gh api`` gives some spellings a meaning of their own: ``graphql``
+    selects another API, an absolute URL selects another host, and
+    ``{owner}`` / ``{repo}`` are filled in from the current directory. A
+    query string belongs in ``query``. ``.`` and ``..`` segments are
+    resolved by the server and would point somewhere else.
+    """
+    target = str(path).lstrip("/")
+    if not target or target.startswith("-") or "://" in target or _UNSAFE_PATH.search(target):
+        raise UsageError(f"invalid REST path: {path!r}")
+    # One trailing slash is meaningful for prefix endpoints (matching-refs).
+    segments = (target[:-1] if target.endswith("/") else target).split("/")
+    if any(unquote(segment) in ("", ".", "..") for segment in segments):
+        raise UsageError(f"invalid REST path: {path!r}")
+    if segments[0].lower() == "graphql":
+        raise UsageError("GraphQL is not used: only REST paths are accepted")
+    return target
 
 
 def redact_url(url: str) -> str:
@@ -78,10 +103,23 @@ class RepoRef:
         return f"{self.owner}/{self.name}"
 
     def api(self, *parts: str) -> str:
-        """REST path below this repository, each part safely quoted."""
-        tail = "/".join(quote(str(part), safe="/") for part in parts if str(part) != "")
+        """REST path below this repository, each part safely quoted.
+
+        A part may hold several segments (``refs/heads/x``), but never an
+        empty, ``.`` or ``..`` segment: the server would resolve those and
+        the request would leave the repository this object is bound to.
+        """
+        segments: list[str] = []
+        for part in parts:
+            text = str(part)
+            if text == "":
+                continue
+            for segment in text.split("/"):
+                if segment in ("", ".", "..") or _CONTROL.search(segment):
+                    raise UsageError(f"invalid REST path part: {text!r}")
+                segments.append(quote(segment, safe=""))
         base = f"repos/{self.owner}/{self.name}"
-        return f"{base}/{tail}" if tail else base
+        return f"{base}/{'/'.join(segments)}" if segments else base
 
     @classmethod
     def parse(cls, text: str, default_host: str = DEFAULT_HOST) -> "RepoRef":
@@ -92,14 +130,18 @@ class RepoRef:
         host = default_host
         path = value
         if "://" in value:
-            parts = urlsplit(value)
+            try:
+                parts = urlsplit(value)
+                hostname, port = parts.hostname, parts.port
+            except ValueError:
+                raise UsageError("the repository URL cannot be parsed (bad host or port)") from None
             if parts.scheme.lower() not in ("https", "http", "ssh", "git"):
                 raise UsageError(f"unsupported repository URL scheme: {parts.scheme!r}")
-            if not parts.hostname:
+            if not hostname:
                 raise UsageError(f"repository URL has no host: {redact_url(value)!r}")
-            host = parts.hostname
-            if parts.port and parts.scheme not in ("ssh", "git"):
-                host = f"{host}:{parts.port}"
+            host = hostname
+            if port and parts.scheme.lower() not in ("ssh", "git"):
+                host = f"{host}:{port}"
             path = parts.path
         else:
             if value.startswith(("/", ".", "~")) or "\\" in value:
@@ -218,9 +260,7 @@ class GhTransport:
         verb = method.upper()
         if verb not in ("GET", "POST", "PUT", "PATCH", "DELETE"):
             raise UsageError(f"unsupported HTTP method: {method!r}")
-        target = path.lstrip("/")
-        if not target or target.startswith("-") or any(ch in target for ch in "\r\n\x00 "):
-            raise UsageError(f"invalid REST path: {path!r}")
+        target = _checked_path(path)
         if query:
             pairs = [(key, str(value)) for key, value in query.items() if value is not None]
             if pairs:
@@ -326,11 +366,18 @@ class GitHubReader:
     def _get(self, path: str, query: Mapping[str, Any] | None = None) -> Response:
         return self._transport.request("GET", path, query=query)
 
-    def request(self, method: str, path: str, **_: Any) -> Response:
-        """Guard for accidental use as a general client."""
-        if method.upper() != "GET":
+    def request(
+        self,
+        method: str,
+        path: str,
+        *,
+        query: Mapping[str, Any] | None = None,
+        body: Mapping[str, Any] | None = None,
+    ) -> Response:
+        """Guard for accidental use as a general client: ``GET`` without a body only."""
+        if method.upper() != "GET" or body is not None:
             raise ReadOnlyViolation(f"the reader refuses {method.upper()} {path}")
-        return self._get(path)
+        return self._get(path, query)
 
     def paginate(
         self,
@@ -402,7 +449,8 @@ class GitHubReader:
 
     def list_matching_refs(self, prefix: str) -> Listing:
         """Refs whose name starts with ``prefix`` (for example ``heads/x/``)."""
-        return self.paginate(self.repo.api("git", "matching-refs", prefix))
+        path = self.repo.api("git", "matching-refs", prefix.rstrip("/"))
+        return self.paginate(path + "/" if prefix.endswith("/") else path)
 
     # -- pull requests -----------------------------------------------------
 

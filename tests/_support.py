@@ -29,6 +29,7 @@ class Call:
     argv: tuple[str, ...]
     cwd: str | None
     input: str | None
+    env: Mapping[str, str] | None = None
 
     @property
     def program(self) -> str:
@@ -63,7 +64,7 @@ class FakeRunner:
         input: str | None = None,
     ) -> Completed:
         args = tuple(str(part) for part in argv)
-        self.calls.append(Call(args, cwd, input))
+        self.calls.append(Call(args, cwd, input, dict(env) if env is not None else None))
         for match, reply in self._rules:
             if match(args):
                 result = reply(args) if callable(reply) else reply

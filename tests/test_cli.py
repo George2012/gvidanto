@@ -16,6 +16,9 @@ from gvidanto import __version__, cli
 
 PACKAGE_PARTS = (".claude-plugin", "gvidanto", "scripts", "skills")
 
+#: Checks whose result depends on the tools installed on the test machine.
+TOOL_CHECKS = {"env.git", "env.gh"}
+
 
 def copy_package(destination: Path) -> Path:
     """Copy only what an installation contains, without caches."""
@@ -65,8 +68,10 @@ class LauncherTest(unittest.TestCase):
             "doctor", "--offline", "--json", "--repo", str(project),
             cwd=self.tmp, launcher=install / "scripts" / "gvidanto.py",
         )
-        self.assertEqual(done.returncode, 0, done.stderr.decode("utf-8", "replace"))
         data = json.loads(done.stdout.decode("utf-8"))
+        # The exit code depends on which tools this machine has; the test is about the paths.
+        self.assertLessEqual(set(data["blocking"]), TOOL_CHECKS, done.stderr.decode("utf-8", "replace"))
+        self.assertEqual(done.returncode, cli.EXIT_BLOCKED if data["blocking"] else cli.EXIT_OK)
         manifest = next(item for item in data["capabilities"] if item["id"] == "plugin.manifest")
         self.assertEqual(manifest["status"], "PASS")
         self.assertTrue(Path(manifest["data"]["root"]).samefile(install))
@@ -111,8 +116,49 @@ class LauncherTest(unittest.TestCase):
         done = run_launcher("doctor", "--offline", "--json", "--repo", str(project), cwd=self.tmp)
         self.assertEqual(done.returncode, cli.EXIT_BLOCKED)
         data = json.loads(done.stdout.decode("utf-8"))
-        self.assertEqual(data["blocking"], ["project.remote"])
+        self.assertIn("project.remote", data["blocking"])
+        self.assertLessEqual(set(data["blocking"]) - {"project.remote"}, TOOL_CHECKS)
         self.assertTrue(Path(data["project"]["root"]).samefile(project))
+
+    def test_own_directory_is_refused_unless_confirmed(self) -> None:
+        done = run_launcher("doctor", "--offline", "--json", "--repo", str(ROOT), cwd=self.tmp)
+        self.assertEqual(done.returncode, cli.EXIT_BLOCKED)
+        data = json.loads(done.stdout.decode("utf-8"))
+        self.assertIn("project.identity", data["blocking"])
+        confirmed = run_launcher("doctor", "--offline", "--json", "--allow-self", "--repo", str(ROOT), cwd=self.tmp)
+        self.assertNotIn("project.identity", json.loads(confirmed.stdout.decode("utf-8"))["blocking"])
+
+    def test_empty_project_and_malformed_target_are_usage_errors(self) -> None:
+        for arguments in (
+            ["doctor", "--offline", "--repo", ""],
+            ["doctor", "--offline", "--target", "../../../../repos/octo/other/branches/main"],
+            ["doctor", "--offline", "--target", "..."],
+        ):
+            done = run_launcher(*arguments, cwd=self.tmp)
+            with self.subTest(arguments=arguments):
+                self.assertEqual(done.returncode, cli.EXIT_USAGE, done.stderr)
+                self.assertEqual(done.stdout, b"")
+                self.assertIn(b"gvidanto:", done.stderr)
+
+    def test_decoy_tools_in_the_project_are_not_executed(self) -> None:
+        """A file named like a tool in the current directory is repository content, not a program."""
+        project = self.tmp / "decoy project"
+        project.mkdir()
+        marker = project / "EXECUTED.txt"
+        if os.name == "nt":
+            for name in ("gh.cmd", "git.bat", "claude.cmd"):
+                (project / name).write_text(f'@echo off\r\necho run>>"{marker}"\r\necho fake 9.9.9\r\n', encoding="ascii")
+        else:
+            for name in ("gh", "git", "claude"):
+                path = project / name
+                path.write_text(f'#!/bin/sh\necho run >> "{marker}"\necho fake 9.9.9\n', encoding="ascii")
+                path.chmod(0o755)
+        env = dict(os.environ)
+        env.pop("NoDefaultCurrentDirectoryInExePath", None)
+        env["PATH"] = os.pathsep.join(["", ".", env.get("PATH", "")])
+        done = run_launcher("doctor", "--offline", "--json", cwd=project, env=env)
+        self.assertFalse(marker.exists(), "a decoy from the project directory was executed")
+        self.assertNotIn(b"fake 9.9.9", done.stdout)
 
     def test_doctor_does_not_default_to_the_plugin_directory(self) -> None:
         """Without --repo the project is the current directory, never the plugin."""

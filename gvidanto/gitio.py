@@ -1,57 +1,216 @@
 """Git access without a shell.
 
-This module holds the read side. :meth:`Git.read` accepts only subcommands
-from a fixed read-only list, so a diagnostic cannot change a repository by
-mistake. Commands run with optional locks disabled, which keeps even
-``git status`` from refreshing the index.
+This module holds the read side. :meth:`Git.read` accepts only commands
+that pass :func:`check_read_only`, which looks at the whole argument vector:
+the subcommand, every option and the number of positional arguments. A
+subcommand alone is not enough, because ``symbolic-ref HEAD <ref>`` moves
+``HEAD``, ``log --output=<file>`` writes a file and
+``ls-remote --upload-pack=<command>`` runs a program. Options are therefore
+allowed one by one, and anything not listed is refused.
+
+Commands run with optional locks disabled, which keeps even ``git status``
+from refreshing the index.
 """
 
 from __future__ import annotations
 
+import re
+from dataclasses import dataclass
 from typing import Mapping, Sequence
 
 from gvidanto import proc
 from gvidanto.errors import GitError, ReadOnlyViolation, ToolMissing
 
-#: Subcommands that never change the repository or the remote.
-READ_ONLY_SUBCOMMANDS = frozenset(
-    {
-        "cat-file",
-        "diff",
-        "for-each-ref",
-        "log",
-        "ls-files",
-        "ls-remote",
-        "ls-tree",
-        "merge-base",
-        "rev-list",
-        "rev-parse",
-        "show",
-        "status",
-        "symbolic-ref",
-        "version",
-    }
+
+@dataclass(frozen=True)
+class _Rule:
+    """What one read-only command form may contain."""
+
+    #: Options accepted as ``--name``, ``--name=value`` or ``-x``.
+    options: frozenset[str]
+    #: Largest number of positional arguments, ``None`` for no limit.
+    max_positional: int | None = None
+    #: Smallest number of positional arguments.
+    min_positional: int = 0
+    #: Whether ``-<digits>`` (as in ``log -5``) is accepted.
+    numeric: bool = False
+    #: Whether the first positional argument names a remote or a URL.
+    remote_first: bool = False
+
+
+def _rule(*options: str, **limits: object) -> _Rule:
+    return _Rule(frozenset(options), **limits)  # type: ignore[arg-type]
+
+
+# Output-only diff options. Nothing here writes a file or starts a program:
+# ``--output``, ``--ext-diff`` and ``--textconv`` are deliberately absent.
+_DIFF_OPTIONS = (
+    "--name-only",
+    "--name-status",
+    "--stat",
+    "--numstat",
+    "--shortstat",
+    "--raw",
+    "--patch",
+    "-p",
+    "--no-patch",
+    "-s",
+    "--no-color",
+    "--no-ext-diff",
+    "--no-textconv",
+    "--no-renames",
+    "--find-renames",
+    "-M",
+    "--unified",
+    "-U",
+    "--full-index",
+    "--binary",
+    "--diff-filter",
+    "-z",
 )
 
-#: ``git <subcommand> <first argument>`` pairs that are read-only although
-#: the subcommand as a whole is not.
-READ_ONLY_PAIRS = frozenset(
-    {
-        ("config", "--get"),
-        ("remote", "get-url"),
-        ("worktree", "list"),
-        ("branch", "--show-current"),
-    }
+_LOG_OPTIONS = (
+    "--format",
+    "--pretty",
+    "--oneline",
+    "--decorate",
+    "--no-decorate",
+    "--date",
+    "--first-parent",
+    "--reverse",
+    "--merges",
+    "--no-merges",
+    "--ancestry-path",
+    "--topo-order",
+    "--max-count",
+    "-n",
 )
+
+#: Read-only commands keyed by subcommand.
+READ_ONLY_RULES: Mapping[str, _Rule] = {
+    "cat-file": _rule("-e", "-t", "-s", "-p", max_positional=2, min_positional=1),
+    "diff": _rule(*_DIFF_OPTIONS, "--quiet", "--exit-code", "--cached", "--staged", "--merge-base"),
+    "for-each-ref": _rule("--format", "--sort", "--count", "--points-at", "--merged", "--no-merged", "--contains"),
+    "log": _rule(*_DIFF_OPTIONS, *_LOG_OPTIONS, "--follow", numeric=True),
+    "ls-files": _rule(
+        "-z", "--cached", "--others", "--modified", "--deleted", "--stage", "--exclude-standard", "--full-name",
+        "--error-unmatch",
+    ),
+    "ls-remote": _rule(
+        "--heads", "--branches", "--tags", "--refs", "--quiet", "-q", "--exit-code", "--symref", "--get-url",
+        min_positional=1, remote_first=True,
+    ),
+    "ls-tree": _rule("-r", "-t", "-d", "-z", "-l", "--long", "--name-only", "--name-status", "--full-name", "--full-tree"),
+    "merge-base": _rule("--is-ancestor", "--all", min_positional=2),
+    "rev-list": _rule(
+        "--count", "--max-count", "-n", "--first-parent", "--left-right", "--merges", "--no-merges",
+        "--ancestry-path", "--reverse", "--topo-order", "--parents",
+        min_positional=1, numeric=True,
+    ),
+    "rev-parse": _rule(
+        "--show-toplevel", "--show-prefix", "--verify", "--quiet", "-q", "--git-dir", "--git-common-dir",
+        "--absolute-git-dir", "--is-inside-work-tree", "--is-bare-repository", "--abbrev-ref", "--short",
+        "--symbolic-full-name",
+    ),
+    "show": _rule(*_DIFF_OPTIONS, "--format", "--pretty", "--oneline", "--decorate", "--no-decorate", "--date"),
+    "status": _rule(
+        "--porcelain", "-z", "--untracked-files", "--branch", "-b", "--short", "-s", "--ignored", "--no-renames",
+        "--ahead-behind", "--no-ahead-behind",
+    ),
+    # Exactly one name: a second positional argument would move the ref.
+    "symbolic-ref": _rule("--quiet", "-q", "--short", "--no-recurse", max_positional=1, min_positional=1),
+    "version": _rule(max_positional=0),
+}
+
+#: ``git <subcommand> <mode>`` forms that are read-only although the
+#: subcommand as a whole is not. The rule covers what follows the mode.
+READ_ONLY_PAIR_RULES: Mapping[tuple[str, str], _Rule] = {
+    ("branch", "--show-current"): _rule(max_positional=0),
+    ("config", "--get"): _rule("--local", "--null", "-z", max_positional=1, min_positional=1),
+    ("remote", "get-url"): _rule("--push", "--all", max_positional=1, min_positional=1, remote_first=True),
+    ("worktree", "list"): _rule("--porcelain", "-z", max_positional=0),
+}
+
+#: Kept for callers that only need the names.
+READ_ONLY_SUBCOMMANDS = frozenset(READ_ONLY_RULES)
+READ_ONLY_PAIRS = frozenset(READ_ONLY_PAIR_RULES)
+
+#: Subcommands whose output may contain a patch. They always run with
+#: external diff drivers and text conversion filters switched off, because
+#: those are programs named in the local configuration.
+_PATCH_SUBCOMMANDS = frozenset({"diff", "log", "show"})
+
+_GLUED_VALUE = re.compile(r"^(-[A-Za-z])\d+%?$")
+_DIGITS = re.compile(r"^-\d+$")
+_TRANSPORT_HELPER = re.compile(r"^[A-Za-z0-9+.-]+::")
+_CONTROL = re.compile(r"[\x00-\x1f\x7f]")
+_BRANCH_FORBIDDEN = re.compile(r"[\x00-\x20\x7f~^:?*\[\\]")
+
+
+def _violation(args: Sequence[str], rule: _Rule, rest: Sequence[str]) -> str | None:
+    positional: list[str] = []
+    options_ended = False
+    for arg in rest:
+        if not isinstance(arg, str) or _CONTROL.search(arg):
+            return "an argument contains a control character"
+        if options_ended or not arg.startswith("-") or arg == "-":
+            positional.append(arg)
+            continue
+        if arg in ("--", "--end-of-options"):
+            options_ended = True
+            continue
+        name = arg.split("=", 1)[0]
+        if name in rule.options:
+            continue
+        glued = _GLUED_VALUE.match(arg)
+        if glued and glued.group(1) in rule.options:
+            continue
+        if rule.numeric and _DIGITS.match(arg):
+            continue
+        return f"option {name} is not on the read-only list for git {args[0]}"
+    if len(positional) < rule.min_positional:
+        return f"git {args[0]} needs at least {rule.min_positional} argument(s) to be a read"
+    if rule.max_positional is not None and len(positional) > rule.max_positional:
+        return f"git {args[0]} with {len(positional)} argument(s) is not a read"
+    if rule.remote_first and positional and _TRANSPORT_HELPER.match(positional[0]):
+        return "a transport helper address can run a program"
+    return None
+
+
+def check_read_only(args: Sequence[str]) -> str | None:
+    """Why ``git <args>`` is not a read-only command, or ``None`` when it is."""
+    if not args:
+        return "empty command"
+    if not all(isinstance(arg, str) for arg in args):
+        return "arguments must be strings"
+    if len(args) >= 2 and (args[0], args[1]) in READ_ONLY_PAIR_RULES:
+        return _violation(args, READ_ONLY_PAIR_RULES[(args[0], args[1])], args[2:])
+    rule = READ_ONLY_RULES.get(args[0])
+    if rule is None:
+        return f"git {args[0]} is not on the read-only list"
+    return _violation(args, rule, args[1:])
 
 
 def is_read_only(args: Sequence[str]) -> bool:
-    """Whether ``git <args>`` is on the read-only list."""
-    if not args:
+    """Whether ``git <args>`` is on the read-only list, options included."""
+    return check_read_only(args) is None
+
+
+def is_branch_name(name: str) -> bool:
+    """Whether ``name`` is a well-formed branch name (``git check-ref-format``).
+
+    A value that fails this test is never put into a REST path or handed to
+    Git as a ref.
+    """
+    if not isinstance(name, str) or not name or len(name) > 255:
         return False
-    if args[0] in READ_ONLY_SUBCOMMANDS:
-        return True
-    return len(args) >= 2 and (args[0], args[1]) in READ_ONLY_PAIRS
+    if name.startswith(("-", "/", ".")) or name.endswith(("/", ".", ".lock")):
+        return False
+    if name == "@" or ".." in name or "//" in name or "@{" in name:
+        return False
+    if _BRANCH_FORBIDDEN.search(name):
+        return False
+    return all(part and not part.startswith(".") and not part.endswith(".lock") for part in name.split("/"))
 
 
 class Git:
@@ -73,6 +232,9 @@ class Git:
         self._env = env
 
     def _argv(self, args: Sequence[str]) -> list[str]:
+        command = list(args)
+        if command and command[0] in _PATCH_SUBCOMMANDS:
+            command[1:1] = ["--no-ext-diff", "--no-textconv"]
         return [
             self._executable,
             "-C",
@@ -80,13 +242,15 @@ class Git:
             "--no-optional-locks",
             "-c",
             "core.quotepath=false",
-            *args,
+            *command,
         ]
 
     def read_raw(self, args: Sequence[str]) -> proc.Completed:
         """Run a read-only command and return the raw result."""
-        if not is_read_only(args):
-            raise ReadOnlyViolation("not a read-only git command: git " + " ".join(args))
+        problem = check_read_only(args)
+        if problem is not None:
+            shown = " ".join(str(arg) for arg in args)
+            raise ReadOnlyViolation(f"not a read-only git command: git {shown} ({problem})")
         return self._runner(self._argv(args), env=self._env, timeout=self._timeout)
 
     def read(self, args: Sequence[str]) -> str:
@@ -145,6 +309,8 @@ class Git:
 
     def remote_branch_sha(self, branch: str, remote: str = "origin") -> str | None:
         """SHA of a branch on the remote, read with ``ls-remote`` (no fetch)."""
+        if not is_branch_name(branch):
+            raise GitError(f"not a valid branch name: {branch!r}")
         done = self.read_raw(["ls-remote", "--heads", remote, f"refs/heads/{branch}"])
         if not done.ok:
             reason = (done.stderr or "").strip().splitlines()

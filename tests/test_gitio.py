@@ -10,7 +10,7 @@ import _support  # noqa: F401
 from _support import FakeRunner, Reply, git_args, is_git, real_git
 
 from gvidanto import errors
-from gvidanto.gitio import Git, is_read_only
+from gvidanto.gitio import Git, check_read_only, is_branch_name, is_read_only
 
 
 class ReadOnlyListTest(unittest.TestCase):
@@ -157,6 +157,139 @@ class RealRepositoryTest(unittest.TestCase):
         real_git(self.work, "checkout", "--quiet", "--detach", "HEAD")
         self.assertIsNone(self.git.current_branch())
         self.assertIsNotNone(self.git.head_sha())
+
+
+class ReadOnlyArgumentsTest(unittest.TestCase):
+    """The guard looks at every argument, not only at the subcommand."""
+
+    MUTATING_FORMS = (
+        ["symbolic-ref", "HEAD", "refs/heads/other"],
+        ["symbolic-ref", "-d", "HEAD"],
+        ["symbolic-ref", "--delete", "HEAD"],
+        ["symbolic-ref", "-m", "reason", "HEAD", "refs/heads/other"],
+        ["symbolic-ref"],
+        ["log", "--output=stolen.txt", "-1"],
+        ["log", "--output", "stolen.txt"],
+        ["diff", "--output=stolen.txt"],
+        ["show", "--output=stolen.txt", "HEAD"],
+        ["show", "--ext-diff", "HEAD"],
+        ["diff", "--ext-diff"],
+        ["log", "--textconv", "-p"],
+        ["ls-remote", "--upload-pack=touch marker;", "."],
+        ["ls-remote", "--exec=touch marker;", "origin"],
+        ["ls-remote", "-o", "option", "origin"],
+        ["ls-remote", "ext::sh -c 'touch marker'"],
+        ["ls-remote"],
+        ["remote", "get-url", "--upload-pack=x"],
+        ["remote", "get-url"],
+        ["remote", "get-url", "origin", "extra"],
+        ["config", "--get", "--file", "other.cfg", "user.name"],
+        ["config", "--get"],
+        ["config", "--get", "user.name", "value"],
+        ["worktree", "list", "extra"],
+        ["branch", "--show-current", "new-branch"],
+        ["rev-parse", "--output=x"],
+        ["status", "--porcelain\n"],
+        ["cat-file", "--batch"],
+        ["version", "--build-options", "x"],
+    )
+
+    def test_argument_forms_that_write_or_execute_are_refused(self) -> None:
+        for args in self.MUTATING_FORMS:
+            with self.subTest(args=args):
+                self.assertFalse(is_read_only(args))
+                self.assertIsInstance(check_read_only(args), str)
+
+    def test_forms_used_by_the_module_are_accepted(self) -> None:
+        for args in (
+            ["rev-parse", "--show-toplevel"],
+            ["rev-parse", "--verify", "--quiet", "HEAD"],
+            ["symbolic-ref", "--quiet", "--short", "HEAD"],
+            ["status", "--porcelain=v1", "-z", "--untracked-files=normal"],
+            ["remote", "get-url", "origin"],
+            ["ls-remote", "--heads", "origin", "refs/heads/main"],
+            ["log", "-5", "--format=%H", "main"],
+            ["log", "-n", "3", "--", "-a path that looks like an option"],
+            ["diff", "--name-only", "-U3", "a..b"],
+            ["rev-list", "--count", "a..b"],
+            ["merge-base", "--is-ancestor", "a", "b"],
+            ["config", "--get", "user.name"],
+            ["worktree", "list", "--porcelain"],
+            ["branch", "--show-current"],
+        ):
+            with self.subTest(args=args):
+                self.assertIsNone(check_read_only(args))
+
+    def test_refused_forms_never_reach_the_runner(self) -> None:
+        runner = FakeRunner()
+        git = Git("some dir", runner=runner)
+        for args in self.MUTATING_FORMS:
+            with self.subTest(args=args):
+                with self.assertRaises(errors.ReadOnlyViolation):
+                    git.read_raw(args)
+        self.assertEqual(runner.calls, [])
+
+    def test_patch_output_never_uses_external_programs(self) -> None:
+        runner = FakeRunner().on(is_git, Reply(0, "", ""))
+        git = Git("some dir", runner=runner)
+        for subcommand in ("diff", "log", "show"):
+            git.read([subcommand, "--stat", "HEAD"])
+        for call in runner.calls:
+            args = git_args(call.argv)
+            self.assertEqual(args[1:3], ["--no-ext-diff", "--no-textconv"], args)
+        git.read(["rev-parse", "HEAD"])
+        self.assertEqual(git_args(runner.calls[-1].argv), ["rev-parse", "HEAD"])
+
+    def test_branch_names(self) -> None:
+        for name in ("main", "release/1.x", "feature/a-b", "v1.0", "claude/gvidanto-state/main"):
+            with self.subTest(name=name):
+                self.assertTrue(is_branch_name(name))
+        for name in (
+            "", ".", "..", "...", "../x", "a..b", "-x", "a b", "a~1", "a^", "a:b", "a?b", "a*b", "a[b", "a\\b",
+            "x.lock", "a//b", "@", "a@{1}", "a/.b", "/a", "a/", "a.", "line\nbreak",
+            "../../../../repos/octo/other/branches/main",
+        ):
+            with self.subTest(name=name):
+                self.assertFalse(is_branch_name(name))
+
+    def test_remote_branch_sha_refuses_a_malformed_name_before_running(self) -> None:
+        runner = FakeRunner()
+        with self.assertRaises(errors.GitError):
+            Git("some dir", runner=runner).remote_branch_sha("--upload-pack=x")
+        self.assertEqual(runner.calls, [])
+
+
+class RealGuardTest(unittest.TestCase):
+    """The refused forms really would change a repository; the guard stops them."""
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory(prefix="gvidanto guard ")
+        self.addCleanup(tmp.cleanup)
+        self.repo = Path(tmp.name) / "repo with space"
+        self.repo.mkdir()
+        real_git(self.repo, "init", "--quiet", "--initial-branch=main")
+        (self.repo / "a.txt").write_text("one\n", encoding="utf-8")
+        real_git(self.repo, "add", "a.txt")
+        real_git(self.repo, "commit", "--quiet", "-m", "first")
+        real_git(self.repo, "branch", "other")
+
+    def test_head_cannot_be_moved_and_no_file_can_be_written(self) -> None:
+        git = Git(str(self.repo))
+        marker = self.repo / "marker.txt"
+        for args in (
+            ["symbolic-ref", "HEAD", "refs/heads/other"],
+            ["log", f"--output={marker}", "-1"],
+            ["ls-remote", f"--upload-pack=touch {marker};", "."],
+        ):
+            with self.subTest(args=args[:2]):
+                with self.assertRaises(errors.ReadOnlyViolation):
+                    git.read(args)
+        self.assertEqual(git.current_branch(), "main")
+        self.assertFalse(marker.exists())
+
+    def test_a_staged_rename_is_reported_once_under_its_new_name(self) -> None:
+        real_git(self.repo, "mv", "a.txt", "renamed file.txt")
+        self.assertEqual(Git(str(self.repo)).dirty_paths(), ["renamed file.txt"])
 
 
 if __name__ == "__main__":

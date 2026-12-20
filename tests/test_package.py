@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 import ast
+import io
 import json
 import re
 import sys
+import tempfile
+import token
+import tokenize
 import unittest
 from pathlib import Path
 
@@ -36,6 +40,48 @@ def frontmatter(path: Path) -> dict[str, str]:
             key, _, value = line.partition(":")
             fields[key.strip()] = value.strip()
     return fields
+
+
+def newer_fstring_syntax(source: str) -> list[str]:
+    """Places where an f-string needs Python 3.12 or newer.
+
+    Before 3.12 an f-string was first read as an ordinary string, so a
+    replacement field could not reuse the quote of the string, contain a
+    backslash or a comment, or span lines unless the string was triple-quoted.
+    ``ast.parse(..., feature_version=(3, 11))`` does not check this. The
+    check needs the f-string tokens that exist from 3.12 on; on 3.11 the
+    interpreter itself refuses such a source.
+    """
+    start_type = getattr(token, "FSTRING_START", None)
+    if start_type is None:
+        return []
+    middle_type, end_type = token.FSTRING_MIDDLE, token.FSTRING_END
+    problems: list[str] = []
+    open_quotes: list[str] = []
+    for item in tokenize.generate_tokens(io.StringIO(source).readline):
+        where = f"line {item.start[0]}"
+        if item.type == start_type:
+            quote = item.string.lstrip("rRbBfFuU")
+            if open_quotes:
+                outer = open_quotes[-1]
+                if (len(outer) == 1 and quote[0] == outer) or (len(outer) == 3 and outer in quote):
+                    problems.append(f"{where}: nested f-string reuses the outer quote")
+            open_quotes.append(quote)
+        elif item.type == end_type:
+            open_quotes.pop()
+        elif open_quotes and item.type != middle_type:
+            outer = open_quotes[-1]
+            if item.type == token.STRING:
+                body = item.string.lstrip("rRbBuU")
+                if (len(outer) == 1 and body[:1] == outer) or (len(outer) == 3 and outer in body):
+                    problems.append(f"{where}: string in a replacement field reuses the outer quote")
+            if "\\" in item.string:
+                problems.append(f"{where}: backslash inside a replacement field")
+            if item.type == token.COMMENT:
+                problems.append(f"{where}: comment inside a replacement field")
+            if item.type in (token.NL, token.NEWLINE) and len(outer) == 1:
+                problems.append(f"{where}: replacement field spans lines")
+    return problems
 
 
 class ManifestTest(unittest.TestCase):
@@ -101,6 +147,32 @@ class SourceRulesTest(unittest.TestCase):
             with self.subTest(file=str(path.relative_to(ROOT))):
                 ast.parse(path.read_text(encoding="utf-8"), filename=str(path), feature_version=(3, 11))
 
+    def test_f_strings_avoid_syntax_newer_than_python_3_11(self) -> None:
+        for path in python_sources():
+            with self.subTest(file=str(path.relative_to(ROOT))):
+                self.assertEqual(newer_fstring_syntax(path.read_text(encoding="utf-8")), [])
+
+    @unittest.skipUnless(hasattr(token, "FSTRING_START"), "needs the f-string tokens of Python 3.12+")
+    def test_f_string_check_recognises_newer_syntax(self) -> None:
+        quote, backslash = chr(34), chr(92)
+        newer = (
+            "x = f" + quote + "{" + quote + "a" + quote + "}" + quote,
+            "x = f" + quote + "{f" + quote + "{1}" + quote + "}" + quote,
+            "x = f" + quote + "{'" + backslash + "n'.join(y)}" + quote,
+            "x = f" + quote + "{y +" + chr(10) + " 1}" + quote,
+        )
+        for source in newer:
+            with self.subTest(source=source):
+                self.assertNotEqual(newer_fstring_syntax(source + chr(10)), [])
+        older = (
+            "x = f" + quote + "{'a'} {y!r:>10} {{literal}}" + quote,
+            "x = f" + quote * 3 + "{" + quote + "a" + quote + "}" + chr(10) + "{y}" + quote * 3,
+            "x = f" + quote + "{d['key']}" + backslash + "n" + quote,
+        )
+        for source in older:
+            with self.subTest(source=source):
+                self.assertEqual(newer_fstring_syntax(source + chr(10)), [])
+
     def test_module_uses_the_standard_library_only(self) -> None:
         allowed = set(sys.stdlib_module_names) | {"gvidanto"}
         for path in python_sources():
@@ -154,6 +226,26 @@ class SourceRulesTest(unittest.TestCase):
         for path in sorted((ROOT / "gvidanto").rglob("*.py")) + sorted(ROOT.glob("skills/*/SKILL.md")):
             with self.subTest(file=str(path.relative_to(ROOT))):
                 self.assertNotIn(owner, path.read_text(encoding="utf-8"))
+
+
+class PathHelpersTest(unittest.TestCase):
+    def test_is_inside(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="gvidanto paths ") as name:
+            base = Path(name)
+            (base / "a" / "b").mkdir(parents=True)
+            (base / "ab").mkdir()
+            self.assertTrue(paths.is_inside(base / "a", base / "a"))
+            self.assertTrue(paths.is_inside(base / "a" / "b", base / "a"))
+            self.assertTrue(paths.is_inside(base / "a" / "b" / "not yet there", base))
+            self.assertFalse(paths.is_inside(base / "a", base / "a" / "b"))
+            self.assertFalse(paths.is_inside(base / "ab", base / "a"))
+
+    def test_same_path(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="gvidanto paths ") as name:
+            base = Path(name)
+            (base / "a").mkdir()
+            self.assertTrue(paths.same_path(base / "a", base / "a" / ".." / "a"))
+            self.assertFalse(paths.same_path(base / "a", base))
 
 
 class NamingTest(unittest.TestCase):

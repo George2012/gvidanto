@@ -8,14 +8,21 @@ ever interpreted by a shell.
 from __future__ import annotations
 
 import os
-import shutil
+import re
+import signal
 import subprocess
 from dataclasses import dataclass
-from typing import Mapping, Protocol, Sequence
+from typing import Any, Mapping, Protocol, Sequence
 
 from gvidanto.errors import ToolMissing, ToolTimeout
 
 DEFAULT_TIMEOUT = 60.0
+
+#: Seconds allowed for stopping a process tree after a timeout.
+KILL_GRACE = 5.0
+
+#: Arguments that the Windows command interpreter reads literally.
+_BATCH_SAFE = re.compile(r"^[A-Za-z0-9_./:=@+,\\-]*$")
 
 #: Variables that could carry a GitHub write credential into a child process.
 CREDENTIAL_VARIABLES = (
@@ -83,9 +90,100 @@ def without_credentials(env: Mapping[str, str]) -> dict[str, str]:
     return {key: value for key, value in env.items() if key.upper() not in CREDENTIAL_VARIABLES}
 
 
-def which(name: str) -> str | None:
-    """Full path of an executable, or ``None`` when it is not on PATH."""
-    return shutil.which(name)
+def _same_directory(first: str, second: str) -> bool:
+    try:
+        return os.path.samefile(first, second)
+    except OSError:
+        return os.path.normcase(os.path.abspath(first)) == os.path.normcase(os.path.abspath(second))
+
+
+def search_directories(path: str | None = None, *, avoid: Sequence[str | None] = ()) -> list[str]:
+    """Directories in which programs are looked up.
+
+    Only absolute entries of ``PATH`` count. An empty or relative entry
+    means "the current directory", and the current directory is the user's
+    project: a file named ``gh.cmd`` or ``git.bat`` in a repository must
+    never run in place of the real tool. For the same reason an entry that
+    *is* the current directory, or one of ``avoid``, is skipped.
+    """
+    raw = os.environ.get("PATH", os.defpath) if path is None else path
+    skipped = [os.getcwd(), *[item for item in avoid if item]]
+    found: list[str] = []
+    for entry in raw.split(os.pathsep):
+        entry = entry.strip().strip('"')
+        if not entry or not os.path.isabs(entry):
+            continue
+        if any(_same_directory(entry, other) for other in skipped):
+            continue
+        if entry not in found:
+            found.append(entry)
+    return found
+
+
+def _candidate_names(name: str) -> list[str]:
+    if os.name != "nt":
+        return [name]
+    extensions = [ext for ext in os.environ.get("PATHEXT", ".COM;.EXE;.BAT;.CMD").split(os.pathsep) if ext]
+    if any(name.lower().endswith(ext.lower()) for ext in extensions):
+        return [name]
+    return [name + ext for ext in extensions]
+
+
+def _is_program(path: str) -> bool:
+    return os.path.isfile(path) and os.access(path, os.X_OK)
+
+
+def which(name: str, *, path: str | None = None, avoid: Sequence[str | None] = ()) -> str | None:
+    """Full path of a program, or ``None`` when it is not found.
+
+    ``shutil.which`` is not used: on Windows it looks into the current
+    directory first, whatever ``PATH`` says. See :func:`search_directories`.
+    A name that contains a directory is accepted only as an absolute path.
+    """
+    if os.path.dirname(name):
+        return name if os.path.isabs(name) and _is_program(name) else None
+    for directory in search_directories(path, avoid=avoid):
+        for candidate in _candidate_names(name):
+            full = os.path.join(directory, candidate)
+            if _is_program(full):
+                return full
+    return None
+
+
+def _is_batch_file(path: str) -> bool:
+    return os.name == "nt" and path.lower().endswith((".bat", ".cmd"))
+
+
+def _kill_tree(child: "subprocess.Popen[str]") -> None:
+    """Stop a child together with the processes it started.
+
+    Killing only the child is not enough: a helper it started (a remote
+    helper of Git, the runtime behind a launcher script) keeps the output
+    pipes open, and the wait would last as long as that helper lives.
+    """
+    if os.name == "nt":
+        taskkill = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "taskkill.exe")
+        if os.path.isfile(taskkill):
+            try:
+                subprocess.run(
+                    [taskkill, "/T", "/F", "/PID", str(child.pid)],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=KILL_GRACE,
+                    check=False,
+                )
+            except (OSError, subprocess.SubprocessError):
+                pass
+    else:
+        try:
+            os.killpg(child.pid, signal.SIGKILL)
+        except (OSError, AttributeError):
+            pass
+    try:
+        child.kill()
+    except OSError:
+        pass
 
 
 def run(
@@ -99,35 +197,55 @@ def run(
     """Run ``argv`` and capture UTF-8 output. Never uses a shell.
 
     Raises :class:`ToolMissing` when the program cannot be started and
-    :class:`ToolTimeout` when it does not finish in time. A non-zero exit
-    code is returned, not raised: the caller decides what it means.
+    :class:`ToolTimeout` when it does not finish in time; on a timeout the
+    whole process tree is stopped. A non-zero exit code is returned, not
+    raised: the caller decides what it means.
     """
     args = [str(part) for part in argv]
     if not args:
         raise ToolMissing("empty command")
-    resolved = shutil.which(args[0])
-    if resolved is None and not os.path.isabs(args[0]):
+    if cwd is not None and not os.path.isdir(cwd):
+        raise ToolMissing(f"working directory does not exist: {cwd}")
+    resolved = which(args[0], avoid=(cwd,))
+    if resolved is None:
         raise ToolMissing(f"program not found on PATH: {args[0]}")
-    if resolved is not None:
-        args[0] = resolved
+    if _is_batch_file(resolved) and not all(_BATCH_SAFE.match(arg) for arg in args[1:]):
+        # A batch file is run by the command interpreter, which would read
+        # special characters in an argument as syntax.
+        raise ToolMissing(f"refusing to pass these arguments to a batch file: {args[0]}")
+    args[0] = resolved
+    options: dict[str, Any] = {}
+    if os.name == "nt":
+        options["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+    else:
+        options["start_new_session"] = True
     try:
-        done = subprocess.run(
+        child = subprocess.Popen(
             args,
             cwd=cwd,
             env=dict(env) if env is not None else base_env(),
-            input=input,
-            capture_output=True,
+            stdin=subprocess.PIPE if input is not None else subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             text=True,
             encoding="utf-8",
             errors="replace",
-            timeout=timeout,
             shell=False,
-            check=False,
+            **options,
         )
     except FileNotFoundError as exc:
         raise ToolMissing(f"program not found: {argv[0]}") from exc
     except NotADirectoryError as exc:
         raise ToolMissing(f"working directory does not exist: {cwd}") from exc
+    except OSError as exc:
+        raise ToolMissing(f"{argv[0]} cannot be started: {exc.strerror or exc}") from exc
+    try:
+        stdout, stderr = child.communicate(input=input, timeout=timeout)
     except subprocess.TimeoutExpired as exc:
+        _kill_tree(child)
+        try:
+            child.communicate(timeout=KILL_GRACE)
+        except (subprocess.TimeoutExpired, OSError, ValueError):
+            pass  # a survivor still holds the pipes; the readers are daemon threads
         raise ToolTimeout(f"{argv[0]} did not finish within {timeout} seconds") from exc
-    return Completed(tuple(str(part) for part in argv), done.returncode, done.stdout or "", done.stderr or "")
+    return Completed(tuple(str(part) for part in argv), child.returncode, stdout or "", stderr or "")

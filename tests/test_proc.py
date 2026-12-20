@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import os
+import stat
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -65,6 +68,118 @@ class EnvironmentTest(unittest.TestCase):
     def test_without_credentials_removes_tokens_only(self) -> None:
         env = {"GH_TOKEN": "a", "GITHUB_TOKEN": "b", "gh_enterprise_token": "c", "PATH": "/bin", "HOME": "/h"}
         self.assertEqual(proc.without_credentials(env), {"PATH": "/bin", "HOME": "/h"})
+
+
+class ProgramLookupTest(unittest.TestCase):
+    """A file in the project never runs in place of a real tool (R-ENV-3, R-CMD-7)."""
+
+    NAME = "gvidanto-decoy-tool"
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory(prefix="gvidanto lookup ")
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name)
+        self.project = self.tmp / "project dir"
+        self.project.mkdir()
+        self.tools = self.tmp / "real tools"
+        self.tools.mkdir()
+        previous = os.getcwd()
+        self.addCleanup(os.chdir, previous)
+        os.chdir(self.project)
+
+    def _program(self, directory: Path) -> Path:
+        if os.name == "nt":
+            path = directory / (self.NAME + ".cmd")
+            path.write_text("@echo off\r\necho decoy\r\n", encoding="ascii")
+        else:
+            path = directory / self.NAME
+            path.write_text("#!/bin/sh\necho decoy\n", encoding="ascii")
+            path.chmod(path.stat().st_mode | stat.S_IXUSR)
+        return path
+
+    def test_current_directory_is_never_searched(self) -> None:
+        self._program(self.project)
+        for path in ("", ".", os.pathsep.join(["", ".", "relative dir"]), str(self.project)):
+            with self.subTest(path=path):
+                self.assertIsNone(proc.which(self.NAME, path=path))
+
+    def test_decoy_in_the_current_directory_is_not_started(self) -> None:
+        self._program(self.project)
+        with self.assertRaises(errors.ToolMissing):
+            proc.run([self.NAME])
+
+    def test_the_working_directory_of_a_call_is_not_searched_either(self) -> None:
+        self._program(self.tools)
+        os.chdir(self.tmp)
+        found = proc.which(self.NAME, path=str(self.tools))
+        self.assertIsNotNone(found)
+        self.assertIsNone(proc.which(self.NAME, path=str(self.tools), avoid=(str(self.tools),)))
+
+    def test_absolute_path_entry_is_used(self) -> None:
+        program = self._program(self.tools)
+        found = proc.which(self.NAME, path=os.pathsep.join([".", str(self.tools)]))
+        self.assertIsNotNone(found)
+        self.assertTrue(Path(found).samefile(program))
+
+    def test_relative_program_path_is_refused(self) -> None:
+        self._program(self.project)
+        relative = os.path.join(".", self.NAME + (".cmd" if os.name == "nt" else ""))
+        self.assertIsNone(proc.which(relative))
+        with self.assertRaises(errors.ToolMissing):
+            proc.run([relative])
+
+    def test_search_directories_drops_empty_and_relative_entries(self) -> None:
+        raw = os.pathsep.join(["", ".", "bin", str(self.tools), str(self.tools), str(self.project)])
+        self.assertEqual(proc.search_directories(raw), [str(self.tools)])
+
+    @unittest.skipUnless(os.name == "nt", "batch files exist on Windows only")
+    def test_batch_file_gets_no_argument_the_command_interpreter_would_parse(self) -> None:
+        self._program(self.tools)
+        os.chdir(self.tmp)
+        saved = os.environ.get("PATH", "")
+        os.environ["PATH"] = str(self.tools) + os.pathsep + saved
+        self.addCleanup(os.environ.__setitem__, "PATH", saved)
+        self.assertEqual(proc.run([self.NAME, "--version"]).stdout.strip(), "decoy")
+        for argument in ("a&calc", "x|y", "%PATH%", "two words", 'quote"d', "a^b"):
+            with self.subTest(argument=argument):
+                with self.assertRaises(errors.ToolMissing):
+                    proc.run([self.NAME, argument])
+
+
+class TimeoutTest(unittest.TestCase):
+    def test_timeout_stops_helpers_that_keep_the_pipes_open(self) -> None:
+        """A helper started by the child dies with it and cannot stretch the wait."""
+        with tempfile.TemporaryDirectory(prefix="gvidanto timeout ") as name:
+            beat = Path(name) / "heartbeat.txt"
+            helper = (
+                "import sys, time\n"
+                "for _ in range(150):\n"
+                "    open(sys.argv[1], 'a').write('x')\n"
+                "    time.sleep(0.2)\n"
+            )
+            code = (
+                "import subprocess, sys, time\n"
+                "subprocess.Popen([sys.executable, '-c', sys.argv[1], sys.argv[2]])\n"
+                "time.sleep(60)\n"
+            )
+            started = time.monotonic()
+            with self.assertRaises(errors.ToolTimeout):
+                proc.run([sys.executable, "-c", code, helper, str(beat)], timeout=2.0)
+            self.assertLess(time.monotonic() - started, 2.0 + proc.KILL_GRACE + 6.0)
+            self.assertTrue(beat.exists(), "the helper never started")
+            time.sleep(1.0)
+            size = beat.stat().st_size
+            time.sleep(1.0)
+            self.assertEqual(beat.stat().st_size, size, "the helper process survived the timeout")
+
+    def test_child_does_not_wait_on_standard_input(self) -> None:
+        done = proc.run([sys.executable, "-c", "import sys; print(len(sys.stdin.read()))"], timeout=20.0)
+        self.assertEqual(done.stdout.strip(), "0")
+
+    def test_missing_working_directory_is_reported_as_such(self) -> None:
+        with self.assertRaises(errors.ToolMissing) as caught:
+            proc.run([sys.executable, "-c", "pass"], cwd=os.path.join(tempfile.gettempdir(), "gvidanto no such dir"))
+        self.assertIn("working directory", caught.exception.message)
 
 
 if __name__ == "__main__":
