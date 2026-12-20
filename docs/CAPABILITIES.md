@@ -33,15 +33,16 @@ The same checks for your own machine and repository come from
 | GraphQL, `gh pr`, `gh issue` | NOT_RUN | UNSUPPORTED | Not used by Gvidanto. The cloud GitHub proxy is documented to answer them with 403. |
 | Git transport reads the remote | PASS | NOT_RUN | `git ls-remote` in the live `doctor` run. |
 | `doctor` changes nothing | PASS | NOT_RUN | Tests compare every Git call with an explicit list of expected commands and assert that only `GET` requests are sent, in normal and degraded scenarios. The live run left the target clone unchanged. |
-| Writes through the module (push, pull request, merge) | NOT_RUN | NOT_RUN | The module has no write path yet (planned for P2 and P3). `doctor` reports write rights as unverified by design. |
+| Writes through the module (push, pull request, merge) | NOT_RUN | NOT_RUN | The module writes nothing to GitHub yet (planned for P2 and P3). In this phase it commits on a phase branch in a separate work tree, pull requests are simulated in a file, and a push happens only in the demo and the tests, to a remote that is a directory on the same machine. `doctor` reports write rights as unverified by design. |
 | Manifest validation | PASS | NOT_RUN | `claude plugin validate .` passes with one expected warning about the root `CLAUDE.md`, which is a development note. `--strict` therefore fails by design. |
 | Plugin loaded with `--plugin-dir`, `/gvidanto:doctor` executed | PASS | NOT_RUN | A separate headless Claude Code session loaded the plugin from a directory and ran the skill against a fresh clone: the skill resolved the module through `${CLAUDE_PLUGIN_ROOT}` and relayed 25 `PASS`, 3 `NOT_RUN`. In the cloud the documented route is the claude.ai plugin list, not this flag. |
 | Plugin installed through claude.ai for cloud sessions | UNSUPPORTED | NOT_RUN | Not a local route. Documented: add the plugin at claude.ai, then start a new session; a plugin with a top-level `bin/` is refused, so this package has none. |
 | Installation from the repository as a marketplace | NOT_RUN | NOT_RUN | Planned for P4. |
 | Repository-level fallback (`.claude/skills`, `.claude/agents`) | NOT_RUN | NOT_RUN | Planned for P4. Documented to load in cloud sessions as part of the clone. |
-| Manager launches the plugin's subagents | NOT_RUN | NOT_RUN | No agent is shipped yet (planned for P1). |
-| Per-role model and effort | NOT_RUN | NOT_RUN | Documented: an agent definition may set `model` and `effort`. Not exercised yet. |
-| Read-only tool lists of Planner and Reviewer | NOT_RUN | NOT_RUN | Planned for P1, including a practical check of the available tools. |
+| Manager launches the plugin's subagents | PASS | NOT_RUN | A headless Claude Code session on a small model, with the plugin loaded from a directory, ran `/gvidanto:start` with `--simulate` in a throw-away project and was continued twice with a user's answers. The Manager started `gvidanto:planner` three times, `gvidanto:implementer` twice and `gvidanto:reviewer` once, each as a new subagent that got only the issued prompt; it wrote every result to the file the module named, and the module accepted each one. No tool call was denied. The run went through the survey, the answers, a second round with one more question, the plan, the implementation in the phase work tree, passing checks on the commit, simulated pull request #1 and a review with one blocking finding; the Implementer disputed the finding and the run stopped for the owner. A second review round was not reached in that session; the offline demo covers it with scripted roles. |
+| Per-role model and effort | NOT_RUN | NOT_RUN | No definition sets a model or an effort (D-030). In the live session every subagent ran on the model of the session. Setting them per role was not exercised. |
+| Read-only tool lists of Planner and Reviewer | PASS | NOT_RUN | `tests/test_definitions.py` pins the tool lists: Read, Grep and Glob for both, plus Edit and Write for the Implementer; no shell, no agent tool, no MCP tool. In the live session the Planner and the Reviewer used only Read, Grep and Glob, and the Implementer wrote only inside the phase work tree. An attempt to use a tool outside the list was not provoked. |
+| One phase offline with scripted roles (`gvidanto demo`) | PASS | NOT_RUN | The real engine takes a fictional project through one phase: a review finding, the fix with a regression test in the same simulated pull request, a second review run on the new commit. The roles are scripted, so this row says nothing about agents. `tests/test_demo.py` reads the result from the Git history of the sandbox. |
 | Scheduled wake-up of a cloud session | UNSUPPORTED | NOT_RUN | Documented: schedules not more often than hourly, pull-request events, no "CI finished" trigger. Planned for P4. |
 | Background local session | NOT_RUN | UNSUPPORTED | A local feature; documented to survive sleep but not shutdown. |
 | A file in the project named like a tool is not executed | PASS | NOT_RUN | Programs are looked up in absolute `PATH` entries only. A test puts `gh`, `git` and `claude` decoys into the current directory and runs `doctor` there. Checked on Windows; the POSIX branch of the same test has not been run. |
@@ -60,4 +61,25 @@ The same checks for your own machine and repository come from
    `github.auth` is `PASS` or `NOT_RUN` with "unverified"; `github.repo` and
    `github.target` are `PASS`; the summary ends with "Nothing was changed."
 
-Last updated in phase P0.
+## How to check the Manager and the subagents yourself
+
+The row "Manager launches the plugin's subagents" was run in a local session
+only. The same steps check it in a cloud session, or with another model.
+
+1. Make a Git repository to throw away, with one commit and a few files.
+2. Start Claude Code in it with the plugin loaded, for example
+   `claude --plugin-dir <path to a checkout of this repository>`.
+3. Run `/gvidanto:start Add report export --simulate`, answer the questions
+   it shows and allow the checks to run.
+4. Expected: the session starts `gvidanto:planner`, shows its questions and
+   waits. After the answers it shows a plan, then starts
+   `gvidanto:implementer` and `gvidanto:reviewer`, and ends by putting one
+   decision to you. The journal
+   `.gvidanto/projects/<run>/events.jsonl` holds, in this order,
+   `run_started`, `survey_recorded`, `answers_recorded`, `plan_recorded`,
+   `plan_shown`, `phase_prepared`, `implemented`, `verified`, `pr_opened` and
+   `review_recorded`; a second round of questions adds events between them.
+5. Expected as well: your branch did not move, nothing was pushed, and the
+   only pull request is an entry in `.gvidanto/sim/pulls.json`.
+
+Last updated in phase P1.

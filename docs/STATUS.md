@@ -44,7 +44,7 @@ commit.
 | P1-AC8 | Done | `gvidanto/verify.py`, `tests/test_verify.py` (exact commit, recorded fields, environment of a real child process, cleanup) |
 | P1-AC9 | Done | `python scripts/gvidanto.py demo`; `tests/test_demo.py` (two review runs on two commits of one pull request; the regression test fails before the fix and passes after it) |
 | P1-AC10 | Done | `gvidanto/render.py`, `tests/test_render.py`; `tests/test_engine.py` (`PersistenceTest`, including a child process through the launcher) |
-| P1-AC11 | See `docs/CAPABILITIES.md` | The rows "Manager launches the plugin's subagents" and "Read-only tool lists of Planner and Reviewer" say what was run with real agents and what was not |
+| P1-AC11 | Done for a local session | A live session with real agents in all three roles, described in `docs/CAPABILITIES.md` ("Manager launches the plugin's subagents"). It ended at a dispute for the owner, before a second review round. A cloud session is `NOT_RUN` |
 | P1-AC12 | Done | `tests/test_engine.py` (`LanguageAndSeparationTest`) |
 | P1-AC13 | Done | `tests/test_engine.py` (`RejectionTest`, `RecoveryTest`), `tests/test_cli.py` (`RunCommandTest`), `tests/test_store.py` |
 
@@ -66,6 +66,10 @@ commit.
   runs two suites reports the counts of the second; its exit code decides.
 - The simulator accepts a pull request whose head is behind its base, where
   GitHub would refuse it.
+- When the Implementer disputes a review finding, the run stops and asks the
+  owner. The module cannot yet record the owner's ruling and continue.
+- A run is closed with `archive` on the owner's word; its branches and work
+  trees stay and are not cleaned up by the module.
 - The scripted roles know one fictional project. They show the module, not
   an agent.
 - The validator's catalogue checks report that a plugin directory submission
