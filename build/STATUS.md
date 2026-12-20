@@ -21,7 +21,7 @@ Updated: 2026-12-20 (UTC)
 
 | Phase | Branch | PR | Head | Review | Local checks | Merge | Post-merge check |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| P0 Environment check | `phase-0/environment-check` | [#1](https://github.com/George2012/gvidanto/pull/1) | `54eb162` | round 1 running | 149/149 on Python 3.12, 3.13, 3.14, 3.15rc2; `claude plugin validate .` passes with one expected warning | pending | pending |
+| P0 Environment check | `phase-0/environment-check` | [#1](https://github.com/George2012/gvidanto/pull/1) | `6dc4445` | round 1 on `54eb162`: CHANGES_REQUESTED (4 blocking, 8 non-blocking), fixed in `6dc4445`; round 2 running | 195/195 on Python 3.12, 3.13, 3.14, 3.15rc2; `claude plugin validate .` passes with one expected warning; 25 of 25 review mutants caught | pending | pending |
 | P1 Working minimum | - | - | - | - | - | - | - |
 | P2 GitHub and storage | - | - | - | - | - | - | - |
 | P3 Full cycle | - | - | - | - | - | - | - |
@@ -29,18 +29,20 @@ Updated: 2026-12-20 (UTC)
 
 ## Open points
 
-- Q-001 (see `docs/DECISIONS.md` on the phase branch): the merge method for
-  development pull requests is waiting for an owner decision. Needed before
-  the first merge.
+- None. The merge method for development pull requests is decided
+  (`docs/DECISIONS.md`, D-019 on the phase branch): after a passing review the
+  default branch is moved fast-forward to the reviewed commit, never forced.
 
 ## Next step
 
-1. Read the round 1 review of PR #1, fix findings in the same pull request,
-   re-run the local checks, and get a fresh review of the new head.
-2. Merge PR #1 once Q-001 is answered, the head is unchanged since the passing
-   review and the checks are green on that head.
-3. Verify that the merge commit is in the history of `main`, then start P1
-   from the refreshed `main`.
+1. Read the round 2 review of PR #1 (head `6dc4445`). Findings are fixed in
+   the same pull request and need a fresh review of the new head.
+2. After a passing review of the exact head: compare the head SHA of the pull
+   request with the reviewed one, then
+   `git push origin <sha>:refs/heads/main` (fast-forward only).
+3. Verify: the pull request is `merged`, `main` points at the reviewed
+   commit, and the checks pass on `main`. Then start P1 from the refreshed
+   `main`.
 
 ## Continuing in a new session
 
