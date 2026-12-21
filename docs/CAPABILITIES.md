@@ -61,9 +61,18 @@ writes nothing:
 
 | Pull request | What was read | Result |
 | --- | --- | --- |
+| #3 (phase P2, open) | the same reads | open; GitHub computed it as mergeable (`clean`); same rules and automation as for #2; no review on GitHub; remote results `no_ci` |
 | #2 (phase P1, merged) | pull request, rules of `main`, automation, reviews, check runs and statuses of the head | closed and merged; no required check, no required approval, no unreadable or unknown rule; no workflow and no environment; no review on GitHub; remote results `no_ci`: the combined status that GitHub reports as `pending` with no status at all is read as "no CI", not as waiting |
 
 ## Live writes
+
+Only the development pull requests of this repository are written to; no
+test pull request was created.
+
+| Write | Through | Result |
+| --- | --- | --- |
+| Pull request #3 (phase P2) opened | `RestGitHub.find_pull`, then `RestGitHub.create_pull` (`POST /repos/{owner}/{repo}/pulls`) | created; the answer was read back as typed facts: head and base commit, state `open` |
+| A comment on pull request #3 | `RestGitHub.create_comment` (`POST /repos/{owner}/{repo}/issues/3/comments`) | created; the answer named the comment and its author |
 
 ## How to check the cloud column yourself
 
