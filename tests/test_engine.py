@@ -1254,9 +1254,11 @@ class PersistenceTest(Scenario):
         for advance in (self.to_ask, lambda: self.answer(self.step()), lambda: self.submit(self.step(), plan_payload())):
             result = advance()
             before = tree(self.root)
+            # The same manager, while its lease is in force: a free lease would be
+            # taken first when an agent's action is handed out (LeaseTest).
             fresh = Engine(
-                self.project, store=LocalStore(self.root, FakeClock("2031-05-05T00:00:00Z")), runner=Guard(),
-                clock=FakeClock("2031-05-05T00:00:00Z"), plugin_root=ROOT,
+                self.project, store=LocalStore(self.root, self.clock), runner=Guard(), clock=self.clock,
+                plugin_root=ROOT,
             )
             again = fresh.step()
             with self.subTest(action=result.action["action"]):
@@ -2002,6 +2004,60 @@ class RecoveryTest(Scenario):
         after = self.note(self.engine().resume())
         self.assertEqual(after.action["action"], "REVIEW")
 
+    def test_a_right_that_ended_after_the_phase_started_stops_the_publication(self) -> None:
+        """Review round 2, F1: rights are checked where they are used, also in later rounds."""
+        result = self.to_implement()
+        state = self.state()
+        for grant in state["grants"]:
+            if grant["kind"] in ("push", "pull_request"):
+                grant["expires_at"] = "2000-01-01T00:00:00Z"
+        self.store().save(state, expected_revision=state["revision"])
+        result = self.step()
+        result = self.implement(result, {"app.py": APP + BYE})
+        self.assertEqual(result.action["action"], "ESCALATE")
+        self.assertTrue(result.action["reason"].startswith(BLOCKS["right_ended"].reason), result.action["reason"])
+        self.assertIn("push", result.action["reason"])
+        self.assertEqual(self.pulls(), [])
+        self.assertEqual(self.branches(self.origin), ["main"])
+        self.assertFalse(result.action["inputs"]["resume_rechecks"])
+
+    def test_nothing_is_published_where_a_push_may_start_a_deployment(self) -> None:
+        """Review round 2, F5: a pushed branch may start a deployment; that needs the right to deploy."""
+        result = self.to_implement()
+        sim = self.engine().github
+        sim.set_automation(environments=["preview"], deployments=True)
+        result = self.implement(result, {"app.py": APP + BYE})
+        self.assertEqual(result.action["action"], "ESCALATE")
+        self.assertTrue(result.action["reason"].startswith(BLOCKS["deploy_push"].reason), result.action["reason"])
+        self.assertIn('"preview"', result.action["reason"])
+        self.assertEqual((self.pulls(), self.branches(self.origin)), ([], ["main"]))
+
+    def test_a_pull_request_closed_right_after_its_creation_is_not_opened_again(self) -> None:
+        """Review round 2, F2: the journal names the pull request of the round; it is not created twice."""
+        result = self.to_implement()
+        sim = self.engine().github
+        real_create = sim.create_pull
+
+        def create(*args: Any, **kwargs: Any) -> Any:
+            pull = real_create(*args, **kwargs)
+            sim.set_pull(pull.number, state="closed")  # a bot closes it at once
+            return sim.get_pull(pull.number)
+
+        sim.create_pull = create
+        write(Path(result.action["inputs"]["worktree"]) / "app.py", APP + BYE)
+        after = self.note(self.engine(github=sim).submit(result.action["action"], result.action["expected_revision"],
+                                                         {"summary": "bye was added"}))
+        self.assertEqual(after.action["action"], "ESCALATE")
+        sim.create_pull = real_create
+        after = self.note(self.engine(github=sim).resume())
+        self.assertTrue(after.action["reason"].startswith(BLOCKS["pr_closed_earlier"].reason), after.action["reason"])
+        self.assertEqual([(item["number"], item["state"]) for item in self.pulls()], [(1, "closed")])
+        # Reopened by the owner, the same pull request is taken up; nothing is written to it again.
+        sim.set_pull(1, state="open")
+        after = self.note(self.engine(github=sim).resume())
+        self.assertEqual((after.action["action"], after.action["inputs"]["pr"]), ("REVIEW", 1))
+        self.assertEqual([item["number"] for item in self.pulls()], [1])
+
     def test_a_lost_pull_request_closed_since_is_not_opened_a_second_time(self) -> None:
         """Review round 1, F10: the answer of the creation was lost and the pull request was closed."""
         result = self.to_implement()
@@ -2188,11 +2244,22 @@ class RestPathTest(Scenario):
 
     push = True
 
+    def setUp(self) -> None:
+        super().setUp()
+        # The origin of these runs is a directory on this machine standing in for
+        # example/reports; the check of the push target has tests of its own.
+        if self._testMethodName != "test_the_push_target_must_be_the_repository_of_the_run":
+            patcher = mock.patch.object(Engine, "_push_target_problem", return_value=None)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
     def test_the_push_and_the_pull_request_of_a_github_run(self) -> None:
         result = self.to_implement()
         store = self.store()
         state = self.state()
         state["repo"].update(backend="rest", host="github.com", slug="example/reports")
+        for grant in state["grants"]:  # the rights were given for the repository of the run
+            grant["scope"]["repo"] = "example/reports"
         store.save(state, expected_revision=state["revision"])
         result = self.step()
         sim = self.engine().github
@@ -2204,7 +2271,7 @@ class RestPathTest(Scenario):
         write(worktree / "app.py", APP + BYE)
         result = self.note(self.engine(github=sim).submit(result.action["action"], result.action["expected_revision"],
                                                            {"summary": "bye was added"}))
-        self.assertEqual(result.action["action"], "REVIEW")
+        self.assertEqual(result.action["action"], "REVIEW", result.action["reason"])
         self.assertEqual(calls, ["find_pull", "create_pull"])
         record = self.state()["execution"]["phases"]["P1"]
         pushes = [(call, env) for call, env in zip(self.runner.calls, self.runner.envs) if "push" in call]
@@ -2218,11 +2285,36 @@ class RestPathTest(Scenario):
         self.assertEqual(done, [(f"push:P1:{record['head_sha']}", "done"), ("pull_request:P1:r1", "done")])
 
 
+    def test_the_push_target_must_be_the_repository_of_the_run(self) -> None:
+        """Review round 2, F4: the credentialed push goes only to the repository the rights were given for."""
+        state = {"repo": {"host": "github.com", "slug": "example/reports"}}
+        engine = self.engine()
+        real_git(self.project, "remote", "set-url", "origin", "https://github.com/example/reports.git")
+        self.assertIsNone(engine._push_target_problem(state))
+        real_git(self.project, "remote", "set-url", "--push", "origin", "git@github.com:Example/Reports.git")
+        self.assertIsNone(engine._push_target_problem(state))
+        for setting in (
+            ("remote", "set-url", "--push", "origin", "https://github.com/stranger/reports.git"),
+            ("config", "--local", "--add", "remote.origin.pushurl", "https://github.com/stranger/copy.git"),
+            ("config", "--local", "url.https://github.com/stranger/.insteadOf", "git@github.com:Example/"),
+        ):
+            with self.subTest(setting=setting):
+                real_git(self.project, "config", "--local", "--unset-all", "remote.origin.pushurl")
+                real_git(self.project, "remote", "set-url", "--push", "origin", "git@github.com:Example/Reports.git")
+                real_git(self.project, *setting)
+                problem = engine._push_target_problem(state)
+                self.assertIsNotNone(problem)
+                self.assertIn("stranger/", str(problem))
+                if setting[0] == "config" and "insteadOf" in setting[2]:
+                    real_git(self.project, "config", "--local", "--unset", setting[2])
+
     def test_a_push_whose_answer_was_lost_is_not_sent_again(self) -> None:
         """Review round 1, F12: the branch already points at the commit; nothing is pushed a second time."""
         result = self.to_implement()
         state = self.state()
         state["repo"].update(backend="rest", host="github.com", slug="example/reports")
+        for grant in state["grants"]:  # the rights were given for the repository of the run
+            grant["scope"]["repo"] = "example/reports"
         self.store().save(state, expected_revision=state["revision"])
         result = self.step()
         sim = self.engine().github
@@ -2273,6 +2365,16 @@ class BranchStoreTest(Scenario):
         self.assertIn("workflows", str(caught.exception))
         self.assertIn("without store=branch", str(caught.exception))
         self.assertEqual(self.branches(self.origin), ["main"])
+
+    def test_the_branch_is_refused_where_a_push_could_start_a_deployment(self) -> None:
+        """Review round 2, F5."""
+        for signs in ({"deployments": True}, {"environments": ["preview"]}):
+            with self.subTest(signs=signs):
+                self.engine().github.set_automation(**signs)
+                with self.assertRaises(ProjectError) as caught:
+                    self.start(store="branch")
+                self.assertIn("deployment", str(caught.exception))
+                self.assertEqual(self.branches(self.origin), ["main"])
 
     def test_the_branch_is_refused_where_a_rule_governs_it(self) -> None:
         self.engine().github.set_rules("gvidanto/_state/main", restricted_updates=True)
@@ -2345,7 +2447,10 @@ class LeaseTest(Scenario):
         self.clock.advance(leases_module.AGENT_SECONDS + 1)
         result = self.note(self.engine(session="session-two").step())
         self.assertEqual(result.action["action"], "SURVEY")
-        self.assertIsNone(leases_module.holder(self.state(), self.clock()))
+        # The agent's action was handed to the second manager only: it holds the run now.
+        self.assertEqual(leases_module.holder(self.state(), self.clock()), "session-two")
+        with self.assertRaises(LeaseHeld):
+            self.engine(session="session-three").step()
         self.note(self.engine(session="session-two").submit("SURVEY", result.action["expected_revision"], survey_payload()))
         self.assertEqual(self.state()["lease"]["owner"], "session-two")
 
@@ -2454,6 +2559,22 @@ class BackendTest(Scenario):
                     self.submit(result, survey_payload())
                 asked = [item["id"] for item in self.state()["questions"]]
                 self.assertEqual("G-paid" in asked, paid)
+                self.assertEqual("G-deploy" in asked, isinstance(facts, BaseException))
+
+    def test_signs_of_deployments_ask_for_the_right_to_deploy(self) -> None:
+        """Review round 2, F5."""
+        real_git(self.project, "remote", "set-url", "origin", "https://github.com/example/reports.git")
+        facts = RepoFacts("example/reports", "main", private=False)
+        for automation in (Automation(deployments=True), Automation(environments=("preview",))):
+            with self.subTest(automation=automation):
+                shutil.rmtree(self.root, ignore_errors=True)
+                result = self.note(self.engine().start({"text": REQUEST}))
+                with mock.patch.object(engine_module.ghrest.RestGitHub, "repo_facts", return_value=facts), \
+                        mock.patch.object(engine_module.ghrest.RestGitHub, "automation", return_value=automation):
+                    self.submit(result, survey_payload())
+                asked = [item["id"] for item in self.state()["questions"]]
+                self.assertIn("G-deploy", asked)
+                self.assertNotIn("G-paid", asked)
 
     def test_no_remote_without_simulation_stops_before_the_first_phase(self) -> None:
         real_git(self.project, "remote", "remove", "origin")

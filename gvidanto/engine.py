@@ -22,7 +22,6 @@ from __future__ import annotations
 
 import copy
 import os
-import json
 import re
 import secrets
 import tempfile
@@ -103,7 +102,6 @@ DONE_REASON = "every phase is done"
 NO_RUN_REASON = "there is no Gvidanto run in this project"
 
 _REQUEST_KEYS = {"text", "plan_file", "target", "project", "language", "plan_only", "simulate", "grants", "store"}
-#: What a name that GitHub reported may keep: anything else becomes a question mark.
 
 #: Where a run is kept: the directory of this checkout, or a service branch of the repository.
 STORE_KINDS = ("local", "branch")
@@ -207,6 +205,25 @@ BLOCKS: Mapping[str, Block] = {
         "The repository is private and has active workflows, which a push or a pull request may start. Nothing "
         "was pushed. Disable the workflows, or start a new run and grant the right for paid resources, then resume.",
         "Do you want to disable the workflows of the repository for this project?",
+    ),
+    "right_ended": Block(
+        "a right that publishing the phase needs is not in force now",
+        "Rights are checked where they are used. Nothing was pushed and no pull request was written. The module "
+        "does not renew a right: start a new run and grant it, or close this run.",
+        "Do you want to start a new run with the right?",
+    ),
+    "deploy_push": Block(
+        "publishing the phase may start a deployment, and the right to deploy is not granted",
+        "The repository has environments or recorded deployments, which a pushed branch may start. Nothing was "
+        "pushed. Remove the deployment hook for this project, or start a new run and grant the right to deploy, "
+        "then resume.",
+        "Do you want to grant the right to deploy in a new run?",
+    ),
+    "push_target": Block(
+        "the remote the phase would be pushed to is not the repository of the run",
+        "The push would carry your credentials to a repository other than the one the rights were given for. "
+        "Nothing was pushed. Set the push URL of origin back to the repository of the run, then resume.",
+        "Do you want to set the push URL of origin back?",
     ),
     "costs_unknown": Block(
         "it could not be read whether publishing the phase starts paid workflows",
@@ -1118,8 +1135,17 @@ class Engine:
             state = self.store.load(active)
             # Issuing an action changes nothing, so the lease is taken only by
             # a save; but no action is shown while another manager holds the run.
-            self._lease_free(state, self.clock())
+            free = self._lease_free(state, self.clock())
             pending = next_action(state)
+            if free and actions.spec_for(pending.name).actor == actions.ACTOR_AGENT:
+                # An agent's work is handed to one manager only: the lease is taken
+                # and saved first, so a second manager is refused (D-046).
+                taken = copy.deepcopy(state)
+                now = self.clock()
+                events = self._take_lease(taken, now)
+                self._hold_for_agent(taken, now)
+                self.store.save(taken, expected_revision=state["revision"], events=events)
+                continue
             if actions.spec_for(pending.name).actor == actions.ACTOR_MODULE:
                 # The state was read just now, so a pause that arrived in the
                 # meantime is seen before the action, not after it.
@@ -1237,6 +1263,8 @@ class Engine:
             problems.append(f"rules: {branch} is governed by a rule of the repository")
         if automation is None or automation.workflows:
             problems.append("workflows: a push could start remote automation, which may cost money")
+        if automation is not None and (automation.deployments or automation.environments):
+            problems.append("deployments: a pushed branch could start a deployment")
         if problems:
             raise ProjectError(
                 "the repository does not allow a service branch safely: " + "; ".join(problems) + alternative,
@@ -1284,8 +1312,7 @@ class Engine:
         wanted = set(kinds)
         if state["repo"]["push"] and state["repo"]["backend"] in ("sim", "rest"):
             wanted.update(MODULE_KINDS)
-            if self._may_start_paid_workflows(state):
-                wanted.add("paid")
+            wanted.update(self._publishing_rights(state))
         else:
             # Nothing is published: a right that cannot be used is not asked for.
             wanted.difference_update(REMOTE_KINDS)
@@ -1293,14 +1320,22 @@ class Engine:
             state, [kind for kind in PERMISSION_KINDS if kind in wanted], checks, execution_ordered=ordered
         )
 
-    def _may_start_paid_workflows(self, state: dict[str, Any]) -> bool:
-        """Whether a push of this run may start workflows that cost money; ``True`` when it cannot be read."""
+    def _publishing_rights(self, state: dict[str, Any]) -> set[str]:
+        """Rights beyond push and pull request that publishing a phase may need: ``paid``, ``deploy``.
+
+        Both are asked when the facts cannot be read.
+        """
         try:
             hub = self._hub(state)
             facts, automation = hub.repo_facts(), hub.automation()
         except GitHubError:
-            return True
-        return bool(automation.workflows) and facts.private is not False
+            return {"paid", "deploy"}
+        wanted: set[str] = set()
+        if automation.workflows and facts.private is not False:
+            wanted.add("paid")
+        if automation.deployments or automation.environments:
+            wanted.add("deploy")
+        return wanted
 
     def _to_execution(self, state: dict[str, Any]) -> None:
         """Leave preparation: ask every undecided right of the whole plan first."""
@@ -1527,7 +1562,7 @@ class Engine:
             detail = f"the branch of phase {phase_id} is at {_short(tip)}, verified {_short(head)}"
             return [_block(state, "pr_head", now=now, detail=detail, recheck=True)]
         hub = self._hub(state)
-        stop = self._publishing_costs(state, hub, now)
+        stop = self._publishing_stop(state, hub, now)
         if stop is not None:
             return [stop]
         if state["repo"]["push"]:
@@ -1549,9 +1584,20 @@ class Engine:
         title = squeeze(f"{phase_id}: {phase['title']}")
         body = briefs.pr_body(state, phase_id)
         key = journal.key_for("pull_request", phase_id, f"r{record['round'] + 1}")
+        known = journal.find(state, key)
         self._intend(state, key, "pull_request", phase_id, {"branch": branch, "target": target, "head": head}, now)
-        # Look before creating: after an interruption the pull request may exist.
-        pull = hub.find_pull(branch, target)
+        if record["pr"] is None and known is not None and known["status"] == journal.DONE and known["result"]:
+            # This round already has its pull request: the journal names it. It is
+            # read by its number, never looked for or created again (D-051).
+            number = int(known["result"]["number"])
+            earlier = hub.get_pull(number)
+            if earlier.state != "open" or earlier.merged:
+                detail = f"pull request #{number} of {branch} is {'merged' if earlier.merged else earlier.state}"
+                return [_block(state, "pr_closed_earlier", now=now, detail=detail, recheck=True)]
+            pull = earlier
+        else:
+            # Look before creating: after an interruption the pull request may exist.
+            pull = hub.find_pull(branch, target)
         if record["pr"] is not None and (pull is None or pull.number != record["pr"]):
             # The phase has its pull request. Another one, or none, is not
             # written to and not replaced by a second one.
@@ -1575,9 +1621,12 @@ class Engine:
                 if pull is None:
                     raise
                 created = False
-        if not created:
-            pull = hub.update_pull(pull.number, title=title, body=body)
-        journal.complete(state, key, result={"number": pull.number, "head": pull.head_sha, "created": created}, now=now)
+        if journal.find(state, key)["status"] != journal.DONE:
+            if not created:
+                pull = hub.update_pull(pull.number, title=title, body=body)
+            journal.complete(
+                state, key, result={"number": pull.number, "head": pull.head_sha, "created": created}, now=now
+            )
         if pull.head_sha != head or pull.state != "open" or pull.merged:
             detail = f"pull request #{pull.number} is {pull.state} at {_short(pull.head_sha)}, verified {_short(head)}"
             return [_block(state, "pr_head", now=now, detail=detail, recheck=True)]
@@ -1598,23 +1647,58 @@ class Engine:
             }
         ]
 
-    def _publishing_costs(self, state: dict[str, Any], hub: Any, now: str) -> dict[str, Any] | None:
-        """A block when a push or a pull request may start paid workflows without the right for it.
+    def _publishing_stop(self, state: dict[str, Any], hub: Any, now: str) -> dict[str, Any] | None:
+        """A block when publishing the phase is not allowed now; ``None`` when it is.
 
-        Workflows of a public repository run on free runners; those of a
-        private one cost minutes. Unknown facts stop the publication too.
+        Checked right before every push and pull-request write, fix rounds
+        included: the rights in force now (D-043), the push target (D-053),
+        and whether a push may start paid workflows or a deployment (D-050).
         """
+        slug, target = state["repo"]["slug"], state["repo"]["target"]
+        if state["repo"]["push"]:
+            for kind in MODULE_KINDS:
+                answer = rights.permit(state, kind, repo=slug, branch=target, now=now)
+                if not answer.ok:
+                    return _block(state, "right_ended", now=now, detail=answer.text)
+        if state["repo"]["push"] and state["repo"]["backend"] == "rest":
+            problem = self._push_target_problem(state)
+            if problem is not None:
+                return _block(state, "push_target", now=now, detail=problem, recheck=True)
         try:
             facts, automation = hub.repo_facts(), hub.automation()
         except GitHubError as error:
             return _block(state, "costs_unknown", now=now, detail=error.message, recheck=True)
-        if not automation.workflows or facts.private is False:
-            return None
-        answer = rights.permit(state, "paid", repo=state["repo"]["slug"], branch=state["repo"]["target"], now=now)
-        if answer.ok:
-            return None
-        detail = f"{answer.text}; active workflows: {_names(automation.workflows)}"
-        return _block(state, "paid_push", now=now, detail=detail, recheck=True)
+        if automation.workflows and facts.private is not False:
+            answer = rights.permit(state, "paid", repo=slug, branch=target, now=now)
+            if not answer.ok:
+                detail = f"{answer.text}; active workflows: {_names(automation.workflows)}"
+                return _block(state, "paid_push", now=now, detail=detail, recheck=True)
+        if automation.deployments or automation.environments:
+            answer = rights.permit(state, "deploy", repo=slug, branch=target, now=now)
+            if not answer.ok:
+                signs = f"environments: {_names(automation.environments)}" if automation.environments else ""
+                if automation.deployments:
+                    signs = "; ".join(item for item in (signs, "deployments were recorded") if item)
+                return _block(state, "deploy_push", now=now, detail=f"{answer.text}; {signs}", recheck=True)
+        return None
+
+    def _push_target_problem(self, state: dict[str, Any]) -> str | None:
+        """Why the push URLs of ``origin`` are not the repository of the run; ``None`` when they all are.
+
+        Git answers with the URLs after ``insteadOf`` and ``pushInsteadOf``
+        rewriting, and pushes to every one of them.
+        """
+        urls = Git(str(self.project), runner=self.runner).push_urls("origin")
+        if not urls:
+            return "origin has no push URL"
+        for url in urls:
+            try:
+                ref = ghapi.RepoRef.from_remote(url)
+            except UsageError:
+                return "origin pushes to an address that is not a GitHub repository"
+            if ref.host.lower() != str(state["repo"]["host"]).lower() or ref.slug.lower() != str(state["repo"]["slug"]).lower():
+                return f"origin pushes to {ref.host}/{ref.slug}, the run is for {state['repo']['host']}/{state['repo']['slug']}"
+        return None
 
     def _merge_check(self, state: dict[str, Any], pending: Pending, now: str) -> list[dict[str, Any]]:
         """Evaluate the merge gate on facts read now; record the decision. Nothing is merged."""

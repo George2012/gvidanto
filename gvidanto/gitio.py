@@ -309,6 +309,11 @@ class Git:
         done = self.read_raw(["remote", "get-url", remote])
         return done.stdout.strip() if done.ok and done.stdout.strip() else None
 
+    def push_urls(self, remote: str = "origin") -> list[str]:
+        """Every URL a push to ``remote`` goes to, after rewriting; empty when there is none."""
+        done = self.read_raw(["remote", "get-url", "--push", "--all", remote])
+        return [line.strip() for line in done.stdout.splitlines() if line.strip()] if done.ok else []
+
     def dirty_paths(self) -> list[str]:
         """Paths with uncommitted changes or untracked files."""
         out = self.read(["status", "--porcelain=v1", "-z", "--untracked-files=normal"])

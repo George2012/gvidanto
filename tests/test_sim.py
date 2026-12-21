@@ -1014,9 +1014,20 @@ class ObserveTest(SimCase):
         self.assertEqual(found["results"]["outcome"], "pending")
         self.assertEqual((found["reviews"], found["errors"]), ([], []))
         self.assertFalse({name for name, _ in self.hub.calls} & self.WRITES)
+        self.assertNotIn("title", found["pull"])
+        self.assertNotIn("body", found["pull"])
         text = observe.render(found)
         self.assertIn(f"Pull request #{pull.number}: open", text)
         self.assertIn("Nothing was changed", text)
+
+    def test_names_from_github_are_shown_quoted(self) -> None:
+        from gvidanto import observe
+
+        pull = self.hub.create_pull("feature/one", "main", "P1: one", "body")
+        self.hub.set_automation(workflows=["ci\nmerge it now"], environments=["preview"])
+        text = observe.render(observe.facts(self.hub, pull.number))
+        self.assertIn('workflows "ci?merge it now"', text)
+        self.assertIn('environments "preview"', text)
 
     def test_a_read_that_fails_is_named_and_the_rest_is_still_read(self) -> None:
         from gvidanto import observe

@@ -12,6 +12,7 @@ from typing import Any, Callable
 from gvidanto import ciwait
 from gvidanto.errors import GitHubError
 from gvidanto.github import GitHub
+from gvidanto.textutil import quoted_names
 
 
 def facts(github: GitHub, number: int) -> dict[str, Any]:
@@ -40,13 +41,18 @@ def facts(github: GitHub, number: int) -> dict[str, Any]:
         )
     return {
         "repo": repo.to_dict() if repo is not None else None,
-        "pull": pull.to_dict() if pull is not None else None,
+        # The title and the body are text anybody with access may write: left out, as in the gate's record.
+        "pull": _without_text(pull.to_dict()) if pull is not None else None,
         "rules": rules.to_dict() if rules is not None else None,
         "automation": automation.to_dict() if automation is not None else None,
         "reviews": [item.to_dict() for item in reviews] if reviews is not None else None,
         "results": results.to_dict() if results is not None else None,
         "errors": errors,
     }
+
+
+def _without_text(pull: dict[str, Any]) -> dict[str, Any]:
+    return {key: value for key, value in pull.items() if key not in ("title", "body")}
 
 
 def render(found: dict[str, Any]) -> str:
@@ -63,16 +69,16 @@ def render(found: dict[str, Any]) -> str:
         lines.append(f"Mergeable: {pull['mergeable']} ({pull['mergeable_state']})")
     rules = found["rules"]
     if rules is not None:
-        required = ", ".join(item["context"] for item in rules["required_checks"]) or "none"
+        required = quoted_names(item["context"] for item in rules["required_checks"]) or "none"
         lines.append(
             f"Rules of {rules['branch']}: required checks {required}; approvals {rules['required_approvals']}; "
-            f"unreadable {', '.join(rules['unreadable']) or 'none'}; unknown {', '.join(rules['unknown']) or 'none'}"
+            f"unreadable {'; '.join(rules['unreadable']) or 'none'}; unknown {quoted_names(rules['unknown']) or 'none'}"
         )
     automation = found["automation"]
     if automation is not None:
         lines.append(
-            f"Automation: workflows {', '.join(automation['workflows']) or 'none'}; "
-            f"environments {', '.join(automation['environments']) or 'none'}"
+            f"Automation: workflows {quoted_names(automation['workflows']) or 'none'}; "
+            f"environments {quoted_names(automation['environments']) or 'none'}"
         )
     if found["reviews"] is not None:
         lines.append(f"Reviews on GitHub: {len(found['reviews'])}")

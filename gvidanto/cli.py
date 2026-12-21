@@ -272,7 +272,12 @@ def _engine(project: Path, args: argparse.Namespace) -> Any:
     # Imported here, so that the diagnostics start without the engine.
     from gvidanto.engine import Engine
 
-    return Engine(project, session=getattr(args, "session", None) or None)
+    session = getattr(args, "session", None)
+    if session is not None and not session.strip():
+        # A skill that passes an empty value did not receive its session: two sessions
+        # would then share the manager of the checkout and both hold the run.
+        raise UsageError("--session is empty: the session identifier was not passed; leave the option out or name it")
+    return Engine(project, session=session)
 
 
 def _request(args: argparse.Namespace, project: Path) -> Any:

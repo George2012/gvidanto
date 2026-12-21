@@ -402,8 +402,10 @@ class RunCommandTest(unittest.TestCase):
         # The owner may ask for a pause from any session; it is stored and the status is shown.
         paused = self.call("pause", "--session", "session-two")
         self.assertEqual((paused["action"]["action"], paused["state"]["wait"]), ("NONE", "PAUSED"))
-        code, out, err = self.run_cli("step", "--repo", str(self.project), "--session", "not valid", "--json")
-        self.assertEqual(code, cli.EXIT_USAGE, out + err)
+        for bad in ("not valid", "", " ", "${CLAUDE_SESSION_ID}"):
+            with self.subTest(bad=bad):
+                code, out, err = self.run_cli("step", "--repo", str(self.project), "--session", bad, "--json")
+                self.assertEqual(code, cli.EXIT_USAGE, out + err)
 
     def test_a_run_on_a_service_branch_needs_a_repository(self) -> None:
         error = self.refused("PROJECT", "start", "--text", REQUEST, "--simulate", "--store", "branch")
