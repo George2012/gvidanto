@@ -169,6 +169,17 @@ if __name__ == "__main__":
     unittest.main()
 
 
+class QuotedNamesTest(unittest.TestCase):
+    def test_names_are_quoted_cleaned_shortened_and_counted(self) -> None:
+        from gvidanto.textutil import quoted_names
+
+        self.assertEqual(quoted_names(["tests", "lint"]), '"tests", "lint"')
+        self.assertEqual(quoted_names(['a"b\nc']), '"a?b?c"')
+        self.assertEqual(quoted_names(["x" * 80]), '"' + "x" * 60 + '"')
+        self.assertEqual(quoted_names([str(number) for number in range(7)], limit=2), '"0", "1" and 5 more')
+        self.assertEqual(quoted_names([]), "")
+
+
 class ReplaceTest(unittest.TestCase):
     def test_a_target_that_is_briefly_in_use_is_replaced_after_a_retry(self) -> None:
         import tempfile

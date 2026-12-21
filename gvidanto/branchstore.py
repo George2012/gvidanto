@@ -34,7 +34,7 @@ from gvidanto.gitio import Git
 from gvidanto.state import is_project_id, upgrade, validate_state
 from gvidanto.store import INDEX_NAME, STATE_NAME, LocalStore, _read_bytes
 from gvidanto.textutil import dump_json, replace_file, write_text_atomic
-from gvidanto.workspace import REMOTE_TIMEOUT, GitWrite, is_commit_sha, store_branch
+from gvidanto.workspace import REMOTE_TIMEOUT, GitWrite, is_commit_sha, no_hook_env, store_branch
 
 #: The file that says which commit of the service branch the directory holds.
 MARKER_NAME = "branch-store.json"
@@ -90,7 +90,8 @@ class BranchStore(LocalStore):
         self.remote = remote
         self.branch = store_branch(target)
         self._git = Git(self.project, runner=runner, timeout=REMOTE_TIMEOUT)
-        self._writer = GitWrite(self.project, runner)
+        # The store's pushes carry the user's credentials: no hook runs on them (D-044).
+        self._writer = GitWrite(self.project, runner, env=no_hook_env())
         self._staged: dict[str, bytes] | None = None
         self._base: str | None = None
 
@@ -298,6 +299,12 @@ class BranchStore(LocalStore):
         return head
 
     def _materialize(self, commit: str) -> None:
+        """Copy the files of ``commit`` into the directory, all or none.
+
+        The whole tree is checked first and every file is read before the
+        first one is written: a tree the store refuses leaves nothing behind.
+        """
+        wanted: list[tuple[str, str]] = []
         for record in self._git.read(["ls-tree", "-r", "-z", commit]).split("\0"):
             if not record:
                 continue
@@ -312,7 +319,9 @@ class BranchStore(LocalStore):
                     "the service branch holds something the store did not write",
                     problems=[f"{name!r}: {parts[1]} with mode {parts[0]}"],
                 )
-            data = self._git.read_bytes(["cat-file", "blob", parts[2]])
+            wanted.append((name, parts[2]))
+        contents = [(name, self._git.read_bytes(["cat-file", "blob", blob])) for name, blob in wanted]
+        for name, data in contents:
             path = self.root / name
             if _read_bytes(path) != data:
                 _write_bytes(path, data)
@@ -340,16 +349,31 @@ class BranchStore(LocalStore):
         self._refresh()
         return super().events(project_id)
 
+    def _blob_at_head(self, name: str) -> bytes | None:
+        """A file as the head of the remote branch holds it, or ``None``.
+
+        Git may fetch the commit into its object store; no file of the store
+        and no reference is created or changed.
+        """
+        head = self._remote_head()
+        place = f"{head}:{name}"
+        if head is None or not self._git.read_raw(["cat-file", "-e", place]).ok:
+            return None
+        return self._git.read_bytes(["cat-file", "blob", place])
+
+    def read_only_index(self) -> dict[str, Any]:
+        """The list of runs as the branch holds it now. No file of the store is created or changed."""
+        return self._parse_index(self._blob_at_head(INDEX_NAME))
+
     def read_only_load(self, project_id: str) -> dict[str, Any]:
         """The state as the branch holds it now. No file of the store is created or changed."""
         if not is_project_id(project_id):
             raise ValidationError(f"not a project identifier: {project_id!r}")
-        head = self._remote_head()
-        place = f"{head}:{PROJECTS}/{project_id}/{STATE_NAME}"
-        if head is None or not self._git.read_raw(["cat-file", "-e", place]).ok:
+        data = self._blob_at_head(f"{PROJECTS}/{project_id}/{STATE_NAME}")
+        if data is None:
             raise NoActiveRun(f"there is no stored run {project_id!r}")
         try:
-            value = json.loads(self._git.read_bytes(["cat-file", "blob", place]).decode("utf-8"))
+            value = json.loads(data.decode("utf-8"))
         except ValueError as error:
             raise ValidationError(f"{STATE_NAME} of {project_id!r} is damaged", problems=[str(error)]) from None
         state = validate_state(upgrade(value))

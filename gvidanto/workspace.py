@@ -822,6 +822,29 @@ def push_branch(
 # -- clean copies and sandboxes -------------------------------------------------
 
 
+def no_hook_env() -> dict[str, str]:
+    """The environment of a Git command in the user's checkout that talks to the remote: no hook runs.
+
+    The user's own ``GIT_CONFIG_*`` entries stay, and ``core.hooksPath`` is
+    added after them, so it wins. Configuration handed down through
+    ``GIT_CONFIG_PARAMETERS`` (from ``git -c`` of a parent process) is left
+    out: it could name a hook path after ours.
+    """
+    env = proc.base_env()
+    env.pop("GIT_CONFIG_PARAMETERS", None)
+    count = env.get("GIT_CONFIG_COUNT", "0")
+    number = int(count) if count.isascii() and count.isdigit() and len(count) < 4 else 0
+    if number == 0:
+        for key in [key for key in env if key.startswith(("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_"))]:
+            del env[key]
+    env.update({
+        "GIT_CONFIG_COUNT": str(number + 1),
+        f"GIT_CONFIG_KEY_{number}": "core.hooksPath",
+        f"GIT_CONFIG_VALUE_{number}": os.devnull,
+    })
+    return env
+
+
 def push_commit(
     project: os.PathLike[str] | str,
     branch: str,
@@ -840,8 +863,7 @@ def push_commit(
     sha = _require_sha(sha, "sha")
     if not is_phase_branch(branch):
         raise UsageError(f"not a phase branch: {branch!r}")
-    env = proc.base_env({"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "core.hooksPath", "GIT_CONFIG_VALUE_0": os.devnull})
-    GitWrite(project, runner, env=env).run(
+    GitWrite(project, runner, env=no_hook_env()).run(
         ["push", "--quiet", "--no-follow-tags", remote, f"{sha}:refs/heads/{branch}"]
     )
 

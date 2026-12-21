@@ -161,7 +161,14 @@ class LocalStore:
 
     def read_index(self) -> dict[str, Any]:
         """The list of runs. A missing file is an empty index; nothing is created."""
-        data = _read_bytes(self.root / INDEX_NAME)
+        return self._parse_index(_read_bytes(self.root / INDEX_NAME))
+
+    def read_only_index(self) -> dict[str, Any]:
+        """The list of runs, read without creating or changing a file of the store."""
+        return self.read_index()
+
+    @staticmethod
+    def _parse_index(data: bytes | None) -> dict[str, Any]:
         if data is None:
             return {"schema": INDEX_SCHEMA, "target": None, "active": None, "archived": []}
         try:

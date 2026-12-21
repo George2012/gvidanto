@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import copy
 import os
+import json
 import re
 import secrets
 import tempfile
@@ -40,6 +41,7 @@ from gvidanto.clock import Clock, seconds_between, utc_now
 from gvidanto.errors import (
     ActionMismatch,
     Conflict,
+    GitHubError,
     GvidantoError,
     LeaseHeld,
     NoActiveRun,
@@ -68,7 +70,16 @@ from gvidanto.state import (
     set_wait,
 )
 from gvidanto.store import INDEX_NAME, LocalStore
-from gvidanto.textutil import dump_json, looks_secret, read_json, redact, secret_excerpt, squeeze, write_text_atomic
+from gvidanto.textutil import (
+    dump_json,
+    looks_secret,
+    quoted_names,
+    read_json,
+    redact,
+    secret_excerpt,
+    squeeze,
+    write_text_atomic,
+)
 
 #: Fix rounds of one phase before the run stops and asks the owner.
 MAX_FIX_ROUNDS = 5
@@ -92,6 +103,8 @@ DONE_REASON = "every phase is done"
 NO_RUN_REASON = "there is no Gvidanto run in this project"
 
 _REQUEST_KEYS = {"text", "plan_file", "target", "project", "language", "plan_only", "simulate", "grants", "store"}
+#: What a name that GitHub reported may keep: anything else becomes a question mark.
+
 #: Where a run is kept: the directory of this checkout, or a service branch of the repository.
 STORE_KINDS = ("local", "branch")
 _GRANT_KEYS = {"kind", "decision", "quote"}
@@ -188,6 +201,24 @@ BLOCKS: Mapping[str, Block] = {
         "the Reviewer could not verify the change",
         "The review report names what could not be checked. Provide what is missing.",
         "Can you provide what the Reviewer could not check?",
+    ),
+    "paid_push": Block(
+        "publishing the phase may start paid workflows, and the right for paid resources is not granted",
+        "The repository is private and has active workflows, which a push or a pull request may start. Nothing "
+        "was pushed. Disable the workflows, or start a new run and grant the right for paid resources, then resume.",
+        "Do you want to disable the workflows of the repository for this project?",
+    ),
+    "costs_unknown": Block(
+        "it could not be read whether publishing the phase starts paid workflows",
+        "GitHub did not say whether the repository is private or which workflows are active. Nothing was pushed. "
+        "Continue with resume later: the facts are read again.",
+        "Do you want to check again later?",
+    ),
+    "pr_closed_earlier": Block(
+        "a pull request of an earlier attempt for this phase is closed",
+        "An earlier attempt opened a pull request whose answer was lost, and it was closed since. No second pull "
+        "request is opened. Reopen it on GitHub, then resume.",
+        "Do you want to reopen the closed pull request?",
     ),
     "pr_head": Block(
         "the pull request does not point at the verified commit",
@@ -546,6 +577,10 @@ def validate_implementation(
 # -- small helpers ----------------------------------------------------------------
 
 
+def _names(names: Any, limit: int = 5) -> str:
+    return quoted_names(names, limit)
+
+
 def _summary(state: dict[str, Any]) -> dict[str, Any]:
     wait = state["wait"]
     return {
@@ -753,6 +788,18 @@ class Engine:
         return [{"event": "lease_taken", "owner": self.owner, "generation": held["generation"],
                  "expires_at": held["expires_at"]}]
 
+    def _hold_for_agent(self, state: dict[str, Any], now: str) -> None:
+        """Before a save: fit the lease this manager holds to the action that comes next.
+
+        An agent may work for an hour while its manager saves nothing; with
+        the short lease a second manager would be shown the same action and
+        start the same work. So the lease lasts until an agent can answer,
+        and is short again once the next action is not an agent's (D-046).
+        """
+        agent = actions.spec_for(next_action(state).name).actor == actions.ACTOR_AGENT
+        seconds = max(self.lease_seconds, leases.AGENT_SECONDS) if agent else self.lease_seconds
+        leases.fit(state, self.owner, now, seconds)
+
     # -- public calls ---------------------------------------------------------
 
     def start(
@@ -851,6 +898,7 @@ class Engine:
             )
         lease_events = self._take_lease(state, now)
         settle(state, now)
+        self._hold_for_agent(state, now)
 
         workspace.ensure_excluded(self.project, runner=self.runner)
         event = {
@@ -925,13 +973,14 @@ class Engine:
         if notes:
             events.append({"event": "result_repaired", "action": action_name, "notes": notes})
         settle(new, now)
+        self._hold_for_agent(new, now)
         self.store.save(new, expected_revision=state["revision"], events=events)
         self._ensure_records(new)
         return self._step({})
 
     def status(self) -> Result:
         """Where the run stands. Reads only: no file or directory is created."""
-        active = self.store.read_index()["active"]
+        active = self.store.read_only_index()["active"]
         if active is None:
             action = actions.make_action("NONE", NO_RUN_REASON, phase_id=None, expected_revision=0)
             text = "There is no Gvidanto run in this project. Start one with /gvidanto:start\n"
@@ -1006,6 +1055,7 @@ class Engine:
         settle(new, now)
         if new != state:
             events += self._take_lease(new, now)
+            self._hold_for_agent(new, now)
             self.store.save(new, expected_revision=state["revision"], events=events)
         return self._step({})
 
@@ -1023,10 +1073,13 @@ class Engine:
             raise StateError("no plan of this run waits for an order to execute; nothing was recorded")
         new = copy.deepcopy(state)
         now = self.clock()
+        self._lease_free(state, now)  # refused while another manager holds the run
+        events = self._take_lease(new, now)
         self._to_execution(new)
         settle(new, now)
-        event = {"event": "execution_ordered", "quote": redact(payload["quote"].strip())}
-        self.store.save(new, expected_revision=state["revision"], events=[event])
+        self._hold_for_agent(new, now)
+        events.insert(0, {"event": "execution_ordered", "quote": redact(payload["quote"].strip())})
+        self.store.save(new, expected_revision=state["revision"], events=events)
         return self._step({})
 
     def archive(self, payload: Any = None) -> str:
@@ -1095,6 +1148,7 @@ class Engine:
         events = self._take_lease(new, now)
         events += performer(new, pending, now)
         settle(new, now)
+        self._hold_for_agent(new, now)
         # A performer may have stored the intent of an external write on the way:
         # ``new`` then carries the revision of that save.
         self.store.save(new, expected_revision=new["revision"], events=events)
@@ -1230,12 +1284,23 @@ class Engine:
         wanted = set(kinds)
         if state["repo"]["push"] and state["repo"]["backend"] in ("sim", "rest"):
             wanted.update(MODULE_KINDS)
+            if self._may_start_paid_workflows(state):
+                wanted.add("paid")
         else:
             # Nothing is published: a right that cannot be used is not asked for.
             wanted.difference_update(REMOTE_KINDS)
         return survey.permission_questions(
             state, [kind for kind in PERMISSION_KINDS if kind in wanted], checks, execution_ordered=ordered
         )
+
+    def _may_start_paid_workflows(self, state: dict[str, Any]) -> bool:
+        """Whether a push of this run may start workflows that cost money; ``True`` when it cannot be read."""
+        try:
+            hub = self._hub(state)
+            facts, automation = hub.repo_facts(), hub.automation()
+        except GitHubError:
+            return True
+        return bool(automation.workflows) and facts.private is not False
 
     def _to_execution(self, state: dict[str, Any]) -> None:
         """Leave preparation: ask every undecided right of the whole plan first."""
@@ -1462,12 +1527,19 @@ class Engine:
             detail = f"the branch of phase {phase_id} is at {_short(tip)}, verified {_short(head)}"
             return [_block(state, "pr_head", now=now, detail=detail, recheck=True)]
         hub = self._hub(state)
+        stop = self._publishing_costs(state, hub, now)
+        if stop is not None:
+            return [stop]
         if state["repo"]["push"]:
             key = journal.key_for("push", phase_id, head)
             entry = journal.find(state, key)
             if entry is None or entry["status"] != journal.DONE:
                 self._intend(state, key, "push", phase_id, {"branch": branch, "sha": head}, now)
-                if state["repo"]["backend"] == "rest":
+                rest = state["repo"]["backend"] == "rest"
+                if rest and journal.find(state, key)["attempts"] > 1 and hub.branch_sha(branch) == head:
+                    # The earlier attempt arrived; its answer was lost. Nothing is sent again.
+                    pass
+                elif rest:
                     # A push to GitHub carries the user's credentials: it is sent from the
                     # user's checkout, and no hook runs (D-044).
                     workspace.push_commit(self.project, branch, sha=head, runner=self.runner)
@@ -1486,6 +1558,13 @@ class Engine:
             found = "no pull request" if pull is None else f"#{pull.number}"
             detail = f"phase {phase_id} has pull request #{record['pr']}, but {found} is open for {branch}"
             return [_block(state, "pr_head", now=now, detail=detail, recheck=True)]
+        if pull is None and record["pr"] is None and journal.find(state, key)["attempts"] > 1:
+            # An earlier attempt may have opened one whose answer was lost, and it may have
+            # been closed since: a second pull request for the phase is never opened.
+            earlier = hub.find_pull(branch, target, closed=True)
+            if earlier is not None:
+                detail = f"pull request #{earlier.number} of {branch} is {earlier.state}"
+                return [_block(state, "pr_closed_earlier", now=now, detail=detail, recheck=True)]
         created = pull is None
         if pull is None:
             try:
@@ -1519,6 +1598,24 @@ class Engine:
             }
         ]
 
+    def _publishing_costs(self, state: dict[str, Any], hub: Any, now: str) -> dict[str, Any] | None:
+        """A block when a push or a pull request may start paid workflows without the right for it.
+
+        Workflows of a public repository run on free runners; those of a
+        private one cost minutes. Unknown facts stop the publication too.
+        """
+        try:
+            facts, automation = hub.repo_facts(), hub.automation()
+        except GitHubError as error:
+            return _block(state, "costs_unknown", now=now, detail=error.message, recheck=True)
+        if not automation.workflows or facts.private is False:
+            return None
+        answer = rights.permit(state, "paid", repo=state["repo"]["slug"], branch=state["repo"]["target"], now=now)
+        if answer.ok:
+            return None
+        detail = f"{answer.text}; active workflows: {_names(automation.workflows)}"
+        return _block(state, "paid_push", now=now, detail=detail, recheck=True)
+
     def _merge_check(self, state: dict[str, Any], pending: Pending, now: str) -> list[dict[str, Any]]:
         """Evaluate the merge gate on facts read now; record the decision. Nothing is merged."""
         phase_id = str(pending.phase_id)
@@ -1550,13 +1647,22 @@ class Engine:
             permits=rights.permits(state, repo=slug, branch=state["repo"]["target"], now=now),
         )
 
+        read: list[ciwait.Results] = []
+
         def results(github: Any, sha: str, *, required: Any, workflows: bool) -> ciwait.Results:
-            return ciwait.wait(github, sha, required=required, workflows=workflows, limit=self.wait_limit,
-                               sleep=self._sleep)
+            found = ciwait.wait(github, sha, required=required, workflows=workflows, limit=self.wait_limit,
+                                sleep=self._sleep)
+            read.append(found)
+            return found
 
         decision, _ = gate.check(hub, expected, results=results)
         event = {"event": "gate_checked", "phase": phase_id, "pr": record["pr"], **decision.to_dict()}
         reasons = "; ".join(f"{item.code}: {item.text}" for item in decision.refusals)
+        retry_after = next((found.retry_after for found in reversed(read) if found.retry_after is not None), None)
+        if retry_after is not None and decision.retry:
+            # GitHub named the time to stay away: the next look is not earlier.
+            event["retry_after"] = round(retry_after)
+            reasons += f"; GitHub asks to wait {round(retry_after)} s before the next read"
         if decision.allowed:
             detail = f"pull request #{record['pr']} at {_short(decision.head)} on {_short(decision.base)}"
             return [event, _block(state, "merge_gate", now=now, detail=detail, recheck=True)]

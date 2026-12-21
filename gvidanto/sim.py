@@ -203,13 +203,15 @@ class SimGitHub:
 
     # -- the interface -------------------------------------------------------------
 
-    def find_pull(self, head_ref: str, base_ref: str) -> PullRequest | None:
-        self._enter("find_pull", {"head_ref": head_ref, "base_ref": base_ref})
+    def find_pull(self, head_ref: str, base_ref: str, *, closed: bool = False) -> PullRequest | None:
+        self._enter("find_pull", {"head_ref": head_ref, "base_ref": base_ref, **({"closed": True} if closed else {})})
         self._require_refs(head_ref, base_ref)
-        for record in self._load()["pulls"]:
-            if record["state"] == "open" and record["head_ref"] == head_ref and record["base_ref"] == base_ref:
+        matching = [item for item in self._load()["pulls"] if item["head_ref"] == head_ref and item["base_ref"] == base_ref]
+        for record in matching:
+            if record["state"] == "open":
                 return self._view(record)
-        return None
+        shut = [item for item in matching if item["state"] != "open"] if closed else []
+        return self._view(max(shut, key=lambda item: item["number"])) if shut else None
 
     def create_pull(self, head_ref: str, base_ref: str, title: str, body: str) -> PullRequest:
         self._enter("create_pull", {"head_ref": head_ref, "base_ref": base_ref, "title": title, "body": body})

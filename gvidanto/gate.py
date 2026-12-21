@@ -22,6 +22,7 @@ from gvidanto import ciwait
 from gvidanto.errors import GitHubError
 from gvidanto.github import Automation, BranchRules, GitHub, PullRequest, RepoFacts, Review
 from gvidanto.grants import Permit
+from gvidanto.textutil import quoted_names
 
 # -- reasons for a refusal ------------------------------------------------------
 LEASE = "lease"
@@ -333,14 +334,14 @@ def decide(expected: Expected, observed: Observed) -> Decision:
             (rules.last_push_approval, "an approval of the last push by somebody else"),
             (rules.conversation_resolution, "every conversation resolved"),
             (rules.required_signatures, "signed commits"),
-            (bool(rules.required_deployments), "a deployment to " + ", ".join(rules.required_deployments)),
+            (bool(rules.required_deployments), "a deployment to " + quoted_names(rules.required_deployments)),
         ):
             if flag:
                 refuse(UNVERIFIABLE_RULE, f"the branch requires {name}, which this version cannot verify by reading")
         if observed.reviews is not None and pull is not None:
             approved, against = approvals(observed.reviews, pull.head_sha)
             if against:
-                refuse(CHANGES_REQUESTED, "changes were requested on GitHub by " + ", ".join(against))
+                refuse(CHANGES_REQUESTED, "changes were requested on GitHub by " + quoted_names(against))
             if rules.required_approvals > len(approved):
                 refuse(
                     APPROVAL_REQUIRED,

@@ -52,15 +52,15 @@ commit.
 
 | ID | State | Evidence |
 | --- | --- | --- |
-| P2-AC1 | Done | `gvidanto/github.py` (the interface), `gvidanto/ghrest.py`, `gvidanto/sim.py`; `tests/test_ghrest.py` (`InterfaceTest`: both implementations offer the same methods; `WriteTest`), `tests/test_sim.py`; `tests/test_engine.py` (`RestPathTest`: a run against GitHub writes only through the interface) |
-| P2-AC2 | Done | `gvidanto/branchstore.py`; `tests/test_branchstore.py` (`ChangeSetTest`, `TwoCheckoutsTest`: a writer that was not first gets a conflict and reads again; `RefusalsTest`: a rewritten or deleted branch), `tests/test_engine.py` (`BranchStoreTest`) |
-| P2-AC3 | Done | `gvidanto/lease.py`; `tests/test_journal.py` (`LeaseTest`), `tests/test_branchstore.py` (two managers started at once: exactly one proceeds), `tests/test_engine.py` (`LeaseTest`), `tests/test_cli.py` (`--session`) |
-| P2-AC4 | Done | `gvidanto/journal.py`; `tests/test_journal.py`, `tests/test_engine.py` (`RecoveryTest`: a crash after the pull request was created and before the save; the restart finds it) |
+| P2-AC1 | Done | `gvidanto/github.py` (the interface), `gvidanto/ghrest.py`, `gvidanto/sim.py`; `tests/test_ghrest.py` (`InterfaceTest`: both implementations offer the same methods; `WriteTest`), `tests/test_sim.py`; `tests/test_engine.py` (`RestPathTest`: the pull request and its lookups of a run against GitHub go through the interface; the push goes through Git from the user's checkout, D-044) |
+| P2-AC2 | Done | `gvidanto/branchstore.py`; `tests/test_branchstore.py` (`ChangeSetTest`, `TwoCheckoutsTest`: a writer that was not first gets a conflict and reads again; `RefusalsTest`: a rewritten or deleted branch, a refused tree leaves no file behind; `HooksTest`; a report reads without changing a file), `tests/test_ghrest.py` (`RulesTest`: a branch that does not exist yet), `tests/test_engine.py` (`BranchStoreTest`) |
+| P2-AC3 | Done | `gvidanto/lease.py`; `tests/test_journal.py` (`LeaseTest`), `tests/test_branchstore.py` (two managers started at once: exactly one proceeds), `tests/test_engine.py` (`LeaseTest`: the lease lasts while an agent works, the order to execute is refused to a second manager), `tests/test_cli.py` (`--session`) |
+| P2-AC4 | Done | `gvidanto/journal.py`; `tests/test_journal.py`, `tests/test_engine.py` (`RecoveryTest`: a crash after the pull request was created and before the save, the restart finds it; closed since, no second one is opened; `RestPathTest`: a push whose answer was lost is not sent again) |
 | P2-AC5 | Done | `tests/test_engine.py` (`ExecutionTest`: `reviews/<phase>/<head>/<round>.json`, the events of the run), `tests/test_store.py`; a credential in a report is refused (D-039) |
-| P2-AC6 | Done | `gvidanto/ciwait.py`; `tests/test_ciwait.py` (`ClassifyTest`, `WaitTest`: growing interval, bound, `Retry-After`) |
+| P2-AC6 | Done | `gvidanto/ciwait.py`; `tests/test_ciwait.py` (`ClassifyTest`, `WaitTest`: growing interval, bound, `Retry-After`, a success of statuses alone before the workflows report, names quoted as data), `tests/test_engine.py` (`GateTest`: the time GitHub names is kept in the stop) |
 | P2-AC7 | Done | `gvidanto/gate.py`; `tests/test_gate.py` (`DecideTest`, `FakeTextTest`, `ObserveTest`), `tests/test_engine.py` (`GateTest`: a permitted project without remote CI passes, a new commit after the pass is refused) |
 | P2-AC8 | Done | `gvidanto/grants.py`; `tests/test_gate.py` (`PermitTest`, `FakeTextTest`), `tests/test_engine.py` (`GateTest`: an "APPROVED" comment and review grant nothing), `tests/test_survey.py` (an expiry only for a granted right) |
-| P2-AC9 | Done | `tests/test_gate.py` (mandatory approval, deployment, paid CI, expired right), `tests/test_engine.py` (`GateTest`, `LeaseTest`: an archived run with an appointed reviewer does not delay a new one) |
+| P2-AC9 | Done | `tests/test_gate.py` (mandatory approval, deployment, paid CI, expired right), `tests/test_engine.py` (`GateTest`; `RecoveryTest`: nothing is published where a push may start paid workflows; `BackendTest`: the right `paid` is asked for a private repository with workflows; `LeaseTest`: an archived run with an appointed reviewer does not delay a new one) |
 | P2-AC10 | Done | `observe` against this repository; see "Live reads of this repository" in `docs/CAPABILITIES.md` |
 
 ## Known gaps
@@ -77,6 +77,11 @@ commit.
   administrator rights) make the gate refuse; it never assumes there are none.
 - The store on a service branch is offered only where no workflow is active
   in the repository, because a push to any branch could start one.
+- Everybody who can push to the repository can push to the service branch:
+  grants, answers and agreed checks read from it are only as trustworthy as
+  the repository's writers (D-047). The local store is the default.
+- A session that dies while its agent works keeps the run for at most two
+  hours, the length of the lease during an agent action (D-046).
 - The checks of a project, and the hooks that run on the module's commit and
   push, run without the session's credentials, but not in a sandbox: they can
   read whatever the user can read.

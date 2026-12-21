@@ -228,7 +228,12 @@ class RestGitHub:
         for rule in _full(self._reader.list_branch_rules(branch), path):
             self._apply_rule(facts, rule, path)
 
-        data = self._reader.get_branch(branch)
+        try:
+            data = self._reader.get_branch(branch)
+        except NotFound:
+            # A branch that does not exist yet has no classic protection; the
+            # rulesets above apply to its name all the same.
+            data = {"protected": False}
         if data.get("protected") is True:
             self._apply_classic(facts, branch)
         elif data.get("protected") is not False:
@@ -351,20 +356,29 @@ class RestGitHub:
 
     # -- pull requests ----------------------------------------------------------
 
-    def find_pull(self, head_ref: str, base_ref: str) -> PullRequest | None:
+    def find_pull(self, head_ref: str, base_ref: str, *, closed: bool = False) -> PullRequest | None:
         for what, name in (("head", head_ref), ("base", base_ref)):
             if not is_branch_name(name):
                 raise UsageError(f"not a valid {what} branch name: {name!r}")
         path = self.repo.api("pulls")
-        listing = self._reader.list_pulls(state="open", base=base_ref, head=f"{self.repo.owner}:{head_ref}")
+        listing = self._reader.list_pulls(
+            state="all" if closed else "open", base=base_ref, head=f"{self.repo.owner}:{head_ref}"
+        )
         numbers: list[int] = []
+        shut: list[int] = []
         for item in _full(listing, path):
             # The filter of the API is trusted for nothing: every field is compared again.
             pull = self._pull(item, path)
             same_repo = (pull.head_repo or "").lower() == self.repo.slug.lower()
-            if pull.state == "open" and pull.head_ref == head_ref and pull.base_ref == base_ref and same_repo:
+            if pull.head_ref != head_ref or pull.base_ref != base_ref or not same_repo:
+                continue
+            if pull.state == "open":
                 numbers.append(pull.number)
-        return self.get_pull(min(numbers)) if numbers else None
+            elif closed:
+                shut.append(pull.number)
+        if numbers:
+            return self.get_pull(min(numbers))
+        return self.get_pull(max(shut)) if shut else None
 
     def create_pull(self, head_ref: str, base_ref: str, title: str, body: str) -> PullRequest:
         for what, name in (("head", head_ref), ("base", base_ref)):

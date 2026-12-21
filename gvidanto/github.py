@@ -240,8 +240,12 @@ class GitHub(Protocol):
 
     # -- pull requests -------------------------------------------------------
 
-    def find_pull(self, head_ref: str, base_ref: str) -> PullRequest | None:
-        """The open pull request from ``head_ref`` into ``base_ref``, if any."""
+    def find_pull(self, head_ref: str, base_ref: str, *, closed: bool = False) -> PullRequest | None:
+        """The open pull request from ``head_ref`` into ``base_ref``, if any.
+
+        With ``closed`` a closed one counts too: the open one first, else the
+        newest closed one.
+        """
         ...
 
     def create_pull(self, head_ref: str, base_ref: str, title: str, body: str) -> PullRequest:

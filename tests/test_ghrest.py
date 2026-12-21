@@ -151,6 +151,22 @@ class FindTest(unittest.TestCase):
         self.assertEqual((query["state"], query["head"], query["base"]), ("open", "octo:gvidanto/p-1/ph-1", "main"))
         self.assertEqual({method for method, _ in server.requests()}, {"GET"})
 
+    def test_closed_ones_are_found_only_when_asked_and_an_open_one_comes_first(self) -> None:
+        older, newer = pull_json(5, state="closed"), pull_json(7, state="closed")
+        server = Server()
+        server.add("GET", "pulls", gh_reply(200, [older, newer]))
+        server.add("GET", "pulls/7", gh_reply(200, pull_json(7, state="closed")))
+        pull = server.github.find_pull("gvidanto/p-1/ph-1", "main", closed=True)
+        assert pull is not None
+        self.assertEqual((pull.number, pull.state), (7, "closed"))
+        self.assertEqual(gh_query(server.runner.calls[0].argv)["state"], "all")
+        server = Server()
+        server.add("GET", "pulls", gh_reply(200, [newer, pull_json(9)]))
+        server.add("GET", "pulls/9", gh_reply(200, pull_json(9)))
+        self.assertEqual(server.github.find_pull("gvidanto/p-1/ph-1", "main", closed=True).number, 9)  # type: ignore[union-attr]
+        server = Server().add("GET", "pulls", gh_reply(200, [older]))
+        self.assertIsNone(server.github.find_pull("gvidanto/p-1/ph-1", "main"))
+
     def test_no_pull_request_of_this_repository_is_none(self) -> None:
         fork = pull_json(3)
         fork["head"]["repo"] = {"full_name": "stranger/demo"}
@@ -364,6 +380,22 @@ class RulesTest(unittest.TestCase):
         rules = self.rules([])
         self.assertTrue(rules.complete)
         self.assertEqual((rules.required_checks, rules.required_approvals, rules.merge_queue), ((), 0, False))
+
+    def test_a_branch_that_does_not_exist_yet_has_its_rulesets_and_no_classic_protection(self) -> None:
+        server = Server()
+        server.add("GET", "rules/branches/gvidanto/_state/main", gh_reply(200, [{"type": "required_signatures"}]))
+        server.add("GET", "branches/gvidanto/_state/main", gh_reply(404, {"message": "Branch not found"}))
+        rules = server.github.branch_rules("gvidanto/_state/main")
+        self.assertTrue(rules.complete)
+        self.assertIs(rules.required_signatures, True)
+        self.assertEqual({method for method, _ in server.requests()}, {"GET"})
+
+    def test_a_branch_that_cannot_be_read_is_not_taken_as_unprotected(self) -> None:
+        server = Server()
+        server.add("GET", "rules/branches/main", gh_reply(200, []))
+        server.add("GET", "branches/main", gh_reply(403, {"message": "Resource not accessible"}))
+        with self.assertRaises(errors.GitHubError):
+            server.github.branch_rules("main")
 
     def test_ruleset_rules_are_read(self) -> None:
         rules = self.rules([

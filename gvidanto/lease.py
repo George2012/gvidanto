@@ -22,6 +22,11 @@ from gvidanto.state import is_owner_id
 #: How long a lease lasts without a renewal, in seconds.
 DEFAULT_SECONDS = 900
 
+#: How long it lasts while an agent of the manager works on an action
+#: (IMPLEMENT, REVIEW, ...): the manager saves nothing until the agent
+#: answers, so a short lease would let a second manager start the same work.
+AGENT_SECONDS = 2 * 60 * 60
+
 MINE = "mine"
 OTHER = "other"
 FREE = "free"
@@ -83,6 +88,21 @@ def acquire(state: dict[str, Any], owner: str, now: str, *, seconds: int = DEFAU
         "expires_at": shifted(now, seconds),
     }
     return state["lease"]
+
+
+def fit(state: dict[str, Any], owner: str, now: str, seconds: int) -> bool:
+    """Make the lease ``owner`` holds end ``seconds`` after ``now``, longer or shorter.
+
+    Nothing changes when ``owner`` does not hold it; ``True`` when its end
+    moved. The generation stays: it is the same lease.
+    """
+    if status(state, owner, now) != MINE:
+        return False
+    until = shifted(now, seconds)
+    if until == state["lease"]["expires_at"]:
+        return False
+    state["lease"].update(renewed_at=now, expires_at=until)
+    return True
 
 
 def release(state: dict[str, Any], owner: str, now: str) -> bool:

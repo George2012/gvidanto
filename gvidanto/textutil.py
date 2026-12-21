@@ -8,7 +8,7 @@ import os
 import re
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterable
 
 MASK = "[redacted]"
 
@@ -65,6 +65,22 @@ def secret_excerpt(text: str, *, around: int = 30) -> str:
     if at < 0:
         return ""
     return squeeze(masked[max(0, at - around): at + len(MASK) + around])
+
+
+_UNSAFE_IN_NAME = re.compile(r"[^A-Za-z0-9 ._/:()#+-]")
+
+
+def quoted_names(names: Iterable[Any], limit: int = 5) -> str:
+    """Names that GitHub reported, as data: quoted, shortened, at most ``limit`` of them.
+
+    Check, workflow and reviewer names are written by whoever can push to
+    the repository; in a reason shown to the manager they must read as
+    names, not as words addressed to it.
+    """
+    items = [str(name) for name in names]
+    shown = [json.dumps(_UNSAFE_IN_NAME.sub("?", item)[:60]) for item in items[:limit]]
+    more = f" and {len(items) - limit} more" if len(items) > limit else ""
+    return ", ".join(shown) + more
 
 
 def sha256_bytes(data: bytes) -> str:

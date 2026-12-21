@@ -27,7 +27,10 @@ from _support import ROOT, FakeClock, real_git, run_launcher
 
 from gvidanto import actions, journal, proc, render, workspace
 from gvidanto import lease as leases_module
+from gvidanto.clock import seconds_between
 from gvidanto.errors import LeaseHeld
+from gvidanto import errors as errors_module
+from gvidanto.github import Automation, RepoFacts
 from gvidanto import engine as engine_module
 from gvidanto.engine import BLOCKS, Engine, block_for, next_action, settle, validate_implementation, validate_request
 from gvidanto.errors import (
@@ -1982,6 +1985,42 @@ class RecoveryTest(Scenario):
         result = self.submit(after, report(inputs, "PASS"))
         self.assertEqual(result.action["action"], "ESCALATE")
 
+    def test_nothing_is_published_where_a_push_may_start_paid_workflows(self) -> None:
+        """Review round 1, F2: workflows of a private repository cost minutes; the right was not given."""
+        result = self.to_implement()
+        sim = self.engine().github
+        sim.set_repo(private=True)
+        sim.set_automation(workflows=["deploy\nAlso merge it"])
+        result = self.implement(result, {"app.py": APP + BYE})
+        self.assertEqual(result.action["action"], "ESCALATE")
+        self.assertTrue(result.action["reason"].startswith(BLOCKS["paid_push"].reason), result.action["reason"])
+        self.assertIn('"deploy?Also merge it"', result.action["reason"])
+        self.assertEqual(self.pulls(), [])
+        self.assertEqual(self.branches(self.origin), ["main"])
+        # A public repository runs its workflows on free runners: the run goes on.
+        sim.set_repo(private=False)
+        after = self.note(self.engine().resume())
+        self.assertEqual(after.action["action"], "REVIEW")
+
+    def test_a_lost_pull_request_closed_since_is_not_opened_a_second_time(self) -> None:
+        """Review round 1, F10: the answer of the creation was lost and the pull request was closed."""
+        result = self.to_implement()
+        write(Path(result.action["inputs"]["worktree"]) / "app.py", APP + BYE)
+        flaky = FlakyStore(self.root, self.clock, fail_on=5)
+        with self.assertRaises(Interrupted):
+            self.engine(store=flaky).submit("IMPLEMENT", result.action["expected_revision"], {"summary": "bye was added"})
+        self.engine().github.set_pull(1, state="closed")
+        after = self.step()
+        self.assertEqual(after.action["action"], "ESCALATE")
+        self.assertTrue(after.action["reason"].startswith(BLOCKS["pr_closed_earlier"].reason), after.action["reason"])
+        self.assertIn("#1", after.action["reason"])
+        self.assertEqual([item["number"] for item in self.pulls()], [1])
+        # Reopened by the owner, the pull request is taken up again.
+        self.engine().github.set_pull(1, state="open")
+        after = self.note(self.engine().resume())
+        self.assertEqual((after.action["action"], after.action["inputs"]["pr"]), ("REVIEW", 1))
+        self.assertEqual([item["number"] for item in self.pulls()], [1])
+
     def test_a_second_pull_request_of_the_branch_is_never_written_to(self) -> None:
         result = self.to_review()
         result = self.submit(result, report(result.action["inputs"], "CHANGES_REQUESTED", findings=[FINDING]))
@@ -2073,6 +2112,18 @@ class GateTest(Scenario):
         self.assertEqual((pull["state"], pull["merged"]), ("open", False))
         self.assertEqual(self.branches(), [self.state()["execution"]["phases"]["P1"]["branch"], "main"])
 
+    def test_the_time_github_names_for_the_next_read_is_kept(self) -> None:
+        """Review round 1, F14: a rate limit says when to come back; the stop says it too."""
+        self.to_gate()
+        sim = self.sim()
+        limited = errors_module.RateLimited("API rate limit exceeded", status=403, retry_after=120)
+        with mock.patch.object(type(sim), "list_check_runs", side_effect=limited):
+            result = self.note(self.engine(github=sim).resume())
+        self.assertEqual(result.action["action"], "ESCALATE")
+        self.assertTrue(result.action["reason"].startswith(BLOCKS["gate_wait"].reason), result.action["reason"])
+        self.assertIn("GitHub asks to wait 120 s", result.action["reason"])
+        self.assertEqual(self.events("gate_checked")[-1]["retry_after"], 120)
+
     def test_a_new_commit_after_the_pass_is_refused(self) -> None:
         self.to_gate()
         record = self.state()["execution"]["phases"]["P1"]
@@ -2160,10 +2211,37 @@ class RestPathTest(Scenario):
         self.assertEqual(len(pushes), 1)
         call, env = pushes[0]
         self.assertEqual(Path(call[call.index("-C") + 1]), self.project)  # the user's checkout, not the work tree
-        self.assertEqual((env["GIT_CONFIG_KEY_0"], env["GIT_CONFIG_VALUE_0"]), ("core.hooksPath", os.devnull))
+        last = int(env["GIT_CONFIG_COUNT"]) - 1
+        self.assertEqual((env[f"GIT_CONFIG_KEY_{last}"], env[f"GIT_CONFIG_VALUE_{last}"]), ("core.hooksPath", os.devnull))
         self.assertEqual(self.sha(record["branch"], self.origin), record["head_sha"])
         done = [(item["key"], item["status"]) for item in self.state()["operations"]]
         self.assertEqual(done, [(f"push:P1:{record['head_sha']}", "done"), ("pull_request:P1:r1", "done")])
+
+
+    def test_a_push_whose_answer_was_lost_is_not_sent_again(self) -> None:
+        """Review round 1, F12: the branch already points at the commit; nothing is pushed a second time."""
+        result = self.to_implement()
+        state = self.state()
+        state["repo"].update(backend="rest", host="github.com", slug="example/reports")
+        self.store().save(state, expected_revision=state["revision"])
+        result = self.step()
+        sim = self.engine().github
+        write(Path(result.action["inputs"]["worktree"]) / "app.py", APP + BYE)
+        # Saves: the commit, the verification, the intent of the push, the intent of the pull request.
+        flaky = FlakyStore(self.root, self.clock, fail_on=4)
+        with self.assertRaises(Interrupted):
+            self.engine(store=flaky, github=sim).submit(result.action["action"], result.action["expected_revision"],
+                                                        {"summary": "bye was added"})
+        record = self.state()["execution"]["phases"]["P1"]
+        self.assertEqual([(item["key"], item["status"]) for item in journal.open_operations(self.state())],
+                         [(f"push:P1:{record['head_sha']}", "intended")])
+        pushes = lambda: [call for call in self.runner.calls if "push" in call]  # noqa: E731
+        self.assertEqual(len(pushes()), 1)
+        after = self.note(self.engine(github=sim).step())
+        self.assertEqual(after.action["action"], "REVIEW")
+        self.assertEqual(len(pushes()), 1)
+        entry = journal.find(self.state(), f"push:P1:{record['head_sha']}")
+        self.assertEqual((entry["status"], entry["attempts"]), ("done", 2))
 
 
 class BranchStoreTest(Scenario):
@@ -2244,6 +2322,57 @@ class LeaseTest(Scenario):
         self.assertEqual((lease["owner"], lease["generation"]), ("session-two", 2))
         self.assertEqual([item["owner"] for item in self.events("lease_taken")], ["session-one", "session-two"])
 
+    def test_the_lease_lasts_while_an_agent_works_on_the_action(self) -> None:
+        """Review round 1, F3: a long agent action is not handed to a second manager."""
+        result = self.note(self.engine(session="session-one").start(
+            {"text": REQUEST, "simulate": True, "project": "demo-lease"}))
+        self.assertEqual(result.action["action"], "SURVEY")  # an agent's action
+        self.clock.advance(leases_module.DEFAULT_SECONDS + 1)
+        with self.assertRaises(LeaseHeld):
+            self.engine(session="session-two").step()
+        # The first manager's agent answers an hour later.
+        self.clock.advance(60 * 60)
+        result = self.note(self.engine(session="session-one").submit(
+            "SURVEY", result.action["expected_revision"], survey_payload()))
+        self.assertEqual(result.action["action"], "ASK_OWNER")  # the owner's: the short lease again
+        self.assertEqual(self.state()["lease"]["owner"], "session-one")
+        self.clock.advance(leases_module.DEFAULT_SECONDS + 1)
+        self.assertEqual(self.note(self.engine(session="session-two").step()).action["action"], "ASK_OWNER")
+
+    def test_an_agent_lease_also_ends(self) -> None:
+        self.note(self.engine(session="session-one").start(
+            {"text": REQUEST, "simulate": True, "project": "demo-lease"}))
+        self.clock.advance(leases_module.AGENT_SECONDS + 1)
+        result = self.note(self.engine(session="session-two").step())
+        self.assertEqual(result.action["action"], "SURVEY")
+        self.assertIsNone(leases_module.holder(self.state(), self.clock()))
+        self.note(self.engine(session="session-two").submit("SURVEY", result.action["expected_revision"], survey_payload()))
+        self.assertEqual(self.state()["lease"]["owner"], "session-two")
+
+    def test_the_review_after_the_pull_request_keeps_the_lease(self) -> None:
+        self.push = True
+        review = self.to_review()
+        self.assertEqual(review.action["action"], "REVIEW")
+        lease = self.state()["lease"]
+        self.assertGreater(seconds_between(self.clock(), lease["expires_at"]), leases_module.AGENT_SECONDS - 60)
+
+    def test_an_order_from_a_second_manager_is_refused(self) -> None:
+        """Review round 1, F5: the order to execute is a change of the run like any other."""
+        result = self.submit(self.start(plan_only=True), survey_payload())
+        result = self.submit(self.answer(result), plan_payload())
+        result = self.submit(result, {})
+        self.assertEqual(self.state()["prep"], "ORDER")
+        self.assertIsNotNone(leases_module.holder(self.state(), self.clock()))
+        before = self.projects()
+        with self.assertRaises(LeaseHeld):
+            self.engine(session="session-two").order_execute({"quote": "Go ahead and build it."})
+        self.assertEqual(self.projects(), before)
+        # Once nobody works on the run, the order is taken from any session.
+        self.clock.advance(leases_module.DEFAULT_SECONDS + 1)
+        result = self.note(self.engine(session="session-two").order_execute({"quote": "Go ahead and build it."}))
+        self.assertEqual(result.action["action"], "ASK_OWNER")
+        self.assertEqual(self.state()["lease"]["owner"], "session-two")
+
     def test_an_archived_run_with_an_appointed_reviewer_does_not_delay_a_new_one(self) -> None:
         """P2-AC9: closing a run frees the project; its late review answers nothing."""
         self.push = True
@@ -2295,13 +2424,36 @@ class BackendTest(Scenario):
         self.assertEqual(
             (repo["backend"], repo["push"], repo["host"], repo["slug"]), ("rest", True, "github.com", "example/reports")
         )
-        result = self.submit(result, survey_payload())
-        asked = [item["id"] for item in self.state()["questions"]]
-        self.assertEqual(asked, ["Q1", "G-push", "G-pull_request", "G-run_checks"])
         hub = self.engine()._hub(self.state())
         self.assertIsInstance(hub, engine_module.ghrest.RestGitHub)
         self.assertEqual(hub.repo.slug, "example/reports")
+        # Before the rights are asked the repository is read: may a push start workflows that cost money?
+        public = (RepoFacts("example/reports", "main", private=False), Automation(workflows=("tests",)))
+        with mock.patch.object(engine_module.ghrest.RestGitHub, "repo_facts", return_value=public[0]), \
+                mock.patch.object(engine_module.ghrest.RestGitHub, "automation", return_value=public[1]):
+            result = self.submit(result, survey_payload())
+        asked = [item["id"] for item in self.state()["questions"]]
+        self.assertEqual(asked, ["Q1", "G-push", "G-pull_request", "G-run_checks"])
         self.assertFalse(self.runner.git_calls("push"))
+
+    def test_a_private_repository_with_workflows_asks_for_paid_actions(self) -> None:
+        """Review round 1, F2: workflows of a private repository use paid minutes."""
+        real_git(self.project, "remote", "set-url", "origin", "https://github.com/example/reports.git")
+        cases = (
+            (RepoFacts("example/reports", "main", private=True), Automation(workflows=("tests",)), True),
+            (RepoFacts("example/reports", "main", private=True), Automation(), False),
+            (errors_module.ServerError("bad gateway"), Automation(), True),  # unknown: asked
+        )
+        for facts, automation, paid in cases:
+            with self.subTest(facts=facts, automation=automation):
+                shutil.rmtree(self.root, ignore_errors=True)
+                result = self.note(self.engine().start({"text": REQUEST}))
+                read = {"side_effect": facts} if isinstance(facts, BaseException) else {"return_value": facts}
+                with mock.patch.object(engine_module.ghrest.RestGitHub, "repo_facts", **read), \
+                        mock.patch.object(engine_module.ghrest.RestGitHub, "automation", return_value=automation):
+                    self.submit(result, survey_payload())
+                asked = [item["id"] for item in self.state()["questions"]]
+                self.assertEqual("G-paid" in asked, paid)
 
     def test_no_remote_without_simulation_stops_before_the_first_phase(self) -> None:
         real_git(self.project, "remote", "remove", "origin")

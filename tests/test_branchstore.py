@@ -317,6 +317,21 @@ class TwoCheckoutsTest(Remote):
         self.assertEqual(self.store(self.one).load(PROJECT)["revision"], 1)
 
 
+class HooksTest(Remote):
+    def test_no_hook_of_the_checkout_runs_on_the_store_s_push(self) -> None:
+        hooks = self.one / ".git" / "hooks"
+        marker = self.base / "hook-ran"
+        hook = hooks / "pre-push"
+        hook.write_text(f"#!/bin/sh\necho ran > '{marker.as_posix()}'\nexit 1\n", encoding="utf-8", newline="\n")
+        hook.chmod(0o755)
+        store = self.store(self.one)
+        current = store.create(new_state())
+        current["prep"] = "PLAN"
+        store.save(current, expected_revision=0)
+        self.assertFalse(marker.exists())
+        self.assertEqual(len(self.commits()), 2)
+
+
 class RefusalsTest(Remote):
     def test_a_rewritten_or_deleted_service_branch_is_reported_not_followed(self) -> None:
         store = self.store(self.one)
@@ -354,6 +369,33 @@ class RefusalsTest(Remote):
                 self.assertFalse((self.two / ".gvidanto" / "projects" / "odd").exists())
                 real_git(self.remote, "update-ref", REF, base)
                 shutil.rmtree(self.two / ".gvidanto", ignore_errors=True)
+
+    def test_a_refused_tree_leaves_none_of_its_files_behind(self) -> None:
+        store = self.store(self.one)
+        store.create(new_state())
+        base = self.head()
+        self.store(self.two).load(PROJECT)
+        before = snapshot(self.two / ".gvidanto")
+        # Somebody else commits a changed state together with a file the store never writes.
+        three = self.clone("three")
+        real_git(three, "fetch", "--quiet", "origin", REF)
+        real_git(three, "checkout", "--quiet", "-b", "other", "FETCH_HEAD")
+        state_file = three / "projects" / PROJECT / "state.json"
+        state_file.write_text(state_file.read_text(encoding="utf-8").replace('"revision": 0', '"revision": 0 '),
+                              encoding="utf-8")
+        (three / "projects" / "zz-odd").mkdir()
+        (three / "projects" / "zz-odd" / "run.sh").write_text("echo\n", encoding="utf-8")
+        real_git(three, "add", "-A")
+        real_git(three, "update-index", "--chmod=+x", "projects/zz-odd/run.sh")
+        real_git(three, "commit", "--quiet", "-m", "other")
+        real_git(three, "push", "--quiet", "origin", f"HEAD:{REF}")
+        with self.assertRaises(ValidationError):
+            self.store(self.two).load(PROJECT)
+        self.assertEqual(snapshot(self.two / ".gvidanto"), before)
+        # Moved back, the branch is again what the directory holds.
+        real_git(self.remote, "update-ref", REF, base)
+        self.assertEqual(self.store(self.two).load(PROJECT)["revision"], 0)
+        self.assertEqual(snapshot(self.two / ".gvidanto"), before)
 
     def test_a_file_beside_the_store_stays_on_the_branch_and_is_not_copied(self) -> None:
         store = self.store(self.one)
@@ -397,6 +439,21 @@ class RefusalsTest(Remote):
             second.read_only_load("another-run")
         with self.assertRaises(ValidationError):
             second.read_only_load("../x")
+
+    def test_the_index_for_a_report_is_read_from_the_branch_and_changes_no_file(self) -> None:
+        """Review round 1, F9: ``status`` with a service branch reads only."""
+        first, second = self.store(self.one), self.store(self.two)
+        self.assertIsNone(second.read_only_index()["active"])
+        current = first.create(new_state())
+        self.assertEqual(second.read_only_index()["active"], PROJECT)
+        self.assertFalse((self.two / ".gvidanto").exists())
+        second.load(PROJECT)  # the second checkout follows the branch from now on
+        before = snapshot(self.two / ".gvidanto")
+        current["prep"] = "PLAN"
+        first.save(current, expected_revision=0)
+        self.assertEqual(second.read_only_index()["active"], PROJECT)
+        self.assertEqual(second.read_only_load(PROJECT)["revision"], 1)
+        self.assertEqual(snapshot(self.two / ".gvidanto"), before)  # still revision 0 on disk
 
     def test_an_unreachable_remote_is_an_error_and_not_an_empty_store(self) -> None:
         store = self.store(self.one)

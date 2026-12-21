@@ -25,6 +25,7 @@ from gvidanto.errors import (
     Unauthorized,
 )
 from gvidanto.github import CHECK_RUN_GOOD, CHECK_RUN_OPEN, CheckRun, CommitStatus, GitHub, RequiredCheck
+from gvidanto.textutil import quoted_names
 
 #: No workflow, no result and no required check: the project has no remote CI.
 NO_CI = "no_ci"
@@ -158,12 +159,12 @@ def classify(
     pending = [item.name for item in marked if item.state == "pending"]
     missing = [item.name for item in marked if item.state == "missing"]
     if failed:
-        return result(FAILURE, "failed: " + ", ".join(sorted(set(failed))))
+        return result(FAILURE, "failed: " + quoted_names(sorted(set(failed))))
     if pending:
         waiting_for = sorted(set(pending) | set(missing))
-        return result(PENDING, "not finished: " + ", ".join(waiting_for))
+        return result(PENDING, "not finished: " + quoted_names(waiting_for))
     if missing:
-        return result(REQUIRED_MISSING, "required and not reported for this commit: " + ", ".join(sorted(set(missing))))
+        return result(REQUIRED_MISSING, "required and not reported for this commit: " + quoted_names(sorted(set(missing))))
     if marked:
         return result(SUCCESS, f"{len(marked)} reported, all good")
     if workflows:
@@ -225,12 +226,16 @@ def wait(
         polls += 1
         waited = monotonic() - started
         outcome = found.outcome
-        bound = settle if outcome in (NO_CI, NOT_REPORTED) else limit
+        # Only commit statuses, in a repository whose workflows have not
+        # reported yet: right after a push their check runs may still be
+        # missing, so this success is watched like "nothing was reported".
+        early = outcome == SUCCESS and workflows and not any(item.kind == "check_run" for item in found.items)
+        bound = settle if outcome in (NO_CI, NOT_REPORTED) or early else limit
         pause = intervals[min(polls - 1, len(intervals) - 1)]
         if found.retry_after is not None:
             # GitHub named the time to stay away; a shorter pause would only repeat the refusal.
             pause = max(pause, found.retry_after)
-        final = outcome in FINAL or waited >= bound or waited + pause > bound
+        final = (outcome in FINAL and not early) or waited >= bound or waited + pause > bound
         if final:
             return Results(
                 outcome=outcome,

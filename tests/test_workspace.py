@@ -1525,6 +1525,36 @@ class PushBranchTest(RepositoryCase):
         self.assertEqual(refs(self.origin), {"refs/heads/main": self.first})
 
 
+class NoHookEnvTest(unittest.TestCase):
+    """The environment of the commands that reach the remote from the user's checkout."""
+
+    def env(self, **outside: str) -> dict[str, str]:
+        clean = {key: value for key, value in os.environ.items() if not key.startswith("GIT_CONFIG")}
+        with mock.patch.dict(os.environ, {**clean, **outside}, clear=True):
+            return workspace.no_hook_env()
+
+    def test_the_hook_path_is_the_only_entry_when_there_is_none(self) -> None:
+        env = self.env(GIT_CONFIG_KEY_3="core.hooksPath", GIT_CONFIG_VALUE_3="hooks")
+        self.assertEqual(env["GIT_CONFIG_COUNT"], "1")
+        self.assertEqual((env["GIT_CONFIG_KEY_0"], env["GIT_CONFIG_VALUE_0"]), ("core.hooksPath", os.devnull))
+        self.assertNotIn("GIT_CONFIG_KEY_3", env)
+
+    def test_entries_from_outside_stay_and_the_hook_path_comes_last(self) -> None:
+        env = self.env(GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="safe.bareRepository", GIT_CONFIG_VALUE_0="explicit")
+        self.assertEqual(env["GIT_CONFIG_COUNT"], "2")
+        self.assertEqual((env["GIT_CONFIG_KEY_0"], env["GIT_CONFIG_VALUE_0"]), ("safe.bareRepository", "explicit"))
+        self.assertEqual((env["GIT_CONFIG_KEY_1"], env["GIT_CONFIG_VALUE_1"]), ("core.hooksPath", os.devnull))
+
+    def test_settings_handed_down_by_git_c_are_dropped(self) -> None:
+        env = self.env(GIT_CONFIG_PARAMETERS="'core.hookspath'='hooks'")
+        self.assertNotIn("GIT_CONFIG_PARAMETERS", env)
+
+    def test_a_count_that_is_not_a_number_is_read_as_none(self) -> None:
+        env = self.env(GIT_CONFIG_COUNT="many", GIT_CONFIG_KEY_0="core.hooksPath", GIT_CONFIG_VALUE_0="hooks")
+        self.assertEqual(env["GIT_CONFIG_COUNT"], "1")
+        self.assertEqual(env["GIT_CONFIG_VALUE_0"], os.devnull)
+
+
 class CleanCheckoutTest(RepositoryCase):
     def setUp(self) -> None:
         super().setUp()

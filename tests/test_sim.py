@@ -462,6 +462,14 @@ class FindTest(SimCase):
         self.assertEqual(self.hub.find_pull("feature/two", "feature/one"), other)
         self.assertEqual(self.again().find_pull("feature/one", "main"), created)
 
+    def test_a_closed_pull_request_is_found_only_when_asked(self) -> None:
+        created = self.hub.create_pull("feature/one", "main", "Add the export", "Body")
+        self.hub.set_pull(created.number, state="closed")
+        self.assertIsNone(self.hub.find_pull("feature/one", "main"))
+        found = self.hub.find_pull("feature/one", "main", closed=True)
+        assert found is not None
+        self.assertEqual((found.number, found.state), (created.number, "closed"))
+
     def test_another_base_or_an_unknown_branch_finds_nothing(self) -> None:
         self.hub.create_pull("feature/one", "main", "Add the export", "")
         self.hub.create_pull("feature/two", "feature/one", "Stacked", "")
