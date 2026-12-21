@@ -31,7 +31,7 @@ PULL_OPTIONAL: dict[str, Any] = {
 STORED_KEYS = ["base_ref", "body", "draft", "head_ref", "merged", "number", "state", "title"]
 METHODS = [
     "automation", "branch_rules", "branch_sha", "compare", "create_comment", "create_pull", "find_pull", "get_pull",
-    "list_check_runs", "list_comments", "list_reviews", "list_statuses", "repo_facts", "update_pull",
+    "list_check_runs", "list_comments", "list_reviews", "list_statuses", "merge_pull", "repo_facts", "update_pull",
 ]
 
 
@@ -812,6 +812,123 @@ class MovingBranchTest(unittest.TestCase):
             self.assertIn("gvidanto/demo-1/p1", caught.exception.message)
         self.assertEqual(self.data_file.read_bytes(), self.stored)
 
+
+
+class MergeTest(unittest.TestCase):
+    """P3-AC1: the simulator merges for real into its origin, for each of GitHub's three methods."""
+
+    BRANCH = "gvidanto/demo-1/p1"
+
+    def setUp(self) -> None:
+        self.base = Path(tempfile.mkdtemp(prefix="g", dir=Shared.base))
+        self.origin, self.project = build_project(self.base)
+        self.main = local(self.project, "main")
+        real_git(self.project, "checkout", "--quiet", "-b", self.BRANCH, "main")
+        commit(self.project, "export.txt")
+        self.head = commit(self.project, "export test.txt")
+        real_git(self.project, "push", "--quiet", "origin", self.BRANCH)
+        real_git(self.project, "checkout", "--quiet", "main")
+        self.data_file = self.base / "sim data" / "pulls.json"
+        self.hub = sim.SimGitHub(self.data_file, self.project, runner=Recorder())
+        self.hub.create_pull(self.BRANCH, "main", "P1: add the export", "Adds the export.")
+        self.user_side = (real_git(self.project, "symbolic-ref", "HEAD"), local(self.project, "main"),
+                          real_git(self.project, "status", "--porcelain"))
+
+    def assert_user_checkout_untouched(self) -> None:
+        self.assertEqual((real_git(self.project, "symbolic-ref", "HEAD"), local(self.project, "main"),
+                          real_git(self.project, "status", "--porcelain")), self.user_side)
+
+    def test_each_method_puts_the_reviewed_work_on_the_target(self) -> None:
+        for method in ("merge", "squash", "rebase"):
+            with self.subTest(method=method):
+                self.setUp()
+                result = self.hub.merge_pull(1, sha=self.head, method=method)
+                self.assertTrue(result.merged)
+                tip = pushed(self.origin, "main")
+                self.assertEqual(result.sha, tip)
+                self.assertNotEqual(tip, self.main)
+                tree = real_git(self.origin, f"--git-dir={self.origin}", "ls-tree", "--name-only", tip).splitlines()
+                self.assertEqual(sorted(tree), ["README.md", "export test.txt", "export.txt"])
+                parents = real_git(self.origin, f"--git-dir={self.origin}", "rev-list", "--parents", "-n", "1",
+                                   tip).split()[1:]
+                if method == "merge":
+                    self.assertEqual(parents, [self.main, self.head])
+                elif method == "squash":
+                    self.assertEqual(parents, [self.main])
+                else:
+                    count = real_git(self.origin, f"--git-dir={self.origin}", "rev-list", "--count",
+                                     f"{self.main}..{tip}").strip()
+                    self.assertEqual(count, "2")
+                    self.assertNotEqual(tip, self.head)
+                seen = self.hub.get_pull(1)
+                self.assertEqual((seen.state, seen.merged, seen.merge_commit_sha, seen.head_sha),
+                                 ("closed", True, tip, self.head))
+                # The project's view of the origin follows, and nothing of the user's checkout moved.
+                self.assertEqual(real_git(self.project, "rev-parse", "refs/remotes/origin/main").strip(), tip)
+                self.assert_user_checkout_untouched()
+                self.assertEqual(sorted(path.name for path in self.data_file.parent.iterdir()),
+                                 ["facts.json", "pulls.json"])
+
+    def test_a_moved_head_is_a_conflict_and_nothing_is_merged(self) -> None:
+        with self.assertRaises(errors.Conflict) as caught:
+            self.hub.merge_pull(1, sha=self.main, method="squash")
+        self.assertEqual(caught.exception.status, 409)
+        self.assertEqual(pushed(self.origin, "main"), self.main)
+        self.assertEqual(self.hub.get_pull(1).state, "open")
+
+    def test_what_github_would_not_merge_is_refused_with_405(self) -> None:
+        self.hub.set_repo(allow_rebase_merge=False)
+        with self.assertRaises(errors.NotMergeable):
+            self.hub.merge_pull(1, sha=self.head, method="rebase")
+        self.hub.set_pull(1, mergeable=False, mergeable_state="dirty")
+        with self.assertRaises(errors.NotMergeable):
+            self.hub.merge_pull(1, sha=self.head, method="merge")
+        self.hub.set_pull(1, mergeable=True, state="closed")
+        with self.assertRaises(errors.NotMergeable):
+            self.hub.merge_pull(1, sha=self.head, method="merge")
+        self.assertEqual(pushed(self.origin, "main"), self.main)
+
+    def test_a_conflict_in_the_files_is_not_mergeable_and_leaves_nothing_behind(self) -> None:
+        write(self.project / "export.txt", "another content\n")
+        real_git(self.project, "add", "-A")
+        real_git(self.project, "commit", "--quiet", "-m", "conflicting change")
+        real_git(self.project, "push", "--quiet", "origin", "main")
+        moved = pushed(self.origin, "main")
+        for method in ("merge", "squash", "rebase"):
+            with self.subTest(method=method), self.assertRaises(errors.NotMergeable):
+                self.hub.merge_pull(1, sha=self.head, method=method)
+        self.assertEqual(pushed(self.origin, "main"), moved)
+        self.assertEqual(self.hub.get_pull(1).state, "open")
+        self.assertEqual(sorted(path.name for path in self.data_file.parent.iterdir()), ["pulls.json"])
+
+    def test_a_lost_answer_leaves_the_merge_and_a_timeout_before_it_leaves_none(self) -> None:
+        self.hub.fail("merge_pull", errors.TransportError("timed out"))
+        with self.assertRaises(errors.TransportError):
+            self.hub.merge_pull(1, sha=self.head, method="squash")
+        self.assertEqual(pushed(self.origin, "main"), self.main)
+        self.hub.fail("merge_pull", errors.TransportError("no answer"), after=True)
+        with self.assertRaises(errors.TransportError):
+            self.hub.merge_pull(1, sha=self.head, method="squash")
+        seen = self.hub.get_pull(1)
+        self.assertTrue(seen.merged)
+        self.assertEqual(seen.merge_commit_sha, pushed(self.origin, "main"))
+        # A second merge of the same pull request is refused, never made twice.
+        with self.assertRaises(errors.NotMergeable):
+            self.hub.merge_pull(1, sha=self.head, method="squash")
+
+    def test_without_an_origin_directory_nothing_can_be_merged(self) -> None:
+        real_git(self.project, "remote", "set-url", "origin", "https://github.com/example/reports.git")
+        real_git(self.project, "remote", "set-url", "--push", "origin", str(self.origin))
+        with self.assertRaises(errors.Unprocessable):
+            self.hub.merge_pull(1, sha=self.head, method="merge")
+
+    def test_what_is_no_merge_sends_nothing(self) -> None:
+        for sha, method in ((self.head[:12], "merge"), (self.head, "fast-forward")):
+            with self.subTest(method=method), self.assertRaises(errors.UsageError):
+                self.hub.merge_pull(1, sha=sha, method=method)
+        with self.assertRaises(errors.NotFound):
+            self.hub.merge_pull(9, sha=self.head, method="merge")
+        self.assertEqual(pushed(self.origin, "main"), self.main)
 
 
 # -- what a run can observe on GitHub beyond the pull request itself --------------------

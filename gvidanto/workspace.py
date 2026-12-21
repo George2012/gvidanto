@@ -46,6 +46,8 @@ BRANCH_PREFIX = "gvidanto/"
 STORE_BRANCH_PREFIX = BRANCH_PREFIX + "_state/"
 #: File inside ``.git`` that marks a repository created by this module.
 SANDBOX_MARKER = "gvidanto-sandbox"
+#: File inside ``.git`` that marks the simulator's clone of its origin, where it merges.
+SIMULATOR_MARKER = "gvidanto-simulated-github"
 
 #: Seconds for a command that stays on this machine.
 LOCAL_TIMEOUT = 120.0
@@ -179,6 +181,16 @@ def _same_branch_refspec(value: str) -> str | None:
     return None
 
 
+def _commit_refspec(value: str) -> str | None:
+    """One commit, given by its full SHA, to one branch. Never forced."""
+    source, colon, destination = value.partition(":")
+    prefix = "refs/heads/"
+    name = destination[len(prefix):] if destination.startswith(prefix) else ""
+    if not colon or not is_commit_sha(source) or not is_branch_name(name) or name.startswith("+"):
+        return "only <full sha>:refs/heads/<branch> can be pushed from a sandbox"
+    return None
+
+
 def _local_path(value: str) -> str | None:
     if "://" in value or _TRANSPORT_HELPER.match(value) or not os.path.isabs(value):
         return "a repository must be given as an absolute local path"
@@ -254,6 +266,8 @@ class _Form:
     place: str = _ANYWHERE
     #: Accepted only inside a sandbox created by this module.
     sandbox_only: bool = False
+    #: Accepted only inside the clone in which the simulator merges, the way GitHub would.
+    simulator_only: bool = False
     #: The first positional argument names a remote.
     remote: bool = False
     timeout: float = LOCAL_TIMEOUT
@@ -347,6 +361,24 @@ ALLOWED_FORMS: tuple[_Form, ...] = (
         flags=_flags("--quiet", "--no-follow-tags"), required=_flags("--no-follow-tags"),
         positional=(_remote_name, _same_branch_refspec), sandbox_only=True, remote=True, timeout=REMOTE_TIMEOUT,
     ),
+    # The simulator plays GitHub's merge: in its own clone of the simulated
+    # origin, never in a project and never in an ordinary sandbox.
+    _Form(
+        "merge (simulator)", ("merge",),
+        flags=_flags("--quiet", "--no-ff", "--no-commit", "--squash"),
+        positional=(_commit,), sandbox_only=True, simulator_only=True,
+    ),
+    _Form(
+        "rebase (simulator)", ("rebase",),
+        flags=_flags("--quiet", "--force-rebase"), required=_flags("--force-rebase"),
+        positional=(_commit,), sandbox_only=True, simulator_only=True,
+    ),
+    _Form(
+        "push (simulator)", ("push",),
+        flags=_flags("--quiet", "--no-follow-tags"), required=_flags("--no-follow-tags"),
+        positional=(_remote_name, _commit_refspec), sandbox_only=True, simulator_only=True, remote=True,
+        timeout=REMOTE_TIMEOUT,
+    ),
 )
 
 
@@ -393,7 +425,9 @@ def _parse(form: _Form, rest: Sequence[str]) -> tuple[list[str], str | None]:
     return positional, None
 
 
-def _resolve(args: Sequence[str], *, sandbox: bool) -> tuple[_Form | None, list[str], str | None]:
+def _resolve(
+    args: Sequence[str], *, sandbox: bool, simulator: bool = False
+) -> tuple[_Form | None, list[str], str | None]:
     """The form ``args`` matches with its positional arguments, or the reason."""
     if not args:
         return None, [], "empty command"
@@ -409,6 +443,9 @@ def _resolve(args: Sequence[str], *, sandbox: bool) -> tuple[_Form | None, list[
         if form.sandbox_only and not sandbox:
             reasons.append(f"git {form.name} is allowed only inside a sandbox created by the module")
             continue
+        if form.simulator_only and not simulator:
+            reasons.append(f"git {form.name} is allowed only in the clone where the simulator merges")
+            continue
         positional, problem = _parse(form, args[len(form.words):])
         if problem is None:
             return form, positional, None
@@ -416,13 +453,19 @@ def _resolve(args: Sequence[str], *, sandbox: bool) -> tuple[_Form | None, list[
     return None, [], reasons[0]
 
 
-def check_write(args: Sequence[str], *, sandbox: bool = False) -> str | None:
+def check_write(args: Sequence[str], *, sandbox: bool = False, simulator: bool = False) -> str | None:
     """Why ``git <args>`` is not an allowed write, or ``None`` when it is.
 
     The whole vector is checked. ``sandbox`` adds the forms that are allowed
-    only inside a repository this module created.
+    only inside a repository this module created; ``simulator`` those of the
+    clone in which the simulator merges.
     """
-    return _resolve(args, sandbox=sandbox)[2]
+    return _resolve(args, sandbox=sandbox, simulator=simulator and sandbox)[2]
+
+
+def is_simulator_clone(directory: os.PathLike[str] | str) -> bool:
+    """Whether ``directory`` is the simulator's sandbox clone of its origin."""
+    return is_sandbox(directory) and os.path.isfile(os.path.join(str(directory), ".git", SIMULATOR_MARKER))
 
 
 def is_sandbox(directory: os.PathLike[str] | str) -> bool:
@@ -478,7 +521,7 @@ class GitWrite:
     def _allowed(self, args: Sequence[str]) -> _Form:
         """The form of an allowed write. Anything else raises and nothing is run."""
         sandbox = is_sandbox(self.directory)
-        form, positional, problem = _resolve(args, sandbox=sandbox)
+        form, positional, problem = _resolve(args, sandbox=sandbox, simulator=is_simulator_clone(self.directory))
         if form is not None:
             problem = _place_violation(form, self.directory, sandbox)
         if form is None or problem is not None:
@@ -639,17 +682,35 @@ def _registered_branch(git: Git, path: Path) -> Any:
     return found
 
 
+def fetch_target(
+    project: os.PathLike[str] | str, target: str, remote: str = "origin", *, runner: proc.Runner = proc.run
+) -> str:
+    """Fetch ``target`` from ``remote`` into the user's checkout and return the commit it points at.
+
+    Only the tracking ref moves: no work tree, index or local branch is
+    touched. The fetch carries the user's credentials, so no hook runs on it.
+    """
+    if not isinstance(target, str) or _branch(target) is not None:
+        raise UsageError(f"not a valid target branch name: {target!r}")
+    root = os.path.abspath(str(project))
+    git = _reader(root, runner)
+    tracking = f"refs/remotes/{remote}/{target}"
+    GitWrite(root, runner, env=no_hook_env()).run(
+        ["fetch", "--quiet", "--no-tags", "--no-recurse-submodules", remote, target]
+    )
+    fetched = _commit_of(git, "FETCH_HEAD")
+    tracked = _commit_of(git, tracking)
+    if fetched is None or tracked != fetched:
+        # A narrowed fetch configuration leaves the tracking ref behind.
+        raise GitError(f"git fetch {remote} {target} did not bring {tracking} up to date")
+    return fetched
+
+
 def _fresh_target(project: str, git: Git, target: str, remote: str, fetch: bool, runner: proc.Runner) -> str:
     """Commit a new phase branch starts from."""
     tracking = f"refs/remotes/{remote}/{target}"
     if git.remote_url(remote) is not None and fetch:
-        GitWrite(project, runner).run(["fetch", "--quiet", "--no-tags", "--no-recurse-submodules", remote, target])
-        fetched = _commit_of(git, "FETCH_HEAD")
-        tracked = _commit_of(git, tracking)
-        if fetched is None or tracked != fetched:
-            # A narrowed fetch configuration leaves the tracking ref behind.
-            raise GitError(f"git fetch {remote} {target} did not bring {tracking} up to date")
-        return fetched
+        return fetch_target(project, target, remote, runner=runner)
     found = _commit_of(git, tracking) or _commit_of(git, f"refs/heads/{target}")
     if found is None:
         raise GitError(f"target branch {target!r} was not found")
@@ -891,6 +952,13 @@ def remove_tree(path: os.PathLike[str] | str) -> None:
 def _mark_sandbox(top: Path) -> None:
     with open(top / ".git" / SANDBOX_MARKER, "w", encoding="utf-8", newline="\n") as handle:
         handle.write("This repository was created by Gvidanto and may be deleted.\n")
+
+
+def mark_simulator_clone(top: Path) -> None:
+    """Mark a fresh clone of the simulated origin as the place where the simulator merges."""
+    _mark_sandbox(top)
+    with open(top / ".git" / SIMULATOR_MARKER, "w", encoding="utf-8", newline="\n") as handle:
+        handle.write("The simulator of GitHub merges pull requests here; it is deleted after each merge.\n")
 
 
 def clean_checkout(

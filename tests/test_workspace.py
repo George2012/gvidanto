@@ -59,6 +59,9 @@ FORM_NAMES = [
     "init",
     "remote add",
     "push (sandbox)",
+    "merge (simulator)",
+    "rebase (simulator)",
+    "push (simulator)",
 ]
 
 #: Accepted in every repository (the place of ``add``, ``commit`` and ``init`` is checked separately).
@@ -92,6 +95,14 @@ SANDBOX_ONLY = (
     ["config", "--local", "core.autocrlf", "false"],
     ["remote", "add", "origin", SOURCE],
     [*PUSH, "origin", MAIN_REFSPEC],
+)
+
+#: Accepted only in the clone where the simulator plays GitHub's merge (P3-AC1).
+SIMULATOR_ONLY = (
+    ["merge", "--quiet", "--no-ff", "--no-commit", SHA],
+    ["merge", "--quiet", "--squash", SHA],
+    ["rebase", "--quiet", "--force-rebase", SHA],
+    [*PUSH, "origin", f"{SHA}:refs/heads/main"],
 )
 
 #: Refused everywhere, sandbox or not.
@@ -646,7 +657,7 @@ class WriteListTest(PlacesCase):
         self.assertEqual(
             sorted({form.words[0] for form in workspace.ALLOWED_FORMS}),
             ["add", "branch", "checkout", "clone", "commit", "commit-tree", "config", "fetch", "hash-object", "init",
-             "mktree", "push", "remote", "worktree"],
+             "merge", "mktree", "push", "rebase", "remote", "worktree"],
         )
 
     def test_the_forms_of_the_service_branch_store(self) -> None:
@@ -735,6 +746,29 @@ class WriteListTest(PlacesCase):
                     with self.assertRaises(errors.ReadOnlyViolation):
                         git.run(args)
         self.assertEqual(runner.calls, [])
+
+    def test_the_simulator_s_merge_forms_are_refused_in_any_other_repository(self) -> None:
+        for args in SIMULATOR_ONLY:
+            with self.subTest(args=args):
+                self.assertIsInstance(workspace.check_write(args), str)
+                self.assertIsInstance(workspace.check_write(args, sandbox=True), str)
+                self.assertIsInstance(workspace.check_write(args, simulator=True), str)
+                self.assertIsNone(workspace.check_write(args, sandbox=True, simulator=True))
+        runner = FakeRunner()
+        for directory in (self.plain, self.sandbox, self.phase_tree, self.empty):
+            git = workspace.GitWrite(directory, runner)
+            for args in SIMULATOR_ONLY:
+                with self.subTest(place=directory.name, args=args):
+                    with self.assertRaises(errors.ReadOnlyViolation):
+                        git.run(args)
+        self.assertEqual(runner.calls, [])
+        # Options the simulator does not use stay refused even there.
+        for args in (["merge", "--quiet", "-X", "theirs", SHA], ["merge", "--quiet", "main"],
+                     ["rebase", "--quiet", SHA], ["rebase", "--force-rebase", "--onto", SHA, SHA],
+                     ["push", "--force", "--no-follow-tags", "origin", f"{SHA}:refs/heads/main"],
+                     [*PUSH, "origin", f"+{SHA}:refs/heads/main"], [*PUSH, "origin", "main:refs/heads/main"]):
+            with self.subTest(args=args):
+                self.assertIsInstance(workspace.check_write(args, sandbox=True, simulator=True), str)
 
     def test_sandbox_forms_never_reach_the_runner_outside_a_sandbox(self) -> None:
         runner = FakeRunner()

@@ -17,13 +17,24 @@ lost response.
 from __future__ import annotations
 
 import json
+import os
 import re
+import tempfile
 from pathlib import Path
 from typing import Any
 
-from gvidanto import proc
-from gvidanto.errors import Conflict, GitError, NotFound, Unprocessable, UsageError, ValidationError
+from gvidanto import ghapi, proc, workspace
+from gvidanto.errors import (
+    Conflict,
+    GitError,
+    NotFound,
+    NotMergeable,
+    Unprocessable,
+    UsageError,
+    ValidationError,
+)
 from gvidanto.github import (
+    MERGE_METHODS,
     REVIEW_STATES,
     STATUS_STATES,
     Automation,
@@ -32,6 +43,7 @@ from gvidanto.github import (
     Comment,
     CommitStatus,
     Comparison,
+    MergeResult,
     PullRequest,
     RepoFacts,
     RequiredCheck,
@@ -62,7 +74,16 @@ _FACT_TYPES: dict[str, type] = {
     "automation": dict,
 }
 #: What a test may set on a pull request beyond its stored record.
-_PULL_EXTRAS = {"mergeable": (bool, type(None)), "mergeable_state": (str,), "merge_commit_sha": (str, type(None))}
+_PULL_EXTRAS = {
+    "mergeable": (bool, type(None)),
+    "mergeable_state": (str,),
+    "merge_commit_sha": (str, type(None)),
+    # The head a merged pull request keeps, whatever its branch points at later.
+    "merged_head": (str, type(None)),
+}
+#: Who the simulator's own merges are made by.
+MERGER_NAME = "GitHub Simulator"
+MERGER_EMAIL = "simulator@example.invalid"
 
 _RECORD_TYPES = {
     "number": int,
@@ -103,6 +124,7 @@ class SimGitHub:
     def __init__(self, data_file: Path, repo: Path, runner: proc.Runner = proc.run) -> None:
         self.data_file = Path(data_file)
         self.repo = Path(repo)
+        self._runner = runner
         self._git = Git(str(repo), runner=runner)
         self.facts_file = self.data_file.with_name(FACTS_NAME)
         #: Every call in order, with its arguments, for assertions.
@@ -175,6 +197,8 @@ class SimGitHub:
         facts = self._facts()
         extras = facts["pulls"].get(str(record["number"]), {})
         is_open = record["state"] == "open"
+        if record["merged"] and extras.get("merged_head"):
+            shas["head_ref"] = extras["merged_head"]
         return PullRequest(
             number=record["number"],
             state=record["state"],
@@ -289,6 +313,95 @@ class SimGitHub:
         self._leave("create_comment")
         return comment
 
+    def merge_pull(self, number: int, *, sha: str, method: str) -> MergeResult:
+        """Merge for real into the simulated origin, the way GitHub would, and close the pull request."""
+        self._enter("merge_pull", {"number": number, "sha": sha, "method": method})
+        self._require_sha(sha)
+        if method not in MERGE_METHODS:
+            raise UsageError(f"not a merge method: {method!r}")
+        data = self._load()
+        record = self._record(data, number)
+        if record["state"] != "open" or record["merged"]:
+            raise NotMergeable("Pull Request is not mergeable", status=405)
+        head = self._sha(record["head_ref"])
+        if head != sha:
+            raise Conflict("Head branch was modified. Review and try the merge again.", status=409)
+        repo = self._made(RepoFacts, self._facts()["repo"], "repo")
+        if method not in repo.allowed_merge_methods():
+            raise NotMergeable(f"{method} merges are not allowed on this repository", status=405)
+        extras = dict(self._facts()["pulls"].get(str(number), {}))
+        if extras.get("mergeable") is False:
+            raise NotMergeable("Pull Request is not mergeable", status=405)
+        made = self._merge_on_origin(record, sha, method)
+        record["merged"] = True
+        record["state"] = "closed"
+        write_json_atomic(self.data_file, data)
+        extras.update({"merge_commit_sha": made, "merged_head": sha})
+        self._change("pulls", str(number), extras)
+        self._leave("merge_pull")
+        return MergeResult(sha=made, merged=True, message="Pull Request successfully merged")
+
+    def _origin(self) -> str:
+        """The simulated origin: a repository in a directory on this machine."""
+        url = self._git.remote_url(REMOTE)
+        if url is None or "://" in url or ghapi.is_scp_like(url) or re.match(r"[A-Za-z0-9+.-]+::", url):
+            raise Unprocessable("the simulator merges only into an origin that is a directory on this machine")
+        path = url if os.path.isabs(url) else os.path.join(str(self.repo), url)
+        if not os.path.isdir(path):
+            raise Unprocessable("the simulator merges only into an origin that is a directory on this machine")
+        return os.path.abspath(path)
+
+    def _merge_on_origin(self, record: dict[str, Any], head: str, method: str) -> str:
+        """Merge ``head`` into the base branch of the origin in a sandbox clone; the new tip of the base."""
+        origin = self._origin()
+        base_ref = record["base_ref"]
+        self.data_file.parent.mkdir(parents=True, exist_ok=True)
+        scratch = Path(tempfile.mkdtemp(prefix="merge-", dir=self.data_file.parent))
+        box = scratch / "origin"
+        env = workspace.checkout_env()
+        try:
+            workspace.GitWrite(self.repo, self._runner, env=env).run(
+                ["clone", "--quiet", "--no-checkout", "--no-hardlinks", origin, str(box)]
+            )
+            workspace.mark_simulator_clone(box)
+            write = workspace.GitWrite(box, self._runner, env=env)
+            for key, value in (("user.name", MERGER_NAME), ("user.email", MERGER_EMAIL),
+                               ("commit.gpgsign", "false"), ("core.autocrlf", "false")):
+                write.run(["config", "--local", key, value])
+            reader = Git(str(box), runner=self._runner, env=env)
+            base = reader.read_raw(["rev-parse", "--verify", "--quiet", f"refs/remotes/origin/{base_ref}^{{commit}}"])
+            base_sha = base.stdout.strip()
+            if not base.ok or not _SHA.match(base_sha):
+                raise Unprocessable(f"branch {base_ref!r} does not exist on the simulated origin")
+            if not reader.read_raw(["cat-file", "-e", f"{head}^{{commit}}"]).ok:
+                raise Unprocessable("the head of the pull request was never pushed to the simulated origin")
+            title = f"{record['title']} (#{record['number']})"
+            try:
+                if method == "rebase":
+                    write.run(["checkout", "--quiet", "--detach", head])
+                    write.run(["rebase", "--quiet", "--force-rebase", base_sha])
+                else:
+                    write.run(["checkout", "--quiet", "--detach", base_sha])
+                    if method == "merge":
+                        write.run(["merge", "--quiet", "--no-ff", "--no-commit", head])
+                        message = f"Merge pull request #{record['number']} from {record['head_ref']}\n\n{record['title']}\n"
+                    else:
+                        write.run(["merge", "--quiet", "--squash", head])
+                        message = f"{title}\n\n{record['body']}".rstrip() + "\n"
+                    write.run(["commit", "--quiet", "-F", "-"], input=message)
+            except GitError as error:
+                raise NotMergeable(f"Pull Request is not mergeable: {error.message}", status=405) from None
+            made = reader.read(["rev-parse", "--verify", "HEAD^{commit}"]).strip()
+            try:
+                write.run(["push", "--quiet", "--no-follow-tags", "origin", f"{made}:refs/heads/{base_ref}"])
+            except GitError:
+                raise Conflict("Base branch was modified. Review and try the merge again.", status=409) from None
+        finally:
+            workspace.remove_tree(scratch)
+        # What was pushed is what the simulator reads: the tracking ref of the project follows the origin.
+        workspace.fetch_target(self.repo, base_ref, REMOTE, runner=self._runner)
+        return made
+
     def repo_facts(self) -> RepoFacts:
         self._enter("repo_facts", {})
         return self._made(RepoFacts, self._facts()["repo"], "repo")
@@ -400,7 +513,10 @@ class SimGitHub:
             return {
                 "schema": FACTS_SCHEMA,
                 "next_id": 1,
-                "repo": {"full_name": "simulated/project", "default_branch": "main", "private": True},
+                "repo": {
+                    "full_name": "simulated/project", "default_branch": "main", "private": True,
+                    "allow_merge_commit": True, "allow_squash_merge": True, "allow_rebase_merge": True,
+                },
                 "pulls": {},
                 "comments": {},
                 "reviews": {},

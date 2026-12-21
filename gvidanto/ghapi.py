@@ -24,6 +24,7 @@ from gvidanto.errors import (
     GitHubError,
     MalformedResponse,
     NotFound,
+    NotMergeable,
     RateLimited,
     ReadOnlyViolation,
     ServerError,
@@ -402,6 +403,8 @@ def _error_for(status: int, message: str, headers: Mapping[str, str], path: str)
         return Forbidden(message, status=status, path=path)
     if status == 404:
         return NotFound(message, status=status, path=path)
+    if status == 405:
+        return NotMergeable(message, status=status, path=path)
     if status == 409:
         return Conflict(message, status=status, path=path)
     if status == 422:

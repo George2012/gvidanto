@@ -21,6 +21,8 @@ CHECK_RUN_GOOD = ("success", "neutral", "skipped")
 STATUS_STATES = ("error", "failure", "pending", "success")
 #: Values of ``Review.state``.
 REVIEW_STATES = ("APPROVED", "CHANGES_REQUESTED", "COMMENTED", "DISMISSED", "PENDING")
+#: The ways GitHub merges a pull request, as its REST API names them.
+MERGE_METHODS = ("merge", "squash", "rebase")
 
 
 @dataclass(frozen=True)
@@ -63,6 +65,16 @@ class RepoFacts:
     archived: bool = False
     #: The rights GitHub reports for the caller. A reported right is not a proven one.
     permissions: dict[str, bool] = field(default_factory=dict)
+    #: The merge methods the repository allows. GitHub reports them only to some callers:
+    #: a method that was not reported is not allowed.
+    allow_merge_commit: bool = False
+    allow_squash_merge: bool = False
+    allow_rebase_merge: bool = False
+
+    def allowed_merge_methods(self) -> tuple[str, ...]:
+        """The methods of :data:`MERGE_METHODS` the repository allows, in that order."""
+        allowed = {"merge": self.allow_merge_commit, "squash": self.allow_squash_merge, "rebase": self.allow_rebase_merge}
+        return tuple(method for method in MERGE_METHODS if allowed[method])
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -207,6 +219,19 @@ class Automation:
         return asdict(self)
 
 
+@dataclass(frozen=True)
+class MergeResult:
+    """GitHub's answer to a merge: the commit the target branch now has."""
+
+    #: The merge commit, the squashed commit or the last rebased commit.
+    sha: str
+    merged: bool
+    message: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
 @runtime_checkable
 class GitHub(Protocol):
     """The operations of one repository that the phase cycle uses.
@@ -270,6 +295,15 @@ class GitHub(Protocol):
 
     def create_comment(self, number: int, body: str) -> Comment:
         """Add one comment to the conversation."""
+        ...
+
+    def merge_pull(self, number: int, *, sha: str, method: str) -> MergeResult:
+        """Merge the pull request, but only while its head is exactly ``sha``.
+
+        ``method`` is one of :data:`MERGE_METHODS`. GitHub refuses with 405
+        when the pull request cannot be merged and with 409 when its head is
+        no longer ``sha``; neither is ever retried blindly by the caller.
+        """
         ...
 
     # -- results of a commit -------------------------------------------------

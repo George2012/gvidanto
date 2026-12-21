@@ -254,7 +254,9 @@ class WriteTest(unittest.TestCase):
         server = Server()
         github = server.github
         refused = [
-            ("PUT", ("pulls", "7", "merge")),
+            ("PUT", ("pulls", "7", "update-branch")),
+            ("PUT", ("pulls", "7", "merge", "x")),
+            ("POST", ("pulls", "7", "merge")),
             ("DELETE", ("pulls", "7")),
             ("DELETE", ("git", "refs", "heads", "main")),
             ("PATCH", ("git", "refs", "heads", "main")),
@@ -267,6 +269,55 @@ class WriteTest(unittest.TestCase):
         for method, parts in refused:
             with self.subTest(method=method, parts=parts), self.assertRaises(errors.UsageError):
                 github._write(method, parts, {})
+        self.assertEqual(server.requests(), [])
+
+
+class MergeTest(unittest.TestCase):
+    """P3-AC1: the one merge write, with the reviewed head and a named method, on standard input."""
+
+    MERGED = "d" * 40
+
+    def test_a_merge_sends_the_reviewed_head_and_the_method(self) -> None:
+        for method in ("merge", "squash", "rebase"):
+            with self.subTest(method=method):
+                server = Server().add("PUT", "pulls/7/merge", gh_reply(200, {
+                    "sha": self.MERGED, "merged": True, "message": "Pull Request successfully merged"}))
+                result = server.github.merge_pull(7, sha=HEAD_SHA, method=method)
+                self.assertEqual((result.sha, result.merged), (self.MERGED, True))
+                (call,) = server.runner.calls
+                self.assertEqual(json.loads(call.input or ""), {"sha": HEAD_SHA, "merge_method": method})
+                self.assertEqual(server.requests(), [("PUT", f"{BASE}/pulls/7/merge")])
+                self.assertIn("--input", call.argv)
+
+    def test_github_s_refusals_keep_their_meaning(self) -> None:
+        cases = [
+            (405, {"message": "Pull Request is not mergeable"}, errors.NotMergeable),
+            (409, {"message": "Head branch was modified. Review and try the merge again."}, errors.Conflict),
+            (403, {"message": "Resource not accessible by integration"}, errors.Forbidden),
+            (422, {"message": "Validation Failed", "errors": []}, errors.Unprocessable),
+            (502, {"message": "Server Error"}, errors.ServerError),
+        ]
+        for status, body, kind in cases:
+            with self.subTest(status=status):
+                server = Server().add("PUT", "pulls/7/merge", gh_reply(status, body))
+                with self.assertRaises(kind) as caught:
+                    server.github.merge_pull(7, sha=HEAD_SHA, method="squash")
+                self.assertEqual(caught.exception.status, status)
+                self.assertEqual(len(server.runner.calls), 1)
+
+    def test_an_answer_that_is_not_a_merge_is_never_read_as_one(self) -> None:
+        for reply in ({"merged": True}, {"sha": "abc", "merged": True}, {"sha": self.MERGED}, ["merged"]):
+            with self.subTest(reply=reply):
+                server = Server().add("PUT", "pulls/7/merge", gh_reply(200, reply))
+                with self.assertRaises(errors.MalformedResponse):
+                    server.github.merge_pull(7, sha=HEAD_SHA, method="merge")
+
+    def test_what_cannot_be_merged_sends_nothing(self) -> None:
+        server = Server()
+        for number, sha, method in ((0, HEAD_SHA, "merge"), (7, "main", "merge"), (7, HEAD_SHA[:12], "merge"),
+                                    (7, HEAD_SHA, "fast-forward"), (7, HEAD_SHA, None), (True, HEAD_SHA, "merge")):
+            with self.subTest(number=number, sha=str(sha)[:6], method=method), self.assertRaises(errors.UsageError):
+                server.github.merge_pull(number, sha=sha, method=method)  # type: ignore[arg-type]
         self.assertEqual(server.requests(), [])
 
 
@@ -480,6 +531,20 @@ class FactsTest(unittest.TestCase):
                          ("octo/demo", "main", True, {"push": True, "admin": False}))
         self.assertEqual(server.github.branch_sha("main"), BASE_SHA)
         self.assertIsNone(server.github.branch_sha("gone"))
+
+    def test_the_merge_methods_are_allowed_only_when_github_says_so(self) -> None:
+        server = Server()
+        server.add("GET", "", gh_reply(200, {"full_name": "octo/demo", "default_branch": "main", "private": False,
+                                             "allow_merge_commit": False, "allow_squash_merge": True,
+                                             "allow_rebase_merge": "yes"}))
+        facts = server.github.repo_facts()
+        self.assertEqual((facts.allow_merge_commit, facts.allow_squash_merge, facts.allow_rebase_merge),
+                         (False, True, False))
+        self.assertEqual(facts.allowed_merge_methods(), ("squash",))
+        # A caller without the right to change the settings is told nothing: nothing is allowed.
+        server = Server().add("GET", "", gh_reply(200, {"full_name": "octo/demo", "default_branch": "main",
+                                                        "private": True}))
+        self.assertEqual(server.github.repo_facts().allowed_merge_methods(), ())
 
     def test_a_repository_without_visibility_is_refused(self) -> None:
         server = Server().add("GET", "", gh_reply(200, {"full_name": "octo/demo", "default_branch": "main"}))

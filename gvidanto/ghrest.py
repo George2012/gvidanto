@@ -16,6 +16,7 @@ from typing import Any, Mapping
 from gvidanto.errors import Conflict, Forbidden, GitHubError, MalformedResponse, NotFound, Unprocessable, UsageError
 from gvidanto.ghapi import GhTransport, GitHubReader, Listing, RepoRef, Response
 from gvidanto.github import (
+    MERGE_METHODS,
     REVIEW_STATES,
     STATUS_STATES,
     Automation,
@@ -24,6 +25,7 @@ from gvidanto.github import (
     Comment,
     CommitStatus,
     Comparison,
+    MergeResult,
     PullRequest,
     RepoFacts,
     RequiredCheck,
@@ -105,6 +107,7 @@ class RestGitHub:
             ("POST", "pulls"),
             ("PATCH", "pulls", "#"),
             ("POST", "issues", "#", "comments"),
+            ("PUT", "pulls", "#", "merge"),
         ):
             raise UsageError(f"this version does not send {method} {'/'.join(parts)}")
         return self._transport.request(method, self.repo.api(*parts), body=dict(body))
@@ -180,6 +183,10 @@ class RestGitHub:
                 key: value for key, value in (permissions if isinstance(permissions, dict) else {}).items()
                 if isinstance(key, str) and isinstance(value, bool)
             },
+            # GitHub reports the merge methods only to callers who may change the settings.
+            allow_merge_commit=data.get("allow_merge_commit") is True,
+            allow_squash_merge=data.get("allow_squash_merge") is True,
+            allow_rebase_merge=data.get("allow_rebase_merge") is True,
         )
 
     def branch_sha(self, branch: str) -> str | None:
@@ -451,6 +458,21 @@ class RestGitHub:
             raise UsageError(f"a comment is text of 1 to {MAX_BODY} characters")
         done = self._write("POST", ("issues", str(number), "comments"), {"body": body})
         return self._comment(done.data, self.repo.api("issues", str(number), "comments"))
+
+    def merge_pull(self, number: int, *, sha: str, method: str) -> MergeResult:
+        """``PUT pulls/<n>/merge`` with the reviewed head; GitHub refuses when the head moved."""
+        number = _number(number)
+        sha = _sha(sha)
+        if method not in MERGE_METHODS:
+            raise UsageError(f"not a merge method: {method!r}; expected one of {', '.join(MERGE_METHODS)}")
+        path = self.repo.api("pulls", str(number), "merge")
+        done = self._write("PUT", ("pulls", str(number), "merge"), {"sha": sha, "merge_method": method})
+        data = done.data
+        _require(isinstance(data, dict), "a merge answer is not an object", path)
+        merged, made = data.get("merged"), _text(data.get("sha"))
+        _require(isinstance(merged, bool), "a merge answer without merged", path)
+        _require(not merged or (made is not None and bool(_SHA.match(made))), "a merge without a commit", path)
+        return MergeResult(sha=made or "", merged=bool(merged), message=_text(data.get("message")) or "")
 
     # -- results of a commit ------------------------------------------------------
 

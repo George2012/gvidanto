@@ -207,6 +207,12 @@ class Conflict(GitHubError):
     code = "GITHUB_CONFLICT"
 
 
+class NotMergeable(GitHubError):
+    """HTTP 405 on a merge: GitHub does not merge the pull request as it is now."""
+
+    code = "GITHUB_NOT_MERGEABLE"
+
+
 class Unprocessable(GitHubError):
     """HTTP 422."""
 
