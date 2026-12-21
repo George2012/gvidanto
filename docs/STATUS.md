@@ -11,8 +11,8 @@ commit.
 | Phase | State | Content |
 | --- | --- | --- |
 | P0 Environment check | Merged | Documents, manifest, action schema, read-only REST adapter, `doctor` |
-| P1 Working minimum | In review | Engine, three roles, both input modes, survey and planning, one phase with verification and review, generated documents, pause and resume, offline demo |
-| P2 GitHub and storage | Not started | |
+| P1 Working minimum | Merged | Engine, three roles, both input modes, survey and planning, one phase with verification and review, generated documents, pause and resume, offline demo |
+| P2 GitHub and storage | In review | GitHub interface with REST and simulator implementations, merge gate, CI waiting, rights with scope and expiry, journal of external writes, lease, store on a service branch, `observe` |
 | P3 Full cycle | Not started | |
 | P4 Cloud and local release | Not started | |
 
@@ -48,18 +48,35 @@ commit.
 | P1-AC12 | Done | `tests/test_engine.py` (`LanguageAndSeparationTest`, including a change of language recorded on `resume`), `tests/test_cli.py` (`RunCommandTest`) |
 | P1-AC13 | Done | `tests/test_engine.py` (`RejectionTest`, `RecoveryTest`, `PauseTest`: a paused run takes one result; `ExecutionTest`: a moved pull request stops the run and `resume` checks again), `tests/test_cli.py` (`RunCommandTest`), `tests/test_store.py` |
 
+## P2 criteria
+
+| ID | State | Evidence |
+| --- | --- | --- |
+| P2-AC1 | Done | `gvidanto/github.py` (the interface), `gvidanto/ghrest.py`, `gvidanto/sim.py`; `tests/test_ghrest.py` (`InterfaceTest`: both implementations offer the same methods; `WriteTest`), `tests/test_sim.py`; `tests/test_engine.py` (`RestPathTest`: a run against GitHub writes only through the interface) |
+| P2-AC2 | Done | `gvidanto/branchstore.py`; `tests/test_branchstore.py` (`ChangeSetTest`, `TwoCheckoutsTest`: a writer that was not first gets a conflict and reads again; `RefusalsTest`: a rewritten or deleted branch), `tests/test_engine.py` (`BranchStoreTest`) |
+| P2-AC3 | Done | `gvidanto/lease.py`; `tests/test_journal.py` (`LeaseTest`), `tests/test_branchstore.py` (two managers started at once: exactly one proceeds), `tests/test_engine.py` (`LeaseTest`), `tests/test_cli.py` (`--session`) |
+| P2-AC4 | Done | `gvidanto/journal.py`; `tests/test_journal.py`, `tests/test_engine.py` (`RecoveryTest`: a crash after the pull request was created and before the save; the restart finds it) |
+| P2-AC5 | Done | `tests/test_engine.py` (`ExecutionTest`: `reviews/<phase>/<head>/<round>.json`, the events of the run), `tests/test_store.py`; a credential in a report is refused (D-039) |
+| P2-AC6 | Done | `gvidanto/ciwait.py`; `tests/test_ciwait.py` (`ClassifyTest`, `WaitTest`: growing interval, bound, `Retry-After`) |
+| P2-AC7 | Done | `gvidanto/gate.py`; `tests/test_gate.py` (`DecideTest`, `FakeTextTest`, `ObserveTest`), `tests/test_engine.py` (`GateTest`: a permitted project without remote CI passes, a new commit after the pass is refused) |
+| P2-AC8 | Done | `gvidanto/grants.py`; `tests/test_gate.py` (`PermitTest`, `FakeTextTest`), `tests/test_engine.py` (`GateTest`: an "APPROVED" comment and review grant nothing), `tests/test_survey.py` (an expiry only for a granted right) |
+| P2-AC9 | Done | `tests/test_gate.py` (mandatory approval, deployment, paid CI, expired right), `tests/test_engine.py` (`GateTest`, `LeaseTest`: an archived run with an appointed reviewer does not delay a new one) |
+| P2-AC10 | Done | `observe` against this repository; see "Live reads of this repository" in `docs/CAPABILITIES.md` |
+
 ## Known gaps
 
 - Python 3.11 itself, macOS, Linux and a cloud session were not available;
   the corresponding rows in `docs/CAPABILITIES.md` are `NOT_RUN`.
-- The module cannot write to GitHub yet. That is intended until P2. Pull
-  requests exist in a simulator, and only in a run started with `--simulate`;
-  a run without it stops once its plan is shown, before the first phase
-  starts. From the command line a
-  simulated run pushes nowhere; only the demo and the tests push, to a remote
-  that is a directory on the same machine.
-- Every run ends at the merge gate with a question to the owner. Merge,
-  post-merge check and the next phase arrive with P3.
+- A run against GitHub pushes its phase branch and opens its pull request
+  through the REST implementation. The end-to-end path of a whole run was
+  exercised with the simulator behind the same interface; the live writes of
+  this development are listed in `docs/CAPABILITIES.md`.
+- Every run ends at the merge gate. An allowed merge stops with a question to
+  the owner; merging, the post-merge check and the next phase arrive with P3.
+- Branch rules that cannot be read (for example classic protection without
+  administrator rights) make the gate refuse; it never assumes there are none.
+- The store on a service branch is offered only where no workflow is active
+  in the repository, because a push to any branch could start one.
 - The checks of a project, and the hooks that run on the module's commit and
   push, run without the session's credentials, but not in a sandbox: they can
   read whatever the user can read.
@@ -104,5 +121,5 @@ commit.
 
 ## Next step
 
-P2 GitHub and storage, started from the default branch after the P1 pull
-request is merged and verified.
+P3 Full cycle, started from the default branch after the P2 pull request is
+merged and verified.

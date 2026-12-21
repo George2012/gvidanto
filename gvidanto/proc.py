@@ -60,6 +60,20 @@ class Completed:
         return self.returncode == 0
 
 
+@dataclass(frozen=True)
+class CompletedBytes:
+    """Result of one external call whose standard output is kept byte for byte."""
+
+    argv: tuple[str, ...]
+    returncode: int
+    stdout: bytes
+    stderr: str
+
+    @property
+    def ok(self) -> bool:
+        return self.returncode == 0
+
+
 class Runner(Protocol):
     """Signature shared by :func:`run` and its test doubles."""
 
@@ -305,6 +319,38 @@ def run(
     whole process tree is stopped. A non-zero exit code is returned, not
     raised: the caller decides what it means.
     """
+    code, stdout, stderr = _run(argv, cwd, env, timeout, input, text=True)
+    return Completed(tuple(str(part) for part in argv), code, stdout or "", stderr or "")
+
+
+def run_bytes(
+    argv: Sequence[str],
+    *,
+    cwd: str | None = None,
+    env: Mapping[str, str] | None = None,
+    timeout: float | None = DEFAULT_TIMEOUT,
+    input: bytes | None = None,
+) -> CompletedBytes:
+    """The same as :func:`run`, with input and output as bytes.
+
+    Text mode rewrites line ends on the way in and out, which would change
+    the content of a file that passes through. Error output is still text.
+    """
+    code, stdout, stderr = _run(argv, cwd, env, timeout, input, text=False)
+    return CompletedBytes(
+        tuple(str(part) for part in argv), code, stdout or b"", (stderr or b"").decode("utf-8", errors="replace")
+    )
+
+
+def _run(
+    argv: Sequence[str],
+    cwd: str | None,
+    env: Mapping[str, str] | None,
+    timeout: float | None,
+    input: Any,
+    *,
+    text: bool,
+) -> tuple[int, Any, Any]:
     args = [str(part) for part in argv]
     if not args:
         raise ToolMissing("empty command")
@@ -318,7 +364,7 @@ def run(
         # special characters in an argument as syntax.
         raise ToolMissing(f"refusing to pass these arguments to a batch file: {args[0]}")
     args[0] = resolved
-    options: dict[str, Any] = {}
+    options: dict[str, Any] = {"text": True, "encoding": "utf-8", "errors": "replace"} if text else {}
     if os.name == "nt":
         options["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
     else:
@@ -331,9 +377,6 @@ def run(
             stdin=subprocess.PIPE if input is not None else subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
             shell=False,
             **options,
         )
@@ -352,4 +395,4 @@ def run(
         except (subprocess.TimeoutExpired, OSError, ValueError):
             pass  # a survivor still holds the pipes; the readers are daemon threads
         raise ToolTimeout(f"{argv[0]} did not finish within {timeout} seconds") from exc
-    return Completed(tuple(str(part) for part in argv), child.returncode, stdout or "", stderr or "")
+    return child.returncode, stdout, stderr

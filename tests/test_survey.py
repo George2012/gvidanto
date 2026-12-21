@@ -627,6 +627,36 @@ class ApplyAnswersTest(unittest.TestCase):
         self.assertEqual(made["grants"][0]["decision"], "refused")
         state.validate_state(made)
 
+    def test_a_granted_right_can_be_given_until_a_time(self) -> None:
+        made = asked_state(kinds=("push",), checks=())
+        until = "2030-01-02T00:00:00Z"
+        survey.apply_answers(
+            made, {"answers": [{"id": "G-push", "choice": "grant", "quote": "Push until tomorrow.", "expires_at": until}]},
+            now=LATER,
+        )
+        self.assertEqual(made["grants"][0]["expires_at"], until)
+        self.assertIs(state.is_granted(made, "push", now=LATER), True)
+        self.assertIs(state.is_granted(made, "push", now="2030-01-02T00:00:01Z"), False)
+        state.validate_state(made)
+
+    def test_an_expiry_is_refused_unless_it_ends_a_future_grant(self) -> None:
+        made = asked_state(kinds=("push", "deploy"))
+        cases = [
+            ({"id": "G-push", "choice": "grant", "quote": "Yes.", "expires_at": "tomorrow"}, "expected a time"),
+            ({"id": "G-push", "choice": "grant", "quote": "Yes.", "expires_at": LATER}, "already passed"),
+            ({"id": "G-deploy", "choice": "refuse", "quote": "No.", "expires_at": "2031-01-01T00:00:00Z"},
+             "only a granted right"),
+            ({"id": "Q2", "text": "A message.", "quote": "A message.", "expires_at": "2031-01-01T00:00:00Z"},
+             "only a granted right"),
+        ]
+        for answer, words in cases:
+            with self.subTest(answer=answer):
+                before = copy.deepcopy(made)
+                with self.assertRaises(ValidationError) as caught:
+                    survey.apply_answers(made, {"answers": [answer]}, now=LATER)
+                self.assertIn(words, " ".join(caught.exception.problems))
+                self.assertEqual(made, before)
+
     def test_granted_checks_are_the_commands_that_were_shown(self) -> None:
         made = asked_state(kinds=("run_checks",), checks=(CHECK, QUOTED))
         grants = survey.apply_answers(

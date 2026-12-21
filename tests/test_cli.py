@@ -393,6 +393,30 @@ class RunCommandTest(unittest.TestCase):
         origin = self.tmp / "box" / "origin.git"
         self.assertEqual(real_git(self.tmp, f"--git-dir={origin}", "branch", "--list", "gvidanto/*").strip(), "")
 
+    def test_the_session_that_started_a_run_holds_it(self) -> None:
+        first = self.start("--session", "session-one")
+        self.assertIn("--session session-one", " ".join(first["guide"]))
+        error = self.refused("LEASE_HELD", "step", "--session", "session-two")
+        self.assertIn("session-one", error["message"])
+        self.assertEqual(self.call("step", "--session", "session-one")["action"], first["action"])
+        # The owner may ask for a pause from any session; it is stored and the status is shown.
+        paused = self.call("pause", "--session", "session-two")
+        self.assertEqual((paused["action"]["action"], paused["state"]["wait"]), ("NONE", "PAUSED"))
+        code, out, err = self.run_cli("step", "--repo", str(self.project), "--session", "not valid", "--json")
+        self.assertEqual(code, cli.EXIT_USAGE, out + err)
+
+    def test_a_run_on_a_service_branch_needs_a_repository(self) -> None:
+        error = self.refused("PROJECT", "start", "--text", REQUEST, "--simulate", "--store", "branch")
+        self.assertIn("without store=branch", error["message"])
+        self.assertFalse((self.project / ".gvidanto" / "branch-store.json").exists())
+
+    def test_observe_reads_only_a_repository_on_github(self) -> None:
+        code, out, err = self.run_cli("observe", "--repo", str(self.project), "--pr", "1", "--json")
+        self.assertEqual(code, cli.EXIT_BLOCKED, out + err)
+        self.assertIn("PROJECT", err)
+        code, out, err = self.run_cli("observe", "--repo", str(self.project), "--pr", "x")
+        self.assertEqual(code, cli.EXIT_USAGE)
+
     def test_start_reads_the_request_from_a_file_of_the_project(self) -> None:
         request = {
             "text": REQUEST,
@@ -635,7 +659,7 @@ class RunCommandTest(unittest.TestCase):
                      "demo", "archive"):
             self.assertIn(name, text)
         self.assertEqual(sorted(cli._COMMANDS), sorted(
-            ["actions", "archive", "demo", "doctor", "order", "pause", "resume", "start", "status", "step", "submit", "version"]
+            ["actions", "archive", "demo", "doctor", "observe", "order", "pause", "resume", "start", "status", "step", "submit", "version"]
         ))
 
     def test_the_launcher_answers_in_utf8_from_another_directory(self) -> None:

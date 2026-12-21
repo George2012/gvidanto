@@ -20,20 +20,25 @@ check. You do not relay messages between agents.
   and reports each capability as `PASS`, `FAIL`, `NOT_RUN` or `UNSUPPORTED`.
   A right that was not exercised is reported as unverified, never as granted.
 - `/gvidanto:start`, `/gvidanto:resume`, `/gvidanto:status`, `/gvidanto:pause`
-  — one phase, from a request to a reviewed pull request. The Manager asks
-  everything it can foresee in one round, keeps a plan with verifiable
-  criteria, has the phase implemented in a separate work tree, runs the agreed
-  checks on the exact commit in a clean checkout, and gets an independent
-  review for every new commit. Fixes go into the same pull request. A run can
-  be paused, and a new session continues it from the stored state.
+  — one phase, from a request to a reviewed pull request on GitHub. The
+  Manager asks everything it can foresee in one round, keeps a plan with
+  verifiable criteria, has the phase implemented in a separate work tree,
+  runs the agreed checks on the exact commit in a clean checkout, pushes the
+  verified commit, opens the pull request, and gets an independent review for
+  every new commit. Fixes go into the same pull request. The merge gate then
+  reads every fact again (the head, the base, conflicts, rules, remote checks
+  and statuses, approvals, the owner's rights) and decides. A run can be
+  paused, and a new session continues it from the stored state; one session
+  holds a run at a time.
+- `gvidanto observe --repo <project> --pr <n>` — a read-only look at one pull
+  request, as the merge gate sees it.
 - `gvidanto demo` — the same cycle offline, with scripted stand-ins for the
   roles, in a sandbox that is built for the purpose.
 
-What this version does **not** do yet: it writes nothing to GitHub. Pull
-requests exist only in a simulator (`--simulate`), a run without it stops
-once its plan is shown, before the first phase starts, and every run ends at
-the merge gate. The
-GitHub adapter arrives with phase P2, the merge with P3.
+What this version does **not** do yet: it does not merge. Every run ends at
+the merge gate, also when the gate allows the merge; the merge, the
+post-merge check and the next phase arrive with phase P3. `--simulate` keeps
+pull requests in a simulator file, so that nothing leaves the machine.
 
 ## Requirements
 

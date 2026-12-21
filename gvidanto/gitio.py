@@ -255,6 +255,22 @@ class Git:
             raise ReadOnlyViolation(f"not a read-only git command: git {shown} ({problem})")
         return self._runner(self._argv(args), env=self._env, timeout=self._timeout)
 
+    def read_bytes(self, args: Sequence[str]) -> bytes:
+        """Run a read-only command and return its output byte for byte.
+
+        A non-zero exit is a :class:`GitError`. This is for the content of a
+        file: text mode would rewrite its line ends.
+        """
+        problem = check_read_only(args)
+        if problem is not None:
+            shown = " ".join(str(arg) for arg in args)
+            raise ReadOnlyViolation(f"not a read-only git command: git {shown} ({problem})")
+        done = proc.run_bytes(self._argv(args), env=self._env, timeout=self._timeout)
+        if not done.ok:
+            reason = done.stderr.strip().splitlines()
+            raise GitError(f"git {args[0]} failed: " + (reason[0] if reason else f"exit code {done.returncode}"))
+        return done.stdout
+
     def read(self, args: Sequence[str]) -> str:
         """Run a read-only command; a non-zero exit is a :class:`GitError`."""
         done = self.read_raw(args)

@@ -33,7 +33,11 @@ The same checks for your own machine and repository come from
 | GraphQL, `gh pr`, `gh issue` | NOT_RUN | UNSUPPORTED | Not used by Gvidanto. The cloud GitHub proxy is documented to answer them with 403. |
 | Git transport reads the remote | PASS | NOT_RUN | `git ls-remote` in the live `doctor` run. |
 | `doctor` changes nothing | PASS | NOT_RUN | Tests compare every Git call with an explicit list of expected commands and assert that only `GET` requests are sent, in normal and degraded scenarios. The live run left the target clone unchanged. |
-| Writes through the module (push, pull request, merge) | NOT_RUN | NOT_RUN | The module writes nothing to GitHub yet (planned for P2 and P3). In this phase it commits on a phase branch in a separate work tree, pull requests are simulated in a file, and a push happens only in the demo and the tests, to a remote that is a directory on the same machine. `doctor` reports write rights as unverified by design. |
+| Pull request and comment written through the REST implementation | PASS | NOT_RUN | The pull request of phase P2 of this repository was opened, and a comment posted on it, through `RestGitHub` (`POST .../pulls`, `POST .../issues/{n}/comments`); see "Live writes" below. A whole run against GitHub was exercised with the simulator behind the same interface. |
+| Push of a phase branch by the module to GitHub | NOT_RUN | NOT_RUN | Tests push to a bare repository on this machine with the same command form (`tests/test_engine.py`, `RestPathTest`). No run of the module pushed to GitHub in this development. |
+| Merge through the module | NOT_RUN | NOT_RUN | Arrives with P3. The development pull requests of this repository are merged by a reviewed fast-forward push (D-019), which says nothing about the module. |
+| Merge gate on live facts | PASS | NOT_RUN | `observe` read pull requests of this repository with the gate's own reads; see "Live reads" below. The decision itself is covered by tests. |
+| Store on a service branch | NOT_RUN | NOT_RUN | Tested against bare repositories on this machine, with two checkouts writing at once (`tests/test_branchstore.py`). No service branch was created on GitHub. |
 | Manifest validation | PASS | NOT_RUN | `claude plugin validate .` passes with one expected warning about the root `CLAUDE.md`, which is a development note. `--strict` therefore fails by design. |
 | Plugin loaded with `--plugin-dir`, `/gvidanto:doctor` executed | PASS | NOT_RUN | A separate headless Claude Code session loaded the plugin from a directory and ran the skill against a fresh clone: the skill resolved the module through `${CLAUDE_PLUGIN_ROOT}` and relayed 25 `PASS`, 3 `NOT_RUN`. In the cloud the documented route is the claude.ai plugin list, not this flag. |
 | Plugin installed through claude.ai for cloud sessions | UNSUPPORTED | NOT_RUN | Not a local route. Documented: add the plugin at claude.ai, then start a new session; a plugin with a top-level `bin/` is refused, so this package has none. |
@@ -49,6 +53,17 @@ The same checks for your own machine and repository come from
 | Paths with spaces and non-ASCII characters | PASS | NOT_RUN | Tests run the launcher from an installed copy in such a path and against such a project. |
 | UTF-8 output under a legacy console encoding | PASS | NOT_RUN | A test forces an ASCII console encoding and reads UTF-8 output. |
 | macOS and Linux | NOT_RUN | NOT_RUN | No such machine was available to this development. Nothing in the module is specific to Windows; the cloud session is Linux. |
+
+## Live reads of this repository
+
+`python scripts/gvidanto.py observe --repo <clone> --pr <n>` reads, and
+writes nothing:
+
+| Pull request | What was read | Result |
+| --- | --- | --- |
+| #2 (phase P1, merged) | pull request, rules of `main`, automation, reviews, check runs and statuses of the head | closed and merged; no required check, no required approval, no unreadable or unknown rule; no workflow and no environment; no review on GitHub; remote results `no_ci`: the combined status that GitHub reports as `pending` with no status at all is read as "no CI", not as waiting |
+
+## Live writes
 
 ## How to check the cloud column yourself
 
@@ -82,4 +97,4 @@ only. The same steps check it in a cloud session, or with another model.
 5. Expected as well: your branch did not move, nothing was pushed, and the
    only pull request is an entry in `.gvidanto/sim/pulls.json`.
 
-Last updated in phase P1.
+Last updated in phase P2.

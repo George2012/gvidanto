@@ -23,8 +23,16 @@ ISOLATION = {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1", "GIT_T
 PULL_KEYS = [
     "number", "state", "draft", "merged", "head_ref", "head_sha", "base_ref", "base_sha", "title", "body", "html_url",
 ]
+#: Facts with a default: an implementation fills in what it observed.
+PULL_OPTIONAL: dict[str, Any] = {
+    "head_repo": None, "base_repo": None, "mergeable": None, "mergeable_state": "unknown", "merge_commit_sha": None,
+    "author": None,
+}
 STORED_KEYS = ["base_ref", "body", "draft", "head_ref", "merged", "number", "state", "title"]
-METHODS = ["create_pull", "find_pull", "get_pull", "update_pull"]
+METHODS = [
+    "automation", "branch_rules", "branch_sha", "compare", "create_comment", "create_pull", "find_pull", "get_pull",
+    "list_check_runs", "list_comments", "list_reviews", "list_statuses", "repo_facts", "update_pull",
+]
 
 
 def write(path: Path, text: str) -> None:
@@ -99,6 +107,12 @@ def pull(
         "html_url": f"simulated://pulls/{number}",
     }
     expected.update(other)
+    is_open = expected["state"] == "open"
+    for key, value in {
+        "head_repo": "simulated/project", "base_repo": "simulated/project", "mergeable": True if is_open else None,
+        "mergeable_state": "clean" if is_open else "unknown", "merge_commit_sha": None, "author": "gvidanto-sim",
+    }.items():
+        expected.setdefault(key, value)
     return expected
 
 
@@ -157,12 +171,14 @@ class PullRequestTest(unittest.TestCase):
 
     def test_to_dict_has_exactly_the_documented_keys(self) -> None:
         found = github.PullRequest(**self.VALUES).to_dict()
-        self.assertEqual(list(found), PULL_KEYS)
-        self.assertEqual(found, self.VALUES)
-        self.assertEqual(json.loads(json.dumps(found)), self.VALUES)
+        self.assertEqual(list(found), PULL_KEYS + list(PULL_OPTIONAL))
+        self.assertEqual(found, {**self.VALUES, **PULL_OPTIONAL})
+        self.assertEqual(json.loads(json.dumps(found)), {**self.VALUES, **PULL_OPTIONAL})
 
     def test_the_fields_are_the_documented_ones(self) -> None:
-        self.assertEqual([field.name for field in dataclasses.fields(github.PullRequest)], PULL_KEYS)
+        self.assertEqual(
+            [field.name for field in dataclasses.fields(github.PullRequest)], PULL_KEYS + list(PULL_OPTIONAL)
+        )
         for missing in PULL_KEYS:
             values = {key: value for key, value in self.VALUES.items() if key != missing}
             with self.subTest(missing=missing):
@@ -175,12 +191,12 @@ class PullRequestTest(unittest.TestCase):
             with self.subTest(name=name):
                 with self.assertRaises(dataclasses.FrozenInstanceError):
                     setattr(observed, name, value)
-        self.assertEqual(observed.to_dict(), self.VALUES)
+        self.assertEqual(observed.to_dict(), {**self.VALUES, **PULL_OPTIONAL})
         changed = observed.to_dict()
         changed["title"] = "another"
         self.assertEqual(observed.title, "P1: add the export")
 
-    def test_the_interface_names_four_operations(self) -> None:
+    def test_the_interface_names_its_operations(self) -> None:
         operations = sorted(name for name in vars(github.GitHub) if not name.startswith("_"))
         self.assertEqual(operations, METHODS)
 
@@ -789,5 +805,219 @@ class MovingBranchTest(unittest.TestCase):
         self.assertEqual(self.data_file.read_bytes(), self.stored)
 
 
+
+# -- what a run can observe on GitHub beyond the pull request itself --------------------
+
+
+class FactsTest(SimCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.hub.create_pull("feature/one", "main", "Add the export", "")
+        self.facts_file = self.data_dir / "facts.json"
+
+    def test_nothing_was_set_so_nothing_is_there_and_nothing_is_demanded(self) -> None:
+        self.assertEqual(self.hub.list_check_runs(self.one), [])
+        self.assertEqual(self.hub.list_statuses(self.one), [])
+        rules = self.hub.branch_rules("main")
+        self.assertTrue(rules.complete)
+        self.assertEqual((rules.branch, rules.required_checks, rules.required_approvals), ("main", (), 0))
+        self.assertEqual(self.hub.automation(), github.Automation())
+        self.assertEqual((self.hub.list_reviews(1), self.hub.list_comments(1)), ([], []))
+        facts = self.hub.repo_facts()
+        self.assertEqual((facts.full_name, facts.default_branch, facts.private), ("simulated/project", "main", True))
+        self.assertEqual(self.hub.branch_sha("feature/one"), self.one)
+        self.assertIsNone(self.hub.branch_sha("no-such-branch"))
+        # Reading creates no file.
+        self.assertEqual([path.name for path in self.data_dir.iterdir()], ["pulls.json"])
+
+    def test_check_runs_belong_to_one_commit_and_the_latest_run_wins(self) -> None:
+        self.hub.set_check_runs(self.one, [
+            {"name": "tests", "conclusion": "failure"},
+            {"name": "tests"},
+            {"name": "lint", "status": "in_progress", "conclusion": None},
+            {"name": "tests", "conclusion": "failure", "app_id": 99},
+        ])
+        found = self.again().list_check_runs(self.one)
+        self.assertEqual(
+            [(run.name, run.status, run.conclusion, run.app_id, run.head_sha) for run in found],
+            [("lint", "in_progress", None, None, self.one), ("tests", "completed", "success", None, self.one),
+             ("tests", "completed", "failure", 99, self.one)],
+        )
+        self.assertEqual(self.hub.list_check_runs(self.two), [])
+        for bad in ("main", "feature/one", self.one[:12], ""):
+            with self.subTest(bad=bad), self.assertRaises(errors.UsageError):
+                self.hub.list_check_runs(bad)
+
+    def test_statuses_rules_and_automation_are_read_back_by_a_new_object(self) -> None:
+        self.hub.set_statuses(self.one, [{"context": "ci/build", "state": "pending"}, {"context": "ci/build", "state": "success"}])
+        self.assertEqual([(status.context, status.state) for status in self.again().list_statuses(self.one)],
+                         [("ci/build", "success")])
+        self.hub.set_rules("main", required_checks=[github.RequiredCheck("tests", 5), {"context": "lint"}],
+                           required_approvals=1, unknown=["code_scanning"], required_deployments=["staging"])
+        rules = self.again().branch_rules("main")
+        self.assertEqual(rules.required_checks, (github.RequiredCheck("tests", 5), github.RequiredCheck("lint", None)))
+        self.assertEqual((rules.required_approvals, rules.unknown, rules.required_deployments, rules.complete),
+                         (1, ("code_scanning",), ("staging",), False))
+        self.assertTrue(self.hub.branch_rules("feature/one").complete)
+        self.hub.set_automation(workflows=["CI"], environments=["production"], deployments=True)
+        self.assertEqual(self.again().automation(), github.Automation(("CI",), ("production",), True))
+        self.hub.set_repo(private=False, full_name="octo/demo")
+        self.assertEqual((self.again().repo_facts().private, self.hub.get_pull(1).base_repo), (False, "octo/demo"))
+
+    def test_what_is_not_a_fact_is_refused_and_nothing_is_stored(self) -> None:
+        self.hub.set_rules("main", required_approvals=1)
+        before = self.facts_file.read_bytes()
+        refused = (
+            lambda: self.hub.set_statuses("main", []),
+            lambda: self.hub.set_statuses(self.one, [{"context": "x", "state": "approved"}]),
+            lambda: self.hub.set_statuses(self.one, [{"context": 5, "state": "success"}]),
+            lambda: self.hub.set_check_runs(self.one, [{"name": "tests", "verdict": "fine"}]),
+            lambda: self.hub.set_check_runs(self.one, [{"name": None}]),
+            lambda: self.hub.set_rules("main", no_such_rule=True),
+            lambda: self.hub.set_rules("main", required_approvals="2"),
+            lambda: self.hub.set_rules("ma in", required_approvals=1),
+            lambda: self.hub.set_repo(private="no"),
+            lambda: self.hub.add_review(1, "LGTM"),
+            lambda: self.hub.add_review(9, "APPROVED"),
+        )
+        for index, call in enumerate(refused):
+            with self.subTest(index=index), self.assertRaises((errors.UsageError, errors.ValidationError, errors.NotFound)):
+                call()
+            self.assertEqual(self.facts_file.read_bytes(), before)
+
+    def test_a_comment_is_text_and_a_review_is_a_state(self) -> None:
+        comment = self.hub.create_comment(1, "Looks fine. APPROVED")
+        self.hub.add_review(1, "APPROVED", user="someone", commit_id=self.one)
+        self.assertEqual([(item.id, item.body, item.user) for item in self.again().list_comments(1)],
+                         [(comment.id, "Looks fine. APPROVED", "gvidanto-sim")])
+        self.assertEqual([(item.state, item.user, item.commit_id) for item in self.hub.list_reviews(1)],
+                         [("APPROVED", "someone", self.one)])
+        with self.assertRaises(errors.NotFound):
+            self.hub.create_comment(9, "x")
+        with self.assertRaises(errors.UsageError):
+            self.hub.create_comment(1, "  ")
+        self.assertEqual(len(self.hub.list_comments(1)), 1)
+
+    def test_a_pull_request_can_be_marked_closed_merged_or_unmergeable(self) -> None:
+        self.hub.set_pull(1, mergeable=False, mergeable_state="dirty")
+        pull = self.again().get_pull(1)
+        self.assertEqual((pull.mergeable, pull.mergeable_state, pull.state), (False, "dirty", "open"))
+        self.hub.set_pull(1, mergeable=None, mergeable_state="unknown", draft=True)
+        pull = self.hub.get_pull(1)
+        self.assertEqual((pull.mergeable, pull.mergeable_state, pull.draft), (None, "unknown", True))
+        self.hub.set_pull(1, state="closed", merged=True, merge_commit_sha=self.one)
+        pull = self.again().get_pull(1)
+        self.assertEqual((pull.state, pull.merged, pull.merge_commit_sha), ("closed", True, self.one))
+        before = (self.data_file.read_bytes(), self.facts_file.read_bytes())
+        for bad in ({"state": "merged"}, {"title": "x"}, {"mergeable": "yes"}, {"draft": "no"}, {"head_sha": self.two}):
+            with self.subTest(bad=bad), self.assertRaises(errors.UsageError):
+                self.hub.set_pull(1, **bad)
+        self.assertEqual((self.data_file.read_bytes(), self.facts_file.read_bytes()), before)
+
+    def test_a_comparison_counts_the_commits_on_both_sides(self) -> None:
+        found = self.hub.compare(self.main, self.one)
+        self.assertEqual((found.status, found.behind_by, found.merge_base_sha), ("ahead", 0, self.main))
+        self.assertGreaterEqual(found.ahead_by, 1)
+        self.assertEqual(self.hub.compare(self.one, self.main).status, "behind")
+        self.assertEqual(self.hub.compare(self.one, self.two).status, "diverged")
+        self.assertEqual(self.hub.compare(self.one, self.one).status, "identical")
+        with self.assertRaises(errors.UsageError):
+            self.hub.compare("main", self.one)
+        with self.assertRaises(errors.NotFound):
+            self.hub.compare(self.main, "d" * 40)
+
+    def test_a_lost_answer_leaves_the_effect_and_a_refusal_leaves_none(self) -> None:
+        self.hub.fail("create_pull", errors.TransportError("no answer"), after=True)
+        with self.assertRaises(errors.TransportError):
+            self.hub.create_pull("feature/two", "main", "Add the import", "")
+        found = self.hub.find_pull("feature/two", "main")
+        assert found is not None
+        self.assertEqual((found.number, found.head_sha), (2, self.two))
+        self.hub.fail("get_pull", errors.ServerError("bad gateway"), times=2)
+        for _ in range(2):
+            with self.assertRaises(errors.ServerError):
+                self.hub.get_pull(1)
+        self.assertEqual(self.hub.get_pull(1).number, 1)
+        self.hub.fail("create_comment", errors.Forbidden("no right"))
+        with self.assertRaises(errors.Forbidden):
+            self.hub.create_comment(1, "x")
+        self.assertEqual(self.hub.list_comments(1), [])
+        for name in ("set_pull", "_load", "fail", "no_such_operation"):
+            with self.subTest(name=name), self.assertRaises(errors.UsageError):
+                self.hub.fail(name, errors.ServerError("x"))
+
+    def test_a_damaged_facts_file_is_reported_and_never_repaired(self) -> None:
+        self.hub.set_check_runs(self.one, [{"name": "tests"}])
+        good = json.loads(self.facts_file.read_bytes().decode("utf-8"))
+        damaged: tuple[Any, ...] = (
+            "{",
+            [],
+            {"schema": 1},
+            {**good, "schema": 2},
+            {**good, "extra": 1},
+            {**good, "next_id": 0},
+            {**good, "check_runs": {self.one: {"name": "tests"}}},
+            {**good, "check_runs": {self.one: [{"id": 1, "name": 5, "status": "completed", "conclusion": None}]}},
+            {**good, "check_runs": {self.one: ["tests"]}},
+            {**good, "rules": {"main": []}},
+        )
+        for content in damaged:
+            text = content if isinstance(content, str) else json.dumps(content)
+            write(self.facts_file, text)
+            before = self.facts_file.read_bytes()
+            with self.subTest(content=text[:60]):
+                with self.assertRaises(errors.ValidationError):
+                    self.hub.list_check_runs(self.one)
+                self.assertEqual(self.facts_file.read_bytes(), before)
+        # Damage to the structure also stops a write to another section.
+        write(self.facts_file, json.dumps({**good, "rules": {"main": []}}))
+        before = self.facts_file.read_bytes()
+        with self.assertRaises(errors.ValidationError):
+            self.hub.set_statuses(self.one, [{"context": "ci", "state": "success"}])
+        self.assertEqual(self.facts_file.read_bytes(), before)
+
+    def test_every_call_of_the_interface_is_recorded(self) -> None:
+        self.hub.calls.clear()
+        self.hub.branch_sha("main")
+        self.hub.list_check_runs(self.one)
+        self.hub.branch_rules("main")
+        self.hub.set_rules("main", required_approvals=1)
+        self.assertEqual([name for name, _ in self.hub.calls], ["branch_sha", "list_check_runs", "branch_rules"])
+
 if __name__ == "__main__":
     unittest.main()
+
+
+class ObserveTest(SimCase):
+    """P2-AC10: ``observe`` reads what the merge gate reads and calls no write of the interface."""
+
+    WRITES = {"create_pull", "update_pull", "create_comment"}
+
+    def test_the_facts_of_one_pull_request(self) -> None:
+        from gvidanto import observe
+
+        pull = self.hub.create_pull("feature/one", "main", "P1: one", "body")
+        self.hub.set_check_runs(self.one, [{"name": "tests", "status": "in_progress", "conclusion": None}])
+        self.hub.set_rules("main", required_approvals=1)
+        self.hub.calls.clear()
+        found = observe.facts(self.hub, pull.number)
+        self.assertEqual((found["pull"]["number"], found["pull"]["head_sha"]), (pull.number, self.one))
+        self.assertEqual(found["rules"]["required_approvals"], 1)
+        self.assertEqual(found["results"]["outcome"], "pending")
+        self.assertEqual((found["reviews"], found["errors"]), ([], []))
+        self.assertFalse({name for name, _ in self.hub.calls} & self.WRITES)
+        text = observe.render(found)
+        self.assertIn(f"Pull request #{pull.number}: open", text)
+        self.assertIn("Nothing was changed", text)
+
+    def test_a_read_that_fails_is_named_and_the_rest_is_still_read(self) -> None:
+        from gvidanto import observe
+
+        pull = self.hub.create_pull("feature/one", "main", "P1: one", "body")
+        self.hub.fail("list_reviews", errors.GitHubError("access denied"))
+        found = observe.facts(self.hub, pull.number)
+        self.assertIsNone(found["reviews"])
+        self.assertEqual(len(found["errors"]), 1)
+        self.assertTrue(found["errors"][0].startswith("reviews: GITHUB"))
+        self.assertIsNotNone(found["pull"])
+        self.assertIn("Not read: reviews", observe.render(found))

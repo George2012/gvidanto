@@ -135,8 +135,11 @@ def route_gh(routes: Mapping[str, Any]) -> Callable[[Sequence[str]], Any]:
     return reply
 
 
-def real_git(directory: os.PathLike[str] | str, *args: str) -> str:
-    """Run real Git in a test repository, isolated from the user's identity."""
+def real_git(directory: os.PathLike[str] | str, *args: str, input: str | None = None) -> str:
+    """Run real Git in a test repository, isolated from the user's identity.
+
+    ``input`` goes in as bytes, so that no line end is rewritten on the way.
+    """
     env = dict(os.environ)
     env.update(
         {
@@ -149,14 +152,18 @@ def real_git(directory: os.PathLike[str] | str, *args: str) -> str:
             "GIT_TERMINAL_PROMPT": "0",
         }
     )
-    done = subprocess.run(
-        ["git", "-C", str(directory), "-c", "core.autocrlf=false", "-c", "commit.gpgsign=false", *args],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        env=env,
-        check=False,
-    )
+    place = Path(directory)
+    # A bare repository is named with --git-dir: with safe.bareRepository=explicit,
+    # which some environments set, Git refuses to find one from the directory.
+    bare = (place / "HEAD").is_file() and (place / "objects").is_dir() and not (place / ".git").exists()
+    where = [f"--git-dir={place}"] if bare else ["-C", str(place)]
+    argv = ["git", *where, "-c", "core.autocrlf=false", "-c", "commit.gpgsign=false", *args]
+    if input is not None:
+        raw = subprocess.run(argv, input=input.encode("utf-8"), capture_output=True, env=env, check=False)
+        if raw.returncode != 0:
+            raise AssertionError(f"git {' '.join(args)} failed: {raw.stderr.decode('utf-8', errors='replace')}")
+        return raw.stdout.decode("utf-8")
+    done = subprocess.run(argv, capture_output=True, text=True, encoding="utf-8", env=env, check=False)
     if done.returncode != 0:
         raise AssertionError(f"git {' '.join(args)} failed: {done.stderr}")
     return done.stdout

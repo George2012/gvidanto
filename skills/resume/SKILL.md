@@ -21,7 +21,7 @@ Run exactly this command. Start with `python3`; only if the shell answers that
 the command does not exist, repeat it with `python`, then with `py -3`.
 
 ```
-python3 "${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py" resume --repo "${CLAUDE_PROJECT_DIR}" --json
+python3 "${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py" resume --repo "${CLAUDE_PROJECT_DIR}" --session "${CLAUDE_SESSION_ID}" --json
 ```
 
 The module answers with one JSON object.
@@ -38,7 +38,7 @@ field, the tag of the language the user writes in:
 Then run the command again with that file, and go on with its answer:
 
 ```
-python3 "${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py" resume --repo "${CLAUDE_PROJECT_DIR}" --result-file .gvidanto/run/inbox/language.json --json
+python3 "${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py" resume --repo "${CLAUDE_PROJECT_DIR}" --session "${CLAUDE_SESSION_ID}" --result-file .gvidanto/run/inbox/language.json --json
 ```
 
 Naming a language answers no question and grants nothing.

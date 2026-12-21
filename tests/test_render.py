@@ -25,7 +25,7 @@ SHA_TWO = "3333333ccccccccccccccccccccccccccccccccc"
 
 def base():
     return {
-        "schema": 1, "project_id": "reports-export", "revision": 0, "created_at": T0, "updated_at": T0,
+        "schema": 2, "project_id": "reports-export", "revision": 0, "created_at": T0, "updated_at": T0,
         "language": None, "timezone": None,
         "repo": {"host": None, "slug": None, "target": "main", "backend": "none", "push": False},
         "request": {"text": "Add report export", "plan_source": None, "plan_only": False, "requester": None},
@@ -33,7 +33,8 @@ def base():
         "detection": {"mode": "GOAL", "stages": [], "evidence": [], "ambiguous_order": False},
         "prep": "SURVEY", "survey": None, "questions": [], "grants": [], "agreed_checks": [],
         "plan": None, "plan_version": 0, "execution": {"current": None, "phases": {}},
-        "wait": None, "pause_requested": False, "counters": {"survey_rounds": 0, "actions": 0}, "views": {},
+        "wait": None, "operations": [], "lease": None, "pause_requested": False,
+        "counters": {"survey_rounds": 0, "actions": 0}, "views": {},
     }
 
 

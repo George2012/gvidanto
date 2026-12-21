@@ -274,7 +274,7 @@ class PromptAndFenceTest(unittest.TestCase):
 
     def test_the_answer_format_names_every_field_of_an_answer(self) -> None:
         self.assertEqual(sorted(briefs.ANSWER_FORMAT), ["answers", "language"])
-        self.assertEqual(sorted(briefs.ANSWER_FORMAT["answers"][0]), ["choice", "delegated", "id", "quote", "text"])
+        self.assertEqual(sorted(briefs.ANSWER_FORMAT["answers"][0]), ["choice", "delegated", "expires_at", "id", "quote", "text"])
         self.assertIn("grant or refuse", briefs.ANSWER_FORMAT["answers"][0]["choice"])
         self.assertIn("never for a right", briefs.ANSWER_FORMAT["answers"][0]["delegated"])
         json.dumps(briefs.ANSWER_FORMAT)

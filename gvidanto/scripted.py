@@ -215,7 +215,7 @@ def survey(inputs: Mapping[str, Any] | None = None) -> dict[str, Any]:
         "questions": copy.deepcopy(list(QUESTIONS)),
         "facts": ["reports/screen.py holds the rows and their filter", "there is no export yet"],
         "risks": ["an export can show rows a user may not see"],
-        "permissions_needed": ["push", "pull_request"],
+        "permissions_needed": ["push", "pull_request", "merge"],
         "proposed_checks": [check()],
     }
 
@@ -251,7 +251,7 @@ def plan(inputs: Mapping[str, Any]) -> dict[str, Any]:
                 "boundaries": f"only {EXPORT_FILE} and its tests",
                 "criteria": [{"id": rule.criterion, "text": rule.text} for rule in rules],
                 "checks": [check()],
-                "permissions": ["push", "pull_request"],
+                "permissions": ["push", "pull_request", "merge"],
             },
             {
                 "id": "P2",
@@ -264,7 +264,7 @@ def plan(inputs: Mapping[str, Any]) -> dict[str, Any]:
                     {"id": "P2-AC2", "text": f"The download refuses {refused}."},
                 ],
                 "checks": [check()],
-                "permissions": ["push", "pull_request"],
+                "permissions": ["push", "pull_request", "merge"],
             },
         ],
         "coverage": [

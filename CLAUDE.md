@@ -22,14 +22,15 @@ A Claude Code plugin. The repository root is the plugin root.
 
 | Module | Role |
 | --- | --- |
-| `cli.py` | Commands: `doctor`, `actions`, `start`, `step`, `submit`, `status`, `pause`, `resume`, `order`, `archive`, `demo`. |
-| `engine.py` | The pure rule `next_action`, the handlers of submissions, the module's own actions, pause and recovery. |
+| `cli.py` | Commands: `doctor`, `actions`, `start`, `step`, `submit`, `status`, `pause`, `resume`, `order`, `archive`, `demo`, `observe`. |
+| `engine.py` | The pure rule `next_action`, the handlers of submissions, the module's own actions (push, pull request, merge gate), the lease, pause and recovery. |
 | `actions.py` | The closed list of actions and who performs each. |
-| `state.py`, `store.py`, `render.py` | State schema; the local store under `<project>/.gvidanto/`; the generated `PLAN.md`, `DECISIONS.md`, `STATUS.md`. |
+| `state.py`, `store.py`, `branchstore.py`, `render.py` | State schema; the local store under `<project>/.gvidanto/`; the store on a service branch; the generated `PLAN.md`, `DECISIONS.md`, `STATUS.md`. |
 | `intake.py`, `survey.py`, `plan.py`, `review.py`, `agentio.py` | Mode detection; questions, answers and rights; plan and review-report validation; reading an agent's result. |
 | `briefs.py`, `guide.py` | Texts for the agents and for the Manager. |
 | `workspace.py`, `verify.py` | The allowed Git writes, the phase work tree, clean checkouts; running the agreed checks. |
-| `github.py`, `sim.py`, `ghapi.py` | Pull-request interface, its simulator, the read-only REST adapter. |
+| `github.py`, `ghrest.py`, `sim.py`, `ghapi.py` | The GitHub interface, its REST implementation through `gh api`, its simulator, the REST transport and read-only reader. |
+| `gate.py`, `ciwait.py`, `grants.py`, `journal.py`, `lease.py`, `observe.py` | The merge gate, waiting for remote results, rights with scope and expiry, the journal of external writes, the lease of a run, the read-only look at a pull request. |
 | `gitio.py`, `proc.py`, `paths.py` | Read-only Git, starting programs, locating the plugin and the project. |
 | `scripted.py`, `demo.py` | Scripted stand-ins for the roles and the offline demo. |
 | `doctor.py`, `clock.py`, `textutil.py`, `errors.py` | Diagnostics and small shared helpers. |

@@ -1,0 +1,361 @@
+"""The store on a service branch: the memory of the runs, kept in the repository.
+
+The files are the same as in the local store, and so is everything that
+decides what they hold: this class changes only where a change set goes.
+A change set becomes one commit on the commit that was read, and the remote
+branch is moved to it by a plain push, which Git accepts only as a
+fast-forward. A writer that was not first is refused by the remote, gets a
+conflict, and reads again.
+
+The directory in the project is a copy of the branch. It is brought up to
+date before every read and every change set, and written only after the
+push was accepted, so the branch is the record and a crash in between
+loses nothing.
+
+The commits are built from objects. No work tree, no index and no
+checked-out branch is touched, and the branch shares no history with the
+project: it cannot be merged into the target by accident, and nothing here
+ever opens a pull request from it.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import json
+import os
+import re
+from pathlib import Path
+from typing import Any, Iterator
+
+from gvidanto import proc
+from gvidanto.clock import Clock, utc_now
+from gvidanto.errors import GitError, NoActiveRun, StateError, StoreConflict, ToolTimeout, ValidationError
+from gvidanto.gitio import Git
+from gvidanto.state import is_project_id, upgrade, validate_state
+from gvidanto.store import INDEX_NAME, STATE_NAME, LocalStore, _read_bytes
+from gvidanto.textutil import dump_json, replace_file, write_text_atomic
+from gvidanto.workspace import REMOTE_TIMEOUT, GitWrite, is_commit_sha, store_branch
+
+#: The file that says which commit of the service branch the directory holds.
+MARKER_NAME = "branch-store.json"
+MARKER_SCHEMA = 1
+PROJECTS = "projects"
+
+_FILE_MODE = "100644"
+_TREE_MODE = "040000"
+_SEGMENT = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9._-]{0,198}[A-Za-z0-9])?\Z")
+#: Names that Windows reads as devices, with any extension.
+_DEVICE = re.compile(r"(?:con|prn|aux|nul|com[0-9]|lpt[0-9])(?:\..*)?\Z", re.IGNORECASE)
+_FETCH = ("fetch", "--quiet", "--no-tags", "--no-recurse-submodules")
+
+
+def _safe_name(name: str) -> bool:
+    """Whether a path of the branch may become a file below the store."""
+    return all(_SEGMENT.match(part) and not _DEVICE.match(part) for part in name.split("/"))
+
+
+def _write_bytes(path: Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    with open(temporary, "wb") as handle:
+        handle.write(data)
+        handle.flush()
+        os.fsync(handle.fileno())
+    replace_file(temporary, path)
+
+
+class BranchStore(LocalStore):
+    """Runs kept on the service branch of one target branch.
+
+    ``root`` is ``<project>/.gvidanto`` and ``project`` the user's own
+    checkout: every command that talks to the remote runs there, never in
+    the work tree of a phase.
+    """
+
+    #: The lock is held while Git talks to the remote, which may take long.
+    lock_stale_seconds = 2 * REMOTE_TIMEOUT + 300
+
+    def __init__(
+        self,
+        root: Path,
+        project: os.PathLike[str] | str,
+        *,
+        target: str,
+        remote: str = "origin",
+        clock: Clock = utc_now,
+        runner: proc.Runner = proc.run,
+    ) -> None:
+        super().__init__(root, clock)
+        self.project = str(project)
+        self.remote = remote
+        self.branch = store_branch(target)
+        self._git = Git(self.project, runner=runner, timeout=REMOTE_TIMEOUT)
+        self._writer = GitWrite(self.project, runner)
+        self._staged: dict[str, bytes] | None = None
+        self._base: str | None = None
+
+    # -- the three ways a file is written: all of them wait for the push -------
+
+    def _name(self, path: Path) -> str:
+        return Path(path).relative_to(self.root).as_posix()
+
+    def _open(self) -> dict[str, bytes]:
+        if self._staged is None:
+            raise StateError("the service-branch store writes only inside a change set")
+        return self._staged
+
+    def _put(self, path: Path, text: str) -> None:
+        self._open()[self._name(path)] = text.encode("utf-8")
+
+    def _put_new(self, path: Path, data: bytes) -> bool:
+        staged = self._open()
+        name = self._name(path)
+        if name in staged or os.path.lexists(path):
+            return False
+        staged[name] = data
+        return True
+
+    def _add(self, path: Path, data: bytes) -> None:
+        staged = self._open()
+        name = self._name(path)
+        before = staged[name] if name in staged else (_read_bytes(Path(path)) or b"")
+        staged[name] = before + data
+
+    # -- one change set is one commit ----------------------------------------
+
+    @contextlib.contextmanager
+    def _locked(self) -> Iterator[str]:
+        with super()._locked() as now:
+            self._base = self._sync()
+            self._staged = {}
+            try:
+                yield now
+                staged = self._staged
+            finally:
+                self._staged = None
+            if staged:
+                self._publish(staged)
+
+    def _publish(self, staged: dict[str, bytes]) -> None:
+        base = self._base
+        before = self._tree_of(base) if base is not None else None
+        tree = self._tree(before, staged)
+        if tree == before:
+            return  # every file already holds what was written
+        args = ["commit-tree", "-m", self._message(staged)]
+        if base is not None:
+            args += ["-p", base]
+        commit = self._writer.run([*args, tree]).stdout.strip()
+        if not is_commit_sha(commit):
+            raise GitError("git commit-tree did not name a commit")
+        try:
+            self._push(commit)
+        except (GitError, ToolTimeout):
+            # What the remote holds now says what happened, whatever the push reported.
+            head = self._git.remote_branch_sha(self.branch, self.remote)
+            if head != commit:
+                if head != base:
+                    raise StoreConflict(
+                        "another writer changed the service branch first; read the state again and retry",
+                        detail={"read": base, "remote": head},
+                    ) from None
+                raise
+        for name, data in staged.items():
+            _write_bytes(self.root / name, data)
+        self._set_marker(commit)
+
+    def _push(self, commit: str) -> None:
+        """Move the remote branch to ``commit``. Git accepts it only as a fast-forward."""
+        self._writer.run(["push", "--quiet", "--no-follow-tags", self.remote, f"{commit}:refs/heads/{self.branch}"])
+
+    @staticmethod
+    def _message(staged: dict[str, bytes]) -> str:
+        projects = sorted({name.split("/")[1] for name in staged if name.startswith(PROJECTS + "/")})
+        if len(projects) != 1 or not is_project_id(projects[0]):
+            return "gvidanto: index"
+        revision = None
+        data = staged.get(f"{PROJECTS}/{projects[0]}/{STATE_NAME}")
+        if data is not None:
+            with contextlib.suppress(ValueError):
+                revision = json.loads(data.decode("utf-8")).get("revision")
+        if isinstance(revision, int) and not isinstance(revision, bool):
+            return f"gvidanto: {projects[0]} r{revision}"
+        return f"gvidanto: {projects[0]}"
+
+    def _tree_of(self, commit: str) -> str:
+        tree = self._git.read(["rev-parse", "--verify", "--quiet", f"{commit}^{{tree}}"]).strip()
+        if not is_commit_sha(tree):
+            raise GitError(f"commit {commit} of the service branch has no tree")
+        return tree
+
+    def _entries(self, tree: str | None) -> dict[str, tuple[str, str, str]]:
+        entries: dict[str, tuple[str, str, str]] = {}
+        if tree is None:
+            return entries
+        for record in self._git.read(["ls-tree", "-z", tree]).split("\0"):
+            if not record:
+                continue
+            meta, tab, name = record.partition("\t")
+            parts = meta.split(" ")
+            if not tab or len(parts) != 3:
+                raise GitError("git ls-tree answered in a form that cannot be read")
+            entries[name] = (parts[0], parts[1], parts[2])
+        return entries
+
+    def _tree(self, tree: str | None, changes: dict[str, bytes]) -> str:
+        """The tree that is ``tree`` with ``changes``; everything else in it stays."""
+        entries = self._entries(tree)
+        folders: dict[str, dict[str, bytes]] = {}
+        for path, data in changes.items():
+            head, slash, rest = path.partition("/")
+            if not _safe_name(path):
+                raise ValidationError(f"not a file name of the store: {path!r}")
+            if slash:
+                folders.setdefault(head, {})[rest] = data
+            else:
+                entries[head] = (_FILE_MODE, "blob", self._writer.hash_object(data))
+        for name, inner in folders.items():
+            found = entries.get(name)
+            entries[name] = (_TREE_MODE, "tree", self._tree(found[2] if found and found[1] == "tree" else None, inner))
+        # NUL ends an entry: on no system is a line end rewritten on the way in.
+        listing = "".join(f"{mode} {kind} {sha}\t{name}\0" for name, (mode, kind, sha) in sorted(entries.items()))
+        made = self._writer.run(["mktree", "-z"], input=listing).stdout.strip()
+        if not is_commit_sha(made):
+            raise GitError("git mktree did not name a tree")
+        return made
+
+    # -- the directory follows the branch -------------------------------------
+
+    def _marker(self) -> dict[str, Any] | None:
+        data = _read_bytes(self.root / MARKER_NAME)
+        if data is None:
+            return None
+        try:
+            value = json.loads(data.decode("utf-8"))
+        except ValueError as error:
+            raise ValidationError(f"{MARKER_NAME} is damaged", problems=[str(error)]) from None
+        commit = value.get("commit") if isinstance(value, dict) else ""
+        if (
+            not isinstance(value, dict)
+            or set(value) != {"schema", "remote", "branch", "commit"}
+            or value["schema"] != MARKER_SCHEMA
+            or not (commit is None or is_commit_sha(commit))
+        ):
+            raise ValidationError(f"{MARKER_NAME} is not valid", problems=["expected schema, remote, branch, commit"])
+        if (value["remote"], value["branch"]) != (self.remote, self.branch):
+            raise StoreConflict(
+                "this checkout keeps the runs of another service branch",
+                detail={"remote": value["remote"], "branch": value["branch"]},
+            )
+        return value
+
+    def _set_marker(self, commit: str | None) -> None:
+        value = {"schema": MARKER_SCHEMA, "remote": self.remote, "branch": self.branch, "commit": commit}
+        write_text_atomic(self.root / MARKER_NAME, dump_json(value))
+
+    def _has(self, commit: str) -> bool:
+        return self._git.read_raw(["cat-file", "-e", f"{commit}^{{commit}}"]).ok
+
+    def _remote_head(self) -> str | None:
+        """The commit the remote branch points at now, present in this repository."""
+        head = self._git.remote_branch_sha(self.branch, self.remote)
+        if head is None:
+            return None
+        if not is_commit_sha(head):
+            raise GitError("git ls-remote did not name a commit")
+        if not self._has(head):
+            self._writer.run([*_FETCH, self.remote, self.branch])
+            if not self._has(head):
+                raise GitError(f"git fetch did not bring commit {head} of {self.branch}")
+        return head
+
+    def _sync(self) -> str | None:
+        """Bring the directory to the head of the service branch and return that head.
+
+        ``None`` means the branch does not exist yet. A branch that lost
+        commits this checkout has seen is reported, never followed.
+        """
+        marker = self._marker()
+        if marker is None and os.path.lexists(self.root / INDEX_NAME):
+            raise StoreConflict("this checkout keeps its runs in the local store; a service branch does not take them over")
+        known = marker["commit"] if marker is not None else None
+        head = self._remote_head()
+        if head == known:
+            if marker is None:
+                self._set_marker(None)
+            return head
+        if head is None:
+            raise ValidationError(
+                "the service branch is gone from the remote", problems=[f"{self.branch}: last seen at {known}"]
+            )
+        if known is not None and not self._git.read_raw(["merge-base", "--is-ancestor", known, head]).ok:
+            raise ValidationError(
+                "the service branch was rewritten: it no longer holds what this checkout read",
+                problems=[f"{self.branch}: {head} does not continue {known}"],
+            )
+        self._materialize(head)
+        self._set_marker(head)
+        return head
+
+    def _materialize(self, commit: str) -> None:
+        for record in self._git.read(["ls-tree", "-r", "-z", commit]).split("\0"):
+            if not record:
+                continue
+            meta, tab, name = record.partition("\t")
+            parts = meta.split(" ")
+            if not tab or len(parts) != 3:
+                raise GitError("git ls-tree answered in a form that cannot be read")
+            if name != INDEX_NAME and not name.startswith(PROJECTS + "/"):
+                continue  # not a file of the store: it stays on the branch and is not copied
+            if parts[0] != _FILE_MODE or parts[1] != "blob" or not _safe_name(name):
+                raise ValidationError(
+                    "the service branch holds something the store did not write",
+                    problems=[f"{name!r}: {parts[1]} with mode {parts[0]}"],
+                )
+            data = self._git.read_bytes(["cat-file", "blob", parts[2]])
+            path = self.root / name
+            if _read_bytes(path) != data:
+                _write_bytes(path, data)
+
+    def _refresh(self) -> None:
+        if self._staged is None:
+            with super()._locked():
+                self._base = self._sync()
+
+    # -- reading: the branch first ---------------------------------------------
+
+    def read_index(self) -> dict[str, Any]:
+        self._refresh()
+        return super().read_index()
+
+    def exists(self, project_id: str) -> bool:
+        self._refresh()
+        return super().exists(project_id)
+
+    def load(self, project_id: str) -> dict[str, Any]:
+        self._refresh()
+        return super().load(project_id)
+
+    def events(self, project_id: str) -> list[dict[str, Any]]:
+        self._refresh()
+        return super().events(project_id)
+
+    def read_only_load(self, project_id: str) -> dict[str, Any]:
+        """The state as the branch holds it now. No file of the store is created or changed."""
+        if not is_project_id(project_id):
+            raise ValidationError(f"not a project identifier: {project_id!r}")
+        head = self._remote_head()
+        place = f"{head}:{PROJECTS}/{project_id}/{STATE_NAME}"
+        if head is None or not self._git.read_raw(["cat-file", "-e", place]).ok:
+            raise NoActiveRun(f"there is no stored run {project_id!r}")
+        try:
+            value = json.loads(self._git.read_bytes(["cat-file", "blob", place]).decode("utf-8"))
+        except ValueError as error:
+            raise ValidationError(f"{STATE_NAME} of {project_id!r} is damaged", problems=[str(error)]) from None
+        state = validate_state(upgrade(value))
+        if state["project_id"] != project_id:
+            raise ValidationError(
+                f"{STATE_NAME} of {project_id!r} belongs to another run",
+                problems=[f"project_id: found {state['project_id']!r}"],
+            )
+        return state

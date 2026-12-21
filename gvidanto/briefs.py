@@ -33,6 +33,8 @@ ANSWER_FORMAT: Mapping[str, Any] = {
             "grant or refuse",
             "text": "the answer in words when no option fits, or null",
             "delegated": "true only when the user left this product decision to Gvidanto; never for a right",
+            "expires_at": "optional, only for a granted right whose end the user named: a UTC time such as "
+            "2030-01-01T00:00:00Z",
         }
     ],
     "language": "optional: a language tag such as en or pt-BR when the user wrote in another language",

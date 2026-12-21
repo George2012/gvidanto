@@ -1,0 +1,119 @@
+"""The lease: which manager may move a run, and until when.
+
+The lease is a field of the state, so taking and renewing it is an
+ordinary change set: one commit on the revision that was read. Two managers
+that start at once both write on the same revision, and the store accepts
+exactly one of them. The other reads again, finds the lease of the first,
+and does nothing.
+
+A lease ends by itself. A manager that died does not block the run for
+longer than the time it asked for, and a manager that comes back after its
+lease was taken finds a higher generation and stops.
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+from gvidanto.clock import parse_time, shifted
+from gvidanto.errors import LeaseHeld
+from gvidanto.state import is_owner_id
+
+#: How long a lease lasts without a renewal, in seconds.
+DEFAULT_SECONDS = 900
+
+MINE = "mine"
+OTHER = "other"
+FREE = "free"
+
+
+def holder(state: dict[str, Any], now: str) -> str | None:
+    """The manager whose lease is in force at ``now``, or ``None``."""
+    lease = state["lease"]
+    if lease is None or lease["owner"] is None:
+        return None
+    try:
+        alive = parse_time(now) < parse_time(lease["expires_at"])
+    except (TypeError, ValueError):
+        alive = False
+    return lease["owner"] if alive else None
+
+
+def status(state: dict[str, Any], owner: str, now: str) -> str:
+    """``mine``, ``other`` or ``free`` for ``owner`` at ``now``."""
+    current = holder(state, now)
+    if current is None:
+        return FREE
+    return MINE if current == owner else OTHER
+
+
+def generation(state: dict[str, Any]) -> int:
+    lease = state["lease"]
+    return lease["generation"] if lease is not None else 0
+
+
+def acquire(state: dict[str, Any], owner: str, now: str, *, seconds: int = DEFAULT_SECONDS) -> dict[str, Any]:
+    """Take or renew the lease for ``owner`` in ``state``; the caller saves the state.
+
+    A renewal keeps the generation. A lease that is taken, after a release,
+    after its end or for the first time, gets the next one. While another
+    manager's lease is in force this raises :class:`LeaseHeld` and changes
+    nothing.
+    """
+    if not is_owner_id(owner):
+        raise ValueError(f"not a manager identifier: {owner!r}")
+    if seconds <= 0:
+        raise ValueError("a lease lasts a positive number of seconds")
+    current = status(state, owner, now)
+    lease = state["lease"]
+    if current == OTHER:
+        raise LeaseHeld(
+            f"another manager ({lease['owner']}) is working on this run until {lease['expires_at']}; "
+            "nothing was changed. Continue in that session, or wait until its lease ends",
+            detail={"owner": lease["owner"], "generation": lease["generation"], "expires_at": lease["expires_at"]},
+        )
+    if current == MINE:
+        lease.update(renewed_at=now, expires_at=shifted(now, seconds))
+        return lease
+    state["lease"] = {
+        "owner": owner,
+        "generation": generation(state) + 1,
+        "acquired_at": now,
+        "renewed_at": now,
+        "expires_at": shifted(now, seconds),
+    }
+    return state["lease"]
+
+
+def release(state: dict[str, Any], owner: str, now: str) -> bool:
+    """Give the lease back at a save point. ``False`` when ``owner`` does not hold it."""
+    if status(state, owner, now) != MINE:
+        return False
+    state["lease"] = {
+        "owner": None,
+        "generation": state["lease"]["generation"],
+        "acquired_at": None,
+        "renewed_at": None,
+        "expires_at": None,
+    }
+    return True
+
+
+def confirm(state: dict[str, Any], owner: str, held_generation: int, now: str) -> None:
+    """Raise :class:`LeaseHeld` unless ``owner`` still holds the lease it took.
+
+    Called on freshly read state right before an external write: the
+    authority, the generation and the time are all checked again.
+    """
+    lease = state["lease"]
+    if status(state, owner, now) == MINE and lease["generation"] == held_generation:
+        return
+    raise LeaseHeld(
+        "this manager no longer holds the lock of the run; the write was not sent",
+        detail={
+            "owner": lease["owner"] if lease is not None else None,
+            "generation": generation(state),
+            "held_generation": held_generation,
+            "expires_at": lease["expires_at"] if lease is not None else None,
+        },
+    )

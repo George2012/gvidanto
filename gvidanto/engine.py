@@ -30,12 +30,18 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
-from gvidanto import actions, agentio, briefs, ghapi, guide, intake, paths, proc, render, review, survey, verify
+from gvidanto import actions, agentio, briefs, ciwait, gate, ghapi, ghrest, guide, intake, journal, paths, proc, render
+from gvidanto import grants as rights
+from gvidanto import lease as leases
 from gvidanto import plan as planning
-from gvidanto import workspace
-from gvidanto.clock import Clock, utc_now
+from gvidanto import review, survey, verify, workspace
+from gvidanto.branchstore import MARKER_NAME, BranchStore
+from gvidanto.clock import Clock, seconds_between, utc_now
 from gvidanto.errors import (
     ActionMismatch,
+    Conflict,
+    GvidantoError,
+    LeaseHeld,
     NoActiveRun,
     ProjectError,
     SourceMissing,
@@ -51,6 +57,7 @@ from gvidanto.state import (
     PERMISSION_KINDS,
     grant_for,
     is_granted,
+    is_owner_id,
     is_project_id,
     make_project_id,
     new_state,
@@ -60,7 +67,7 @@ from gvidanto.state import (
     phase_plan,
     set_wait,
 )
-from gvidanto.store import LocalStore
+from gvidanto.store import INDEX_NAME, LocalStore
 from gvidanto.textutil import dump_json, looks_secret, read_json, redact, secret_excerpt, squeeze, write_text_atomic
 
 #: Fix rounds of one phase before the run stops and asks the owner.
@@ -84,7 +91,9 @@ ORDER_REASON = "the plan is ready; execution was not ordered"
 DONE_REASON = "every phase is done"
 NO_RUN_REASON = "there is no Gvidanto run in this project"
 
-_REQUEST_KEYS = {"text", "plan_file", "target", "project", "language", "plan_only", "simulate", "grants"}
+_REQUEST_KEYS = {"text", "plan_file", "target", "project", "language", "plan_only", "simulate", "grants", "store"}
+#: Where a run is kept: the directory of this checkout, or a service branch of the repository.
+STORE_KINDS = ("local", "branch")
 _GRANT_KEYS = {"kind", "decision", "quote"}
 _RESULT_REQUIRED = {"summary"}
 _RESULT_OPTIONAL = {"criteria", "findings", "proposed_checks"}
@@ -122,15 +131,27 @@ class Block:
 #: observation, so that the advice can be found again from the state alone.
 BLOCKS: Mapping[str, Block] = {
     "merge_gate": Block(
-        "the merge gate is not part of this version",
-        "The phase is implemented, verified and reviewed. This version never merges: decide yourself what "
-        "happens to the phase branch.",
+        "the merge gate allows the merge, but merging is not part of this version",
+        "The phase is implemented, verified and reviewed, and the merge gate found no reason against a merge. "
+        "This version never merges: decide yourself what happens to the phase branch.",
         "Do you want to merge the phase branch yourself?",
     ),
     "no_adapter": Block(
-        "execution against GitHub arrives with the GitHub adapter; use --simulate or the demo",
+        "the project has no GitHub repository as its origin; use --simulate or the demo",
         "The plan is stored. Start the run with --simulate to execute it without any remote write.",
         "Do you want to run a simulation instead?",
+    ),
+    "gate_refused": Block(
+        "the merge gate refuses the merge",
+        "Each reason is listed with what was found. Fix what a reason names, then continue with resume: "
+        "the gate reads every fact again.",
+        "Do you want to fix the reasons and check again?",
+    ),
+    "gate_wait": Block(
+        "the merge gate cannot decide yet",
+        "Checks are still running, or GitHub did not answer, or has not computed the mergeability yet. "
+        "Continue with resume later: the gate reads every fact again.",
+        "Do you want to check again later?",
     ),
     "right_refused": Block(
         "a right that every phase needs was not granted",
@@ -261,7 +282,7 @@ def _phase_action(state: dict[str, Any]) -> Pending:
             f"pull request #{record['pr']} at {_short(record['head_sha'])} needs review round {record['round']}",
         )
     if stage == "MERGE_CHECK":
-        return Pending("ESCALATE", current, BLOCKS["merge_gate"].reason)
+        return Pending("MERGE_CHECK", current, f"pull request #{record['pr']} passed its review: the merge gate decides")
     return Pending("ESCALATE", current, BLOCKS["not_supported"].reason)
 
 
@@ -365,6 +386,8 @@ def validate_request(request: Any) -> dict[str, Any]:
     for key in ("plan_only", "simulate"):
         if not isinstance(request.get(key, False), bool):
             problems.append(f"request.{key}: expected true or false")
+    if request.get("store", "local") not in STORE_KINDS:
+        problems.append(f"request.store: expected {' or '.join(STORE_KINDS)}")
     target, project, language = request.get("target"), request.get("project"), request.get("language")
     if _is_text(target) and not is_branch_name(target):
         problems.append(f"request.target: not a valid branch name: {target!r}")
@@ -403,6 +426,7 @@ def validate_request(request: Any) -> dict[str, Any]:
         "plan_only": request.get("plan_only", False),
         "simulate": request.get("simulate", False),
         "grants": [dict(item) for item in grants],
+        "store": request.get("store", "local"),
     }
 
 
@@ -621,12 +645,24 @@ class Engine:
         clock: Clock = utc_now,
         plugin_root: os.PathLike[str] | str | None = None,
         ids: Callable[[], str] | None = None,
+        session: str | None = None,
+        wait_limit: float = 240.0,
+        sleep: Callable[[float], None] = time.sleep,
+        lease_seconds: int = leases.DEFAULT_SECONDS,
     ) -> None:
+        if session is not None and not is_owner_id(session):
+            raise UsageError("a session identifier has 6 to 64 letters, digits, dots, dashes or underscores")
         self.project = Path(os.path.abspath(str(project)))
         self.root = self.project / workspace.RUN_DIRECTORY
-        self.store = store if store is not None else LocalStore(self.root, clock)
-        self._github = github
         self.runner = runner
+        self.store = store if store is not None else self._open_store(clock)
+        self._github = github
+        self._rest: Any = None
+        self._session = session
+        self._owner: str | None = None
+        self.wait_limit = wait_limit
+        self._sleep = sleep
+        self.lease_seconds = lease_seconds
         self.clock = clock
         self.plugin_root = Path(plugin_root) if plugin_root is not None else paths.plugin_root()
         self._ids = ids if ids is not None else (lambda: secrets.token_hex(8))
@@ -636,10 +672,86 @@ class Engine:
 
     @property
     def github(self) -> Any:
-        """Pull requests of the run: the simulator unless another one was given."""
+        """Pull requests of a simulated run: the simulator unless another one was given."""
         if self._github is None:
             self._github = SimGitHub(self.root / "sim" / "pulls.json", self.project, self.runner)
         return self._github
+
+    def _hub(self, state: dict[str, Any]) -> Any:
+        """The implementation of the GitHub interface for this run. Every remote write goes through it."""
+        if self._github is not None or state["repo"]["backend"] != "rest":
+            return self.github
+        if self._rest is None:
+            owner, _, name = str(state["repo"]["slug"]).partition("/")
+            host = state["repo"]["host"] or ghapi.DEFAULT_HOST
+            self._rest = ghrest.RestGitHub(ghapi.RepoRef(host, owner, name), ghapi.GhTransport(host, runner=self.runner))
+        return self._rest
+
+    def _open_store(self, clock: Clock) -> LocalStore:
+        """The store this checkout keeps its runs in: a service branch when its marker says so."""
+        marker = self.root / MARKER_NAME
+        if not marker.is_file():
+            return LocalStore(self.root, clock)
+        try:
+            found = read_json(marker)
+            branch, remote = found["branch"], found["remote"]
+        except (OSError, ValueError, TypeError, KeyError):
+            raise ValidationError(f"{MARKER_NAME} is damaged; the store of this checkout is not known") from None
+        prefix = workspace.STORE_BRANCH_PREFIX
+        if not isinstance(branch, str) or not branch.startswith(prefix) or not isinstance(remote, str):
+            raise ValidationError(f"{MARKER_NAME} names no service branch")
+        return BranchStore(self.root, self.project, target=branch[len(prefix):], remote=remote, clock=clock,
+                           runner=self.runner)
+
+    # -- the lock of the run ------------------------------------------------------
+
+    @property
+    def owner(self) -> str:
+        """Who this manager is: the session it runs in, or the manager of this checkout."""
+        if self._owner is None:
+            self._owner = self._session or self._checkout_manager()
+        return self._owner
+
+    def _checkout_manager(self) -> str:
+        path = self.root / "run" / "manager.json"
+        try:
+            found = read_json(path).get("owner")
+        except (OSError, ValueError, AttributeError):
+            found = None
+        if is_owner_id(found):
+            return str(found)
+        made = f"manager-{secrets.token_hex(8)}"
+        write_text_atomic(path, dump_json({"owner": made}))
+        return made
+
+    def _lease_free(self, state: dict[str, Any], now: str) -> bool:
+        """Whether nobody holds the lease, so that this manager has to take it before it acts.
+
+        :class:`LeaseHeld` while another manager's lease is in force. A lease
+        this manager holds is not renewed here: a repeated ``step`` changes
+        nothing, so the action it shows keeps its revision.
+        """
+        held = leases.status(state, self.owner, now)
+        if held == leases.OTHER:
+            leases.acquire(copy.deepcopy(state), self.owner, now, seconds=self.lease_seconds)  # raises
+        return held == leases.FREE
+
+    def _take_lease(self, state: dict[str, Any], now: str) -> list[dict[str, Any]]:
+        """Take the lease in ``state``, or renew it when half of it is gone; the caller saves.
+
+        :class:`LeaseHeld` while another manager's lease is in force. An
+        event when the lease was taken, none for a renewal.
+        """
+        held = leases.status(state, self.owner, now)
+        if held == leases.MINE and seconds_between(now, state["lease"]["expires_at"]) >= self.lease_seconds / 2:
+            return []
+        before = leases.generation(state)
+        taken = leases.acquire(state, self.owner, now, seconds=self.lease_seconds)
+        if taken["generation"] == before:
+            return []
+        held = taken
+        return [{"event": "lease_taken", "owner": self.owner, "generation": held["generation"],
+                 "expires_at": held["expires_at"]}]
 
     # -- public calls ---------------------------------------------------------
 
@@ -669,6 +781,11 @@ class Engine:
         self._require_project(git, allow_self)
 
         active = self.store.active_project()
+        if active is not None and wanted["store"] == "branch" and not isinstance(self.store, BranchStore):
+            raise StateError(
+                f"the run {active!r} is kept in the local store of this checkout; it is not moved to a service "
+                "branch, and one run at a time is supported"
+            )
         if active is not None:
             state = self.store.load(active)
             if wanted["target"] is not None and wanted["target"] != state["repo"]["target"]:
@@ -690,6 +807,12 @@ class Engine:
                 )
         target = self._target(git, wanted["target"])
         host, slug, backend, push = self._backend(git, wanted["simulate"], local_remote_push)
+        if wanted["store"] == "branch":
+            self._use_branch_store(target, backend, push, host, slug)
+            active = self.store.active_project()
+            if active is not None:
+                # Another checkout started a run on this service branch: it is continued, not doubled.
+                return self._step({"resumed_existing": True})
         detection = intake.detect(plan_text, from_plan_flag=True) if plan_text is not None else intake.detect(
             wanted["text"]
         )
@@ -726,6 +849,7 @@ class Engine:
                     "expires_at": None,
                 }
             )
+        lease_events = self._take_lease(state, now)
         settle(state, now)
 
         workspace.ensure_excluded(self.project, runner=self.runner)
@@ -738,7 +862,7 @@ class Engine:
             "plan_only": wanted["plan_only"],
             "grants": [f"{item['kind']}={item['decision']}" for item in wanted["grants"]],
         }
-        self.store.create(state, events=[event])
+        self.store.create(state, events=[event, *lease_events])
         if plan_text is not None:
             write_text_atomic(self.store.project_dir(project_id) / SOURCE_PLAN_NAME, plan_text)
         return self._step({})
@@ -796,7 +920,8 @@ class Engine:
 
         new = copy.deepcopy(state)
         now = self.clock()
-        events = handler(new, pending, obj, now)
+        lease_events = self._take_lease(new, now)
+        events = lease_events + handler(new, pending, obj, now)
         if notes:
             events.append({"event": "result_repaired", "action": action_name, "notes": notes})
         settle(new, now)
@@ -837,7 +962,11 @@ class Engine:
             new["counters"]["paused_from"] = state["revision"]
             settle(new, self.clock())
             self.store.save(new, expected_revision=state["revision"], events=[{"event": "pause_requested"}])
-        return self._step({})
+        try:
+            return self._step({})
+        except LeaseHeld:
+            # The owner may ask for a pause from any session; the manager that holds the run sees it next.
+            return self.status()
 
     def resume(self, payload: Any = None) -> Result:
         """Continue the run. Resuming carries no answer and grants nothing.
@@ -849,6 +978,7 @@ class Engine:
         state = self.store.load(self._active())
         new = copy.deepcopy(state)
         now = self.clock()
+        self._lease_free(state, now)  # refused while another manager holds the run
         events: list[dict[str, Any]] = []
         if language is not None and language != new["language"]:
             new["language"] = language
@@ -875,6 +1005,7 @@ class Engine:
                 events.append(_block(new, "pr_head", now=now, detail=moved, recheck=True))
         settle(new, now)
         if new != state:
+            events += self._take_lease(new, now)
             self.store.save(new, expected_revision=state["revision"], events=events)
         return self._step({})
 
@@ -932,6 +1063,9 @@ class Engine:
         active = self._active()
         for _ in range(64):
             state = self.store.load(active)
+            # Issuing an action changes nothing, so the lease is taken only by
+            # a save; but no action is shown while another manager holds the run.
+            self._lease_free(state, self.clock())
             pending = next_action(state)
             if actions.spec_for(pending.name).actor == actions.ACTOR_MODULE:
                 # The state was read just now, so a pause that arrived in the
@@ -951,15 +1085,30 @@ class Engine:
             "PREPARE_PHASE": self._prepare_phase,
             "VERIFY": self._verify,
             "OPEN_PR": self._open_pr,
+            "MERGE_CHECK": self._merge_check,
         }
         performer = performers.get(pending.name)
         if performer is None:
             raise StateError(f"the module action {pending.name} is not part of this version")
         new = copy.deepcopy(state)
         now = self.clock()
-        events = performer(new, pending, now)
+        events = self._take_lease(new, now)
+        events += performer(new, pending, now)
         settle(new, now)
-        self.store.save(new, expected_revision=state["revision"], events=events)
+        # A performer may have stored the intent of an external write on the way:
+        # ``new`` then carries the revision of that save.
+        self.store.save(new, expected_revision=new["revision"], events=events)
+
+    def _intend(self, state: dict[str, Any], key: str, kind: str, phase_id: str, intent: dict[str, Any], now: str) -> None:
+        """Store the intent of an external write before it is sent (R-STORE-4).
+
+        The save compares revisions: when another manager changed the run
+        since it was read, nothing is sent.
+        """
+        entry = journal.intend(state, key, kind=kind, phase_id=phase_id, intent=intent, now=now)
+        self._take_lease(state, now)
+        event = {"event": "write_intended", "key": key, "attempt": entry["attempts"]}
+        self.store.save(state, expected_revision=state["revision"], events=[event])
 
     def _handlers(self) -> dict[str, Callable[[dict[str, Any], Pending, dict[str, Any], str], list[dict[str, Any]]]]:
         return {
@@ -1004,6 +1153,44 @@ class Engine:
                 return target
         raise ProjectError(f"the target branch {target!r} has no commit in this repository")
 
+    def _use_branch_store(self, target: str, backend: str, push: bool, host: str | None, slug: str | None) -> None:
+        """Keep the run on the service branch of ``target``, after checking that the repository allows it.
+
+        The branch is written by plain pushes. It is refused where a push
+        could start remote automation or where a rule may govern the branch:
+        the local store is the alternative that writes nothing remote.
+        """
+        if isinstance(self.store, BranchStore):
+            return
+        alternative = "; start without store=branch to keep the run in this checkout"
+        if (self.root / INDEX_NAME).exists():
+            raise StateError("this checkout already keeps runs in the local store" + alternative)
+        if not push or backend not in ("rest", "sim"):
+            raise ProjectError("a service branch needs a repository on GitHub, or a simulated origin directory" + alternative)
+        branch = workspace.store_branch(target)
+        state = {"repo": {"backend": backend, "host": host, "slug": slug}}
+        hub = self._hub(state)
+        try:
+            rules = hub.branch_rules(branch)
+            automation = hub.automation()
+        except GvidantoError as error:
+            raise ProjectError(f"the rules of {branch} could not be read ({error})" + alternative) from None
+        problems = []
+        if not rules.complete:
+            problems += [f"rules: {name} could not be read" for name in rules.unreadable]
+            problems += [f"rules: {name} is not understood" for name in rules.unknown]
+        if rules.restricted_updates or rules.required_checks or rules.required_approvals or rules.required_signatures:
+            problems.append(f"rules: {branch} is governed by a rule of the repository")
+        if automation is None or automation.workflows:
+            problems.append("workflows: a push could start remote automation, which may cost money")
+        if problems:
+            raise ProjectError(
+                "the repository does not allow a service branch safely: " + "; ".join(problems) + alternative,
+                detail={"problems": problems},
+            )
+        self.store = BranchStore(self.root, self.project, target=target, remote="origin", clock=self.clock,
+                                 runner=self.runner)
+
     def _backend(self, git: Git, simulate: bool, local_remote_push: bool) -> tuple[str | None, str | None, str, bool]:
         """Host, repository, backend and whether phase branches are pushed."""
         url = git.remote_url("origin")
@@ -1041,7 +1228,7 @@ class Engine:
         self, state: dict[str, Any], kinds: list[str], checks: Any, *, ordered: bool
     ) -> list[dict[str, Any]]:
         wanted = set(kinds)
-        if state["repo"]["push"] and state["repo"]["backend"] == "sim":
+        if state["repo"]["push"] and state["repo"]["backend"] in ("sim", "rest"):
             wanted.update(MODULE_KINDS)
         else:
             # Nothing is published: a right that cannot be used is not asked for.
@@ -1164,7 +1351,7 @@ class Engine:
 
     def _rights_problem(self, state: dict[str, Any], now: str) -> tuple[str, str] | None:
         """Why no phase may start, as a block code and a detail; ``None`` when it may."""
-        if state["repo"]["backend"] != "sim":
+        if state["repo"]["backend"] == "none":
             return "no_adapter", ""
         undecided = set(planning.undecided_permissions(state))
         if state["repo"]["push"]:
@@ -1274,12 +1461,25 @@ class Engine:
             # A commit that was not verified is on the branch: nothing is published.
             detail = f"the branch of phase {phase_id} is at {_short(tip)}, verified {_short(head)}"
             return [_block(state, "pr_head", now=now, detail=detail, recheck=True)]
+        hub = self._hub(state)
         if state["repo"]["push"]:
-            workspace.push_branch(self._worktree(record), branch, sha=head, runner=self.runner)
+            key = journal.key_for("push", phase_id, head)
+            entry = journal.find(state, key)
+            if entry is None or entry["status"] != journal.DONE:
+                self._intend(state, key, "push", phase_id, {"branch": branch, "sha": head}, now)
+                if state["repo"]["backend"] == "rest":
+                    # A push to GitHub carries the user's credentials: it is sent from the
+                    # user's checkout, and no hook runs (D-044).
+                    workspace.push_commit(self.project, branch, sha=head, runner=self.runner)
+                else:
+                    workspace.push_branch(self._worktree(record), branch, sha=head, runner=self.runner)
+                journal.complete(state, key, result={"branch": branch, "sha": head}, now=now)
         title = squeeze(f"{phase_id}: {phase['title']}")
         body = briefs.pr_body(state, phase_id)
+        key = journal.key_for("pull_request", phase_id, f"r{record['round'] + 1}")
+        self._intend(state, key, "pull_request", phase_id, {"branch": branch, "target": target, "head": head}, now)
         # Look before creating: after an interruption the pull request may exist.
-        pull = self.github.find_pull(branch, target)
+        pull = hub.find_pull(branch, target)
         if record["pr"] is not None and (pull is None or pull.number != record["pr"]):
             # The phase has its pull request. Another one, or none, is not
             # written to and not replaced by a second one.
@@ -1288,9 +1488,17 @@ class Engine:
             return [_block(state, "pr_head", now=now, detail=detail, recheck=True)]
         created = pull is None
         if pull is None:
-            pull = self.github.create_pull(branch, target, title, body)
-        else:
-            pull = self.github.update_pull(pull.number, title=title, body=body)
+            try:
+                pull = hub.create_pull(branch, target, title, body)
+            except Conflict:
+                # Created by an earlier attempt whose answer was lost: find it, never create a second one.
+                pull = hub.find_pull(branch, target)
+                if pull is None:
+                    raise
+                created = False
+        if not created:
+            pull = hub.update_pull(pull.number, title=title, body=body)
+        journal.complete(state, key, result={"number": pull.number, "head": pull.head_sha, "created": created}, now=now)
         if pull.head_sha != head or pull.state != "open" or pull.merged:
             detail = f"pull request #{pull.number} is {pull.state} at {_short(pull.head_sha)}, verified {_short(head)}"
             return [_block(state, "pr_head", now=now, detail=detail, recheck=True)]
@@ -1310,6 +1518,50 @@ class Engine:
                 "pushed": state["repo"]["push"],
             }
         ]
+
+    def _merge_check(self, state: dict[str, Any], pending: Pending, now: str) -> list[dict[str, Any]]:
+        """Evaluate the merge gate on facts read now; record the decision. Nothing is merged."""
+        phase_id = str(pending.phase_id)
+        record = state["execution"]["phases"][phase_id]
+        hub = self._hub(state)
+        slug = state["repo"]["slug"]
+        if state["repo"]["backend"] == "rest":
+            name = str(slug)
+        else:
+            # The simulated repository has a name of its own.
+            name = hub.repo_facts().full_name
+        last = record["reviews"][-1] if record["reviews"] else None
+        review_fact = None
+        if last is not None:
+            review_fact = gate.ReviewFact(
+                verdict=last["verdict"], pr=last["pr"], head=last["head_sha"], base=last["base_sha"],
+                round=last["round"], blocking=sum(1 for item in last["findings"] if item.get("blocking")),
+            )
+        checked = record["verifications"][-1] if record["verifications"] else None
+        verification = None
+        if checked is not None and checked["status"] != verify.STATUS_ABSENT:
+            verification = gate.VerificationFact(sha=checked["sha"], passed=checked["status"] == verify.STATUS_PASS)
+        expected = gate.Expected(
+            project_id=state["project_id"], repo=name, target=state["repo"]["target"], phase_id=phase_id,
+            pr_number=int(record["pr"]), head_ref=record["branch"], review=review_fact, verification=verification,
+            local_checks_agreed=bool(state["agreed_checks"]),
+            lease_held=leases.status(state, self.owner, now) == leases.MINE,
+            paused=state["pause_requested"],
+            permits=rights.permits(state, repo=slug, branch=state["repo"]["target"], now=now),
+        )
+
+        def results(github: Any, sha: str, *, required: Any, workflows: bool) -> ciwait.Results:
+            return ciwait.wait(github, sha, required=required, workflows=workflows, limit=self.wait_limit,
+                               sleep=self._sleep)
+
+        decision, _ = gate.check(hub, expected, results=results)
+        event = {"event": "gate_checked", "phase": phase_id, "pr": record["pr"], **decision.to_dict()}
+        reasons = "; ".join(f"{item.code}: {item.text}" for item in decision.refusals)
+        if decision.allowed:
+            detail = f"pull request #{record['pr']} at {_short(decision.head)} on {_short(decision.base)}"
+            return [event, _block(state, "merge_gate", now=now, detail=detail, recheck=True)]
+        code = "gate_wait" if decision.retry else "gate_refused"
+        return [event, _block(state, code, now=now, detail=reasons, recheck=True)]
 
     # -- execution: results of the agents -------------------------------------------
 
@@ -1399,7 +1651,7 @@ class Engine:
         )
         # The report is about one commit. It counts only while the pull
         # request still points at that commit.
-        pull = self.github.get_pull(record["pr"])
+        pull = self._hub(state).get_pull(record["pr"])
         if pull.head_sha != record["head_sha"] or pull.state != "open" or pull.merged:
             # Nothing of the report is recorded. The run stops with the fact,
             # and ``resume`` looks again.
@@ -1458,7 +1710,7 @@ class Engine:
         record = state["execution"]["phases"].get(current) if current is not None else None
         if record is None or record["stage"] != "REVIEW" or record["pr"] is None:
             return None
-        pull = self.github.get_pull(record["pr"])
+        pull = self._hub(state).get_pull(record["pr"])
         if pull.head_sha == record["head_sha"] and pull.state == "open" and not pull.merged:
             return None
         return (
@@ -1720,7 +1972,7 @@ class Engine:
             action,
             actions.actor_of(action),
             actions.role_of(action),
-            guide.for_action(action),
+            guide.for_action(action, session=self._session),
             render.status_text(state),
             _summary(state),
         )

@@ -15,7 +15,7 @@ import re
 import shlex
 from typing import Any, Iterable
 
-from gvidanto.clock import is_time
+from gvidanto.clock import is_time, parse_time
 from gvidanto.errors import StateError, ValidationError
 from gvidanto.state import MODES, PERMISSION_KINDS, grant_for
 from gvidanto.textutil import looks_secret, redact, secret_excerpt, squeeze
@@ -47,7 +47,7 @@ _OPTION_KEYS = {"id", "text", "consequence"}
 _CHECK_REQUIRED = {"id", "title", "argv"}
 _CHECK_OPTIONAL = {"cwd", "timeout"}
 _ANSWER_REQUIRED = {"id", "quote"}
-_ANSWER_OPTIONAL = {"choice", "text", "delegated"}
+_ANSWER_OPTIONAL = {"choice", "text", "delegated", "expires_at"}
 
 # Question, consequence of a grant, consequence of a refusal. ``{repo}`` and
 # ``{branch}`` name what the right is for; ``{prefix}`` is the branch prefix
@@ -573,6 +573,14 @@ def apply_answers(
         delegated = answer.get("delegated", False)
         if not isinstance(delegated, bool):
             problems.append(f"{place}.delegated: expected true or false")
+        expires = answer.get("expires_at")
+        if expires is not None:
+            if not is_time(expires):
+                problems.append(f"{place}.expires_at: expected a time such as 2030-01-01T00:00:00Z, or null")
+            elif parse_time(expires) <= parse_time(now):
+                problems.append(f"{place}.expires_at: the time has already passed")
+            elif question is not None and (question["kind"] != "permission" or choice != GRANT):
+                problems.append(f"{place}.expires_at: only a granted right can expire")
         if question is None or len(problems) != before:
             continue
 
@@ -614,7 +622,7 @@ def apply_answers(
                         "question_id": identifier,
                         "quote": redact(quote.strip()),
                         "at": now,
-                        "expires_at": None,
+                        "expires_at": expires if choice == GRANT else None,
                     }
                 )
         else:

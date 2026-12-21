@@ -208,6 +208,8 @@ def check_claims(result: DemoResult, project: Path, runner: proc.Runner = proc.r
             problems.append(f"the checks did not pass on the reviewed commit {review['head_sha'][:12]}")
     if names[-1] != "ESCALATE":
         problems.append(f"the run did not stop at the merge gate but at {names[-1]}")
+    elif not str(result.actions[-1].get("reason", "")).startswith("the merge gate allows the merge"):
+        problems.append(f"the merge gate did not allow the merge: {result.actions[-1].get('reason')}")
 
 
 def _summary(result: DemoResult, project: Path) -> list[str]:

@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import re
+import time
 from pathlib import Path
 from typing import Any
 
@@ -94,7 +95,27 @@ def write_text_atomic(path: os.PathLike[str] | str, text: str) -> None:
         handle.write(text)
         handle.flush()
         os.fsync(handle.fileno())
-    os.replace(temporary, target)
+    replace_file(temporary, target)
+
+
+#: How long a replacement is retried while another program holds the target open (Windows only).
+_REPLACE_TRIES = (0.05, 0.1, 0.2, 0.4, 0.8)
+
+
+def replace_file(source: os.PathLike[str] | str, target: os.PathLike[str] | str) -> None:
+    """``os.replace``, retried for a moment when Windows reports the target as in use.
+
+    A virus scanner or a search indexer may open a file that was just
+    written; Windows then refuses to replace it for a short while. Any
+    other error, and the last refusal, is raised.
+    """
+    for pause in _REPLACE_TRIES if os.name == "nt" else ():
+        try:
+            os.replace(source, target)
+            return
+        except PermissionError:
+            time.sleep(pause)
+    os.replace(source, target)
 
 
 def dump_json(value: Any) -> str:

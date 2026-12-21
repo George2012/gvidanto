@@ -1,0 +1,412 @@
+"""The store on a service branch, against a real remote in a directory (P2-AC2, P2-AC3)."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import shutil
+import tempfile
+import unittest
+from pathlib import Path
+
+import _support  # noqa: F401
+from _support import FakeClock, real_git
+
+from gvidanto import branchstore, lease, state as state_module
+from gvidanto.branchstore import BranchStore
+from gvidanto.errors import GitError, LeaseHeld, NoActiveRun, StateError, StoreConflict, ValidationError
+from gvidanto.store import LocalStore
+
+PROJECT = "reports-export"
+VIEWS = state_module.VIEW_NAMES
+BRANCH = "gvidanto/_state/main"
+REF = "refs/heads/" + BRANCH
+ONE = "session-0001"
+TWO = "session-0002"
+
+
+def new_state(project_id: str = PROJECT) -> dict:
+    """A run that has just started; the request is not ASCII on purpose."""
+    detection = {"mode": "GOAL", "stages": [], "evidence": [], "ambiguous_order": False}
+    return state_module.new_state(
+        project_id=project_id, request_text="Добавить экспорт отчёта", mode="GOAL", detection=detection,
+        target="main", now="2030-01-01T00:00:00Z", slug="example/reports",
+    )
+
+
+def snapshot(base: Path) -> dict[str, bytes | None]:
+    """Every directory (``None``) and every file (its bytes) below ``base``."""
+    return {
+        item.relative_to(base).as_posix(): (item.read_bytes() if item.is_file() else None)
+        for item in sorted(base.rglob("*"))
+    }
+
+
+class Remote(unittest.TestCase):
+    """A bare repository with a ``main`` branch, and clones of it."""
+
+    def setUp(self) -> None:
+        self.base = Path(tempfile.mkdtemp(prefix="gvidanto-branchstore-"))
+        self.addCleanup(shutil.rmtree, self.base, ignore_errors=True)
+        self.remote = self.base / "remote.git"
+        self.remote.mkdir()
+        real_git(self.remote, "init", "--quiet", "--bare", "--initial-branch=main")
+        seed = self.clone("seed", checkout=False)
+        (seed / "README.md").write_bytes(b"# Reports\n")
+        real_git(seed, "add", "-A")
+        real_git(seed, "commit", "--quiet", "-m", "Start")
+        real_git(seed, "push", "--quiet", "origin", "HEAD:refs/heads/main")
+        self.one = self.clone("one")
+        self.two = self.clone("two")
+        self.clock = FakeClock()
+
+    def clone(self, name: str, checkout: bool = True) -> Path:
+        path = self.base / name
+        real_git(self.base, "clone", "--quiet", str(self.remote), str(path))
+        for key, value in (("user.name", "Example Person"), ("user.email", "person@example.invalid"),
+                           ("commit.gpgsign", "false"), ("core.autocrlf", "true")):
+            real_git(path, "config", "--local", key, value)
+        return path
+
+    def store(self, project: Path) -> BranchStore:
+        return BranchStore(project / ".gvidanto", project, target="main", clock=self.clock)
+
+    def head(self) -> str | None:
+        found = real_git(self.remote, "for-each-ref", "--format=%(objectname)", REF).strip()
+        return found or None
+
+    def tree(self, commit: str | None = None) -> list[str]:
+        return real_git(self.remote, "ls-tree", "-r", "--name-only", commit or REF).split()
+
+    def blob(self, name: str, commit: str | None = None) -> bytes:
+        from gvidanto import proc
+
+        return proc.run_bytes(["git", f"--git-dir={self.remote}", "cat-file", "blob", f"{commit or REF}:{name}"]).stdout
+
+    def commits(self) -> list[str]:
+        return real_git(self.remote, "rev-list", "--first-parent", REF).split()
+
+
+class ChangeSetTest(Remote):
+    def test_a_new_run_is_one_commit_without_a_parent(self) -> None:
+        self.assertIsNone(self.head())
+        store = self.store(self.one)
+        stored = store.create(new_state())
+        self.assertEqual(len(self.commits()), 1)
+        self.assertEqual(real_git(self.remote, "rev-list", "--parents", "-n", "1", REF).split(), [self.head()])
+        self.assertEqual(sorted(self.tree()),
+                         sorted(["gvidanto.json", *[f"projects/{PROJECT}/{name}" for name in ("state.json", *VIEWS)]]))
+        self.assertEqual(real_git(self.remote, "log", "-1", "--format=%s", REF).strip(), f"gvidanto: {PROJECT} r0")
+        self.assertEqual(json.loads(self.blob(f"projects/{PROJECT}/state.json"))["views"], stored["views"])
+
+    def test_the_directory_and_the_branch_hold_the_same_bytes(self) -> None:
+        store = self.store(self.one)
+        current = store.create(new_state(), events=[{"event": "started"}])
+        current["prep"] = "PLAN"
+        store.save(current, expected_revision=0, events=[{"event": "planned", "note": "строка"}])
+        root = self.one / ".gvidanto"
+        for name in self.tree():
+            with self.subTest(name=name):
+                data = self.blob(name)
+                self.assertEqual((root / name).read_bytes(), data)
+                self.assertNotIn(b"\r", data)  # the clone converts line ends; the store does not
+        for name in VIEWS:
+            data = self.blob(f"projects/{PROJECT}/{name}")
+            self.assertEqual(hashlib.sha256(data).hexdigest(), current["views"][name])
+        marker = json.loads((root / branchstore.MARKER_NAME).read_text(encoding="utf-8"))
+        self.assertEqual(marker, {"schema": 1, "remote": "origin", "branch": BRANCH, "commit": self.head()})
+
+    def test_every_change_set_is_one_commit_on_the_one_before(self) -> None:
+        store = self.store(self.one)
+        current = store.create(new_state())
+        first = self.head()
+        current["prep"] = "PLAN"
+        store.save(current, expected_revision=0, events=[{"event": "planned"}])
+        second = self.head()
+        store.append_event(PROJECT, {"event": "noted"})
+        third = self.head()
+        self.assertEqual(self.commits(), [third, second, first])
+        self.assertEqual(real_git(self.remote, "log", "--format=%s", REF).split("\n")[:3],
+                         [f"gvidanto: {PROJECT}", f"gvidanto: {PROJECT} r1", f"gvidanto: {PROJECT} r0"])
+        self.assertEqual([item["event"] for item in store.events(PROJECT)][-2:], ["planned", "noted"])
+        self.assertEqual(store.load(PROJECT)["revision"], 1)
+
+    def test_reviews_and_verifications_are_kept_on_the_branch(self) -> None:
+        store = self.store(self.one)
+        store.create(new_state())
+        head = "a" * 40
+        report = {"verdict": "PASS", "round": 1, "head_sha": head, "note": "token ghp_" + "a1B2" * 9}
+        path = store.write_review(PROJECT, "p1", head, 1, report)
+        self.assertTrue(path.is_file())
+        name = f"projects/{PROJECT}/reviews/p1/{head}/1.json"
+        self.assertIn(name, self.tree())
+        self.assertNotIn(b"ghp_", self.blob(name))
+        before = self.head()
+        store.write_review(PROJECT, "p1", head, 1, report)  # the same report again changes nothing
+        self.assertEqual(self.head(), before)
+        with self.assertRaises(StoreConflict):
+            store.write_review(PROJECT, "p1", head, 1, {**report, "verdict": "CHANGES_REQUESTED"})
+        self.assertEqual(self.head(), before)
+        first = store.write_verification(PROJECT, "p1", head, {"sha": head, "passed": True})
+        second = store.write_verification(PROJECT, "p1", head, {"sha": head, "passed": False})
+        self.assertEqual((first.name, second.name), (f"{head}-1.json", f"{head}-2.json"))
+        self.assertIn(f"projects/{PROJECT}/verifications/p1/{head}-2.json", self.tree())
+
+    def test_nothing_of_the_users_checkout_is_touched(self) -> None:
+        (self.one / "notes.txt").write_bytes(b"work in progress\n")
+        real_git(self.one, "add", "notes.txt")
+        before = {name: real_git(self.one, *args) for name, args in {
+            "head": ("rev-parse", "HEAD"), "branch": ("symbolic-ref", "HEAD"),
+            "index": ("ls-files", "--stage"), "branches": ("for-each-ref", "refs/heads"),
+        }.items()}
+        store = self.store(self.one)
+        current = store.create(new_state())
+        current["prep"] = "PLAN"
+        store.save(current, expected_revision=0)
+        after = {name: real_git(self.one, *args) for name, args in {
+            "head": ("rev-parse", "HEAD"), "branch": ("symbolic-ref", "HEAD"),
+            "index": ("ls-files", "--stage"), "branches": ("for-each-ref", "refs/heads"),
+        }.items()}
+        self.assertEqual(after, before)
+        self.assertEqual((self.one / "notes.txt").read_bytes(), b"work in progress\n")
+
+    def test_the_service_branch_shares_nothing_with_the_target_and_is_never_merged(self) -> None:
+        main = real_git(self.remote, "rev-parse", "refs/heads/main").strip()
+        store = self.store(self.one)
+        current = store.create(new_state())
+        store.save(current, expected_revision=0)
+        self.assertEqual(real_git(self.remote, "rev-parse", "refs/heads/main").strip(), main)
+        self.assertEqual(real_git(self.remote, "rev-list", "--count", f"{main}..{REF}").strip(), "2")
+        self.assertEqual(real_git(self.remote, "rev-list", "--count", f"{REF}..{main}").strip(), "1")
+        with self.assertRaises(Exception):
+            real_git(self.remote, "merge-base", main, REF)
+
+    def test_a_write_outside_a_change_set_is_refused(self) -> None:
+        store = self.store(self.one)
+        with self.assertRaises(StateError):
+            store._put(store.root / "gvidanto.json", "{}")
+        self.assertFalse((store.root / "gvidanto.json").exists())
+
+
+class TwoCheckoutsTest(Remote):
+    def started(self) -> tuple[BranchStore, BranchStore]:
+        first, second = self.store(self.one), self.store(self.two)
+        first.create(new_state())
+        return first, second
+
+    def test_another_checkout_reads_what_the_first_wrote(self) -> None:
+        first, second = self.started()
+        self.assertEqual(second.active_project(), PROJECT)
+        self.assertEqual(second.load(PROJECT), first.load(PROJECT))
+        self.assertEqual(snapshot(self.two / ".gvidanto" / "projects"), snapshot(self.one / ".gvidanto" / "projects"))
+        with self.assertRaises(StoreConflict):
+            second.create(new_state("another-run"))
+
+    def test_a_writer_that_read_an_older_revision_gets_a_conflict_and_reads_again(self) -> None:
+        first, second = self.started()
+        mine, theirs = first.load(PROJECT), second.load(PROJECT)
+        mine["prep"] = "PLAN"
+        first.save(mine, expected_revision=0)
+        head = self.head()
+        theirs["mode"] = "PLAN"
+        with self.assertRaises(StoreConflict):
+            second.save(theirs, expected_revision=0)
+        self.assertEqual((theirs["revision"], self.head()), (0, head))
+        again = second.load(PROJECT)
+        self.assertEqual((again["revision"], again["prep"]), (1, "PLAN"))
+        again["mode"] = "PLAN"
+        second.save(again, expected_revision=1)
+        self.assertEqual(first.load(PROJECT)["revision"], 2)
+        self.assertEqual(len(self.commits()), 3)
+
+    def test_two_pushes_at_once_the_remote_takes_one(self) -> None:
+        first, second = self.started()
+        mine, theirs = first.load(PROJECT), second.load(PROJECT)
+        mine["prep"] = "PLAN"
+        theirs["mode"] = "PLAN"
+        push = second._push
+
+        def late(commit: str) -> None:
+            first.save(mine, expected_revision=0)  # the other writer gets there between the read and the push
+            push(commit)
+
+        second._push = late  # type: ignore[method-assign]
+        before = snapshot(self.two / ".gvidanto")
+        with self.assertRaises(StoreConflict) as caught:
+            second.save(theirs, expected_revision=0)
+        self.assertEqual(caught.exception.detail["remote"], self.head())
+        after = snapshot(self.two / ".gvidanto")
+        self.assertEqual(after, before)  # nothing was written here for the push that lost
+        self.assertEqual(theirs["revision"], 0)
+        second._push = push  # type: ignore[method-assign]
+        self.assertEqual(second.load(PROJECT)["prep"], "PLAN")
+        self.assertEqual(len(self.commits()), 2)
+
+    def test_two_managers_start_at_once_and_exactly_one_proceeds(self) -> None:
+        first, second = self.started()
+        now = "2030-01-01T00:10:00Z"
+        mine, theirs = first.load(PROJECT), second.load(PROJECT)
+        self.assertEqual((lease.status(mine, ONE, now), lease.status(theirs, TWO, now)), (lease.FREE, lease.FREE))
+        lease.acquire(mine, ONE, now)
+        lease.acquire(theirs, TWO, now)
+        outcomes = []
+        for store, value in ((first, mine), (second, theirs)):
+            try:
+                store.save(value, expected_revision=0)
+                outcomes.append("proceeds")
+            except StoreConflict:
+                outcomes.append("conflict")
+        self.assertEqual(outcomes, ["proceeds", "conflict"])
+        seen = second.load(PROJECT)
+        self.assertEqual((seen["lease"]["owner"], seen["lease"]["generation"]), (ONE, 1))
+        with self.assertRaises(LeaseHeld):
+            lease.acquire(seen, TWO, now)
+        # After the lease ended the second manager takes it, with the next generation.
+        later = "2030-01-01T00:30:00Z"
+        lease.acquire(seen, TWO, later)
+        second.save(seen, expected_revision=1)
+        back = first.load(PROJECT)
+        with self.assertRaises(LeaseHeld):
+            lease.confirm(back, ONE, 1, later)
+        self.assertEqual(back["lease"]["generation"], 2)
+
+    def test_a_push_that_landed_without_an_answer_is_found_and_not_repeated(self) -> None:
+        first, _ = self.started()
+        current = first.load(PROJECT)
+        current["prep"] = "PLAN"
+        push = first._push
+
+        def silent(commit: str) -> None:
+            push(commit)
+            raise GitError("the connection was closed before the answer")
+
+        first._push = silent  # type: ignore[method-assign]
+        first.save(current, expected_revision=0)
+        self.assertEqual((current["revision"], len(self.commits())), (1, 2))
+        first._push = push  # type: ignore[method-assign]
+        self.assertEqual(first.load(PROJECT)["revision"], 1)
+
+    def test_a_push_the_remote_refuses_for_its_own_reason_is_not_a_conflict(self) -> None:
+        first, _ = self.started()
+        current = first.load(PROJECT)
+        current["prep"] = "PLAN"
+
+        def refused(commit: str) -> None:
+            raise GitError("git push failed with exit code 1: GH013: Repository rule violations found")
+
+        first._push = refused  # type: ignore[method-assign]
+        before = snapshot(self.one / ".gvidanto")
+        with self.assertRaises(GitError) as caught:
+            first.save(current, expected_revision=0)
+        self.assertNotIsInstance(caught.exception, StoreConflict)
+        self.assertEqual(snapshot(self.one / ".gvidanto"), before)
+        self.assertEqual((current["revision"], len(self.commits())), (0, 1))
+
+    def test_a_crash_between_the_push_and_the_directory_loses_nothing(self) -> None:
+        first, _ = self.started()
+        current = first.load(PROJECT)
+        current["prep"] = "PLAN"
+        first.save(current, expected_revision=0)
+        root = self.one / ".gvidanto"
+        # As if the process had stopped right after the push of revision 1.
+        marker = json.loads((root / branchstore.MARKER_NAME).read_text(encoding="utf-8"))
+        marker["commit"] = self.commits()[1]
+        (root / branchstore.MARKER_NAME).write_text(json.dumps(marker), encoding="utf-8")
+        old = self.blob(f"projects/{PROJECT}/state.json", self.commits()[1])
+        (root / "projects" / PROJECT / "state.json").write_bytes(old)
+        self.assertEqual(self.store(self.one).load(PROJECT)["revision"], 1)
+
+
+class RefusalsTest(Remote):
+    def test_a_rewritten_or_deleted_service_branch_is_reported_not_followed(self) -> None:
+        store = self.store(self.one)
+        current = store.create(new_state())
+        first = self.head()
+        current["prep"] = "PLAN"
+        store.save(current, expected_revision=0)
+        real_git(self.remote, "update-ref", REF, first)  # somebody moved the branch back
+        with self.assertRaises(ValidationError) as caught:
+            store.load(PROJECT)
+        self.assertIn("rewritten", str(caught.exception))
+        with self.assertRaises(ValidationError):
+            store.save(current, expected_revision=1)
+        real_git(self.remote, "update-ref", "-d", REF)
+        with self.assertRaises(ValidationError) as caught:
+            store.load(PROJECT)
+        self.assertIn("gone", str(caught.exception))
+
+    def test_a_tree_the_store_did_not_write_is_refused(self) -> None:
+        store = self.store(self.one)
+        store.create(new_state())
+        base = self.head()
+        link = real_git(self.remote, "hash-object", "-w", "--stdin", input="../../outside").strip()
+        for mode, kind, name in (("120000", "blob", "link"), ("100755", "blob", "run.sh"), ("100644", "blob", ".hidden"),
+                                 ("100644", "blob", "nul.json"), ("100644", "blob", "ends-with-a-dot.")):
+            with self.subTest(name=name):
+                inner = real_git(self.remote, "mktree", input=f"{mode} {kind} {link}\t{name}\n").strip()
+                projects = real_git(self.remote, "mktree", input=f"040000 tree {inner}\todd\n").strip()
+                root = real_git(self.remote, "mktree", input=f"040000 tree {projects}\tprojects\n").strip()
+                commit = real_git(self.remote, "commit-tree", "-p", base, "-m", "odd", root).strip()
+                real_git(self.remote, "update-ref", REF, commit)
+                with self.assertRaises(ValidationError) as caught:
+                    self.store(self.two).load(PROJECT)
+                self.assertIn("did not write", str(caught.exception))
+                self.assertFalse((self.two / ".gvidanto" / "projects" / "odd").exists())
+                real_git(self.remote, "update-ref", REF, base)
+                shutil.rmtree(self.two / ".gvidanto", ignore_errors=True)
+
+    def test_a_file_beside_the_store_stays_on_the_branch_and_is_not_copied(self) -> None:
+        store = self.store(self.one)
+        store.create(new_state())
+        base = self.head()
+        note = real_git(self.remote, "hash-object", "-w", "--stdin", input="by hand\n").strip()
+        listing = real_git(self.remote, "ls-tree", base) + f"100644 blob {note}\tREADME.md\n"
+        commit = real_git(self.remote, "commit-tree", "-p", base, "-m", "note",
+                          real_git(self.remote, "mktree", input=listing).strip()).strip()
+        real_git(self.remote, "update-ref", REF, commit)
+        current = store.load(PROJECT)
+        self.assertFalse((self.one / ".gvidanto" / "README.md").exists())
+        current["prep"] = "PLAN"
+        store.save(current, expected_revision=0)
+        self.assertIn("README.md", self.tree())
+
+    def test_a_checkout_with_a_local_store_is_not_taken_over(self) -> None:
+        LocalStore(self.one / ".gvidanto", self.clock).create(new_state())
+        before = snapshot(self.one / ".gvidanto")
+        for call in (lambda: self.store(self.one).load(PROJECT), lambda: self.store(self.one).create(new_state("other-run"))):
+            with self.assertRaises(StoreConflict) as caught:
+                call()
+            self.assertIn("local store", str(caught.exception))
+        self.assertEqual(snapshot(self.one / ".gvidanto"), before)
+        self.assertIsNone(self.head())
+
+    def test_a_checkout_follows_one_service_branch(self) -> None:
+        self.store(self.one).create(new_state())
+        other = BranchStore(self.one / ".gvidanto", self.one, target="release", clock=self.clock)
+        with self.assertRaises(StoreConflict):
+            other.load(PROJECT)
+
+    def test_reading_for_a_report_creates_nothing(self) -> None:
+        first, second = self.store(self.one), self.store(self.two)
+        with self.assertRaises(NoActiveRun):
+            second.read_only_load(PROJECT)
+        created = first.create(new_state())
+        self.assertEqual(second.read_only_load(PROJECT), state_module.validate_state(created))
+        self.assertFalse((self.two / ".gvidanto").exists())
+        with self.assertRaises(NoActiveRun):
+            second.read_only_load("another-run")
+        with self.assertRaises(ValidationError):
+            second.read_only_load("../x")
+
+    def test_an_unreachable_remote_is_an_error_and_not_an_empty_store(self) -> None:
+        store = self.store(self.one)
+        store.create(new_state())
+        shutil.move(str(self.remote), str(self.base / "moved.git"))
+        with self.assertRaises(GitError):
+            store.load(PROJECT)
+        with self.assertRaises(GitError):
+            self.store(self.two).active_project()
+
+
+if __name__ == "__main__":
+    unittest.main()

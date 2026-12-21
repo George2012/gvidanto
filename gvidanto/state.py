@@ -13,7 +13,7 @@ from typing import Any
 from gvidanto.clock import compact, is_time, parse_time
 from gvidanto.errors import StateError, ValidationError
 
-SCHEMA = 1
+SCHEMA = 2
 
 #: Rights the owner decides one by one. Nothing here is implied by another.
 PERMISSION_KINDS = (
@@ -59,6 +59,10 @@ WAIT_STATES = (
 )
 
 QUESTION_KINDS = ("product", "permission")
+#: External writes that are journalled: the intent before, the result after.
+OPERATION_KINDS = ("push", "pull_request", "comment")
+#: ``intended``: the write may or may not have happened; ``unknown``: it was sent and no answer came.
+OPERATION_STATUSES = ("intended", "done", "failed", "unknown")
 GRANT_DECISIONS = ("granted", "refused")
 
 #: Names of the generated views, in the order they are written.
@@ -95,6 +99,8 @@ _TOP_LEVEL = {
     "plan_version": int,
     "execution": dict,
     "wait": (dict, type(None)),
+    "operations": list,
+    "lease": (dict, type(None)),
     "pause_requested": bool,
     "counters": dict,
     "views": dict,
@@ -132,6 +138,12 @@ _PHASE_EXEC_KEYS = {
     "pending_fix",
 }
 _WAIT_KEYS = {"state", "since", "observation", "next_step", "wake"}
+_OPERATION_KEYS = {
+    "key", "kind", "phase_id", "intent", "status", "result", "error", "attempts", "intended_at", "finished_at",
+}
+_LEASE_KEYS = {"owner", "generation", "acquired_at", "renewed_at", "expires_at"}
+_OPERATION_KEY = re.compile(r"^[a-z_]+(?::[A-Za-z0-9][A-Za-z0-9._-]{0,63}){1,4}\Z")
+_OWNER = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{5,63}\Z")
 
 
 def _is_device_name(value: str) -> bool:
@@ -224,6 +236,8 @@ def new_state(
         "plan_version": 0,
         "execution": {"current": None, "phases": {}},
         "wait": None,
+        "operations": [],
+        "lease": None,
         "pause_requested": False,
         "counters": {"survey_rounds": 0, "actions": 0},
         "views": {},
@@ -503,6 +517,80 @@ def _check_plan(problems: list[str], plan: dict[str, Any]) -> None:
             seen.add(identifier.lower())
 
 
+def is_owner_id(value: Any) -> bool:
+    """Whether ``value`` can name a manager: a session identifier or a generated one."""
+    return isinstance(value, str) and bool(_OWNER.match(value))
+
+
+def is_operation_key(value: Any) -> bool:
+    return isinstance(value, str) and bool(_OPERATION_KEY.match(value))
+
+
+def _check_operation(problems: list[str], where: str, item: Any, seen: set[str]) -> None:
+    if not isinstance(item, dict):
+        problems.append(f"{where}: expected an object")
+        return
+    if not _keys(problems, where, item, _OPERATION_KEYS):
+        return
+    if not is_operation_key(item["key"]):
+        problems.append(f"{where}.key: not an operation key")
+    elif item["key"] in seen:
+        problems.append(f"{where}.key: {item['key']!r} is used twice")
+    else:
+        seen.add(item["key"])
+    if item["kind"] not in OPERATION_KINDS:
+        problems.append(f"{where}.kind: unknown operation")
+    if item["status"] not in OPERATION_STATUSES:
+        problems.append(f"{where}.status: unknown status")
+    _optional_text(problems, f"{where}.phase_id", item["phase_id"])
+    _optional_text(problems, f"{where}.error", item["error"])
+    if not isinstance(item["intent"], dict):
+        problems.append(f"{where}.intent: expected an object")
+    if item["result"] is not None and not isinstance(item["result"], dict):
+        problems.append(f"{where}.result: expected an object or null")
+    if not _is(item["attempts"], int) or item["attempts"] < 1:
+        problems.append(f"{where}.attempts: expected a number from 1")
+    if not is_time(item["intended_at"]):
+        problems.append(f"{where}.intended_at: expected a time")
+    if item["finished_at"] is not None and not is_time(item["finished_at"]):
+        problems.append(f"{where}.finished_at: expected a time or null")
+    if item["status"] == "done" and item["result"] is None:
+        problems.append(f"{where}: an operation that is done has a result")
+    if item["status"] in ("done", "failed") and item["finished_at"] is None:
+        problems.append(f"{where}: an operation that ended has the time it ended")
+
+
+def _check_lease(problems: list[str], lease: Any) -> None:
+    if lease is None:
+        return
+    if not _keys(problems, "lease", lease, _LEASE_KEYS):
+        return
+    if not _is(lease["generation"], int) or lease["generation"] < 1:
+        problems.append("lease.generation: expected a number from 1")
+    if lease["owner"] is None:
+        # Released: the generation stays, so that a later holder gets a higher one.
+        return
+    if not is_owner_id(lease["owner"]):
+        problems.append("lease.owner: not a manager identifier")
+    for key in ("acquired_at", "renewed_at", "expires_at"):
+        if not is_time(lease[key]):
+            problems.append(f"lease.{key}: expected a time")
+
+
+def upgrade(value: Any) -> Any:
+    """A stored state in the form this version reads.
+
+    Schema 1 had no operation journal and no lease; both start empty. Anything
+    else is returned as it is, for :func:`validate_state` to judge.
+    """
+    if isinstance(value, dict) and value.get("schema") == 1 and "operations" not in value and "lease" not in value:
+        value = dict(value)
+        value["schema"] = 2
+        value["operations"] = []
+        value["lease"] = None
+    return value
+
+
 def validate_state(value: Any) -> dict[str, Any]:
     """Return ``value`` when it is a well-formed state; raise otherwise.
 
@@ -598,6 +686,11 @@ def validate_state(value: Any) -> dict[str, Any]:
         for key in ("observation", "next_step", "wake"):
             if not isinstance(wait[key], str):
                 problems.append(f"wait.{key}: expected text")
+
+    seen_keys: set[str] = set()
+    for index, item in enumerate(value["operations"]):
+        _check_operation(problems, f"operations[{index}]", item, seen_keys)
+    _check_lease(problems, value["lease"])
 
     for key, count in value["counters"].items():
         if not _is(count, int) or count < 0:

@@ -31,7 +31,7 @@ from gvidanto.errors import GitError, ProjectError, ReadOnlyViolation, UsageErro
 from gvidanto.gitio import Git, is_branch_name
 from gvidanto.paths import same_path
 from gvidanto.state import is_phase_id, is_project_id, phase_branch
-from gvidanto.textutil import redact, tail
+from gvidanto.textutil import redact, replace_file, tail
 
 #: Directory of the run inside the user's project, and the work trees in it.
 RUN_DIRECTORY = ".gvidanto"
@@ -40,6 +40,10 @@ WORK_DIRECTORY = "work"
 EXCLUDE_LINE = "/" + RUN_DIRECTORY + "/"
 #: Every branch this module creates or pushes for a user starts with this.
 BRANCH_PREFIX = "gvidanto/"
+#: The branch that keeps the memory of the runs for one target branch. The
+#: underscore keeps it apart from every phase branch: no project identifier
+#: starts with one.
+STORE_BRANCH_PREFIX = BRANCH_PREFIX + "_state/"
 #: File inside ``.git`` that marks a repository created by this module.
 SANDBOX_MARKER = "gvidanto-sandbox"
 
@@ -113,6 +117,40 @@ def _phase_branch_name(value: str) -> str | None:
 
 def _commit(value: str) -> str | None:
     return None if is_commit_sha(value) else "a commit must be given by its full SHA"
+
+
+def store_branch(target: str) -> str:
+    """The service branch for the runs that aim at ``target``."""
+    if not isinstance(target, str) or not is_branch_name(target) or not is_branch_name(STORE_BRANCH_PREFIX + target):
+        raise UsageError(f"not a branch name: {target!r}")
+    return STORE_BRANCH_PREFIX + target
+
+
+def is_store_branch(name: object) -> bool:
+    return (
+        isinstance(name, str)
+        and name.startswith(STORE_BRANCH_PREFIX)
+        and is_branch_name(name)
+        and is_branch_name(name[len(STORE_BRANCH_PREFIX):])
+    )
+
+
+def _store_refspec(value: str) -> str | None:
+    """One commit, given by its full SHA, to the service branch. Never forced."""
+    source, colon, destination = value.partition(":")
+    prefix = "refs/heads/"
+    name = destination[len(prefix):] if destination.startswith(prefix) else ""
+    if not colon or not is_commit_sha(source) or not is_store_branch(name):
+        return "only <full sha>:refs/heads/gvidanto/_state/<target> can be pushed to the service branch"
+    return None
+
+
+_STORE_MESSAGE = re.compile(r"gvidanto: [a-z0-9][a-z0-9 ._-]{0,99}\Z")
+
+
+def _store_message(value: str) -> str | None:
+    # Written by the store from identifiers and numbers: no text of a person or an agent.
+    return None if _STORE_MESSAGE.match(value) else "not a message of the service-branch store"
 
 
 def _refspec_branch(value: str) -> str | None:
@@ -254,6 +292,22 @@ ALLOWED_FORMS: tuple[_Form, ...] = (
         "push", ("push",),
         flags=_flags("--quiet", "--no-follow-tags"), required=_flags("--no-follow-tags"),
         positional=(_remote_name, _phase_refspec), remote=True, timeout=REMOTE_TIMEOUT,
+    ),
+    # The service-branch store. It builds its commits from objects: no work
+    # tree, no index and no checked-out branch is touched.
+    _Form(
+        "hash-object", ("hash-object",),
+        flags=_flags("-w", "--no-filters", "--stdin"), required=_flags("-w", "--no-filters", "--stdin"),
+    ),
+    _Form("mktree", ("mktree",), flags=_flags("-z"), required=_flags("-z")),
+    _Form(
+        "commit-tree", ("commit-tree",),
+        required=_flags("-m"), valued={"-p": _commit, "-m": _store_message}, positional=(_commit,),
+    ),
+    _Form(
+        "push (service branch)", ("push",),
+        flags=_flags("--quiet", "--no-follow-tags"), required=_flags("--no-follow-tags"),
+        positional=(_remote_name, _store_refspec), remote=True, timeout=REMOTE_TIMEOUT,
     ),
     _Form(
         "clone", ("clone",),
@@ -421,10 +475,8 @@ class GitWrite:
             if _TRANSPORT_HELPER.match(address):
                 raise ReadOnlyViolation(f"remote {name!r} uses a transport helper, which can run a program")
 
-    def run(
-        self, args: Sequence[str], *, timeout: float | None = None, input: str | None = None
-    ) -> proc.Completed:
-        """Run an allowed write. Anything else raises and nothing is run."""
+    def _allowed(self, args: Sequence[str]) -> _Form:
+        """The form of an allowed write. Anything else raises and nothing is run."""
         sandbox = is_sandbox(self.directory)
         form, positional, problem = _resolve(args, sandbox=sandbox)
         if form is not None:
@@ -434,6 +486,13 @@ class GitWrite:
             raise ReadOnlyViolation(f"not an allowed git write: git {shown} ({problem})")
         if form.remote:
             self._require_configured_remote(positional[0])
+        return form
+
+    def run(
+        self, args: Sequence[str], *, timeout: float | None = None, input: str | None = None
+    ) -> proc.Completed:
+        """Run an allowed write. Anything else raises and nothing is run."""
+        form = self._allowed(args)
         extra: dict[str, Any] = {} if input is None else {"input": input}
         done = self._runner(
             self._argv(args), env=self._env, timeout=form.timeout if timeout is None else timeout, **extra
@@ -445,6 +504,24 @@ class GitWrite:
                 detail={"exit_code": done.returncode},
             )
         return done
+
+    def hash_object(self, data: bytes) -> str:
+        """Keep ``data`` as an object, byte for byte, and return its name.
+
+        The content goes in as bytes: as text, its line ends would be
+        rewritten on the way, and no filter of the repository is applied.
+        """
+        args = ["hash-object", "-w", "--no-filters", "--stdin"]
+        form = self._allowed(args)
+        done = proc.run_bytes(self._argv(args), env=self._env, timeout=form.timeout, input=data)
+        name = done.stdout.decode("ascii", errors="replace").strip()
+        if not done.ok or not is_commit_sha(name):
+            excerpt = tail(redact(done.stderr.strip()), lines=20, limit=2000)
+            raise GitError(
+                f"git {form.name} failed with exit code {done.returncode}: {excerpt or 'no output'}",
+                detail={"exit_code": done.returncode},
+            )
+        return name
 
 
 # -- reading helpers ----------------------------------------------------------
@@ -499,7 +576,7 @@ def _write_bytes_atomic(path: Path, data: bytes) -> None:
         handle.write(data)
         handle.flush()
         os.fsync(handle.fileno())
-    os.replace(temporary, path)
+    replace_file(temporary, path)
 
 
 def ensure_excluded(project: os.PathLike[str] | str, *, runner: proc.Runner = proc.run) -> bool:
@@ -743,6 +820,30 @@ def push_branch(
 
 
 # -- clean copies and sandboxes -------------------------------------------------
+
+
+def push_commit(
+    project: os.PathLike[str] | str,
+    branch: str,
+    *,
+    sha: str,
+    remote: str = "origin",
+    runner: proc.Runner = proc.run,
+) -> None:
+    """Push one verified commit of a phase branch to a real remote, from the user's checkout.
+
+    This push carries the user's credentials, so it runs where the user
+    works, never in the work tree of a phase, and no hook runs at all: a
+    hook path of the configuration could name a file the Implementer wrote.
+    Git accepts it only as a fast-forward; nothing is forced.
+    """
+    sha = _require_sha(sha, "sha")
+    if not is_phase_branch(branch):
+        raise UsageError(f"not a phase branch: {branch!r}")
+    env = proc.base_env({"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "core.hooksPath", "GIT_CONFIG_VALUE_0": os.devnull})
+    GitWrite(project, runner, env=env).run(
+        ["push", "--quiet", "--no-follow-tags", remote, f"{sha}:refs/heads/{branch}"]
+    )
 
 
 def remove_tree(path: os.PathLike[str] | str) -> None:

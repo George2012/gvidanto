@@ -24,7 +24,7 @@ from typing import Any, Iterable, Iterator
 from gvidanto import render
 from gvidanto.clock import Clock, compact, is_time, seconds_between, utc_now
 from gvidanto.errors import NoActiveRun, StoreConflict, ValidationError
-from gvidanto.state import VIEW_NAMES, is_phase_id, is_project_id, validate_state
+from gvidanto.state import VIEW_NAMES, is_phase_id, is_project_id, upgrade, validate_state
 from gvidanto.textutil import dump_json, redact, sha256_bytes, sha256_text, write_text_atomic
 
 INDEX_NAME = "gvidanto.json"
@@ -107,9 +107,32 @@ class LocalStore:
     asks ``clock`` exactly once.
     """
 
+    #: A lock older than this was left behind by a writer that died.
+    lock_stale_seconds: float = LOCK_STALE_SECONDS
+
     def __init__(self, root: Path, clock: Clock = utc_now) -> None:
         self.root = Path(root)
         self._clock = clock
+
+    # -- the three ways a file is written -------------------------------------
+    #
+    # Every write of the store goes through one of them, inside the lock, so
+    # that a store which keeps its files somewhere else changes only these.
+
+    def _put(self, path: Path, text: str) -> None:
+        write_text_atomic(path, text)
+
+    def _put_new(self, path: Path, data: bytes) -> bool:
+        """Create ``path`` with ``data``; ``False`` when the name is taken."""
+        path.parent.mkdir(parents=True, exist_ok=True)
+        return _create_exclusive(path, data)
+
+    def _add(self, path: Path, data: bytes) -> None:
+        handle = os.open(path, os.O_CREAT | os.O_APPEND | os.O_WRONLY | _BINARY)
+        try:
+            os.write(handle, data)
+        finally:
+            os.close(handle)
 
     # -- places ---------------------------------------------------------------
 
@@ -181,7 +204,7 @@ class LocalStore:
             value = json.loads(data.decode("utf-8"))
         except ValueError as error:
             raise ValidationError(f"{STATE_NAME} of {project_id!r} is damaged", problems=[str(error)]) from None
-        state = validate_state(value)
+        state = validate_state(upgrade(value))
         if state["project_id"] != project_id:
             raise ValidationError(
                 f"{STATE_NAME} of {project_id!r} belongs to another run",
@@ -243,7 +266,7 @@ class LocalStore:
                 "active": project_id,
                 "archived": index["archived"],
             }
-            write_text_atomic(self.root / INDEX_NAME, dump_json(index))
+            self._put(self.root / INDEX_NAME, dump_json(index))
         state["views"] = fresh["views"]
         return state
 
@@ -302,7 +325,7 @@ class LocalStore:
             index["active"] = None
             if project_id not in index["archived"]:
                 index["archived"].append(project_id)
-            write_text_atomic(self.root / INDEX_NAME, dump_json(index))
+            self._put(self.root / INDEX_NAME, dump_json(index))
 
     def append_event(self, project_id: str, event: dict[str, Any]) -> None:
         """Add one entry to the journal. Token-like text never reaches the file."""
@@ -346,7 +369,7 @@ class LocalStore:
         with self._locked():
             found = _read_bytes(path)
             if found is None:
-                write_text_atomic(path, text)
+                self._put(path, text)
             elif found != text.encode("utf-8"):
                 raise StoreConflict(f"another report is already stored for round {round} of {phase_id}")
         return path
@@ -380,7 +403,7 @@ class LocalStore:
                     if match:
                         taken.append(int(match.group(1)))
             path = folder / f"{sha}-{max(taken) + 1}.json"
-            write_text_atomic(path, text)
+            self._put(path, text)
         return path
 
     # -- one change set -------------------------------------------------------
@@ -410,19 +433,18 @@ class LocalStore:
                 {"event": "manual_edit_preserved", "file": name, "copy": kept, "sha256": sha256_bytes(found)}
             )
 
-        write_text_atomic(directory / STATE_NAME, state_text)
+        self._put(directory / STATE_NAME, state_text)
         for name in VIEW_NAMES:
-            write_text_atomic(directory / name, texts[name])
+            self._put(directory / name, texts[name])
         self._append(fresh["project_id"], preserved + records, now)
 
-    @staticmethod
-    def _keep_copy(directory: Path, name: str, data: bytes, now: str) -> str:
+    def _keep_copy(self, directory: Path, name: str, data: bytes, now: str) -> str:
         stem, _, suffix = name.rpartition(".")
         base = f"{stem}.manual-{compact(now)}"
         number = 1
         while True:
             candidate = f"{base}.{suffix}" if number == 1 else f"{base}-{number}.{suffix}"
-            if _create_exclusive(directory / candidate, data):
+            if self._put_new(directory / candidate, data):
                 return candidate
             number += 1
 
@@ -450,12 +472,7 @@ class LocalStore:
             entry = dict(record)
             entry.setdefault("at", now)
             lines.append(json.dumps(entry, ensure_ascii=False, sort_keys=True, allow_nan=False) + "\n")
-        path = self.project_dir(project_id) / EVENTS_NAME
-        handle = os.open(path, os.O_CREAT | os.O_APPEND | os.O_WRONLY | _BINARY)
-        try:
-            os.write(handle, "".join(lines).encode("utf-8"))
-        finally:
-            os.close(handle)
+        self._add(self.project_dir(project_id) / EVENTS_NAME, "".join(lines).encode("utf-8"))
 
     # -- lock -----------------------------------------------------------------
 
@@ -508,10 +525,10 @@ class LocalStore:
     def _is_stale(self, path: Path, data: bytes, now: str) -> bool:
         created = _lock_fields(data).get("created_at")
         if is_time(created):
-            return seconds_between(created, now) > LOCK_STALE_SECONDS
+            return seconds_between(created, now) > self.lock_stale_seconds
         # No readable time inside: a writer died while creating the file.
         try:
-            return time.time() - path.stat().st_mtime > LOCK_STALE_SECONDS
+            return time.time() - path.stat().st_mtime > self.lock_stale_seconds
         except OSError:
             return False
 

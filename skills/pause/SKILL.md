@@ -17,7 +17,7 @@ Run exactly this command. Start with `python3`; only if the shell answers that
 the command does not exist, repeat it with `python`, then with `py -3`.
 
 ```
-python3 "${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py" pause --repo "${CLAUDE_PROJECT_DIR}" --json
+python3 "${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py" pause --repo "${CLAUDE_PROJECT_DIR}" --session "${CLAUDE_SESSION_ID}" --json
 ```
 
 Show the user the content of `text` in the language they write in (in

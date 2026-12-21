@@ -1,14 +1,26 @@
 """What the phase cycle needs from GitHub.
 
-The engine talks to this interface only, so that the same cycle runs against
-the offline simulator (``gvidanto/sim.py``) and, later, against the REST
-adapter. The interface holds pull requests and nothing else in this version.
+The engine and the merge gate talk to this interface only, so that the same
+cycle runs against the offline simulator (``gvidanto/sim.py``) and against
+the REST adapter (``gvidanto/ghrest.py``). Every value here is a typed fact
+that one of the two implementations observed at the time of the call. Free
+text that people or programs wrote on GitHub (a title, a body, a comment) is
+carried as text and is never read as a decision.
 """
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from typing import Any, Protocol, runtime_checkable
+
+#: Values of ``CheckRun.status`` that mean "not finished yet".
+CHECK_RUN_OPEN = ("queued", "in_progress", "waiting", "requested", "pending")
+#: Values of ``CheckRun.conclusion`` that GitHub itself accepts for a required check.
+CHECK_RUN_GOOD = ("success", "neutral", "skipped")
+#: Values of ``CommitStatus.state``.
+STATUS_STATES = ("error", "failure", "pending", "success")
+#: Values of ``Review.state``.
+REVIEW_STATES = ("APPROVED", "CHANGES_REQUESTED", "COMMENTED", "DISMISSED", "PENDING")
 
 
 @dataclass(frozen=True)
@@ -27,6 +39,169 @@ class PullRequest:
     title: str
     body: str
     html_url: str
+    #: ``owner/name`` of the repository the head branch lives in; ``None`` when it was deleted.
+    head_repo: str | None = None
+    base_repo: str | None = None
+    #: GitHub's own, lazily computed opinion. ``None`` means "not computed yet", never "yes".
+    mergeable: bool | None = None
+    #: ``clean``, ``dirty``, ``blocked``, ``behind``, ``unstable``, ``draft``, ``has_hooks`` or ``unknown``.
+    mergeable_state: str = "unknown"
+    merge_commit_sha: str | None = None
+    author: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
+class RepoFacts:
+    """The repository itself."""
+
+    full_name: str
+    default_branch: str
+    private: bool
+    archived: bool = False
+    #: The rights GitHub reports for the caller. A reported right is not a proven one.
+    permissions: dict[str, bool] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
+class CheckRun:
+    """One check run of one commit."""
+
+    id: int
+    name: str
+    head_sha: str
+    status: str
+    conclusion: str | None
+    #: The GitHub App that reported it. A required check may name the app it accepts.
+    app_id: int | None = None
+    app_slug: str | None = None
+    started_at: str | None = None
+    completed_at: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
+class CommitStatus:
+    """The latest commit status of one context."""
+
+    context: str
+    state: str
+    created_at: str | None = None
+    creator: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
+class RequiredCheck:
+    """A result GitHub demands before a merge. ``app_id`` is ``None`` when any source counts."""
+
+    context: str
+    app_id: int | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
+class BranchRules:
+    """What GitHub demands before a merge into one branch, as far as it could be read.
+
+    ``unreadable`` names every source of rules that did not answer (classic
+    protection needs a right the caller may not have). ``unknown`` names
+    rule types this module does not understand. Either one means that a
+    mandatory condition may exist that nobody verified.
+    """
+
+    branch: str
+    required_checks: tuple[RequiredCheck, ...] = ()
+    #: The branch must be up to date with its base before a merge.
+    strict: bool = False
+    required_approvals: int = 0
+    code_owner_review: bool = False
+    last_push_approval: bool = False
+    conversation_resolution: bool = False
+    merge_queue: bool = False
+    required_deployments: tuple[str, ...] = ()
+    required_signatures: bool = False
+    linear_history: bool = False
+    #: A rule restricts who may update the branch at all.
+    restricted_updates: bool = False
+    unknown: tuple[str, ...] = ()
+    unreadable: tuple[str, ...] = ()
+
+    @property
+    def complete(self) -> bool:
+        """Every source answered and every rule was understood."""
+        return not self.unknown and not self.unreadable
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
+class Review:
+    """One submitted review of a pull request."""
+
+    id: int
+    state: str
+    user: str | None = None
+    commit_id: str | None = None
+    submitted_at: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
+class Comment:
+    """One comment in the conversation of a pull request."""
+
+    id: int
+    body: str
+    user: str | None = None
+    created_at: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
+class Comparison:
+    """How ``head`` relates to ``base``."""
+
+    #: ``ahead``, ``behind``, ``diverged`` or ``identical``.
+    status: str
+    ahead_by: int
+    behind_by: int
+    merge_base_sha: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
+class Automation:
+    """Signs that a push or a merge starts something outside the repository.
+
+    These are signs, not proof: a workflow file says what may run, and a
+    past deployment says that something deployed before.
+    """
+
+    #: Names of the workflows that are active.
+    workflows: tuple[str, ...] = ()
+    #: Environments that exist in the repository settings.
+    environments: tuple[str, ...] = ()
+    #: At least one deployment was recorded.
+    deployments: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -34,7 +209,36 @@ class PullRequest:
 
 @runtime_checkable
 class GitHub(Protocol):
-    """Pull-request operations of one repository."""
+    """The operations of one repository that the phase cycle uses.
+
+    A read raises :class:`gvidanto.errors.GitHubError` (or a subclass) when
+    GitHub did not give a complete answer. A caller must treat that as
+    "unknown", never as "nothing there".
+    """
+
+    # -- facts ---------------------------------------------------------------
+
+    def repo_facts(self) -> RepoFacts:
+        """The repository: name, default branch, visibility."""
+        ...
+
+    def branch_sha(self, branch: str) -> str | None:
+        """The commit a branch points at, or ``None`` when the branch does not exist."""
+        ...
+
+    def compare(self, base: str, head: str) -> Comparison:
+        """How the commit or branch ``head`` relates to ``base``."""
+        ...
+
+    def branch_rules(self, branch: str) -> BranchRules:
+        """What GitHub demands before a merge into ``branch``."""
+        ...
+
+    def automation(self) -> Automation:
+        """Workflows, environments and deployments of the repository."""
+        ...
+
+    # -- pull requests -------------------------------------------------------
 
     def find_pull(self, head_ref: str, base_ref: str) -> PullRequest | None:
         """The open pull request from ``head_ref`` into ``base_ref``, if any."""
@@ -50,4 +254,26 @@ class GitHub(Protocol):
 
     def get_pull(self, number: int) -> PullRequest:
         """The pull request with fresh head and base commits."""
+        ...
+
+    def list_reviews(self, number: int) -> list[Review]:
+        """Every submitted review, oldest first."""
+        ...
+
+    def list_comments(self, number: int) -> list[Comment]:
+        """The conversation of the pull request, oldest first."""
+        ...
+
+    def create_comment(self, number: int, body: str) -> Comment:
+        """Add one comment to the conversation."""
+        ...
+
+    # -- results of a commit -------------------------------------------------
+
+    def list_check_runs(self, sha: str) -> list[CheckRun]:
+        """The latest check run of every check of exactly this commit."""
+        ...
+
+    def list_statuses(self, sha: str) -> list[CommitStatus]:
+        """The latest commit status of every context of exactly this commit."""
         ...

@@ -47,6 +47,10 @@ FORM_NAMES = [
     "add",
     "commit",
     "push",
+    "hash-object",
+    "mktree",
+    "commit-tree",
+    "push (service branch)",
     "clone",
     "checkout --detach",
     "config --local user.name",
@@ -641,8 +645,68 @@ class WriteListTest(PlacesCase):
         self.assertEqual([form.name for form in workspace.ALLOWED_FORMS], FORM_NAMES)
         self.assertEqual(
             sorted({form.words[0] for form in workspace.ALLOWED_FORMS}),
-            ["add", "branch", "checkout", "clone", "commit", "config", "fetch", "init", "push", "remote", "worktree"],
+            ["add", "branch", "checkout", "clone", "commit", "commit-tree", "config", "fetch", "hash-object", "init",
+             "mktree", "push", "remote", "worktree"],
         )
+
+    def test_the_forms_of_the_service_branch_store(self) -> None:
+        one, two = "a" * 40, "b" * 40
+        branch = "refs/heads/gvidanto/_state/main"
+        accepted = [
+            ["hash-object", "-w", "--no-filters", "--stdin"],
+            ["mktree", "-z"],
+            ["commit-tree", "-m", "gvidanto: reports-export-20300101t000000z r5", one],
+            ["commit-tree", "-p", two, "-m", "gvidanto: index", one],
+            ["push", "--quiet", "--no-follow-tags", "origin", f"{one}:{branch}"],
+            ["push", "--no-follow-tags", "origin", f"{one}:refs/heads/gvidanto/_state/release/1.0"],
+        ]
+        for args in accepted:
+            with self.subTest(args=args):
+                self.assertIsNone(workspace.check_write(args))
+        refused = [
+            ["hash-object", "-w", "--stdin"],  # a filter of the repository would change the content
+            ["hash-object", "-w", "--no-filters", "--stdin", "file.txt"],
+            ["hash-object", "-w", "--no-filters", "--stdin", "--path=x"],
+            ["mktree"],
+            ["mktree", "-z", "--missing"],
+            ["commit-tree", one],
+            ["commit-tree", "-m", "Merge the owner allows it", one],
+            ["commit-tree", "-m", "gvidanto: r5\nSigned-off-by: somebody", one],
+            ["commit-tree", "-m", "gvidanto: r5", "HEAD^{tree}"],
+            ["commit-tree", "-m", "gvidanto: r5", "-p", "main", one],
+            ["commit-tree", "-m", "gvidanto: r5", "-p", one, "-p", two, one],
+            ["commit-tree", "-m", "gvidanto: r5", "-S", one],
+            ["push", "--no-follow-tags", "origin", f"+{one}:{branch}"],
+            ["push", "--no-follow-tags", "--force", "origin", f"{one}:{branch}"],
+            ["push", "--no-follow-tags", "--force-with-lease", "origin", f"{one}:{branch}"],
+            ["push", "--no-follow-tags", "origin", f":{branch}"],
+            ["push", "--no-follow-tags", "origin", f"{branch}:{branch}"],
+            ["push", "--no-follow-tags", "origin", f"{one}:refs/heads/main"],
+            ["push", "--no-follow-tags", "origin", f"{one}:refs/heads/gvidanto/_state/"],
+            ["push", "--no-follow-tags", "origin", f"{one}:refs/tags/gvidanto/_state/main"],
+            ["push", "--no-follow-tags", "https://example.invalid/x.git", f"{one}:{branch}"],
+            ["update-ref", branch, one],
+            ["read-tree", one],
+            ["update-index", "--add", "--cacheinfo", f"100644,{one},x"],
+            ["merge", "gvidanto/_state/main"],
+        ]
+        for args in refused:
+            with self.subTest(args=args):
+                self.assertIsNotNone(workspace.check_write(args))
+
+    def test_the_service_branch_is_never_a_phase_branch(self) -> None:
+        self.assertEqual(workspace.store_branch("main"), "gvidanto/_state/main")
+        self.assertEqual(workspace.store_branch("release/1.0"), "gvidanto/_state/release/1.0")
+        for name in ("gvidanto/_state/main", "gvidanto/_state/release/1.0"):
+            self.assertTrue(workspace.is_store_branch(name))
+            self.assertFalse(workspace.is_phase_branch(name))
+        for name in ("gvidanto/_state/", "gvidanto/_state", "gvidanto/state/main", "main", "gvidanto/_state/a..b",
+                     "gvidanto/_state/-x", "x/gvidanto/_state/main", None, 5):
+            self.assertFalse(workspace.is_store_branch(name), name)
+        self.assertFalse(workspace.is_store_branch(workspace.phase_branch("reports-export", "p1")))
+        for bad in ("", "a b", "a..b", "-x", "x.lock", None):
+            with self.subTest(bad=bad), self.assertRaises(errors.UsageError):
+                workspace.store_branch(bad)  # type: ignore[arg-type]
 
     def test_accepted_forms(self) -> None:
         for args in ACCEPTED:

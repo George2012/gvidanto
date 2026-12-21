@@ -1,21 +1,42 @@
-"""Pull requests without GitHub: the simulator behind the offline run.
+"""GitHub without GitHub: the simulator behind the offline run.
 
 It keeps what a pull request *is* (number, branches, title, body, state) in
 one JSON file and takes what a pull request *points at* from the Git
 repository at the moment of each call. A fix that is pushed to the same
 branch therefore shows up as a new head commit of the same number, as it
 does on GitHub. Nothing here contacts a network.
+
+Everything else a run can observe on GitHub (check runs, commit statuses,
+branch rules, reviews, comments, signs of automation) lives in a second
+file, ``facts.json``, next to the first. A test or a demo writes those
+facts with the ``set_*`` and ``add_*`` helpers; the interface only reads
+them. ``fail`` makes one call fail, before or after its effect, to play a
+lost response.
 """
 
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 from typing import Any
 
 from gvidanto import proc
 from gvidanto.errors import Conflict, GitError, NotFound, Unprocessable, UsageError, ValidationError
-from gvidanto.github import PullRequest
+from gvidanto.github import (
+    REVIEW_STATES,
+    STATUS_STATES,
+    Automation,
+    BranchRules,
+    CheckRun,
+    Comment,
+    CommitStatus,
+    Comparison,
+    PullRequest,
+    RepoFacts,
+    RequiredCheck,
+    Review,
+)
 from gvidanto.gitio import Git, is_branch_name
 from gvidanto.textutil import read_json, write_json_atomic
 
@@ -24,6 +45,25 @@ SCHEMA = 1
 REMOTE = "origin"
 
 _FILE_KEYS = {"schema", "next_number", "pulls"}
+FACTS_SCHEMA = 1
+FACTS_NAME = "facts.json"
+_SHA = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})\Z")
+#: Sections of the facts file and the type of each.
+_FACT_TYPES: dict[str, type] = {
+    "schema": int,
+    "next_id": int,
+    "repo": dict,
+    "pulls": dict,
+    "comments": dict,
+    "reviews": dict,
+    "check_runs": dict,
+    "statuses": dict,
+    "rules": dict,
+    "automation": dict,
+}
+#: What a test may set on a pull request beyond its stored record.
+_PULL_EXTRAS = {"mergeable": (bool, type(None)), "mergeable_state": (str,), "merge_commit_sha": (str, type(None))}
+
 _RECORD_TYPES = {
     "number": int,
     "state": str,
@@ -36,6 +76,27 @@ _RECORD_TYPES = {
 }
 
 
+def _fits(annotation: str, value: Any) -> bool:
+    """Whether ``value`` has the type a field of a fact is declared with."""
+    options = [part.strip() for part in annotation.split("|")]
+    if value is None:
+        return "None" in options
+    for option in options:
+        if option == "bool" and isinstance(value, bool):
+            return True
+        if option == "int" and isinstance(value, int) and not isinstance(value, bool):
+            return True
+        if option == "str" and isinstance(value, str):
+            return True
+        if option.startswith("tuple[str") and isinstance(value, tuple) and all(isinstance(item, str) for item in value):
+            return True
+        if option.startswith("tuple[RequiredCheck") and isinstance(value, tuple):
+            return True
+        if option.startswith("dict[") and isinstance(value, dict):
+            return all(isinstance(key, str) and isinstance(item, bool) for key, item in value.items())
+    return False
+
+
 class SimGitHub:
     """An implementation of :class:`gvidanto.github.GitHub` on local files."""
 
@@ -43,8 +104,10 @@ class SimGitHub:
         self.data_file = Path(data_file)
         self.repo = Path(repo)
         self._git = Git(str(repo), runner=runner)
+        self.facts_file = self.data_file.with_name(FACTS_NAME)
         #: Every call in order, with its arguments, for assertions.
         self.calls: list[tuple[str, dict[str, Any]]] = []
+        self._faults: list[dict[str, Any]] = []
 
     # -- storage ---------------------------------------------------------------
 
@@ -109,6 +172,9 @@ class SimGitHub:
             shas[key] = self._sha(record[key])
             if shas[key] is None:
                 raise GitError(f"branch {record[key]!r} of pull request #{record['number']} does not exist")
+        facts = self._facts()
+        extras = facts["pulls"].get(str(record["number"]), {})
+        is_open = record["state"] == "open"
         return PullRequest(
             number=record["number"],
             state=record["state"],
@@ -121,6 +187,12 @@ class SimGitHub:
             title=record["title"],
             body=record["body"],
             html_url=f"simulated://pulls/{record['number']}",
+            head_repo=facts["repo"]["full_name"],
+            base_repo=facts["repo"]["full_name"],
+            mergeable=extras.get("mergeable", True if is_open else None),
+            mergeable_state=extras.get("mergeable_state", "clean" if is_open else "unknown"),
+            merge_commit_sha=extras.get("merge_commit_sha"),
+            author="gvidanto-sim",
         )
 
     @staticmethod
@@ -132,7 +204,7 @@ class SimGitHub:
     # -- the interface -------------------------------------------------------------
 
     def find_pull(self, head_ref: str, base_ref: str) -> PullRequest | None:
-        self.calls.append(("find_pull", {"head_ref": head_ref, "base_ref": base_ref}))
+        self._enter("find_pull", {"head_ref": head_ref, "base_ref": base_ref})
         self._require_refs(head_ref, base_ref)
         for record in self._load()["pulls"]:
             if record["state"] == "open" and record["head_ref"] == head_ref and record["base_ref"] == base_ref:
@@ -140,9 +212,7 @@ class SimGitHub:
         return None
 
     def create_pull(self, head_ref: str, base_ref: str, title: str, body: str) -> PullRequest:
-        self.calls.append(
-            ("create_pull", {"head_ref": head_ref, "base_ref": base_ref, "title": title, "body": body})
-        )
+        self._enter("create_pull", {"head_ref": head_ref, "base_ref": base_ref, "title": title, "body": body})
         self._require_refs(head_ref, base_ref)
         if not isinstance(title, str) or not title.strip():
             raise UsageError("a pull request needs a title")
@@ -174,10 +244,11 @@ class SimGitHub:
         data["pulls"].append(record)
         data["next_number"] += 1
         write_json_atomic(self.data_file, data)
+        self._leave("create_pull")
         return self._view(record)
 
     def update_pull(self, number: int, *, title: str | None = None, body: str | None = None) -> PullRequest:
-        self.calls.append(("update_pull", {"number": number, "title": title, "body": body}))
+        self._enter("update_pull", {"number": number, "title": title, "body": body})
         if title is not None and (not isinstance(title, str) or not title.strip()):
             raise UsageError("a pull request needs a title")
         if body is not None and not isinstance(body, str):
@@ -191,8 +262,291 @@ class SimGitHub:
             record["body"] = body
         if json.dumps(record, sort_keys=True) != before:
             write_json_atomic(self.data_file, data)
+        self._leave("update_pull")
         return self._view(record)
 
     def get_pull(self, number: int) -> PullRequest:
-        self.calls.append(("get_pull", {"number": number}))
+        self._enter("get_pull", {"number": number})
         return self._view(self._record(self._load(), number))
+
+    def list_reviews(self, number: int) -> list[Review]:
+        self._enter("list_reviews", {"number": number})
+        self._record(self._load(), number)
+        return [self._made(Review, item, "reviews") for item in self._facts()["reviews"].get(str(number), [])]
+
+    def list_comments(self, number: int) -> list[Comment]:
+        self._enter("list_comments", {"number": number})
+        self._record(self._load(), number)
+        return [self._made(Comment, item, "comments") for item in self._facts()["comments"].get(str(number), [])]
+
+    def create_comment(self, number: int, body: str) -> Comment:
+        self._enter("create_comment", {"number": number, "body": body})
+        if not isinstance(body, str) or not body.strip():
+            raise UsageError("a comment needs text")
+        comment = self.add_comment(number, body, user="gvidanto-sim")
+        self._leave("create_comment")
+        return comment
+
+    def repo_facts(self) -> RepoFacts:
+        self._enter("repo_facts", {})
+        return self._made(RepoFacts, self._facts()["repo"], "repo")
+
+    def branch_sha(self, branch: str) -> str | None:
+        self._enter("branch_sha", {"branch": branch})
+        if not is_branch_name(branch):
+            raise UsageError(f"not a valid branch name: {branch!r}")
+        return self._sha(branch)
+
+    def compare(self, base: str, head: str) -> Comparison:
+        self._enter("compare", {"base": base, "head": head})
+        for value in (base, head):
+            self._require_sha(value)
+        counts = self._git.read_raw(["rev-list", "--left-right", "--count", f"{base}...{head}"])
+        parts = counts.stdout.split()
+        if not counts.ok or len(parts) != 2 or not all(part.isdigit() for part in parts):
+            raise NotFound("the simulator does not know one of the two commits")
+        behind, ahead = int(parts[0]), int(parts[1])
+        merge_base = self._git.read_raw(["merge-base", base, head])
+        status = "identical" if not ahead and not behind else "ahead" if not behind else "behind" if not ahead else "diverged"
+        return Comparison(
+            status=status,
+            ahead_by=ahead,
+            behind_by=behind,
+            merge_base_sha=merge_base.stdout.strip() if merge_base.ok and merge_base.stdout.strip() else None,
+        )
+
+    def branch_rules(self, branch: str) -> BranchRules:
+        self._enter("branch_rules", {"branch": branch})
+        if not is_branch_name(branch):
+            raise UsageError(f"not a valid branch name: {branch!r}")
+        return self._rules(branch, self._facts()["rules"].get(branch, {}))
+
+    def _rules(self, branch: str, fields: dict[str, Any]) -> BranchRules:
+        stored = dict(fields)
+        checks = stored.pop("required_checks", [])
+        if not isinstance(checks, list):
+            raise ValidationError(f"the simulator file is damaged: {self.facts_file}", problems=["rules: required_checks"])
+        for key in ("required_deployments", "unknown", "unreadable"):
+            if key in stored:
+                stored[key] = tuple(stored[key]) if isinstance(stored[key], list) else stored[key]
+        stored["required_checks"] = tuple(self._made(RequiredCheck, item, "rules") for item in checks)
+        return self._made(BranchRules, {"branch": branch, **stored}, "rules")
+
+    def automation(self) -> Automation:
+        self._enter("automation", {})
+        stored = dict(self._facts()["automation"])
+        for key in ("workflows", "environments"):
+            if isinstance(stored.get(key), list):
+                stored[key] = tuple(stored[key])
+        return self._made(Automation, stored, "automation")
+
+    def list_check_runs(self, sha: str) -> list[CheckRun]:
+        self._enter("list_check_runs", {"sha": sha})
+        self._require_sha(sha)
+        latest: dict[tuple[int | None, str], CheckRun] = {}
+        for item in self._facts()["check_runs"].get(sha, []):
+            run = self._made(CheckRun, {**item, "head_sha": sha} if isinstance(item, dict) else item, "check_runs")
+            key = (run.app_id, run.name)
+            if key not in latest or latest[key].id < run.id:
+                latest[key] = run
+        return sorted(latest.values(), key=lambda run: (run.name, run.id))
+
+    def list_statuses(self, sha: str) -> list[CommitStatus]:
+        self._enter("list_statuses", {"sha": sha})
+        self._require_sha(sha)
+        statuses = {}
+        for item in self._facts()["statuses"].get(sha, []):
+            status = self._made(CommitStatus, item, "statuses")
+            statuses[status.context] = status
+        return [statuses[context] for context in sorted(statuses)]
+
+    # -- faults: one call that fails ------------------------------------------------
+
+    def fail(self, operation: str, error: BaseException, *, after: bool = False, times: int = 1) -> None:
+        """Make the next ``times`` calls of ``operation`` raise ``error``.
+
+        With ``after`` the call first has its whole effect and then raises:
+        the answer of GitHub was lost on the way back.
+        """
+        if not hasattr(self, operation) or operation.startswith(("_", "set_", "add_", "fail")):
+            raise UsageError(f"the simulator has no operation {operation!r}")
+        self._faults.append({"operation": operation, "error": error, "after": after, "left": times})
+
+    def _fault(self, operation: str, after: bool) -> None:
+        for fault in self._faults:
+            if fault["operation"] == operation and fault["after"] is after and fault["left"] > 0:
+                fault["left"] -= 1
+                raise fault["error"]
+
+    def _enter(self, operation: str, arguments: dict[str, Any]) -> None:
+        self.calls.append((operation, arguments))
+        self._fault(operation, after=False)
+
+    def _leave(self, operation: str) -> None:
+        self._fault(operation, after=True)
+
+    # -- the facts file -------------------------------------------------------------
+
+    @staticmethod
+    def _require_sha(value: Any) -> None:
+        if not isinstance(value, str) or not _SHA.match(value):
+            raise UsageError("a full commit SHA is required")
+
+    def _facts(self) -> dict[str, Any]:
+        """The stored facts. A damaged file is reported, never repaired."""
+        if not self.facts_file.exists():
+            return {
+                "schema": FACTS_SCHEMA,
+                "next_id": 1,
+                "repo": {"full_name": "simulated/project", "default_branch": "main", "private": True},
+                "pulls": {},
+                "comments": {},
+                "reviews": {},
+                "check_runs": {},
+                "statuses": {},
+                "rules": {},
+                "automation": {},
+            }
+        try:
+            data = read_json(self.facts_file)
+        except (OSError, ValueError) as exc:
+            raise ValidationError(f"the simulator file cannot be read: {self.facts_file}: {exc}") from exc
+        problems: list[str] = []
+        if not isinstance(data, dict) or set(data) != set(_FACT_TYPES):
+            problems.append("expected an object with the keys " + ", ".join(sorted(_FACT_TYPES)))
+        else:
+            for key, expected in _FACT_TYPES.items():
+                if not isinstance(data[key], expected) or isinstance(data[key], bool):
+                    problems.append(f"{key}: expected {expected.__name__}")
+            if not problems and data["schema"] != FACTS_SCHEMA:
+                problems.append(f"schema: expected {FACTS_SCHEMA}")
+            if not problems and data["next_id"] < 1:
+                problems.append("next_id: expected a positive whole number")
+            if not problems:
+                for key in ("comments", "reviews", "check_runs", "statuses"):
+                    if not all(isinstance(items, list) for items in data[key].values()):
+                        problems.append(f"{key}: expected lists")
+                for key in ("pulls", "rules"):
+                    if not all(isinstance(item, dict) for item in data[key].values()):
+                        problems.append(f"{key}: expected objects")
+        if problems:
+            raise ValidationError(f"the simulator file is damaged: {self.facts_file}", problems=problems)
+        return data
+
+    def _made(self, kind: Any, item: Any, section: str) -> Any:
+        """A typed fact from a stored object; anything odd is a damaged file."""
+        problem = None
+        if not isinstance(item, dict):
+            problem = "expected an object"
+        else:
+            try:
+                made = kind(**item)
+            except TypeError as exc:
+                problem = str(exc)
+            else:
+                odd = [name for name, wanted in kind.__annotations__.items() if not _fits(wanted, getattr(made, name))]
+                if odd:
+                    problem = "wrong type of " + ", ".join(odd)
+                elif kind is Review and made.state not in REVIEW_STATES:
+                    problem = "unknown review state"
+                elif kind is CommitStatus and made.state not in STATUS_STATES:
+                    problem = "unknown status state"
+                else:
+                    return made
+        raise ValidationError(f"the simulator file is damaged: {self.facts_file}", problems=[f"{section}: {problem}"])
+
+    def _change(self, section: str, key: str | None, value: Any) -> dict[str, Any]:
+        facts = self._facts()
+        if key is None:
+            facts[section] = value
+        else:
+            facts[section][key] = value
+        write_json_atomic(self.facts_file, facts)
+        return facts
+
+    # -- what a test or a demo puts on "GitHub" -------------------------------------------
+
+    def set_repo(self, **fields: Any) -> None:
+        """Name, default branch and visibility of the simulated repository."""
+        repo = {**self._facts()["repo"], **fields}
+        self._made(RepoFacts, repo, "repo")
+        self._change("repo", None, repo)
+
+    def set_pull(self, number: int, **changes: Any) -> None:
+        """Close, merge or mark a pull request, or set GitHub's opinion about merging it."""
+        data = self._load()
+        record = self._record(data, number)
+        extras = dict(self._facts()["pulls"].get(str(number), {}))
+        for key, value in changes.items():
+            if key in ("state", "draft", "merged"):
+                record[key] = value
+            elif key in _PULL_EXTRAS and isinstance(value, _PULL_EXTRAS[key]):
+                extras[key] = value
+            else:
+                raise UsageError(f"the simulator cannot set {key!r} to {value!r}")
+        if not self._is_record(record):
+            raise UsageError("that is not a state a pull request can have")
+        write_json_atomic(self.data_file, data)
+        self._change("pulls", str(number), extras)
+
+    def set_check_runs(self, sha: str, runs: list[dict[str, Any]]) -> None:
+        """The check runs of one commit. Ids are given out when a run has none."""
+        self._require_sha(sha)
+        facts = self._facts()
+        stored = []
+        for run in runs:
+            item = {"status": "completed", "conclusion": "success", **run}
+            if "id" not in item:
+                item["id"] = facts["next_id"]
+                facts["next_id"] += 1
+            self._made(CheckRun, {**item, "head_sha": sha}, "check_runs")
+            stored.append(item)
+        facts["check_runs"][sha] = stored
+        write_json_atomic(self.facts_file, facts)
+
+    def set_statuses(self, sha: str, statuses: list[dict[str, Any]]) -> None:
+        self._require_sha(sha)
+        for item in statuses:
+            self._made(CommitStatus, item, "statuses")
+        self._change("statuses", sha, list(statuses))
+
+    def set_rules(self, branch: str, **fields: Any) -> None:
+        """What "GitHub" demands before a merge into ``branch``."""
+        if not is_branch_name(branch):
+            raise UsageError(f"not a valid branch name: {branch!r}")
+        stored = dict(fields)
+        stored["required_checks"] = [
+            item.to_dict() if isinstance(item, RequiredCheck) else item for item in stored.get("required_checks", [])
+        ]
+        for key in ("required_deployments", "unknown", "unreadable"):
+            if key in stored:
+                stored[key] = list(stored[key])
+        self._rules(branch, stored)  # a rule set that cannot be read back is refused before it is stored
+        self._change("rules", branch, stored)
+
+    def set_automation(self, *, workflows: list[str] | None = None, environments: list[str] | None = None,
+                       deployments: bool = False) -> None:
+        stored = {"workflows": list(workflows or []), "environments": list(environments or []), "deployments": deployments}
+        self._made(Automation, {**stored, "workflows": tuple(stored["workflows"]),
+                                "environments": tuple(stored["environments"])}, "automation")
+        self._change("automation", None, stored)
+
+    def add_review(self, number: int, state: str, *, user: str | None = None, commit_id: str | None = None) -> Review:
+        self._record(self._load(), number)
+        facts = self._facts()
+        item = {"id": facts["next_id"], "state": state, "user": user, "commit_id": commit_id, "submitted_at": None}
+        review = self._made(Review, item, "reviews")
+        facts["next_id"] += 1
+        facts["reviews"].setdefault(str(number), []).append(item)
+        write_json_atomic(self.facts_file, facts)
+        return review
+
+    def add_comment(self, number: int, body: str, *, user: str | None = None) -> Comment:
+        self._record(self._load(), number)
+        facts = self._facts()
+        item = {"id": facts["next_id"], "body": body, "user": user, "created_at": None}
+        comment = self._made(Comment, item, "comments")
+        facts["next_id"] += 1
+        facts["comments"].setdefault(str(number), []).append(item)
+        write_json_atomic(self.facts_file, facts)
+        return comment

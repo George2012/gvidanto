@@ -119,7 +119,7 @@ class SkillDefinitionsTest(unittest.TestCase):
         self.assertEqual(len(request), 1)
         self.assertEqual(
             sorted(json.loads(request[0])),
-            ["language", "plan_file", "plan_only", "simulate", "target", "text"],
+            ["language", "plan_file", "plan_only", "simulate", "store", "target", "text"],
         )
 
     def test_manager_rules_are_stated_where_the_loop_runs(self) -> None:

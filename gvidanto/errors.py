@@ -110,6 +110,12 @@ class StoreConflict(StateError):
     code = "STORE_CONFLICT"
 
 
+class LeaseHeld(StateError):
+    """Another manager holds the lock of the run and it has not expired."""
+
+    code = "LEASE_HELD"
+
+
 class SourceMissing(GvidantoError):
     """A document the user referred to cannot be read."""
 

@@ -19,7 +19,7 @@ SHA_B = "2" * 40
 def minimal() -> dict:
     """A valid state written out by hand, so that it does not depend on ``new_state``."""
     return {
-        "schema": 1,
+        "schema": 2,
         "project_id": "reports-export",
         "revision": 0,
         "created_at": NOW,
@@ -39,6 +39,8 @@ def minimal() -> dict:
         "plan_version": 0,
         "execution": {"current": None, "phases": {}},
         "wait": None,
+        "operations": [],
+        "lease": None,
         "pause_requested": False,
         "counters": {"survey_rounds": 0, "actions": 0},
         "views": {},
@@ -194,7 +196,7 @@ class ValidFormsTest(Base):
             state.validate_state(value)
 
     def test_the_constants_are_the_documented_lists(self):
-        self.assertEqual(state.SCHEMA, 1)
+        self.assertEqual(state.SCHEMA, 2)
         self.assertEqual(
             state.PERMISSION_KINDS,
             ("state_write", "push", "pull_request", "merge", "comment", "deploy", "paid", "background", "run_checks"),
@@ -261,6 +263,8 @@ class TopLevelTest(Base):
             "plan_version": "1",
             "execution": [],
             "wait": "PAUSED",
+            "operations": {},
+            "lease": [],
             "pause_requested": 0,
             "counters": [],
             "views": [],
@@ -304,7 +308,7 @@ class TopLevelTest(Base):
         self.assertEqual(len(found), 3)
 
     def test_another_schema_is_refused(self):
-        for schema in (0, 2):
+        for schema in (0, 1, 3):
             with self.subTest(schema=schema):
                 value = minimal()
                 value["schema"] = schema
@@ -1070,6 +1074,131 @@ class IdentifierTest(unittest.TestCase):
         first = state.make_project_id("Add report export", NOW)
         second = state.make_project_id("Add report export", "2030-01-01T00:00:01Z")
         self.assertNotEqual(first, second)
+
+
+def operation(**changes) -> dict:
+    value = {
+        "key": "pull_request:p1:main", "kind": "pull_request", "phase_id": "p1", "intent": {"head": "a" * 40},
+        "status": "intended", "result": None, "error": None, "attempts": 1, "intended_at": NOW, "finished_at": None,
+    }
+    value.update(changes)
+    return value
+
+
+def lease(**changes) -> dict:
+    value = {"owner": "session-0001", "generation": 1, "acquired_at": NOW, "renewed_at": NOW,
+             "expires_at": "2030-01-01T00:15:00Z"}
+    value.update(changes)
+    return value
+
+
+class OperationsAndLeaseTest(unittest.TestCase):
+    def problems(self, value: dict) -> list[str]:
+        with self.assertRaises(ValidationError) as caught:
+            state.validate_state(value)
+        return caught.exception.problems
+
+    def with_operations(self, *items) -> dict:
+        value = minimal()
+        value["operations"] = list(items)
+        return value
+
+    def with_lease(self, item) -> dict:
+        value = minimal()
+        value["lease"] = item
+        return value
+
+    def test_a_journal_and_a_lease_that_are_well_formed_pass(self):
+        done = operation(key="push:p1:" + "a" * 40, kind="push", status="done", result={"sha": "a" * 40}, finished_at=NOW)
+        lost = operation(key="comment:p1:review-1", kind="comment", status="unknown", error="no answer", attempts=2)
+        state.validate_state(self.with_operations(operation(), done, lost))
+        state.validate_state(self.with_lease(lease()))
+        state.validate_state(self.with_lease(
+            {"owner": None, "generation": 3, "acquired_at": None, "renewed_at": None, "expires_at": None}))
+
+    def test_operation_values(self):
+        cases = {
+            "key": ("", "pull_request", "Pull:p1", "pull_request:" + "x" * 65, "pull_request:p1:a b", 5, None),
+            "kind": ("merge", "", None),
+            "status": ("sent", "", None),
+            "phase_id": (5, []),
+            "intent": (None, [], "text"),
+            "result": ([], "text", 5),
+            "error": (5, []),
+            "attempts": (0, -1, True, "1", None),
+            "intended_at": ("", "2030-01-01", None),
+            "finished_at": ("", "2030-01-01", 5),
+        }
+        for key, values in cases.items():
+            for bad in values:
+                with self.subTest(key=key, bad=bad):
+                    found = self.problems(self.with_operations(operation(**{key: bad})))
+                    self.assertEqual(len(found), 1, found)
+                    self.assertIn(f"operations[0].{key}", found[0])
+
+    def test_an_operation_has_exactly_its_fields_and_a_key_of_its_own(self):
+        missing = operation()
+        del missing["intent"]
+        self.assertIn("missing intent", self.problems(self.with_operations(missing))[0])
+        self.assertIn("unknown extra", self.problems(self.with_operations(operation(extra=1)))[0])
+        self.assertIn("expected an object", self.problems(self.with_operations("push"))[0])
+        self.assertIn("used twice", self.problems(self.with_operations(operation(), operation()))[0])
+
+    def test_an_operation_that_ended_says_how_and_when(self):
+        self.assertIn("has a result", self.problems(self.with_operations(operation(status="done", finished_at=NOW)))[0])
+        self.assertIn("the time it ended",
+                      self.problems(self.with_operations(operation(status="done", result={"number": 1})))[0])
+        self.assertIn("the time it ended", self.problems(self.with_operations(operation(status="failed", error="no")))[0])
+
+    def test_lease_values(self):
+        cases = {
+            "owner": ("", "short", "has space in it", "x" * 65, 5),
+            "generation": (0, -1, True, "1", None),
+            "acquired_at": ("", None, "2030-01-01"),
+            "renewed_at": ("", None, 5),
+            "expires_at": ("", None, "soon"),
+        }
+        for key, values in cases.items():
+            for bad in values:
+                with self.subTest(key=key, bad=bad):
+                    found = self.problems(self.with_lease(lease(**{key: bad})))
+                    self.assertEqual(len(found), 1, found)
+                    self.assertIn(f"lease.{key}", found[0])
+        self.assertIn("missing owner", self.problems(self.with_lease({"generation": 1, "acquired_at": NOW,
+                                                                      "renewed_at": NOW, "expires_at": NOW}))[0])
+        self.assertIn("unknown pid", self.problems(self.with_lease(lease(pid=1)))[0])
+
+    def test_owner_identifiers(self):
+        for good in ("session-0001", "0f8fad5b-d9cb-469f-a165-70867728950e", "manager.20300101T000000Z.ab12"):
+            self.assertTrue(state.is_owner_id(good), good)
+        for bad in ("", "short", "-leading-dash", "has space", "semi;colon", "a/b/c/d/e/f", None, 12345678):
+            self.assertFalse(state.is_owner_id(bad), bad)
+
+    def test_a_state_of_the_first_schema_is_brought_forward(self):
+        old = minimal()
+        old["schema"] = 1
+        del old["operations"], old["lease"]
+        before = dict(old)
+        new = state.upgrade(old)
+        self.assertEqual(old, before)  # the value that was read is left as it is
+        self.assertEqual((new["schema"], new["operations"], new["lease"]), (2, [], None))
+        self.assertEqual(state.validate_state(new), minimal())
+
+    def test_nothing_else_is_brought_forward(self):
+        current = minimal()
+        self.assertIs(state.upgrade(current), current)
+        for odd in (None, [], "text", {"schema": 1, "operations": []}, {"schema": 3}, {"schema": 0}):
+            self.assertIs(state.upgrade(odd), odd)
+        claimed = minimal()
+        claimed["schema"] = 1
+        with self.assertRaises(ValidationError):
+            state.validate_state(state.upgrade(claimed))
+
+    def test_a_new_run_starts_with_an_empty_journal_and_no_lease(self):
+        detection = {"mode": "GOAL", "stages": [], "evidence": [], "ambiguous_order": False}
+        value = state.new_state(project_id="reports-export", request_text="Add report export", mode="GOAL",
+                                detection=detection, target="main", now=NOW)
+        self.assertEqual((value["schema"], value["operations"], value["lease"]), (2, [], None))
 
 
 if __name__ == "__main__":

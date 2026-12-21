@@ -348,7 +348,24 @@ class GhTransport:
         if isinstance(data, dict) and isinstance(data.get("message"), str):
             message = data["message"]
         message = message or _first_line(done.stderr) or f"HTTP {status}"
-        raise _error_for(status, message, headers, path)
+        error = _error_for(status, message, headers, path)
+        if isinstance(data, dict) and isinstance(data.get("errors"), list):
+            # A 422 says what was wrong only in this list ("A pull request already exists ...").
+            error.detail = _error_texts(data["errors"])
+        raise error
+
+
+def _error_texts(errors: list[Any], limit: int = 10) -> list[str]:
+    """The entries of GitHub's ``errors`` list as short lines of text."""
+    texts: list[str] = []
+    for item in errors[:limit]:
+        if isinstance(item, str):
+            texts.append(item[:300])
+        elif isinstance(item, dict):
+            parts = [item[key][:200] for key in ("resource", "field", "code", "message") if isinstance(item.get(key), str)]
+            if parts:
+                texts.append(" ".join(parts))
+    return texts
 
 
 def _error_for(status: int, message: str, headers: Mapping[str, str], path: str) -> GitHubError:

@@ -94,7 +94,7 @@ class SequenceTest(DemoCase):
             self.assertEqual([item["n"] for item in result.actions], list(range(1, 10)))
             last = result.actions[-1]
             self.assertEqual((last["actor"], last["phase_id"]), ("owner", "P1"))
-            self.assertEqual(last["reason"], "the merge gate is not part of this version")
+            self.assertTrue(last["reason"].startswith("the merge gate allows the merge, but merging is not part of this version: pull request #1 at "), last["reason"])
             revisions = [item["revision"] for item in result.actions]
             self.assertEqual(revisions, sorted(revisions))
             self.assertEqual(result.state["execution"]["phases"]["P1"]["stage"], "MERGE_CHECK")
@@ -202,7 +202,7 @@ class SequenceTest(DemoCase):
         for criterion in self.result.criteria:
             self.assertIn(criterion["text"], plan)
         self.assertIn("Keep the headers when the result is empty.", decisions)
-        self.assertIn("the merge gate is not part of this version", status)
+        self.assertIn("the merge gate allows the merge, but merging is not part of this version", status)
 
     def test_the_transcript_names_the_roles_as_scripted(self) -> None:
         lines = self.transcript.splitlines()
@@ -303,7 +303,7 @@ class AnswersTest(unittest.TestCase):
                 self.assertEqual((product[name]["answer"]["choice"], product[name]["answer"]["quote"]), (choice, words))
                 self.assertEqual(product[name]["status"], "resolved")
             rights = sorted(item["permission"] for item in state["questions"] if item["kind"] == "permission")
-            self.assertEqual(rights, ["pull_request", "push", "run_checks"])
+            self.assertEqual(rights, ["merge", "pull_request", "push", "run_checks"])
 
     def test_an_unknown_owner_is_refused_before_anything_is_built(self) -> None:
         with tempfile.TemporaryDirectory(prefix="gvidanto demo ") as tmp:

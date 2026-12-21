@@ -32,7 +32,7 @@ MAX_INPUT_BYTES = 4 * 1024 * 1024
 
 #: Options of ``start`` that describe the request. They belong to ``--text``;
 #: a request file carries them itself.
-_REQUEST_OPTIONS = ("plan", "target", "project", "language", "plan_only", "simulate")
+_REQUEST_OPTIONS = ("plan", "target", "project", "language", "plan_only", "simulate", "store")
 
 
 class _Parser(argparse.ArgumentParser):
@@ -74,6 +74,16 @@ def build_parser() -> argparse.ArgumentParser:
 
     commands.add_parser("version", help="print the version")
 
+    cmd = commands.add_parser(
+        "observe",
+        help="read the facts of one pull request on GitHub; changes nothing",
+        description="Read-only: the pull request, the rules of its base, the automation, its reviews and the "
+        "remote results of its head, as the merge gate reads them.",
+    )
+    cmd.add_argument("--repo", metavar="PATH", required=True, help="project directory whose origin is on GitHub")
+    cmd.add_argument("--pr", metavar="N", required=True, type=_revision, help="number of the pull request")
+    cmd.add_argument("--json", action="store_true", help="print JSON instead of text")
+
     cmd = _run_parser(
         commands,
         "start",
@@ -89,6 +99,11 @@ def build_parser() -> argparse.ArgumentParser:
     cmd.add_argument("--language", metavar="TAG", help="language of the user, such as en or pt-BR")
     cmd.add_argument("--plan-only", action="store_true", help="plan only; nothing is implemented without an order")
     cmd.add_argument("--simulate", action="store_true", help="simulate pull requests; nothing leaves this machine")
+    cmd.add_argument(
+        "--store",
+        choices=("local", "branch"),
+        help="keep the run in this checkout (local, the default) or on a service branch of the repository",
+    )
     cmd.add_argument(
         "--allow-self",
         action="store_true",
@@ -179,6 +194,11 @@ def _run_parser(commands: Any, name: str, summary: str, description: str) -> arg
     """A subcommand that works on the run of one project."""
     cmd = commands.add_parser(name, help=summary, description=description)
     cmd.add_argument("--repo", metavar="PATH", required=True, help="project directory")
+    cmd.add_argument(
+        "--session",
+        metavar="ID",
+        help="identifier of the Claude Code session that manages the run; it holds the run's lease",
+    )
     cmd.add_argument("--json", action="store_true", help="print JSON instead of text")
     return cmd
 
@@ -248,11 +268,11 @@ def _read_input(project: Path, name: str, what: str) -> str:
         raise ValidationError(f"the {what} is not UTF-8 text: {name}") from None
 
 
-def _engine(project: Path) -> Any:
+def _engine(project: Path, args: argparse.Namespace) -> Any:
     # Imported here, so that the diagnostics start without the engine.
     from gvidanto.engine import Engine
 
-    return Engine(project)
+    return Engine(project, session=getattr(args, "session", None) or None)
 
 
 def _request(args: argparse.Namespace, project: Path) -> Any:
@@ -273,6 +293,7 @@ def _request(args: argparse.Namespace, project: Path) -> Any:
         "language": args.language,
         "plan_only": args.plan_only,
         "simulate": args.simulate,
+        "store": args.store or "local",
     }
 
 
@@ -300,7 +321,7 @@ def _forget_request(project: Path, name: str) -> bool:
 
 def _run_start(args: argparse.Namespace, project: Path) -> Any:
     try:
-        return _engine(project).start(_request(args, project), allow_self=args.allow_self)
+        return _engine(project, args).start(_request(args, project), allow_self=args.allow_self)
     except GvidantoError as error:
         if args.request_json is not None and _forget_request(project, args.request_json):
             error.message += "; the request file was removed"
@@ -309,33 +330,33 @@ def _run_start(args: argparse.Namespace, project: Path) -> Any:
 
 
 def _run_step(args: argparse.Namespace, project: Path) -> Any:
-    return _engine(project).step()
+    return _engine(project, args).step()
 
 
 def _run_submit(args: argparse.Namespace, project: Path) -> Any:
     payload: Any = {} if args.empty else _read_input(project, args.result_file, "result file")
-    return _engine(project).submit(args.action, args.revision, payload)
+    return _engine(project, args).submit(args.action, args.revision, payload)
 
 
 def _run_status(args: argparse.Namespace, project: Path) -> Any:
-    return _engine(project).status()
+    return _engine(project, args).status()
 
 
 def _run_pause(args: argparse.Namespace, project: Path) -> Any:
-    return _engine(project).pause()
+    return _engine(project, args).pause()
 
 
 def _run_resume(args: argparse.Namespace, project: Path) -> Any:
     payload = _read_input(project, args.result_file, "language file") if args.result_file else None
-    return _engine(project).resume(payload)
+    return _engine(project, args).resume(payload)
 
 
 def _run_order(args: argparse.Namespace, project: Path) -> Any:
-    return _engine(project).order_execute(_read_input(project, args.result_file, "order file"))
+    return _engine(project, args).order_execute(_read_input(project, args.result_file, "order file"))
 
 
 def _run_archive(args: argparse.Namespace, project: Path) -> Any:
-    engine = _engine(project)
+    engine = _engine(project, args)
     engine.archive(_read_input(project, args.result_file, "order file"))
     return engine.status()
 
@@ -385,6 +406,24 @@ def _cmd_demo(args: argparse.Namespace) -> int:
     return EXIT_OK if result.ok else EXIT_BLOCKED
 
 
+def _cmd_observe(args: argparse.Namespace) -> int:
+    from gvidanto import ghapi, ghrest, observe
+    from gvidanto.gitio import Git
+
+    project = _project(args)
+    url = Git(str(project)).remote_url("origin")
+    if url is None:
+        raise ProjectError("the project has no origin remote")
+    try:
+        ref = ghapi.RepoRef.from_remote(url)
+    except UsageError as error:
+        raise ProjectError(f"the origin of the project is not a repository on GitHub: {error.message}") from None
+    github = ghrest.RestGitHub(ref, ghapi.GhTransport(ref.host))
+    found = observe.facts(github, args.pr)
+    _write(_dump(found) if args.json else observe.render(found))
+    return EXIT_BLOCKED if found["errors"] else EXIT_OK
+
+
 def _cmd_version(args: argparse.Namespace) -> int:
     _write(f"gvidanto {__version__}")
     return EXIT_OK
@@ -403,6 +442,7 @@ _COMMANDS: dict[str, Callable[[argparse.Namespace], int]] = {
     "order": _cmd_run(_run_order),
     "archive": _cmd_run(_run_archive),
     "demo": _cmd_demo,
+    "observe": _cmd_observe,
 }
 
 

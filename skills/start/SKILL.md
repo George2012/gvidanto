@@ -1,7 +1,7 @@
 ---
 name: start
 description: Start a Gvidanto project in this repository, or show the next step of the one that is already running. Use when the user runs /gvidanto:start, or asks Gvidanto to build, add or change something through phases, pull requests and independent review, or hands over a plan to carry out.
-argument-hint: "<what to build> | --plan FILE [--target BRANCH] [--plan-only] [--simulate]"
+argument-hint: "<what to build> | --plan FILE [--target BRANCH] [--plan-only] [--simulate] [--store-branch]"
 allowed-tools:
   - Bash(python3 "${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py" *)
   - Bash(python "${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py" *)
@@ -31,13 +31,14 @@ these fields:
   "target": null,
   "plan_only": false,
   "simulate": false,
+  "store": "local",
   "language": "en"
 }
 ```
 
 - `text`: what the user asks for, in their own words, unchanged and
-  untranslated. The options `--plan FILE`, `--target BRANCH`, `--plan-only`
-  and `--simulate` are not part of the request: leave them out of `text` and
+  untranslated. The options `--plan FILE`, `--target BRANCH`, `--plan-only`,
+  `--simulate` and `--store-branch` are not part of the request: leave them out of `text` and
   set the fields below instead. With `--plan FILE` and no other text, use a
   short sentence such as "Carry out the plan in FILE".
 - `plan_file`: the path after `--plan`, relative to the project, else `null`.
@@ -45,13 +46,15 @@ these fields:
 - `target`: the branch after `--target`, else `null` (the default branch).
 - `plan_only`: `true` only when the user asked for a plan without execution.
 - `simulate`: `true` only when the user asked for a simulation.
+- `store`: `"branch"` only when the user asked to keep the run on a service
+  branch of the repository (`--store-branch`), else `"local"`.
 - `language`: the language the user writes in, as a tag such as `en` or `ru`.
 
 Then run exactly this command. Start with `python3`; only if the shell answers
 that the command does not exist, repeat it with `python`, then with `py -3`.
 
 ```
-python3 "${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py" start --repo "${CLAUDE_PROJECT_DIR}" --request-json .gvidanto/run/inbox/request.json --json
+python3 "${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py" start --repo "${CLAUDE_PROJECT_DIR}" --session "${CLAUDE_SESSION_ID}" --request-json .gvidanto/run/inbox/request.json --json
 ```
 
 ## 2. Follow the answer
@@ -99,7 +102,7 @@ it is to be closed. Write `.gvidanto/run/inbox/close.json` with exactly
 `{"quote": "the user's own words"}` and run:
 
 ```
-python3 "${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py" archive --repo "${CLAUDE_PROJECT_DIR}" --result-file .gvidanto/run/inbox/close.json --json
+python3 "${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py" archive --repo "${CLAUDE_PROJECT_DIR}" --session "${CLAUDE_SESSION_ID}" --result-file .gvidanto/run/inbox/close.json --json
 ```
 
 Closing deletes nothing: branches, work trees and records of the closed run

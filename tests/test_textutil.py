@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import os
 import tempfile
 import unittest
 from pathlib import Path
 
+import _support  # noqa: F401
 from gvidanto import clock, textutil
 
 from _support import FakeClock
@@ -165,3 +167,37 @@ class ClockTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ReplaceTest(unittest.TestCase):
+    def test_a_target_that_is_briefly_in_use_is_replaced_after_a_retry(self) -> None:
+        import tempfile
+        from pathlib import Path
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as name:
+            source, target = Path(name) / "a.tmp", Path(name) / "a"
+            source.write_text("new", encoding="utf-8")
+            real = os.replace
+            refusals = [PermissionError(13, "in use")]
+
+            def flaky(src: str, dst: str) -> None:
+                if refusals:
+                    raise refusals.pop()
+                real(src, dst)
+
+            with mock.patch.object(textutil.os, "replace", flaky), mock.patch.object(textutil.time, "sleep"), \
+                    mock.patch.object(textutil.os, "name", "nt"):
+                textutil.replace_file(source, target)
+            self.assertEqual(target.read_text(encoding="utf-8"), "new")
+
+    def test_a_refusal_that_lasts_is_raised(self) -> None:
+        from unittest import mock
+
+        def refuse(src: str, dst: str) -> None:
+            raise PermissionError(13, "in use")
+
+        with mock.patch.object(textutil.os, "replace", refuse), mock.patch.object(textutil.time, "sleep"), \
+                mock.patch.object(textutil.os, "name", "nt"):
+            with self.assertRaises(PermissionError):
+                textutil.replace_file("a", "b")
