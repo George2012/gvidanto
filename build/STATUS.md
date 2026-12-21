@@ -37,15 +37,17 @@ Updated: 2026-12-20 (UTC)
 
 ## Next step
 
-Review round 1 of pull request #2 on `5cbaf38` asked for changes (2 major, 5
-minor, 4 notes; report in `build/reviews/P1/round-1-5cbaf38.md`). The answers
-are in commit `9eec234`, the new head of the pull request; the whole suite
-passed for it on four Python versions.
+Phase 1 is merged. Review round 2 of pull request #2 passed on `9eec234`
+(no blocker, no major, 6 minor, 2 notes; report in
+`build/reviews/P1/round-2-9eec234.md`), the whole suite had passed for that
+head on four Python versions, and `main` was moved to it as a fast-forward.
 
-Now: review round 2 on `9eec234` by a new reviewer in a new context. Then:
-the head compared with the reviewed commit, a fast-forward push of that
-commit to `main`, the post-merge check, and P2 "GitHub and storage" from the
-new `main`.
+Phase 2 (GitHub and storage) is in work on a local branch. Its first commit
+answers the findings of round 2. Done locally so far: the GitHub interface
+with the REST implementation and the simulator, results of a commit, the
+merge gate, the scope of rights, the operation journal, the lease, and the
+store on a service branch. Still to do: the engine and command wiring, the
+documents, the live read-only checks, the pull request and its review.
 
 ## Continuing in a new session
 
