@@ -20,25 +20,35 @@ check. You do not relay messages between agents.
   and reports each capability as `PASS`, `FAIL`, `NOT_RUN` or `UNSUPPORTED`.
   A right that was not exercised is reported as unverified, never as granted.
 - `/gvidanto:start`, `/gvidanto:resume`, `/gvidanto:status`, `/gvidanto:pause`
-  — one phase, from a request to a reviewed pull request on GitHub. The
+  — every phase of a plan, from a request to a merged pull request. The
   Manager asks everything it can foresee in one round, keeps a plan with
   verifiable criteria, has the phase implemented in a separate work tree,
   runs the agreed checks on the exact commit in a clean checkout, pushes the
   verified commit, opens the pull request, and gets an independent review for
   every new commit. Fixes go into the same pull request. The merge gate then
   reads every fact again (the head, the base, conflicts, rules, remote checks
-  and statuses, approvals, the owner's rights) and decides. A run can be
-  paused, and a new session continues it from the stored state; one session
-  holds a run at a time.
+  and statuses, approvals, the owner's rights) and decides. When it allows the
+  merge and the owner gave the right to merge, the module merges the pull
+  request once, with a method the repository allows, confirms the merge on
+  the target branch and runs the agreed checks there; only then does the next
+  phase start, from the updated target. A run can be paused before any of
+  these writes, and a new session continues it from the stored state; one
+  session holds a run at a time.
 - `gvidanto observe --repo <project> --pr <n>` — a read-only look at one pull
   request, as the merge gate sees it.
 - `gvidanto demo` — the same cycle offline, with scripted stand-ins for the
   roles, in a sandbox that is built for the purpose.
 
-What this version does **not** do yet: it does not merge. Every run ends at
-the merge gate, also when the gate allows the merge; the merge, the
-post-merge check and the next phase arrive with phase P3. `--simulate` keeps
-pull requests in a simulator file, so that nothing leaves the machine.
+Options of `start` that change the cycle: `--merge-method merge|squash|rebase`
+names the preferred merge method (used only when the repository allows it;
+otherwise the first allowed of squash, merge, rebase), and `--store-public`
+accepts a service branch (`--store branch`) in a public repository, where it
+publishes the memory of the run. `--simulate` keeps pull requests and merges
+in a simulator, so that nothing leaves the machine.
+
+What this version does **not** do yet: it cannot record the owner's ruling on
+a disputed finding and continue, and a merge through GitHub itself has not
+been run live yet (see [docs/CAPABILITIES.md](docs/CAPABILITIES.md)).
 
 ## Requirements
 
@@ -77,9 +87,15 @@ python "<path to the clone>/scripts/gvidanto.py" demo --answers B --keep "<a new
 ```
 
 The demo builds a fictional project with a local bare repository as its
-remote and carries one phase to the merge gate: a review finds a defect, the
-fix arrives in the same pull request together with a regression test, and a
-second review run checks the new commit. The control module is the real one.
+remote and carries two phases through to their merges. In the first, a
+review finds a defect, the fix arrives in the same pull request together
+with a regression test, a second review run checks the new commit, and the
+module merges the pull request and runs the checks on the updated target.
+The second phase starts from that target, passes its first review and is
+merged as well. The demo prints every action, the module's own included,
+and ends with `Result: OK` only when the simulated origin holds both merges
+on its target, both pull requests are merged and nothing was made twice.
+The control module is the real one.
 The roles are scripted: no agent is started, no GitHub request is made, and a
 guard refuses any command that names the GitHub CLI or a remote address. The
 demo therefore shows how the module behaves, not how an agent behaves.

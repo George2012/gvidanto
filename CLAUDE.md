@@ -22,17 +22,17 @@ A Claude Code plugin. The repository root is the plugin root.
 
 | Module | Role |
 | --- | --- |
-| `cli.py` | Commands: `doctor`, `actions`, `start`, `step`, `submit`, `status`, `pause`, `resume`, `order`, `archive`, `demo`, `observe`. |
-| `engine.py` | The pure rule `next_action`, the handlers of submissions, the module's own actions (push, pull request, merge gate), the lease, pause and recovery. |
+| `cli.py` | Commands: `doctor`, `actions`, `start`, `step`, `submit`, `status`, `pause`, `resume`, `order`, `archive`, `demo`, `observe`. `start` takes `--merge-method` and `--store-public` among its options. |
+| `engine.py` | The pure rule `next_action`, the handlers of submissions, the module's own actions (push, pull request, merge gate, merge, check after the merge), the lease, pause and recovery. |
 | `actions.py` | The closed list of actions and who performs each. |
 | `state.py`, `store.py`, `branchstore.py`, `render.py` | State schema; the local store under `<project>/.gvidanto/`; the store on a service branch; the generated `PLAN.md`, `DECISIONS.md`, `STATUS.md`. |
 | `intake.py`, `survey.py`, `plan.py`, `review.py`, `agentio.py` | Mode detection; questions, answers and rights; plan and review-report validation; reading an agent's result. |
 | `briefs.py`, `guide.py` | Texts for the agents and for the Manager. |
 | `workspace.py`, `verify.py` | The allowed Git writes, the phase work tree, clean checkouts; running the agreed checks. |
-| `github.py`, `ghrest.py`, `sim.py`, `ghapi.py` | The GitHub interface, its REST implementation through `gh api`, its simulator, the REST transport and read-only reader. |
+| `github.py`, `ghrest.py`, `sim.py`, `ghapi.py` | The GitHub interface, its REST implementation through `gh api`, its simulator (which merges for real into its local origin, in a clone of its own), the REST transport and read-only reader. |
 | `gate.py`, `ciwait.py`, `grants.py`, `journal.py`, `lease.py`, `observe.py` | The merge gate, waiting for remote results, rights with scope and expiry, the journal of external writes, the lease of a run, the read-only look at a pull request. |
 | `gitio.py`, `proc.py`, `paths.py` | Read-only Git, starting programs, locating the plugin and the project. |
-| `scripted.py`, `demo.py` | Scripted stand-ins for the roles and the offline demo. |
+| `scripted.py`, `demo.py` | Scripted stand-ins for the roles and the offline demo of two merged phases. |
 | `doctor.py`, `clock.py`, `textutil.py`, `errors.py` | Diagnostics and small shared helpers. |
 
 ## Checks
@@ -67,8 +67,10 @@ suite before a pull request.
 - Git is read through `gvidanto/gitio.py`. Its read-only list names every
   allowed option; a new read needs a new entry and a test, not a wider rule.
 - Git is changed only through `GitWrite` in `gvidanto/workspace.py`. Its list
-  names every allowed command form; the user's checkout and the target branch
-  are never changed.
+  names every allowed command form; the user's checkout is never changed. The
+  target branch changes only through the merge of a pull request, sent
+  through the GitHub interface (D-057); the simulator's merge runs in a clone
+  of its own (D-062).
 - What a user wrote travels in files. A command line holds only values the
   module made itself.
 - Every handler of the engine works on a copy and saves once; a refused

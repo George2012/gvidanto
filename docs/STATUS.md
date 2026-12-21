@@ -12,8 +12,8 @@ commit.
 | --- | --- | --- |
 | P0 Environment check | Merged | Documents, manifest, action schema, read-only REST adapter, `doctor` |
 | P1 Working minimum | Merged | Engine, three roles, both input modes, survey and planning, one phase with verification and review, generated documents, pause and resume, offline demo |
-| P2 GitHub and storage | In review | GitHub interface with REST and simulator implementations, merge gate, CI waiting, rights with scope and expiry, journal of external writes, lease, store on a service branch, `observe` |
-| P3 Full cycle | Not started | |
+| P2 GitHub and storage | Merged | GitHub interface with REST and simulator implementations, merge gate, CI waiting, rights with scope and expiry, journal of external writes, lease, store on a service branch, `observe` |
+| P3 Full cycle | In progress (part A) | Merge through the GitHub interface, check after the merge, the next phase from the updated target, pause before every write, foreign pull requests, two-phase demo. Part B (loop protection, disputes, wait states) is open |
 | P4 Cloud and local release | Not started | |
 
 ## P0 criteria
@@ -63,6 +63,22 @@ commit.
 | P2-AC9 | Done | `tests/test_gate.py` (mandatory approval, deployment, paid CI, expired right), `tests/test_engine.py` (`GateTest`; `RecoveryTest`: nothing is published where a push may start paid workflows; `BackendTest`: the rights `paid` and `deploy` are asked when the repository shows the signs; `RecoveryTest`: a right that ended after the phase started stops the publication, a push that may start a deployment is not made; `RestPathTest`: the push goes only to the run's repository; `BranchStoreTest`: no service branch where a push could deploy; `LeaseTest`: an archived run with an appointed reviewer does not delay a new one) |
 | P2-AC10 | Done | `observe` against this repository; see "Live reads of this repository" in `docs/CAPABILITIES.md` |
 
+## P3 criteria
+
+| ID | State | Evidence |
+| --- | --- | --- |
+| P3-AC1 | Done (simulator and recorded REST answers) | `gvidanto/github.py` (`merge_pull`, `MergeResult`, allowed methods of `RepoFacts`), `gvidanto/ghrest.py` (`PUT …/pulls/{n}/merge` with `sha` and `merge_method`), `gvidanto/sim.py`; `tests/test_ghrest.py` (`MergeTest`: the request and its answer, 405 and 409, a malformed answer), `tests/test_sim.py` (`MergeTest`: each method on a real history, a moved head, a lost answer), `tests/test_engine.py` (`GateTest`: an allowed gate merges once; `MergeTest`: the method follows the repository, the plan and the request, no allowed method, the right to merge checked when merging, a lost answer looked up and not sent again, a timeout looked up before a new attempt, 405 and 409 back to the gate, a head that moved after the gate). A live merge on GitHub is `NOT_RUN` |
+| P3-AC2 | Done (simulator) | `tests/test_engine.py` (`AfterMergeTest`: a failing check on the target stops the run and the next phase, a merge commit missing from the target is not success; `ExternalMergeTest`: a merge by somebody else at the reviewed head is taken over without a request, at another head it stops, a pull request closed without a merge is never a success), `tests/test_render.py` and `GateTest` (the merge in `STATUS.md`) |
+| P3-AC3 | Done | `tests/test_engine.py` (`AfterMergeTest`: the second phase's base is the first merge commit and its branch contains it), `tests/test_demo.py` (`SequenceTest`) |
+| P3-AC4 | Done | `tests/test_engine.py` (`AfterMergeTest`: two phases without a manual continue; every save of a two-phase run dies once and the run ends with two pull requests, two merges, one attempt each and the same files on the target) |
+| P3-AC5 | Done | `tests/test_engine.py` (`PauseMergeTest`: a pause after the gate, a pause between the intent and the request, a manager that lost the lease sends no merge; step, status, pause and a submission leave the run paused, only `resume` merges; nothing is closed or deleted), `PauseTest` |
+| P3-AC6 | Open (part B) | |
+| P3-AC7 | Open (part B) | |
+| P3-AC8 | Done | `tests/test_engine.py` (`GateTest`: a first review without findings is merged), `tests/test_demo.py` (`SequenceTest`: phase P2 passes its first review and is merged) |
+| P3-AC9 | Open (part B) | |
+| P3-AC10 | Done | `python scripts/gvidanto.py demo` prints every action, the module's included, and reconciles the simulated origin; `tests/test_demo.py` (`SequenceTest`, `ClaimsTest`: every broken claim and every difference of the origin is named and fails the run) |
+| P3-AC11 | Done | `gvidanto/gate.py` (the author is part of the identity), `tests/test_gate.py`, `tests/test_engine.py` (`ForeignPullTest`: another author or a fork at the gate, merged or not; another pull request of the branch; at the merge; after the merge) |
+
 ## Known gaps
 
 - Python 3.11 itself, macOS, Linux and a cloud session were not available;
@@ -72,8 +88,18 @@ commit.
   implementation. The end-to-end path of a whole run was
   exercised with the simulator behind the same interface; the live writes of
   this development are listed in `docs/CAPABILITIES.md`.
-- Every run ends at the merge gate. An allowed merge stops with a question to
-  the owner; merging, the post-merge check and the next phase arrive with P3.
+- The merge through GitHub (`PUT …/pulls/{n}/merge`) is tested against
+  recorded answers and the simulator only; no live merge was made in this
+  development (`docs/CAPABILITIES.md`). The simulator's merge is a real Git
+  merge, squash or rebase, but it does not apply GitHub's own rules (merge
+  queues, required linear history, signed merge commits).
+- The check after a merge runs the agreed checks of the phase on the target
+  as fetched; it does not wait for remote CI of the merge commit.
+- A merge the owner made by hand at the reviewed head is taken over; a
+  pull request that somebody re-opened after the run's merge is not looked at
+  again.
+- Loop protection beyond the fix-round limit, disputes settled by a fresh
+  expert and the wait states of a long idle run are P3 part B.
 - Branch rules that cannot be read (for example classic protection without
   administrator rights) make the gate refuse; it never assumes there are none.
 - The store on a service branch is offered only where no workflow is active
