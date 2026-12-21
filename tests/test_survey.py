@@ -894,20 +894,33 @@ class ApplyAnswersTest(unittest.TestCase):
             survey.apply_answers(made, {"answers": [{"id": "Q1", "choice": "all", "quote": "x"}]}, now="yesterday")
         self.assertEqual(made, before)
 
-    def test_token_like_text_is_not_stored(self) -> None:
+    def test_an_answer_with_a_credential_is_refused_and_not_rewritten(self) -> None:
         secret = "ghp_" + "a1B2" * 9
         made = asked_state()
-        survey.apply_answers(
-            made,
-            {"answers": [
-                {"id": "Q2", "text": f"use {secret} here", "quote": f"my token is {secret}"},
-                {"id": "G-push", "choice": "grant", "quote": f"push with {secret}"},
-            ]},
-            now=LATER,
-        )
-        self.assertNotIn(secret, repr(made))
-        self.assertEqual(state.find_question(made, "Q2")["answer"]["quote"], "my token is [redacted]")
-        self.assertEqual(made["grants"][0]["quote"], "push with [redacted]")
+        before = copy.deepcopy(made)
+        with self.assertRaises(ValidationError) as caught:
+            survey.apply_answers(
+                made,
+                {"answers": [
+                    {"id": "Q2", "text": f"use {secret} here", "quote": f"my token is {secret}"},
+                    {"id": "G-push", "choice": "grant", "quote": f"push with {secret}"},
+                ]},
+                now=LATER,
+            )
+        problems = "\n".join(caught.exception.problems)
+        for place in ("answers[0].text", "answers[0].quote", "answers[1].quote"):
+            self.assertIn(place, problems)
+        self.assertIn("looks like it holds a credential", problems)
+        self.assertNotIn(secret, problems + caught.exception.message)
+        self.assertEqual(made, before)
+
+    def test_an_answer_keeps_its_words(self) -> None:
+        """An identifier after the word "token" is an answer, not a value to hide."""
+        made = asked_state()
+        text = "Rename the token refreshTokenExpiresInSeconds to ttl"
+        survey.apply_answers(made, {"answers": [{"id": "Q2", "text": text, "quote": text}]}, now=LATER)
+        answer = state.find_question(made, "Q2")["answer"]
+        self.assertEqual((answer["text"], answer["quote"]), (text, text))
         state.validate_state(made)
 
 

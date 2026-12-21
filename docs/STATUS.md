@@ -63,6 +63,17 @@ commit.
 - The checks of a project, and the hooks that run on the module's commit and
   push, run without the session's credentials, but not in a sandbox: they can
   read whatever the user can read.
+- The Implementer's file tools are limited to the work tree of the phase by
+  instruction only. The state of the run, the simulator file and the user's
+  own checkout lie in the same project directory, and the local store does
+  not protect the state against a role.
+- The credential shapes that are recognised are a GitHub token by its
+  prefix, a value after the word "bearer" or "token", a value in an
+  authorization header, and a credential inside a URL. Other kinds, such as
+  a password assignment, a private key block or the key of another service,
+  are neither refused nor masked.
+- Not confirmed: whether `gh` can still read a token from the keyring of the
+  operating system in the reduced environment of a check or a hook.
 - A commit that has to be signed through the SSH agent cannot be made by the
   module: the agent is not passed on, Git refuses the commit, and the run
   stops there.

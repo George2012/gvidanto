@@ -942,15 +942,45 @@ class SecretsTest(Scenario):
         self.assertNotIn(self.token, shown)
         self.assertFalse(self.root.exists())
 
-    def test_a_credential_in_a_report_of_an_agent_is_masked(self) -> None:
-        """What an agent reports is masked; the token reaches no file of the run."""
+    def test_a_survey_with_a_credential_is_refused_not_rewritten(self) -> None:
+        """Neither what the Planner understood nor a command it proposes is stored with a value in it."""
         result = self.start()
-        payload = survey_payload()
-        payload["understanding"] = f"The upload needs the key {self.token}."
-        result = self.submit(result, payload)
-        self.assertEqual(self.state()["survey"]["understanding"], "The upload needs the key [redacted].")
+        cases = {
+            "survey.understanding": lambda payload: payload.update(understanding=f"The upload needs the key {self.token}."),
+            "survey.proposed_checks[0].argv[2]": lambda payload: payload["proposed_checks"].insert(
+                0, {"id": "api", "title": "the API answers", "argv": ["curl", "-H", "Authorization: Bearer abcDEF0123456789abcDEF"]}
+            ),
+        }
+        for place, change in cases.items():
+            with self.subTest(place=place):
+                payload = survey_payload()
+                payload.setdefault("proposed_checks", [])
+                change(payload)
+                error = self.assert_refused(ValidationError, lambda: self.submit(result, payload), "looks like a credential")
+                problems = "\n".join(error.problems)  # type: ignore[attr-defined]
+                self.assertIn(place, problems)
+                self.assertNotIn(self.token, problems)
+                self.assertNotIn("abcDEF0123456789abcDEF", problems)
+                self.assertIsNone(self.state()["survey"])
         for name, data in tree(self.root).items():
             self.assertNotIn(self.token.encode(), data, name)
+            self.assertNotIn(b"abcDEF0123456789abcDEF", data, name)
+        # The same survey without the value is taken.
+        self.assertIn(self.submit(result, survey_payload()).action["action"], ("ASK_OWNER", "PLAN"))
+
+    def test_a_review_report_with_a_credential_is_refused_not_rewritten(self) -> None:
+        """The Implementer works from the words of a finding, so they are never changed."""
+        result = self.to_review()
+        payload = report(result.action["inputs"])
+        payload["criteria"][0]["evidence"] = f"Works. I used the token {self.token} to try it."
+        error = self.assert_refused(ValidationError, lambda: self.submit(result, payload), "looks like a credential")
+        problems = "\n".join(error.problems)  # type: ignore[attr-defined]
+        self.assertIn("report.criteria[0].evidence", problems)
+        self.assertNotIn(self.token, problems)
+        self.assertEqual(self.state()["execution"]["phases"]["P1"]["reviews"], [])
+        # The same report without the value is taken.
+        self.submit(result, report(result.action["inputs"]))
+        self.assertEqual(len(self.state()["execution"]["phases"]["P1"]["reviews"]), 1)
 
 
 class PlanModeTest(Scenario):

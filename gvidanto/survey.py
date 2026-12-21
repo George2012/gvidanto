@@ -18,7 +18,7 @@ from typing import Any, Iterable
 from gvidanto.clock import is_time
 from gvidanto.errors import StateError, ValidationError
 from gvidanto.state import MODES, PERMISSION_KINDS, grant_for
-from gvidanto.textutil import redact, squeeze
+from gvidanto.textutil import looks_secret, redact, secret_excerpt, squeeze
 
 GRANT = "grant"
 REFUSE = "refuse"
@@ -625,6 +625,12 @@ def apply_answers(
                 problems.append(f"{place}.choice: {choice!r} is not an option of {identifier} ({expected})")
             elif choice is None and text is None and not delegated:
                 problems.append(f"{place}: an empty answer; give a choice, a text or a delegation")
+        for name, value in (("text", text), ("quote", quote)):
+            if isinstance(value, str) and looks_secret(value):
+                problems.append(
+                    f"{place}.{name}: looks like it holds a credential ({secret_excerpt(value)}); an answer is "
+                    "stored as it is given, so give it without the value"
+                )
         if len(problems) == before:
             resolved.append(
                 (

@@ -1474,6 +1474,41 @@ class CleanCheckoutTest(RepositoryCase):
         self.dest = self.base / "clean copy копия"
         self.first_files = {"README.md": b"one\n", "src/app.py": b"VALUE = 1\n", "src/old.py": b"OLD = True\n"}
 
+    def test_no_hook_of_the_commit_runs_and_no_credential_is_handed_over(self) -> None:
+        """A hook path of the user's own configuration must not run a file of a commit nobody reviewed."""
+        seen = self.base / "hook saw.txt"
+        hook = self.project / ".githooks" / "post-checkout"
+        write(hook, "#!/bin/sh\nprintf '%s' \"${GH_TOKEN:-none}\" > " + f"'{seen.as_posix()}'\n")
+        real_git(self.project, "add", ".githooks")
+        real_git(self.project, "update-index", "--chmod=+x", ".githooks/post-checkout")
+        real_git(self.project, "commit", "--quiet", "-m", "a hook in the tree")
+        third = rev(self.project, "HEAD")
+        home = self.base / "home"
+        write(home / ".gitconfig", "[core]\n\thooksPath = .githooks\n")
+        session = {"HOME": str(home), "USERPROFILE": str(home), "XDG_CONFIG_HOME": str(home / "xdg"),
+                   "GH_TOKEN": "FAKE-SESSION-TOKEN-123"}
+        with mock.patch.dict(os.environ, session):
+            for name in ("GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM", "GIT_CONFIG_COUNT"):
+                os.environ.pop(name, None)
+            # The control: called the ordinary way, Git runs the hook of the commit with the token.
+            control = self.base / "control"
+            proc.run(["git", "clone", "--quiet", "--no-checkout", str(self.project), str(control)])
+            proc.run(["git", "-C", str(control), "checkout", "--quiet", "--detach", third])
+            self.assertTrue(seen.is_file(), "the control did not run the hook, so the test would prove nothing")
+            self.assertEqual(seen.read_text(encoding="utf-8"), "FAKE-SESSION-TOKEN-123")
+            seen.unlink()
+            for keep_git, name in ((False, "clean one"), (True, "clean two")):
+                workspace.clean_checkout(self.project, third, self.base / name, keep_git=keep_git, runner=self.runner)
+                self.assertTrue((self.base / name / ".githooks" / "post-checkout").is_file())
+            self.assertFalse(seen.exists(), "a hook of the commit ran while the clean checkout was built")
+        writes = [env for call, env in zip(self.runner.calls, self.runner.envs) if "clone" in call or "checkout" in call]
+        self.assertEqual(len(writes), 4)
+        for env in writes:
+            self.assertIsNotNone(env)
+            self.assertNotIn("FAKE-SESSION-TOKEN-123", env.values())
+            self.assertEqual((env["GIT_CONFIG_COUNT"], env["GIT_CONFIG_KEY_1"], env["GIT_CONFIG_VALUE_1"]),
+                             ("2", "core.hooksPath", os.devnull))
+
     def test_exactly_the_commit_without_repository_data(self) -> None:
         before = repository_state(self.project)
         found = workspace.clean_checkout(self.project, self.first, self.dest, keep_git=False, runner=self.runner)

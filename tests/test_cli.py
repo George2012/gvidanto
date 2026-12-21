@@ -412,6 +412,24 @@ class RunCommandTest(unittest.TestCase):
         self.assertEqual(again["state"]["project_id"], answer["state"]["project_id"])
         self.assertEqual(again["action"]["expected_revision"], answer["action"]["expected_revision"])
 
+    def test_a_refused_start_leaves_no_request_file_behind(self) -> None:
+        """The file is written before any check, where Git does not ignore it yet."""
+        token = "ghp_" + "a1B2" * 9
+        name = self.write(".gvidanto/run/inbox/request.json", {"text": f"Add export with the token {token}", "simulate": True})
+        error = self.refused("INVALID", "start", "--request-json", name)
+        self.assertIn("looks like a credential", error["message"])
+        self.assertIn("the request file was removed", error["message"])
+        self.assertNotIn(token, json.dumps(error))
+        self.assertFalse((self.project / name).exists())
+        for path in self.project.rglob("*"):
+            if path.is_file() and ".git" not in path.relative_to(self.project).parts:
+                self.assertNotIn(token.encode(), path.read_bytes(), path)
+        # A file of the user elsewhere in the project is never removed.
+        own = self.write("notes/request.json", {"text": f"Add export with the token {token}", "simulate": True})
+        error = self.refused("INVALID", "start", "--request-json", own)
+        self.assertNotIn("was removed", error["message"])
+        self.assertTrue((self.project / own).is_file())
+
     def test_a_request_file_with_a_byte_order_mark_or_inside_a_fence(self) -> None:
         body = json.dumps({"text": REQUEST, "simulate": True})
         name = self.write("request.json", "\ufeff```json\n" + body + "\n```\n")

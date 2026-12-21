@@ -11,18 +11,30 @@ from typing import Any
 
 MASK = "[redacted]"
 
-# Shapes of a credential. They are masked in what is stored as a report or
-# printed. Text that carries the meaning of the work (a request, a plan) is
-# refused when it holds one, never rewritten: see :func:`looks_secret`.
+# Shapes of a credential. They are masked in what a program printed (the
+# output of a check, an error text, an event). Text that a person or a role
+# wrote (a request, a plan, a survey, an answer, a review report) is refused
+# when it holds one, never rewritten: see :func:`looks_secret`.
 #
-# Prose must not match. A word after "token" or after an authorization scheme
-# counts only when it looks like a value: it has a digit, a capital letter
-# after a small one, or the padding of an encoded value.
+# The recognised shapes are: a GitHub token by its prefix, a value after the
+# word "bearer" or "token", a value in an authorization header, and a
+# credential inside a URL. Other kinds of secret are not recognised.
+#
+# Prose must not match. After an authorization scheme a word counts when it
+# looks like a value: it has a digit, a capital letter after a small one, or
+# the padding of an encoded value. After the bare word "token" or "bearer",
+# which people also use for the name of a setting, only a stronger shape
+# counts: a digit together with small and capital letters, or six digits, or
+# the padding of an encoded value.
+_CHARS = r"[A-Za-z0-9._~+/=-]"
 _VALUE = r"(?=[A-Za-z0-9._~+/=-]*(?:[0-9]|[a-z][A-Z]|[+=]))[A-Za-z0-9._~+/=-]"
+_STRONG = (
+    rf"(?=(?={_CHARS}*[0-9])(?={_CHARS}*[a-z])(?={_CHARS}*[A-Z])|(?:{_CHARS}*?[0-9]){{6}}|{_CHARS}*[+=])" + _CHARS
+)
 _SECRETS = (
     (re.compile(r"\bgh[pousr]_[A-Za-z0-9]{16,}"), MASK),
     (re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}"), MASK),
-    (re.compile(r"\b((?i:bearer|token))\s+" + _VALUE + r"{20,}"), r"\1 " + MASK),
+    (re.compile(r"\b((?i:bearer|token))\s+" + _STRONG + r"{20,}"), r"\1 " + MASK),
     (
         re.compile(r"((?i:authorization\s*[:=]\s*(?:basic|bearer|token|digest)\s+))" + _VALUE + r"{8,}"),
         r"\1" + MASK,

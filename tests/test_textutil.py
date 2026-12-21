@@ -32,6 +32,28 @@ class RedactTest(unittest.TestCase):
         self.assertNotIn(value, textutil.redact(f"sent bearer {value} to the server"))
         self.assertNotIn(value, textutil.redact(f"authorization={value}"))
 
+    def test_after_the_bare_word_only_a_strong_shape_counts(self):
+        """People write "token" and "bearer" before the name of a setting; that is not a value."""
+        prose = (
+            "Rename the token refreshTokenExpiresInSeconds to ttl",
+            "Use Bearer authentication/v2/login-endpoint-2024 for the export",
+            "Add a per-user token rate_limit_per_minute_2 to the settings",
+            "the token expiration_timestamp_in_seconds is stored",
+        )
+        for text in prose:
+            with self.subTest(text=text):
+                self.assertEqual(textutil.redact(text), text)
+                self.assertFalse(textutil.looks_secret(text))
+        values = (
+            "abcDEF0123456789abcDEF",  # a digit with small and capital letters
+            "3f786850e387550fdab836ed7e6dc881de23001b",  # six digits or more
+            "dGhpcyBpcyBhIHNlY3JldCB2YWx1ZQ==",  # the padding of an encoded value
+        )
+        for value in values:
+            for word in ("token", "Bearer"):
+                with self.subTest(value=value[:6], word=word):
+                    self.assertEqual(textutil.redact(f"sent {word} {value} on"), f"sent {word} {textutil.MASK} on")
+
     def test_credentials_inside_a_url_are_masked(self):
         text = textutil.redact("fetch https://x-access-token:s3cretvalue@example.invalid/a/b.git done")
         self.assertNotIn("s3cretvalue", text)

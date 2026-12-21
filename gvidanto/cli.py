@@ -276,8 +276,36 @@ def _request(args: argparse.Namespace, project: Path) -> Any:
     }
 
 
+def _forget_request(project: Path, name: str) -> bool:
+    """Remove the request file of a refused start, when it is the Manager's exchange file.
+
+    The file is written before anything is checked, in a directory Git does
+    not ignore yet. A request that was refused, for example because it holds
+    a credential, must not stay there for the next ``git add``.
+    """
+    from gvidanto import workspace
+
+    path = Path(name)
+    if not path.is_absolute():
+        path = project / path
+    inbox = project / workspace.RUN_DIRECTORY / "run" / "inbox"
+    if not paths.is_inside(path, inbox) or not path.is_file():
+        return False
+    try:
+        path.unlink()
+    except OSError:
+        return False
+    return True
+
+
 def _run_start(args: argparse.Namespace, project: Path) -> Any:
-    return _engine(project).start(_request(args, project), allow_self=args.allow_self)
+    try:
+        return _engine(project).start(_request(args, project), allow_self=args.allow_self)
+    except GvidantoError as error:
+        if args.request_json is not None and _forget_request(project, args.request_json):
+            error.message += "; the request file was removed"
+            error.args = (error.message,)
+        raise
 
 
 def _run_step(args: argparse.Namespace, project: Path) -> Any:

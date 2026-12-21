@@ -1065,6 +1065,15 @@ class Engine:
         result = survey.validate_survey(
             obj, mode=state["mode"], existing_ids=[item["id"] for item in state["questions"]]
         )
+        places = _secret_places(result, "survey")
+        if places:
+            # A proposed command is run as it is written, and a question is answered as it is
+            # asked: masking would change both. The survey is refused instead.
+            raise ValidationError(
+                "the survey holds what looks like a credential; a survey is stored as it is written, so it "
+                "was not recorded",
+                problems=places,
+            )
         state["counters"]["survey_rounds"] += 1
         number = state["counters"]["survey_rounds"]
         state["survey"] = {
@@ -1399,6 +1408,14 @@ class Engine:
                 f"reviews {_short(record['head_sha'])}; a report for an old head is not recorded"
             )
             return [_block(state, "pr_head", now=now, detail=detail, recheck=True)]
+        places = _secret_places(report, "report")
+        if places:
+            # The Implementer works from the words of a finding: they are not rewritten.
+            raise ValidationError(
+                "the review report holds what looks like a credential; a report is stored as it is written, "
+                "so it was not recorded",
+                problems=places,
+            )
         entry = _clean(report)
         entry["review_run"] = record["review_run"]
         entry["at"] = now

@@ -665,6 +665,19 @@ def hook_env() -> dict[str, str]:
     )
 
 
+def checkout_env() -> dict[str, str]:
+    """Environment of the Git commands that build a clean checkout.
+
+    The commit that is checked out has not been reviewed, and a hook is no
+    part of a clean copy. With a hook path from the user's own configuration,
+    Git would run a file of that commit. So no hook runs here at all, and
+    what does run gets the environment of :func:`hook_env`.
+    """
+    env = hook_env()
+    env.update({"GIT_CONFIG_COUNT": "2", "GIT_CONFIG_KEY_1": "core.hooksPath", "GIT_CONFIG_VALUE_1": os.devnull})
+    return env
+
+
 def commit_all(
     worktree: os.PathLike[str] | str, message: str, *, runner: proc.Runner = proc.run
 ) -> str | None:
@@ -777,9 +790,12 @@ def clean_checkout(
         raise ProjectError(f"the directory for a clean checkout already exists: {target}")
     target.parent.mkdir(parents=True, exist_ok=True)
     try:
-        GitWrite(source, runner).run(["clone", "--quiet", "--no-checkout", "--no-hardlinks", source, str(target)])
+        env = checkout_env()
+        GitWrite(source, runner, env=env).run(
+            ["clone", "--quiet", "--no-checkout", "--no-hardlinks", source, str(target)]
+        )
         _mark_sandbox(target)
-        GitWrite(target, runner).run(["checkout", "--quiet", "--detach", sha])
+        GitWrite(target, runner, env=env).run(["checkout", "--quiet", "--detach", sha])
         if head_sha(target, runner=runner) != sha:
             raise GitError(f"the clean checkout is not at {sha}")
         if not keep_git:
