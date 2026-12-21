@@ -13,7 +13,7 @@ from typing import Any
 from gvidanto.clock import compact, is_time, parse_time
 from gvidanto.errors import StateError, ValidationError
 
-SCHEMA = 2
+SCHEMA = 3
 
 #: Rights the owner decides one by one. Nothing here is implied by another.
 PERMISSION_KINDS = (
@@ -60,7 +60,9 @@ WAIT_STATES = (
 
 QUESTION_KINDS = ("product", "permission")
 #: External writes that are journalled: the intent before, the result after.
-OPERATION_KINDS = ("push", "pull_request", "comment")
+OPERATION_KINDS = ("push", "pull_request", "comment", "merge")
+#: The ways GitHub merges a pull request (``gvidanto.github.MERGE_METHODS``).
+MERGE_METHODS = ("merge", "squash", "rebase")
 #: ``intended``: the write may or may not have happened; ``unknown``: it was sent and no answer came.
 OPERATION_STATUSES = ("intended", "done", "failed", "unknown")
 GRANT_DECISIONS = ("granted", "refused")
@@ -136,7 +138,13 @@ _PHASE_EXEC_KEYS = {
     "open_findings",
     "fix_rounds",
     "pending_fix",
+    "merge",
+    "post_merge",
 }
+#: What a phase record keeps of its merge, once the gate allowed it.
+_MERGE_KEYS = {"head", "base", "method", "merge_sha", "merged_at", "external"}
+#: What a phase record keeps of the check after its merge.
+_POST_MERGE_KEYS = {"status", "target_sha", "file", "at", "checks", "reason"}
 _WAIT_KEYS = {"state", "since", "observation", "next_step", "wake"}
 _OPERATION_KEYS = {
     "key", "kind", "phase_id", "intent", "status", "result", "error", "attempts", "intended_at", "finished_at",
@@ -188,6 +196,8 @@ def new_phase_exec() -> dict[str, Any]:
         "open_findings": [],
         "fix_rounds": 0,
         "pending_fix": None,
+        "merge": None,
+        "post_merge": None,
     }
 
 
@@ -208,6 +218,7 @@ def new_state(
     requester: str | None = None,
     language: str | None = None,
     timezone: str | None = None,
+    merge_method: str | None = None,
 ) -> dict[str, Any]:
     """The state of a run that has just been started."""
     state: dict[str, Any] = {
@@ -224,6 +235,7 @@ def new_state(
             "plan_source": plan_source,
             "plan_only": plan_only,
             "requester": requester,
+            "merge_method": merge_method,
         },
         "mode": mode,
         "detection": detection,
@@ -497,6 +509,34 @@ def _check_phase_exec(problems: list[str], where: str, item: Any) -> None:
             problems.append(f"{where}.{key}: expected a list")
     if item["pending_fix"] is not None and not isinstance(item["pending_fix"], dict):
         problems.append(f"{where}.pending_fix: expected an object or null")
+    merge = item["merge"]
+    if merge is not None and not isinstance(merge, dict):
+        problems.append(f"{where}.merge: expected an object or null")
+    elif merge is not None and _keys(problems, f"{where}.merge", merge, _MERGE_KEYS):
+        for key in ("head", "base"):
+            if not isinstance(merge[key], str) or not merge[key]:
+                problems.append(f"{where}.merge.{key}: expected a commit")
+        if merge["method"] is not None and merge["method"] not in MERGE_METHODS:
+            problems.append(f"{where}.merge.method: expected one of {', '.join(MERGE_METHODS)} or null")
+        _optional_text(problems, f"{where}.merge.merge_sha", merge["merge_sha"])
+        if merge["merged_at"] is not None and not is_time(merge["merged_at"]):
+            problems.append(f"{where}.merge.merged_at: expected a time or null")
+        if not isinstance(merge["external"], bool):
+            problems.append(f"{where}.merge.external: expected true or false")
+    checked = item["post_merge"]
+    if checked is not None and not isinstance(checked, dict):
+        problems.append(f"{where}.post_merge: expected an object or null")
+    elif checked is not None and _keys(problems, f"{where}.post_merge", checked, _POST_MERGE_KEYS):
+        if checked["status"] not in ("PASS", "FAIL", "ABSENT"):
+            problems.append(f"{where}.post_merge.status: expected PASS, FAIL or ABSENT")
+        if not is_time(checked["at"]):
+            problems.append(f"{where}.post_merge.at: expected a time")
+        if not isinstance(checked["checks"], list):
+            problems.append(f"{where}.post_merge.checks: expected a list")
+        for key in ("target_sha", "file", "reason"):
+            _optional_text(problems, f"{where}.post_merge.{key}", checked[key])
+    if item["stage"] in ("MERGING", "POST_MERGE") and merge is None:
+        problems.append(f"{where}: a phase that is merged or being merged records its merge")
 
 
 def _check_plan(problems: list[str], plan: dict[str, Any]) -> None:
@@ -580,14 +620,33 @@ def _check_lease(problems: list[str], lease: Any) -> None:
 def upgrade(value: Any) -> Any:
     """A stored state in the form this version reads.
 
-    Schema 1 had no operation journal and no lease; both start empty. Anything
-    else is returned as it is, for :func:`validate_state` to judge.
+    Schema 1 had no operation journal and no lease; both start empty.
+    Schema 2 had no merge: every phase record gets an empty merge and
+    post-merge record, and the request names no merge method. Anything else
+    is returned as it is, for :func:`validate_state` to judge.
     """
     if isinstance(value, dict) and value.get("schema") == 1 and "operations" not in value and "lease" not in value:
         value = dict(value)
         value["schema"] = 2
         value["operations"] = []
         value["lease"] = None
+    if isinstance(value, dict) and value.get("schema") == 2:
+        request, execution = value.get("request"), value.get("execution")
+        phases = execution.get("phases") if isinstance(execution, dict) else None
+        if (
+            isinstance(request, dict)
+            and "merge_method" not in request
+            and isinstance(phases, dict)
+            and all(isinstance(item, dict) and "merge" not in item and "post_merge" not in item
+                    for item in phases.values())
+        ):
+            value = dict(value)
+            value["schema"] = 3
+            value["request"] = {**request, "merge_method": None}
+            value["execution"] = {
+                **execution,
+                "phases": {key: {**item, "merge": None, "post_merge": None} for key, item in phases.items()},
+            }
     return value
 
 
@@ -633,7 +692,9 @@ def validate_state(value: Any) -> dict[str, Any]:
             problems.append("repo.push: expected true or false")
 
     request = value["request"]
-    if _keys(problems, "request", request, {"text", "plan_source", "plan_only", "requester"}):
+    if _keys(problems, "request", request, {"text", "plan_source", "plan_only", "requester", "merge_method"}):
+        if request["merge_method"] is not None and request["merge_method"] not in MERGE_METHODS:
+            problems.append(f"request.merge_method: expected one of {', '.join(MERGE_METHODS)} or null")
         if not isinstance(request["text"], str) or not request["text"].strip():
             problems.append("request.text: expected the text of the request")
         source = request["plan_source"]

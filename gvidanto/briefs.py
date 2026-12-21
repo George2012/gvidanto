@@ -332,7 +332,8 @@ def plan(state: dict[str, Any], paths: Mapping[str, Any]) -> str:
             + "\n      ],\n"
             '      "permissions": [],         optional; any of: ' + ", ".join(PERMISSION_KINDS) + "\n"
             '      "merge_conditions": ["..."],   optional\n'
-            '      "post_merge": ["..."]      optional; what is checked after a merge\n'
+            '      "post_merge": ["..."],     optional; what is checked after a merge\n'
+            '      "merge_method": "squash"   optional; merge, squash or rebase, if the repository allows it\n'
             "    }\n"
             "  ],\n"
             '  "coverage": [                  optional; required for every answered question\n'

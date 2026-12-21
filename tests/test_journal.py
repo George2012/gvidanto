@@ -39,7 +39,8 @@ class JournalTest(unittest.TestCase):
         self.assertEqual(journal.key_for("pull_request", "p1", "main"), self.key)
         self.assertEqual(journal.key_for("push", "p1", HEAD), f"push:p1:{HEAD}")
         self.assertNotEqual(journal.key_for("comment", "p1", "review-1"), journal.key_for("comment", "p1", "review-2"))
-        for kind, parts in (("merge", ("p1",)), ("push", ()), ("push", ("a b",)), ("push", ("../x",)), ("push", ("",))):
+        self.assertEqual(journal.key_for("merge", "p1", HEAD), f"merge:p1:{HEAD}")
+        for kind, parts in (("deploy", ("p1",)), ("push", ()), ("push", ("a b",)), ("push", ("../x",)), ("push", ("",))):
             with self.subTest(kind=kind, parts=parts), self.assertRaises(ValueError):
                 journal.key_for(kind, *parts)
 

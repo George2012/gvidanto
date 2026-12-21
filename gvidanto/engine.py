@@ -14,8 +14,11 @@ Every rule that can be checked in code is checked here:
   and the arguments this module hands to the Manager are made of action
   names, numbers and identifiers only.
 
-This version stops at the merge gate: a phase is prepared, implemented,
-verified, given its pull request in the simulator, and reviewed.
+A phase is prepared, implemented, verified, given its pull request and
+reviewed; when the merge gate allows it, the module merges the pull request
+once (D-057), confirms the merge on the target branch and runs the agreed
+checks there (D-058). Only then is the phase done, and the next one starts
+from the updated target.
 """
 
 from __future__ import annotations
@@ -40,6 +43,7 @@ from gvidanto.clock import Clock, seconds_between, utc_now
 from gvidanto.errors import (
     ActionMismatch,
     Conflict,
+    GitError,
     GitHubError,
     GvidantoError,
     LeaseHeld,
@@ -48,6 +52,7 @@ from gvidanto.errors import (
     SourceMissing,
     StaleRevision,
     StateError,
+    StoreConflict,
     UsageError,
     ValidationError,
 )
@@ -55,6 +60,7 @@ from gvidanto.gitio import Git, is_branch_name
 from gvidanto.sim import SimGitHub
 from gvidanto.state import (
     GRANT_DECISIONS,
+    MERGE_METHODS,
     PERMISSION_KINDS,
     grant_for,
     is_granted,
@@ -103,7 +109,11 @@ NO_RUN_REASON = "there is no Gvidanto run in this project"
 
 _REQUEST_KEYS = {
     "text", "plan_file", "target", "project", "language", "plan_only", "simulate", "grants", "store", "store_public",
+    "merge_method",
 }
+#: The order in which a merge method is chosen when the plan and the request name none
+#: the repository allows (D-056).
+MERGE_PREFERENCE = ("squash", "merge", "rebase")
 
 #: Where a run is kept: the directory of this checkout, or a service branch of the repository.
 STORE_KINDS = ("local", "branch")
@@ -131,6 +141,10 @@ class Pending:
     reason: str
 
 
+class _NotSent(Exception):
+    """An external write was not sent: the stored run changed since it was decided on."""
+
+
 @dataclass(frozen=True)
 class Block:
     """Why a run cannot go on by itself, and what the owner can do."""
@@ -143,11 +157,60 @@ class Block:
 #: Every way this version stops a run. The reason starts the stored
 #: observation, so that the advice can be found again from the state alone.
 BLOCKS: Mapping[str, Block] = {
-    "merge_gate": Block(
-        "the merge gate allows the merge, but merging is not part of this version",
-        "The phase is implemented, verified and reviewed, and the merge gate found no reason against a merge. "
-        "This version never merges: decide yourself what happens to the phase branch.",
+    "merge_without_push": Block(
+        "the merge gate allows the merge, but this run does not push, so it cannot merge",
+        "The phase is implemented, verified and reviewed, and the merge gate found no reason against a merge. A "
+        "simulation without pushes keeps its branches in this checkout: nothing can be merged on the remote. "
+        "Merge the phase branch yourself, or run a simulation with an origin directory.",
         "Do you want to merge the phase branch yourself?",
+    ),
+    "merge_right": Block(
+        "the right to merge is not in force now",
+        "Rights are checked where they are used. Nothing was merged. The module does not renew a right: start a "
+        "new run and grant it, or merge yourself.",
+        "Do you want to start a new run with the right to merge?",
+    ),
+    "merge_method": Block(
+        "the repository allows no merge method the module can use",
+        "GitHub reports which merge methods a repository allows only to callers who may change its settings; a "
+        "method that is not reported is not used. Nothing was merged. Allow a merge method, or merge yourself, "
+        "then resume.",
+        "Do you want to allow a merge method for the repository?",
+    ),
+    "merge_refused": Block(
+        "GitHub refused the merge",
+        "Nothing was merged. The pull request and the target branch were read again; the merge gate decides again "
+        "on resume, on fresh facts.",
+        "Do you want to look at the pull request on GitHub?",
+    ),
+    "merge_unknown": Block(
+        "it is not known whether the merge happened",
+        "The merge was sent, and no answer came, or GitHub could not be read afterwards. Nothing is sent again "
+        "blindly: on resume the pull request is read first.",
+        "Do you want to check again later?",
+    ),
+    "merged_unreviewed": Block(
+        "the pull request was merged at a commit that was not reviewed",
+        "Somebody merged the pull request after its branch moved. The phase is not counted as done; the merged "
+        "commit was never reviewed. Review the target branch yourself.",
+        "Do you want to review the merged commit yourself?",
+    ),
+    "foreign_pr": Block(
+        "the pull request is not the one this run opened",
+        "Its number, its branches, its repository or its author differ from what the run recorded. A pull request "
+        "the run did not open never advances a phase, whatever its state. Nothing was merged.",
+        "Do you know who opened that pull request?",
+    ),
+    "post_merge_failed": Block(
+        "the check after the merge failed",
+        "The pull request is merged, but the target branch does not pass what was checked after it. The next phase "
+        "does not start. Fix the target branch, then resume: the check runs again.",
+        "Do you want to fix the target branch first?",
+    ),
+    "post_merge_unknown": Block(
+        "the merge could not be confirmed",
+        "GitHub or the remote could not be read, so the merge is not confirmed yet. Continue with resume later.",
+        "Do you want to check again later?",
     ),
     "no_adapter": Block(
         "the project has no GitHub repository as its origin; use --simulate or the demo",
@@ -251,7 +314,7 @@ BLOCKS: Mapping[str, Block] = {
     ),
     "not_supported": Block(
         "this stage is not part of this version",
-        "This version stops before any merge.",
+        "The stored stage is not one this version moves on from.",
         "Do you want to continue outside Gvidanto?",
     ),
     "inconsistent": Block(
@@ -333,6 +396,11 @@ def _phase_action(state: dict[str, Any]) -> Pending:
         )
     if stage == "MERGE_CHECK":
         return Pending("MERGE_CHECK", current, f"pull request #{record['pr']} passed its review: the merge gate decides")
+    if stage == "MERGING":
+        head = (record["merge"] or {}).get("head")
+        return Pending("MERGE", current, f"the merge gate allows pull request #{record['pr']} at {_short(head)}")
+    if stage == "POST_MERGE":
+        return Pending("POST_MERGE", current, f"pull request #{record['pr']} is merged: the target branch is checked")
     return Pending("ESCALATE", current, BLOCKS["not_supported"].reason)
 
 
@@ -438,6 +506,8 @@ def validate_request(request: Any) -> dict[str, Any]:
             problems.append(f"request.{key}: expected true or false")
     if request.get("store", "local") not in STORE_KINDS:
         problems.append(f"request.store: expected {' or '.join(STORE_KINDS)}")
+    if request.get("merge_method") is not None and request.get("merge_method") not in MERGE_METHODS:
+        problems.append(f"request.merge_method: expected {', '.join(MERGE_METHODS)} or null")
     target, project, language = request.get("target"), request.get("project"), request.get("language")
     if _is_text(target) and not is_branch_name(target):
         problems.append(f"request.target: not a valid branch name: {target!r}")
@@ -478,6 +548,7 @@ def validate_request(request: Any) -> dict[str, Any]:
         "grants": [dict(item) for item in grants],
         "store": request.get("store", "local"),
         "store_public": request.get("store_public", False),
+        "merge_method": request.get("merge_method"),
     }
 
 
@@ -901,6 +972,7 @@ class Engine:
             plan_source=source,
             plan_only=wanted["plan_only"],
             language=wanted["language"],
+            merge_method=wanted["merge_method"],
         )
         for item in wanted["grants"]:
             # A decision given with the request is stored like an answer:
@@ -1168,30 +1240,49 @@ class Engine:
             "VERIFY": self._verify,
             "OPEN_PR": self._open_pr,
             "MERGE_CHECK": self._merge_check,
+            "MERGE": self._merge,
+            "POST_MERGE": self._post_merge,
         }
         performer = performers.get(pending.name)
         if performer is None:
             raise StateError(f"the module action {pending.name} is not part of this version")
         new = copy.deepcopy(state)
         now = self.clock()
-        events = self._take_lease(new, now)
-        events += performer(new, pending, now)
-        settle(new, now)
-        self._hold_for_agent(new, now)
-        # A performer may have stored the intent of an external write on the way:
-        # ``new`` then carries the revision of that save.
-        self.store.save(new, expected_revision=new["revision"], events=events)
+        try:
+            events = self._take_lease(new, now)
+            events += performer(new, pending, now)
+            settle(new, now)
+            self._hold_for_agent(new, now)
+            # A performer may have stored the intent of an external write on the way:
+            # ``new`` then carries the revision of that save.
+            self.store.save(new, expected_revision=new["revision"], events=events)
+        except (_NotSent, StoreConflict):
+            # Somebody changed the run since it was read, a pause for example.
+            # Nothing that was not sent is sent now; the loop reads the run again.
+            return
 
     def _intend(self, state: dict[str, Any], key: str, kind: str, phase_id: str, intent: dict[str, Any], now: str) -> None:
         """Store the intent of an external write before it is sent (R-STORE-4).
 
         The save compares revisions: when another manager changed the run
-        since it was read, nothing is sent.
+        since it was read, nothing is sent. Right after the save the run is
+        read once more, because the write follows at once: a pause requested
+        in between, or a lock taken by another manager, stops it (R-CMD-4).
         """
         entry = journal.intend(state, key, kind=kind, phase_id=phase_id, intent=intent, now=now)
         self._take_lease(state, now)
         event = {"event": "write_intended", "key": key, "attempt": entry["attempts"]}
         self.store.save(state, expected_revision=state["revision"], events=[event])
+        self._before_send(state, now)
+
+    def _before_send(self, state: dict[str, Any], now: str) -> None:
+        """Stop an external write unless the stored run is still the one this write was decided on."""
+        fresh = self.store.load(state["project_id"])
+        if fresh["pause_requested"]:
+            raise _NotSent("a pause was requested")
+        if fresh["revision"] != state["revision"]:
+            raise _NotSent("the run changed since it was read")
+        leases.confirm(fresh, self.owner, leases.generation(state), now)
 
     def _handlers(self) -> dict[str, Callable[[dict[str, Any], Pending, dict[str, Any], str], list[dict[str, Any]]]]:
         return {
@@ -1648,7 +1739,9 @@ class Engine:
             if not created:
                 pull = hub.update_pull(pull.number, title=title, body=body)
             journal.complete(
-                state, key, result={"number": pull.number, "head": pull.head_sha, "created": created}, now=now
+                state, key,
+                result={"number": pull.number, "head": pull.head_sha, "created": created, "author": pull.author},
+                now=now,
             )
         if pull.head_sha != head or pull.state != "open" or pull.merged:
             detail = f"pull request #{pull.number} is {pull.state} at {_short(pull.head_sha)}, verified {_short(head)}"
@@ -1714,17 +1807,100 @@ class Engine:
         urls = Git(str(self.project), runner=self.runner).push_urls("origin")
         return ghapi.push_target_problem(urls, state["repo"]["host"], state["repo"]["slug"])
 
+    def _repo_name(self, state: dict[str, Any], hub: Any) -> str:
+        """The repository the pull requests of the run belong to."""
+        if state["repo"]["backend"] == "rest":
+            return str(state["repo"]["slug"])
+        # The simulated repository has a name of its own.
+        return str(hub.repo_facts().full_name)
+
+    def _pr_author(self, state: dict[str, Any], phase_id: str, number: int) -> str | None:
+        """Who opened pull request ``number`` for the phase, as the journal of the run recorded it."""
+        for entry in state["operations"]:
+            result = entry["result"] or {}
+            if (
+                entry["kind"] == "pull_request"
+                and entry["phase_id"] == phase_id
+                and entry["status"] == journal.DONE
+                and result.get("number") == number
+                and isinstance(result.get("author"), str)
+            ):
+                return str(result["author"])
+        return None
+
+    def _foreign(self, state: dict[str, Any], phase_id: str, pull: Any, name: str) -> str | None:
+        """Why ``pull`` is not the pull request this run opened for the phase; ``None`` when it is (P3-AC11)."""
+        record = state["execution"]["phases"][phase_id]
+        author = self._pr_author(state, phase_id, int(record["pr"]))
+        problems = []
+        if pull.number != record["pr"]:
+            problems.append(f"number #{pull.number}, the run opened #{record['pr']}")
+        if pull.head_ref != record["branch"] or pull.base_ref != state["repo"]["target"]:
+            problems.append(f"branches {_names([pull.head_ref, pull.base_ref])}")
+        if (pull.head_repo or "").lower() != name.lower() or (pull.base_repo or "").lower() != name.lower():
+            problems.append(f"repositories {_names([pull.head_repo or 'none', pull.base_repo or 'none'])}")
+        if author is not None and pull.author != author:
+            problems.append(f"author {_names([pull.author or 'none'])}, the run's pull request was opened by "
+                            f"{_names([author])}")
+        return "; ".join(problems) or None
+
+    def _reviewed_head(self, record: dict[str, Any]) -> str | None:
+        """The head the last passing review of the phase looked at."""
+        last = record["reviews"][-1] if record["reviews"] else None
+        return last["head_sha"] if last is not None and last["verdict"] == "PASS" else None
+
+    def _merged_found(
+        self, state: dict[str, Any], phase_id: str, pull: Any, now: str, *, external: bool, method: str | None
+    ) -> list[dict[str, Any]]:
+        """Record a merge GitHub reports, and go on to the check after it."""
+        record = state["execution"]["phases"][phase_id]
+        merge = record["merge"] or {"head": pull.head_sha, "base": pull.base_sha, "method": None}
+        record["merge"] = {
+            "head": merge["head"],
+            "base": merge["base"],
+            "method": method if method is not None else merge.get("method") if not external else None,
+            "merge_sha": pull.merge_commit_sha,
+            "merged_at": now,
+            "external": external,
+        }
+        record["stage"] = "POST_MERGE"
+        return [{
+            "event": "merge_found" if external else "merged",
+            "phase": phase_id,
+            "pr": record["pr"],
+            "head_sha": merge["head"],
+            "merge_sha": pull.merge_commit_sha,
+            "method": record["merge"]["method"],
+            "external": external,
+        }]
+
     def _merge_check(self, state: dict[str, Any], pending: Pending, now: str) -> list[dict[str, Any]]:
-        """Evaluate the merge gate on facts read now; record the decision. Nothing is merged."""
+        """Evaluate the merge gate on facts read now and record the decision.
+
+        An allowed merge moves the phase to ``MERGING``; the merge itself is
+        the next action. A pull request somebody else merged already is
+        reconciled when it is this run's and was merged at the reviewed head
+        (D-059); otherwise the run stops.
+        """
         phase_id = str(pending.phase_id)
         record = state["execution"]["phases"][phase_id]
         hub = self._hub(state)
         slug = state["repo"]["slug"]
-        if state["repo"]["backend"] == "rest":
-            name = str(slug)
-        else:
-            # The simulated repository has a name of its own.
-            name = hub.repo_facts().full_name
+        name = self._repo_name(state, hub)
+        try:
+            seen = hub.get_pull(int(record["pr"]))
+        except GitHubError:
+            seen = None  # the gate reads it again and names what is missing
+        if seen is not None and seen.merged:
+            foreign = self._foreign(state, phase_id, seen, name)
+            if foreign is not None:
+                return [_block(state, "foreign_pr", now=now, detail=f"pull request #{seen.number}: {foreign}")]
+            reviewed = self._reviewed_head(record)
+            if seen.head_sha != reviewed:
+                detail = f"pull request #{seen.number} was merged at {_short(seen.head_sha)}, reviewed {_short(reviewed)}"
+                return [_block(state, "merged_unreviewed", now=now, detail=detail)]
+            record["merge"] = None
+            return self._merged_found(state, phase_id, seen, now, external=True, method=None)
         last = record["reviews"][-1] if record["reviews"] else None
         review_fact = None
         if last is not None:
@@ -1743,6 +1919,7 @@ class Engine:
             lease_held=leases.status(state, self.owner, now) == leases.MINE,
             paused=state["pause_requested"],
             permits=rights.permits(state, repo=slug, branch=state["repo"]["target"], now=now),
+            author=self._pr_author(state, phase_id, int(record["pr"])),
         )
 
         read: list[ciwait.Results] = []
@@ -1762,10 +1939,214 @@ class Engine:
             event["retry_after"] = round(retry_after)
             reasons += f"; GitHub asks to wait {round(retry_after)} s before the next read"
         if decision.allowed:
-            detail = f"pull request #{record['pr']} at {_short(decision.head)} on {_short(decision.base)}"
-            return [event, _block(state, "merge_gate", now=now, detail=detail, recheck=True)]
+            if not state["repo"]["push"]:
+                detail = f"pull request #{record['pr']} at {_short(decision.head)} on {_short(decision.base)}"
+                return [event, _block(state, "merge_without_push", now=now, detail=detail)]
+            record["merge"] = {
+                "head": str(decision.head), "base": str(decision.base), "method": None, "merge_sha": None,
+                "merged_at": None, "external": False,
+            }
+            record["stage"] = "MERGING"
+            return [event]
         code = "gate_wait" if decision.retry else "gate_refused"
         return [event, _block(state, code, now=now, detail=reasons, recheck=True)]
+
+    def _merge_method(self, state: dict[str, Any], phase_id: str, facts: Any) -> str | None:
+        """The method of the plan or the request when the repository allows it, else the first allowed one."""
+        allowed = facts.allowed_merge_methods()
+        for named in (phase_plan(state, phase_id).get("merge_method"), state["request"]["merge_method"]):
+            if named is not None and named in allowed:
+                return str(named)
+        return next((method for method in MERGE_PREFERENCE if method in allowed), None)
+
+    def _back_to_gate(self, state: dict[str, Any], phase_id: str) -> None:
+        """Nothing was merged: the merge gate decides again, on fresh facts, before any new attempt."""
+        record = state["execution"]["phases"][phase_id]
+        record["merge"] = None
+        record["stage"] = "MERGE_CHECK"
+
+    def _merge(self, state: dict[str, Any], pending: Pending, now: str) -> list[dict[str, Any]]:
+        """Merge the pull request exactly once, at the head the gate allowed (R-GATE-5, D-057).
+
+        The pull request is read first, every time: a merge that already
+        happened, by this run or by somebody else, is recorded and never sent
+        again. The intent is stored before the request, the run is read again
+        right before it, and an answer that did not come is looked up, never
+        answered by a second request.
+        """
+        phase_id = str(pending.phase_id)
+        record = state["execution"]["phases"][phase_id]
+        head, target, slug = record["merge"]["head"], state["repo"]["target"], state["repo"]["slug"]
+        number = int(record["pr"])
+        hub = self._hub(state)
+        key = journal.key_for("merge", phase_id, head)
+        entry = journal.find(state, key)
+        sent_before = entry is not None and entry["status"] in (journal.INTENDED, journal.UNKNOWN, journal.DONE)
+        try:
+            name = self._repo_name(state, hub)
+            pull = hub.get_pull(number)
+        except GitHubError as error:
+            return [_block(state, "merge_unknown", now=now, detail=f"pull request #{number}: {error.message}",
+                           recheck=True)]
+        foreign = self._foreign(state, phase_id, pull, name)
+        if foreign is not None:
+            self._back_to_gate(state, phase_id)
+            return [_block(state, "foreign_pr", now=now, detail=f"pull request #{number}: {foreign}")]
+        if pull.merged:
+            if pull.head_sha != head:
+                detail = f"pull request #{number} was merged at {_short(pull.head_sha)}, the gate allowed {_short(head)}"
+                return [_block(state, "merged_unreviewed", now=now, detail=detail)]
+            if entry is not None and entry["status"] != journal.DONE and sent_before:
+                journal.complete(state, key, result={"sha": pull.merge_commit_sha, "found": True}, now=now)
+            return self._merged_found(state, phase_id, pull, now, external=not sent_before,
+                                      method=(entry or {}).get("intent", {}).get("method") if sent_before else None)
+        if pull.state != "open" or pull.head_sha != head:
+            # Closed, or moved since the gate looked: the gate decides again and names it.
+            self._back_to_gate(state, phase_id)
+            return [{"event": "merge_not_sent", "phase": phase_id, "pr": number,
+                     "reason": f"pull request #{number} is {pull.state} at {_short(pull.head_sha)}, "
+                               f"the gate allowed {_short(head)}"}]
+        answer = rights.permit(state, "merge", repo=slug, branch=target, now=now)
+        if not answer.ok:
+            self._back_to_gate(state, phase_id)
+            return [_block(state, "merge_right", now=now, detail=answer.text)]
+        try:
+            facts = hub.repo_facts()
+        except GitHubError as error:
+            return [_block(state, "merge_unknown", now=now, detail=f"merge methods: {error.message}", recheck=True)]
+        method = self._merge_method(state, phase_id, facts)
+        if method is None:
+            self._back_to_gate(state, phase_id)
+            return [_block(state, "merge_method", now=now, detail="allowed: none", recheck=True)]
+        self._intend(state, key, "merge", phase_id, {"pr": number, "sha": head, "method": method}, now)
+        try:
+            result = hub.merge_pull(number, sha=head, method=method)
+        except GitHubError as error:
+            definite = error.status is not None and 400 <= error.status < 500
+            if definite:
+                journal.fail(state, key, error=f"{error.code}: {error.message}", now=now)
+            else:
+                journal.lose(state, key, error=f"{error.code}: {error.message}")
+            return self._after_merge_error(state, phase_id, key, error, now, definite=definite)
+        if not result.merged:
+            journal.fail(state, key, error=f"not merged: {result.message}", now=now)
+            self._back_to_gate(state, phase_id)
+            return [_block(state, "merge_refused", now=now, detail=result.message or "GitHub did not merge",
+                           recheck=True)]
+        journal.complete(state, key, result={"sha": result.sha, "method": method}, now=now)
+        record["merge"].update(method=method, merge_sha=result.sha, merged_at=now, external=False)
+        record["stage"] = "POST_MERGE"
+        return [{"event": "merged", "phase": phase_id, "pr": number, "head_sha": head, "merge_sha": result.sha,
+                 "method": method, "external": False}]
+
+    def _after_merge_error(
+        self, state: dict[str, Any], phase_id: str, key: str, error: GitHubError, now: str, *, definite: bool
+    ) -> list[dict[str, Any]]:
+        """Read the pull request and the target branch before anything else happens (R-GATE-5)."""
+        record = state["execution"]["phases"][phase_id]
+        head, number = record["merge"]["head"], int(record["pr"])
+        hub = self._hub(state)
+        what = f"{error.code}: {error.message}"
+        try:
+            pull = hub.get_pull(number)
+            hub.branch_sha(state["repo"]["target"])
+        except GitHubError as again:
+            return [_block(state, "merge_unknown", now=now, detail=f"{what}; then {again.message}", recheck=True)]
+        if pull.merged and pull.head_sha == head:
+            entry = journal.find(state, key)
+            if entry is not None and entry["status"] != journal.DONE:
+                journal.complete(state, key, result={"sha": pull.merge_commit_sha, "found": True}, now=now)
+            # Merged by the request whose answer was lost, or by somebody else at the same moment.
+            return self._merged_found(state, phase_id, pull, now, external=definite,
+                                      method=None if definite else entry["intent"]["method"])
+        if pull.merged:
+            detail = f"pull request #{number} was merged at {_short(pull.head_sha)}, the gate allowed {_short(head)}"
+            return [_block(state, "merged_unreviewed", now=now, detail=detail)]
+        if not definite:
+            # Not merged, as far as GitHub shows now. The next attempt reads first again.
+            return [_block(state, "merge_unknown", now=now, detail=what, recheck=True)]
+        self._back_to_gate(state, phase_id)
+        moved = "" if pull.head_sha == head else f"; the head moved to {_short(pull.head_sha)}"
+        return [_block(state, "merge_refused", now=now, detail=what + moved, recheck=True)]
+
+    def _post_merge(self, state: dict[str, Any], pending: Pending, now: str) -> list[dict[str, Any]]:
+        """Confirm the merge on the target branch and run the agreed checks on it (R-GATE-6, D-058).
+
+        The phase is done only after this passes; the next phase starts from
+        the target branch fetched here.
+        """
+        phase_id = str(pending.phase_id)
+        record = state["execution"]["phases"][phase_id]
+        target, number = state["repo"]["target"], int(record["pr"])
+        hub = self._hub(state)
+        try:
+            name = self._repo_name(state, hub)
+            pull = hub.get_pull(number)
+        except GitHubError as error:
+            return [_block(state, "post_merge_unknown", now=now, detail=f"pull request #{number}: {error.message}",
+                           recheck=True)]
+        foreign = self._foreign(state, phase_id, pull, name)
+        if foreign is not None:
+            return [_block(state, "foreign_pr", now=now, detail=f"pull request #{number}: {foreign}")]
+        if not pull.merged:
+            detail = f"pull request #{number} is {pull.state} and not merged"
+            return [_block(state, "post_merge_failed", now=now, detail=detail, recheck=True)]
+        if pull.head_sha != record["merge"]["head"]:
+            detail = f"pull request #{number} was merged at {_short(pull.head_sha)}, reviewed {_short(record['merge']['head'])}"
+            return [_block(state, "merged_unreviewed", now=now, detail=detail)]
+        merge_sha = pull.merge_commit_sha
+        if not workspace.is_commit_sha(merge_sha):
+            return [_block(state, "post_merge_unknown", now=now,
+                           detail=f"GitHub names no merge commit for pull request #{number}", recheck=True)]
+        record["merge"]["merge_sha"] = merge_sha
+        try:
+            target_sha = workspace.fetch_target(self.project, target, runner=self.runner)
+        except GitError as error:
+            return [_block(state, "post_merge_unknown", now=now, detail=error.message, recheck=True)]
+        contained = Git(str(self.project), runner=self.runner).read_raw(
+            ["merge-base", "--is-ancestor", str(merge_sha), target_sha]
+        )
+        if not contained.ok:
+            detail = f"merge commit {_short(merge_sha)} is not in the history of {target} at {_short(target_sha)}"
+            return [_block(state, "post_merge_failed", now=now, detail=detail, recheck=True)]
+        planned = phase_plan(state, phase_id)["checks"]
+        agreed = [check for check in planned if check["argv"] in state["agreed_checks"]]
+        verification = verify.run_checks(
+            self.project,
+            target_sha,
+            agreed,
+            agreed=state["agreed_checks"],
+            workdir=self.store.run_dir(state["project_id"]) / "verify",
+            runner=self.runner,
+            clock=self.clock,
+        )
+        full = verification.to_dict()
+        full["phase_id"] = phase_id
+        full["after_merge"] = {"pr": number, "merge_sha": merge_sha, "target": target}
+        path = self.store.write_verification(state["project_id"], phase_id, target_sha, full)
+        record["post_merge"] = {
+            "status": verification.status,
+            "target_sha": target_sha,
+            "file": path.relative_to(self.store.project_dir(state["project_id"])).as_posix(),
+            "at": now,
+            "checks": [
+                {key: check[key] for key in ("id", "title", "argv", "exit_code", "timed_out", "counts")}
+                for check in verification.checks
+            ],
+            "reason": verification.reason,
+        }
+        events: list[dict[str, Any]] = [{
+            "event": "post_merge_checked", "phase": phase_id, "merge_sha": merge_sha, "target_sha": target_sha,
+            "status": verification.status,
+        }]
+        if verification.status == verify.STATUS_FAIL:
+            failed = [check["id"] for check in verification.checks if check["exit_code"] != 0]
+            detail = f"{target} at {_short(target_sha)}: {_names(failed)} failed"
+            events.append(_block(state, "post_merge_failed", now=now, detail=detail, recheck=True))
+            return events
+        record["stage"] = "DONE"
+        events.append({"event": "phase_done", "phase": phase_id, "merge_sha": merge_sha, "target_sha": target_sha})
+        return events
 
     # -- execution: results of the agents -------------------------------------------
 

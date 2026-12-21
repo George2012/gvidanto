@@ -32,7 +32,9 @@ MAX_INPUT_BYTES = 4 * 1024 * 1024
 
 #: Options of ``start`` that describe the request. They belong to ``--text``;
 #: a request file carries them itself.
-_REQUEST_OPTIONS = ("plan", "target", "project", "language", "plan_only", "simulate", "store", "store_public")
+_REQUEST_OPTIONS = (
+    "plan", "target", "project", "language", "plan_only", "simulate", "store", "store_public", "merge_method",
+)
 
 
 class _Parser(argparse.ArgumentParser):
@@ -108,6 +110,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--store-public",
         action="store_true",
         help="accept a service branch in a public repository (the memory of the run becomes public)",
+    )
+    cmd.add_argument(
+        "--merge-method",
+        choices=("merge", "squash", "rebase"),
+        help="how pull requests are merged when the repository allows it (default: squash, merge, rebase)",
     )
     cmd.add_argument(
         "--allow-self",
@@ -305,6 +312,7 @@ def _request(args: argparse.Namespace, project: Path) -> Any:
         "simulate": args.simulate,
         "store": args.store or "local",
         "store_public": args.store_public,
+        "merge_method": args.merge_method,
     }
 
 

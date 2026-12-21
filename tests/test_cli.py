@@ -578,9 +578,20 @@ class RunCommandTest(unittest.TestCase):
                 self.assertTrue(err.startswith("gvidanto: "))
         self.assertEqual(files_of(self.project), before)
 
+    def test_the_merge_method_is_part_of_the_request(self) -> None:
+        answer = self.start("--merge-method", "rebase")
+        self.assertEqual(answer["action"]["action"], "SURVEY")
+        state = json.loads((self.project / ".gvidanto" / "projects" / "demo-1" / "state.json").read_text(encoding="utf-8"))
+        self.assertEqual(state["request"]["merge_method"], "rebase")
+        code, out, err = self.run_cli("start", "--repo", str(self.project), "--text", REQUEST, "--simulate",
+                                      "--merge-method", "fast-forward", "--json")
+        self.assertEqual((code, out), (cli.EXIT_USAGE, ""))
+        self.assertIn("--merge-method", err)
+
     def test_a_request_file_carries_its_own_options(self) -> None:
         name = self.write("request.json", {"text": REQUEST, "simulate": True})
-        for option in (["--simulate"], ["--plan-only"], ["--target", "main"], ["--language", "en"], ["--plan", "p.md"]):
+        for option in (["--simulate"], ["--plan-only"], ["--target", "main"], ["--language", "en"], ["--plan", "p.md"],
+                       ["--store-public"], ["--merge-method", "rebase"]):
             with self.subTest(option=option[0]):
                 code, out, err = self.run_cli(
                     "start", "--repo", str(self.project), "--request-json", name, *option, "--json"

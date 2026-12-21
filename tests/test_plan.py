@@ -250,6 +250,21 @@ class GoalPlanTest(unittest.TestCase):
             },
         )
 
+    def test_a_merge_method_is_kept_only_when_given(self) -> None:
+        """P3-AC1: a phase may name how it is merged; without it the repository's allowed methods decide."""
+        made = goal_state()
+        made["questions"] = []
+        given = {
+            "goal": "Export.",
+            "phases": [{"id": "only", "title": "All of it", "result": "Done.", "boundaries": "None.",
+                        "criteria": [{"id": "only-AC1", "text": "It works."}], "merge_method": "rebase"}],
+        }
+        result, _ = plan.validate_plan(given, state=made)
+        self.assertEqual(result["phases"][0]["merge_method"], "rebase")
+        del given["phases"][0]["merge_method"]
+        result, _ = plan.validate_plan(given, state=made)
+        self.assertNotIn("merge_method", result["phases"][0])
+
     def test_what_is_not_an_object_is_refused(self) -> None:
         for value in (None, "", [], "APPROVED"):
             with self.subTest(value=value):
@@ -351,6 +366,9 @@ class GoalPlanTest(unittest.TestCase):
             ),
             (("phases", 0, "merge_conditions"), [3], ["plan.phases[0].merge_conditions[0]: expected a non-empty text"]),
             (("phases", 0, "post_merge"), "smoke", ["plan.phases[0].post_merge: expected a list of texts"]),
+            (("phases", 0, "merge_method"), "fast-forward",
+             ["plan.phases[0].merge_method: expected one of merge, squash, rebase"]),
+            (("phases", 0, "merge_method"), None, ["plan.phases[0].merge_method: expected one of merge, squash, rebase"]),
             (("coverage",), "all", ["plan.coverage: expected a list", "plan.coverage: the answer to Q1 is not covered; "
                                     "start a coverage requirement with Q1, or an entry of excluded when the answer removed the work",
                                     "plan.coverage: the answer to Q2 is not covered; start a coverage requirement with Q2, "

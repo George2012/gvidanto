@@ -112,6 +112,8 @@ class Expected:
     permits: Mapping[str, Permit]
     #: The owner decided that a commit nobody reported on needs no remote result.
     allow_unreported: bool = False
+    #: Who opened the pull request, as the run recorded it when it opened it; ``None`` when not recorded.
+    author: str | None = None
 
 
 @dataclass(frozen=True)
@@ -245,8 +247,9 @@ def decide(expected: Expected, observed: Observed) -> Decision:
             or pull.base_ref != expected.target
             or not same_repo
             or not own_head
+            or (expected.author is not None and pull.author != expected.author)
         ):
-            refuse(PR_IDENTITY, "repository, branches or number of the pull request are not the ones of this phase")
+            refuse(PR_IDENTITY, "repository, branches, number or author of the pull request are not the ones of this phase")
         if pull.merged:
             refuse(PR_MERGED, "the pull request is already merged")
         elif pull.state != "open":

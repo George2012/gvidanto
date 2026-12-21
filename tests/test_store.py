@@ -34,7 +34,7 @@ PROJECT = "reports-export"
 def new_state(project_id: str = PROJECT, target: str = "main") -> dict:
     """A valid state written out by hand; the request is not ASCII on purpose."""
     return {
-        "schema": 2,
+        "schema": 3,
         "project_id": project_id,
         "revision": 0,
         "created_at": T0,
@@ -42,7 +42,8 @@ def new_state(project_id: str = PROJECT, target: str = "main") -> dict:
         "language": None,
         "timezone": None,
         "repo": {"host": None, "slug": "example/reports", "target": target, "backend": "sim", "push": False},
-        "request": {"text": "Добавить экспорт отчёта", "plan_source": None, "plan_only": False, "requester": None},
+        "request": {"text": "Добавить экспорт отчёта", "plan_source": None, "plan_only": False, "requester": None,
+                    "merge_method": None},
         "mode": "GOAL",
         "detection": {"mode": "GOAL", "stages": [], "evidence": [], "ambiguous_order": False},
         "prep": "SURVEY",

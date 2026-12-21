@@ -169,6 +169,16 @@ class DecideTest(unittest.TestCase):
             with self.subTest(name=name):
                 self.assertEqual(self.codes(seen=observed(pull=found)), codes)
 
+    def test_a_pull_request_opened_by_somebody_else_is_not_the_phase_s(self) -> None:
+        """P3-AC11: when the run recorded who opened its pull request, another author is refused."""
+        mine = expected(author="gvidanto-bot")
+        self.assertEqual(self.codes(mine, seen=observed(pull=pull(author="gvidanto-bot"))), [])
+        for author in ("someone-else", None, "GVIDANTO-BOT "):
+            with self.subTest(author=author):
+                self.assertEqual(self.codes(mine, seen=observed(pull=pull(author=author))), [gate.PR_IDENTITY])
+        # A run that did not record an author (a state of P2) is judged as before.
+        self.assertEqual(self.codes(expected(), seen=observed(pull=pull(author="someone-else"))), [])
+
     def test_the_lock_and_a_pause_stop_the_gate(self) -> None:
         self.assertEqual(self.codes(expected(lease_held=False)), [gate.LEASE])
         self.assertEqual(self.codes(expected(paused=True)), [gate.PAUSED])

@@ -26,7 +26,9 @@ ORIGINS = ("source", "added")
 _PLAN_REQUIRED = {"goal", "phases"}
 _PLAN_OPTIONAL = {"included", "excluded", "assumptions", "coverage", "questions"}
 _PHASE_REQUIRED = {"id", "title", "result", "boundaries", "criteria"}
-_PHASE_OPTIONAL = {"depends_on", "checks", "permissions", "merge_conditions", "post_merge"}
+_PHASE_OPTIONAL = {"depends_on", "checks", "permissions", "merge_conditions", "post_merge", "merge_method"}
+#: How GitHub may merge the pull request of a phase (``gvidanto.github.MERGE_METHODS``).
+MERGE_METHODS = ("merge", "squash", "rebase")
 _CRITERION_REQUIRED = {"id", "text"}
 _CRITERION_OPTIONAL = {"mandatory", "origin"}
 _COVERAGE_KEYS = {"requirement", "phase", "criteria"}
@@ -179,8 +181,12 @@ def _phase(
         item.get("merge_conditions", []), problems=problems, where=f"{where}.merge_conditions"
     )
     post_merge = survey.text_list(item.get("post_merge", []), problems=problems, where=f"{where}.post_merge")
+    method = item.get("merge_method")
+    if "merge_method" in item and method not in MERGE_METHODS:
+        problems.append(f"{where}.merge_method: expected one of {', '.join(MERGE_METHODS)}")
     if len(problems) != before or usable is None:
         return None
+    extra = {"merge_method": method} if "merge_method" in item else {}
     return {
         "id": usable,
         "title": item["title"].strip(),
@@ -192,6 +198,7 @@ def _phase(
         "permissions": permissions,
         "merge_conditions": merge_conditions,
         "post_merge": post_merge,
+        **extra,
     }
 
 

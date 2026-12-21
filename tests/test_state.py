@@ -19,7 +19,7 @@ SHA_B = "2" * 40
 def minimal() -> dict:
     """A valid state written out by hand, so that it does not depend on ``new_state``."""
     return {
-        "schema": 2,
+        "schema": 3,
         "project_id": "reports-export",
         "revision": 0,
         "created_at": NOW,
@@ -27,7 +27,8 @@ def minimal() -> dict:
         "language": None,
         "timezone": None,
         "repo": {"host": None, "slug": None, "target": "main", "backend": "none", "push": False},
-        "request": {"text": "Add report export", "plan_source": None, "plan_only": False, "requester": None},
+        "request": {"text": "Add report export", "plan_source": None, "plan_only": False, "requester": None,
+                    "merge_method": None},
         "mode": "GOAL",
         "detection": {"mode": "GOAL", "stages": [], "evidence": [], "ambiguous_order": False},
         "prep": "SURVEY",
@@ -120,6 +121,8 @@ def phase_record(stage: str = "READY") -> dict:
         "open_findings": [],
         "fix_rounds": 0,
         "pending_fix": None,
+        "merge": None,
+        "post_merge": None,
     }
 
 
@@ -188,6 +191,11 @@ class ValidFormsTest(Base):
                       "POST_MERGE", "DONE"):
             value = rich()
             value["execution"]["phases"]["P1"]["stage"] = stage
+            if stage in ("MERGING", "POST_MERGE"):
+                value["execution"]["phases"]["P1"]["merge"] = {
+                    "head": SHA_A, "base": SHA_B, "method": None, "merge_sha": None, "merged_at": None,
+                    "external": False,
+                }
             state.validate_state(value)
         for wait in ("NEEDS_OWNER", "WAIT_PERMISSION", "WAIT_CHECKS", "WAIT_EXTERNAL_REVIEW", "WAIT_LIMIT",
                      "PAUSED", "BLOCKED", "DONE"):
@@ -196,7 +204,7 @@ class ValidFormsTest(Base):
             state.validate_state(value)
 
     def test_the_constants_are_the_documented_lists(self):
-        self.assertEqual(state.SCHEMA, 2)
+        self.assertEqual(state.SCHEMA, 3)
         self.assertEqual(
             state.PERMISSION_KINDS,
             ("state_write", "push", "pull_request", "merge", "comment", "deploy", "paid", "background", "run_checks"),
@@ -308,7 +316,7 @@ class TopLevelTest(Base):
         self.assertEqual(len(found), 3)
 
     def test_another_schema_is_refused(self):
-        for schema in (0, 1, 3):
+        for schema in (0, 1, 2, 4):
             with self.subTest(schema=schema):
                 value = minimal()
                 value["schema"] = schema
@@ -793,7 +801,8 @@ class NewStateTest(unittest.TestCase):
                          "detection": {"mode": "PLAN"}})
         expected["repo"] = {"host": "github.example", "slug": "example/reports", "target": "release/1.x",
                             "backend": "sim", "push": True}
-        expected["request"] = {"text": "Phase 1: CSV", "plan_source": source, "plan_only": True, "requester": "demo"}
+        expected["request"] = {"text": "Phase 1: CSV", "plan_source": source, "plan_only": True, "requester": "demo",
+                               "merge_method": None}
         self.assertEqual(value, expected)
 
     def test_a_new_run_inherits_nothing(self):
@@ -1119,7 +1128,7 @@ class OperationsAndLeaseTest(unittest.TestCase):
     def test_operation_values(self):
         cases = {
             "key": ("", "pull_request", "Pull:p1", "pull_request:" + "x" * 65, "pull_request:p1:a b", 5, None),
-            "kind": ("merge", "", None),
+            "kind": ("deploy", "", None),
             "status": ("sent", "", None),
             "phase_id": (5, []),
             "intent": (None, [], "text"),
@@ -1177,12 +1186,67 @@ class OperationsAndLeaseTest(unittest.TestCase):
     def test_a_state_of_the_first_schema_is_brought_forward(self):
         old = minimal()
         old["schema"] = 1
-        del old["operations"], old["lease"]
-        before = dict(old)
+        del old["operations"], old["lease"], old["request"]["merge_method"]
+        before = copy.deepcopy(old)
         new = state.upgrade(old)
         self.assertEqual(old, before)  # the value that was read is left as it is
-        self.assertEqual((new["schema"], new["operations"], new["lease"]), (2, [], None))
+        self.assertEqual((new["schema"], new["operations"], new["lease"]), (3, [], None))
         self.assertEqual(state.validate_state(new), minimal())
+
+    def test_a_state_of_the_second_schema_gets_an_empty_merge_record(self):
+        """P3: schema 2 had no merge; every phase record gets an empty one."""
+        current = minimal()
+        current["prep"] = "EXEC"
+        current["plan"] = two_phase_plan()
+        current["execution"] = {"current": "P1", "phases": {"P1": phase_record("REVIEW"), "P2": phase_record()}}
+        old = copy.deepcopy(current)
+        old["schema"] = 2
+        del old["request"]["merge_method"]
+        for item in old["execution"]["phases"].values():
+            del item["merge"], item["post_merge"]
+        before = copy.deepcopy(old)
+        new = state.upgrade(old)
+        self.assertEqual(old, before)
+        self.assertEqual(state.validate_state(new), current)
+        # A schema-2 state that already has a field of schema 3 is not guessed at.
+        odd = copy.deepcopy(before)
+        odd["execution"]["phases"]["P1"]["merge"] = None
+        self.assertIs(state.upgrade(odd), odd)
+
+    def test_a_merge_record_is_checked(self):
+        value = minimal()
+        value["prep"] = "EXEC"
+        value["plan"] = two_phase_plan()
+        merge = {"head": "a" * 40, "base": "b" * 40, "method": "squash", "merge_sha": "c" * 40,
+                 "merged_at": NOW, "external": False}
+        checked = {"status": "PASS", "target_sha": "c" * 40, "file": None, "at": NOW, "checks": [], "reason": None}
+        record = phase_record("DONE")
+        record.update(merge=merge, post_merge=checked)
+        value["execution"] = {"current": "P1", "phases": {"P1": record}}
+        state.validate_state(value)
+        cases = [
+            ({"merge": dict(merge, method="fast-forward")}, ".merge.method:"),
+            ({"merge": dict(merge, external="no")}, ".merge.external:"),
+            ({"merge": dict(merge, merged_at="yesterday")}, ".merge.merged_at:"),
+            ({"merge": {"head": "a" * 40}}, ".merge: missing"),
+            ({"merge": "merged"}, ".merge: expected an object"),
+            ({"post_merge": dict(checked, status="OK")}, ".post_merge.status:"),
+            ({"post_merge": dict(checked, checks=None)}, ".post_merge.checks:"),
+            ({"stage": "POST_MERGE", "merge": None}, "records its merge"),
+            ({"stage": "MERGING", "merge": None}, "records its merge"),
+        ]
+        for change, expected in cases:
+            with self.subTest(change=change):
+                broken = copy.deepcopy(value)
+                broken["execution"]["phases"]["P1"].update(change)
+                with self.assertRaises(ValidationError) as caught:
+                    state.validate_state(broken)
+                self.assertTrue(any(expected in problem for problem in caught.exception.problems),
+                                caught.exception.problems)
+        wrong = copy.deepcopy(value)
+        wrong["request"]["merge_method"] = "octopus"
+        with self.assertRaises(ValidationError):
+            state.validate_state(wrong)
 
     def test_nothing_else_is_brought_forward(self):
         current = minimal()
@@ -1198,7 +1262,7 @@ class OperationsAndLeaseTest(unittest.TestCase):
         detection = {"mode": "GOAL", "stages": [], "evidence": [], "ambiguous_order": False}
         value = state.new_state(project_id="reports-export", request_text="Add report export", mode="GOAL",
                                 detection=detection, target="main", now=NOW)
-        self.assertEqual((value["schema"], value["operations"], value["lease"]), (2, [], None))
+        self.assertEqual((value["schema"], value["operations"], value["lease"]), (3, [], None))
 
 
 if __name__ == "__main__":

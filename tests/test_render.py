@@ -25,10 +25,11 @@ SHA_TWO = "3333333ccccccccccccccccccccccccccccccccc"
 
 def base():
     return {
-        "schema": 2, "project_id": "reports-export", "revision": 0, "created_at": T0, "updated_at": T0,
+        "schema": 3, "project_id": "reports-export", "revision": 0, "created_at": T0, "updated_at": T0,
         "language": None, "timezone": None,
         "repo": {"host": None, "slug": None, "target": "main", "backend": "none", "push": False},
-        "request": {"text": "Add report export", "plan_source": None, "plan_only": False, "requester": None},
+        "request": {"text": "Add report export", "plan_source": None, "plan_only": False, "requester": None,
+                    "merge_method": None},
         "mode": "GOAL",
         "detection": {"mode": "GOAL", "stages": [], "evidence": [], "ambiguous_order": False},
         "prep": "SURVEY", "survey": None, "questions": [], "grants": [], "agreed_checks": [],
@@ -59,7 +60,11 @@ def grant(kind, decision, quote, at="2030-01-01T08:00:00Z", expires_at=None):
 def record(stage="READY", **changes):
     item = {"stage": stage, "branch": None, "worktree": None, "base_sha": None, "head_sha": None, "pr": None,
             "round": 0, "review_run": None, "commits": [], "verifications": [], "reviews": [], "open_findings": [],
-            "fix_rounds": 0, "pending_fix": None}
+            "fix_rounds": 0, "pending_fix": None, "merge": None, "post_merge": None}
+    if stage in ("MERGING", "POST_MERGE") and "merge" not in changes:
+        # The state of a phase that is being merged always holds what the gate allowed.
+        item["merge"] = {"head": SHA_TWO, "base": SHA_BASE, "method": None, "merge_sha": None, "merged_at": None,
+                         "external": False}
     item.update(changes)
     return item
 
@@ -418,6 +423,8 @@ The run is not in a wait state.
 - Review round: 2
 - Fix rounds: 1
 - Commits: `2222222` (implement), `3333333` (fix)
+- Merge: none
+- Check after the merge: none
 - Verifications:
   - PASS on `2222222`: 1 check, 3 passed, 0 failed, 0 skipped
   - PASS on `3333333`: 1 check, 18 passed, 0 failed, 1 skipped
@@ -1253,6 +1260,29 @@ class StatusViewTest(Base):
         self.assertIn("- Pending fix: findings from an unrecorded source\n", render.status_md(value))
         self.assertNotIn("Pending fix", render.status_md(at_stage("FIX")))
 
+    def test_a_merge_and_the_check_after_it_are_shown(self):
+        """P3-AC2: the merge of a phase, as recorded, is part of STATUS.md."""
+        value = at_stage("MERGE_CHECK")
+        record = value["execution"]["phases"]["P1"]
+        record["stage"] = "MERGING"
+        record["merge"] = {"head": "3" * 40, "base": "1" * 40, "method": None, "merge_sha": None,
+                           "merged_at": None, "external": False}
+        text = render.status_md(state.validate_state(value))
+        self.assertIn(f"- Merge: allowed at head `{'3' * 40}`, not merged yet\n", text)
+        record["stage"] = "DONE"
+        record["merge"].update(method="squash", merge_sha="4" * 40, merged_at=T0)
+        record["post_merge"] = {"status": "PASS", "target_sha": "4" * 40, "file": "verifications/P1/x.json",
+                                "at": T0, "checks": [{"id": "unit", "title": "Unit tests", "argv": ["python"],
+                                                      "exit_code": 0, "timed_out": False,
+                                                      "counts": {"passed": 5, "failed": 0, "skipped": 0}}],
+                                "reason": None}
+        text = render.status_md(state.validate_state(value))
+        self.assertIn(f"- Merge: `{'4' * 40}`, merged by the run (squash), head `{'3' * 40}`, "
+                      "2030-01-01 00:00 UTC\n", text)
+        self.assertIn("- Check after the merge: PASS on `4444444`: 1 check, 5 passed, 0 failed, 0 skipped\n", text)
+        record["merge"].update(external=True, method=None)
+        self.assertIn("merged outside the run, head", render.status_md(state.validate_state(value)))
+
     def test_an_empty_record_says_none(self):
         self.assertIn(
             "### P1: CSV generation\n\n"
@@ -1264,6 +1294,8 @@ class StatusViewTest(Base):
             "- Review round: 0\n"
             "- Fix rounds: 0\n"
             "- Commits: none\n"
+            "- Merge: none\n"
+            "- Check after the merge: none\n"
             "- Verifications: none\n"
             "- Reviews: none\n"
             "- Open findings: none\n",

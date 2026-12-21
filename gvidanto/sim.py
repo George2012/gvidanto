@@ -80,6 +80,9 @@ _PULL_EXTRAS = {
     "merge_commit_sha": (str, type(None)),
     # The head a merged pull request keeps, whatever its branch points at later.
     "merged_head": (str, type(None)),
+    # Who opened the pull request, and the repository of its head: a fork or a stranger for tests.
+    "author": (str,),
+    "head_repo": (str,),
 }
 #: Who the simulator's own merges are made by.
 MERGER_NAME = "GitHub Simulator"
@@ -211,12 +214,12 @@ class SimGitHub:
             title=record["title"],
             body=record["body"],
             html_url=f"simulated://pulls/{record['number']}",
-            head_repo=facts["repo"]["full_name"],
+            head_repo=extras.get("head_repo", facts["repo"]["full_name"]),
             base_repo=facts["repo"]["full_name"],
             mergeable=extras.get("mergeable", True if is_open else None),
             mergeable_state=extras.get("mergeable_state", "clean" if is_open else "unknown"),
             merge_commit_sha=extras.get("merge_commit_sha"),
-            author="gvidanto-sim",
+            author=extras.get("author", "gvidanto-sim"),
         )
 
     @staticmethod

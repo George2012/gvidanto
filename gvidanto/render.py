@@ -216,6 +216,23 @@ def _verification_line(item: Any) -> str:
     return f"{text} ({reason})" if reason else text
 
 
+def _merge_line(merge: Any) -> str:
+    """What the run recorded about the merge of a phase (P3-AC2)."""
+    if not isinstance(merge, dict):
+        return "none"
+    head = _code(merge.get("head"))
+    if not _line(merge.get("merge_sha")):
+        return f"allowed at head {head}, not merged yet"
+    who = "merged outside the run" if merge.get("external") is True else f"merged by the run ({_line(merge.get('method'))})"
+    return f"{_code(merge.get('merge_sha'))}, {who}, head {head}, {_when(merge.get('merged_at'))}"
+
+
+def _after_merge(item: dict[str, Any]) -> dict[str, Any]:
+    """The check after a merge, in the shape of a verification."""
+    return {"status": item.get("status"), "sha": item.get("target_sha"), "checks": item.get("checks"),
+            "reason": item.get("reason")}
+
+
 def _findings_text(findings: Any) -> str:
     if isinstance(findings, bool):
         return ""
@@ -675,6 +692,9 @@ def _phase_status(state: dict[str, Any], phase_id: Any, title: Any) -> list[str]
         lines.append(f"- Pending fix: findings from {_line(fix.get('source')) or 'an unrecorded source'}")
     commits = ", ".join(_commit_text(item) for item in _list(record.get("commits")))
     lines.append(f"- Commits: {commits or 'none'}")
+    lines.append(f"- Merge: {_merge_line(record.get('merge'))}")
+    after = record.get("post_merge")
+    lines.append(f"- Check after the merge: {_verification_line(_after_merge(after)) if isinstance(after, dict) else 'none'}")
     for title_text, items, describe in (
         ("Verifications", record.get("verifications"), _verification_line),
         ("Reviews", record.get("reviews"), _review_line),

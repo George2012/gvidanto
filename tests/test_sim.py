@@ -1033,8 +1033,14 @@ class FactsTest(SimCase):
         self.hub.set_pull(1, state="closed", merged=True, merge_commit_sha=self.one)
         pull = self.again().get_pull(1)
         self.assertEqual((pull.state, pull.merged, pull.merge_commit_sha), ("closed", True, self.one))
+        # A stranger's pull request, or one from a fork, for the tests of P3-AC11.
+        self.hub.set_pull(1, author="someone-else", head_repo="fork-owner/reports")
+        pull = self.again().get_pull(1)
+        self.assertEqual((pull.author, pull.head_repo, pull.base_repo),
+                         ("someone-else", "fork-owner/reports", self.hub.repo_facts().full_name))
         before = (self.data_file.read_bytes(), self.facts_file.read_bytes())
-        for bad in ({"state": "merged"}, {"title": "x"}, {"mergeable": "yes"}, {"draft": "no"}, {"head_sha": self.two}):
+        for bad in ({"state": "merged"}, {"title": "x"}, {"mergeable": "yes"}, {"draft": "no"}, {"head_sha": self.two},
+                    {"author": None}, {"head_repo": 3}):
             with self.subTest(bad=bad), self.assertRaises(errors.UsageError):
                 self.hub.set_pull(1, **bad)
         self.assertEqual((self.data_file.read_bytes(), self.facts_file.read_bytes()), before)

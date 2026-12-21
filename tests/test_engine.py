@@ -189,6 +189,35 @@ class Guard:
         return [call for call in self.calls if word in call]
 
 
+class DyingStore(LocalStore):
+    """A store where each save dies once before anything is written, and succeeds when it comes again.
+
+    A save is known by where the run stands when it is made and by the events it records, so
+    a save that is repeated after the death is let through, and the run moves on to the next one.
+    """
+
+    def __init__(self, root: Path, clock: Any) -> None:
+        super().__init__(root, clock)
+        self.died: set[str] = set()
+        self.deaths = 0
+
+    @staticmethod
+    def place(state: dict[str, Any], events: Sequence[dict[str, Any]]) -> str:
+        current = state["execution"]["current"]
+        record = state["execution"]["phases"].get(current, {}) if current else {}
+        names = sorted(str(item.get("event")) for item in events if item.get("event") != "lease_taken")
+        return json.dumps([state["prep"], current, record.get("stage"), record.get("round"),
+                           len(record.get("commits", [])), state["pause_requested"], names])
+
+    def save(self, state: dict[str, Any], **options: Any) -> dict[str, Any]:
+        place = self.place(state, options.get("events") or [])
+        if place not in self.died:
+            self.died.add(place)
+            self.deaths += 1
+            raise Interrupted("save")
+        return super().save(state, **options)
+
+
 class FlakyStore(LocalStore):
     """A store whose n-th save dies before anything is written."""
 
@@ -301,12 +330,15 @@ def report(
     verdict: str = "PASS",
     findings: Sequence[dict[str, Any]] = (),
     unverified: Sequence[str] = (),
-    criteria: Sequence[str] = ("P1-AC1",),
+    criteria: Sequence[str] | None = None,
+    phase_id: str = "P1",
 ) -> dict[str, Any]:
     """A Reviewer double: a report bound to what the action names."""
     result = {"PASS": "PASS", "CHANGES_REQUESTED": "FAIL", "BLOCKED": "UNVERIFIED"}[verdict]
+    if criteria is None:
+        criteria = (f"{phase_id}-AC1",)
     return {
-        "phase_id": "P1",
+        "phase_id": phase_id,
         "pr": inputs["pr"],
         "base_sha": inputs["base_sha"],
         "head_sha": inputs["head_sha"],
@@ -381,6 +413,11 @@ def planned_state(stage: str | None = None) -> dict[str, Any]:
         record = new_phase_exec()
         record.update({"stage": stage, "branch": "gvidanto/demo-1/p1", "head_sha": "1" * 40, "base_sha": "2" * 40})
         record.update({"pr": 7, "round": 2})
+        if stage in ("MERGING", "POST_MERGE"):
+            record["merge"] = {
+                "head": "1" * 40, "base": "2" * 40, "method": None, "merge_sha": None, "merged_at": None,
+                "external": False,
+            }
         state["execution"] = {"current": "P1", "phases": {"P1": record}}
     return validate_state(state)
 
@@ -437,14 +474,17 @@ class NextActionTest(unittest.TestCase):
             "PR": "OPEN_PR",
             "REVIEW": "REVIEW",
             "MERGE_CHECK": "MERGE_CHECK",
-            "MERGING": "ESCALATE",
-            "POST_MERGE": "ESCALATE",
+            "MERGING": "MERGE",
+            "POST_MERGE": "POST_MERGE",
         }
         for stage, action in expected.items():
             with self.subTest(stage=stage):
                 self.assertEqual(self.name(planned_state(stage)), (action, "P1"))
         self.assertEqual(next_action(planned_state("MERGE_CHECK")).reason, "pull request #7 passed its review: the merge gate decides")
-        self.assertEqual(next_action(planned_state("MERGING")).reason, BLOCKS["not_supported"].reason)
+        self.assertEqual(next_action(planned_state("MERGING")).reason,
+                         f"the merge gate allows pull request #7 at {'1' * 12}")
+        self.assertEqual(next_action(planned_state("POST_MERGE")).reason,
+                         "pull request #7 is merged: the target branch is checked")
         done = planned_state("DONE")
         self.assertEqual(self.name(done), ("PREPARE_PHASE", "P2"))
 
@@ -484,10 +524,11 @@ class NextActionTest(unittest.TestCase):
         gate_next = planned_state("MERGE_CHECK")
         settle(gate_next, NOW)
         self.assertIsNone(gate_next["wait"])  # the module evaluates the gate itself
-        done = planned_state("MERGING")
-        settle(done, NOW)
-        self.assertEqual((done["wait"]["state"], done["wait"]["observation"]), ("BLOCKED", BLOCKS["not_supported"].reason))
-        validate_state(done)
+        for stage in ("MERGING", "POST_MERGE"):
+            merging = planned_state(stage)
+            settle(merging, NOW)
+            self.assertIsNone(merging["wait"], stage)  # the module merges and checks the target itself
+            validate_state(merging)
 
     def test_every_block_is_found_again_from_its_observation(self) -> None:
         for code, block in BLOCKS.items():
@@ -504,6 +545,7 @@ class ValidatorTest(unittest.TestCase):
             {
                 "text": "Do it", "plan_file": None, "target": None, "project": None, "language": None,
                 "plan_only": False, "simulate": False, "grants": [], "store": "local", "store_public": False,
+                "merge_method": None,
             },
         )
 
@@ -530,6 +572,14 @@ class ValidatorTest(unittest.TestCase):
         for value in (None, [], "text"):
             with self.assertRaises(ValidationError):
                 validate_request(value)
+
+    def test_the_merge_method_of_a_request(self) -> None:
+        for method in ("merge", "squash", "rebase", None):
+            self.assertEqual(validate_request({"text": "Do it", "merge_method": method})["merge_method"], method)
+        for method in ("fast-forward", "", 3, True):
+            with self.subTest(method=method), self.assertRaises(ValidationError) as caught:
+                validate_request({"text": "Do it", "merge_method": method})
+            self.assertIn("request.merge_method", "\n".join(caught.exception.problems))
 
     def test_implementation_result(self) -> None:
         findings = [dict(FINDING), dict(FINDING, id="R2", blocking=False)]
@@ -2142,39 +2192,175 @@ class RecoveryTest(Scenario):
         self.assertEqual(tree(review), stored)
 
 
-class GateTest(Scenario):
-    """P2-AC7, P2-AC9: after a passing review the module reads the facts and decides; it never merges."""
+NOTES_TEXT = "# Example reports\n\nThe app can say bye: app.bye(name).\n"
+
+
+def two_phase_plan(permissions: Sequence[str] = ("push", "pull_request", "merge")) -> dict[str, Any]:
+    """P1 adds the farewell, P2 names it in the README; both are merged by the module."""
+    plan = plan_payload(permissions=permissions)
+    plan["phases"].append({
+        "id": "P2",
+        "title": "Name the farewell in the notes",
+        "result": "README.md names bye",
+        "boundaries": "only README.md",
+        "depends_on": ["P1"],
+        "criteria": [{"id": "P2-AC1", "text": "README.md names app.bye"}],
+        "checks": [copy.deepcopy(CHECK)],
+        "permissions": list(permissions),
+    })
+    return plan
+
+
+class MergeScenario(Scenario):
+    """Runs that may merge: the phase branches are pushed and the owner gave the right to merge."""
 
     push = True
-    rights = ("push", "pull_request", "merge")
-
-    def to_gate(self) -> engine_module.Result:
-        result = self.answer(self.submit(self.start(), survey_payload(permissions=self.rights)))
-        result = self.submit(result, plan_payload(permissions=self.rights))
-        result = self.submit(result, {})
-        self.assertEqual(result.action["action"], "IMPLEMENT", result.action)
-        result = self.implement(result, {"app.py": APP + BYE})
-        self.assertEqual(result.action["action"], "REVIEW", result.action)
-        self.inputs = result.action["inputs"]
-        return self.submit(result, report(self.inputs, "PASS"))
+    rights: Sequence[str] = ("push", "pull_request", "merge")
 
     def sim(self) -> Any:
         return self.engine().github
 
-    def test_a_permitted_project_without_remote_ci_passes_the_gate_and_is_not_merged(self) -> None:
+    def to_gate(
+        self, hold: Callable[[Any, str], None] | None = None, plan: dict[str, Any] | None = None, **request: Any
+    ) -> engine_module.Result:
+        """Phase P1 up to its passing review; ``hold`` changes "GitHub" before the review is handed in."""
+        result = self.answer(self.submit(self.start(**request), survey_payload(permissions=self.rights)))
+        result = self.submit(result, plan if plan is not None else plan_payload(permissions=self.rights))
+        result = self.submit(result, {})
+        self.assertEqual(result.action["action"], "IMPLEMENT", result.action)
+        result = self.implement(result, {"app.py": APP + BYE, "tests/test_bye.py": BYE_TEST})
+        self.assertEqual(result.action["action"], "REVIEW", result.action)
+        self.inputs = result.action["inputs"]
+        if hold is not None:
+            hold(self.sim(), self.inputs["head_sha"])
+        return self.submit(result, report(self.inputs, "PASS"))
+
+    @staticmethod
+    def needs_approval(sim: Any, head: str) -> None:
+        """A rule of the target that nobody fulfilled yet: the gate refuses until a person approves."""
+        sim.set_rules("main", required_approvals=1)
+
+    def approve(self) -> None:
+        self.sim().add_review(self.pulls()[0]["number"], state="APPROVED", user="maria", commit_id=self.inputs["head_sha"])
+
+    def record(self, phase_id: str = "P1") -> dict[str, Any]:
+        return self.state()["execution"]["phases"][phase_id]
+
+    def merges(self) -> list[dict[str, Any]]:
+        return [entry for entry in self.state()["operations"] if entry["kind"] == "merge"]
+
+    def first_parents(self, ref: str = "main") -> list[str]:
+        """The commits ``ref`` of the origin gained since the start, newest first."""
+        listing = self.git(self.origin, "rev-list", "--first-parent", f"{self.base_sha}..{ref}")
+        return listing.split()
+
+    def push_commit(self, phase_id: str = "P1", name: str = "extra.txt") -> str:
+        """Somebody pushes one more commit to the phase branch."""
+        record = self.record(phase_id)
+        worktree = self.project / record["worktree"]
+        write(worktree / name, "late\n")
+        real_git(worktree, "add", "-A")
+        real_git(worktree, "commit", "--quiet", "-m", "late")
+        real_git(worktree, "push", "--quiet", "origin", f"HEAD:refs/heads/{record['branch']}")
+        return real_git(worktree, "rev-parse", "HEAD").strip()
+
+    def push_to_target(self, files: dict[str, str]) -> str:
+        """Somebody pushes a commit straight to ``main`` of the origin, from a clone of their own."""
+        other = self.base / "someone"
+        if not other.exists():
+            real_git(self.base, "clone", "--quiet", str(self.origin), str(other))
+        real_git(other, "pull", "--quiet", "--ff-only")
+        for name, text in files.items():
+            write(other / name, text)
+        real_git(other, "add", "-A")
+        real_git(other, "-c", "user.name=Someone", "-c", "user.email=someone@example.invalid",
+                 "commit", "--quiet", "-m", "direct")
+        real_git(other, "push", "--quiet", "origin", "HEAD:refs/heads/main")
+        return real_git(other, "rev-parse", "HEAD").strip()
+
+    def drive(self, result: engine_module.Result, *, flaky: Any = None) -> engine_module.Result:
+        """The roles' doubles, to the end of the run: every phase is implemented and passes its review.
+
+        With ``flaky`` (a callable that returns an engine whose store may die), every call goes
+        through it; an interruption is answered by asking again, as a new session would.
+        """
+        files = {"P1": {"app.py": APP + BYE, "tests/test_bye.py": BYE_TEST}, "P2": {"README.md": NOTES_TEXT}}
+        for _ in range(200):
+            action = result.action
+            name = action["action"]
+            if name in ("NONE", "ESCALATE"):
+                return result
+            try:
+                engine = flaky() if flaky is not None else self.engine()
+                if name == "IMPLEMENT":
+                    worktree = Path(action["inputs"]["worktree"])
+                    for path, text in files[action["phase_id"]].items():
+                        write(worktree / path, text)
+                    payload: dict[str, Any] = {"summary": f"{action['phase_id']} is done"}
+                elif name == "REVIEW":
+                    payload = report(action["inputs"], "PASS", phase_id=action["phase_id"])
+                elif name == "SHOW_PLAN":
+                    payload = {}
+                else:
+                    self.fail(f"the doubles do not answer {name}")
+                result = self.note(engine.submit(name, action["expected_revision"], json.dumps(payload)))
+            except Interrupted:
+                result = self.recover(flaky)
+        self.fail("the run did not end")
+
+    def recover(self, flaky: Any) -> engine_module.Result:
+        """After a death: the next session asks for the step, and resumes when a stop asks for a fresh look."""
+        for _ in range(100):
+            try:
+                result = self.note((flaky() if flaky is not None else self.engine()).step())
+                if result.action["action"] == "ESCALATE" and result.action["inputs"].get("resume_rechecks"):
+                    result = self.note((flaky() if flaky is not None else self.engine()).resume())
+                return result
+            except Interrupted:
+                continue
+        self.fail("the run did not recover")
+
+
+class GateTest(MergeScenario):
+    """P2-AC7, P2-AC9, P3-AC1: after a passing review the module reads the facts, decides, and merges."""
+
+    def test_a_permitted_project_without_remote_ci_passes_the_gate_and_is_merged(self) -> None:
         result = self.to_gate()
-        self.assertEqual(result.action["action"], "ESCALATE")
-        self.assertTrue(result.action["reason"].startswith(BLOCKS["merge_gate"].reason), result.action["reason"])
+        self.assertEqual((result.action["action"], result.action["reason"]), ("NONE", engine_module.DONE_REASON))
         checked = self.events("gate_checked")[-1]
         self.assertEqual((checked["allowed"], checked["refusals"], checked["head"]), (True, [], self.inputs["head_sha"]))
         self.assertIn("no remote CI", " ".join(checked["notes"]))
         pull = self.pulls()[0]
-        self.assertEqual((pull["state"], pull["merged"]), ("open", False))
-        self.assertEqual(self.branches(), [self.state()["execution"]["phases"]["P1"]["branch"], "main"])
+        self.assertEqual((pull["state"], pull["merged"]), ("closed", True))
+        record = self.record()
+        merge = record["merge"]
+        # The repository allows every method; the first of squash, merge, rebase is taken.
+        self.assertEqual((merge["head"], merge["method"], merge["external"]), (self.inputs["head_sha"], "squash", False))
+        self.assertEqual(self.first_parents(), [merge["merge_sha"]])
+        self.assertLessEqual(merge["merged_at"], record["post_merge"]["at"])
+        self.assertEqual((record["stage"], record["post_merge"]["status"]), ("DONE", "PASS"))
+        self.assertEqual(record["post_merge"]["target_sha"], merge["merge_sha"])
+        self.assertEqual([check["id"] for check in record["post_merge"]["checks"]], ["unit"])
+        stored = json.loads((self.root / "projects" / self.state()["project_id"] / record["post_merge"]["file"])
+                            .read_text(encoding="utf-8"))
+        self.assertEqual((stored["sha"], stored["after_merge"]["merge_sha"]), (merge["merge_sha"], merge["merge_sha"]))
+        (entry,) = self.merges()
+        self.assertEqual((entry["status"], entry["attempts"], entry["key"]),
+                         ("done", 1, f"merge:P1:{self.inputs['head_sha']}"))
+        self.assertEqual([item["event"] for item in self.events("merged")], ["merged"])
+        self.assertEqual(len(self.events("phase_done")), 1)
+        status = (self.root / "projects" / self.state()["project_id"] / "STATUS.md").read_text(encoding="utf-8")
+        self.assertIn(merge["merge_sha"], status)
+        self.assertIn("squash", status)
+        # Asking again merges nothing a second time.
+        self.assertEqual(self.engine().step().action["action"], "NONE")
+        self.assertEqual(self.engine().resume().action["action"], "NONE")
+        self.assertEqual(len(self.first_parents()), 1)
 
     def test_the_time_github_names_for_the_next_read_is_kept(self) -> None:
         """Review round 1, F14: a rate limit says when to come back; the stop says it too."""
-        self.to_gate()
+        pending = [{"name": "tests", "status": "in_progress", "conclusion": None}]
+        self.to_gate(hold=lambda sim, head: sim.set_check_runs(head, pending))
         sim = self.sim()
         limited = errors_module.RateLimited("API rate limit exceeded", status=403, retry_after=120)
         with mock.patch.object(type(sim), "list_check_runs", side_effect=limited):
@@ -2183,24 +2369,23 @@ class GateTest(Scenario):
         self.assertTrue(result.action["reason"].startswith(BLOCKS["gate_wait"].reason), result.action["reason"])
         self.assertIn("GitHub asks to wait 120 s", result.action["reason"])
         self.assertEqual(self.events("gate_checked")[-1]["retry_after"], 120)
+        self.assertEqual(self.merges(), [])
 
     def test_a_new_commit_after_the_pass_is_refused(self) -> None:
-        self.to_gate()
-        record = self.state()["execution"]["phases"]["P1"]
-        worktree = self.project / record["worktree"]
-        write(worktree / "extra.txt", "late\n")
-        real_git(worktree, "add", "-A")
-        real_git(worktree, "commit", "--quiet", "-m", "late")
-        real_git(worktree, "push", "--quiet", "origin", f"HEAD:refs/heads/{record['branch']}")
+        self.to_gate(hold=self.needs_approval)
+        self.push_commit()
+        self.approve()
         result = self.note(self.engine().resume())
         self.assertEqual(result.action["action"], "ESCALATE")
         self.assertIn("head_moved", result.action["reason"])
+        self.assertEqual((self.pulls()[0]["merged"], self.merges(), self.first_parents()), (False, [], []))
 
     def test_each_state_of_the_remote_results_and_rules(self) -> None:
-        self.to_gate()
+        pending = [{"name": "tests", "status": "in_progress", "conclusion": None}]
+        self.to_gate(hold=lambda sim, head: sim.set_check_runs(head, pending))
         sim, head = self.sim(), self.inputs["head_sha"]
         cases = [
-            (lambda: sim.set_check_runs(head, [{"name": "tests", "status": "in_progress", "conclusion": None}]), "gate_wait", "ci_pending"),
+            (lambda: sim.set_check_runs(head, pending), "gate_wait", "ci_pending"),
             (lambda: sim.set_check_runs(head, [{"name": "tests", "conclusion": "failure"}]), "gate_refused", "ci_failure"),
         ]
         for change, block, code in cases:
@@ -2210,26 +2395,31 @@ class GateTest(Scenario):
                 self.assertEqual(result.action["action"], "ESCALATE")
                 self.assertTrue(result.action["reason"].startswith(BLOCKS[block].reason), result.action["reason"])
                 self.assertIn(code, result.action["reason"])
+                self.assertEqual(self.merges(), [])
         sim.set_check_runs(head, [{"name": "tests"}])
         sim.set_rules("main", required_approvals=1)
         result = self.note(self.engine().resume())
         self.assertIn("approval_required", result.action["reason"])
+        self.assertFalse(self.pulls()[0]["merged"])
         # An approving review by a person on GitHub, for this head, is what the rule asks for.
-        sim.add_review(self.pulls()[0]["number"], state="APPROVED", user="maria", commit_id=head)
+        self.approve()
         result = self.note(self.engine().resume())
-        self.assertTrue(result.action["reason"].startswith(BLOCKS["merge_gate"].reason), result.action["reason"])
-        self.assertEqual([item["allowed"] for item in self.events("gate_checked")], [True, False, False, False, True])
+        self.assertEqual(result.action["action"], "NONE")
+        self.assertEqual([item["allowed"] for item in self.events("gate_checked")], [False, False, False, False, True])
+        self.assertTrue(self.pulls()[0]["merged"])
 
     def test_an_expired_right_stops_the_merge(self) -> None:
-        self.to_gate()
+        self.to_gate(hold=self.needs_approval)
         store = self.store()
         state = self.state()
         for grant in state["grants"]:
             if grant["kind"] == "merge":
                 grant["expires_at"] = "2000-01-01T00:00:00Z"
         store.save(state, expected_revision=state["revision"])
+        self.approve()
         result = self.note(self.engine().resume())
         self.assertIn("right_expired", result.action["reason"])
+        self.assertEqual((self.pulls()[0]["merged"], self.merges()), (False, []))
 
     def test_no_text_on_github_counts_as_permission(self) -> None:
         self.rights = ("push", "pull_request")
@@ -2241,6 +2431,467 @@ class GateTest(Scenario):
         result = self.note(self.engine().resume())
         self.assertTrue(result.action["reason"].startswith(BLOCKS["gate_refused"].reason))
         self.assertIn("right_missing", result.action["reason"])
+        self.assertEqual((self.pulls()[0]["merged"], self.merges()), (False, []))
+
+    def test_an_allowed_gate_without_pushed_branches_merges_nothing(self) -> None:
+        """A simulated run that never pushed has nothing on its origin to merge."""
+        self.push = False
+        allowed = {"kind": "merge", "decision": "granted", "quote": "I allow the merge"}
+        result = self.to_gate(grants=[allowed])
+        self.assertTrue(result.action["reason"].startswith(BLOCKS["merge_without_push"].reason), result.action["reason"])
+        self.assertEqual((self.record()["stage"], self.merges(), self.first_parents()), ("MERGE_CHECK", [], []))
+
+
+class MergeTest(MergeScenario):
+    """P3-AC1: the module merges once, with a method the repository allows, at the head the gate allowed."""
+
+    def test_the_method_follows_the_repository_and_the_request(self) -> None:
+        cases = [
+            ({"allow_squash_merge": False, "allow_merge_commit": False}, {}, "rebase"),
+            ({"allow_squash_merge": False}, {}, "merge"),
+            ({}, {"merge_method": "rebase"}, "rebase"),
+            ({"allow_merge_commit": False}, {"merge_method": "merge"}, "squash"),
+        ]
+        for facts, request, expected in cases:
+            with self.subTest(facts=facts, request=request):
+                self.setUp()
+                self.to_gate(hold=lambda sim, head: sim.set_repo(**facts) if facts else None, **request)
+                record = self.record()
+                self.assertEqual((record["stage"], record["merge"]["method"]), ("DONE", expected))
+                self.assertEqual(self.merges()[0]["intent"]["method"], expected)
+                parents = self.git(self.origin, "rev-list", "--parents", "-n", "1", "main").split()
+                self.assertEqual(len(parents), 3 if expected == "merge" else 2)
+                self.git(self.origin, "merge-base", "--is-ancestor", self.base_sha, "main")  # raises when not
+
+    def test_a_method_of_the_plan_comes_before_the_request(self) -> None:
+        plan = plan_payload(permissions=self.rights)
+        plan["phases"][0]["merge_method"] = "merge"
+        self.to_gate(plan=plan, merge_method="rebase")
+        self.assertEqual(self.record()["merge"]["method"], "merge")
+        self.assertEqual(self.state()["plan"]["phases"][0]["merge_method"], "merge")
+
+    def test_no_allowed_method_stops_before_any_request(self) -> None:
+        none = {"allow_squash_merge": False, "allow_merge_commit": False, "allow_rebase_merge": False}
+        result = self.to_gate(hold=lambda sim, head: sim.set_repo(**none))
+        self.assertTrue(result.action["reason"].startswith(BLOCKS["merge_method"].reason), result.action["reason"])
+        self.assertIs(result.action["inputs"]["resume_rechecks"], True)
+        self.assertEqual((self.record()["stage"], self.merges(), self.pulls()[0]["merged"]), ("MERGE_CHECK", [], False))
+        # Once the owner allows a method, resuming merges.
+        self.sim().set_repo(allow_merge_commit=True)
+        self.assertEqual(self.note(self.engine().resume()).action["action"], "NONE")
+        self.assertEqual(self.record()["merge"]["method"], "merge")
+
+    def test_the_right_to_merge_is_checked_when_merging(self) -> None:
+        real = Engine._merge_check
+
+        def gate_then_end(engine: Engine, state: Any, pending: Any, now: str) -> Any:
+            events = real(engine, state, pending, now)
+            # The right ends between the gate's decision and the merge.
+            for grant in state["grants"]:
+                if grant["kind"] == "merge":
+                    grant["expires_at"] = now
+            return events
+
+        with mock.patch.object(Engine, "_merge_check", gate_then_end):
+            result = self.to_gate()
+        self.assertTrue(result.action["reason"].startswith(BLOCKS["merge_right"].reason), result.action["reason"])
+        self.assertEqual((self.record()["stage"], self.merges(), self.pulls()[0]["merged"]), ("MERGE_CHECK", [], False))
+
+    def review_with(self, fault: BaseException, *, after: bool = False) -> tuple[Any, engine_module.Result]:
+        """P1 to its review; the review passes while the simulator's next merge fails with ``fault``."""
+        sim = self.sim()
+        result = self.answer(self.submit(self.start(), survey_payload(permissions=self.rights)))
+        result = self.submit(self.submit(result, plan_payload(permissions=self.rights)), {})
+        result = self.implement(result, {"app.py": APP + BYE, "tests/test_bye.py": BYE_TEST})
+        self.inputs = result.action["inputs"]
+        sim.fail("merge_pull", fault, after=after)
+        result = self.note(self.engine(github=sim).submit("REVIEW", result.action["expected_revision"],
+                                                          json.dumps(report(self.inputs, "PASS"))))
+        return sim, result
+
+    def test_a_lost_answer_is_looked_up_and_not_sent_again(self) -> None:
+        sim, result = self.review_with(errors_module.TransportError("the connection broke"), after=True)
+        self.assertEqual(result.action["action"], "NONE")
+        (entry,) = self.merges()
+        self.assertEqual((entry["status"], entry["attempts"]), ("done", 1))
+        self.assertEqual([call[0] for call in sim.calls].count("merge_pull"), 1)
+        self.assertEqual(len(self.first_parents()), 1)
+        self.assertEqual((self.record()["merge"]["method"], self.record()["merge"]["external"]), ("squash", False))
+
+    def test_an_answer_that_never_came_is_looked_up_before_a_new_attempt(self) -> None:
+        sim, result = self.review_with(errors_module.TransportError("timed out"))
+        self.assertTrue(result.action["reason"].startswith(BLOCKS["merge_unknown"].reason), result.action["reason"])
+        (entry,) = self.merges()
+        self.assertEqual((entry["status"], entry["attempts"]), ("unknown", 1))
+        self.assertEqual((self.pulls()[0]["merged"], self.first_parents()), (False, []))
+        # Resuming reads the pull request first: it is not merged, so the one request is sent again.
+        result = self.note(self.engine(github=sim).resume())
+        self.assertEqual(result.action["action"], "NONE")
+        (entry,) = self.merges()
+        self.assertEqual((entry["status"], entry["attempts"]), ("done", 2))
+        self.assertEqual(len(self.first_parents()), 1)
+
+    def test_a_refused_merge_goes_back_to_the_gate(self) -> None:
+        sim, result = self.review_with(errors_module.NotMergeable("Pull Request is not mergeable", status=405))
+        self.assertTrue(result.action["reason"].startswith(BLOCKS["merge_refused"].reason), result.action["reason"])
+        (entry,) = self.merges()
+        self.assertEqual(entry["status"], "failed")
+        self.assertEqual((self.record()["stage"], self.record()["merge"]), ("MERGE_CHECK", None))
+        # The gate decides again on fresh facts before the next attempt.
+        result = self.note(self.engine(github=sim).resume())
+        self.assertEqual(result.action["action"], "NONE")
+        self.assertEqual(len(self.events("gate_checked")), 2)
+        self.assertEqual([entry["attempts"] for entry in self.merges()], [2])
+
+    def test_a_head_that_moved_after_the_gate_is_not_merged(self) -> None:
+        real = Engine._merge_check
+        moved: list[str] = []
+
+        def gate_then_push(engine: Engine, state: Any, pending: Any, now: str) -> Any:
+            events = real(engine, state, pending, now)
+            if not moved:
+                moved.append(self.push_commit())
+            return events
+
+        with mock.patch.object(Engine, "_merge_check", gate_then_push):
+            result = self.to_gate()
+        self.assertEqual(result.action["action"], "ESCALATE")
+        self.assertIn("head_moved", result.action["reason"])
+        self.assertEqual(self.events("merge_not_sent")[0]["pr"], 1)
+        self.assertEqual((self.merges(), self.pulls()[0]["merged"], self.first_parents()), ([], False, []))
+
+    def test_a_merge_that_github_refuses_for_a_moved_head_is_not_resent(self) -> None:
+        sim, result = self.review_with(errors_module.Conflict("Head branch was modified", status=409))
+        self.assertTrue(result.action["reason"].startswith(BLOCKS["merge_refused"].reason), result.action["reason"])
+        self.assertEqual([call[0] for call in sim.calls].count("merge_pull"), 1)
+        self.assertEqual((self.pulls()[0]["merged"], self.first_parents()), (False, []))
+
+
+class AfterMergeTest(MergeScenario):
+    """P3-AC2, P3-AC3: the phase is done only when the merge is on the target and its checks pass there."""
+
+    def test_a_failing_check_on_the_target_stops_the_run(self) -> None:
+        real = Engine._merge
+
+        def merge_then_break(engine: Engine, state: Any, pending: Any, now: str) -> Any:
+            events = real(engine, state, pending, now)
+            self.push_to_target({"tests/test_broken.py": BROKEN_TEST})
+            return events
+
+        with mock.patch.object(Engine, "_merge", merge_then_break):
+            result = self.to_gate(plan=two_phase_plan())
+        self.assertTrue(result.action["reason"].startswith(BLOCKS["post_merge_failed"].reason), result.action["reason"])
+        self.assertIn("unit", result.action["reason"])
+        record = self.record()
+        self.assertEqual((record["stage"], record["post_merge"]["status"]), ("POST_MERGE", "FAIL"))
+        self.assertTrue(self.pulls()[0]["merged"])
+        # The next phase does not start: no branch, no record.
+        self.assertNotIn("P2", self.state()["execution"]["phases"])
+        self.assertEqual(len(self.branches(self.origin)), 2)
+        # Resuming checks again; once the target is repaired the run goes on.
+        self.assertTrue(self.note(self.engine().resume()).action["reason"].startswith(BLOCKS["post_merge_failed"].reason))
+        self.push_to_target({"tests/test_broken.py": BYE_TEST.replace("ByeTest", "ByeAgainTest")})
+        result = self.note(self.engine().resume())
+        self.assertEqual((result.action["action"], result.action["phase_id"]), ("IMPLEMENT", "P2"))
+
+    def test_a_merge_commit_missing_from_the_target_is_not_success(self) -> None:
+        real = Engine._merge
+
+        def merge_then_rewrite(engine: Engine, state: Any, pending: Any, now: str) -> Any:
+            events = real(engine, state, pending, now)
+            # Somebody forces main back to where it was.
+            self.git(self.origin, "update-ref", "refs/heads/main", self.base_sha)
+            return events
+
+        with mock.patch.object(Engine, "_merge", merge_then_rewrite):
+            result = self.to_gate()
+        self.assertTrue(result.action["reason"].startswith(BLOCKS["post_merge_failed"].reason), result.action["reason"])
+        self.assertIn("is not in the history of main", result.action["reason"])
+        self.assertEqual(self.record()["stage"], "POST_MERGE")
+
+    def test_two_phases_run_one_after_the_other_without_a_manual_continue(self) -> None:
+        result = self.answer(self.submit(self.start(), survey_payload(permissions=self.rights)))
+        result = self.submit(result, two_phase_plan())
+        result = self.drive(self.submit(result, {}))
+        self.assertEqual((result.action["action"], result.action["reason"]), ("NONE", engine_module.DONE_REASON))
+        self.assert_two_phases_merged()
+        self.assertNotIn("ESCALATE", self.seen)
+
+    def assert_two_phases_merged(self) -> None:
+        state = self.state()
+        one, two = state["execution"]["phases"]["P1"], state["execution"]["phases"]["P2"]
+        self.assertEqual((one["stage"], two["stage"]), ("DONE", "DONE"))
+        # The second phase started from the target with the first merge on it.
+        self.assertEqual(two["base_sha"], one["merge"]["merge_sha"])
+        self.git(self.origin, "merge-base", "--is-ancestor", one["merge"]["merge_sha"], two["branch"])
+        self.assertEqual(self.first_parents(), [two["merge"]["merge_sha"], one["merge"]["merge_sha"]])
+        pulls = self.pulls()
+        self.assertEqual([(item["number"], item["head_ref"], item["merged"]) for item in pulls],
+                         [(1, one["branch"], True), (2, two["branch"], True)])
+        self.assertEqual(sorted(self.branches(self.origin)), sorted([one["branch"], two["branch"], "main"]))
+        self.assertEqual([(entry["phase_id"], entry["status"]) for entry in self.merges()],
+                         [("P1", "done"), ("P2", "done")])
+        self.assertEqual([item["phase"] for item in self.events("phase_done")], ["P1", "P2"])
+        shown = self.git(self.origin, "show", "main:README.md")
+        self.assertEqual(shown, NOTES_TEXT)
+
+    def test_an_interruption_at_every_save_leaves_the_same_end(self) -> None:
+        """P3-AC4: every save of a two-phase run dies once, and the run still ends as one that never died.
+
+        Each save is attempted twice: the first attempt dies before anything is written, as a
+        process that is killed would; the next session asks for the step again. So the run is
+        interrupted between every two steps it takes, the merges included, in one run.
+        """
+        store = DyingStore(self.root, self.clock)
+        flaky = lambda: self.engine(store=store)  # noqa: E731
+        result = self.answer(self.submit(self.start(), survey_payload(permissions=self.rights)))
+        result = self.drive(self.submit(result, two_phase_plan()), flaky=flaky)
+        self.assertEqual(result.action["action"], "NONE", result.action)
+        self.assertGreaterEqual(store.deaths, 20)
+        # Among the deaths: right after the intent of the merge, right after the merge, and after its check.
+        died = "\n".join(store.died)
+        for event in ("write_intended", "merged", "post_merge_checked", "phase_prepared", "pr_opened"):
+            self.assertIn(f'"{event}"', died)
+        self.assertIn('"MERGING"', died)
+        self.assert_two_phases_merged()
+        # One journal entry for each pull request and each merge, all done. A merge was requested once:
+        # after a death the pull request is read first and the merge found. (A pull request's entry
+        # counts its intents; the pull requests themselves are two, as assert_two_phases_merged shows.)
+        operations = [entry for entry in self.state()["operations"] if entry["kind"] in ("merge", "pull_request")]
+        self.assertEqual([(entry["kind"], entry["phase_id"], entry["status"]) for entry in operations],
+                         [("pull_request", "P1", "done"), ("merge", "P1", "done"),
+                          ("pull_request", "P2", "done"), ("merge", "P2", "done")])
+        self.assertEqual([entry["attempts"] for entry in operations if entry["kind"] == "merge"], [1, 1])
+        self.assertEqual(self.git(self.origin, "show", "main:app.py"), APP + BYE)
+
+
+class ExternalMergeTest(MergeScenario):
+    """D-059: a pull request somebody else merged or closed is read, never trusted blindly."""
+
+    def test_a_merge_by_somebody_else_at_the_reviewed_head_is_taken_over(self) -> None:
+        self.to_gate(hold=self.needs_approval)
+        sim = self.sim()
+        merged = sim.merge_pull(1, sha=self.inputs["head_sha"], method="merge")
+        result = self.note(self.engine().resume())
+        self.assertEqual(result.action["action"], "NONE")
+        record = self.record()
+        self.assertEqual((record["stage"], record["merge"]["external"], record["merge"]["method"]), ("DONE", True, None))
+        self.assertEqual(record["merge"]["merge_sha"], merged.sha)
+        # The run sent no merge of its own: no journal entry, one merge on the target.
+        self.assertEqual(self.merges(), [])
+        self.assertEqual(self.first_parents(), [merged.sha])
+        self.assertEqual([item["external"] for item in self.events("merge_found")], [True])
+        status = (self.root / "projects" / self.state()["project_id"] / "STATUS.md").read_text(encoding="utf-8")
+        self.assertIn("merged outside the run", status)
+
+    def test_a_merge_by_somebody_else_at_another_head_stops_the_run(self) -> None:
+        self.to_gate(hold=self.needs_approval)
+        later = self.push_commit()
+        self.sim().merge_pull(1, sha=later, method="merge")
+        result = self.note(self.engine().resume())
+        self.assertTrue(result.action["reason"].startswith(BLOCKS["merged_unreviewed"].reason), result.action["reason"])
+        self.assertIn(later[:12], result.action["reason"])
+        self.assertEqual((self.record()["stage"], self.merges()), ("MERGE_CHECK", []))
+        self.assertIsNone(self.record()["post_merge"])
+
+    def test_a_pull_request_closed_without_a_merge_is_never_a_success(self) -> None:
+        self.to_gate(hold=self.needs_approval, plan=two_phase_plan())
+        self.sim().set_pull(1, state="closed")
+        self.approve()
+        result = self.note(self.engine().resume())
+        self.assertEqual(result.action["action"], "ESCALATE")
+        self.assertIn("closed", result.action["reason"])
+        self.assertEqual((self.record()["stage"], self.merges(), self.first_parents()), ("MERGE_CHECK", [], []))
+        self.assertNotIn("P2", self.state()["execution"]["phases"])
+
+    def test_a_pull_request_closed_between_the_gate_and_the_merge_is_not_merged(self) -> None:
+        real = Engine._merge_check
+
+        def gate_then_close(engine: Engine, state: Any, pending: Any, now: str) -> Any:
+            events = real(engine, state, pending, now)
+            self.sim().set_pull(1, state="closed")
+            return events
+
+        with mock.patch.object(Engine, "_merge_check", gate_then_close):
+            result = self.to_gate()
+        self.assertEqual(result.action["action"], "ESCALATE")
+        self.assertEqual(self.events("merge_not_sent")[0]["pr"], 1)
+        self.assertEqual((self.merges(), self.first_parents()), ([], []))
+
+
+class ForeignPullTest(MergeScenario):
+    """P3-AC11: a pull request the run did not open never moves a phase on, merged or not."""
+
+    CHANGES = {
+        "author": {"author": "someone-else"},
+        "fork": {"head_repo": "fork-owner/reports"},
+    }
+
+    def test_at_the_gate(self) -> None:
+        for name, change in self.CHANGES.items():
+            with self.subTest(name=name):
+                self.setUp()
+                self.to_gate(hold=self.needs_approval)
+                self.sim().set_pull(1, **change)
+                self.approve()
+                result = self.note(self.engine().resume())
+                self.assertTrue(result.action["reason"].startswith(BLOCKS["gate_refused"].reason), result.action["reason"])
+                self.assertIn("pr_identity", result.action["reason"])
+                self.assertEqual((self.merges(), self.pulls()[0]["merged"]), ([], False))
+
+    def test_a_merged_foreign_pull_request_at_the_gate(self) -> None:
+        for name, change in self.CHANGES.items():
+            with self.subTest(name=name):
+                self.setUp()
+                self.to_gate(hold=self.needs_approval)
+                self.sim().merge_pull(1, sha=self.inputs["head_sha"], method="merge")
+                self.sim().set_pull(1, **change)
+                result = self.note(self.engine().resume())
+                self.assertTrue(result.action["reason"].startswith(BLOCKS["foreign_pr"].reason), result.action["reason"])
+                self.assertEqual((self.record()["stage"], self.record()["merge"]), ("MERGE_CHECK", None))
+
+    def test_another_pull_request_of_the_branch_does_not_count(self) -> None:
+        """A second pull request from the phase branch, opened and merged by somebody, is not the phase's."""
+        self.to_gate(hold=self.needs_approval)
+        sim = self.sim()
+        branch = self.record()["branch"]
+        data = json.loads((self.root / "sim" / "pulls.json").read_text(encoding="utf-8"))
+        other = dict(data["pulls"][0], number=2, state="closed", merged=True, title="not the run's")
+        data["pulls"].append(other)
+        write(self.root / "sim" / "pulls.json", json.dumps(data))
+        sim.set_pull(2, author="someone-else")
+        self.assertEqual(self.pulls()[1]["head_ref"], branch)
+        result = self.note(self.engine().resume())
+        self.assertIn("approval_required", result.action["reason"])
+        self.assertEqual((self.record()["stage"], self.record()["pr"], self.merges()), ("MERGE_CHECK", 1, []))
+
+    def test_at_the_merge(self) -> None:
+        real = Engine._merge_check
+
+        def gate_then_hand_over(engine: Engine, state: Any, pending: Any, now: str) -> Any:
+            events = real(engine, state, pending, now)
+            self.sim().set_pull(1, author="someone-else")
+            return events
+
+        with mock.patch.object(Engine, "_merge_check", gate_then_hand_over):
+            result = self.to_gate()
+        self.assertTrue(result.action["reason"].startswith(BLOCKS["foreign_pr"].reason), result.action["reason"])
+        self.assertIn("someone-else", result.action["reason"])
+        self.assertEqual((self.merges(), self.pulls()[0]["merged"], self.first_parents()), ([], False, []))
+
+    def test_after_the_merge(self) -> None:
+        real = Engine._merge
+
+        def merge_then_hand_over(engine: Engine, state: Any, pending: Any, now: str) -> Any:
+            events = real(engine, state, pending, now)
+            self.sim().set_pull(1, head_repo="fork-owner/reports")
+            return events
+
+        with mock.patch.object(Engine, "_merge", merge_then_hand_over):
+            result = self.to_gate(plan=two_phase_plan())
+        self.assertTrue(result.action["reason"].startswith(BLOCKS["foreign_pr"].reason), result.action["reason"])
+        self.assertIn("fork-owner/reports", result.action["reason"])
+        self.assertEqual((self.record()["stage"], self.record()["post_merge"]), ("POST_MERGE", None))
+        self.assertNotIn("P2", self.state()["execution"]["phases"])
+
+
+class PauseMergeTest(MergeScenario):
+    """P3-AC5: a pause is read again right before the merge; only resume ends it; it closes nothing."""
+
+    def assert_paused_and_untouched(self, result: engine_module.Result) -> None:
+        self.assertEqual((result.action["action"], result.state["wait"]), ("NONE", "PAUSED"))
+        self.assertEqual((self.pulls()[0]["state"], self.pulls()[0]["merged"], self.first_parents()), ("open", False, []))
+        record = self.record()
+        # Nothing was closed or deleted: branch, work tree and pull request are where they were.
+        self.assertIn(record["branch"], self.branches())
+        self.assertIn(record["branch"], self.branches(self.origin))
+        self.assertTrue((self.project / record["worktree"]).is_dir())
+        self.assertEqual(self.worktrees(), 2)
+
+    def paused_elsewhere(self) -> None:
+        """The owner pauses from another session while this one works."""
+        self.engine(session="other-session").pause()
+
+    def test_a_pause_after_the_gate_stops_the_merge(self) -> None:
+        real = Engine._merge_check
+
+        def gate_then_pause(engine: Engine, state: Any, pending: Any, now: str) -> Any:
+            events = real(engine, state, pending, now)
+            self.paused_elsewhere()
+            return events
+
+        with mock.patch.object(Engine, "_merge_check", gate_then_pause):
+            result = self.to_gate()
+        self.assert_paused_and_untouched(result)
+        self.assertEqual(self.merges(), [])
+        self.check_only_resume_ends_it()
+
+    def test_a_pause_between_the_intent_and_the_request_sends_nothing(self) -> None:
+        real_save = LocalStore.save
+        paused: list[bool] = []
+
+        def save(store: LocalStore, state: dict[str, Any], **options: Any) -> dict[str, Any]:
+            done = real_save(store, state, **options)
+            intent = [item for item in options.get("events") or [] if item.get("event") == "write_intended"]
+            if intent and intent[0]["key"].startswith("merge:") and not paused:
+                paused.append(True)
+                self.paused_elsewhere()
+            return done
+
+        sim = self.sim()
+        with mock.patch.object(LocalStore, "save", save):
+            result = self.answer(self.submit(self.start(), survey_payload(permissions=self.rights)))
+            result = self.submit(self.submit(result, plan_payload(permissions=self.rights)), {})
+            result = self.implement(result, {"app.py": APP + BYE, "tests/test_bye.py": BYE_TEST})
+            self.inputs = result.action["inputs"]
+            result = self.note(self.engine(github=sim).submit("REVIEW", result.action["expected_revision"],
+                                                              json.dumps(report(self.inputs, "PASS"))))
+        self.assertEqual(paused, [True])
+        self.assert_paused_and_untouched(result)
+        self.assertNotIn("merge_pull", [call[0] for call in sim.calls])
+        (entry,) = self.merges()
+        self.assertEqual((entry["status"], entry["attempts"]), ("intended", 1))
+        self.check_only_resume_ends_it()
+        (entry,) = self.merges()
+        self.assertEqual((entry["status"], entry["attempts"]), ("done", 2))
+
+    def test_a_manager_that_lost_the_run_sends_no_merge(self) -> None:
+        sim = self.sim()
+        result = self.answer(self.submit(self.start(), survey_payload(permissions=self.rights)))
+        result = self.submit(self.submit(result, plan_payload(permissions=self.rights)), {})
+        result = self.implement(result, {"app.py": APP + BYE, "tests/test_bye.py": BYE_TEST})
+        self.inputs = result.action["inputs"]
+        lost = LeaseHeld("another manager holds the run")
+        real = leases_module.confirm
+
+        def confirm(state: Any, owner: Any, generation: Any, now: Any) -> Any:
+            if any(entry["kind"] == "merge" for entry in state["operations"]):
+                raise lost
+            return real(state, owner, generation, now)
+
+        with mock.patch.object(engine_module.leases, "confirm", side_effect=confirm):
+            with self.assertRaises(LeaseHeld):
+                self.engine(github=sim).submit("REVIEW", result.action["expected_revision"],
+                                               json.dumps(report(self.inputs, "PASS")))
+        self.assertNotIn("merge_pull", [call[0] for call in sim.calls])
+        self.assertEqual((self.pulls()[0]["merged"], self.first_parents()), (False, []))
+
+    def check_only_resume_ends_it(self) -> None:
+        """Step, status, another pause and a submission leave the run paused; resume merges."""
+        before = (tree(self.root / "projects"), self.pulls())
+        for call in (self.engine().step, self.engine().status, self.engine().pause):
+            self.assertEqual(call().action["action"], "NONE")
+        revision = self.state()["revision"]
+        for name in ("MERGE", "REVIEW", "ESCALATE"):
+            with self.assertRaises((ActionMismatch, StaleRevision)):
+                self.engine().submit(name, revision, json.dumps(report(self.inputs, "PASS")))
+        self.assertEqual(self.state()["wait"]["state"], "PAUSED")
+        self.assertEqual((tree(self.root / "projects"), self.pulls()), before)
+        resumed = self.note(self.engine().resume())
+        self.assertEqual(resumed.action["action"], "NONE")
+        self.assertEqual(resumed.action["reason"], engine_module.DONE_REASON)
+        self.assertEqual(len(self.first_parents()), 1)
+        self.assertTrue(self.pulls()[0]["merged"])
 
 
 class RestPathTest(Scenario):
@@ -2637,7 +3288,8 @@ class StartTest(Scenario):
             "project_id": "farewell-1", "revision": 0, "mode": "GOAL", "prep": "SURVEY", "wait": None, "language": "en",
         })
         self.assertEqual(state["repo"], {"host": None, "slug": None, "target": "main", "backend": "sim", "push": False})
-        self.assertEqual(state["request"], {"text": REQUEST, "plan_source": None, "plan_only": False, "requester": None})
+        self.assertEqual(state["request"], {"text": REQUEST, "plan_source": None, "plan_only": False, "requester": None,
+                                            "merge_method": None})
         self.assertEqual(self.events("run_started")[0]["backend"], "sim")
         # Nothing outside .gvidanto/ changed, and Git does not see the directory.
         self.assert_untouched()
