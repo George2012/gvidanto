@@ -31,6 +31,9 @@ REQUEST = "Add report export (offline demo with scripted roles)"
 
 EXPORT_FILE = "reports/export.py"
 TEST_FILE = "tests/test_export.py"
+#: The second phase: the report screen offers the exported file.
+DOWNLOAD_FILE = "reports/download.py"
+DOWNLOAD_TEST_FILE = "tests/test_download.py"
 
 _SCREEN = '''"""The report screen: rows and their filter (fictional example project)."""
 
@@ -234,12 +237,20 @@ def _chosen(answers: Sequence[Mapping[str, Any]]) -> dict[str, str]:
     return chosen
 
 
+def download_criteria(chosen: Mapping[str, str]) -> list[dict[str, Any]]:
+    """The criteria of phase P2, which follow from the answers to Q1 and Q2."""
+    rows = "all pages" if chosen["Q2"] == "all_pages" else "the open page"
+    refused = "a user who is not an administrator" if chosen["Q1"] == "admins" else "a user without access"
+    return [
+        {"id": "P2-AC1", "text": f"The downloaded file equals the expected data of {rows}."},
+        {"id": "P2-AC2", "text": f"The download refuses {refused}."},
+    ]
+
+
 def plan(inputs: Mapping[str, Any]) -> dict[str, Any]:
     """Result of PLAN: two phases whose criteria follow from the answers."""
     chosen = _chosen(inputs.get("answers", []))
     rules = [RULES[(question, chosen[question])] for question in _ORDER]
-    rows = "all pages" if chosen["Q2"] == "all_pages" else "the open page"
-    refused = "a user who is not an administrator" if chosen["Q1"] == "admins" else "a user without access"
     return {
         "goal": "The report can be exported as a CSV file.",
         "assumptions": [],
@@ -259,10 +270,7 @@ def plan(inputs: Mapping[str, Any]) -> dict[str, Any]:
                 "result": "the report screen offers the exported file",
                 "boundaries": "only the screen and its tests",
                 "depends_on": ["P1"],
-                "criteria": [
-                    {"id": "P2-AC1", "text": f"The downloaded file equals the expected data of {rows}."},
-                    {"id": "P2-AC2", "text": f"The download refuses {refused}."},
-                ],
+                "criteria": download_criteria(chosen),
                 "checks": [check()],
                 "permissions": ["push", "pull_request", "merge"],
             },
@@ -313,10 +321,31 @@ def choices_of(criteria: Sequence[Mapping[str, Any]]) -> dict[str, str]:
     missing = [question for question in _ORDER if question not in chosen]
     if missing:
         raise UsageError(
-            "the scripted roles only know the first phase of the scripted plan; no criterion for "
+            "the scripted roles only know the phases of the scripted plan; no criterion for "
             + ", ".join(missing)
         )
     return chosen
+
+
+def download_choices(criteria: Sequence[Mapping[str, Any]]) -> dict[str, str]:
+    """The answers phase P2 was planned for, read back from its criteria."""
+    texts = [str(item.get("text")) for item in criteria]
+    for who in ("everyone", "admins"):
+        for rows in ("all_pages", "current_page"):
+            chosen = {"Q1": who, "Q2": rows}
+            if [item["text"] for item in download_criteria(chosen)] == texts:
+                return chosen
+    raise UsageError("the scripted roles only know the phases of the scripted plan; these criteria are not P2's")
+
+
+def phase_of(criteria: Sequence[Mapping[str, Any]]) -> str:
+    """P1 or P2: the phase of the scripted plan these criteria belong to."""
+    ids = {str(item.get("id", "")).split("-", 1)[0] for item in criteria}
+    if ids == {"P2"}:
+        download_choices(criteria)
+        return "P2"
+    choices_of(criteria)
+    return "P1"
 
 
 _HEAD = '''"""CSV export of a report (fictional example project)."""
@@ -460,6 +489,57 @@ def regression_test(criteria: Sequence[Mapping[str, Any]]) -> str:
     return RULES[(EMPTY_QUESTION, chosen[EMPTY_QUESTION])].test
 
 
+_DOWNLOAD = '''"""The download of the report screen (fictional example project)."""
+
+from reports import export, screen
+
+FILENAME = "report.csv"
+
+
+def download(user, rows, owner=None, page=1):
+    """What the screen offers: the name of the file and its bytes."""
+    if user is None:
+        raise PermissionError("no access to the report")
+    shown = screen.filtered(rows, owner=owner)
+    return FILENAME, export.export(user, shown, page=page).encode("utf-8")
+'''
+
+#: The rows of the tests of the second phase; the same as those of the export.
+_ROWS = (
+    {"id": 1, "owner": "ada", "amount": 10},
+    {"id": 2, "owner": "bob", "amount": 20},
+    {"id": 3, "owner": "ada", "amount": 30},
+    {"id": 4, "owner": "ada", "amount": 40},
+)
+DOWNLOAD_TESTS = ("test_the_file_equals_the_expected_data", "test_the_download_refuses_a_user")
+
+
+def expected_download(chosen: Mapping[str, str]) -> bytes:
+    """The bytes the screen must offer for page 2, worked out here and written into the test as a literal."""
+    rows = [row for row in _ROWS if chosen["Q1"] == "admins" or row["owner"] == "ada"]
+    if chosen["Q2"] == "current_page":
+        rows = rows[2:4]
+    lines = ["id,owner,amount"] + [f"{row['id']},{row['owner']},{row['amount']}" for row in rows]
+    return ("\n".join(lines) + "\n").encode("utf-8")
+
+
+def download_test_source(chosen: Mapping[str, str]) -> str:
+    """The tests of the download, with the expected bytes written out."""
+    user = "ROOT" if chosen["Q1"] == "admins" else "ADA"
+    refused = "ADA" if chosen["Q1"] == "admins" else "None"
+    return (
+        _TEST_HEAD.replace("from reports import export", "from reports import download")
+        .replace("class ExportTest", "class DownloadTest")
+        + f'''    def {DOWNLOAD_TESTS[0]}(self):
+        self.assertEqual(download.download({user}, ROWS, page=2), ("report.csv", {expected_download(chosen)!r}))
+
+    def {DOWNLOAD_TESTS[1]}(self):
+        with self.assertRaises(PermissionError):
+            download.download({refused}, ROWS)
+'''
+    )
+
+
 def _write(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with open(path, "w", encoding="utf-8", newline="\n") as handle:
@@ -474,6 +554,17 @@ def implement(inputs: Mapping[str, Any], criteria: Sequence[Mapping[str, Any]]) 
     defect and adds the regression test.
     """
     worktree = Path(str(inputs["worktree"]))
+    if phase_of(criteria) == "P2":
+        # The second phase has no planted defect: its first pass is meant to pass its review.
+        _write(worktree / DOWNLOAD_FILE, _DOWNLOAD)
+        _write(worktree / DOWNLOAD_TEST_FILE, download_test_source(download_choices(criteria)))
+        return {
+            "summary": f"{DOWNLOAD_FILE} offers the export; {DOWNLOAD_TEST_FILE} tests it",
+            "criteria": [
+                {"id": str(item["id"]), "how": f"{DOWNLOAD_TEST_FILE}::{name}"}
+                for item, name in zip(criteria, DOWNLOAD_TESTS)
+            ],
+        }
     chosen = choices_of(criteria)
     rules = [RULES[(question, chosen[question])] for question in _ORDER]
     if inputs.get("kind") == "fix":
@@ -552,8 +643,9 @@ class Reviewer:
         snapshot = Path(str(inputs["snapshot_dir"]))
         tree = snapshot / "tree"
         head = str(inputs["head_sha"])
+        phase_id = phase_of(criteria)
         report: dict[str, Any] = {
-            "phase_id": "P1",
+            "phase_id": phase_id,
             "pr": inputs["pr"],
             "base_sha": inputs["base_sha"],
             "head_sha": head,
@@ -576,6 +668,9 @@ class Reviewer:
             )
             return report
 
+        if phase_id == "P2":
+            report.update(self._review_download(tree, head, criteria))
+            return report
         chosen = choices_of(criteria)
         tests = test_names(tree / TEST_FILE)
         defect = empty_text_line(tree / EXPORT_FILE)
@@ -618,3 +713,39 @@ class Reviewer:
             }
         )
         return report
+
+    @staticmethod
+    def _review_download(tree: Path, head: str, criteria: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+        """Phase P2: each criterion needs its test, and the test must expect what the answers ask for."""
+        chosen = download_choices(criteria)
+        names = test_names(tree / DOWNLOAD_TEST_FILE)
+        try:
+            source = (tree / DOWNLOAD_TEST_FILE).read_text(encoding="utf-8")
+        except OSError:
+            source = ""
+        has_module = _parse(tree / DOWNLOAD_FILE) is not None and (tree / DOWNLOAD_FILE).is_file()
+        results: list[dict[str, Any]] = []
+        findings: list[dict[str, Any]] = []
+        for criterion, name in zip(criteria, DOWNLOAD_TESTS):
+            ok = has_module and name in names
+            if ok and name == DOWNLOAD_TESTS[0]:
+                ok = repr(expected_download(chosen)) in source
+            if ok:
+                evidence = f"{DOWNLOAD_TEST_FILE}::{name} is part of the checks that pass on {head[:12]}"
+                results.append({"id": str(criterion["id"]), "result": "PASS", "evidence": evidence})
+                continue
+            identifier = f"R{len(findings) + 1}"
+            findings.append({
+                "id": identifier, "severity": "major", "blocking": True, "path": DOWNLOAD_TEST_FILE, "line": 1,
+                "impact": f"Nothing shows that the criterion {criterion['id']} is met.",
+                "reproduce": f"Read {DOWNLOAD_TEST_FILE}: there is no test {name} with the expected data.",
+                "expected": f"A test that shows: {criterion['text']}",
+            })
+            results.append({"id": str(criterion["id"]), "result": "FAIL",
+                            "evidence": f"{DOWNLOAD_TEST_FILE}:1 ({identifier})"})
+        return {
+            "verdict": "CHANGES_REQUESTED" if findings else "PASS",
+            "criteria": results,
+            "findings": findings,
+            "unverified": [],
+        }

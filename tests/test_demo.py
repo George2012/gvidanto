@@ -1,4 +1,4 @@
-"""Tests of the offline demo and of the scripted roles (P1-AC9, P1-AC4).
+"""Tests of the offline demo and of the scripted roles (P1-AC9, P1-AC4, P3-AC8, P3-AC10).
 
 The demo is run twice for the whole module, once for each fictional owner,
 in directories whose names hold a space and non-ASCII letters. Every test
@@ -27,8 +27,11 @@ from _support import FakeClock, real_git, run_launcher
 from gvidanto import cli, demo, proc, review, scripted, workspace
 from gvidanto.errors import NotPermitted, ProjectError, UsageError
 
-SEQUENCE = ["SURVEY", "ASK_OWNER", "PLAN", "SHOW_PLAN", "IMPLEMENT", "REVIEW", "IMPLEMENT", "REVIEW", "ESCALATE"]
+SEQUENCE = [
+    "SURVEY", "ASK_OWNER", "PLAN", "SHOW_PLAN", "IMPLEMENT", "REVIEW", "IMPLEMENT", "REVIEW", "IMPLEMENT", "REVIEW", "NONE",
+]
 BRANCH = "gvidanto/demo/p1"
+BRANCH_2 = "gvidanto/demo/p2"
 REGRESSION = {"A": "test_empty_result_keeps_header", "B": "test_empty_result_gives_message"}
 HEAD = "c" * 40
 
@@ -70,7 +73,9 @@ class DemoCase(unittest.TestCase):
         self.result, self.transcript, self.box = RUNS[self.answers]
         self.project = self.box / "project"
         self.origin = self.box / "origin.git"
-        self.first, self.second = self.result.reviews
+        self.first, self.second, self.third = self.result.reviews
+        phases = self.result.state["execution"]["phases"]
+        self.one, self.two = phases["P1"], phases["P2"]
 
     def git(self, *args: str) -> str:
         return real_git(self.project, *args)
@@ -83,21 +88,39 @@ class DemoCase(unittest.TestCase):
 
 
 class SequenceTest(DemoCase):
-    """One phase from the request to the merge gate (P1-AC9)."""
+    """Two phases from the request to their merges (P1-AC9, P3-AC8)."""
 
-    def test_the_run_goes_from_the_request_to_the_merge_gate(self) -> None:
+    def test_the_run_goes_from_the_request_to_both_merges(self) -> None:
         for answers in ("A", "B"):
             result = RUNS[answers][0]
             self.assertEqual(result.problems, [])
             self.assertTrue(result.ok)
             self.assertEqual([item["action"] for item in result.actions], SEQUENCE)
-            self.assertEqual([item["n"] for item in result.actions], list(range(1, 10)))
+            self.assertEqual([item["n"] for item in result.actions], list(range(1, 12)))
             last = result.actions[-1]
-            self.assertEqual((last["actor"], last["phase_id"]), ("owner", "P1"))
-            self.assertTrue(last["reason"].startswith("the merge gate allows the merge, but merging is not part of this version: pull request #1 at "), last["reason"])
+            self.assertEqual((last["actor"], last["phase_id"], last["reason"]), ("none", None, "every phase is done"))
             revisions = [item["revision"] for item in result.actions]
             self.assertEqual(revisions, sorted(revisions))
-            self.assertEqual(result.state["execution"]["phases"]["P1"]["stage"], "MERGE_CHECK")
+            phases = result.state["execution"]["phases"]
+            self.assertEqual([(phases[name]["stage"], phases[name]["post_merge"]["status"]) for name in ("P1", "P2")],
+                             [("DONE", "PASS"), ("DONE", "PASS")])
+            # Nobody continued the run by hand between the phases: no stop, no owner, no resume.
+            self.assertNotIn("ESCALATE", [item["action"] for item in result.actions])
+            self.assertEqual(len(result.reconciled), 2)
+
+    def test_the_second_phase_passes_its_first_review_and_is_merged(self) -> None:
+        """P3-AC10: a first review without findings is a pass, and the pull request is merged."""
+        self.assertEqual((self.third["phase_id"], self.third["round"], self.third["verdict"], self.third["findings"]),
+                         ("P2", 1, "PASS", []))
+        self.assertEqual((self.third["pr"], self.two["pr"]), (2, 2))
+        self.assertEqual(self.two["reviews"][-1]["head_sha"], self.two["merge"]["head"])
+        # P2 began on the target that already held the merge of P1.
+        self.assertEqual(self.two["base_sha"], self.one["merge"]["merge_sha"])
+        self.assertEqual(self.third["base_sha"], self.one["merge"]["merge_sha"])
+        self.origin_git("merge-base", "--is-ancestor", self.one["merge"]["merge_sha"], f"refs/heads/{BRANCH_2}")
+        download = self.origin_git("show", "main:tests/test_download.py")
+        self.assertIn("def test_the_file_equals_the_expected_data(self):", download)
+        self.assertIn("def test_empty_result_keeps_header(self):", self.origin_git("show", "main:tests/test_export.py"))
 
     def test_the_second_review_is_another_run_on_another_commit_of_the_same_pull_request(self) -> None:
         self.assertEqual((self.first["round"], self.second["round"]), (1, 2))
@@ -111,11 +134,12 @@ class SequenceTest(DemoCase):
         self.assertEqual(self.git("rev-parse", f"{BRANCH}~1").strip(), self.first["head_sha"])
         self.assertEqual(self.git("rev-parse", BRANCH).strip(), self.second["head_sha"])
         self.assertEqual(self.git("rev-parse", f"{BRANCH}~2").strip(), self.first["base_sha"])
-        # One pull request, read from the file of the simulator itself.
+        # One pull request for each phase, both merged, read from the file of the simulator itself.
         stored = json.loads((self.project / ".gvidanto" / "sim" / "pulls.json").read_text(encoding="utf-8"))
         self.assertEqual(
-            [(item["number"], item["head_ref"], item["base_ref"], item["state"]) for item in stored["pulls"]],
-            [(1, BRANCH, "main", "open")],
+            [(item["number"], item["head_ref"], item["base_ref"], item["state"], item["merged"])
+             for item in stored["pulls"]],
+            [(1, BRANCH, "main", "closed", True), (2, BRANCH_2, "main", "closed", True)],
         )
         self.assertEqual(self.result.pulls, stored["pulls"])
         # Both reports are stored under the commit they are about.
@@ -127,7 +151,7 @@ class SequenceTest(DemoCase):
     def test_the_fix_commit_adds_the_regression_test(self) -> None:
         for answers in ("A", "B"):
             result, _, box = RUNS[answers]
-            first, second = result.reviews
+            first, second = result.reviews[:2]
             name = REGRESSION[answers]
             self.assertEqual(result.regression_test, f"tests/test_export.py::{name}")
             changed = real_git(box / "project", "diff", "--name-only", first["head_sha"], second["head_sha"])
@@ -147,7 +171,7 @@ class SequenceTest(DemoCase):
     def test_the_regression_test_fails_before_the_fix_and_passes_after_it(self) -> None:
         for answers in ("A", "B"):
             result, _, box = RUNS[answers]
-            first, second = result.reviews
+            first, second = result.reviews[:2]
             name = REGRESSION[answers]
             for label, code_from, passes in (("before", first, False), ("after", second, True)):
                 with self.subTest(answers=answers, code=label):
@@ -178,15 +202,27 @@ class SequenceTest(DemoCase):
             seen.append((item["sha"], item["status"], stored["checks"][0]["counts"]["passed"]))
         # One test of the screen, three of the export, and the regression test in the second commit.
         self.assertEqual(seen, [(self.first["head_sha"], "PASS", 4), (self.second["head_sha"], "PASS", 5)])
+        # After each merge the same checks ran on the target; P2 adds the two tests of the download.
+        after = [(record["post_merge"]["target_sha"], record["post_merge"]["status"],
+                  record["post_merge"]["checks"][0]["counts"]["passed"]) for record in (self.one, self.two)]
+        self.assertEqual(after, [(self.one["merge"]["merge_sha"], "PASS", 5), (self.two["merge"]["merge_sha"], "PASS", 7)])
+        self.assertEqual([(item["sha"], item["status"]) for item in self.two["verifications"]],
+                         [(self.third["head_sha"], "PASS")])
 
-    def test_the_target_branch_and_the_users_files_are_left_alone(self) -> None:
+    def test_the_target_holds_both_merges_and_the_users_files_are_left_alone(self) -> None:
         base = self.first["base_sha"]
-        self.assertEqual(self.origin_git("rev-parse", "refs/heads/main").strip(), base)
+        merges = [self.two["merge"]["merge_sha"], self.one["merge"]["merge_sha"]]
+        # The origin's target gained exactly the two merges, in the order of the phases, and nothing twice.
+        self.assertEqual(self.origin_git("rev-list", "--first-parent", f"{base}..main").split(), merges)
+        self.assertEqual(self.origin_git("rev-parse", "main").strip(), merges[0])
+        # The user's own checkout of the target is not moved: only the remote-tracking branch follows.
         self.assertEqual(self.git("rev-parse", "refs/heads/main").strip(), base)
+        self.assertEqual(self.git("rev-parse", "refs/remotes/origin/main").strip(), merges[0])
         self.assertEqual(self.origin_git("rev-parse", f"refs/heads/{BRANCH}").strip(), self.second["head_sha"])
+        self.assertEqual(self.origin_git("rev-parse", f"refs/heads/{BRANCH_2}").strip(), self.third["head_sha"])
         self.assertEqual(
             sorted(self.origin_git("for-each-ref", "--format=%(refname)", "refs/heads").split()),
-            [f"refs/heads/{BRANCH}", "refs/heads/main"],
+            [f"refs/heads/{BRANCH}", f"refs/heads/{BRANCH_2}", "refs/heads/main"],
         )
         # The work was done in the phase work tree: the project directory still shows the first commit.
         self.assertFalse((self.project / "reports" / "export.py").exists())
@@ -202,20 +238,39 @@ class SequenceTest(DemoCase):
         for criterion in self.result.criteria:
             self.assertIn(criterion["text"], plan)
         self.assertIn("Keep the headers when the result is empty.", decisions)
-        self.assertIn("the merge gate allows the merge, but merging is not part of this version", status)
+        self.assertIn("All 2 phases done", status)
+        for record in (self.one, self.two):
+            self.assertIn(record["merge"]["merge_sha"], status)
 
     def test_the_transcript_names_the_roles_as_scripted(self) -> None:
         lines = self.transcript.splitlines()
         self.assertEqual(lines[0], "Offline demo with scripted roles, answer set A. Nothing leaves this machine.")
+        numbered = [line for line in lines if line[:2].strip().isdigit() and line[2:4] == ". "]
         for number, name in enumerate(SEQUENCE, start=1):
-            self.assertTrue(lines[number].startswith(f"{number:>2}. {name} "), lines[number])
+            self.assertTrue(numbered[number - 1].startswith(f"{number:>2}. {name} "), numbered[number - 1])
+        # The module's own actions are printed in between, in the order they happened.
+        module = [line.split()[2] for line in lines if line.startswith("      module ")]
+        one_phase = ["VERIFY", "OPEN_PR", "MERGE_CHECK", "MERGE", "POST_MERGE"]
+        self.assertEqual(
+            module,
+            ["PREPARE_PHASE", "VERIFY", "OPEN_PR", "VERIFY", "OPEN_PR", "MERGE_CHECK", "MERGE", "POST_MERGE",
+             "PREPARE_PHASE", *one_phase],
+        )
+        merged = [line for line in lines if " MERGE " in line]
+        self.assertTrue(merged[0].endswith(f"merge commit {self.one['merge']['merge_sha'][:12]}"), merged[0])
         self.assertIn("Summary (scripted roles: no agent was started, nothing left this machine)", lines)
-        self.assertIn(f"  review round 1:   CHANGES_REQUESTED on {self.first['head_sha'][:12]} by run review-0001, findings: R1", lines)
-        self.assertIn(f"  review round 2:   PASS on {self.second['head_sha'][:12]} by run review-0002", lines)
+        self.assertIn(f"  P1 review 1:    CHANGES_REQUESTED on {self.first['head_sha'][:12]} by run review-0001, findings: R1", lines)
+        self.assertIn(f"  P1 review 2:    PASS on {self.second['head_sha'][:12]} by run review-0002", lines)
+        self.assertIn(f"  P2 review 1:    PASS on {self.third['head_sha'][:12]} by run review-0003", lines)
+        for phase_id, record in (("P1", self.one), ("P2", self.two)):
+            self.assertIn(f"  origin:           {phase_id}: squash merge {record['merge']['merge_sha'][:12]} is on "
+                          "main of the origin", lines)
         self.assertEqual(lines[-1], "Result: OK")
         summary = self.result.to_dict()
         self.assertEqual((summary["ok"], summary["scripted"], summary["roles"]), (True, True, "scripted"))
-        self.assertEqual(summary["stopped_at"]["action"], "ESCALATE")
+        self.assertEqual(summary["stopped_at"]["action"], "NONE")
+        self.assertEqual([(item["phase"], item["method"], item["after_merge"]) for item in summary["merges"]],
+                         [("P1", "squash", "PASS"), ("P2", "squash", "PASS")])
         self.assertGreater(summary["commands"], 20)
         json.dumps(summary)
 
@@ -241,12 +296,17 @@ class ClaimsTest(DemoCase):
         self.assertEqual(swapped, ["expected a finding and then a pass, saw CHANGES_REQUESTED and CHANGES_REQUESTED"])
         other_pull = self.doctored(reviews=lambda reviews: reviews[1].update(pr=2))
         self.assertEqual(other_pull, ["the fix did not stay in the one pull request of the phase"])
-        two_pulls = self.doctored(pulls=lambda pulls: pulls.append(dict(pulls[0], number=2)))
-        self.assertEqual(two_pulls, ["the fix did not stay in the one pull request of the phase"])
+        two_pulls = self.doctored(pulls=lambda pulls: pulls.append(dict(pulls[0])))
+        self.assertEqual(two_pulls[0], "the fix did not stay in the one pull request of the phase")
+        self.assertTrue(two_pulls[1].startswith("expected exactly the two pull requests of the phases, both merged"))
         one_review = self.doctored(reviews=lambda reviews: reviews.pop())
-        self.assertEqual(one_review, ["expected two reviews, saw 2 review actions and 1 reports"])
-        not_at_gate = self.doctored(actions=lambda actions: actions[-1].update(action="REVIEW"))
-        self.assertEqual(not_at_gate, ["expected two reviews, saw 3 review actions and 2 reports"])
+        self.assertEqual(one_review, ["expected three reviews, two of P1 and one of P2; saw 3 review actions and 2 "
+                                      "reports, 2 of P1"])
+        not_at_end = self.doctored(actions=lambda actions: actions[-1].update(action="REVIEW"))
+        self.assertEqual(not_at_end, ["expected three reviews, two of P1 and one of P2; saw 4 review actions and 3 "
+                                      "reports, 2 of P1"])
+        failed_first = self.doctored(reviews=lambda reviews: reviews[2].update(verdict="CHANGES_REQUESTED"))
+        self.assertEqual(failed_first, ["expected the second phase to pass its first review, saw CHANGES_REQUESTED"])
         unchecked = self.doctored(
             state=lambda state: state["execution"]["phases"]["P1"]["verifications"][1].update(status="FAIL")
         )
@@ -271,7 +331,42 @@ class ClaimsTest(DemoCase):
         def stops_early(actions: list[dict[str, Any]]) -> None:
             actions.append(dict(actions[-1], action="IMPLEMENT"))
 
-        self.assertEqual(self.doctored(actions=stops_early), ["the run did not stop at the merge gate but at IMPLEMENT"])
+        self.assertEqual(self.doctored(actions=stops_early),
+                         ["the run did not end with every phase merged but stopped at IMPLEMENT"])
+
+    def test_the_origin_is_reconciled_with_the_run(self) -> None:
+        """P3-AC8: the end state of the simulated origin is read, not assumed."""
+
+        def phase(name: str, change: Any) -> Any:
+            return lambda state: change(state["execution"]["phases"][name])
+
+        cases = [
+            (phase("P2", lambda record: record["merge"].update(merge_sha=self.one["merge"]["merge_sha"])),
+             "the target branch of the origin does not end with the merge of P1 and then of P2"),
+            (phase("P2", lambda record: record.update(base_sha=self.first["base_sha"])),
+             "phase P2 did not start from the target with the merge of P1 on it"),
+            (phase("P2", lambda record: record.update(branch=BRANCH)),
+             "the origin has other branches than the target and the two phase branches"),
+            (phase("P1", lambda record: record["post_merge"].update(status="FAIL")),
+             "phase P1 is not merged and checked on the target"),
+            (lambda state: state["operations"].append(dict(
+                next(entry for entry in state["operations"] if entry["kind"] == "merge"), attempts=2)),
+             "the journal does not show one merge request for each phase"),
+        ]
+        for change, problem in cases:
+            with self.subTest(problem=problem):
+                found = self.doctored(state=change)
+                self.assertTrue(any(item.startswith(problem) for item in found), found)
+        unmerged = self.doctored(pulls=lambda pulls: pulls[1].update(merged=False, state="open"))
+        self.assertTrue(unmerged[0].startswith("expected exactly the two pull requests of the phases, both merged"))
+        # A branch the run does not know about on the origin is found too.
+        extra = "refs/heads/stray"
+        self.origin_git("update-ref", extra, self.first["base_sha"])
+        try:
+            self.assertTrue(self.doctored()[0].startswith("the origin has other branches"))
+        finally:
+            self.origin_git("update-ref", "-d", extra)
+        self.assertEqual(self.doctored(), [])
 
 
 class AnswersTest(unittest.TestCase):
@@ -481,6 +576,47 @@ class ScriptedReviewerTest(SnapshotCase):
                 self.assertEqual(len(report["unverified"]), 1)
 
 
+class ScriptedDownloadReviewTest(unittest.TestCase):
+    """The scripted Reviewer of phase P2 reads the files too: no test, or the wrong data, is a finding."""
+
+    def review(self, answers: str, files: dict[str, str]) -> dict[str, Any]:
+        tmp = tempfile.TemporaryDirectory(prefix="gvidanto snapshot é ")
+        self.addCleanup(tmp.cleanup)
+        top = Path(tmp.name)
+        for name, text in files.items():
+            write(top / "tree" / name, text)
+        write(top / "checks.json", json.dumps({"status": "PASS", "sha": HEAD}))
+        given = [{"id": name, "choice": choice} for name, (choice, _) in scripted.ANSWER_SETS[answers].items()]
+        criteria = scripted.plan({"answers": given})["phases"][1]["criteria"]
+        inputs = {"snapshot_dir": str(top), "pr": 8, "base_sha": "b" * 40, "head_sha": HEAD, "round": 1}
+        report = scripted.Reviewer("run-1").review(inputs, criteria)
+        review.validate_report(report, phase_id="P2", pr=8, base_sha="b" * 40, head_sha=HEAD, round=1,
+                               criteria=criteria)
+        return report
+
+    def files(self, answers: str) -> dict[str, str]:
+        chosen = {name: choice for name, (choice, _) in scripted.ANSWER_SETS[answers].items()}
+        return {scripted.DOWNLOAD_FILE: scripted._DOWNLOAD,
+                scripted.DOWNLOAD_TEST_FILE: scripted.download_test_source(chosen)}
+
+    def test_the_work_of_the_phase_passes(self) -> None:
+        for answers in ("A", "B"):
+            report = self.review(answers, self.files(answers))
+            self.assertEqual((report["phase_id"], report["verdict"], report["findings"]), ("P2", "PASS", []))
+
+    def test_a_missing_test_or_the_data_of_the_other_owner_is_a_finding(self) -> None:
+        missing = self.files("A")
+        missing[scripted.DOWNLOAD_TEST_FILE] = missing[scripted.DOWNLOAD_TEST_FILE].replace(
+            "test_the_download_refuses_a_user", "helper")
+        report = self.review("A", missing)
+        self.assertEqual((report["verdict"], [item["result"] for item in report["criteria"]]),
+                         ("CHANGES_REQUESTED", ["PASS", "FAIL"]))
+        report = self.review("A", self.files("B"))
+        self.assertEqual([item["result"] for item in report["criteria"]], ["FAIL", "PASS"])
+        report = self.review("A", {scripted.DOWNLOAD_TEST_FILE: self.files("A")[scripted.DOWNLOAD_TEST_FILE]})
+        self.assertEqual([item["result"] for item in report["criteria"]], ["FAIL", "FAIL"])
+
+
 class ScriptedRolesTest(unittest.TestCase):
     def test_the_owner_answers_what_is_asked_and_grants_in_words(self) -> None:
         questions = [
@@ -527,6 +663,27 @@ class ScriptedRolesTest(unittest.TestCase):
     def test_the_roles_refuse_a_phase_they_have_no_script_for(self) -> None:
         with self.assertRaises(UsageError):
             scripted.choices_of([{"id": "P2-AC1", "text": "The download refuses a user without access."}])
+        with self.assertRaises(UsageError):
+            scripted.download_choices([{"id": "P2-AC1", "text": "The download refuses a user without access."}])
+        with self.assertRaises(UsageError):
+            scripted.phase_of([{"id": "P3-AC1", "text": "Something else."}])
+
+    def test_the_second_phase_follows_the_answers_too(self) -> None:
+        for answers in ("A", "B"):
+            given = [{"id": name, "choice": choice} for name, (choice, _) in scripted.ANSWER_SETS[answers].items()]
+            criteria = scripted.plan({"answers": given})["phases"][1]["criteria"]
+            chosen = scripted.download_choices(criteria)
+            self.assertEqual(chosen, {name: scripted.ANSWER_SETS[answers][name][0] for name in ("Q1", "Q2")})
+            self.assertEqual(scripted.phase_of(criteria), "P2")
+        expected = {
+            ("everyone", "all_pages"): b"id,owner,amount\n1,ada,10\n3,ada,30\n4,ada,40\n",
+            ("everyone", "current_page"): b"id,owner,amount\n4,ada,40\n",
+            ("admins", "all_pages"): b"id,owner,amount\n1,ada,10\n2,bob,20\n3,ada,30\n4,ada,40\n",
+            ("admins", "current_page"): b"id,owner,amount\n3,ada,30\n4,ada,40\n",
+        }
+        for (who, rows), data in expected.items():
+            with self.subTest(who=who, rows=rows):
+                self.assertEqual(scripted.expected_download({"Q1": who, "Q2": rows}), data)
 
 
 class FailureTest(unittest.TestCase):
@@ -579,7 +736,8 @@ class CommandTest(unittest.TestCase):
         summary = json.loads(done.stdout.decode("utf-8"))
         self.assertEqual((summary["ok"], summary["scripted"], summary["answers"], summary["kept"]), (True, True, "A", False))
         self.assertEqual([item["action"] for item in summary["actions"]], SEQUENCE)
-        self.assertEqual([item["verdict"] for item in summary["reviews"]], ["CHANGES_REQUESTED", "PASS"])
+        self.assertEqual([item["verdict"] for item in summary["reviews"]], ["CHANGES_REQUESTED", "PASS", "PASS"])
+        self.assertEqual([item["merged"] for item in summary["pull_requests"]], [True, True])
         self.assertEqual(summary["problems"], [])
         self.assertFalse(os.path.exists(summary["sandbox"]))
 
