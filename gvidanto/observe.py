@@ -55,23 +55,29 @@ def _without_text(pull: dict[str, Any]) -> dict[str, Any]:
     return {key: value for key, value in pull.items() if key not in ("title", "body")}
 
 
+def _branch(name: Any) -> str:
+    """A branch name from GitHub, shown as a name: anybody who can push chooses it."""
+    return quoted_names([name])
+
+
 def render(found: dict[str, Any]) -> str:
     """The facts in a few lines for a person."""
     lines: list[str] = []
     repo, pull = found["repo"], found["pull"]
     if repo is not None:
-        lines.append(f"Repository: {repo['full_name']} (default branch {repo['default_branch']})")
+        lines.append(f"Repository: {quoted_names([repo['full_name']])} (default branch {_branch(repo['default_branch'])})")
     if pull is not None:
         lines.append(
             f"Pull request #{pull['number']}: {pull['state']}{' (merged)' if pull['merged'] else ''}, "
-            f"{pull['head_ref']} {pull['head_sha'][:12]} into {pull['base_ref']} {pull['base_sha'][:12]}"
+            f"{_branch(pull['head_ref'])} {pull['head_sha'][:12]} into {_branch(pull['base_ref'])} "
+            f"{pull['base_sha'][:12]}"
         )
         lines.append(f"Mergeable: {pull['mergeable']} ({pull['mergeable_state']})")
     rules = found["rules"]
     if rules is not None:
         required = quoted_names(item["context"] for item in rules["required_checks"]) or "none"
         lines.append(
-            f"Rules of {rules['branch']}: required checks {required}; approvals {rules['required_approvals']}; "
+            f"Rules of {_branch(rules['branch'])}: required checks {required}; approvals {rules['required_approvals']}; "
             f"unreadable {'; '.join(rules['unreadable']) or 'none'}; unknown {quoted_names(rules['unknown']) or 'none'}"
         )
     automation = found["automation"]

@@ -101,7 +101,9 @@ ORDER_REASON = "the plan is ready; execution was not ordered"
 DONE_REASON = "every phase is done"
 NO_RUN_REASON = "there is no Gvidanto run in this project"
 
-_REQUEST_KEYS = {"text", "plan_file", "target", "project", "language", "plan_only", "simulate", "grants", "store"}
+_REQUEST_KEYS = {
+    "text", "plan_file", "target", "project", "language", "plan_only", "simulate", "grants", "store", "store_public",
+}
 
 #: Where a run is kept: the directory of this checkout, or a service branch of the repository.
 STORE_KINDS = ("local", "branch")
@@ -431,7 +433,7 @@ def validate_request(request: Any) -> dict[str, Any]:
         value = request.get(key)
         if value is not None and not _is_text(value):
             problems.append(f"request.{key}: expected a text or null")
-    for key in ("plan_only", "simulate"):
+    for key in ("plan_only", "simulate", "store_public"):
         if not isinstance(request.get(key, False), bool):
             problems.append(f"request.{key}: expected true or false")
     if request.get("store", "local") not in STORE_KINDS:
@@ -475,6 +477,7 @@ def validate_request(request: Any) -> dict[str, Any]:
         "simulate": request.get("simulate", False),
         "grants": [dict(item) for item in grants],
         "store": request.get("store", "local"),
+        "store_public": request.get("store_public", False),
     }
 
 
@@ -872,7 +875,7 @@ class Engine:
         target = self._target(git, wanted["target"])
         host, slug, backend, push = self._backend(git, wanted["simulate"], local_remote_push)
         if wanted["store"] == "branch":
-            self._use_branch_store(target, backend, push, host, slug)
+            self._use_branch_store(target, backend, push, host, slug, public=wanted["store_public"])
             active = self.store.active_project()
             if active is not None:
                 # Another checkout started a run on this service branch: it is continued, not doubled.
@@ -1233,12 +1236,18 @@ class Engine:
                 return target
         raise ProjectError(f"the target branch {target!r} has no commit in this repository")
 
-    def _use_branch_store(self, target: str, backend: str, push: bool, host: str | None, slug: str | None) -> None:
+    def _use_branch_store(
+        self, target: str, backend: str, push: bool, host: str | None, slug: str | None, *, public: bool = False
+    ) -> None:
         """Keep the run on the service branch of ``target``, after checking that the repository allows it.
 
         The branch is written by plain pushes. It is refused where a push
         could start remote automation or where a rule may govern the branch:
-        the local store is the alternative that writes nothing remote.
+        the local store is the alternative that writes nothing remote. The
+        memory of a run holds the request, the plan and the reviews, so a
+        public repository is refused unless the request says
+        ``store_public: true``; a visibility that cannot be read is refused
+        too (R-STORE-2, D-047).
         """
         if isinstance(self.store, BranchStore):
             return
@@ -1250,6 +1259,19 @@ class Engine:
         branch = workspace.store_branch(target)
         state = {"repo": {"backend": backend, "host": host, "slug": slug}}
         hub = self._hub(state)
+        try:
+            facts = hub.repo_facts()
+        except GvidantoError as error:
+            raise ProjectError(
+                f"the visibility of the repository could not be read ({error}), so a service branch could make "
+                "the memory of the run public" + alternative
+            ) from None
+        if not facts.private and not public:
+            raise ProjectError(
+                "the repository is public: the service branch would publish the request, the plan and the reviews "
+                "of the run; start with store_public: true to accept that" + alternative,
+                detail={"problems": ["visibility: the repository is public"]},
+            )
         try:
             rules = hub.branch_rules(branch)
             automation = hub.automation()
@@ -1271,7 +1293,8 @@ class Engine:
                 detail={"problems": problems},
             )
         self.store = BranchStore(self.root, self.project, target=target, remote="origin", clock=self.clock,
-                                 runner=self.runner)
+                                 runner=self.runner,
+                                 repo=(str(host), str(slug)) if backend == "rest" else None)
 
     def _backend(self, git: Git, simulate: bool, local_remote_push: bool) -> tuple[str | None, str | None, str, bool]:
         """Host, repository, backend and whether phase branches are pushed."""
@@ -1689,16 +1712,7 @@ class Engine:
         rewriting, and pushes to every one of them.
         """
         urls = Git(str(self.project), runner=self.runner).push_urls("origin")
-        if not urls:
-            return "origin has no push URL"
-        for url in urls:
-            try:
-                ref = ghapi.RepoRef.from_remote(url)
-            except UsageError:
-                return "origin pushes to an address that is not a GitHub repository"
-            if ref.host.lower() != str(state["repo"]["host"]).lower() or ref.slug.lower() != str(state["repo"]["slug"]).lower():
-                return f"origin pushes to {ref.host}/{ref.slug}, the run is for {state['repo']['host']}/{state['repo']['slug']}"
-        return None
+        return ghapi.push_target_problem(urls, state["repo"]["host"], state["repo"]["slug"])
 
     def _merge_check(self, state: dict[str, Any], pending: Pending, now: str) -> list[dict[str, Any]]:
         """Evaluate the merge gate on facts read now; record the decision. Nothing is merged."""

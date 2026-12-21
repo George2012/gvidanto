@@ -77,7 +77,12 @@ commit.
 - Branch rules that cannot be read (for example classic protection without
   administrator rights) make the gate refuse; it never assumes there are none.
 - The store on a service branch is offered only where no workflow is active
-  in the repository, because a push to any branch could start one.
+  in the repository, no environment or deployment exists, no rule governs
+  the branch and its rules can be read (D-047, D-054), because a push to any
+  branch could start automation. In a public repository it needs
+  `store_public: true` in the request, because the branch publishes the
+  request, the plan and the reviews; a visibility that cannot be read is
+  refused. The store's pushes go only where the run's repository is (D-053).
 - Everybody who can push to the repository can push to the service branch:
   grants, answers and agreed checks read from it are only as trustworthy as
   the repository's writers (D-047). The local store is the default.

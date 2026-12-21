@@ -193,6 +193,25 @@ class RepoRef:
         return cls.parse(value, default_host)
 
 
+def push_target_problem(urls: Sequence[str], host: str | None, slug: str | None) -> str | None:
+    """Why pushes to ``urls`` would not reach ``host``/``slug``; ``None`` when every one of them does.
+
+    ``urls`` are the push URLs of a remote after ``insteadOf`` and
+    ``pushInsteadOf`` rewriting (``git remote get-url --push --all``): Git
+    pushes to every one of them, with the user's credentials (D-053).
+    """
+    if not urls:
+        return "origin has no push URL"
+    for url in urls:
+        try:
+            ref = RepoRef.from_remote(url)
+        except UsageError:
+            return "origin pushes to an address that is not a GitHub repository"
+        if ref.host.lower() != str(host).lower() or ref.slug.lower() != str(slug).lower():
+            return f"origin pushes to {ref.host}/{ref.slug}, the run is for {host}/{slug}"
+    return None
+
+
 @dataclass(frozen=True)
 class Response:
     """A successful (2xx) REST response."""

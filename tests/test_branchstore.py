@@ -14,7 +14,15 @@ from _support import FakeClock, real_git
 
 from gvidanto import branchstore, lease, state as state_module
 from gvidanto.branchstore import BranchStore
-from gvidanto.errors import GitError, LeaseHeld, NoActiveRun, StateError, StoreConflict, ValidationError
+from gvidanto.errors import (
+    GitError,
+    LeaseHeld,
+    NoActiveRun,
+    ProjectError,
+    StateError,
+    StoreConflict,
+    ValidationError,
+)
 from gvidanto.store import LocalStore
 
 PROJECT = "reports-export"
@@ -25,12 +33,12 @@ ONE = "session-0001"
 TWO = "session-0002"
 
 
-def new_state(project_id: str = PROJECT) -> dict:
+def new_state(project_id: str = PROJECT, **repo: str) -> dict:
     """A run that has just started; the request is not ASCII on purpose."""
     detection = {"mode": "GOAL", "stages": [], "evidence": [], "ambiguous_order": False}
     return state_module.new_state(
         project_id=project_id, request_text="Добавить экспорт отчёта", mode="GOAL", detection=detection,
-        target="main", now="2030-01-01T00:00:00Z", slug="example/reports",
+        target="main", now="2030-01-01T00:00:00Z", slug="example/reports", **repo,
     )
 
 
@@ -330,6 +338,47 @@ class HooksTest(Remote):
         store.save(current, expected_revision=0)
         self.assertFalse(marker.exists())
         self.assertEqual(len(self.commits()), 2)
+
+
+class PushTargetTest(Remote):
+    """Review of phase 2, finding 1: the store's push is held to the check of every other push (D-053)."""
+
+    def github_run(self) -> dict:
+        return new_state(backend="rest", host="github.com")
+
+    def point_pushes_at(self, url: str) -> None:
+        # Fetches still come from the directory; only where a push goes is rewritten.
+        real_git(self.one, "config", "--local", f"url.{url}.pushInsteadOf", str(self.remote))
+
+    def test_a_github_run_is_not_pushed_where_origin_is_not_its_repository(self) -> None:
+        store = self.store(self.one)
+        with self.assertRaises(ProjectError) as caught:
+            store.create(self.github_run())
+        self.assertIn("not pushed", str(caught.exception))
+        self.assertIn("not a GitHub repository", str(caught.exception))
+        self.assertIsNone(self.head())
+        self.assertFalse((self.one / ".gvidanto" / "projects" / PROJECT).exists())
+
+    def test_a_push_url_rewritten_to_another_repository_is_refused(self) -> None:
+        self.point_pushes_at("https://github.com/someone/else")
+        store = self.store(self.one)
+        with self.assertRaises(ProjectError) as caught:
+            store.create(self.github_run())
+        self.assertIn("github.com/someone/else", str(caught.exception))
+        self.assertIn("example/reports", str(caught.exception))
+        self.assertIsNone(self.head())
+
+    def test_the_repository_named_by_the_start_is_checked_before_the_state_exists(self) -> None:
+        store = BranchStore(self.one / ".gvidanto", self.one, target="main", clock=self.clock,
+                            repo=("github.com", "example/reports"))
+        with self.assertRaises(ProjectError):
+            store.create(new_state())
+        self.assertIsNone(self.head())
+
+    def test_a_run_off_github_pushes_to_the_directory_it_was_given(self) -> None:
+        store = self.store(self.one)
+        store.create(new_state())
+        self.assertEqual(len(self.commits()), 1)
 
 
 class RefusalsTest(Remote):

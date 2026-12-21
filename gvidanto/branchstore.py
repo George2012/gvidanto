@@ -27,9 +27,17 @@ import re
 from pathlib import Path
 from typing import Any, Iterator
 
-from gvidanto import proc
+from gvidanto import ghapi, proc
 from gvidanto.clock import Clock, utc_now
-from gvidanto.errors import GitError, NoActiveRun, StateError, StoreConflict, ToolTimeout, ValidationError
+from gvidanto.errors import (
+    GitError,
+    NoActiveRun,
+    ProjectError,
+    StateError,
+    StoreConflict,
+    ToolTimeout,
+    ValidationError,
+)
 from gvidanto.gitio import Git
 from gvidanto.state import is_project_id, upgrade, validate_state
 from gvidanto.store import INDEX_NAME, STATE_NAME, LocalStore, _read_bytes
@@ -84,9 +92,12 @@ class BranchStore(LocalStore):
         remote: str = "origin",
         clock: Clock = utc_now,
         runner: proc.Runner = proc.run,
+        repo: tuple[str, str] | None = None,
     ) -> None:
         super().__init__(root, clock)
         self.project = str(project)
+        #: Host and repository of the GitHub run this store belongs to, when it is known at the start.
+        self.repo = repo
         self.remote = remote
         self.branch = store_branch(target)
         self._git = Git(self.project, runner=runner, timeout=REMOTE_TIMEOUT)
@@ -149,6 +160,7 @@ class BranchStore(LocalStore):
         commit = self._writer.run([*args, tree]).stdout.strip()
         if not is_commit_sha(commit):
             raise GitError("git commit-tree did not name a commit")
+        self._check_push_target(staged)
         try:
             self._push(commit)
         except (GitError, ToolTimeout):
@@ -164,6 +176,50 @@ class BranchStore(LocalStore):
         for name, data in staged.items():
             _write_bytes(self.root / name, data)
         self._set_marker(commit)
+
+    def _run_repo(self, staged: dict[str, bytes]) -> tuple[str, str] | None:
+        """Host and repository of the GitHub run this change set belongs to; ``None`` for a run off GitHub.
+
+        The state of the run says it: the one in this change set, or the one
+        the directory holds. A state that cannot be read is not taken as a
+        run off GitHub.
+        """
+        if self.repo is not None:
+            return self.repo
+        projects = sorted({name.split("/")[1] for name in staged if name.startswith(PROJECTS + "/") and name.count("/") >= 2})
+        for project_id in projects:
+            name = f"{PROJECTS}/{project_id}/{STATE_NAME}"
+            data = staged.get(name)
+            if data is None:
+                data = _read_bytes(self.root / name)
+            if data is None:
+                continue
+            try:
+                repo = json.loads(data.decode("utf-8"))["repo"]
+                backend, host, slug = repo["backend"], repo["host"], repo["slug"]
+            except (ValueError, TypeError, KeyError):
+                raise ProjectError(
+                    f"the state of {project_id} cannot be read, so where the service branch is pushed cannot be checked"
+                ) from None
+            if backend == "rest":
+                return str(host), str(slug)
+        return None
+
+    def _check_push_target(self, staged: dict[str, bytes]) -> None:
+        """Refuse the push unless every push URL of the remote is the repository of the GitHub run (D-053).
+
+        The store's push carries the user's credentials, like the push of a
+        phase branch, so it is held to the same check.
+        """
+        repo = self._run_repo(staged)
+        if repo is None:
+            return
+        problem = ghapi.push_target_problem(self._git.push_urls(self.remote), *repo)
+        if problem is not None:
+            raise ProjectError(
+                f"the service branch is not pushed: {problem}; fix the push URL of {self.remote} and retry",
+                detail={"problem": problem},
+            )
 
     def _push(self, commit: str) -> None:
         """Move the remote branch to ``commit``. Git accepts it only as a fast-forward."""

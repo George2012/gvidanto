@@ -32,7 +32,7 @@ MAX_INPUT_BYTES = 4 * 1024 * 1024
 
 #: Options of ``start`` that describe the request. They belong to ``--text``;
 #: a request file carries them itself.
-_REQUEST_OPTIONS = ("plan", "target", "project", "language", "plan_only", "simulate", "store")
+_REQUEST_OPTIONS = ("plan", "target", "project", "language", "plan_only", "simulate", "store", "store_public")
 
 
 class _Parser(argparse.ArgumentParser):
@@ -103,6 +103,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--store",
         choices=("local", "branch"),
         help="keep the run in this checkout (local, the default) or on a service branch of the repository",
+    )
+    cmd.add_argument(
+        "--store-public",
+        action="store_true",
+        help="accept a service branch in a public repository (the memory of the run becomes public)",
     )
     cmd.add_argument(
         "--allow-self",
@@ -299,6 +304,7 @@ def _request(args: argparse.Namespace, project: Path) -> Any:
         "plan_only": args.plan_only,
         "simulate": args.simulate,
         "store": args.store or "local",
+        "store_public": args.store_public,
     }
 
 

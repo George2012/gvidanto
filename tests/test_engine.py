@@ -503,7 +503,7 @@ class ValidatorTest(unittest.TestCase):
             validate_request({"text": "Do it"}),
             {
                 "text": "Do it", "plan_file": None, "target": None, "project": None, "language": None,
-                "plan_only": False, "simulate": False, "grants": [], "store": "local",
+                "plan_only": False, "simulate": False, "grants": [], "store": "local", "store_public": False,
             },
         )
 
@@ -2054,9 +2054,13 @@ class RecoveryTest(Scenario):
         self.assertEqual([(item["number"], item["state"]) for item in self.pulls()], [(1, "closed")])
         # Reopened by the owner, the same pull request is taken up; nothing is written to it again.
         sim.set_pull(1, state="open")
+        calls_before = len(sim.calls)
         after = self.note(self.engine(github=sim).resume())
         self.assertEqual((after.action["action"], after.action["inputs"]["pr"]), ("REVIEW", 1))
         self.assertEqual([item["number"] for item in self.pulls()], [1])
+        # Review of phase 2, finding 3: taking it up again sends no write at all.
+        writes = [name for name, _ in sim.calls[calls_before:] if name in ("update_pull", "create_pull", "create_comment")]
+        self.assertEqual(writes, [])
 
     def test_a_lost_pull_request_closed_since_is_not_opened_a_second_time(self) -> None:
         """Review round 1, F10: the answer of the creation was lost and the pull request was closed."""
@@ -2381,6 +2385,32 @@ class BranchStoreTest(Scenario):
         with self.assertRaises(ProjectError):
             self.start(store="branch")
         self.assertEqual(self.branches(self.origin), ["main"])
+
+    def test_a_public_repository_needs_the_owner_to_accept_a_public_memory(self) -> None:
+        """Review of phase 2, finding 2 (R-STORE-2, D-047)."""
+        self.engine().github.set_repo(private=False)
+        with self.assertRaises(ProjectError) as caught:
+            self.start(store="branch")
+        self.assertIn("public", str(caught.exception))
+        self.assertIn("store_public", str(caught.exception))
+        self.assertEqual(self.branches(self.origin), ["main"])
+        result = self.start(store="branch", store_public=True)
+        self.assertEqual(result.action["action"], "SURVEY")
+        self.assertIn("gvidanto/_state/main", self.branches(self.origin))
+
+    def test_a_visibility_that_cannot_be_read_is_refused(self) -> None:
+        engine = self.engine()
+        engine.github.fail("repo_facts", errors_module.ServerError("GitHub did not answer", status=502))
+        with self.assertRaises(ProjectError) as caught:
+            engine.start({"text": REQUEST, "simulate": True, "store": "branch", "store_public": True},
+                         local_remote_push=True)
+        self.assertIn("visibility", str(caught.exception))
+        self.assertEqual(self.branches(self.origin), ["main"])
+
+    def test_store_public_is_a_yes_or_no(self) -> None:
+        with self.assertRaises(ValidationError) as caught:
+            self.start(store="branch", store_public="yes")
+        self.assertIn("request.store_public", " ".join(caught.exception.problems))
 
     def test_a_checkout_with_local_runs_does_not_move_them(self) -> None:
         self.start()
