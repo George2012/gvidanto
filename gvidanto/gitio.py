@@ -96,7 +96,7 @@ READ_ONLY_RULES: Mapping[str, _Rule] = {
     "log": _rule(*_DIFF_OPTIONS, *_LOG_OPTIONS, "--follow", numeric=True),
     "ls-files": _rule(
         "-z", "--cached", "--others", "--modified", "--deleted", "--stage", "--exclude-standard", "--full-name",
-        "--error-unmatch",
+        "--error-unmatch", "--with-tree",
     ),
     "ls-remote": _rule(
         "--heads", "--branches", "--tags", "--refs", "--quiet", "-q", "--exit-code", "--symref", "--get-url",

@@ -161,7 +161,10 @@ _PHASE_EXEC_KEYS = {
 #: What loop protection keeps per phase (``gvidanto.loop``).
 _LOOP_KEYS = {
     "unsuccessful", "since_analysis", "failures", "streaks", "methods", "analysis", "analyses", "owner_rounds",
+    "owner_extends",
 }
+#: The limits a fix round of the owner can extend (``gvidanto.loop``).
+OWNER_LIMITS = ("fix_rounds", "after_analysis")
 #: The owner's answers to stops that need the owner (P4-AC9).
 #: An answer is recorded and applied in one save: it is never kept for later.
 _OWNER_ANSWER_KEYS = {"n", "phase", "stop", "choice", "quote", "observation", "revision", "at"}
@@ -245,8 +248,9 @@ def new_loop() -> dict[str, Any]:
         "methods": [],
         "analysis": None,
         "analyses": [],
-        # Fix rounds the owner granted after a stop (P4-AC9).
+        # Fix rounds the owner granted after a stop (P4-AC9), and which limit each one extended.
         "owner_rounds": 0,
+        "owner_extends": {limit: 0 for limit in OWNER_LIMITS},
     }
 
 
@@ -642,6 +646,15 @@ def _check_loop(problems: list[str], where: str, loop: Any) -> None:
     for key in ("unsuccessful", "since_analysis", "owner_rounds"):
         if not _is(loop[key], int) or loop[key] < 0:
             problems.append(f"{where}.{key}: expected a number from 0")
+    extends = loop["owner_extends"]
+    if (
+        not isinstance(extends, dict)
+        or set(extends) != set(OWNER_LIMITS)
+        or not all(_is(extends[limit], int) and extends[limit] >= 0 for limit in OWNER_LIMITS)
+    ):
+        problems.append(f"{where}.owner_extends: expected a number from 0 for each of {', '.join(OWNER_LIMITS)}")
+    elif _is(loop["owner_rounds"], int) and sum(extends.values()) != loop["owner_rounds"]:
+        problems.append(f"{where}.owner_extends: the rounds it records are not the owner_rounds")
     for key in ("failures", "methods", "analyses"):
         if not isinstance(loop[key], list) or not all(isinstance(entry, dict) for entry in loop[key]):
             problems.append(f"{where}.{key}: expected a list of objects")
@@ -787,7 +800,7 @@ EARLIER_MERGE_NEXT = (
 
 
 def _loop_of_schema_4() -> dict[str, Any]:
-    return {key: item for key, item in new_loop().items() if key != "owner_rounds"}
+    return {key: item for key, item in new_loop().items() if key not in ("owner_rounds", "owner_extends")}
 
 
 def upgrade(value: Any) -> Any:
@@ -806,7 +819,7 @@ def upgrade(value: Any) -> Any:
     the revision of the action it waits for as ``paused_from``; it becomes
     ``held_from`` and ``held_at``. Schema 4 had no answers of the owner:
     the run gets an empty list, and every loop record no rounds granted by
-    the owner. Anything else is returned as it is, for
+    the owner and no limit extended by one. Anything else is returned as it is, for
     :func:`validate_state` to judge.
     """
     if isinstance(value, dict) and value.get("schema") == 1 and "operations" not in value and "lease" not in value:
@@ -892,7 +905,10 @@ def upgrade(value: Any) -> Any:
         execution = value.get("execution")
         phases = execution.get("phases") if isinstance(execution, dict) else None
         if "answers" not in value and isinstance(phases, dict) and all(
-            isinstance(item, dict) and isinstance(item.get("loop"), dict) and "owner_rounds" not in item["loop"]
+            isinstance(item, dict)
+            and isinstance(item.get("loop"), dict)
+            and "owner_rounds" not in item["loop"]
+            and "owner_extends" not in item["loop"]
             for item in phases.values()
         ):
             value = dict(value)
@@ -900,7 +916,11 @@ def upgrade(value: Any) -> Any:
             value["answers"] = []
             value["execution"] = {
                 **execution,
-                "phases": {key: {**item, "loop": {"owner_rounds": 0, **item["loop"]}} for key, item in phases.items()},
+                "phases": {
+                    key: {**item, "loop": {"owner_rounds": 0, "owner_extends": new_loop()["owner_extends"],
+                                           **item["loop"]}}
+                    for key, item in phases.items()
+                },
             }
     return value
 

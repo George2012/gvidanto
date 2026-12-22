@@ -61,6 +61,12 @@ GIT_REMOTE_COMMANDS = frozenset({"fetch", "pull", "push", "clone", "ls-remote", 
 _GIT_VALUE_OPTIONS = frozenset({"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env", "--exec-path"})
 #: An argument that names a remote address.
 REMOTE_ADDRESS = re.compile(r"^(?:[a-z][a-z0-9+.-]*://|[A-Za-z0-9._-]+@[^/:\\]+:)", re.IGNORECASE)
+#: Commands of Git that reach a remote they name, by its name or by an address (review round 1 of P4, F6).
+GIT_NAMED_REMOTE_COMMANDS = frozenset({"fetch", "pull", "push", "ls-remote"})
+#: What may be the name of a remote; anything else is a path, an address or a refspec.
+_REMOTE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*\Z")
+#: Seconds allowed for reading the address of a named remote while the guard is on.
+_REMOTE_LOOKUP_TIMEOUT = 15.0
 _PROGRAM_SUFFIXES = (".exe", ".cmd", ".bat", ".com")
 
 
@@ -73,9 +79,9 @@ def network_attempt(argv: Sequence[str]) -> str | None:
     """What in ``argv`` would reach a network, or ``None``.
 
     The GitHub CLI may only say its version. A command of Git that talks to
-    a remote may name only a local path; a remote that is named (``origin``)
-    is left to Git, which the guard limits to local paths
-    (``GIT_ALLOW_PROTOCOL=file``).
+    a remote may name only a local path. A remote that is named (``origin``)
+    is looked up by :func:`named_remote_attempt` while the guard is on, and
+    Git is limited to local paths besides (``GIT_ALLOW_PROTOCOL=file``).
     """
     parts = [str(part) for part in argv]
     if not parts:
@@ -89,24 +95,101 @@ def network_attempt(argv: Sequence[str]) -> str | None:
         return f"the network program {program}"
     if program != "git":
         return None
-    rest = parts[1:]
-    index = 0
-    while index < len(rest) and rest[index].startswith("-"):
-        index += 2 if rest[index] in _GIT_VALUE_OPTIONS else 1
-    command = rest[index] if index < len(rest) else ""
+    _, command, rest = _git_split(parts)
     if command in GIT_REMOTE_COMMANDS:
-        for part in rest[index + 1:]:
+        for part in rest:
             value = part.partition("=")[2] if part.startswith("--") else part
             if REMOTE_ADDRESS.match(value) and not value.lower().startswith("file://"):
                 return f"git {command} with the remote address {redact(value)}"
     return None
 
 
-def _guard(args: Sequence[str]) -> None:
+def _git_split(parts: Sequence[str]) -> tuple[list[str], str, list[str]]:
+    """``git`` and its options before the command, the command, and what follows it."""
+    rest = list(parts[1:])
+    index = 0
+    while index < len(rest) and rest[index].startswith("-"):
+        index += 2 if rest[index] in _GIT_VALUE_OPTIONS else 1
+    command = rest[index] if index < len(rest) else ""
+    return [parts[0], *rest[:index]], command, rest[index + 1:]
+
+
+def _named_remotes(command: str, rest: Sequence[str]) -> list[str]:
+    """The names of remotes a Git command may reach: its positional names, ``--repo=``, else ``origin``.
+
+    A positional argument that is not a remote of the repository (a refspec,
+    a branch) is looked up and found to be none, which is harmless.
+    """
+    names: list[str] = []
+    positional = 0
+    for part in rest:
+        if part.startswith("--repo="):
+            value = part.partition("=")[2]
+            if _REMOTE_NAME.match(value):
+                names.append(value)
+            continue
+        if part.startswith("-"):
+            continue
+        positional += 1
+        if _REMOTE_NAME.match(part):
+            names.append(part)
+    if not positional and command in ("fetch", "pull", "push") and "--all" not in rest:
+        names.append("origin")  # what Git reaches without a name, unless the branch names another remote
+    return list(dict.fromkeys(names))
+
+
+def named_remote_attempt(argv: Sequence[str], *, cwd: str | None = None,
+                         env: Mapping[str, str] | None = None) -> str | None:
+    """What a Git command reaches through a NAMED remote whose address is not a local path, or ``None``.
+
+    The guard does not leave this to Git alone (``GIT_ALLOW_PROTOCOL``): Git
+    would refuse the transport, but the attempt would not be recorded, and a
+    scenario that swallows the failure would pass. The address is read with
+    ``git remote get-url`` in the same repository and with the same options
+    before the command, so ``insteadOf`` rewrites count: the push address for
+    ``push``, the fetch address for the others (``fetch``, ``pull`` and
+    ``ls-remote`` never use the push address).
+    """
+    parts = [str(part) for part in argv]
+    if not parts:
+        return None
+    program = os.path.basename(parts[0]).lower()
+    for suffix in _PROGRAM_SUFFIXES:
+        program = program.removesuffix(suffix)
+    if program != "git":
+        return None
+    prefix, command, rest = _git_split(parts)
+    if command not in GIT_NAMED_REMOTE_COMMANDS or (command == "ls-remote" and "--get-url" in rest):
+        return None
+    git = which(parts[0], avoid=(cwd,))
+    if git is None:
+        return None
+    lookup_env = _guarded_env(dict(env) if env is not None else base_env())
+    for name in _named_remotes(command, rest):
+        urls: list[str] = []
+        for mode in (["--push"],) if command == "push" else ([],):
+            try:
+                done = subprocess.run(
+                    [git, *prefix[1:], "remote", "get-url", "--all", *mode, name],
+                    cwd=cwd, env=lookup_env, stdin=subprocess.DEVNULL, capture_output=True,
+                    timeout=_REMOTE_LOOKUP_TIMEOUT, check=False,
+                )
+            except (OSError, subprocess.SubprocessError):
+                return f"git {command} through the remote {name}, whose address could not be read"
+            if done.returncode == 0:
+                urls += done.stdout.decode("utf-8", errors="replace").splitlines()
+        for url in urls:
+            url = url.strip()
+            if REMOTE_ADDRESS.match(url) and not url.lower().startswith("file://"):
+                return f"git {command} through the remote {name} at {redact(url)}"
+    return None
+
+
+def _guard(args: Sequence[str], cwd: str | None = None, env: Mapping[str, str] | None = None) -> None:
     """Refuse and record a program that would reach a network while the guard is on."""
     if not offline():
         return
-    what = network_attempt(args)
+    what = network_attempt(args) or named_remote_attempt(args, cwd=cwd, env=env)
     if what is None:
         return
     shown = " ".join(redact(part) for part in [os.path.basename(args[0]), *args[1:4]])
@@ -441,7 +524,7 @@ def _run(
     args = [str(part) for part in argv]
     if not args:
         raise ToolMissing("empty command")
-    _guard(args)
+    _guard(args, cwd, env)
     if cwd is not None and not os.path.isdir(cwd):
         raise ToolMissing(f"working directory does not exist: {cwd}")
     resolved = which(args[0], avoid=(cwd,))
@@ -457,11 +540,15 @@ def _run(
         options["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
     else:
         options["start_new_session"] = True
+    child_env = dict(env) if env is not None else base_env()
+    # The output is read as UTF-8: a Python child is asked to write it, also in an environment its caller
+    # built on a console without UTF-8 mode (review round 1 of P4, F3). A caller's own choice is kept.
+    child_env.setdefault("PYTHONIOENCODING", "utf-8")
     try:
         child = subprocess.Popen(
             args,
             cwd=cwd,
-            env=_guarded_env(dict(env) if env is not None else base_env()),
+            env=_guarded_env(child_env),
             stdin=subprocess.PIPE if input is not None else subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,

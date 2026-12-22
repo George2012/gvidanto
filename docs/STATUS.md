@@ -17,7 +17,7 @@ listed separately in the [verification report](VERIFICATION.md).
 | P1 Working minimum | Merged | Engine, three roles, both input modes, survey and planning, one phase with verification and review, generated documents, pause and resume, offline demo |
 | P2 GitHub and storage | Merged | GitHub interface with REST and simulator implementations, merge gate, CI waiting, rights with scope and expiry, journal of external writes, lease, store on a service branch, `observe` |
 | P3 Full cycle | Merged | Merge through the GitHub interface, check after the merge, the next phase from the updated target, pause before every write, foreign pull requests, two-phase demo; loop protection, disputes settled by a fresh expert, the wait states of an idle or limited run |
-| P4 Cloud and local release | In progress (parts A and B committed, not yet reviewed) | Part A: the owner's answer to a stop, continuation in a fresh checkout with a new session, the wake-up template and the continuation handler, the reproducible package, the offline acceptance command; the last review of P3 answered. Part B: the repository as a marketplace, the fallback into a project's `.claude/`, a clean installation and removal checked with an isolated configuration, the MIT licence, `start`, `pause` and `resume` for the owner only, the English README and user guide, the verification report |
+| P4 Cloud and local release | In progress (parts A and B committed; review round 1 answered, awaiting the next review) | Part A: the owner's answer to a stop, continuation in a fresh checkout with a new session, the wake-up template and the continuation handler, the reproducible package, the offline acceptance command; the last review of P3 answered. Part B: the repository as a marketplace, the fallback into a project's `.claude/`, a clean installation and removal checked with an isolated configuration, the MIT licence, `start`, `pause` and `resume` for the owner only, the English README and user guide, the verification report |
 
 ## P0 criteria
 
@@ -86,15 +86,15 @@ listed separately in the [verification report](VERIFICATION.md).
 
 | ID | State | Evidence |
 | --- | --- | --- |
-| P4-AC1 | Done where the environment exists | Local: the repository as a marketplace (`.claude-plugin/marketplace.json`, D-081), installed and removed with Claude Code 2.1.351 under an isolated configuration (`docs/VERIFICATION.md`, live checks); `tests/test_package.py` (`test_the_repository_is_a_marketplace_of_this_plugin_alone`). The fallback: `install-fallback` and `uninstall-fallback` (D-083), `tests/test_fallback.py`, and a live trial in a temporary project whose `.claude` passed `claude plugin validate`. Documented in `README.md` and `docs/GUIDE.md`. Installation from GitHub, the cloud route and the fallback loaded by a live or cloud session: `NOT_RUN`, with the exact steps in `docs/VERIFICATION.md` |
+| P4-AC1 | Done where the environment exists | Local: the repository as a marketplace (`.claude-plugin/marketplace.json`, D-081), installed and removed with Claude Code 2.1.351 under an isolated configuration (`docs/VERIFICATION.md`, live checks); `tests/test_package.py` (`test_the_repository_is_a_marketplace_of_this_plugin_alone`). The fallback: `install-fallback` and `uninstall-fallback` (D-083), `tests/test_fallback.py`, and a live trial in a temporary project whose `.claude` passed `claude plugin validate`. Documented in `README.md` and `docs/GUIDE.md`. The fallback loaded by a live local session: its six skills and four agents listed by Claude Code 2.1.351 (`docs/VERIFICATION.md`). Installation from GitHub, the cloud route and the fallback in a cloud session: `NOT_RUN`, with the exact steps in `docs/VERIFICATION.md` |
 | P4-AC2 | Done (Windows) | The package runs from a folder with a space and non-ASCII letters and has no dependency outside itself (`tests/test_packaging.py`, `UnpackedTest`; the `package` scenario of `acceptance`; `--help` and the demo run by hand from such a folder). Clean installation and removal: marketplace add, install, disable, uninstall and marketplace remove with `CLAUDE_CONFIG_DIR` in a temporary folder whose path has a space and a non-ASCII letter; afterwards no plugin is installed, enabled or known as a marketplace, and the user's own configuration files had the same SHA-256 before and after (`docs/VERIFICATION.md`). Claude Code keeps its cached copy marked as orphaned, and the fallback's removal deletes exactly what it wrote (`tests/test_fallback.py`) |
 | P4-AC3 | Done (local origin and simulator) | `gvidanto/handover.py`, `python scripts/gvidanto.py demo --handover`: a goal run on a service branch of a local origin; after phase P1 the first checkout is deleted, a fresh clone and a new session (`resume`) finish P2 from the service branch alone, and what was carried over is printed; no push, pull request or merge is repeated. `tests/test_handover.py`, `tests/test_workspace.py` (`RestorePhaseTest`: the branch and work tree come back from the pushed commit, a commit that is nowhere is not guessed). Against GitHub and in a cloud session: `NOT_RUN` |
-| P4-AC4 | Done (offline; a real wake-up `NOT_RUN`) | `templates/scheduled-task.md`, `skills/continue/SKILL.md`, the command `continue`; `tests/test_engine.py` (`ContinueTest`: no run, an archived run, a run in preparation, a paused, limited or held run, another repository, a plugin inside the project are refused and change nothing; a free run goes on and a stop that waits for an outside fact is read again; a pull-request text with instructions changes nothing and the handler cannot start a run), `tests/test_cli.py` (`NOT_CONTINUED`, no extra argument), `tests/test_definitions.py` (the skill approves only `continue`, `submit` and `step`), `tests/test_render.py` (a finished run asks to disable the task). No scheduled task was created |
+| P4-AC4 | Done (offline; a real wake-up `NOT_RUN`) | `templates/scheduled-task.md`, `skills/continue/SKILL.md`, the command `continue`; `tests/test_engine.py` (`ContinueTest`: no run, an archived run, a run in preparation, a paused, limited or held run, another repository, a plugin inside the project are refused and change nothing; a free run goes on and a stop that waits for an outside fact is read again; a pull-request text with instructions changes nothing and the handler cannot start a run; a run waiting for the owner is `NOT_CONTINUED` with the answer it needs and journals nothing; `continued` is journalled only with a save; a run directory that Git tracks is never read), `TrackedRunDirectoryTest` (every command refuses a tracked `.gvidanto/`, staged or in another letter case, and an untracked one still works), `TwoCopiesTest`, `BranchStoreTest` (`status` and `pause` find the run from a fresh checkout; the branch, not the local copy, is read), `tests/test_cli.py` (`NOT_CONTINUED`, no extra argument), `tests/test_definitions.py` (the skill approves only `continue`, `submit` and `step`), `tests/test_render.py` (a finished run asks to disable the task). No scheduled task was created |
 | P4-AC5 | Done | `README.md` and `docs/GUIDE.md`, both in English (owner decision D-084, which amends the criterion); `tests/test_docs.py` checks every documented command, option, skill and agent against the launcher, `skills/` and `agents/` in both directions, the guide's sections and that no guide in another language is promised |
 | P4-AC6 | Done | `gvidanto/package.py`, the command `package`; `tests/test_packaging.py` (two builds byte for byte the same, only the plugin's files, fixed time and modes, uncommitted changes named and left out, the same package from Git and from disk, an incomplete plugin builds nothing) |
 | P4-AC7 | Done | `gvidanto/acceptance.py`, the command `acceptance`, the network guard in `gvidanto/proc.py`; `tests/test_acceptance.py` (each scenario reported, a recorded network attempt fails a scenario that claims success, a broken scenario does not stop the others, exit codes), `tests/test_proc.py` (`NetworkGuardTest`) |
 | P4-AC8 | Done | `docs/VERIFICATION.md`: live checks, simulations (R-ACC-1 to R-ACC-8 with the test names) and the scenarios not run with their exact steps, in three separate tables, with the environment; linked from `README.md` and from this file |
-| P4-AC9 | Done | The command `answer`; `tests/test_engine.py` (`OwnerAnswerTest`: `fix` grants one round and the same stop comes back, `stop-phase` ends the phase and leaves the pull request open, an answer whose save dies changes nothing and the next one is taken once, an unsettled dispute answered with `fix` goes back to the owner on a new dispute; `NextActionTest`: only such a stop takes an answer), `tests/test_loop.py` (the granted round adds one), `tests/test_guide.py` (each command is named only for a real message of the user), `tests/test_cli.py` (refusals and usage), `tests/test_state.py` (schema 5 and its upgrade) |
+| P4-AC9 | Done | The command `answer`; `tests/test_engine.py` (`OwnerAnswerTest`: `fix` grants one round and the same stop comes back, `stop-phase` ends the phase and leaves the pull request open, an answer whose save dies changes nothing and the next one is taken once, an unsettled dispute answered with `fix` goes back to the owner on a new dispute; a `fix` keeps what an expert of the unfinished dispute decided, and extends only the limit that stopped; `NextActionTest`: only such a stop takes an answer), `tests/test_loop.py` (the granted round adds one, to the limit it was granted for), `tests/test_guide.py` (each command is named only for a real message of the user), `tests/test_cli.py` (refusals and usage), `tests/test_state.py` (schema 5 and its upgrade) |
 
 ## Known gaps
 
@@ -243,16 +243,37 @@ listed separately in the [verification report](VERIFICATION.md).
   plugin, marked as orphaned for its own clean-up, and records the plugin in
   `declinedPlugins` of `.claude.json`. Neither is written by Gvidanto.
 - `disable-model-invocation: true` on `start`, `pause` and `resume` (D-082)
-  is a documented field that `claude plugin validate` does not check; its
-  effect in a session was not observed.
-- The fallback (D-083) cannot see a plugin loaded with `--plugin-dir` or
-  enabled by managed settings; it refuses only where user, project or local
-  settings enable the plugin, or where it runs from a plugin. Messages of the
-  module printed from the copy may still name `/gvidanto:` commands. That a
-  live or cloud session loads the copied skills and agents was not run.
+  is a documented field that `claude plugin validate` does not check. In a
+  live session Claude Code refused the model's Skill call of `start`; the
+  same for `pause` and `resume`, and that the model may invoke `continue`,
+  was not observed (the `init` event does not show it).
+- The fallback (D-083, D-087) cannot see a plugin loaded with `--plugin-dir`
+  or enabled by managed settings; it refuses only where user, project or local
+  settings enable the plugin, or where it runs from a plugin. The plugin
+  refuses `start`, `resume` and `continue` in a project that holds the
+  fallback. Messages of the
+  module printed from the copy may still name `/gvidanto:` commands. A live
+  local session listed the copied skills and agents; a cloud session was not
+  run.
+
+- R-WAIT-8, agreed wake-ups: `start` does not record which wake-ups the
+  owner agreed (triggers, interval, who disables them). The template and the
+  guide ask the owner to agree them and keep that note; the status of a
+  finished run asks to disable any scheduled task created from the template,
+  without knowing whether one exists.
+- A scheduled wake-up in the cloud starts in a fresh checkout and finds only a
+  run kept on a service branch; a run in the local store is continued only on
+  its own machine (template, guide). Local wake-ups depend on the machine
+  being awake; a missed one is not repeated.
+- A run directory that Git tracks is refused as a whole (D-086); Gvidanto
+  does not repair it. The owner removes it from Git.
+- The network guard of `acceptance` reads the address of a remote that a Git
+  command names; a command with `--all` or a group of remotes is left to
+  `GIT_ALLOW_PROTOCOL=file`, which refuses it without a record.
 
 ## Next step
 
-The independent review of P4 (parts A and B). The scenarios marked
+The next independent review of P4 (parts A and B and the answer to review
+round 1). The scenarios marked
 `NOT_RUN` in `docs/VERIFICATION.md` stay open until an environment for them
 exists; installation from GitHub can be checked after the merge.

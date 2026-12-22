@@ -590,12 +590,12 @@ def _loop_part(state: dict[str, Any], record: dict[str, Any]) -> list[str]:
             "",
         ]
     if loop["unsuccessful"]:
-        granted = loop.get("owner_rounds", 0)
         if loop["analyses"]:
-            left = max(limits["after_analysis"] + granted - loop["since_analysis"], 0)
+            allowed = limits["after_analysis"] + loops.owner_granted(loop, "after_analysis")
+            left = max(allowed - loop["since_analysis"], 0)
             after = "the run stops and the owner decides"
         else:
-            left = max(limits["fix_rounds"] + granted - loop["unsuccessful"], 0)
+            left = max(limits["fix_rounds"] + loops.owner_granted(loop, "fix_rounds") - loop["unsuccessful"], 0)
             after = "an independent expert analyses the failures"
         lines += [
             f"Unsuccessful fix rounds in this phase so far: {loop['unsuccessful']}. If {left} more fail, {after}.",

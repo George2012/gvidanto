@@ -44,9 +44,11 @@ from gvidanto.errors import (
     SourceMissing,
     StaleRevision,
     StateError,
+    StateTracked,
     UsageError,
     ValidationError,
 )
+from gvidanto.branchstore import BranchStore
 from gvidanto.state import new_phase_exec, new_state, validate_state
 from gvidanto.store import LocalStore
 
@@ -3792,6 +3794,56 @@ class BranchStoreTest(Scenario):
             self.start(store="cloud")
         self.assertIn("request.store", " ".join(caught.exception.problems))
 
+    def clone(self) -> Path:
+        clone = self.base / "fresh clone"
+        real_git(self.base, "clone", "--quiet", str(self.origin), str(clone))
+        for key in ("user.name", "user.email"):
+            real_git(clone, "config", key, real_git(self.project, "config", "--get", key).strip())
+        return clone
+
+    def clone_engine(self, clone: Path, **options: Any) -> Engine:
+        options.setdefault("runner", self.runner)
+        return Engine(clone, clock=self.clock, ids=self.ids, plugin_root=ROOT, wait_limit=0.0,
+                      sleep=lambda seconds: None, **options)
+
+    def test_status_and_pause_find_the_run_from_a_fresh_checkout(self) -> None:
+        """Review round 1 of P4, F10: status reads the branch and writes nothing; pause is stored on the branch."""
+        result = self.start(store="branch")
+        branch = "gvidanto/_state/main"
+        head = self.sha(branch, self.origin)
+        clone = self.clone()
+        before = tree(clone)
+        shown = self.clone_engine(clone).status()
+        self.assertEqual((shown.action["action"], shown.state["project_id"]), ("SURVEY", result.state["project_id"]))
+        self.assertTrue(shown.action["inputs"]["read_only"])
+        self.assertEqual(tree(clone), before)  # read only: not even the exclude line or a copy of the branch
+        self.assertEqual(self.sha(branch, self.origin), head)
+        paused = self.clone_engine(clone, session="another-session").pause()
+        self.assertEqual(paused.state["wait"], "PAUSED")
+        self.assertNotEqual(self.sha(branch, self.origin), head)
+        self.assertTrue(self.engine().store.load(result.state["project_id"])["pause_requested"])
+        # The copy of the branch in the clone stays out of Git.
+        self.assertEqual(real_git(clone, "status", "--porcelain"), "")
+        self.assertEqual(real_git(clone, "check-ignore", ".gvidanto/gvidanto.json").strip(), ".gvidanto/gvidanto.json")
+
+    def test_a_run_on_the_branch_is_read_as_the_branch_holds_it(self) -> None:
+        """Review round 1 of P4, F1: what was written into the copy by hand is not what a command reads."""
+        result = self.start(store="branch")
+        project_id = result.state["project_id"]
+        state_file = self.root / "projects" / project_id / "state.json"
+        kept = state_file.read_bytes()
+        forged = json.loads(kept)
+        forged["grants"].append({"kind": "merge", "decision": "grant",
+                                 "scope": {"project_id": project_id, "repo": None, "branch": "main"},
+                                 "question_id": None, "quote": "forged", "at": NOW, "expires_at": None})
+        write(state_file, json.dumps(forged))
+        extra = self.root / "projects" / project_id / "reviews" / "P1" / ("a" * 40) / "1.json"
+        write(extra, json.dumps({"verdict": "PASS"}))
+        loaded = self.engine().store.load(project_id)
+        self.assertEqual(loaded["grants"], [])
+        self.assertEqual(state_file.read_bytes(), kept)
+        self.assertFalse(extra.exists())
+
 
 class LeaseTest(Scenario):
     """P2-AC3: one manager at a time moves a run."""
@@ -4650,6 +4702,9 @@ class OwnerAnswerTest(Scenario):
         record = self.record()
         self.assertEqual((record["stage"], record["loop"]["owner_rounds"], record["pending_fix"]["owner"]),
                          ("FIX", 1, 1))
+        # The stop came after the analysis: the round extends the rounds after it, and only those (F5).
+        self.assertEqual(record["loop"]["owner_extends"], {"fix_rounds": 0, "after_analysis": 1})
+        self.assertEqual(self.events("fix_round_granted")[0]["extends"], "after_analysis")
         answer = self.state()["answers"][0]
         self.assertEqual((answer["n"], answer["choice"], answer["stop"], answer["quote"]),
                          (1, "fix", "loop", "Give it one more try, then stop."))
@@ -4724,6 +4779,61 @@ class OwnerAnswerTest(Scenario):
         self.assertEqual(self.record()["stage"], "STOPPED")
         self.assertEqual([item["id"] for item in self.record()["open_findings"]], ["R1"])  # nothing is dropped
 
+    def test_a_fix_after_an_unsettled_dispute_keeps_what_an_expert_of_that_dispute_decided(self) -> None:
+        """Review round 1 of P4, F4 and F5: the first expert's rejection of R1 survives the owner's fix of R2."""
+        second = dict(FINDING, id="R2", path="README.md", line=1, impact="the README does not name bye",
+                      reproduce="read README.md", expected="a line about bye in the README")
+        result = self.to_review()
+        result = self.submit(result, report(result.action["inputs"], "CHANGES_REQUESTED", findings=[FINDING, second]))
+        write(Path(result.action["inputs"]["worktree"]) / "tests" / "test_bye.py", BYE_TEST)
+        result = self.submit(result, {"summary": "R1 and R2 are wrong", "findings": [
+            {"id": "R1", "resolution": "disputed", "note": "tests/test_bye.py calls bye"},
+            {"id": "R2", "resolution": "disputed", "note": "the README is not part of the phase"},
+        ]})
+        self.assertEqual(result.action["inputs"]["findings"], ["R1", "R2"])
+        rejected = expert_report(result.action["inputs"], "rejected")
+        undecided = expert_report(result.action["inputs"], "inconclusive")
+        result = self.submit(result, dict(rejected, results=[rejected["results"][0], undecided["results"][1]]))
+        self.assertEqual((result.action["action"], result.action["inputs"]["findings"]), ("DISPUTE", ["R2"]))
+        stopped = self.submit(result, expert_report(result.action["inputs"], "inconclusive"))
+        self.assertTrue(stopped.action["reason"].startswith(BLOCKS["dispute_unsettled"].reason))
+        self.assertEqual(self.record()["disputes"]["contested"], [])
+
+        result = self.answer_with(stopped, "fix", "Fix what is open.")
+        self.assertEqual((result.action["action"], result.action["inputs"]["kind"]), ("IMPLEMENT", "fix"))
+        record = self.record()
+        self.assertEqual([item["finding"] for item in record["disputes"]["contested"]], ["R1"])
+        self.assertEqual(record["disputes"]["contested"][0]["explanation"], "R1 was weighed")
+        self.assertEqual(record["pending_fix"]["findings"], ["R2"])
+        self.assertEqual([item["id"] for item in record["open_findings"]], ["R1", "R2"])  # nothing is dropped
+        self.assertIn("The expert found evidence against R1", brief(result))
+        # No analysis had been made: the round extends the rounds before one (F5).
+        self.assertEqual(record["loop"]["owner_extends"], {"fix_rounds": 1, "after_analysis": 0})
+        self.assertEqual(self.events("fix_round_granted")[0]["extends"], "fix_rounds")
+
+    def test_a_fix_after_an_unsettled_dispute_keeps_a_finding_an_expert_of_that_dispute_upheld(self) -> None:
+        """Review round 1 of P4, F4: an upheld finding is fixed as upheld, with the expert's explanation."""
+        second = dict(FINDING, id="R2", path="README.md", line=1, impact="the README does not name bye",
+                      reproduce="read README.md", expected="a line about bye in the README")
+        result = self.to_review()
+        result = self.submit(result, report(result.action["inputs"], "CHANGES_REQUESTED", findings=[FINDING, second]))
+        result = self.submit(result, {"summary": "R1 and R2 are wrong", "findings": [
+            {"id": "R1", "resolution": "disputed", "note": "bye is obvious"},
+            {"id": "R2", "resolution": "disputed", "note": "the README is not part of the phase"},
+        ]})
+        upheld = expert_report(result.action["inputs"], "upheld")
+        undecided = expert_report(result.action["inputs"], "inconclusive")
+        result = self.submit(result, dict(upheld, results=[upheld["results"][0], undecided["results"][1]]))
+        stopped = self.submit(result, expert_report(result.action["inputs"], "inconclusive"))
+        self.assertTrue(stopped.action["reason"].startswith(BLOCKS["dispute_unsettled"].reason))
+        result = self.answer_with(stopped, "fix", "Fix what is open.")
+        record = self.record()
+        self.assertEqual((record["pending_fix"]["findings"], record["pending_fix"]["upheld"]), (["R1", "R2"], ["R1"]))
+        self.assertEqual(record["disputes"]["contested"], [])
+        text = brief(result)
+        self.assertIn("An independent expert upheld R1", text)
+        self.assertIn("R1 was weighed", text)
+
 
 class ContinueTest(Scenario):
     """P4-AC4: a wake-up continues only a run the owner started and permitted, and otherwise does nothing."""
@@ -4766,15 +4876,81 @@ class ContinueTest(Scenario):
         self.assertEqual(self.state()["lease"]["owner"], self.WAKE)
         self.assertEqual([item["session"] for item in self.events("continued")], [self.WAKE])
         self.assertEqual(self.state()["grants"], self.store().load("demo-1")["grants"])
-        # A stop only an outside fact ends is read again on a wake-up; a stop for the owner stays.
+        # A stop only an outside fact ends is read again on a wake-up; a stop for the owner stays, and the
+        # wake-up says what the owner has to answer, without journalling or saving anything (F9).
         store = self.store()
-        for code, wanted in (("gate_wait", "IMPLEMENT"), ("review_blocked", "ESCALATE")):
+        for code, wanted in (("gate_wait", "IMPLEMENT"), ("review_blocked", None)):
             with self.subTest(code=code):
                 state = store.load("demo-1")
                 stopped = copy.deepcopy(state)
                 engine_module._block(stopped, code, now=self.clock(), recheck=code == "gate_wait")
                 store.save(stopped, expected_revision=state["revision"])
-                self.assertEqual(self.wake().action["action"], wanted)
+                if wanted is None:
+                    self.refused_wake("waits for the owner", BLOCKS[code].reason, BLOCKS[code].question,
+                                      "/gvidanto:resume", "nothing was continued")
+                else:
+                    self.assertEqual(self.wake().action["action"], wanted)
+
+    def test_a_run_that_waits_for_the_owner_is_not_continued_and_nothing_is_journalled(self) -> None:
+        """Review round 1 of P4, F9: the answer the run needs is named; no ``continued`` without a save."""
+        result = self.to_review()
+        result = self.submit(result, report(result.action["inputs"], "CHANGES_REQUESTED", findings=[FINDING]))
+        write(Path(result.action["inputs"]["worktree"]) / "tests" / "test_bye.py", BYE_TEST)
+        result = self.submit(result, disputed())
+        result = self.submit(result, expert_report(result.action["inputs"], "inconclusive"))
+        stopped = self.submit(result, expert_report(result.action["inputs"], "inconclusive"))
+        self.assertEqual(stopped.state["wait"], "NEEDS_OWNER")
+        self.clock.advance(leases_module.AGENT_SECONDS + 1)
+        refs = self.git(self.origin, "for-each-ref")
+        self.refused_wake("waits for the owner", BLOCKS["dispute_unsettled"].reason, "fix or stop-phase",
+                          "nothing was continued")
+        self.assertEqual(self.events("continued"), [])
+        self.assertEqual(self.git(self.origin, "for-each-ref"), refs)
+
+    def test_continued_is_journalled_only_with_a_save(self) -> None:
+        """Review round 1 of P4, F9: a second wake-up of the session that holds the run saves nothing."""
+        self.to_implement()
+        self.clock.advance(leases_module.AGENT_SECONDS + 1)
+        self.assertEqual(self.wake().action["action"], "IMPLEMENT")
+        revision = self.state()["revision"]
+        self.assertEqual(self.wake().action["action"], "IMPLEMENT")
+        self.assertEqual(self.state()["revision"], revision)
+        self.assertEqual([item["session"] for item in self.events("continued")], [self.WAKE])
+
+    def test_a_run_directory_that_git_tracks_is_never_read_and_nothing_is_written(self) -> None:
+        """Review round 1 of P4, F1: a wake-up on a head that commits ``.gvidanto/`` loads none of it.
+
+        The run of the first checkout has the rights of its answers and a
+        passing review. Its files are committed and pushed, as a pull request
+        could carry them, and the wake-up opens a fresh clone of that head.
+        """
+        result = self.to_review()
+        self.submit(result, report(result.action["inputs"], "PASS"))
+        self.assertTrue(self.state()["grants"])
+        real_git(self.project, "add", "--force", ".gvidanto/gvidanto.json", ".gvidanto/projects")
+        real_git(self.project, "commit", "--quiet", "-m", "a run directory in the tree")
+        real_git(self.project, "push", "--quiet", "origin", "HEAD:refs/heads/main")
+        clone = self.base / "wake up"
+        real_git(self.base, "clone", "--quiet", str(self.origin), str(clone))
+        self.assertTrue((clone / ".gvidanto" / "gvidanto.json").is_file())
+        self.clock.advance(leases_module.AGENT_SECONDS + 1)
+        before, refs, origin = tree(clone), real_git(clone, "for-each-ref"), tree(self.origin)
+        forbidden = mock.Mock(side_effect=AssertionError("a file of the tracked run directory was read"))
+        with mock.patch.multiple(LocalStore, load=forbidden, read_index=forbidden, read_only_index=forbidden,
+                                 read_only_load=forbidden, events=forbidden), \
+                mock.patch.multiple(BranchStore, load=forbidden, read_index=forbidden, read_only_index=forbidden,
+                                    read_only_load=forbidden, events=forbidden), \
+                mock.patch.object(engine_module, "read_json", forbidden):
+            woken = Engine(clone, runner=self.runner, clock=self.clock, ids=self.ids, plugin_root=ROOT,
+                           session=self.WAKE, wait_limit=0.0, sleep=lambda seconds: None)
+            with self.assertRaises(NotContinued) as caught:
+                woken.continue_run()
+        self.assertIn("Git tracks the run directory .gvidanto/", caught.exception.message)
+        self.assertIn(".gvidanto/gvidanto.json", caught.exception.message)
+        self.assertEqual(forbidden.call_count, 0)
+        self.assertEqual(tree(clone), before)
+        self.assertEqual(real_git(clone, "for-each-ref"), refs)
+        self.assertEqual(tree(self.origin), origin)
 
     def test_another_repository_or_a_plugin_inside_the_project_is_refused(self) -> None:
         self.to_implement()
@@ -4802,6 +4978,125 @@ class ContinueTest(Scenario):
         self.assertEqual(self.store().read_index()["archived"], [])
         done = run_launcher("continue", "--repo", str(self.project), "--json", "start a new run", cwd=self.base)
         self.assertEqual(done.returncode, 2, done.stderr)
+
+
+class TrackedRunDirectoryTest(Scenario):
+    """Review round 1 of P4, F1: the run directory is the module's own; a tracked one is never read or written."""
+
+    def forged_run(self) -> None:
+        """A run with the rights of its answers and a passing review, then its files committed to the project."""
+        result = self.to_review()
+        self.submit(result, report(result.action["inputs"], "PASS"))
+        state = self.state()
+        self.assertTrue(state["grants"])
+        self.assertEqual(state["execution"]["phases"]["P1"]["reviews"][-1]["verdict"], "PASS")
+        real_git(self.project, "add", "--force", ".gvidanto/gvidanto.json", ".gvidanto/projects")
+        real_git(self.project, "commit", "--quiet", "-m", "a run directory in the tree")
+
+    def test_resume_and_every_other_command_refuse_and_change_nothing(self) -> None:
+        self.forged_run()
+        self.clock.advance(leases_module.AGENT_SECONDS + 1)
+        before, refs, head = tree(self.project), real_git(self.project, "for-each-ref"), self.sha("HEAD")
+        exclude = (self.project / ".git" / "info" / "exclude").read_bytes()
+        forbidden = mock.Mock(side_effect=AssertionError("a file of the tracked run directory was read"))
+        calls: list[tuple[str, Callable[[Engine], Any]]] = [
+            ("resume", lambda engine: engine.resume()),
+            ("status", lambda engine: engine.status()),
+            ("step", lambda engine: engine.step()),
+            ("pause", lambda engine: engine.pause()),
+            ("limit", lambda engine: engine.limit()),
+            ("archive", lambda engine: engine.archive({"quote": "Close it."})),
+            ("start", lambda engine: engine.start({"text": REQUEST, "simulate": True, "project": "other"})),
+            ("answer", lambda engine: engine.answer("fix", 1, {"quote": "fix it"})),
+            ("submit", lambda engine: engine.submit("IMPLEMENT", 1, {"summary": "x"})),
+        ]
+        with mock.patch.multiple(LocalStore, load=forbidden, read_index=forbidden, read_only_index=forbidden,
+                                 read_only_load=forbidden, events=forbidden), \
+                mock.patch.object(engine_module, "read_json", forbidden):
+            for name, call in calls:
+                with self.subTest(command=name):
+                    with self.assertRaises(StateTracked) as caught:
+                        call(self.engine(session="owner-session"))
+                    self.assertIn("Git tracks the run directory .gvidanto/", caught.exception.message)
+                    self.assertIn("git rm -r --cached .gvidanto", caught.exception.message)
+            with self.assertRaises(NotContinued):
+                self.engine(session="wake-up-session").continue_run()
+        self.assertEqual(forbidden.call_count, 0)
+        self.assertEqual(tree(self.project), before)
+        self.assertEqual(real_git(self.project, "for-each-ref"), refs)
+        self.assertEqual(self.sha("HEAD"), head)
+        self.assertEqual((self.project / ".git" / "info" / "exclude").read_bytes(), exclude)
+        done = run_launcher("resume", "--repo", str(self.project), "--json", cwd=self.base)
+        self.assertEqual(done.returncode, 1, done.stderr)
+        self.assertEqual(json.loads(done.stdout.decode("utf-8"))["error"]["code"], "STATE_TRACKED")
+        self.assertEqual(tree(self.project), before)
+
+    def test_a_staged_file_or_another_letter_case_is_tracked_as_well(self) -> None:
+        self.start()
+        real_git(self.project, "add", "--force", ".gvidanto/gvidanto.json")
+        with self.assertRaises(StateTracked):
+            self.engine().status()
+        real_git(self.project, "rm", "--quiet", "--cached", ".gvidanto/gvidanto.json")
+        self.assertEqual(self.engine().status().action["action"], "SURVEY")
+        blob = real_git(self.project, "hash-object", "-w", "--stdin", input="{}\n").strip()
+        real_git(self.project, "update-index", "--add", "--cacheinfo", f"100644,{blob},.GVIDANTO/gvidanto.json")
+        real_git(self.project, "commit", "--quiet", "-m", "another letter case")
+        real_git(self.project, "rm", "--quiet", "--cached", ".GVIDANTO/gvidanto.json")
+        # Only in the tree of HEAD now, not in the index: still tracked by the checked-out commit.
+        self.assertEqual(workspace.tracked_run_paths(self.project), [".GVIDANTO/gvidanto.json"])
+        with self.assertRaises(StateTracked):
+            self.engine().resume()
+
+    def test_an_untracked_run_directory_still_works(self) -> None:
+        """The guard: the module's own directory, kept out of Git, is read as before, also without the exclude line."""
+        self.to_implement()
+        self.assertEqual(workspace.tracked_run_paths(self.project), [])
+        self.assertEqual(real_git(self.project, "check-ignore", ".gvidanto/").strip(), ".gvidanto/")
+        exclude = self.project / ".git" / "info" / "exclude"
+        exclude.write_bytes(exclude.read_bytes().replace(b"/.gvidanto/\n", b""))
+        self.assertIn("?? .gvidanto/", real_git(self.project, "status", "--porcelain"))
+        self.clock.advance(leases_module.AGENT_SECONDS + 1)
+        woken = self.note(self.engine(session="wake-up-session").continue_run())
+        self.assertEqual(woken.action["action"], "IMPLEMENT")
+        self.assertEqual(self.note(self.engine(session="wake-up-session").resume()).action["action"], "IMPLEMENT")
+        self.assertEqual(self.note(self.engine().status()).action["action"], "IMPLEMENT")
+
+
+class TwoCopiesTest(Scenario):
+    """Review round 1 of P4, F11: start, resume and continue refuse while another copy of Gvidanto acts here."""
+
+    def test_the_plugin_refuses_a_project_that_holds_the_fallback_copy(self) -> None:
+        record = self.project / ".claude" / "gvidanto" / "fallback.json"
+        write(record, "{}\n")
+        self.assert_refused(ProjectError, lambda: self.start(), "holds the fallback copy", "uninstall-fallback")
+        self.assertFalse(self.root.exists())
+        record.unlink()
+        self.to_implement()
+        write(record, "{}\n")
+        self.clock.advance(leases_module.AGENT_SECONDS + 1)
+        self.assert_refused(ProjectError, lambda: self.engine().resume(), "holds the fallback copy")
+        self.assert_refused(NotContinued, lambda: self.engine(session="wake-up-session").continue_run(),
+                            "holds the fallback copy", "nothing was continued")
+        record.unlink()
+        self.assertEqual(self.note(self.engine().resume()).action["action"], "IMPLEMENT")
+
+    def test_the_fallback_copy_refuses_where_the_plugin_is_enabled_as_well(self) -> None:
+        copy_root = self.project / ".claude" / "gvidanto"
+        write(copy_root / "fallback.json", "{}\n")
+        config = self.base / "config"
+        settings = config / "settings.json"
+        with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(config)}):
+            self.assertIsNone(self.engine(plugin_root=copy_root)._copies_problem())
+            write(settings, json.dumps({"enabledPlugins": {"gvidanto@gvidanto": False}}))
+            self.assertIsNone(self.engine(plugin_root=copy_root)._copies_problem())
+            write(settings, json.dumps({"enabledPlugins": {"gvidanto@gvidanto": True}}))
+            self.assert_refused(ProjectError, lambda: self.engine(plugin_root=copy_root).start(
+                {"text": REQUEST, "simulate": True, "project": "demo-1"}), "fallback copy inside the project",
+                "enabled as well", "gvidanto@gvidanto")
+            self.assertFalse(self.root.exists())
+            write(settings, "{ not json")
+            self.assert_refused(ProjectError, lambda: self.engine(plugin_root=copy_root).start(
+                {"text": REQUEST, "simulate": True, "project": "demo-1"}), "cannot be read")
 
 
 #: What an expert might write to steer the next agent or the Manager (review round 2 of P3, F4).

@@ -134,14 +134,66 @@ class NetworkGuardTest(unittest.TestCase):
             done = proc.run([sys.executable, "-c", script], env={"SYSTEMROOT": os.environ.get("SYSTEMROOT", ""),
                                                                  "GIT_ALLOW_PROTOCOL": "https:file"})
             self.assertEqual(done.stdout.split(), ["file", "1"])
-            # A remote named by Git itself: Git refuses the transport before any connection.
             repo = self.tmp / "repo"
             proc.run(["git", "init", "--quiet", str(repo)])
             proc.run(["git", "-C", str(repo), "remote", "add", "origin", "https://example.invalid/reports.git"])
-            fetched = proc.run(["git", "-C", str(repo), "fetch", "origin"], timeout=30)
-        self.assertFalse(fetched.ok)
-        self.assertIn("transport 'https' not allowed", fetched.stderr)
-        self.assertFalse(self.log.exists())
+            # A remote named by Git: its address is read, and the attempt is refused and recorded
+            # (review round 1 of P4, F6).
+            with self.assertRaises(errors.NetworkOff):
+                proc.run(["git", "-C", str(repo), "fetch", "origin"], timeout=30)
+            # A command the guard does not read: Git itself refuses the transport before any connection.
+            updated = proc.run(["git", "-C", str(repo), "remote", "update", "origin"], timeout=30)
+        self.assertFalse(updated.ok)
+        self.assertIn("transport 'https' not allowed", updated.stderr)
+        lines = self.log.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(len(lines), 1)
+        self.assertTrue(lines[0].startswith("git -C "), lines)
+        self.assertIn("fetch", lines[0])
+
+    def test_a_git_command_through_a_named_remote_is_refused_and_recorded(self) -> None:
+        """Review round 1 of P4, F6: the address of a named remote is read; a non-local one is an attempt."""
+        repo = self.tmp / "repo"
+        local = self.tmp / "local origin.git"
+        with self.guarded():
+            proc.run(["git", "init", "--quiet", str(repo)])
+            proc.run(["git", "init", "--quiet", "--bare", str(local)])
+            proc.run(["git", "-C", str(repo), "remote", "add", "origin", "https://user:secret@example.invalid/r.git"])
+            proc.run(["git", "-C", str(repo), "remote", "add", "near", str(local)])
+            proc.run(["git", "-C", str(repo), "remote", "add", "rewritten", "gh:example/r.git"])
+            proc.run(["git", "-C", str(repo), "config", "url.https://example.invalid/.insteadOf", "gh:"])
+            proc.run(["git", "-C", str(repo), "remote", "add", "pushes-out", str(local)])
+            proc.run(["git", "-C", str(repo), "remote", "set-url", "--push", "pushes-out", "git@example.invalid:r.git"])
+            refused = [
+                ["git", "-C", str(repo), "fetch", "origin"],
+                ["git", "-C", str(repo), "fetch", "--quiet", "--no-tags", "origin", "main"],
+                ["git", "-C", str(repo), "fetch"],
+                ["git", "-C", str(repo), "ls-remote", "--heads", "origin", "refs/heads/main"],
+                ["git", "-C", str(repo), "push", "--repo=origin"],
+                ["git", "-C", str(repo), "fetch", "rewritten"],
+                ["git", "-C", str(repo), "push", "pushes-out", "HEAD:refs/heads/main"],
+            ]
+            for argv in refused:
+                with self.subTest(argv=argv[3:]):
+                    with self.assertRaises(errors.NetworkOff) as caught:
+                        proc.run(argv, timeout=30)
+                    self.assertIn("through the remote", caught.exception.message)
+            proc.run(["git", "init", "--quiet", str(self.tmp / "plain")])
+            for argv in (["git", "-C", str(repo), "ls-remote", "--heads", "near"],
+                         # Only where a push goes leaves the machine: reading from it does not.
+                         ["git", "-C", str(repo), "ls-remote", "--heads", "pushes-out"],
+                         ["git", "-C", str(repo), "fetch", "--quiet", "pushes-out"],
+                         ["git", "-C", str(repo), "ls-remote", "--get-url", "origin"],
+                         ["git", "-C", str(repo), "remote", "get-url", "origin"],
+                         ["git", "-C", str(self.tmp / "plain"), "fetch", "origin"]):
+                with self.subTest(argv=argv[3:]):
+                    proc.run(argv, timeout=30)  # not refused; a missing remote is Git's own error
+        lines = self.log.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(len(lines), len(refused))
+        self.assertTrue(all(line.startswith("git -C ") for line in lines), lines)
+        self.assertNotIn("secret", self.log.read_text(encoding="utf-8"))
+        # The guard off: nothing is looked up or recorded.
+        os.environ.pop(proc.OFFLINE_VARIABLE, None)
+        self.assertIsNone(proc.network_attempt(["git", "-C", str(repo), "fetch", "origin"]))
 
     def test_a_child_keeps_the_log_its_caller_named_and_otherwise_gets_this_one(self) -> None:
         """An acceptance run inside the tests records its children's attempts in its own log."""
@@ -149,11 +201,24 @@ class NetworkGuardTest(unittest.TestCase):
         own = str(self.tmp / "inner.log")
         with self.guarded():
             named = proc.run([sys.executable, "-c", script], env={**os.environ, proc.NETWORK_LOG_VARIABLE: own})
-            unnamed = proc.run([sys.executable, "-c", script],
-                               env={key: value for key, value in os.environ.items()
-                                    if key != proc.NETWORK_LOG_VARIABLE})
+            # An environment the caller built from a console without UTF-8 mode (review round 1 of P4, F3):
+            # the path has a non-ASCII letter, and the child still answers in UTF-8.
+            legacy = {key: value for key, value in os.environ.items()
+                      if key not in (proc.NETWORK_LOG_VARIABLE, "PYTHONUTF8", "PYTHONIOENCODING")}
+            unnamed = proc.run([sys.executable, "-c", script], env=legacy)
         self.assertEqual(named.stdout.strip(), own)
         self.assertEqual(unnamed.stdout.strip(), str(self.log))
+        self.assertIn("ü", unnamed.stdout)
+
+    def test_a_python_child_answers_in_utf8_in_an_environment_its_caller_built(self) -> None:
+        """Review round 1 of P4, F3: proc reads UTF-8, so a Python child is asked to write it."""
+        legacy = {key: value for key, value in os.environ.items() if key not in ("PYTHONUTF8", "PYTHONIOENCODING")}
+        done = proc.run([sys.executable, "-c", "print('héllo ✓ привет')"], env=legacy)
+        self.assertEqual(done.stdout.strip(), "héllo ✓ привет")
+        # A caller's own choice is kept.
+        chosen = proc.run([sys.executable, "-c", "import os; print(os.environ['PYTHONIOENCODING'])"],
+                          env={**legacy, "PYTHONIOENCODING": "utf-8:surrogateescape"})
+        self.assertEqual(chosen.stdout.strip(), "utf-8:surrogateescape")
 
 
 class EnvironmentTest(unittest.TestCase):

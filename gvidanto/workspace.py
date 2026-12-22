@@ -622,6 +622,31 @@ def _write_bytes_atomic(path: Path, data: bytes) -> None:
     replace_file(temporary, path)
 
 
+#: The run directory as a pathspec in any letter case: on a file system that
+#: ignores case, a tracked ``.GVIDANTO/`` is checked out into ``.gvidanto/``.
+TRACKED_PATHSPEC = ":(icase)" + RUN_DIRECTORY
+
+
+def tracked_run_paths(project: os.PathLike[str] | str, *, runner: proc.Runner = proc.run) -> list[str]:
+    """Paths of the run directory that Git tracks in ``project``: in the index or in the tree of ``HEAD``.
+
+    The run directory is the module's own and is never committed. When the
+    checked-out tree brings files there (for example the head of a pull
+    request that a wake-up opened), their content is the author's, not a
+    record of the module, so no command may read it (review round 1 of P4,
+    F1). An empty list where Git cannot answer (no repository, no Git): the
+    commands that need a repository refuse on their own.
+    """
+    git = _reader(project, runner)
+    done = git.read_raw(["ls-files", "-z", "--cached", "--with-tree=HEAD", "--", TRACKED_PATHSPEC])
+    if not done.ok:
+        # No commit yet: there is no tree of HEAD, only the index.
+        done = git.read_raw(["ls-files", "-z", "--cached", "--", TRACKED_PATHSPEC])
+    if not done.ok:
+        return []
+    return sorted({path for path in done.stdout.split("\0") if path})
+
+
 def ensure_excluded(project: os.PathLike[str] | str, *, runner: proc.Runner = proc.run) -> bool:
     """Keep ``.gvidanto/`` out of ``git status``; ``True`` when a line was added.
 

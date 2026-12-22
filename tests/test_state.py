@@ -128,7 +128,8 @@ def phase_record(stage: str = "READY") -> dict:
         "merge": None,
         "post_merge": None,
         "loop": {"unsuccessful": 0, "since_analysis": 0, "failures": [], "streaks": {}, "methods": [],
-                 "analysis": None, "analyses": [], "owner_rounds": 0},
+                 "analysis": None, "analyses": [], "owner_rounds": 0,
+                 "owner_extends": {"fix_rounds": 0, "after_analysis": 0}},
         "disputes": {"pending": None, "results": [], "contested": [], "count": 0},
     }
 
@@ -1104,6 +1105,7 @@ def before_schema_5(value: dict) -> dict:
     for item in phases.values():
         if isinstance(item.get("loop"), dict):
             item["loop"].pop("owner_rounds", None)
+            item["loop"].pop("owner_extends", None)
     return value
 
 
@@ -1369,6 +1371,7 @@ class OperationsAndLeaseTest(unittest.TestCase):
         del old["answers"]
         for item in old["execution"]["phases"].values():
             del item["loop"]["owner_rounds"]
+            del item["loop"]["owner_extends"]
         before = copy.deepcopy(old)
         new = state.upgrade(old)
         self.assertEqual(old, before)
@@ -1380,6 +1383,9 @@ class OperationsAndLeaseTest(unittest.TestCase):
         self.assertIs(state.upgrade(odd), odd)
         odd = copy.deepcopy(before)
         odd["execution"]["phases"]["P2"]["loop"]["owner_rounds"] = 0
+        self.assertIs(state.upgrade(odd), odd)
+        odd = copy.deepcopy(before)
+        odd["execution"]["phases"]["P2"]["loop"]["owner_extends"] = {"fix_rounds": 0, "after_analysis": 0}
         self.assertIs(state.upgrade(odd), odd)
 
     def test_answers_of_the_owner_are_checked(self):
@@ -1417,6 +1423,20 @@ class OperationsAndLeaseTest(unittest.TestCase):
         wrong["execution"]["phases"]["P1"]["loop"]["owner_rounds"] = -1
         with self.assertRaises(ValidationError):
             state.validate_state(wrong)
+        # Review round 1 of P4, F5: which limit each granted round extends, and they add up to the rounds.
+        granted = copy.deepcopy(value)
+        granted["execution"]["phases"]["P1"]["loop"].update(
+            owner_rounds=2, owner_extends={"fix_rounds": 1, "after_analysis": 1})
+        state.validate_state(granted)
+        for extends in ({"fix_rounds": 1, "after_analysis": 0}, {"fix_rounds": 2}, {"fix_rounds": 2, "after_analysis": -0.5},
+                        {"fix_rounds": 1, "after_analysis": 1, "merge": 0}, [1, 1], None):
+            with self.subTest(extends=extends):
+                wrong = copy.deepcopy(granted)
+                wrong["execution"]["phases"]["P1"]["loop"]["owner_extends"] = extends
+                with self.assertRaises(ValidationError) as caught:
+                    state.validate_state(wrong)
+                self.assertTrue(any("owner_extends" in problem for problem in caught.exception.problems),
+                                caught.exception.problems)
 
     def test_loop_records_issued_actions_and_limits_are_checked(self):
         """P3 part B: the records of loop protection, disputes and wait states are validated."""

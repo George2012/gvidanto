@@ -216,6 +216,8 @@ class ReadOnlyArgumentsTest(unittest.TestCase):
             ["config", "--get", "user.name"],
             ["worktree", "list", "--porcelain"],
             ["branch", "--show-current"],
+            # Review round 1 of P4, F1: whether the run directory is tracked, in the index or in HEAD.
+            ["ls-files", "-z", "--cached", "--with-tree=HEAD", "--", ":(icase).gvidanto"],
         ):
             with self.subTest(args=args):
                 self.assertIsNone(check_read_only(args))

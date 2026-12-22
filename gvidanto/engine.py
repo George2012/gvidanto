@@ -55,6 +55,7 @@ from gvidanto.errors import (
     SourceMissing,
     StaleRevision,
     StateError,
+    StateTracked,
     StoreConflict,
     UsageError,
     ValidationError,
@@ -525,6 +526,32 @@ def answerable(state: dict[str, Any]) -> tuple[str, str] | None:
             stages = ("FIX",) if code == "loop" else ("FIX", "DISPUTE")
             return (code, str(current)) if record["stage"] in stages else None
     return None
+
+
+def _owner_need(state: dict[str, Any]) -> tuple[str, str] | None:
+    """What a run waits for from its owner, as (what stopped it, what it needs), or ``None``.
+
+    Only texts of the module are used, never an observation that may quote
+    an agent. A stop that only an outside fact ends, and that a wake-up reads
+    again, is not one (F9).
+    """
+    wait = state["wait"]
+    if is_stop(wait) and block_for(wait["observation"]).wake == "none" and state["counters"].get("recheck"):
+        return None
+    pending = next_action(state)
+    if actions.spec_for(pending.name).actor != actions.ACTOR_OWNER:
+        return None
+    found = answerable(state)
+    if found is not None:
+        return (
+            BLOCKS[found[0]].reason,
+            "the owner's answer, fix or stop-phase, given in a session (/gvidanto:resume shows the stop and the "
+            "command of each answer)",
+        )
+    if pending.name == "ASK_OWNER":
+        return "open questions", "the owner's answers to the open questions, given in a session (/gvidanto:resume)"
+    block = block_for(wait["observation"]) if wait is not None else _GENERIC_BLOCK
+    return block.reason, f"the owner's decision ({block.question}), then /gvidanto:resume"
 
 
 def next_action(state: dict[str, Any], *, ignore_pause: bool = False) -> Pending:
@@ -1005,6 +1032,33 @@ def settle(state: dict[str, Any], now: str) -> None:
         state["wait"] = None
 
 
+class _RefusedStore:
+    """Stands in for the store of a checkout whose run directory Git tracks: every use is refused.
+
+    The files there came with a commit (for example the head of a pull
+    request a wake-up opened), so they are the author's and not a record of
+    the module: none of them is read, and nothing is written next to them
+    (review round 1 of P4, F1).
+    """
+
+    def __init__(self, error: StateTracked) -> None:
+        self._error = error
+
+    def __getattr__(self, name: str) -> Any:
+        raise StateTracked(self._error.message, detail=self._error.detail)
+
+
+def _tracked_error(found: list[str]) -> StateTracked:
+    shown = ", ".join(found[:3]) + (f" and {len(found) - 3} more" if len(found) > 3 else "")
+    return StateTracked(
+        f"Git tracks the run directory {workspace.RUN_DIRECTORY}/ of this checkout ({shown}): its files come from "
+        "a commit, not from Gvidanto, so none of them was read and nothing was changed. Remove the directory from "
+        f"Git (git rm -r --cached {workspace.RUN_DIRECTORY}) and keep it untracked; a run kept on a service branch "
+        "is read from that branch",
+        detail={"tracked": found[:20]},
+    )
+
+
 class Engine:
     """One project directory and the run stored in it."""
 
@@ -1028,7 +1082,15 @@ class Engine:
         self.project = Path(os.path.abspath(str(project)))
         self.root = self.project / workspace.RUN_DIRECTORY
         self.runner = runner
-        self.store = store if store is not None else self._open_store(clock)
+        # A run directory that Git tracks came with a commit: nothing of it is read, not even the marker
+        # of the store (F1). Where there is no directory, nothing can be read from it.
+        self._tracked = (
+            workspace.tracked_run_paths(self.project, runner=runner) if os.path.lexists(self.root) else []
+        )
+        if self._tracked:
+            self.store: Any = _RefusedStore(_tracked_error(self._tracked))
+        else:
+            self.store = store if store is not None else self._open_store(clock)
         self._github = github
         self._rest: Any = None
         self._session = session
@@ -1213,6 +1275,7 @@ class Engine:
             )
         git = Git(str(self.project), runner=self.runner)
         self._require_project(git, allow_self)
+        self._refuse_two_copies()
 
         active = self.store.active_project()
         if active is not None and wanted["store"] == "branch" and not isinstance(self.store, BranchStore):
@@ -1373,7 +1436,12 @@ class Engine:
         return self._step({})
 
     def status(self) -> Result:
-        """Where the run stands. Reads only: no file or directory is created."""
+        """Where the run stands. Reads only: no file or directory is created.
+
+        In a checkout without a run of its own, a run on the service branch of
+        the origin is found and read from the branch (F10).
+        """
+        self._discover_store(read_only=True)
         active = self.store.read_only_index()["active"]
         if active is None:
             action = actions.make_action("NONE", NO_RUN_REASON, phase_id=None, expected_revision=0)
@@ -1398,7 +1466,12 @@ class Engine:
         )
 
     def pause(self) -> Result:
-        """Store a pause request. Nothing is closed, deleted or undone."""
+        """Store a pause request. Nothing is closed, deleted or undone.
+
+        A run on the service branch of the origin is found from a checkout
+        without a run of its own, as ``resume`` finds it (F10).
+        """
+        self._discover_store()
         state = self.store.load(self._active())
         if not state["pause_requested"]:
             new = copy.deepcopy(state)
@@ -1460,6 +1533,7 @@ class Engine:
         """
         language = _language_payload(payload) if payload is not None else None
         self._discover_store()
+        self._refuse_two_copies()
         active = self._active()
         state = self.store.load(active)
         now = self.clock()
@@ -1508,14 +1582,20 @@ class Engine:
 
         It goes on with a run only when the owner already started and
         permitted it here: an active run of this repository, in execution, not
-        archived, not paused, not at a usage limit, and no other manager's
-        lease in force. Otherwise nothing changes and :class:`NotContinued`
-        says why. It never starts a run, never changes a right, takes no text
-        of the event that woke it, and answers no question of the owner. The
-        policy comes from the installed plugin, never from the project. A stop
-        that waits for an outside fact (``wake == "none"``) is looked at
-        again; a stop that waits for the owner stays.
+        archived, not paused, not at a usage limit, not waiting for the owner,
+        and no other manager's lease in force. Otherwise nothing changes and
+        :class:`NotContinued` says why. It never starts a run, never changes a
+        right, takes no text of the event that woke it, and answers no
+        question of the owner. The policy comes from the installed plugin,
+        never from the project, and the state never from a run directory that
+        Git tracks; a run on a service branch is decided on as the remote
+        branch holds it (F1). A stop that waits for an outside fact
+        (``wake == "none"``) is looked at again; a stop for the owner is
+        answered ``NOT_CONTINUED`` with the answer it needs (F9). The journal
+        gets ``continued`` only with a save.
         """
+        if self._tracked:
+            raise NotContinued(f"nothing was continued: {_tracked_error(self._tracked).message}")
         git = Git(str(self.project), runner=self.runner)
         try:
             self._require_project(git, allow_self=False)
@@ -1526,16 +1606,25 @@ class Engine:
                 "nothing was continued: the plugin runs from inside the project, so the project would supply its "
                 "own rules; a wake-up uses only the installed plugin"
             )
-        self._discover_store()
-        active = self.store.active_project()
+        problem = self._copies_problem()
+        if problem is not None:
+            raise NotContinued(f"nothing was continued: {problem}")
+        try:
+            self._discover_store(read_only=True)
+        except StateTracked as error:
+            raise NotContinued(f"nothing was continued: {error.message}") from None
+        on_branch = isinstance(self.store, BranchStore)
+        # On a service branch every decision is made on the branch as the remote holds it now.
+        index = self.store.read_only_index() if on_branch else self.store.read_index()
+        active = index["active"]
         if active is None:
-            archived = self.store.read_index()["archived"]
+            archived = index["archived"]
             raise NotContinued(
                 "there is no active Gvidanto run in this repository"
                 + (" (the last one was archived)" if archived else "")
                 + "; a wake-up never starts one. Disable the scheduled task if it is no longer needed"
             )
-        state = self.store.load(active)
+        state = self.store.read_only_load(active) if on_branch else self.store.load(active)
         now = self.clock()
         problem = self._repository_problem(state, git)
         if problem is not None:
@@ -1557,6 +1646,12 @@ class Engine:
                 f"the run {active!r} waits for the Claude usage limit to reset; the owner continues it with "
                 "/gvidanto:resume"
             )
+        waiting = _owner_need(state)
+        if waiting is not None:
+            raise NotContinued(
+                f"the run {active!r} waits for the owner ({waiting[0]}); it needs {waiting[1]}. A wake-up answers "
+                "nothing for the owner: nothing was continued"
+            )
         try:
             self._lease_free(state, now)
         except LeaseHeld:
@@ -1565,8 +1660,17 @@ class Engine:
                 f"another session holds the run {active!r} until {holder.get('expires_at')}; this wake-up did "
                 "nothing"
             ) from None
-        for event in [*self._restore_work(state), {"event": "continued", "session": self._session}]:
-            self.store.append_event(active, event)
+        if on_branch:
+            # Continuing writes the copy of the branch into the checkout: it stays out of Git.
+            workspace.ensure_excluded(self.project, runner=self.runner)
+            loaded = self.store.load(active)
+            if loaded["revision"] != state["revision"]:
+                raise NotContinued(
+                    f"the run {active!r} changed on its service branch while this wake-up read it; nothing was "
+                    "continued, the next wake-up reads it again"
+                )
+            state = loaded
+        restored = self._restore_work(state)
         new = copy.deepcopy(state)
         events: list[dict[str, Any]] = []
         wait = new["wait"]
@@ -1584,10 +1688,16 @@ class Engine:
                 if moved is not None:
                     events.append(_block(new, "pr_head", now=now, detail=moved, recheck=True))
         settle(new, now)
+        lease_events = self._take_lease(new, now)
         if new != state or self._overdue(new, now):
-            events += self._take_lease(new, now)
+            # Something is saved: the wake-up is journalled with it, in the same change set.
+            events = [*restored, {"event": "continued", "session": self._session}, *events, *lease_events]
             events += self._hold_for_agent(new, now)
             self.store.save(new, expected_revision=state["revision"], events=events)
+        else:
+            for event in restored:
+                # Only this checkout changed: the journal says so, the state stays as it is.
+                self.store.append_event(active, event)
         return self._step({"continued": True})
 
     def _repository_problem(self, state: dict[str, Any], git: Git) -> str | None:
@@ -1608,13 +1718,22 @@ class Engine:
             return f"it was started without a repository on GitHub, and the origin of this checkout is {slug}"
         return None
 
-    def _discover_store(self) -> None:
+    def _discover_store(self, *, read_only: bool = False) -> None:
         """In a checkout that keeps no run itself, find the run on the service branch of the origin.
 
         A fresh clone has no ``.gvidanto/``; a run kept on a service branch is
         found there, when the origin holds exactly one. Nothing is written by
-        looking.
+        looking. A checkout whose run directory Git tracks is refused first,
+        before anything of it is read (F1). Unless ``read_only``, the run
+        directory is kept out of Git before the copy of the branch is written
+        into it.
         """
+        tracked = self._tracked or workspace.tracked_run_paths(self.project, runner=self.runner)
+        if tracked:
+            self._tracked = tracked
+            error = _tracked_error(tracked)
+            self.store = _RefusedStore(error)
+            raise error
         if isinstance(self.store, BranchStore) or (self.root / INDEX_NAME).exists():
             return
         git = Git(str(self.project), runner=self.runner)
@@ -1638,6 +1757,43 @@ class Engine:
             )
         self.store = BranchStore(self.root, self.project, target=targets[0], remote="origin", clock=self.clock,
                                  runner=self.runner)
+        if not read_only:
+            workspace.ensure_excluded(self.project, runner=self.runner)
+
+    def _copies_problem(self) -> str | None:
+        """Why two copies of Gvidanto would act on this project, or ``None`` (F11, D-083).
+
+        The plugin refuses when the project holds the fallback copy; the
+        fallback copy refuses when the plugin is enabled for the project in a
+        settings file it can read. Managed settings, ``--plugin-dir`` and a
+        plugin added at claude.ai cannot be seen from here.
+        """
+        copy_dir = self.project / paths.FALLBACK_MODULE_DIR
+        if paths.is_inside(self.plugin_root, copy_dir):
+            from gvidanto import fallback
+
+            try:
+                enabled = fallback.enabled_plugin(self.project, fallback.config_dir())
+            except GvidantoError as error:
+                enabled = [error.message]
+            if enabled:
+                return (
+                    "this is the fallback copy inside the project, and the plugin is enabled as well ("
+                    + "; ".join(enabled) + "); disable the plugin for this project or remove the copy "
+                    "(uninstall-fallback)"
+                )
+            return None
+        if (self.project / paths.FALLBACK_RECORD).is_file():
+            return (
+                f"the project holds the fallback copy of Gvidanto ({paths.FALLBACK_MODULE_DIR.as_posix()}/), and "
+                "this is another copy; remove the fallback (uninstall-fallback) or disable the plugin for this project"
+            )
+        return None
+
+    def _refuse_two_copies(self) -> None:
+        problem = self._copies_problem()
+        if problem is not None:
+            raise ProjectError(f"nothing was started or continued: {problem}")
 
     def _restore_work(self, state: dict[str, Any]) -> list[dict[str, Any]]:
         """Recreate the branch and the work tree of the current phase when this checkout has neither.
@@ -1756,20 +1912,40 @@ class Engine:
         events += self._take_lease(new, now)
         record = new["execution"]["phases"][phase_id]
         if choice == "fix":
-            if record["stage"] == "DISPUTE":
-                # The open dispute ends undecided: the findings stand as the Reviewer wrote them.
-                record["disputes"]["pending"] = None
-                record["stage"] = "FIX"
             fix = record["pending_fix"]
+            if record["stage"] == "DISPUTE":
+                # The open dispute ends: what no expert decided stands as the Reviewer wrote it, and what an
+                # expert of this dispute already decided is kept (F4): a rejection stays open for the updated
+                # review, an upheld finding is fixed as upheld.
+                disputes = record["disputes"]
+                decided = disputes["pending"]["decided"] if disputes["pending"] else []
+                for item in decided:
+                    if item["outcome"] == "rejected":
+                        disputes["contested"].append(
+                            {key: copy.deepcopy(item[key])
+                             for key in ("finding", "fingerprint", "n", "round", "sha", "explanation", "evidence",
+                                         "agent")}
+                        )
+                upheld = [item["finding"] for item in decided if item["outcome"] == "upheld"]
+                if upheld:
+                    fix["upheld"] = [*fix.get("upheld", []), *(name for name in upheld
+                                                               if name not in fix.get("upheld", []))]
+                disputes["pending"] = None
+                record["stage"] = "FIX"
             if fix.get("source") == "review":
                 contested = {item["finding"] for item in record["disputes"]["contested"]}
                 fix["findings"] = [item["id"] for item in record["open_findings"] if item["id"] not in contested]
             fix["owner"] = number
-            record["loop"]["owner_rounds"] += 1
+            # The round extends the limit that applies now, and only that one (F5): before an analysis the
+            # rounds before it, after an analysis the rounds after it.
+            loop = record["loop"]
+            extended = "after_analysis" if loop["analyses"] else "fix_rounds"
+            loop["owner_rounds"] += 1
+            loop["owner_extends"][extended] += 1
             new["wait"] = None
             new["counters"].pop("recheck", None)
             events.append({"event": "fix_round_granted", "phase": phase_id, "answer": number,
-                           "owner_rounds": record["loop"]["owner_rounds"]})
+                           "owner_rounds": loop["owner_rounds"], "extends": extended})
         else:
             record["stage"] = "STOPPED"
             record["pending_fix"] = None

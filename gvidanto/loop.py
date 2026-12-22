@@ -14,8 +14,12 @@ limits of the run (``state["loop_limits"]``) decide what follows:
   are used up the run goes to the owner.
 
 When the owner answers a stop with "fix" (P4-AC9), ``owner_rounds`` counts
-the round granted: it is added to the limit that applies, so that the same
-stop comes back when that round fails as well.
+the round granted and ``owner_extends`` records which limit it extends: the
+one that applied when the owner answered (``fix_rounds`` before an analysis,
+``after_analysis`` after one). It is added to that limit only, so that the
+same stop comes back when that round fails as well, and a round granted
+before an analysis does not raise the limit after it (review round 1 of P4,
+F5).
 
 A fix round is unsuccessful when the commit it made fails again (checks or
 review), when an expert upholds a finding the Implementer disputed, or when
@@ -155,15 +159,21 @@ def record_failure(
 def outcome(loop: dict[str, Any], limits: Mapping[str, int]) -> str:
     """What follows a failure: another fix, an independent analysis, or the owner.
 
-    A fix round the owner granted (``owner_rounds``) adds one to the limit
-    that applies; it never ends a stop by itself.
+    A fix round the owner granted adds one to the limit it extends
+    (``owner_extends``); it never ends a stop by itself.
     """
-    granted = int(loop.get("owner_rounds", 0))
     if loop["analyses"]:
+        granted = owner_granted(loop, "after_analysis")
         return OUTCOME_STOP if loop["since_analysis"] >= limits["after_analysis"] + granted else OUTCOME_FIX
-    if loop["unsuccessful"] >= limits["fix_rounds"] + granted:
+    if loop["unsuccessful"] >= limits["fix_rounds"] + owner_granted(loop, "fix_rounds"):
         return OUTCOME_ANALYZE
     return OUTCOME_FIX
+
+
+def owner_granted(loop: Mapping[str, Any], limit: str) -> int:
+    """The fix rounds the owner's answers added to ``limit`` (``fix_rounds`` or ``after_analysis``)."""
+    extends = loop.get("owner_extends")
+    return int(extends.get(limit, 0)) if isinstance(extends, Mapping) else 0
 
 
 def history_lines(loop: dict[str, Any], *, limit: int = 12, label: Callable[[str], str] = str) -> list[str]:
@@ -193,5 +203,6 @@ __all__ = [
     "history_lines",
     "next_method",
     "outcome",
+    "owner_granted",
     "record_failure",
 ]

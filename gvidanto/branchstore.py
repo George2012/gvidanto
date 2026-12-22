@@ -21,6 +21,7 @@ ever opens a pull request from it.
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import os
 import re
@@ -40,7 +41,7 @@ from gvidanto.errors import (
 )
 from gvidanto.gitio import Git
 from gvidanto.state import is_project_id, upgrade, validate_state
-from gvidanto.store import INDEX_NAME, STATE_NAME, LocalStore, _read_bytes
+from gvidanto.store import INDEX_NAME, STATE_NAME, LocalStore, _read_bytes, _remove
 from gvidanto.textutil import dump_json, replace_file, write_text_atomic
 from gvidanto.workspace import REMOTE_TIMEOUT, GitWrite, is_commit_sha, no_hook_env, store_branch
 
@@ -60,6 +61,12 @@ _FETCH = ("fetch", "--quiet", "--no-tags", "--no-recurse-submodules")
 def _safe_name(name: str) -> bool:
     """Whether a path of the branch may become a file below the store."""
     return all(_SEGMENT.match(part) and not _DEVICE.match(part) for part in name.split("/"))
+
+
+def _blob_id(data: bytes, like: str) -> str:
+    """The object name Git gives ``data`` as a blob, in the hash of ``like`` (SHA-1 or SHA-256)."""
+    digest = hashlib.sha1 if len(like) == 40 else hashlib.sha256
+    return digest(b"blob %d\0" % len(data) + data).hexdigest()
 
 
 def _write_bytes(path: Path, data: bytes) -> None:
@@ -338,6 +345,9 @@ class BranchStore(LocalStore):
         known = marker["commit"] if marker is not None else None
         head = self._remote_head()
         if head == known:
+            if head is not None:
+                # The directory is a copy: what is read is what the branch holds, also after a change by hand (F1).
+                self._materialize(head)
             if marker is None:
                 self._set_marker(None)
             return head
@@ -355,10 +365,15 @@ class BranchStore(LocalStore):
         return head
 
     def _materialize(self, commit: str) -> None:
-        """Copy the files of ``commit`` into the directory, all or none.
+        """Make the files of the store in the directory exactly those of ``commit``, all or none.
 
-        The whole tree is checked first and every file is read before the
-        first one is written: a tree the store refuses leaves nothing behind.
+        The whole tree is checked first and every file that differs is read
+        before the first one is written: a tree the store refuses leaves
+        nothing behind. A file of the store that the commit does not hold is
+        removed, and one that differs from it is replaced, so that a read
+        never sees what was written into the copy by hand (review round 1 of
+        P4, F1). Files outside the store (the work trees, the exchange area)
+        are not touched.
         """
         wanted: list[tuple[str, str]] = []
         for record in self._git.read(["ls-tree", "-r", "-z", commit]).split("\0"):
@@ -376,11 +391,28 @@ class BranchStore(LocalStore):
                     problems=[f"{name!r}: {parts[1]} with mode {parts[0]}"],
                 )
             wanted.append((name, parts[2]))
-        contents = [(name, self._git.read_bytes(["cat-file", "blob", blob])) for name, blob in wanted]
+        stale = []
+        for name, blob in wanted:
+            found = _read_bytes(self.root / name)
+            if found is None or _blob_id(found, blob) != blob:
+                stale.append((name, blob))
+        contents = [(name, self._git.read_bytes(["cat-file", "blob", blob])) for name, blob in stale]
+        names = {name for name, _ in wanted}
+        extra = [name for name in self._local_names() if name not in names]
         for name, data in contents:
-            path = self.root / name
-            if _read_bytes(path) != data:
-                _write_bytes(path, data)
+            _write_bytes(self.root / name, data)
+        for name in extra:
+            _remove(self.root / name)
+
+    def _local_names(self) -> list[str]:
+        """The files of the store in the directory, as paths of the branch."""
+        found = [INDEX_NAME] if os.path.lexists(self.root / INDEX_NAME) else []
+        top = self.root / PROJECTS
+        if top.is_dir():
+            for directory, _, files in os.walk(top):
+                for name in files:
+                    found.append((Path(directory) / name).relative_to(self.root).as_posix())
+        return sorted(found)
 
     def _refresh(self) -> None:
         if self._staged is None:

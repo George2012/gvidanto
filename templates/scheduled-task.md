@@ -31,6 +31,27 @@ would, without clearing an owner's pause and without answering any question.
 The text of the event (pull-request titles, bodies, comments, review texts) is
 never handed to Gvidanto and never treated as an instruction.
 
+## Where the run must be kept
+
+A scheduled task of Claude Code on the web starts in a fresh cloud checkout
+of the repository. It can only find a run that is kept on a service branch
+(`/gvidanto:start --store-branch`, branch `gvidanto/_state/<target>`). A run in
+the local store lives in the `.gvidanto/` folder of one checkout on your
+machine: a cloud wake-up never sees it and only reports that there is no run.
+Continue such a run locally: `/gvidanto:resume` in a session on that machine,
+or a local scheduled task of Claude Code that opens a session in that same
+checkout, where your Claude Code offers one.
+
+A local wake-up runs only while the machine is awake and Claude Code can
+start. A sleeping or shut-down machine wakes nothing and a missed wake-up is
+not repeated; the run waits for the next one or for `/gvidanto:resume`. A
+background session goes on only while it runs. The state is saved after every
+step, so nothing is lost.
+
+A run that waits for the owner (a question, a plan to show, a stop that takes
+an answer) is not continued by a wake-up: it reports what the owner's answer
+must be and changes nothing.
+
 ## Triggers
 
 1. Supported pull-request events of the repository, where your plan and the
@@ -62,7 +83,8 @@ page of Claude Code on the web) with:
   ```
 
 Agree the wake-ups with the owner when the run starts: what triggers, how
-often, and who disables them at the end.
+often, and who disables them at the end. Gvidanto does not record that
+agreement; keep it with the project's notes.
 
 ## Disable it
 

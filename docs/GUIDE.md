@@ -322,6 +322,17 @@ shell, and GitHub is read and written only through REST with `gh api`.
   Manager launches a fresh agent for each action, rests on instructions
   (R-ROLE-6). The checks of your project run without the session's
   credentials, but not in a sandbox.
+- **The run directory is never taken from a commit.** `.gvidanto/` holds the
+  state, the rights you gave and the journal, so a file of it that Git tracks
+  (committed in `HEAD` or staged in the index, in any letter case) could be a
+  forged run with forged rights. Every command checks that first and, when Git
+  tracks any path under `.gvidanto/`, refuses with `STATE_TRACKED` before it
+  reads a single file of the run and changes nothing; remove the directory
+  from Git (`git rm -r --cached .gvidanto`) and keep it untracked (D-076,
+  D-086). Gvidanto keeps it untracked itself through `.git/info/exclude`.
+  A run kept on a service branch is read from that branch, never from local
+  files that differ from it: a stale or changed local copy is overwritten
+  with the branch's content before anything is decided.
 
 ## One phase, from branch to merge
 
@@ -367,6 +378,8 @@ pushes nothing, so such a run stops at the merge gate of its first phase.
   (`--store-branch`): `resume` in a clone without a local run finds it on the
   branch and recreates the phase branch and work tree from the pushed commit
   (D-075). A run in the local store lives in its checkout and cannot move.
+  `/gvidanto:status` and `/gvidanto:pause` find such a run in a fresh clone
+  too; `status` only reads the branch and writes nothing into the clone.
   `python scripts/gvidanto.py demo --handover` shows a handover offline: the
   first checkout is deleted, and a fresh clone with a new session finishes the
   run without repeating a push, a pull request or a merge.
@@ -424,7 +437,25 @@ starts on pull-request events where your plan offers them and checks once an
 hour as a fallback, and its fixed prompt only invokes `/gvidanto:continue`.
 Gvidanto never creates, changes or deletes a scheduled task (D-077). Agree the
 wake-ups when the run starts, and disable the task when the run ends; the
-status of a finished run reminds you.
+status of a finished run reminds you. Gvidanto does not record which wake-ups
+you agreed: keep that note yourself (a known gap, see STATUS.md).
+
+**Where a wake-up can find the run.** A scheduled task of Claude Code on the
+web starts in a fresh cloud checkout of the repository. It finds only a run
+kept on a service branch (`/gvidanto:start --store-branch`); a run in the
+local store lives in the `.gvidanto/` folder of your own checkout, which the
+cloud never sees, so such a wake-up only reports that there is no run.
+Continue a local-store run locally: `/gvidanto:resume` in a session on the
+machine that holds it, or a local scheduled task of Claude Code that opens a
+session in that same checkout, where your Claude Code offers one.
+
+**Waiting on your own machine.** A local wake-up runs only while the machine
+is awake and Claude Code can start: a sleeping or shut-down machine wakes
+nothing, and a wake-up that was missed is not repeated, so the run simply
+waits until the next wake-up or until you type `/gvidanto:resume`. A session
+you leave open in the background (where your Claude Code offers background
+sessions) goes on only while it runs and stops with the machine. Nothing is
+lost either way: the state is saved after every step (R-WAIT-5).
 
 **The continuation handler.** `/gvidanto:continue` goes on only with a run you
 already started and permitted in this repository: active, of this repository,
@@ -514,8 +545,14 @@ likely to meet:
   rule "require branches to be up to date" is on. Merge queues are refused.
 - In the fallback, the module's messages name `/gvidanto:<name>` where the
   command is `/gvidanto-<name>`, and wake-ups are refused.
-- The fallback cannot see managed settings, `--plugin-dir` sessions or a
-  plugin added at claude.ai; keeping a single copy there is up to you.
+- Two copies are refused where they can be seen: the plugin refuses to start,
+  resume or continue a run in a project that holds the fallback, and the
+  fallback refuses when it finds the plugin enabled in the project's or your
+  user settings (D-087). The fallback cannot see managed settings,
+  `--plugin-dir` sessions or a plugin added at claude.ai; keeping a single copy
+  there is up to you.
+- A scheduled wake-up in the cloud finds only a run on a service branch; a
+  run in the local store is continued on its own machine.
 
 ## Disabling and removal
 

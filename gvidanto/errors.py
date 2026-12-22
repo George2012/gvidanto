@@ -128,6 +128,12 @@ class NotContinued(StateError):
     code = "NOT_CONTINUED"
 
 
+class StateTracked(StateError):
+    """The run directory of the checkout is tracked by Git: its files come from a commit, and none is read."""
+
+    code = "STATE_TRACKED"
+
+
 class SourceMissing(GvidantoError):
     """A document the user referred to cannot be read."""
 

@@ -214,6 +214,7 @@ class LoopTest(unittest.TestCase):
         self.failure(loop, SHA_B)
         self.assertEqual(loops.outcome(loop, LIMITS), loops.OUTCOME_STOP)
         loop["owner_rounds"] = 1
+        loop["owner_extends"]["after_analysis"] = 1
         self.assertEqual(loops.outcome(loop, LIMITS), loops.OUTCOME_FIX)
         self.failure(loop, SHA_C)
         self.assertEqual(loops.outcome(loop, LIMITS), loops.OUTCOME_STOP)
@@ -223,7 +224,29 @@ class LoopTest(unittest.TestCase):
             self.failure(before, sha)
         self.assertEqual(loops.outcome(before, LIMITS), loops.OUTCOME_ANALYZE)
         before["owner_rounds"] = 1
+        before["owner_extends"]["fix_rounds"] = 1
         self.assertEqual(loops.outcome(before, LIMITS), loops.OUTCOME_FIX)
+
+    def test_a_round_the_owner_granted_extends_only_the_limit_it_was_granted_for(self):
+        """Review round 1 of P4, F5: a round granted before the analysis does not raise the limit after it."""
+        loop = fresh()
+        for sha in (SHA_A, SHA_B, SHA_C):
+            self.failure(loop, sha)
+        self.assertEqual(loops.outcome(loop, LIMITS), loops.OUTCOME_ANALYZE)
+        loop["owner_rounds"] = 1
+        loop["owner_extends"]["fix_rounds"] = 1  # the owner's fix after a dispute stop, before any analysis
+        self.assertEqual(loops.outcome(loop, LIMITS), loops.OUTCOME_FIX)
+        self.failure(loop, "d" * 40)
+        self.assertEqual(loops.outcome(loop, LIMITS), loops.OUTCOME_ANALYZE)
+        loop["analyses"].append({"analysis": 1})
+        loop["since_analysis"] = 0
+        for number in range(LIMITS["after_analysis"]):
+            self.assertEqual(loops.outcome(loop, LIMITS), loops.OUTCOME_FIX)
+            self.failure(loop, f"{number + 5:040x}")
+        # The round before the analysis is not added to the rounds after it.
+        self.assertEqual(loops.outcome(loop, LIMITS), loops.OUTCOME_STOP)
+        self.assertEqual((loops.owner_granted(loop, "fix_rounds"), loops.owner_granted(loop, "after_analysis")),
+                         (1, 0))
 
     def test_more_failures_never_lead_away_from_a_stop(self):
         """Review of P3, F7: whatever the limits and the failures, the loop ends with the owner, never a pass.
