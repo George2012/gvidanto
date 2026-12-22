@@ -46,8 +46,8 @@ the module, not an agent, GitHub or a cloud.
 
 | Check | How | Result |
 | --- | --- | --- |
-| Whole suite | `py -3.12 -m unittest discover -s tests` and `py -3.15 -m unittest discover -s tests` | See the report of this part; both pass |
-| Offline acceptance | `python scripts/gvidanto.py acceptance` with the network guard: the scenarios `unit` (the suite), `demo`, `handover` and `package` | All four scenarios pass, no network attempt recorded |
+| Whole suite | `py -3.12 -m unittest discover -s tests` and `py -3.15 -m unittest discover -s tests` | 1533 tests, OK on both (no test skipped), at the commit that added this report |
+| Offline acceptance | `python scripts/gvidanto.py acceptance` with the network guard: the scenarios `unit` (the suite), `demo`, `handover` and `package` | "Result: OK (4 of 4 scenarios passed)", no network attempt recorded; the `package` scenario gave the SHA-256 above twice |
 | Two-phase demo | `python scripts/gvidanto.py demo`: a review finding fixed with a regression test in the same simulated pull request, a second review on the new commit, a squash merge into a local origin, a check after the merge, the second phase from the updated target | "Result: OK"; `tests/test_demo.py` (`SequenceTest`, `ClaimsTest`) |
 | Handover to a fresh clone | `python scripts/gvidanto.py demo --handover`: the run's state on a service branch of a local origin, the first checkout deleted, a new session in a fresh clone finishes the second phase | "Result: OK"; `tests/test_handover.py` (`HandoverTest`) |
 | R-ACC-1 free goal | Survey, answers, plan, implementation in that order; different answers give different criteria; a ready plan keeps its IDs and criteria; a right of the last phase is asked first | `tests/test_engine.py` `GoalOrderTest`, `AnswersShapeThePlanTest`, `PlanModeTest` (`test_a_right_of_the_last_phase_is_asked_before_the_first_phase`); `tests/test_demo.py` `AnswersTest`; `tests/test_plan.py` `GoalPlanTest`, `SuppliedPlanTest` |
