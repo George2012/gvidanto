@@ -26,3 +26,4 @@
 {"at": "2026-12-22T08:45:00Z", "event": "review_recorded", "phase": "P3", "round": 1, "head": "ed72ec77a2ae63c1ba0c4368b583ec5c9921f512", "verdict": "CHANGES_REQUESTED", "findings": "2 major, 6 minor, 5 notes", "report": "build/reviews/P3/round-1-ed72ec7.md"}
 {"at": "2026-12-22T10:20:00Z", "event": "fix_pushed", "phase": "P3", "round": 1, "head": "5b196374259825df7bda25a9a274909a7715944f", "result": "13 findings answered; suite 1444 OK on 3.12 and 3.15; demo OK"}
 {"at": "2026-12-22T10:25:00Z", "event": "review_requested", "phase": "P3", "round": 2, "head": "5b196374259825df7bda25a9a274909a7715944f"}
+{"at": "2026-12-22T11:05:00Z", "event": "review_recorded", "phase": "P3", "round": 2, "head": "5b196374259825df7bda25a9a274909a7715944f", "verdict": "CHANGES_REQUESTED", "findings": "1 major, 1 minor, 3 notes", "report": "build/reviews/P3/round-2-5b19637.md"}
