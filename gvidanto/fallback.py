@@ -1,0 +1,508 @@
+"""The fallback installation: the plugin's sources inside one project (R-COMPAT-2, P4-AC1).
+
+Where the plugin system is not used (or cannot be), the same sources can be
+installed into a project, where Claude Code loads the project's own skills
+and agents:
+
+``.claude/gvidanto/``
+    The control module, with the files the package holds (the manifest, the
+    module, the launcher, the skills, the agents, the template, the README
+    and the licence). This is the explicit module location: every installed
+    skill starts ``"${CLAUDE_PROJECT_DIR}/.claude/gvidanto/scripts/gvidanto.py"``.
+``.claude/gvidanto/fallback.json``
+    The record of the installation: every file with its SHA-256 and the
+    directories that the installation created. Nothing else writes it.
+``.claude/skills/gvidanto-<name>/SKILL.md``
+    Each skill, named ``gvidanto-<name>``: the command ``/gvidanto-<name>``
+    matches the plugin's ``/gvidanto:<name>``.
+``.claude/agents/gvidanto-<role>.md``
+    Each role, named ``gvidanto-<role>``, which the module already names as
+    the fallback of ``gvidanto:<role>``.
+
+The installation refuses to overwrite a file it did not write, and refuses
+while the plugin is enabled for the project in a settings file it can read,
+because two copies are never enabled at once. The removal deletes exactly
+what the record names, refuses when one of those files was changed or when a
+file it does not know lies in its directories, and leaves the project as it
+was before the installation. Neither touches the run state in
+``.gvidanto/``, Git or any setting.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import shutil
+from dataclasses import dataclass, field
+from pathlib import Path, PurePosixPath
+from typing import Any, Mapping
+
+from gvidanto import __version__, package, paths
+from gvidanto.errors import GvidantoError
+
+#: The module copy inside the project, as a path relative to the project with ``/``.
+MODULE_DIR = paths.FALLBACK_MODULE_DIR.as_posix()
+#: The record of the installation, relative to the project.
+RECORD = paths.FALLBACK_RECORD.as_posix()
+SKILLS_DIR = ".claude/skills"
+AGENTS_DIR = ".claude/agents"
+#: The prefix of the installed skill and agent names: ``/gvidanto-start``, ``gvidanto-planner``.
+PREFIX = "gvidanto-"
+#: How an installed skill starts the module.
+MODULE_ROOT = "${CLAUDE_PROJECT_DIR}/" + MODULE_DIR
+#: The name the plugin has for itself in ``enabledPlugins`` (``gvidanto@<marketplace>``).
+PLUGIN_NAME = "gvidanto"
+
+_SCHEMA = 1
+_PLUGIN_ROOT = "${CLAUDE_PLUGIN_ROOT}"
+_NAMESPACED = re.compile(r"\bgvidanto:(?=[a-z<])")
+_NAME_LINE = re.compile(r"^name: *([a-z0-9-]+) *$", re.MULTILINE)
+#: Files Python may leave next to the module copy; they are removed with it.
+_CACHE_PARTS = ("__pycache__",)
+
+
+class FallbackRefused(GvidantoError):
+    """The fallback was not installed or removed; nothing was changed."""
+
+    code = "FALLBACK_REFUSED"
+
+    def __init__(self, message: str, *, problems: list[str] | None = None) -> None:
+        super().__init__(message)
+        self.problems = list(problems or [])
+
+
+@dataclass
+class Outcome:
+    """What an installation or a removal did."""
+
+    action: str
+    project: Path
+    written: list[str] = field(default_factory=list)
+    removed: list[str] = field(default_factory=list)
+    skills: list[str] = field(default_factory=list)
+    agents: list[str] = field(default_factory=list)
+    notes: list[str] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "ok": True,
+            "action": self.action,
+            "project": str(self.project),
+            "module": MODULE_DIR,
+            "launcher": f'python3 "{MODULE_ROOT}/scripts/gvidanto.py"',
+            "written": list(self.written),
+            "removed": list(self.removed),
+            "skills": list(self.skills),
+            "agents": list(self.agents),
+            "notes": list(self.notes),
+        }
+
+
+def _sha(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def skill_text(text: str, name: str) -> str:
+    """A skill of the plugin as the fallback installs it.
+
+    The name gets the prefix, the module is started from its explicit
+    location in the project, and the plugin's namespaced names
+    (``/gvidanto:resume``, ``gvidanto:expert``) become the installed ones.
+    """
+    text = text.replace("\r\n", "\n")
+    if not text.startswith("---\n") or "\n---\n" not in text[4:]:
+        raise FallbackRefused(f"the skill {name} has no frontmatter; nothing was installed")
+    head, body = text[4:].split("\n---\n", 1)
+    head, count = _NAME_LINE.subn(f"name: {PREFIX}{name}", head, count=1)
+    if count != 1:
+        raise FallbackRefused(f"the skill {name} has no name line; nothing was installed")
+    note = (
+        f"> Installed by `gvidanto install-fallback` (Gvidanto {__version__}) into this project. Here the "
+        f"commands are `/{PREFIX}<name>` and the agents `{PREFIX}<role>`: where the module names "
+        "`/gvidanto:<name>` or `gvidanto:<role>`, use those."
+    )
+    rest = _NAMESPACED.sub(PREFIX, body).replace(_PLUGIN_ROOT, MODULE_ROOT)
+    head = _NAMESPACED.sub(PREFIX, head).replace(_PLUGIN_ROOT, MODULE_ROOT)
+    return f"---\n{head}\n---\n\n{note}\n{rest}"
+
+
+def agent_text(text: str, name: str) -> str:
+    """A role definition of the plugin as the fallback installs it: only its name changes."""
+    text = text.replace("\r\n", "\n")
+    if not text.startswith("---\n") or "\n---\n" not in text[4:]:
+        raise FallbackRefused(f"the agent {name} has no frontmatter; nothing was installed")
+    head, body = text[4:].split("\n---\n", 1)
+    head, count = _NAME_LINE.subn(f"name: {PREFIX}{name}", head, count=1)
+    if count != 1:
+        raise FallbackRefused(f"the agent {name} has no name line; nothing was installed")
+    return f"---\n{head}\n---\n{body}"
+
+
+def planned_files(root: Path) -> dict[str, bytes]:
+    """Every file the fallback writes, relative to the project, from the plugin at ``root``."""
+    sources = package._from_disk(root)
+    for needed in (paths.MANIFEST_RELATIVE.as_posix(), "scripts/gvidanto.py", "gvidanto/cli.py"):
+        if needed not in sources:
+            raise FallbackRefused(f"the plugin is incomplete: {needed} is missing; nothing was installed")
+    files = {f"{MODULE_DIR}/{name}": data for name, data in sources.items()}
+    for name, data in sources.items():
+        parts = PurePosixPath(name).parts
+        if parts[0] == "skills" and len(parts) >= 3:
+            skill = parts[1]
+            target = f"{SKILLS_DIR}/{PREFIX}{skill}/" + "/".join(parts[2:])
+            if parts[2:] == ("SKILL.md",):
+                data = skill_text(data.decode("utf-8"), skill).encode("utf-8")
+            files[target] = data
+        elif parts[0] == "agents" and len(parts) == 2 and name.endswith(".md"):
+            agent = PurePosixPath(name).stem
+            files[f"{AGENTS_DIR}/{PREFIX}{agent}.md"] = agent_text(data.decode("utf-8"), agent).encode("utf-8")
+    return files
+
+
+# -- whether the plugin is enabled as well ------------------------------------------
+
+
+def config_dir() -> Path:
+    """The user's Claude Code configuration directory: ``CLAUDE_CONFIG_DIR``, else ``~/.claude``."""
+    given = os.environ.get("CLAUDE_CONFIG_DIR")
+    return Path(given) if given else Path.home() / ".claude"
+
+
+def enabled_plugin(project: Path, user_config: Path) -> list[str]:
+    """Where the plugin ``gvidanto`` is enabled for ``project``, as far as settings files show it.
+
+    The user settings, then the project's shared settings, then its local
+    settings: a later file overrides an earlier one, as in Claude Code. A
+    settings file that exists but cannot be read makes the answer unknown,
+    which refuses as well. Managed settings, ``--plugin-dir`` and plugins
+    added at claude.ai are not visible here.
+    """
+    sources = (
+        (user_config / "settings.json", "user settings"),
+        (project / ".claude" / "settings.json", "project settings"),
+        (project / ".claude" / "settings.local.json", "local settings"),
+    )
+    found: dict[str, tuple[bool, str]] = {}
+    for path, label in sources:
+        if not path.is_file():
+            continue
+        try:
+            data = json.loads(path.read_text(encoding="utf-8-sig"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            raise FallbackRefused(
+                f"the {label} cannot be read, so it is not known whether the plugin is enabled there; "
+                "nothing was installed",
+                problems=[str(path)],
+            ) from None
+        plugins = data.get("enabledPlugins") if isinstance(data, dict) else None
+        if not isinstance(plugins, dict):
+            continue
+        for key, value in plugins.items():
+            if isinstance(key, str) and key.split("@", 1)[0] == PLUGIN_NAME:
+                found[key] = (value is True, f"{label}: {path}")
+    return [f"{key} ({where})" for key, (on, where) in sorted(found.items()) if on]
+
+
+def _session_plugin() -> str | None:
+    """The plugin root of the session that runs this command, when it is Gvidanto."""
+    given = os.environ.get("CLAUDE_PLUGIN_ROOT")
+    if not given:
+        return None
+    try:
+        name = paths.read_manifest(Path(given)).get("name")
+    except GvidantoError:
+        return None
+    return given if name == PLUGIN_NAME else None
+
+
+# -- the record ---------------------------------------------------------------------
+
+
+def _read_record(project: Path) -> dict[str, Any] | None:
+    path = project / RECORD
+    if not path.exists():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        raise FallbackRefused("the record of the installation cannot be read; nothing was changed",
+                              problems=[RECORD]) from None
+    ok = (
+        isinstance(data, dict)
+        and data.get("schema") == _SCHEMA
+        and isinstance(data.get("files"), dict)
+        and isinstance(data.get("previous", {}), dict)
+        and isinstance(data.get("created_dirs"), list)
+        and all(isinstance(k, str) and isinstance(v, str) for k, v in data["files"].items())
+        and all(isinstance(k, str) and isinstance(v, str) for k, v in data.get("previous", {}).items())
+        and all(isinstance(item, str) for item in data["created_dirs"])
+    )
+    names = list(data["files"]) + list(data.get("previous", {})) + list(data["created_dirs"]) if ok else []
+    if not ok or not all(_own_path(name) for name in names):
+        raise FallbackRefused("the record of the installation is not one this command wrote; nothing was changed",
+                              problems=[RECORD])
+    return data
+
+
+def _own_path(name: str) -> bool:
+    """Whether a recorded path is one the fallback may write: inside its own places, no dot segments."""
+    parts = PurePosixPath(name).parts
+    if not parts or any(part in ("", ".", "..") for part in parts) or "\\" in name or ":" in name:
+        return False
+    if name in (".claude", SKILLS_DIR, AGENTS_DIR):
+        return True
+    return (
+        name == MODULE_DIR
+        or name.startswith(MODULE_DIR + "/")
+        or (name.startswith(SKILLS_DIR + "/" + PREFIX))
+        or (name.startswith(AGENTS_DIR + "/" + PREFIX) and len(parts) == 3)
+    )
+
+
+def _write_record(project: Path, record: Mapping[str, Any]) -> None:
+    path = project / RECORD
+    path.parent.mkdir(parents=True, exist_ok=True)
+    data = (json.dumps(record, indent=2, sort_keys=True, ensure_ascii=False) + "\n").encode("utf-8")
+    _write(path, data)
+
+
+def _write(path: Path, data: bytes) -> None:
+    temporary = path.with_name(path.name + f".{os.getpid()}.tmp")
+    with open(temporary, "wb") as handle:
+        handle.write(data)
+    os.replace(temporary, path)
+
+
+def _ours(project: Path, name: str, record: Mapping[str, Any]) -> bool:
+    """Whether the file ``name`` is missing or holds bytes the installation wrote."""
+    path = project / name
+    if not path.exists():
+        return True
+    if not path.is_file():
+        return False
+    digest = _sha(path.read_bytes())
+    return digest in (record["files"].get(name), record.get("previous", {}).get(name))
+
+
+def _own_trees(record: Mapping[str, Any] | None, planned: Mapping[str, bytes] = {}) -> list[str]:
+    """The directories whose whole content belongs to the installation."""
+    names = set(planned) | (set(record["files"]) | set(record.get("previous", {})) if record else set())
+    trees = {MODULE_DIR}
+    for name in names:
+        parts = PurePosixPath(name).parts
+        if name.startswith(SKILLS_DIR + "/") and len(parts) >= 4:
+            trees.add("/".join(parts[:3]))
+    return sorted(trees)
+
+
+def _strangers(project: Path, trees: list[str], known: set[str]) -> list[str]:
+    """Files inside the installation's own directories that it does not know (caches aside)."""
+    found = []
+    for tree in trees:
+        base = project / tree
+        if not base.is_dir():
+            continue
+        for folder, subfolders, names in os.walk(base):
+            subfolders[:] = sorted(item for item in subfolders if item not in _CACHE_PARTS)
+            for item in names:
+                relative = Path(folder, item).relative_to(project).as_posix()
+                if relative not in known and relative != RECORD:
+                    found.append(relative)
+    return sorted(found)
+
+
+# -- install and remove -------------------------------------------------------------
+
+
+def _check_project(project: Path, root: Path) -> Path:
+    project = Path(os.path.abspath(project))
+    if not project.is_dir():
+        raise FallbackRefused(f"the project directory does not exist: {project}")
+    if paths.is_inside(project, root):
+        raise FallbackRefused("the project is the plugin's own directory; the fallback goes into another project")
+    if paths.is_inside(root, project):
+        raise FallbackRefused(
+            "the plugin runs from inside this project; run the command from the plugin you want to install, "
+            "outside the project"
+        )
+    for name in (".claude", SKILLS_DIR, AGENTS_DIR):
+        path = project / name
+        if path.exists() and not path.is_dir():
+            raise FallbackRefused(f"{name} in the project is not a directory; nothing was changed")
+        if path.is_symlink():
+            raise FallbackRefused(f"{name} in the project is a link; nothing was changed")
+    return project
+
+
+def install(project: os.PathLike[str] | str, *, root: Path | None = None,
+            user_config: Path | None = None) -> Outcome:
+    """Install the fallback into ``project``, or bring an earlier one up to date."""
+    source = Path(root) if root is not None else paths.plugin_root()
+    target = _check_project(Path(project), source)
+    session = _session_plugin()
+    if session is not None:
+        raise FallbackRefused(
+            "this command runs in a Claude Code session that loaded the Gvidanto plugin; two copies are never "
+            "enabled at once. Install the fallback where the plugin is not loaded, or keep using the plugin",
+        )
+    enabled = enabled_plugin(target, user_config if user_config is not None else config_dir())
+    if enabled:
+        raise FallbackRefused(
+            "the Gvidanto plugin is enabled for this project; two copies are never enabled at once. Disable or "
+            "uninstall the plugin first (claude plugin disable gvidanto@gvidanto), or keep using it",
+            problems=enabled,
+        )
+    planned = planned_files(source)
+    record = _read_record(target)
+    if record is None:
+        taken = [name for name in [MODULE_DIR, *_own_trees(None, planned)] if (target / name).exists()]
+        taken += [name for name in planned if (target / name).exists()]
+        if taken:
+            raise FallbackRefused(
+                "files that this command did not write are in the way; nothing was installed",
+                problems=sorted(set(taken)),
+            )
+    else:
+        changed = [name for name in sorted(set(record["files"]) | set(record.get("previous", {})))
+                   if not _ours(target, name, record)]
+        known = set(record["files"]) | set(record.get("previous", {}))
+        strangers = _strangers(target, _own_trees(record), known)
+        foreign = [name for name in planned if name not in known and (target / name).exists()]
+        if changed or strangers or foreign:
+            raise FallbackRefused(
+                "the installed fallback was changed, or files this command did not write are in the way; "
+                "nothing was changed",
+                problems=[f"changed: {name}" for name in changed] + [f"not written by Gvidanto: {name}"
+                                                                    for name in strangers + foreign],
+            )
+    previous_files = dict(record["files"]) if record else {}
+    created = set(record["created_dirs"]) if record else set()
+    wanted_dirs: set[str] = set()
+    for name in planned:
+        parent = PurePosixPath(name).parent
+        while str(parent) not in ("", "."):
+            wanted_dirs.add(parent.as_posix())
+            parent = parent.parent
+    created |= {name for name in wanted_dirs if not (target / name).exists()}
+    hashes = {name: _sha(data) for name, data in planned.items()}
+    # The record comes first and names both what is there now and what is coming, so that an
+    # interrupted installation is still recognised as this command's own.
+    _write_record(target, {"schema": _SCHEMA, "version": __version__, "complete": False, "files": hashes,
+                           "previous": previous_files, "created_dirs": sorted(created)})
+    outcome = Outcome("install-fallback", target)
+    for name in sorted(planned):
+        path = target / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if path.is_file() and _sha(path.read_bytes()) == hashes[name]:
+            continue
+        _write(path, planned[name])
+        outcome.written.append(name)
+    for name in sorted(set(previous_files) - set(planned)):
+        if (target / name).is_file():
+            (target / name).unlink()
+            outcome.removed.append(name)
+    _remove_empty(target, created - wanted_dirs)
+    _write_record(target, {"schema": _SCHEMA, "version": __version__, "complete": True, "files": hashes,
+                           "previous": {}, "created_dirs": sorted(created & wanted_dirs)})
+    outcome.skills = sorted(f"/{PurePosixPath(name).parts[2]}" for name in planned
+                            if name.startswith(SKILLS_DIR + "/") and name.endswith("/SKILL.md"))
+    outcome.agents = sorted(PurePosixPath(name).stem for name in planned if name.startswith(AGENTS_DIR + "/"))
+    outcome.notes = [
+        "Start a new Claude Code session in the project to load the skills and agents.",
+        "The commands are /gvidanto-<name> and the agents gvidanto-<role>; the module's messages name "
+        "/gvidanto:<name>, which means the same command here.",
+        "The continuation handler (/gvidanto-continue) refuses in this installation: a wake-up takes its rules "
+        "only from an installed plugin, never from the project (R-WAIT-7). Use the plugin for wake-ups.",
+        "Never enable the plugin for this project as well. Remove the fallback with uninstall-fallback.",
+    ]
+    return outcome
+
+
+def _remove_empty(project: Path, names: set[str]) -> list[str]:
+    removed = []
+    for name in sorted(names, key=lambda item: (-len(PurePosixPath(item).parts), item)):
+        path = project / name
+        if path.is_dir() and not path.is_symlink():
+            for cache in _CACHE_PARTS:
+                if (path / cache).is_dir():
+                    shutil.rmtree(path / cache)
+            try:
+                path.rmdir()
+            except OSError:
+                continue
+            removed.append(name)
+    return removed
+
+
+def uninstall(project: os.PathLike[str] | str, *, root: Path | None = None) -> Outcome:
+    """Remove the fallback from ``project``: exactly what its record names, and nothing else."""
+    source = Path(root) if root is not None else paths.plugin_root()
+    target = Path(os.path.abspath(project))
+    if not target.is_dir():
+        raise FallbackRefused(f"the project directory does not exist: {target}")
+    if paths.is_inside(target, source):
+        raise FallbackRefused("the project is the plugin's own directory; it holds no fallback")
+    outcome = Outcome("uninstall-fallback", target)
+    record = _read_record(target)
+    if record is None:
+        present = [name for name in (MODULE_DIR,) if (target / name).exists()]
+        present += sorted(path.relative_to(target).as_posix() for folder in (SKILLS_DIR, AGENTS_DIR)
+                          if (target / folder).is_dir() for path in (target / folder).glob(PREFIX + "*"))
+        if present:
+            raise FallbackRefused(
+                "there is no record of an installation by this command; what looks like Gvidanto was not "
+                "installed by it and is left alone",
+                problems=present,
+            )
+        outcome.notes.append("The fallback is not installed in this project; nothing was changed.")
+        return outcome
+    known = set(record["files"]) | set(record.get("previous", {}))
+    changed = [name for name in sorted(known) if not _ours(target, name, record)]
+    strangers = _strangers(target, _own_trees(record), known)
+    if changed or strangers:
+        raise FallbackRefused(
+            "the installed fallback was changed or holds files this command did not write; nothing was removed",
+            problems=[f"changed: {name}" for name in changed] + [f"not written by Gvidanto: {name}"
+                                                                for name in strangers],
+        )
+    for name in sorted(known):
+        if (target / name).is_file():
+            (target / name).unlink()
+            outcome.removed.append(name)
+    (target / RECORD).unlink()
+    outcome.removed.append(RECORD)
+    trees = set(_own_trees(record))
+    dirs = set(record["created_dirs"]) | trees
+    for tree in trees:
+        base = target / tree
+        if base.is_dir():
+            for folder, _, _ in os.walk(base):
+                dirs.add(Path(folder).relative_to(target).as_posix())
+    outcome.removed += _remove_empty(target, {name for name in dirs if _own_path(name)})
+    outcome.notes = [
+        "The run state of Gvidanto in .gvidanto/, its branches and work trees, and every setting are left as "
+        "they were.",
+    ]
+    return outcome
+
+
+def render(outcome: Outcome) -> str:
+    lines = []
+    if outcome.action == "install-fallback":
+        lines.append(f"Installed the Gvidanto fallback into {outcome.project}")
+        lines.append(f"Module: {MODULE_DIR} (launcher {outcome.to_dict()['launcher']})")
+        lines.append("Skills: " + ", ".join(outcome.skills))
+        lines.append("Agents: " + ", ".join(outcome.agents))
+        lines.append(f"Files written: {len(outcome.written)}")
+    else:
+        lines.append(f"Removed the Gvidanto fallback from {outcome.project}" if outcome.removed
+                     else f"Nothing to remove in {outcome.project}")
+        lines.append(f"Files and directories removed: {len(outcome.removed)}")
+    lines.extend(outcome.notes)
+    return "\n".join(lines)
+
+
+__all__ = ["FallbackRefused", "Outcome", "agent_text", "enabled_plugin", "install", "planned_files", "render",
+           "skill_text", "uninstall"]

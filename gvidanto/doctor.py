@@ -434,6 +434,15 @@ class Doctor:
             )
 
         fallback = Path(root) / paths.FALLBACK_MODULE_DIR
+        enabled_too: list[str] = []
+        if fallback.is_dir() and paths.is_inside(self._plugin_root, fallback):
+            # Running from the fallback copy: the plugin must not be enabled for the project as well.
+            from gvidanto import fallback as installation
+
+            try:
+                enabled_too = installation.enabled_plugin(Path(root), installation.config_dir())
+            except GvidantoError as error:
+                enabled_too = [error.message]
         if fallback.is_dir() and not paths.is_inside(self._plugin_root, fallback):
             report.add(
                 Capability(
@@ -442,6 +451,19 @@ class Doctor:
                     "Only one copy of Gvidanto is active",
                     FAIL,
                     f"the project also contains a copy at {fallback}; enable only one of them",
+                    blocking=True,
+                )
+            )
+        elif enabled_too:
+            report.add(
+                Capability(
+                    "plugin.copies",
+                    "plugin",
+                    "Only one copy of Gvidanto is active",
+                    FAIL,
+                    "running from the copy inside the project while the plugin is enabled as well: "
+                    + "; ".join(enabled_too) + ". Disable the plugin for this project or remove the copy "
+                    "(uninstall-fallback)",
                     blocking=True,
                 )
             )

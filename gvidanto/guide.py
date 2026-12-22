@@ -13,13 +13,17 @@ variable. Nothing a user typed is part of it.
 from __future__ import annotations
 
 import re
+from pathlib import Path
 from typing import Any, Mapping
 
-from gvidanto import actions
+from gvidanto import actions, paths
 
 #: How the skills start the module. The skills fall back to ``python`` and
 #: ``py -3`` when ``python3`` does not exist.
 DEFAULT_LAUNCHER = 'python3 "${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py"'
+
+#: How the skills of the fallback installation start the module copy in the project (``install-fallback``).
+FALLBACK_LAUNCHER = 'python3 "${CLAUDE_PROJECT_DIR}/.claude/gvidanto/scripts/gvidanto.py"'
 
 #: The project directory, as Claude Code names it for a skill.
 REPO_ARGUMENT = '--repo "${CLAUDE_PROJECT_DIR}"'
@@ -27,6 +31,11 @@ REPO_ARGUMENT = '--repo "${CLAUDE_PROJECT_DIR}"'
 _SAFE_ARGUMENT = re.compile(r"^[A-Za-z0-9._/-]+\Z")
 
 _NO_COMMAND = "The module gave no command for this action. Do not build one yourself: show `text` and stop."
+
+
+def launcher_for(plugin_root: Path) -> str:
+    """The launcher of the commands in a guide: the plugin's, or the one of a fallback installation."""
+    return FALLBACK_LAUNCHER if paths.is_fallback_copy(plugin_root) else DEFAULT_LAUNCHER
 
 
 def command(args: Any, *, launcher_hint: str = DEFAULT_LAUNCHER, session: str | None = None) -> str | None:
@@ -193,4 +202,5 @@ def for_status() -> list[str]:
     ]
 
 
-__all__ = ["DEFAULT_LAUNCHER", "REPO_ARGUMENT", "command", "for_action", "for_status"]
+__all__ = ["DEFAULT_LAUNCHER", "FALLBACK_LAUNCHER", "REPO_ARGUMENT", "command", "for_action", "for_status",
+           "launcher_for"]

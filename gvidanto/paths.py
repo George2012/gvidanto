@@ -19,6 +19,9 @@ from gvidanto.errors import ProjectError
 MANIFEST_RELATIVE = Path(".claude-plugin") / "plugin.json"
 STATE_BRANCH_PREFIX = "claude/gvidanto-state/"
 FALLBACK_MODULE_DIR = Path(".claude") / "gvidanto"
+#: The record that ``install-fallback`` writes into the module copy it installs.
+FALLBACK_RECORD_NAME = "fallback.json"
+FALLBACK_RECORD = FALLBACK_MODULE_DIR / FALLBACK_RECORD_NAME
 
 _UNSAFE = re.compile(r"[^A-Za-z0-9._-]+")
 
@@ -26,6 +29,11 @@ _UNSAFE = re.compile(r"[^A-Za-z0-9._-]+")
 def plugin_root() -> Path:
     """Directory that contains this package, the skills and the manifest."""
     return Path(__file__).resolve().parent.parent
+
+
+def is_fallback_copy(root: Path | None = None) -> bool:
+    """Whether the plugin at ``root`` is a copy that ``install-fallback`` put into a project."""
+    return ((root or plugin_root()) / FALLBACK_RECORD_NAME).is_file()
 
 
 def read_manifest(root: Path | None = None) -> dict[str, Any]:

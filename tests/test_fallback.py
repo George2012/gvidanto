@@ -1,0 +1,335 @@
+"""The fallback installation into a project's .claude/ directory (P4-AC1, P4-AC2, R-COMPAT-2)."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import tempfile
+import unittest
+from pathlib import Path
+from typing import Any
+from unittest import mock
+
+from _support import ROOT, real_git, run_launcher
+
+from gvidanto import cli, fallback, guide, package, paths
+
+#: A project folder with a space and letters outside ASCII.
+AWKWARD = "project ü ж"
+
+#: Files of the user that are already in the project and must never change.
+FOREIGN = {
+    "README.md": "# Example project\n",
+    ".claude/settings.json": '{"permissions": {"allow": []}}\n',
+    ".claude/skills/release/SKILL.md": "---\nname: release\ndescription: the user's own skill\n---\nbody\n",
+    ".claude/agents/helper.md": "---\nname: helper\ndescription: the user's own agent\n---\nbody\n",
+}
+
+SKILLS = sorted(path.parent.name for path in ROOT.glob("skills/*/SKILL.md"))
+AGENTS = sorted(path.stem for path in ROOT.glob("agents/*.md"))
+
+
+def snapshot(directory: Path) -> dict[str, Any]:
+    """Every file with its bytes and every directory, relative to ``directory``."""
+    found: dict[str, Any] = {}
+    for path in sorted(directory.rglob("*")):
+        relative = path.relative_to(directory).as_posix()
+        if relative == ".git" or relative.startswith(".git/"):
+            continue
+        found[relative] = path.read_bytes() if path.is_file() else "<dir>"
+    return found
+
+
+class FallbackCase(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="gvidanto fallback ")).resolve()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.project = self.tmp / AWKWARD
+        self.project.mkdir()
+        # The user's own configuration is never read by these tests.
+        self.config = self.tmp / "config dir"
+        self.config.mkdir()
+        environment = mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(self.config)})
+        environment.start()
+        self.addCleanup(environment.stop)
+        os.environ.pop("CLAUDE_PLUGIN_ROOT", None)
+
+    def put(self, files: dict[str, str]) -> None:
+        for name, text in files.items():
+            path = self.project / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(text.encode("utf-8"))
+
+    def install(self) -> fallback.Outcome:
+        return fallback.install(self.project, root=ROOT, user_config=self.config)
+
+    def refused(self, call: Any, *expected: str) -> fallback.FallbackRefused:
+        before = snapshot(self.project)
+        with self.assertRaises(fallback.FallbackRefused) as caught:
+            call()
+        self.assertEqual(snapshot(self.project), before, "a refusal changed the project")
+        text = caught.exception.message + "\n" + "\n".join(caught.exception.problems)
+        for part in expected:
+            self.assertIn(part, text)
+        return caught.exception
+
+
+class InstallTest(FallbackCase):
+    def test_the_same_sources_with_an_explicit_module_location_and_matching_names(self) -> None:
+        self.put(FOREIGN)
+        outcome = self.install()
+        self.assertEqual(outcome.skills, [f"/gvidanto-{name}" for name in SKILLS])
+        self.assertEqual(outcome.agents, [f"gvidanto-{name}" for name in AGENTS])
+        # The module copy holds exactly the files of the package, byte for byte.
+        sources = package._from_disk(ROOT)
+        for name, data in sources.items():
+            with self.subTest(file=name):
+                self.assertEqual((self.project / ".claude" / "gvidanto" / name).read_bytes(), data)
+        self.assertTrue(paths.is_fallback_copy(self.project / ".claude" / "gvidanto"))
+        self.assertFalse(paths.is_fallback_copy(ROOT))
+        for name in SKILLS:
+            text = (self.project / ".claude" / "skills" / f"gvidanto-{name}" / "SKILL.md").read_text(encoding="utf-8")
+            original = (ROOT / "skills" / name / "SKILL.md").read_text(encoding="utf-8")
+            with self.subTest(skill=name):
+                self.assertTrue(text.startswith(f"---\nname: gvidanto-{name}\n"))
+                self.assertNotIn("CLAUDE_PLUGIN_ROOT", text)
+                # Only the note of the installation mentions the plugin's form, as a pattern.
+                self.assertEqual(re.findall(r"gvidanto:[a-z]", text), [])
+                # Every start of the module names the copy in the project, as often as the plugin's skill does.
+                self.assertEqual(text.count('"${CLAUDE_PROJECT_DIR}/.claude/gvidanto/scripts/gvidanto.py"'),
+                                 original.count('"${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py"'))
+                self.assertEqual("disable-model-invocation: true" in text,
+                                 "disable-model-invocation: true" in original)
+        for name in AGENTS:
+            text = (self.project / ".claude" / "agents" / f"gvidanto-{name}.md").read_text(encoding="utf-8")
+            original = (ROOT / "agents" / f"{name}.md").read_text(encoding="utf-8")
+            with self.subTest(agent=name):
+                self.assertEqual(text, original.replace(f"name: {name}\n", f"name: gvidanto-{name}\n", 1))
+        # The user's files are untouched.
+        for name, content in FOREIGN.items():
+            with self.subTest(foreign=name):
+                self.assertEqual((self.project / name).read_text(encoding="utf-8"), content)
+
+    def test_removal_leaves_the_project_as_it_was(self) -> None:
+        self.put(FOREIGN)
+        before = snapshot(self.project)
+        self.install()
+        self.assertNotEqual(snapshot(self.project), before)
+        # Python may leave caches next to the module; they go with it.
+        cache = self.project / ".claude" / "gvidanto" / "gvidanto" / "__pycache__"
+        cache.mkdir()
+        (cache / "cli.cpython-312.pyc").write_bytes(b"compiled")
+        removed = fallback.uninstall(self.project, root=ROOT)
+        self.assertIn(paths.FALLBACK_RECORD.as_posix(), removed.removed)
+        self.assertEqual(snapshot(self.project), before)
+        after = [name for name in snapshot(self.project) if "gvidanto" in name.lower()]
+        self.assertEqual(after, [])
+
+    def test_removal_from_an_empty_project_removes_the_claude_directory_it_made(self) -> None:
+        self.install()
+        fallback.uninstall(self.project, root=ROOT)
+        self.assertEqual(snapshot(self.project), {})
+        again = fallback.uninstall(self.project, root=ROOT)
+        self.assertEqual(again.removed, [])
+        self.assertIn("not installed", again.notes[0])
+
+    def test_a_second_installation_brings_the_first_up_to_date(self) -> None:
+        self.install()
+        record = json.loads((self.project / paths.FALLBACK_RECORD).read_text(encoding="utf-8"))
+        self.assertIs(record["complete"], True)
+        self.assertEqual(record["previous"], {})
+        again = self.install()
+        self.assertEqual(again.written, [])
+        # A file the plugin no longer has is taken away on the next installation.
+        stale = ".claude/gvidanto/gvidanto/retired.py"
+        (self.project / stale).write_bytes(b"old\n")
+        record["files"][stale] = fallback._sha(b"old\n")
+        (self.project / paths.FALLBACK_RECORD).write_text(json.dumps(record), encoding="utf-8")
+        updated = self.install()
+        self.assertEqual(updated.removed, [stale])
+        self.assertFalse((self.project / stale).exists())
+
+    def test_an_interrupted_installation_is_still_its_own(self) -> None:
+        self.install()
+        record = json.loads((self.project / paths.FALLBACK_RECORD).read_text(encoding="utf-8"))
+        # As if the process died after the record and before the files: some are missing, some are older.
+        missing = ".claude/agents/gvidanto-planner.md"
+        older = ".claude/gvidanto/README.md"
+        (self.project / missing).unlink()
+        (self.project / older).write_bytes(b"older\n")
+        record.update(complete=False, previous={older: fallback._sha(b"older\n")})
+        (self.project / paths.FALLBACK_RECORD).write_text(json.dumps(record), encoding="utf-8")
+        outcome = self.install()
+        self.assertEqual(sorted(outcome.written), sorted([missing, older]))
+        fallback.uninstall(self.project, root=ROOT)
+        self.assertEqual(snapshot(self.project), {})
+
+
+class RefusalTest(FallbackCase):
+    def test_a_file_it_did_not_write_is_never_overwritten(self) -> None:
+        for name in (".claude/skills/gvidanto-start/SKILL.md", ".claude/agents/gvidanto-planner.md",
+                     ".claude/gvidanto/notes.txt"):
+            with self.subTest(file=name):
+                self.put({name: "mine\n"})
+                self.refused(self.install, "did not write", name.rsplit("/", 1)[0] if "skills" in name or
+                             "gvidanto/" in name else name)
+                (self.project / name).unlink()
+                shutil.rmtree(self.project / ".claude")
+
+    def test_two_copies_are_never_enabled_at_once(self) -> None:
+        enabled = {"enabledPlugins": {"gvidanto@gvidanto": True, "other@market": True}}
+        cases = (
+            (self.config / "settings.json", "user settings"),
+            (self.project / ".claude" / "settings.json", "project settings"),
+            (self.project / ".claude" / "settings.local.json", "local settings"),
+        )
+        for path, label in cases:
+            with self.subTest(settings=label):
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(json.dumps(enabled), encoding="utf-8")
+                self.refused(self.install, "enabled for this project", "gvidanto@gvidanto", label)
+                path.unlink()
+        # A later scope turns it off: the local settings win over the project's.
+        self.put({".claude/settings.json": json.dumps(enabled),
+                  ".claude/settings.local.json": json.dumps({"enabledPlugins": {"gvidanto@gvidanto": False}})})
+        self.install()
+        fallback.uninstall(self.project, root=ROOT)
+
+    def test_settings_that_cannot_be_read_refuse(self) -> None:
+        self.put({".claude/settings.json": "{not json"})
+        self.refused(self.install, "cannot be read", "settings.json")
+
+    def test_a_session_that_loaded_the_plugin_refuses(self) -> None:
+        with mock.patch.dict(os.environ, {"CLAUDE_PLUGIN_ROOT": str(ROOT)}):
+            self.refused(self.install, "loaded the Gvidanto plugin")
+        with mock.patch.dict(os.environ, {"CLAUDE_PLUGIN_ROOT": str(self.tmp)}):
+            self.install()
+
+    def test_the_plugin_itself_and_a_copy_inside_the_project_are_refused(self) -> None:
+        self.refused(lambda: fallback.install(ROOT, root=ROOT, user_config=self.config), "own directory")
+        self.refused(lambda: fallback.install(ROOT / "skills", root=ROOT, user_config=self.config), "own directory")
+        self.install()
+        copy = self.project / ".claude" / "gvidanto"
+        self.refused(lambda: fallback.install(self.project, root=copy, user_config=self.config), "inside this project")
+        self.refused(lambda: fallback.install(self.tmp / "absent", root=ROOT, user_config=self.config),
+                     "does not exist")
+
+    def test_a_changed_installation_is_neither_updated_nor_removed(self) -> None:
+        self.install()
+        skill = self.project / ".claude" / "skills" / "gvidanto-status" / "SKILL.md"
+        skill.write_text(skill.read_text(encoding="utf-8") + "edited\n", encoding="utf-8")
+        self.refused(self.install, "changed: .claude/skills/gvidanto-status/SKILL.md")
+        self.refused(lambda: fallback.uninstall(self.project, root=ROOT), "changed: .claude/skills/gvidanto-status")
+        skill.unlink()
+        stranger = self.project / ".claude" / "gvidanto" / "gvidanto" / "local.py"
+        stranger.write_text("mine\n", encoding="utf-8")
+        self.refused(lambda: fallback.uninstall(self.project, root=ROOT),
+                     "not written by Gvidanto: .claude/gvidanto/gvidanto/local.py")
+        stranger.unlink()
+        fallback.uninstall(self.project, root=ROOT)
+        self.assertEqual(snapshot(self.project), {})
+
+    def test_a_record_it_did_not_write_is_refused(self) -> None:
+        for record in ('{"schema": 1, "files": {"../outside.txt": "x"}, "created_dirs": []}', "[]", "{broken"):
+            with self.subTest(record=record):
+                self.put({paths.FALLBACK_RECORD.as_posix(): record})
+                self.refused(lambda: fallback.uninstall(self.project, root=ROOT), "record")
+                self.refused(self.install, "record")
+                shutil.rmtree(self.project / ".claude")
+
+    def test_what_looks_like_gvidanto_without_a_record_is_left_alone(self) -> None:
+        self.put({".claude/skills/gvidanto-start/SKILL.md": "mine\n"})
+        self.refused(lambda: fallback.uninstall(self.project, root=ROOT), "no record",
+                     ".claude/skills/gvidanto-start")
+
+
+class LauncherTest(FallbackCase):
+    def test_the_guide_names_the_launcher_of_the_installation(self) -> None:
+        self.assertEqual(guide.launcher_for(ROOT), guide.DEFAULT_LAUNCHER)
+        self.install()
+        copy = self.project / ".claude" / "gvidanto"
+        self.assertEqual(guide.launcher_for(copy), guide.FALLBACK_LAUNCHER)
+        self.assertIn('"${CLAUDE_PROJECT_DIR}/.claude/gvidanto/scripts/gvidanto.py"', guide.FALLBACK_LAUNCHER)
+
+    def test_the_installed_module_runs_a_project_and_refuses_a_wake_up(self) -> None:
+        real_git(self.project, "init", "--quiet", "--initial-branch=main")
+        self.put({"app.py": "print('hello')\n"})
+        real_git(self.project, "add", "app.py")
+        real_git(self.project, "-c", "user.name=Example", "-c", "user.email=person@example.invalid",
+                 "commit", "--quiet", "-m", "start")
+        self.install()
+        launcher = self.project / ".claude" / "gvidanto" / "scripts" / "gvidanto.py"
+        elsewhere = self.tmp / "elsewhere"
+        elsewhere.mkdir()
+        started = run_launcher("start", "--repo", str(self.project), "--text", "Add a farewell function",
+                               "--simulate", "--json", cwd=elsewhere, launcher=launcher)
+        self.assertEqual(started.returncode, cli.EXIT_OK, started.stderr)
+        answer = json.loads(started.stdout.decode("utf-8"))
+        self.assertEqual(answer["action"]["action"], "SURVEY")
+        self.assertIn(guide.FALLBACK_LAUNCHER + " submit ", "\n".join(answer["guide"]))
+        self.assertNotIn("CLAUDE_PLUGIN_ROOT", "\n".join(answer["guide"]))
+        woken = run_launcher("continue", "--repo", str(self.project), "--json", cwd=elsewhere, launcher=launcher)
+        self.assertEqual(woken.returncode, cli.EXIT_BLOCKED)
+        refusal = json.loads(woken.stdout.decode("utf-8"))["error"]
+        self.assertEqual(refusal["code"], "NOT_CONTINUED")
+        self.assertIn("inside the project", refusal["message"])
+        # The run state stays when the fallback goes.
+        fallback.uninstall(self.project, root=ROOT)
+        self.assertFalse((self.project / ".claude").exists())
+        self.assertTrue((self.project / ".gvidanto").is_dir())
+
+
+    def test_doctor_of_the_copy_sees_the_plugin_enabled_as_well(self) -> None:
+        real_git(self.project, "init", "--quiet", "--initial-branch=main")
+        self.install()
+        launcher = self.project / ".claude" / "gvidanto" / "scripts" / "gvidanto.py"
+        env = dict(os.environ, CLAUDE_CONFIG_DIR=str(self.config))
+
+        def copies() -> dict[str, Any]:
+            done = run_launcher("doctor", "--repo", str(self.project), "--offline", "--json", cwd=self.tmp,
+                                env=env, launcher=launcher)
+            report = json.loads(done.stdout.decode("utf-8"))
+            (item,) = [item for item in report["capabilities"] if item["id"] == "plugin.copies"]
+            return item
+
+        self.assertEqual(copies()["status"], "PASS")
+        (self.config / "settings.json").write_text('{"enabledPlugins": {"gvidanto@gvidanto": true}}',
+                                                   encoding="utf-8")
+        item = copies()
+        self.assertEqual(item["status"], "FAIL")
+        self.assertIn("gvidanto@gvidanto (user settings", item["detail"])
+
+
+class CommandTest(FallbackCase):
+    def test_install_and_uninstall_from_the_command_line(self) -> None:
+        elsewhere = self.tmp / "elsewhere"
+        elsewhere.mkdir()
+        env = dict(os.environ, CLAUDE_CONFIG_DIR=str(self.config))
+        done = run_launcher("install-fallback", "--project", str(self.project), "--json", cwd=elsewhere, env=env)
+        self.assertEqual(done.returncode, cli.EXIT_OK, done.stderr)
+        answer = json.loads(done.stdout.decode("utf-8"))
+        self.assertEqual((answer["ok"], answer["module"]), (True, ".claude/gvidanto"))
+        self.assertIn("/gvidanto-start", answer["skills"])
+        again = run_launcher("install-fallback", "--project", str(self.project), cwd=elsewhere, env=env)
+        self.assertEqual(again.returncode, cli.EXIT_OK, again.stderr)
+        self.assertIn("Files written: 0", again.stdout.decode("utf-8"))
+        settings = self.project / ".claude" / "settings.local.json"
+        settings.write_text('{"enabledPlugins": {"gvidanto@gvidanto": true}}', encoding="utf-8")
+        refused = run_launcher("install-fallback", "--project", str(self.project), "--json", cwd=elsewhere, env=env)
+        self.assertEqual(refused.returncode, cli.EXIT_BLOCKED)
+        self.assertEqual(json.loads(refused.stdout.decode("utf-8"))["error"]["code"], "FALLBACK_REFUSED")
+        text = run_launcher("install-fallback", "--project", str(self.project), cwd=elsewhere, env=env)
+        self.assertEqual(text.returncode, cli.EXIT_BLOCKED)
+        self.assertIn("gvidanto@gvidanto (local settings", text.stderr.decode("utf-8"))
+        settings.unlink()
+        removed = run_launcher("uninstall-fallback", "--project", str(self.project), "--json", cwd=elsewhere, env=env)
+        self.assertEqual(removed.returncode, cli.EXIT_OK, removed.stderr)
+        self.assertEqual(snapshot(self.project), {})
+        usage = run_launcher("install-fallback", cwd=elsewhere, env=env)
+        self.assertEqual(usage.returncode, cli.EXIT_USAGE)
+
+
+if __name__ == "__main__":
+    unittest.main()

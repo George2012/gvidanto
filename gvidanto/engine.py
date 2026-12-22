@@ -3693,7 +3693,7 @@ class Engine:
             action,
             actions.actor_of(action),
             actions.role_of(action),
-            guide.for_action(action, session=self._session),
+            guide.for_action(action, launcher_hint=guide.launcher_for(self.plugin_root), session=self._session),
             render.status_text(state, now=self.clock()),
             _summary(state, self.clock()),
         )

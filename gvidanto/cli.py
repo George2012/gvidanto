@@ -269,6 +269,28 @@ def build_parser() -> argparse.ArgumentParser:
     cmd.add_argument("--only", nargs="+", choices=ACCEPTANCE_SCENARIOS, metavar="NAME",
                      help="run only these scenarios: " + ", ".join(ACCEPTANCE_SCENARIOS))
     cmd.add_argument("--json", action="store_true", help="print JSON instead of text")
+
+    cmd = commands.add_parser(
+        "install-fallback",
+        help="install the skills and agents into a project, without the plugin system",
+        description="Install the same sources into the project: the module into .claude/gvidanto/, the skills "
+        "into .claude/skills/gvidanto-<name>/ (commands /gvidanto-<name>) and the agents into "
+        ".claude/agents/gvidanto-<role>.md. A file this command did not write is never overwritten, and nothing "
+        "is installed while the Gvidanto plugin is enabled for the project: two copies are never enabled at "
+        "once. Running it again brings an earlier installation up to date.",
+    )
+    cmd.add_argument("--project", metavar="DIR", required=True, help="the project directory to install into")
+    cmd.add_argument("--json", action="store_true", help="print JSON instead of text")
+
+    cmd = commands.add_parser(
+        "uninstall-fallback",
+        help="remove what install-fallback installed in a project",
+        description="Remove exactly the files the installation recorded and the directories it created, so "
+        "that the project is as it was before. A changed file or a file the installation did not write stops "
+        "the removal before anything is deleted. The run state in .gvidanto/ and every setting stay.",
+    )
+    cmd.add_argument("--project", metavar="DIR", required=True, help="the project directory to remove it from")
+    cmd.add_argument("--json", action="store_true", help="print JSON instead of text")
     return parser
 
 
@@ -544,6 +566,28 @@ def _cmd_acceptance(args: argparse.Namespace) -> int:
     return EXIT_OK if report.ok else EXIT_BLOCKED
 
 
+def _cmd_fallback(args: argparse.Namespace) -> int:
+    from gvidanto import fallback
+
+    try:
+        if args.command == "install-fallback":
+            outcome = fallback.install(args.project)
+        else:
+            outcome = fallback.uninstall(args.project)
+    except UsageError:
+        raise
+    except GvidantoError as exc:
+        if args.json:
+            _write(_dump(_error(exc)))
+        else:
+            sys.stderr.write(f"gvidanto: {exc.code}: {exc.message}\n")
+            for problem in getattr(exc, "problems", None) or []:
+                sys.stderr.write(f"  - {problem}\n")
+        return EXIT_BLOCKED
+    _write(_dump(outcome.to_dict()) if args.json else fallback.render(outcome))
+    return EXIT_OK
+
+
 def _cmd_observe(args: argparse.Namespace) -> int:
     from gvidanto import ghapi, ghrest, observe
     from gvidanto.gitio import Git
@@ -586,6 +630,8 @@ _COMMANDS: dict[str, Callable[[argparse.Namespace], int]] = {
     "package": _cmd_package,
     "acceptance": _cmd_acceptance,
     "observe": _cmd_observe,
+    "install-fallback": _cmd_fallback,
+    "uninstall-fallback": _cmd_fallback,
 }
 
 
