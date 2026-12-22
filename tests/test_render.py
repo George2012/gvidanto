@@ -25,7 +25,7 @@ SHA_TWO = "3333333ccccccccccccccccccccccccccccccccc"
 
 def base():
     return {
-        "schema": 3, "project_id": "reports-export", "revision": 0, "created_at": T0, "updated_at": T0,
+        "schema": 4, "project_id": "reports-export", "revision": 0, "created_at": T0, "updated_at": T0,
         "language": None, "timezone": None,
         "repo": {"host": None, "slug": None, "target": "main", "backend": "none", "push": False},
         "request": {"text": "Add report export", "plan_source": None, "plan_only": False, "requester": None,
@@ -36,6 +36,7 @@ def base():
         "plan": None, "plan_version": 0, "execution": {"current": None, "phases": {}},
         "wait": None, "operations": [], "lease": None, "pause_requested": False,
         "counters": {"survey_rounds": 0, "actions": 0}, "views": {},
+        "loop_limits": {"same_error": 2, "fix_rounds": 3, "after_analysis": 1}, "issued": None, "limit": None,
     }
 
 
@@ -60,7 +61,23 @@ def grant(kind, decision, quote, at="2030-01-01T08:00:00Z", expires_at=None):
 def record(stage="READY", **changes):
     item = {"stage": stage, "branch": None, "worktree": None, "base_sha": None, "head_sha": None, "pr": None,
             "round": 0, "review_run": None, "commits": [], "verifications": [], "reviews": [], "open_findings": [],
-            "fix_rounds": 0, "pending_fix": None, "merge": None, "post_merge": None}
+            "fix_rounds": 0, "pending_fix": None, "merge": None, "post_merge": None,
+            "loop": {"unsuccessful": 0, "since_analysis": 0, "failures": [], "streaks": {}, "methods": [],
+                     "analysis": None, "analyses": []},
+            "disputes": {"pending": None, "results": [], "contested": [], "count": 0}}
+    if stage == "DISPUTE" and "disputes" not in changes:
+        # A phase in DISPUTE always holds the open dispute.
+        item["disputes"] = {
+            "pending": {"n": 1, "attempt": 1, "round": 1, "sha": SHA_TWO, "pr": 7, "agent": "expert-0001",
+                        "implementer": "P1-implement-1", "summary": "Kept the order.", "at": T0, "decided": [],
+                        "findings": [{"id": "R1", "fingerprint": "f" * 16, "note": "The order is specified.",
+                                      "finding": {"id": "R1"}}]},
+            "results": [], "contested": [], "count": 1,
+        }
+    if stage == "ANALYZE" and "loop" not in changes:
+        # A phase in ANALYZE always holds the analysis it asked for.
+        item["loop"] = {"unsuccessful": 3, "since_analysis": 0, "failures": [], "streaks": {}, "methods": [],
+                        "analysis": {"n": 1, "agent": "expert-0002", "sha": SHA_TWO, "at": T0}, "analyses": []}
     if stage in ("MERGING", "POST_MERGE") and "merge" not in changes:
         # The state of a phase that is being merged always holds what the gate allowed.
         item["merge"] = {"head": SHA_TWO, "base": SHA_BASE, "method": None, "merge_sha": None, "merged_at": None,
@@ -762,6 +779,8 @@ class PhaseStatusTest(Base):
         ("PR", "open or update the pull request of the phase", "module"),
         ("REVIEW", "a fresh Reviewer reviews the pull request", "agent: reviewer"),
         ("FIX", "the Implementer fixes the findings in the same branch", "agent: implementer"),
+        ("DISPUTE", "a fresh expert settles the disputed findings by evidence", "agent: expert"),
+        ("ANALYZE", "a fresh expert analyses why the fixes keep failing", "agent: expert"),
         ("MERGE_CHECK", "evaluate the merge gate on fresh data", "module"),
         ("MERGING", "reconcile the merge with the repository", "module"),
         ("POST_MERGE", "verify the target branch after the merge", "module"),
@@ -898,7 +917,7 @@ class WaitStatusTest(Base):
         ("WAIT_PERMISSION", "owner"),
         ("WAIT_CHECKS", "module"),
         ("WAIT_EXTERNAL_REVIEW", "module"),
-        ("WAIT_LIMIT", "module"),
+        ("WAIT_LIMIT", "owner"),
         ("PAUSED", "owner"),
         ("BLOCKED", "owner"),
     )
@@ -912,13 +931,16 @@ class WaitStatusTest(Base):
         """R-WAIT-2: each wait state stores the last observation and the next step."""
         for name, actor in self.ACTORS:
             with self.subTest(wait=name):
+                # A usage limit also says when it resets (here: not recorded) and that nothing wakes the run.
+                limit = ["The usage limit resets: unknown; run /gvidanto:resume when the limit resets."]
                 self.assertEqual(
                     self.lines(waiting(name)),
                     [
                         "Phase 1 of 2 (P1) · stage READY",
                         f"Waiting ({name}) since 2030-01-01 08:00 UTC: Two checks are pending",
+                        *(limit if name == "WAIT_LIMIT" else []),
                         f"Next: Look at the checks again. Acts next: {actor}.",
-                        NO_BACKGROUND,
+                        render.NO_WAKEUP if name == "WAIT_LIMIT" else NO_BACKGROUND,
                     ],
                 )
 
@@ -930,13 +952,13 @@ class WaitStatusTest(Base):
             "PAUSED": "Next: the run is paused; continue with /gvidanto:resume. Acts next: owner.",
             "WAIT_CHECKS": "Next: the module looks again on /gvidanto:resume. Acts next: module.",
             "WAIT_EXTERNAL_REVIEW": "Next: the module looks again on /gvidanto:resume. Acts next: module.",
-            "WAIT_LIMIT": "Next: the module looks again on /gvidanto:resume. Acts next: module.",
+            "WAIT_LIMIT": "Next: the owner decides how to continue. Acts next: owner.",
         }
         for name, line in expected.items():
             with self.subTest(wait=name):
                 lines = self.lines(waiting(name, next_step="", observation=""))
                 self.assertEqual(lines[1], f"Waiting ({name}) since 2030-01-01 08:00 UTC.")
-                self.assertEqual(lines[2], line)
+                self.assertEqual(lines[3 if name == "WAIT_LIMIT" else 2], line)
 
     def test_the_wait_wins_over_the_stage(self):
         value = at_stage("MERGE_CHECK")
@@ -1389,6 +1411,90 @@ class ToleranceTest(Base):
         value["questions"] = [question("Q1", "Which?", [("a", "", ""), ("b", "", "")], "zzz", status="resolved",
                                        answer=answer(None, "", False, "ok"))]
         self.render_all(value)
+
+
+class DistinctWaitTest(Base):
+    """P3-AC9: an idle action, a usage limit and a wait nothing can wake are told apart, with real times only."""
+
+    ISSUED = {"id": "P1-implement-0", "action": "IMPLEMENT", "phase_id": "P1", "at": T0, "last_at": T0,
+              "deadline": "2030-01-01T02:00:00Z", "count": 1}
+
+    def issued(self, **changes) -> dict:
+        value = at_stage("IMPLEMENT")
+        value["issued"] = dict(self.ISSUED, **changes)
+        return value
+
+    def text(self, value: dict, now: str | None = None) -> list[str]:
+        state.validate_state(copy.deepcopy(value))
+        return render.status_text(value, now=now)[:-1].split("\n")
+
+    def test_an_issued_action_and_its_deadline_are_shown(self):
+        lines = self.text(self.issued(), now="2030-01-01T01:00:00Z")
+        self.assertEqual(lines, [
+            "Phase 1 of 2 (P1) · stage IMPLEMENT",
+            "Issued: IMPLEMENT of phase P1 at 2030-01-01 00:00 UTC (action id P1-implement-0); a result is expected "
+            "by 2030-01-01 02:00 UTC.",
+            "Next: the Implementer implements the phase. Acts next: agent: implementer.",
+            NO_BACKGROUND,
+        ])
+        self.assertEqual(render.waiting(self.issued(), "2030-01-01T01:00:00Z")["condition"], "WORKING")
+
+    def test_an_overdue_action_makes_the_run_idle(self):
+        value = self.issued(count=3)
+        lines = self.text(value, now="2030-01-01T02:00:00Z")
+        self.assertIn("(action id P1-implement-0, issued again 2 times)", lines[1])
+        self.assertEqual(lines[2], "No result came in time: the run is idle. /gvidanto:resume issues the same action "
+                                   "again, with the same action id; nothing is done twice.")
+        waiting = render.waiting(value, "2030-01-01T02:00:00Z")
+        self.assertEqual((waiting["condition"], waiting["issued"]["id"]), ("IDLE", "P1-implement-0"))
+        # Without the current time nothing is claimed about being overdue.
+        self.assertNotIn("idle", render.status_text(value))
+        self.assertEqual(render.waiting(value)["condition"], "WORKING")
+
+    def test_a_usage_limit_shows_a_reset_time_only_when_one_is_recorded(self):
+        value = self.issued()
+        value["wait"] = {"state": "WAIT_LIMIT", "since": T0, "observation": "the Claude usage limit was reached",
+                         "next_step": "run /gvidanto:resume when the limit resets", "wake": "none"}
+        value["limit"] = {"at": T0, "until": None, "revision": 4}
+        lines = self.text(value)
+        self.assertEqual(lines[2], "The usage limit resets: unknown; run /gvidanto:resume when the limit resets.")
+        self.assertEqual(lines[-1], render.NO_WAKEUP)
+        self.assertIn("- The usage limit resets: unknown; run /gvidanto:resume when the limit resets",
+                      render.status_md(value))
+        value["limit"]["until"] = T5
+        self.assertEqual(self.text(value)[2], "The usage limit resets: 2030-01-01 09:30 UTC (as recorded).")
+        waiting = render.waiting(value)
+        self.assertEqual((waiting["condition"], waiting["limit_until"]), ("WAIT_LIMIT", T5))
+        self.assertNotIn("Next check", render.status_text(value))
+
+    def test_a_wait_nothing_can_wake_says_so_and_never_claims_a_watcher(self):
+        value = waiting("BLOCKED", wake="none")
+        lines = self.text(value)
+        self.assertEqual(lines[-1], "No automatic wake-up is configured or possible here: nothing watches this run. "
+                                    "To continue, run /gvidanto:resume")
+        self.assertEqual(render.waiting(value)["condition"], "NO_WAKEUP")
+        self.assertIn("- Wake-up: none: no automatic wake-up is configured or possible; nothing watches this run. "
+                      "Continue with /gvidanto:resume", render.status_md(value))
+        for text in (render.status_text(value), render.status_md(value)):
+            self.assertNotIn("Next check", text)
+            self.assertNotIn("will wake", text)
+
+    def test_a_pause_stays_its_own_condition(self):
+        value = waiting("PAUSED")
+        self.assertEqual(render.waiting(value)["condition"], "PAUSED")
+        self.assertEqual(render.waiting(waiting("NEEDS_OWNER"))["condition"], "NEEDS_OWNER")
+
+    def test_loop_protection_and_disputes_appear_in_the_phase_status(self):
+        value = at_stage("FIX", pending_fix={"source": "verify", "method": "bisect"})
+        value["execution"]["phases"]["P1"]["loop"].update(
+            unsuccessful=2, failures=[{"n": 1, "source": "verify", "sha": SHA_ONE, "round": None, "at": T0,
+                                       "counted": True, "errors": []}])
+        value["execution"]["phases"]["P1"]["disputes"].update(
+            count=1, results=[{"finding": "R1", "outcome": "upheld"}])
+        text = render.status_md(value)
+        self.assertIn("- Diagnostic method of the next fix: bisect", text)
+        self.assertIn("- Unsuccessful fix rounds: 2 (analyses by an expert: 0)", text)
+        self.assertIn("- Disputes: 1 (R1 upheld)", text)
 
 
 class InjectionTest(Base):

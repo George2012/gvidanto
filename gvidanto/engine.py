@@ -34,12 +34,14 @@ from pathlib import Path
 from typing import Any, Callable, Mapping
 
 from gvidanto import actions, agentio, briefs, ciwait, gate, ghapi, ghrest, guide, intake, journal, paths, proc, render
+from gvidanto import expert
 from gvidanto import grants as rights
 from gvidanto import lease as leases
+from gvidanto import loop as loops
 from gvidanto import plan as planning
 from gvidanto import review, survey, verify, workspace
 from gvidanto.branchstore import MARKER_NAME, BranchStore
-from gvidanto.clock import Clock, seconds_between, utc_now
+from gvidanto.clock import Clock, is_time, parse_time, seconds_between, shifted, utc_now
 from gvidanto.errors import (
     ActionMismatch,
     Conflict,
@@ -66,6 +68,8 @@ from gvidanto.state import (
     is_granted,
     is_owner_id,
     is_project_id,
+    loop_limit_problems,
+    loop_limits as state_loop_limits,
     make_project_id,
     new_state,
     next_phase,
@@ -86,9 +90,6 @@ from gvidanto.textutil import (
     write_text_atomic,
 )
 
-#: Fix rounds of one phase before the run stops and asks the owner.
-MAX_FIX_ROUNDS = 5
-
 #: Rights that only matter when something leaves this machine. A run that
 #: pushes nothing is not asked about them.
 REMOTE_KINDS = ("push", "pull_request", "merge", "comment", "deploy", "paid")
@@ -103,13 +104,14 @@ AGENT_PREFIX = "gvidanto:"
 AGENT_FALLBACK_PREFIX = "gvidanto-"
 
 PAUSED_REASON = "the run is paused; nothing new is issued until it is resumed"
+LIMIT_REASON = "the Claude usage limit was reached; nothing new is issued until the run is resumed"
 ORDER_REASON = "the plan is ready; execution was not ordered"
 DONE_REASON = "every phase is done"
 NO_RUN_REASON = "there is no Gvidanto run in this project"
 
 _REQUEST_KEYS = {
     "text", "plan_file", "target", "project", "language", "plan_only", "simulate", "grants", "store", "store_public",
-    "merge_method",
+    "merge_method", "loop",
 }
 #: The order in which a merge method is chosen when the plan and the request name none
 #: the repository allows (D-056).
@@ -129,7 +131,9 @@ _TRANSPORT_HELPER = re.compile(r"^[A-Za-z0-9+.-]+::")
 _SAFE_ARGUMENT = re.compile(r"^[A-Za-z0-9._/-]+\Z")
 _CONTROL = re.compile(r"[\x00-\x1f\x7f]")
 
-_EMPTY_SUMMARY = {"project_id": None, "revision": None, "mode": None, "prep": None, "wait": None, "language": None}
+_EMPTY_SUMMARY = {
+    "project_id": None, "revision": None, "mode": None, "prep": None, "wait": None, "language": None, "waiting": None,
+}
 
 
 @dataclass(frozen=True)
@@ -147,11 +151,21 @@ class _NotSent(Exception):
 
 @dataclass(frozen=True)
 class Block:
-    """Why a run cannot go on by itself, and what the owner can do."""
+    """Why a run cannot go on by itself, and what the owner can do.
+
+    ``wait_state`` is the wait state the stop is recorded as: ``BLOCKED``, or
+    ``NEEDS_OWNER`` when the module exhausted its own ways and one decision
+    of the owner is needed (R-WAIT-9, R-REVIEW-3). ``wake`` says what can
+    continue the run: ``manual`` (the owner acts) or ``none`` (an outside
+    fact, which nothing in this environment watches: only ``resume`` looks
+    again).
+    """
 
     reason: str
     recommendation: str
     question: str
+    wait_state: str = "BLOCKED"
+    wake: str = "manual"
 
 
 #: Every way this version stops a run. The reason starts the stored
@@ -188,6 +202,7 @@ BLOCKS: Mapping[str, Block] = {
         "The merge was sent, and no answer came, or GitHub could not be read afterwards. Nothing is sent again "
         "blindly: on resume the pull request is read first.",
         "Do you want to check again later?",
+        wake="none",
     ),
     "merged_unreviewed": Block(
         "the pull request was merged at a commit that was not reviewed",
@@ -211,6 +226,7 @@ BLOCKS: Mapping[str, Block] = {
         "the merge could not be confirmed",
         "GitHub or the remote could not be read, so the merge is not confirmed yet. Continue with resume later.",
         "Do you want to check again later?",
+        wake="none",
     ),
     "no_adapter": Block(
         "the project has no GitHub repository as its origin; use --simulate or the demo",
@@ -228,6 +244,7 @@ BLOCKS: Mapping[str, Block] = {
         "Checks are still running, or GitHub did not answer, or has not computed the mergeability yet. "
         "Continue with resume later: the gate reads every fact again.",
         "Do you want to check again later?",
+        wake="none",
     ),
     "right_refused": Block(
         "a right that every phase needs was not granted",
@@ -250,15 +267,21 @@ BLOCKS: Mapping[str, Block] = {
         "new run.",
         "Do you want to restate the goal?",
     ),
-    "dispute": Block(
-        "dispute handling is not part of this version",
-        "The Implementer disputes a review finding. Settle the finding yourself; nothing was committed.",
-        "Is the disputed finding justified?",
+    "dispute_unsettled": Block(
+        "a disputed finding could not be settled by evidence",
+        "A fresh expert either upheld the finding and the Implementer disputes it again, or two experts could not "
+        "decide it. Nothing was committed and the finding stands: it blocks the merge until a review drops it. The "
+        "evidence of both sides is listed.",
+        "Shall the Implementer fix the finding as the Reviewer describes it?",
+        wait_state="NEEDS_OWNER",
     ),
     "loop": Block(
         "loop protection",
-        "The phase did not pass after the allowed number of fix rounds. A limit never approves a change.",
-        "Do you want to look at the remaining failures yourself?",
+        "The phase did not pass within the allowed fix rounds, also after an independent analysis. A limit never "
+        "approves a change: nothing was merged. The failures, their commits and fingerprints, and the expert's "
+        "recommendation are listed.",
+        "Do you want to fix the remaining failure yourself, or stop this phase?",
+        wait_state="NEEDS_OWNER",
     ),
     "review_blocked": Block(
         "the Reviewer could not verify the change",
@@ -295,6 +318,7 @@ BLOCKS: Mapping[str, Block] = {
         "GitHub did not say whether the repository is private or which workflows are active. Nothing was pushed. "
         "Continue with resume later: the facts are read again.",
         "Do you want to check again later?",
+        wake="none",
     ),
     "pr_closed_earlier": Block(
         "a pull request of an earlier attempt for this phase is closed",
@@ -332,6 +356,24 @@ def block_for(observation: str) -> Block:
         if observation.startswith(block.reason):
             return block
     return _GENERIC_BLOCK
+
+
+def is_stop(wait: dict[str, Any] | None) -> bool:
+    """Whether ``wait`` is a stop that only the owner or ``resume`` ends.
+
+    Every ``BLOCKED`` wait is one; a ``NEEDS_OWNER`` wait is one when a
+    block put it there (loop protection, an unsettled dispute), and not when
+    it only waits for the answer to a product question.
+    """
+    if wait is None:
+        return False
+    if wait["state"] == "BLOCKED":
+        return True
+    if wait["state"] != "NEEDS_OWNER":
+        return False
+    return any(
+        block.wait_state == "NEEDS_OWNER" and wait["observation"].startswith(block.reason) for block in BLOCKS.values()
+    )
 
 
 @dataclass(frozen=True)
@@ -381,9 +423,27 @@ def _phase_action(state: dict[str, Any]) -> Pending:
         return Pending("IMPLEMENT", current, f"phase {current} is ready to be implemented")
     if stage == "FIX":
         fix = record["pending_fix"] or {}
+        if fix.get("upheld"):
+            names = ", ".join(fix["upheld"])
+            return Pending("IMPLEMENT", current, f"an expert upheld {names}: the findings have to be fixed")
         if fix.get("source") == "review":
             return Pending("IMPLEMENT", current, f"the findings of review round {record['round']} have to be fixed")
         return Pending("IMPLEMENT", current, "the failed checks have to be fixed")
+    if stage == "DISPUTE":
+        pending = record["disputes"]["pending"]
+        names = ", ".join(item["id"] for item in pending["findings"])
+        return Pending(
+            "DISPUTE",
+            current,
+            f"the Implementer disputes {names} of review round {pending['round']}: a fresh expert decides by evidence",
+        )
+    if stage == "ANALYZE":
+        count = record["loop"]["unsuccessful"]
+        return Pending(
+            "ANALYZE",
+            current,
+            f"{count} unsuccessful fix rounds in phase {current}: a fresh expert analyses the failures",
+        )
     if stage == "VERIFY":
         return Pending("VERIFY", current, f"commit {_short(record['head_sha'])} has to be checked in a clean copy")
     if stage == "PR":
@@ -414,8 +474,10 @@ def next_action(state: dict[str, Any], *, ignore_pause: bool = False) -> Pending
     if state["pause_requested"] and not ignore_pause:
         return Pending("NONE", current, PAUSED_REASON)
     wait = state["wait"]
-    if wait is not None and wait["state"] == "BLOCKED":
+    if is_stop(wait):
         return Pending("ESCALATE", current, wait["observation"].strip() or _GENERIC_BLOCK.reason)
+    if state["limit"] is not None and not ignore_pause:
+        return Pending("NONE", current, LIMIT_REASON)
     waiting = open_questions(state)
     if waiting:
         # An open question always goes to the owner first: no plan, no phase
@@ -439,6 +501,37 @@ def next_action(state: dict[str, Any], *, ignore_pause: bool = False) -> Pending
     if prep == "DONE":
         return Pending("NONE", None, DONE_REASON)
     return _phase_action(state)
+
+
+def action_key(state: dict[str, Any], pending: Pending) -> str | None:
+    """The identifier of an agent action: the same as long as the same work is asked for.
+
+    It names the brief and the result file, and the record of what was
+    issued (``state["issued"]``): issuing the same action again, after an
+    interruption or a long silence, gives the same identifier.
+    """
+    name = pending.name
+    counters = state["counters"]
+    if name == "SURVEY":
+        return f"survey-r{counters['survey_rounds'] + 1}"
+    if name == "PLAN":
+        return f"plan-v{state['plan_version'] + 1}-r{counters['survey_rounds']}"
+    record = state["execution"]["phases"].get(pending.phase_id) if pending.phase_id is not None else None
+    if record is None:
+        return None
+    phase_id = pending.phase_id
+    if name == "IMPLEMENT":
+        # A result that disputes a finding commits nothing: the next one gets its own files.
+        count = record["disputes"]["count"]
+        return f"{phase_id}-implement-{len(record['commits'])}" + (f"-d{count}" if count else "")
+    if name == "REVIEW":
+        return f"{phase_id}-review-r{record['round']}"
+    if name == "DISPUTE":
+        open_dispute = record["disputes"]["pending"]
+        return f"{phase_id}-dispute-{open_dispute['n']}-a{open_dispute['attempt']}"
+    if name == "ANALYZE":
+        return f"{phase_id}-analysis-{record['loop']['analysis']['n']}"
+    return None
 
 
 # -- validation of what comes in --------------------------------------------------
@@ -508,6 +601,8 @@ def validate_request(request: Any) -> dict[str, Any]:
         problems.append(f"request.store: expected {' or '.join(STORE_KINDS)}")
     if request.get("merge_method") is not None and request.get("merge_method") not in MERGE_METHODS:
         problems.append(f"request.merge_method: expected {', '.join(MERGE_METHODS)} or null")
+    if request.get("loop") is not None:
+        problems.extend(loop_limit_problems(request["loop"], "request.loop"))
     target, project, language = request.get("target"), request.get("project"), request.get("language")
     if _is_text(target) and not is_branch_name(target):
         problems.append(f"request.target: not a valid branch name: {target!r}")
@@ -549,6 +644,7 @@ def validate_request(request: Any) -> dict[str, Any]:
         "store": request.get("store", "local"),
         "store_public": request.get("store_public", False),
         "merge_method": request.get("merge_method"),
+        "loop": state_loop_limits(request.get("loop")),
     }
 
 
@@ -672,7 +768,7 @@ def _names(names: Any, limit: int = 5) -> str:
     return quoted_names(names, limit)
 
 
-def _summary(state: dict[str, Any]) -> dict[str, Any]:
+def _summary(state: dict[str, Any], now: str | None = None) -> dict[str, Any]:
     wait = state["wait"]
     return {
         "project_id": state["project_id"],
@@ -681,6 +777,7 @@ def _summary(state: dict[str, Any]) -> dict[str, Any]:
         "prep": state["prep"],
         "wait": wait["state"] if wait is not None else None,
         "language": state["language"],
+        "waiting": render.waiting(state, now),
     }
 
 
@@ -700,17 +797,37 @@ def _under(path: str, touched: list[str]) -> bool:
     return any(path == entry or (entry.endswith("/") and path.startswith(entry)) for entry in touched)
 
 
-def _block(state: dict[str, Any], code: str, *, now: str, detail: str = "", recheck: bool = False) -> dict[str, Any]:
-    """Stop the run with a recorded reason; returns the event to store."""
+def _block(
+    state: dict[str, Any], code: str, *, now: str, detail: str = "", recheck: bool = False, advice: str = ""
+) -> dict[str, Any]:
+    """Stop the run with a recorded reason; returns the event to store.
+
+    ``advice`` is added to the recommendation of the block, for example the
+    recommendation of an expert.
+    """
     block = BLOCKS[code]
     observation = block.reason if not detail else f"{block.reason}: {squeeze(redact(detail))}"
-    set_wait(state, "BLOCKED", now=now, observation=observation, next_step=block.recommendation)
+    next_step = block.recommendation if not advice else f"{block.recommendation} {squeeze(redact(advice))}"
+    set_wait(state, block.wait_state, now=now, observation=observation, next_step=next_step, wake=block.wake)
     if recheck:
         # The reason is a fact that can change: ``resume`` looks again.
         state["counters"]["recheck"] = 1
     else:
         state["counters"].pop("recheck", None)
     return {"event": "blocked", "code": code, "observation": observation}
+
+
+def _to_answer(record: dict[str, Any]) -> list[dict[str, Any]]:
+    """The open findings the next fix must answer: those of the review, minus the ones an expert rejected.
+
+    A finding an expert rejected stays open until a review drops it; the
+    Implementer does not answer it again.
+    """
+    fix = record["pending_fix"] or {}
+    if fix.get("source") != "review":
+        return []
+    wanted = fix.get("findings")
+    return [item for item in record["open_findings"] if wanted is None or item["id"] in wanted]
 
 
 def settle(state: dict[str, Any], now: str) -> None:
@@ -721,7 +838,7 @@ def settle(state: dict[str, Any], now: str) -> None:
     wait = state["wait"]
     if state["pause_requested"]:
         # A pause hides an ordinary wait and keeps a stop that needs the owner.
-        if wait is None or wait["state"] not in ("PAUSED", "BLOCKED", "DONE"):
+        if wait is None or not (wait["state"] in ("PAUSED", "DONE") or is_stop(wait)):
             set_wait(
                 state,
                 "PAUSED",
@@ -732,9 +849,27 @@ def settle(state: dict[str, Any], now: str) -> None:
         return
     pending = next_action(state)
     if pending.name == "ESCALATE":
-        if wait is None or wait["state"] != "BLOCKED":
+        if not is_stop(wait):
             block = block_for(pending.reason)
-            set_wait(state, "BLOCKED", now=now, observation=pending.reason, next_step=block.recommendation)
+            set_wait(
+                state, block.wait_state, now=now, observation=pending.reason, next_step=block.recommendation,
+                wake=block.wake,
+            )
+    elif pending.name == "NONE" and pending.reason == LIMIT_REASON:
+        limit = state["limit"]
+        until = limit["until"]
+        set_wait(
+            state,
+            "WAIT_LIMIT",
+            now=now,
+            observation=(
+                f"the Claude usage limit was reached; it resets at {until} as recorded"
+                if until is not None
+                else "the Claude usage limit was reached; the time it resets is unknown"
+            ),
+            next_step=f"run {render.RESUME_COMMAND} when the limit resets; the same action is issued again",
+            wake="none",
+        )
     elif pending.name == "NONE":
         ordered = state["prep"] != "ORDER"
         set_wait(
@@ -879,17 +1014,59 @@ class Engine:
         return [{"event": "lease_taken", "owner": self.owner, "generation": held["generation"],
                  "expires_at": held["expires_at"]}]
 
-    def _hold_for_agent(self, state: dict[str, Any], now: str) -> None:
+    def _agent_seconds(self) -> int:
+        return max(self.lease_seconds, leases.AGENT_SECONDS)
+
+    def _hold_for_agent(self, state: dict[str, Any], now: str) -> list[dict[str, Any]]:
         """Before a save: fit the lease this manager holds to the action that comes next.
 
         An agent may work for an hour while its manager saves nothing; with
         the short lease a second manager would be shown the same action and
         start the same work. So the lease lasts until an agent can answer,
         and is short again once the next action is not an agent's (D-046).
+
+        It also keeps the record of the agent action that is out
+        (``state["issued"]``); the events to store with the save.
         """
         agent = actions.spec_for(next_action(state).name).actor == actions.ACTOR_AGENT
-        seconds = max(self.lease_seconds, leases.AGENT_SECONDS) if agent else self.lease_seconds
+        seconds = self._agent_seconds() if agent else self.lease_seconds
         leases.fit(state, self.owner, now, seconds)
+        return self._track_issued(state, now)
+
+    def _track_issued(self, state: dict[str, Any], now: str) -> list[dict[str, Any]]:
+        """Record which agent action is out, since when, and until when a result is expected.
+
+        The identifier comes from the state (:func:`action_key`), so the
+        same work keeps its identifier. When the time for a result has passed
+        the same action is issued again: the record counts it, nothing else
+        changes. While the run is paused or limited nothing new is recorded.
+        """
+        waited = next_action(state, ignore_pause=True)
+        agent = actions.spec_for(waited.name).actor == actions.ACTOR_AGENT
+        key = action_key(state, waited) if agent else None
+        issued = state["issued"]
+        if key is None:
+            state["issued"] = None
+            return []
+        if issued is not None and issued["id"] != key:
+            issued = state["issued"] = None
+        if state["pause_requested"] or state["limit"] is not None or is_stop(state["wait"]):
+            return []
+        deadline = shifted(now, self._agent_seconds())
+        if issued is None:
+            state["issued"] = {
+                "id": key, "action": waited.name, "phase_id": waited.phase_id, "at": now, "last_at": now,
+                "deadline": deadline, "count": 1,
+            }
+            return []
+        if seconds_between(issued["deadline"], now) < 0:
+            return []
+        issued.update(last_at=now, deadline=deadline, count=issued["count"] + 1)
+        return [{"event": "action_reissued", "id": key, "action": waited.name, "count": issued["count"]}]
+
+    def _overdue(self, state: dict[str, Any], now: str) -> bool:
+        issued = state["issued"]
+        return issued is not None and seconds_between(issued["deadline"], now) >= 0
 
     # -- public calls ---------------------------------------------------------
 
@@ -973,6 +1150,7 @@ class Engine:
             plan_only=wanted["plan_only"],
             language=wanted["language"],
             merge_method=wanted["merge_method"],
+            loop=wanted["loop"],
         )
         for item in wanted["grants"]:
             # A decision given with the request is stored like an answer:
@@ -990,7 +1168,7 @@ class Engine:
             )
         lease_events = self._take_lease(state, now)
         settle(state, now)
-        self._hold_for_agent(state, now)
+        lease_events += self._hold_for_agent(state, now)
 
         workspace.ensure_excluded(self.project, runner=self.runner)
         event = {
@@ -1024,18 +1202,22 @@ class Engine:
             raise ValidationError("the revision is a whole number from 0")
         state = self.store.load(self._active())
         accepted = state["revision"]
-        if state["pause_requested"]:
-            # A paused run takes one thing: the result of the action that was
-            # issued just before the pause, for the revision it was issued
-            # at. The pause itself moved the revision by one. Once that
-            # result is in, or when nothing was pending, nothing is taken.
+        limit = state["limit"]
+        if state["pause_requested"] or limit is not None:
+            # A paused or limited run takes one thing: the result of the
+            # action that was issued just before the pause or the limit, for
+            # the revision it was issued at. Recording the pause or the limit
+            # moved the revision by one. Once that result is in, or when
+            # nothing was pending, nothing is taken.
             if expected_revision == state["revision"]:
+                why = "paused" if state["pause_requested"] else "stopped at the Claude usage limit"
                 raise ActionMismatch(
-                    "the run is paused: no action is issued, so no result is recorded until it is resumed",
+                    f"the run is {why}: no action is issued, so no result is recorded until it is resumed",
                     detail={"pending": "NONE", "submitted": action_name},
                 )
-            if state["counters"].get("paused_from") == state["revision"] - 1:
-                accepted = state["revision"] - 1
+            before = state["revision"] - 1
+            if state["counters"].get("paused_from") == before or (limit is not None and limit["revision"] == before):
+                accepted = before
         if expected_revision != accepted:
             raise StaleRevision(
                 f"the result was made for revision {expected_revision}, but the run is at revision "
@@ -1065,7 +1247,7 @@ class Engine:
         if notes:
             events.append({"event": "result_repaired", "action": action_name, "notes": notes})
         settle(new, now)
-        self._hold_for_agent(new, now)
+        events += self._hold_for_agent(new, now)
         self.store.save(new, expected_revision=state["revision"], events=events)
         self._ensure_records(new)
         return self._step({})
@@ -1078,6 +1260,7 @@ class Engine:
             text = "There is no Gvidanto run in this project. Start one with /gvidanto:start\n"
             return Result(action, actions.ACTOR_NONE, None, guide.for_status(), text, dict(_EMPTY_SUMMARY))
         state = self.store.read_only_load(active)
+        now = self.clock()
         pending = next_action(state)
         inputs: dict[str, Any] = {"read_only": True}
         if pending.name == "ASK_OWNER":
@@ -1090,8 +1273,8 @@ class Engine:
             actions.actor_of(action),
             actions.role_of(action),
             guide.for_status(),
-            render.status_text(state),
-            _summary(state),
+            render.status_text(state, now=now),
+            _summary(state, now),
         )
 
     def pause(self) -> Result:
@@ -1108,6 +1291,42 @@ class Engine:
         except LeaseHeld:
             # The owner may ask for a pause from any session; the manager that holds the run sees it next.
             return self.status()
+
+    def limit(self, until: Any = None) -> Result:
+        """Record that the Claude usage limit was reached (``WAIT_LIMIT``).
+
+        Like a pause it can be recorded from any session; nothing is closed,
+        deleted or undone, and nothing new is issued until ``resume``.
+        ``until`` is the reset time when one is known, as UTC
+        ``YYYY-MM-DDTHH:MM:SSZ``; without it the time is shown as unknown.
+        Nothing wakes the run at that time: ``resume`` continues it.
+        """
+        if until is not None and not is_time(until):
+            raise ValidationError(
+                "the reset time is not valid; nothing was recorded",
+                problems=["until: expected a UTC time such as 2030-01-31T18:00:00Z, or nothing when it is unknown"],
+            )
+        state = self.store.load(self._active())
+        now = self.clock()
+        if until is not None and seconds_between(now, until) <= 0:
+            raise ValidationError(
+                "the reset time has passed; nothing was recorded",
+                problems=[f"until: {until} is not after {now}; run resume instead"],
+            )
+        new = copy.deepcopy(state)
+        earlier = state["limit"]
+        new["limit"] = {
+            "at": earlier["at"] if earlier is not None else now,
+            "until": until,
+            "revision": earlier["revision"] if earlier is not None else state["revision"],
+        }
+        # The session that reached the limit gives the run back: after the
+        # reset any session may continue it.
+        leases.release(new, self.owner, now)
+        settle(new, now)
+        if new != state:
+            self.store.save(new, expected_revision=state["revision"], events=[{"event": "limit_recorded", "until": until}])
+        return self.status()
 
     def resume(self, payload: Any = None) -> Result:
         """Continue the run. Resuming carries no answer and grants nothing.
@@ -1128,15 +1347,18 @@ class Engine:
             new["pause_requested"] = False
             events.append({"event": "resumed"})
         new["counters"].pop("paused_from", None)
+        if new["limit"] is not None:
+            new["limit"] = None
+            events.append({"event": "limit_cleared"})
         wait = new["wait"]
-        if wait is not None and wait["state"] == "PAUSED":
+        if wait is not None and wait["state"] in ("PAUSED", "WAIT_LIMIT"):
             new["wait"] = None
-        elif wait is not None and wait["state"] == "BLOCKED" and new["counters"].get("recheck"):
+        elif is_stop(wait) and new["counters"].get("recheck"):
             new["wait"] = None
             new["counters"].pop("recheck", None)
             events.append({"event": "block_rechecked", "observation": wait["observation"]})
         missing = self._missing_work(new)
-        blocked = new["wait"] is not None and new["wait"]["state"] == "BLOCKED"
+        blocked = is_stop(new["wait"])
         if missing and not blocked:
             events.append(_block(new, "missing_work", now=now, detail="; ".join(missing), recheck=True))
         elif not blocked:
@@ -1145,9 +1367,9 @@ class Engine:
                 # A review of a commit the pull request left would be refused: say so now.
                 events.append(_block(new, "pr_head", now=now, detail=moved, recheck=True))
         settle(new, now)
-        if new != state:
+        if new != state or self._overdue(new, now):
             events += self._take_lease(new, now)
-            self._hold_for_agent(new, now)
+            events += self._hold_for_agent(new, now)
             self.store.save(new, expected_revision=state["revision"], events=events)
         return self._step({})
 
@@ -1169,7 +1391,7 @@ class Engine:
         events = self._take_lease(new, now)
         self._to_execution(new)
         settle(new, now)
-        self._hold_for_agent(new, now)
+        events += self._hold_for_agent(new, now)
         events.insert(0, {"event": "execution_ordered", "quote": redact(payload["quote"].strip())})
         self.store.save(new, expected_revision=state["revision"], events=events)
         return self._step({})
@@ -1212,13 +1434,16 @@ class Engine:
             # a save; but no action is shown while another manager holds the run.
             free = self._lease_free(state, self.clock())
             pending = next_action(state)
-            if free and actions.spec_for(pending.name).actor == actions.ACTOR_AGENT:
+            agent = actions.spec_for(pending.name).actor == actions.ACTOR_AGENT
+            if agent and (free or self._overdue(state, self.clock())):
                 # An agent's work is handed to one manager only: the lease is taken
-                # and saved first, so a second manager is refused (D-046).
+                # and saved first, so a second manager is refused (D-046). An
+                # action whose result did not come in time is issued again here:
+                # the same identifier, recorded once more (R-WAIT-2).
                 taken = copy.deepcopy(state)
                 now = self.clock()
                 events = self._take_lease(taken, now)
-                self._hold_for_agent(taken, now)
+                events += self._hold_for_agent(taken, now)
                 self.store.save(taken, expected_revision=state["revision"], events=events)
                 continue
             if actions.spec_for(pending.name).actor == actions.ACTOR_MODULE:
@@ -1252,7 +1477,7 @@ class Engine:
             events = self._take_lease(new, now)
             events += performer(new, pending, now)
             settle(new, now)
-            self._hold_for_agent(new, now)
+            events += self._hold_for_agent(new, now)
             # A performer may have stored the intent of an external write on the way:
             # ``new`` then carries the revision of that save.
             self.store.save(new, expected_revision=new["revision"], events=events)
@@ -1292,6 +1517,8 @@ class Engine:
             "SHOW_PLAN": self._on_show,
             "IMPLEMENT": self._on_implement,
             "REVIEW": self._on_review,
+            "DISPUTE": self._on_dispute,
+            "ANALYZE": self._on_analyze,
         }
 
     # -- start: facts about the project -----------------------------------------
@@ -1657,8 +1884,11 @@ class Engine:
             record["pending_fix"] = {"source": "verify", "sha": head, "failures": failures}
             record["fix_rounds"] += 1
             record["stage"] = "FIX"
-            if record["fix_rounds"] > MAX_FIX_ROUNDS:
-                events.append(_block(state, "loop", now=now, detail=f"{record['fix_rounds']} fix rounds in {phase_id}"))
+            errors = [
+                {"fingerprint": verify.failure_fingerprint(check), "label": verify.failure_label(check)}
+                for check in failures
+            ]
+            events += self._failed(state, phase_id, source="verify", errors=errors, now=now)
         else:
             # ABSENT is not a pass: it is recorded as what it is, and the
             # review sees that no check ran.
@@ -2156,16 +2386,16 @@ class Engine:
         phase = phase_plan(state, phase_id)
         fix = record["pending_fix"] or {}
         kind = "fix" if record["stage"] == "FIX" else "implement"
-        reviewed = record["open_findings"] if fix.get("source") == "review" else []
+        reviewed = _to_answer(record)
         result = _clean(
             validate_implementation(
                 obj, criteria_ids=[item["id"] for item in phase["criteria"]], findings=reviewed
             )
         )
-        disputed = [answer["id"] for answer in result["findings"] if answer["resolution"] == "disputed"]
+        disputed = [answer for answer in result["findings"] if answer["resolution"] == "disputed"]
         if disputed:
             # Nothing is committed: a dispute is settled first, with evidence.
-            return [_block(state, "dispute", now=now, detail=f"{phase_id}: {', '.join(disputed)}")]
+            return self._open_dispute(state, phase_id, result, disputed, now)
 
         worktree = self._worktree(record)
         git = Git(str(worktree), runner=self.runner)
@@ -2269,6 +2499,9 @@ class Engine:
                 "verdict": verdict,
             }
         ]
+        # The evidence an expert found against a finding was given to this
+        # review; the report decides, and the evidence is not given again.
+        record["disputes"]["contested"] = []
         if verdict == "PASS":
             record["open_findings"] = []
             record["stage"] = "MERGE_CHECK"
@@ -2281,10 +2514,326 @@ class Engine:
             }
             record["fix_rounds"] += 1
             record["stage"] = "FIX"
-            if record["fix_rounds"] > MAX_FIX_ROUNDS:
-                events.append(_block(state, "loop", now=now, detail=f"{record['fix_rounds']} fix rounds in {phase_id}"))
+            errors = review.errors_of(entry)
+            events += self._failed(state, phase_id, source="review", errors=errors, now=now, round=record["round"])
         else:
             events.append(_block(state, "review_blocked", now=now, detail="; ".join(entry["unverified"])))
+        return events
+
+    # -- loop protection, disputes and analyses (R-WAIT-9, R-REVIEW-3) ---------------------
+
+    def _failed(
+        self,
+        state: dict[str, Any],
+        phase_id: str,
+        *,
+        source: str,
+        errors: list[dict[str, str]],
+        now: str,
+        round: int | None = None,
+    ) -> list[dict[str, Any]]:
+        """Record a failure of the phase and decide what follows: a fix, an analysis or the owner.
+
+        ``record["pending_fix"]`` is already set for the next fix. Nothing
+        here ever approves: every way out is another fix, an analysis by a
+        fresh expert, or a stop that needs the owner.
+        """
+        record = state["execution"]["phases"][phase_id]
+        loop = record["loop"]
+        head = record["head_sha"]
+        last = record["commits"][-1] if record["commits"] else None
+        made_by_fix = last is not None and last["kind"] == "fix" and last["sha"] == head
+        entry, assigned = loops.record_failure(
+            loop,
+            source=source,
+            sha=head,
+            errors=errors,
+            fix=made_by_fix,
+            same_error=state["loop_limits"]["same_error"],
+            now=now,
+            round=round,
+        )
+        events: list[dict[str, Any]] = [
+            {
+                "event": "failure_recorded",
+                "phase": phase_id,
+                "source": source,
+                "sha": head,
+                "counted": entry["counted"],
+                "unsuccessful": loop["unsuccessful"],
+                "fingerprints": [item["fingerprint"] for item in entry["errors"]],
+            }
+        ]
+        if assigned is not None:
+            record["pending_fix"]["method"] = assigned["method"]
+            events.append(
+                {
+                    "event": "diagnostic_method_assigned",
+                    "phase": phase_id,
+                    "method": assigned["method"],
+                    "fingerprint": assigned["fingerprint"],
+                    "repetitions": assigned["count"],
+                }
+            )
+        if not entry["counted"]:
+            return events
+        decision = loops.outcome(loop, state["loop_limits"])
+        if decision == loops.OUTCOME_ANALYZE:
+            loop["analysis"] = {"n": len(loop["analyses"]) + 1, "agent": self._ids(), "sha": head, "at": now}
+            record["stage"] = "ANALYZE"
+            events.append(
+                {"event": "analysis_requested", "phase": phase_id, "sha": head, "unsuccessful": loop["unsuccessful"]}
+            )
+        elif decision == loops.OUTCOME_STOP:
+            events.append(self._loop_stop(state, phase_id, now))
+        return events
+
+    def _loop_stop(self, state: dict[str, Any], phase_id: str, now: str) -> dict[str, Any]:
+        record = state["execution"]["phases"][phase_id]
+        loop = record["loop"]
+        last = loop["failures"][-1] if loop["failures"] else None
+        named = "; ".join(f"{item['label']} [{item['fingerprint']}]" for item in (last or {}).get("errors", []))
+        detail = (
+            f"{phase_id}: {loop['unsuccessful']} unsuccessful fix rounds, {len(loop['analyses'])} analysis by an "
+            f"expert; last failure on {record['head_sha']}" + (f": {named}" if named else "")
+        )
+        advice = ""
+        if loop["analyses"]:
+            advice = f"The expert recommended: {loop['analyses'][-1]['recommendation']}"
+        return _block(state, "loop", now=now, detail=detail, advice=advice)
+
+    def _identities(self, record: dict[str, Any], phase_id: str) -> dict[str, list[str]]:
+        """Who reviewed and who implemented this phase: never the expert of a dispute or an analysis."""
+        reviewers = [entry["review_run"] for entry in record["reviews"]]
+        if record["review_run"] is not None:
+            reviewers.append(record["review_run"])
+        implementers = [f"{phase_id}-implement-{index}" for index in range(len(record["commits"]) + 1)]
+        open_dispute = record["disputes"]["pending"]
+        if open_dispute is not None:
+            implementers.append(open_dispute["implementer"])
+        return {"Reviewer": reviewers, "Implementer": implementers}
+
+    def _open_dispute(
+        self,
+        state: dict[str, Any],
+        phase_id: str,
+        result: dict[str, Any],
+        disputed: list[dict[str, Any]],
+        now: str,
+    ) -> list[dict[str, Any]]:
+        """The Implementer disputes findings: nothing is committed, a fresh expert decides.
+
+        A finding is disputed once per phase. A second dispute of the same
+        finding (after an expert upheld it, or after the Reviewer kept it
+        against an expert's evidence) is not settled by another round: it
+        goes to the owner.
+        """
+        record = state["execution"]["phases"][phase_id]
+        disputes = record["disputes"]
+        findings = {item["id"]: item for item in record["open_findings"]}
+        items = []
+        for answer in disputed:
+            finding = findings[answer["id"]]
+            items.append(
+                {
+                    "id": answer["id"],
+                    "fingerprint": review.finding_fingerprint(finding),
+                    "note": answer["note"],
+                    "finding": copy.deepcopy(finding),
+                }
+            )
+        decided = {entry["fingerprint"]: entry for entry in disputes["results"]}
+        again = [item for item in items if item["fingerprint"] in decided]
+        if again:
+            named = ", ".join(
+                f"{item['id']} (earlier: {decided[item['fingerprint']]['outcome']} in dispute "
+                f"{decided[item['fingerprint']]['n']})"
+                for item in again
+            )
+            return [_block(state, "dispute_unsettled", now=now, detail=f"{phase_id}: disputed again: {named}")]
+        disputes["count"] += 1
+        disputes["pending"] = {
+            "n": disputes["count"],
+            "attempt": 1,
+            "round": record["round"],
+            "sha": record["head_sha"],
+            "pr": record["pr"],
+            "findings": items,
+            "decided": [],
+            "implementer": action_key(state, Pending("IMPLEMENT", phase_id, "")),
+            "summary": result["summary"],
+            "agent": self._ids(),
+            "at": now,
+        }
+        record["stage"] = "DISPUTE"
+        return [
+            {
+                "event": "dispute_opened",
+                "phase": phase_id,
+                "dispute": disputes["count"],
+                "findings": [item["id"] for item in items],
+                "sha": record["head_sha"],
+            }
+        ]
+
+    def _recorded_outputs(self, state: dict[str, Any], phase_id: str, sha: str) -> dict[str, str]:
+        """The output of every check the module ran on ``sha``, by check id: what an expert may quote."""
+        record = state["execution"]["phases"][phase_id]
+        for item in reversed(record["verifications"]):
+            if item["sha"] != sha:
+                continue
+            try:
+                stored = read_json(self.store.project_dir(state["project_id"]) / item["file"])
+            except (OSError, ValueError):
+                return {}
+            checks = stored.get("checks", []) if isinstance(stored, dict) else []
+            return {
+                str(check.get("id")): f"{check.get('excerpt') or ''}\n{check.get('error') or ''}"
+                for check in checks
+                if isinstance(check, dict)
+            }
+        return {}
+
+    def _on_dispute(self, state: dict[str, Any], pending: Pending, obj: dict[str, Any], now: str) -> list[dict[str, Any]]:
+        phase_id = str(pending.phase_id)
+        record = state["execution"]["phases"][phase_id]
+        disputes = record["disputes"]
+        open_dispute = disputes["pending"]
+        report = expert.validate_dispute(
+            obj,
+            binding={
+                "project_id": state["project_id"],
+                "phase_id": phase_id,
+                "pr": open_dispute["pr"],
+                "head_sha": open_dispute["sha"],
+                "round": open_dispute["round"],
+                "dispute": open_dispute["n"],
+            },
+            findings=[item["id"] for item in open_dispute["findings"]],
+            agent=open_dispute["agent"],
+            others=self._identities(record, phase_id),
+            checks=self._recorded_outputs(state, phase_id, open_dispute["sha"]),
+        )
+        pull = self._hub(state).get_pull(open_dispute["pr"])
+        if pull.head_sha != open_dispute["sha"] or pull.state != "open" or pull.merged:
+            detail = (
+                f"pull request #{open_dispute['pr']} is {pull.state} at {_short(pull.head_sha)}, but the dispute is "
+                f"about {_short(open_dispute['sha'])}; a decision about an old head is not recorded"
+            )
+            return [_block(state, "pr_head", now=now, detail=detail, recheck=True)]
+        places = _secret_places(report, "report")
+        if places:
+            raise ValidationError(
+                "the expert's report holds what looks like a credential; it was not recorded", problems=places
+            )
+        by_id = {item["id"]: item for item in open_dispute["findings"]}
+        events: list[dict[str, Any]] = []
+        for result in report["results"]:
+            entry = {
+                "n": open_dispute["n"],
+                "attempt": open_dispute["attempt"],
+                "finding": result["finding"],
+                "fingerprint": by_id[result["finding"]]["fingerprint"],
+                "outcome": result["outcome"],
+                "explanation": result["explanation"],
+                "evidence": result["evidence"],
+                "agent": report["agent"],
+                "sha": open_dispute["sha"],
+                "round": open_dispute["round"],
+                "at": now,
+            }
+            disputes["results"].append(entry)
+            events.append(
+                {"event": "dispute_decided", "phase": phase_id, "dispute": open_dispute["n"],
+                 "finding": result["finding"], "outcome": result["outcome"], "agent": report["agent"]}
+            )
+        inconclusive = [item for item in report["results"] if item["outcome"] == "inconclusive"]
+        twice = [
+            item["finding"]
+            for item in inconclusive
+            if sum(
+                1
+                for entry in disputes["results"]
+                if entry["fingerprint"] == by_id[item["finding"]]["fingerprint"] and entry["outcome"] == "inconclusive"
+            )
+            >= 2
+        ]
+        if twice:
+            detail = f"{phase_id}: two experts could not decide {', '.join(twice)} on {open_dispute['sha']}"
+            events.append(_block(state, "dispute_unsettled", now=now, detail=detail))
+            return events
+        open_dispute["decided"] += [item for item in disputes["results"][-len(report["results"]):]
+                                    if item["outcome"] != "inconclusive"]
+        if inconclusive:
+            # Another fresh expert looks at what the first one could not decide.
+            open_dispute["findings"] = [by_id[item["finding"]] for item in inconclusive]
+            open_dispute["attempt"] += 1
+            open_dispute["agent"] = self._ids()
+            events.append({"event": "dispute_retried", "phase": phase_id, "dispute": open_dispute["n"],
+                           "attempt": open_dispute["attempt"]})
+            return events
+        upheld = [item for item in open_dispute["decided"] if item["outcome"] == "upheld"]
+        rejected = [item for item in open_dispute["decided"] if item["outcome"] == "rejected"]
+        for item in rejected:
+            disputes["contested"].append(
+                {key: copy.deepcopy(item[key])
+                 for key in ("finding", "fingerprint", "n", "round", "sha", "explanation", "evidence", "agent")}
+            )
+        disputes["pending"] = None
+        if not upheld:
+            # Only an updated review of the same head may drop the findings:
+            # the pull request is reviewed again, with the expert's evidence.
+            record["pending_fix"] = None
+            record["stage"] = "PR"
+            events.append({"event": "review_requested_again", "phase": phase_id, "sha": record["head_sha"],
+                           "contested": [item["finding"] for item in rejected]})
+            return events
+        rejected_ids = {item["finding"] for item in rejected}
+        fix = record["pending_fix"]
+        fix["findings"] = [item["id"] for item in record["open_findings"] if item["id"] not in rejected_ids]
+        fix["upheld"] = [item["finding"] for item in upheld]
+        record["stage"] = "FIX"
+        errors = [
+            {"fingerprint": item["fingerprint"], "label": f"finding {item['finding']} upheld by an expert"}
+            for item in upheld
+        ]
+        events += self._failed(state, phase_id, source="dispute", errors=errors, now=now, round=open_dispute["round"])
+        return events
+
+    def _on_analyze(self, state: dict[str, Any], pending: Pending, obj: dict[str, Any], now: str) -> list[dict[str, Any]]:
+        phase_id = str(pending.phase_id)
+        record = state["execution"]["phases"][phase_id]
+        loop = record["loop"]
+        asked = loop["analysis"]
+        report = expert.validate_analysis(
+            obj,
+            binding={
+                "project_id": state["project_id"],
+                "phase_id": phase_id,
+                "head_sha": asked["sha"],
+                "analysis": asked["n"],
+            },
+            agent=asked["agent"],
+            others=self._identities(record, phase_id),
+        )
+        places = _secret_places(report, "report")
+        if places:
+            raise ValidationError(
+                "the expert's analysis holds what looks like a credential; it was not recorded", problems=places
+            )
+        entry = dict(report)
+        entry["at"] = now
+        loop["analyses"].append(entry)
+        loop["analysis"] = None
+        loop["since_analysis"] = 0
+        record["pending_fix"]["analysis"] = asked["n"]
+        record["stage"] = "FIX"
+        events: list[dict[str, Any]] = [
+            {"event": "analysis_recorded", "phase": phase_id, "analysis": asked["n"], "agent": report["agent"]}
+        ]
+        if loops.outcome(loop, state["loop_limits"]) == loops.OUTCOME_STOP:
+            # No fix round is allowed after the analysis.
+            events.append(self._loop_stop(state, phase_id, now))
         return events
 
     # -- what resume checks -------------------------------------------------------------
@@ -2460,10 +3009,10 @@ class Engine:
         stem: str | None = None
 
         if name == "SURVEY":
-            stem = f"survey-r{counters['survey_rounds'] + 1}"
+            stem = action_key(state, pending)
             brief_text = briefs.survey(state, {"project": str(self.project)})
         elif name == "PLAN":
-            stem = f"plan-v{state['plan_version'] + 1}-r{counters['survey_rounds']}"
+            stem = action_key(state, pending)
             source = self._ensure_source_plan(state)
             brief_text = briefs.plan(
                 state, {"project": str(self.project), "source_plan": str(source) if source is not None else None}
@@ -2493,17 +3042,19 @@ class Engine:
             phase_id = str(pending.phase_id)
             record = state["execution"]["phases"][phase_id]
             fix = record["pending_fix"] or {}
-            stem = f"{phase_id}-implement-{len(record['commits'])}"
+            stem = action_key(state, pending)
             worktree = self._worktree(record)
             brief_text = briefs.implement(state, phase_id, {"worktree": str(worktree)})
             inputs["worktree"] = str(worktree)
             inputs["kind"] = "fix" if record["stage"] == "FIX" else "implement"
-            inputs["findings"] = copy.deepcopy(record["open_findings"]) if fix.get("source") == "review" else []
+            inputs["findings"] = copy.deepcopy(_to_answer(record))
             inputs["failures"] = copy.deepcopy(fix.get("failures", [])) if fix.get("source") == "verify" else []
+            if fix.get("method"):
+                inputs["method"] = fix["method"]
         elif name == "REVIEW":
             phase_id = str(pending.phase_id)
             record = state["execution"]["phases"][phase_id]
-            stem = f"{phase_id}-review-r{record['round']}"
+            stem = action_key(state, pending)
             snapshot = self._ensure_snapshot(state, phase_id)
             brief_text = briefs.review(
                 state,
@@ -2518,6 +3069,26 @@ class Engine:
             inputs["snapshot_dir"] = str(snapshot)
             for key in ("round", "review_run", "base_sha", "head_sha", "pr"):
                 inputs[key] = record[key]
+        elif name in ("DISPUTE", "ANALYZE"):
+            phase_id = str(pending.phase_id)
+            record = state["execution"]["phases"][phase_id]
+            stem = action_key(state, pending)
+            files = self._expert_files(state, phase_id)
+            inputs["project_id"] = project_id
+            inputs["snapshot_dir"] = files["snapshot_dir"]
+            if name == "DISPUTE":
+                brief_text = briefs.dispute(state, phase_id, files)
+                open_dispute = record["disputes"]["pending"]
+                inputs["dispute"] = open_dispute["n"]
+                inputs["agent_id"] = open_dispute["agent"]
+                inputs["findings"] = [item["id"] for item in open_dispute["findings"]]
+                inputs["head_sha"] = open_dispute["sha"]
+            else:
+                brief_text = briefs.analyze(state, phase_id, files)
+                asked = record["loop"]["analysis"]
+                inputs["analysis"] = asked["n"]
+                inputs["agent_id"] = asked["agent"]
+                inputs["head_sha"] = asked["sha"]
         elif name == "ESCALATE":
             block = block_for(pending.reason)
             wait = state["wait"] or {}
@@ -2537,6 +3108,7 @@ class Engine:
         if role is not None and stem is not None and brief_text is not None:
             brief, result = run / "briefs" / f"{stem}.md", run / "results" / f"{stem}.json"
             inputs = {**self._agent_inputs(role, brief, result), **inputs}
+            inputs["action_id"] = stem
             inputs["submit_args"] = self._submit_args(name, revision, result)
             _write_if_changed(brief, brief_text)
         elif name == "ASK_OWNER":
@@ -2558,9 +3130,22 @@ class Engine:
             actions.actor_of(action),
             actions.role_of(action),
             guide.for_action(action, session=self._session),
-            render.status_text(state),
-            _summary(state),
+            render.status_text(state, now=self.clock()),
+            _summary(state, self.clock()),
         )
+
+    def _expert_files(self, state: dict[str, Any], phase_id: str) -> dict[str, str]:
+        """What an expert reads: the snapshot of the head (files, diff, recorded checks).
+
+        Before a pull request exists the round is 0, a directory no review uses.
+        """
+        snapshot = self._ensure_snapshot(state, phase_id)
+        return {
+            "snapshot_dir": str(snapshot),
+            "tree": str(snapshot / "tree"),
+            "diff": str(snapshot / "diff.patch"),
+            "checks": str(snapshot / "checks.json"),
+        }
 
     def _evidence(self, state: dict[str, Any]) -> list[str]:
         """Recorded facts behind a stop. Nothing here is a retelling."""
@@ -2587,6 +3172,27 @@ class Engine:
         if record["open_findings"]:
             names = ", ".join(str(item.get("id")) for item in record["open_findings"])
             lines.append(f"open findings: {names}")
+        loop = record["loop"]
+        if loop["failures"]:
+            lines.append(
+                f"unsuccessful fix rounds: {loop['unsuccessful']} (limits: {state['loop_limits']['fix_rounds']} before "
+                f"an analysis, {state['loop_limits']['after_analysis']} after it)"
+            )
+            lines.extend(loops.history_lines(loop))
+        for item in loop["methods"][-3:]:
+            lines.append(f"diagnostic method {item['method']} assigned for {item['label']} on {item['sha']}")
+        for item in loop["analyses"]:
+            lines.append(f"analysis {item['analysis']} by {item['agent']} on {item['head_sha']}: root cause: "
+                         f"{item['root_cause']}; recommendation: {item['recommendation']}")
+        for item in record["disputes"]["results"][-6:]:
+            lines.append(
+                f"dispute {item['n']} (expert {item['agent']}) on {item['sha']}: {item['finding']} {item['outcome']}: "
+                f"{item['explanation']}"
+            )
+        open_dispute = record["disputes"]["pending"]
+        if open_dispute is not None:
+            for item in open_dispute["findings"]:
+                lines.append(f"disputed by the Implementer: {item['id']}: {item['note']}")
         return lines
 
 
@@ -2594,10 +3200,11 @@ __all__ = [
     "BLOCKS",
     "Block",
     "Engine",
-    "MAX_FIX_ROUNDS",
     "Pending",
     "Result",
+    "action_key",
     "block_for",
+    "is_stop",
     "next_action",
     "settle",
     "validate_implementation",

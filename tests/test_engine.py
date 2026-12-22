@@ -27,6 +27,7 @@ from _support import ROOT, FakeClock, real_git, run_launcher
 
 from gvidanto import actions, journal, proc, render, workspace
 from gvidanto import lease as leases_module
+from gvidanto import loop as loops
 from gvidanto.clock import seconds_between
 from gvidanto.errors import LeaseHeld
 from gvidanto import errors as errors_module
@@ -325,6 +326,22 @@ FINDING = {
 }
 
 
+def analysis(inputs: dict[str, Any], **changes: Any) -> dict[str, Any]:
+    """An expert double for ANALYZE: a report bound to what the action names."""
+    result = {
+        "project_id": inputs["project_id"],
+        "phase_id": "P1",
+        "head_sha": inputs["head_sha"],
+        "analysis": inputs["analysis"],
+        "agent": inputs["agent_id"],
+        "root_cause": "The test asserts 1 == 2, which no change of app.py can satisfy.",
+        "evidence": ["tests/test_broken.py line 6 compares two constants"],
+        "recommendation": "Remove or correct tests/test_broken.py instead of changing app.py.",
+    }
+    result.update(changes)
+    return result
+
+
 def report(
     inputs: dict[str, Any],
     verdict: str = "PASS",
@@ -530,6 +547,62 @@ class NextActionTest(unittest.TestCase):
             self.assertIsNone(merging["wait"], stage)  # the module merges and checks the target itself
             validate_state(merging)
 
+    def test_a_stop_that_needs_the_owner_is_not_a_question(self) -> None:
+        """P3-AC6/AC7: loop protection and an unsettled dispute stop in NEEDS_OWNER, kept by settle and a pause."""
+        state = planned_state("FIX")
+        state["pending_fix"] = None
+        engine_module._block(state, "loop", now=NOW, detail="P1: 4 unsuccessful fix rounds", advice="Do X.")
+        self.assertEqual(state["wait"]["state"], "NEEDS_OWNER")
+        self.assertTrue(state["wait"]["next_step"].endswith("Do X."))
+        self.assertTrue(engine_module.is_stop(state["wait"]))
+        self.assertEqual(self.name(state), ("ESCALATE", "P1"))
+        settle(state, NOW)
+        self.assertEqual(state["wait"]["state"], "NEEDS_OWNER")
+        state["pause_requested"] = True
+        settle(state, NOW)
+        self.assertEqual(state["wait"]["state"], "NEEDS_OWNER")
+        # A product question also waits in NEEDS_OWNER, but it is no stop: it is asked.
+        asking = blank_state()
+        asking["survey"] = {"understanding": "x"}
+        asking["prep"] = "ASK"
+        asking["questions"] = [stored_question("Q1")]
+        settle(asking, NOW)
+        self.assertEqual(asking["wait"]["state"], "NEEDS_OWNER")
+        self.assertFalse(engine_module.is_stop(asking["wait"]))
+        self.assertEqual(self.name(asking), ("ASK_OWNER", None))
+        for code in ("loop", "dispute_unsettled"):
+            self.assertEqual(BLOCKS[code].wait_state, "NEEDS_OWNER")
+        self.assertNotIn("dispute", BLOCKS)
+
+    def test_a_recorded_limit_issues_nothing_and_a_wait_nothing_watches_says_so(self) -> None:
+        state = planned_state("IMPLEMENT")
+        state["limit"] = {"at": NOW, "until": None, "revision": 3}
+        self.assertEqual(next_action(state).name, "NONE")
+        self.assertEqual(next_action(state).reason, engine_module.LIMIT_REASON)
+        self.assertEqual(self.name(state, ignore_pause=True), ("IMPLEMENT", "P1"))
+        settle(state, NOW)
+        self.assertEqual((state["wait"]["state"], state["wait"]["wake"]), ("WAIT_LIMIT", "none"))
+        self.assertIn("unknown", state["wait"]["observation"])
+        state["limit"]["until"] = "2030-01-01T05:00:00Z"
+        settle(state, NOW)
+        self.assertIn("resets at 2030-01-01T05:00:00Z as recorded", state["wait"]["observation"])
+        validate_state(state)
+        for code in ("gate_wait", "costs_unknown", "merge_unknown", "post_merge_unknown"):
+            self.assertEqual(BLOCKS[code].wake, "none", code)
+        blocked = planned_state("MERGE_CHECK")
+        engine_module._block(blocked, "gate_wait", now=NOW, recheck=True)
+        self.assertEqual((blocked["wait"]["state"], blocked["wait"]["wake"]), ("BLOCKED", "none"))
+
+    def test_the_identifier_of_an_agent_action_follows_the_work(self) -> None:
+        state = planned_state("IMPLEMENT")
+        key = engine_module.action_key
+        self.assertEqual(key(state, next_action(state)), "P1-implement-0")
+        state["execution"]["phases"]["P1"]["disputes"]["count"] = 2
+        self.assertEqual(key(state, next_action(state)), "P1-implement-0-d2")
+        state["execution"]["phases"]["P1"]["stage"] = "REVIEW"
+        self.assertEqual(key(state, next_action(state)), "P1-review-r2")
+        self.assertIsNone(key(planned_state("MERGE_CHECK"), next_action(planned_state("MERGE_CHECK"))))
+
     def test_every_block_is_found_again_from_its_observation(self) -> None:
         for code, block in BLOCKS.items():
             with self.subTest(code=code):
@@ -545,9 +618,26 @@ class ValidatorTest(unittest.TestCase):
             {
                 "text": "Do it", "plan_file": None, "target": None, "project": None, "language": None,
                 "plan_only": False, "simulate": False, "grants": [], "store": "local", "store_public": False,
-                "merge_method": None,
+                "merge_method": None, "loop": {"same_error": 2, "fix_rounds": 3, "after_analysis": 1},
             },
         )
+
+    def test_the_loop_limits_of_a_request(self) -> None:
+        """P3-AC6: the counters of loop protection come from the request, checked for type and bounds."""
+        self.assertEqual(validate_request({"text": "Do it", "loop": {"fix_rounds": 5}})["loop"],
+                         {"same_error": 2, "fix_rounds": 5, "after_analysis": 1})
+        self.assertEqual(validate_request({"text": "Do it", "loop": None})["loop"]["fix_rounds"], 3)
+        cases = (
+            ({"fix_rounds": 0}, "request.loop.fix_rounds"),
+            ({"same_error": "2"}, "request.loop.same_error"),
+            ({"after_analysis": 11}, "request.loop.after_analysis"),
+            ({"cap": 1}, "unknown cap"),
+            ([3], "request.loop: expected an object"),
+        )
+        for loop, part in cases:
+            with self.subTest(loop=loop), self.assertRaises(ValidationError) as caught:
+                validate_request({"text": "Do it", "loop": loop})
+            self.assertIn(part, "\n".join(caught.exception.problems))
 
     def test_request_problems_are_reported_together(self) -> None:
         bad = {
@@ -1694,13 +1784,17 @@ class ExecutionTest(Scenario):
         self.assertEqual(len(self.pulls()), 1)
 
     def test_fix_rounds_are_limited_and_the_limit_approves_nothing(self) -> None:
-        self.assertEqual(engine_module.MAX_FIX_ROUNDS, 5)
-        with mock.patch.object(engine_module, "MAX_FIX_ROUNDS", 1):
-            result = self.implement(self.to_implement(), {"tests/test_broken.py": BROKEN_TEST})
-            self.assertEqual(result.action["action"], "IMPLEMENT")
-            result = self.implement(result, {"README.md": "# Still broken\n"})
-        self.assertEqual(result.action["action"], "ESCALATE")
-        self.assertEqual(result.action["reason"], "loop protection: 2 fix rounds in P1")
+        """P3-AC6: with no fix round allowed after the analysis, the cap comes right after it."""
+        self.assertFalse(hasattr(engine_module, "MAX_FIX_ROUNDS"))
+        result = self.submit(self.start(loop={"fix_rounds": 1, "after_analysis": 0}), survey_payload())
+        result = self.submit(self.submit(self.answer(result), plan_payload()), {})
+        result = self.implement(result, {"tests/test_broken.py": BROKEN_TEST})
+        self.assertEqual(result.action["action"], "IMPLEMENT")
+        result = self.implement(result, {"README.md": "# Still broken\n"})
+        self.assertEqual((result.action["action"], result.role), ("ANALYZE", "expert"))
+        result = self.submit(result, analysis(result.action["inputs"]))
+        self.assertEqual((result.action["action"], result.state["wait"]), ("ESCALATE", "NEEDS_OWNER"))
+        self.assertTrue(result.action["reason"].startswith("loop protection: P1: 1 unsuccessful fix rounds"))
         record = self.state()["execution"]["phases"]["P1"]
         self.assertEqual((record["stage"], record["fix_rounds"], record["pr"]), ("FIX", 2, None))
         self.assertEqual(self.pulls(), [])
@@ -1721,6 +1815,7 @@ class ExecutionTest(Scenario):
         self.assertEqual(self.sha(self.state()["execution"]["phases"]["P1"]["branch"]), head)
 
     def test_a_disputed_finding_commits_nothing(self) -> None:
+        """P3-AC7: a dispute goes to a fresh expert, not to the owner, and nothing is committed."""
         result = self.to_review()
         head = result.action["inputs"]["head_sha"]
         result = self.submit(result, report(result.action["inputs"], "CHANGES_REQUESTED", findings=[FINDING]))
@@ -1730,10 +1825,12 @@ class ExecutionTest(Scenario):
             "findings": [{"id": "R1", "resolution": "disputed", "note": "tests/test_app.py covers it"}],
         }
         result = self.submit(result, disputed)
-        self.assertEqual(result.action["action"], "ESCALATE")
-        self.assertEqual(result.action["reason"], "dispute handling is not part of this version: P1: R1")
+        self.assertEqual((result.action["action"], result.role), ("DISPUTE", "expert"))
+        self.assertEqual(result.action["reason"],
+                         "the Implementer disputes R1 of review round 1: a fresh expert decides by evidence")
+        self.assertIsNone(result.state["wait"])
         record = self.state()["execution"]["phases"]["P1"]
-        self.assertEqual((record["stage"], record["head_sha"], len(record["commits"])), ("FIX", head, 1))
+        self.assertEqual((record["stage"], record["head_sha"], len(record["commits"])), ("DISPUTE", head, 1))
         self.assertEqual(self.sha(record["branch"]), head)
 
     def test_a_report_counts_only_while_the_pull_request_points_at_its_head(self) -> None:
@@ -3284,9 +3381,20 @@ class StartTest(Scenario):
         self.remember()
         result = self.start(project="farewell-1", language="en")
         state = self.state()
+        issued = state["issued"]
         self.assertEqual(result.state, {
             "project_id": "farewell-1", "revision": 0, "mode": "GOAL", "prep": "SURVEY", "wait": None, "language": "en",
+            "waiting": {
+                "condition": "WORKING", "state": None, "since": None, "observation": None,
+                "next_step": "the Planner reads the task and the repository and prepares the questions",
+                "wake_up": "the result of the issued action, submitted by the Manager", "issued": issued,
+                "limit_until": None, "continue_with": "/gvidanto:resume",
+            },
         })
+        self.assertEqual((issued["id"], issued["action"], issued["phase_id"], issued["count"]),
+                         ("survey-r1", "SURVEY", None, 1))
+        self.assertEqual(seconds_between(issued["at"], issued["deadline"]), leases_module.AGENT_SECONDS)
+        self.assertEqual(result.action["inputs"]["action_id"], "survey-r1")
         self.assertEqual(state["repo"], {"host": None, "slug": None, "target": "main", "backend": "sim", "push": False})
         self.assertEqual(state["request"], {"text": REQUEST, "plan_source": None, "plan_only": False, "requester": None,
                                             "merge_method": None})
@@ -3480,6 +3588,437 @@ class CommandLineSafetyTest(Scenario):
             with self.subTest(args=bad), self.assertRaises(StateError):
                 Engine._safe(bad)
         self.assertEqual(Engine._safe(["submit", "--revision", "7", ".gvidanto/run/a-1/results/P1.x_y-r1.json"])[0], "submit")
+
+
+# -- loop protection, disputes and wait states through real runs (P3-AC6, P3-AC7, P3-AC9) --
+
+
+def disputed(note: str = "tests/test_app.py already calls bye on line 9") -> dict[str, Any]:
+    return {"summary": "R1 is wrong", "findings": [{"id": "R1", "resolution": "disputed", "note": note}]}
+
+
+def expert_report(inputs: dict[str, Any], outcome: str, **changes: Any) -> dict[str, Any]:
+    """An expert double for DISPUTE: one result per disputed finding, bound to the action."""
+    evidence: list[dict[str, str]] = []
+    if outcome == "rejected":
+        evidence = [{"kind": "example", "where": "tests/test_app.py:9", "input": "app.bye('Ada')",
+                     "expected": "no test calls bye", "actual": "ByeTest.test_bye calls bye and passes"}]
+    result = {
+        "project_id": inputs["project_id"],
+        "phase_id": "P1",
+        "pr": 1,
+        "head_sha": inputs["head_sha"],
+        "round": 1,
+        "dispute": inputs["dispute"],
+        "agent": inputs["agent_id"],
+        "results": [{"finding": name, "outcome": outcome, "explanation": f"{name} was weighed", "evidence": evidence}
+                    for name in inputs["findings"]],
+    }
+    result.update(changes)
+    return result
+
+
+def brief(result: Any) -> str:
+    return Path(result.action["inputs"]["brief_file"]).read_text(encoding="utf-8")
+
+
+class LoopProtectionTest(Scenario):
+    """P3-AC6: the same error changes the method, too many rounds bring an analysis, the cap the owner."""
+
+    def to_first_fix(self, files: dict[str, str], **loop: int) -> Any:
+        result = self.submit(self.start(**({"loop": loop} if loop else {})), survey_payload())
+        result = self.submit(self.submit(self.answer(result), plan_payload()), {})
+        return self.implement(result, files)
+
+    def record(self) -> dict[str, Any]:
+        return self.state()["execution"]["phases"]["P1"]
+
+    def test_failing_checks_change_the_method_then_get_an_analysis_then_stop(self) -> None:
+        result = self.to_first_fix({"app.py": APP + BYE, "tests/test_broken.py": BROKEN_TEST})
+        self.assertEqual(result.action["action"], "IMPLEMENT")
+        loop = self.record()["loop"]
+        # The first implementation failing is no unsuccessful fix round.
+        self.assertEqual((loop["unsuccessful"], len(loop["failures"]), loop["methods"]), (0, 1, []))
+        self.assertNotIn("method", result.action["inputs"])
+        fingerprint = loop["failures"][0]["errors"][0]["fingerprint"]
+
+        result = self.implement(result, {"README.md": "# Fix 1\n"})
+        record = self.record()
+        self.assertEqual(record["loop"]["unsuccessful"], 1)
+        # The same error came back on a new head: the next brief names another method, and it is recorded.
+        self.assertEqual(record["pending_fix"]["method"], "reproduce")
+        self.assertEqual(result.action["inputs"]["method"], "reproduce")
+        assigned = record["loop"]["methods"][0]
+        self.assertEqual((assigned["method"], assigned["fingerprint"], assigned["count"], assigned["sha"]),
+                         ("reproduce", fingerprint, 2, record["head_sha"]))
+        text = brief(result)
+        self.assertIn("## Diagnostic method for this fix: reproduce", text)
+        self.assertIn(loops.METHOD_TEXT["reproduce"], text)
+        self.assertIn("came back on 2 commits in a row", text)
+        self.assertIn("If 2 more fail, an independent expert analyses the failures.", text)
+        self.assertEqual(self.events("diagnostic_method_assigned")[0]["method"], "reproduce")
+
+        result = self.implement(result, {"README.md": "# Fix 2\n"})
+        self.assertEqual(result.action["inputs"]["method"], "bisect")
+        self.assertIn("## Diagnostic method for this fix: bisect", brief(result))
+
+        result = self.implement(result, {"README.md": "# Fix 3\n"})
+        self.assertEqual((result.action["action"], result.role), ("ANALYZE", "expert"))
+        self.assertEqual(result.action["inputs"]["agent"], "gvidanto:expert")
+        self.assertEqual(result.action["reason"], "3 unsuccessful fix rounds in phase P1: a fresh expert analyses the "
+                                                  "failures")
+        record = self.record()
+        heads = [entry["sha"] for entry in record["loop"]["failures"]]
+        text = brief(result)
+        for sha in heads:
+            self.assertIn(sha, text)
+        self.assertIn(f"[fingerprint {fingerprint}]", text)
+        self.assertIn(str(Path(result.action["inputs"]["snapshot_dir"]) / "diff.patch"), text)
+        inputs = result.action["inputs"]
+        # Only a report bound to this run, phase, head and analysis, from the named expert, counts.
+        self.assert_refused(ValidationError, lambda: self.submit(result, analysis(inputs, head_sha=heads[0])),
+                            "report.head_sha")
+        self.assert_refused(ValidationError, lambda: self.submit(result, analysis(inputs, agent="someone-else")),
+                            "this action was given to")
+        self.assert_refused(ValidationError, lambda: self.submit(result, analysis(inputs, evidence=[])),
+                            "report.evidence")
+        result = self.submit(result, analysis(inputs))
+        self.assertEqual(result.action["action"], "IMPLEMENT")
+        text = brief(result)
+        self.assertIn("## Analysis by an independent expert", text)
+        self.assertIn("Remove or correct tests/test_broken.py", text)
+        self.assertIn("If 1 more fail, the run stops and the owner decides.", text)
+
+        result = self.implement(result, {"README.md": "# Fix 4\n"})
+        self.assert_capped(result, "check unit: exit code 1")
+        self.assertIn("The expert recommended: Remove or correct tests/test_broken.py", result.action["inputs"]
+                      ["recommendation"])
+        record = self.record()
+        self.assertEqual((record["stage"], record["pr"], record["loop"]["unsuccessful"]), ("FIX", None, 4))
+        self.assertEqual(self.pulls(), [])
+
+    def assert_capped(self, result: Any, label: str) -> None:
+        """The cap: the owner is asked one question, with the evidence; nothing is approved."""
+        self.assertEqual((result.action["action"], result.state["wait"]), ("ESCALATE", "NEEDS_OWNER"))
+        self.assertTrue(result.action["reason"].startswith(BLOCKS["loop"].reason))
+        inputs = result.action["inputs"]
+        self.assertEqual(inputs["question"], BLOCKS["loop"].question)
+        self.assertEqual(inputs["question"].count("?"), 1)
+        record = self.record()
+        evidence = "\n".join(inputs["evidence"])
+        for entry in record["loop"]["failures"]:
+            self.assertIn(entry["sha"], evidence)
+            for error in entry["errors"]:
+                self.assertIn(f"[fingerprint {error['fingerprint']}]", evidence)
+        self.assertIn(label, evidence)
+        self.assertIn("root cause", evidence)
+        # A limit never approves: no PASS is invented, no gate is asked, nothing is merged.
+        self.assertNotIn("MERGE_CHECK", self.seen)
+        self.assertEqual([entry for entry in self.state()["operations"] if entry["kind"] == "merge"], [])
+        self.assertTrue(all(not pull["merged"] for pull in self.pulls()))
+        for call in (self.engine().step, self.engine().resume):
+            again = self.note(call())
+            self.assertEqual((again.action["action"], again.state["wait"]), ("ESCALATE", "NEEDS_OWNER"))
+        paused = self.note(self.engine().pause())
+        self.assertEqual(paused.state["wait"], "NEEDS_OWNER")  # a pause keeps the stop
+
+    def test_repeated_review_findings_reach_the_owner_and_never_pass(self) -> None:
+        result = self.to_first_fix({"app.py": APP + BYE}, fix_rounds=1, after_analysis=1)
+        self.assertEqual(self.state()["loop_limits"], {"same_error": 2, "fix_rounds": 1, "after_analysis": 1})
+        fixed = {"summary": "another try", "findings": [{"id": "R1", "resolution": "fixed"}]}
+        result = self.submit(result, report(result.action["inputs"], "CHANGES_REQUESTED", findings=[FINDING]))
+        self.assertEqual(self.record()["loop"]["unsuccessful"], 0)
+        result = self.implement(result, {"README.md": "# Try 1\n"}, fixed)
+        self.assertEqual(result.action["action"], "REVIEW")
+        # The same finding on the new head, numbered and placed differently: the same error.
+        again = dict(FINDING, id="R2", line=9, severity="critical")
+        result = self.submit(result, report(result.action["inputs"], "CHANGES_REQUESTED", findings=[again]))
+        self.assertEqual(result.action["action"], "ANALYZE")
+        record = self.record()
+        self.assertEqual((record["loop"]["unsuccessful"], record["pending_fix"]["method"]), (1, "reproduce"))
+        result = self.submit(result, analysis(result.action["inputs"]))
+        text = brief(result)
+        self.assertIn("## Diagnostic method for this fix: reproduce", text)
+        self.assertIn("## Analysis by an independent expert", text)
+        fixed["findings"][0]["id"] = "R2"
+        result = self.implement(result, {"README.md": "# Try 2\n"}, fixed)
+        self.assertEqual(result.action["action"], "REVIEW")
+        result = self.submit(result, report(result.action["inputs"], "CHANGES_REQUESTED", findings=[again]))
+        self.assert_capped(result, "finding R2 (app.py)")
+        self.assertEqual((self.record()["stage"], self.record()["round"]), ("FIX", 3))
+        self.assertEqual(len(self.pulls()), 1)
+
+    def test_a_fix_round_is_counted_once_when_its_save_is_interrupted(self) -> None:
+        result = self.to_first_fix({"tests/test_broken.py": BROKEN_TEST})
+        self.assertEqual(self.record()["loop"]["unsuccessful"], 0)
+        write(Path(result.action["inputs"]["worktree"]) / "README.md", "# Fix 1\n")
+        # Save 1 records the commit; save 2, the failed verification with the counted round, dies.
+        flaky = FlakyStore(self.root, self.clock, fail_on=2)
+        action = result.action
+        with self.assertRaises(Interrupted):
+            self.engine(store=flaky).submit(action["action"], action["expected_revision"],
+                                            json.dumps({"summary": "fix 1"}))
+        record = self.record()
+        self.assertEqual((record["stage"], record["loop"]["unsuccessful"], len(record["loop"]["failures"])),
+                         ("VERIFY", 0, 1))
+        # A new session repeats the verification: the round is counted once, the failure recorded once.
+        result = self.step()
+        self.assertEqual(result.action["action"], "IMPLEMENT")
+        record = self.record()
+        self.assertEqual((record["loop"]["unsuccessful"], len(record["loop"]["failures"]), record["fix_rounds"]),
+                         (1, 2, 2))
+        self.assertEqual(len(self.events("failure_recorded")), 2)
+        # And a repeated step changes nothing.
+        self.assertEqual(self.step().action["expected_revision"], result.action["expected_revision"])
+        self.assertEqual(self.record()["loop"]["unsuccessful"], 1)
+
+
+class DisputeTest(Scenario):
+    """P3-AC7: a disputed finding is settled by a fresh expert, and only an updated review drops it."""
+
+    def to_dispute(self) -> Any:
+        result = self.to_review()
+        self.head = result.action["inputs"]["head_sha"]
+        self.reviewer = result.action["inputs"]["review_run"]
+        result = self.submit(result, report(result.action["inputs"], "CHANGES_REQUESTED", findings=[FINDING]))
+        write(Path(result.action["inputs"]["worktree"]) / "tests" / "test_bye.py", BYE_TEST)
+        result = self.submit(result, disputed())
+        self.assertEqual((result.action["action"], result.role), ("DISPUTE", "expert"))
+        return result
+
+    def record(self) -> dict[str, Any]:
+        return self.state()["execution"]["phases"]["P1"]
+
+    def test_a_rejected_finding_goes_to_an_updated_review_of_the_same_head(self) -> None:
+        result = self.to_dispute()
+        inputs = result.action["inputs"]
+        self.assertEqual((inputs["agent"], inputs["findings"], inputs["head_sha"], inputs["dispute"]),
+                         ("gvidanto:expert", ["R1"], self.head, 1))
+        self.assertNotEqual(inputs["agent_id"], self.reviewer)
+        text = brief(result)
+        self.assertIn("tests/test_app.py already calls bye on line 9", text)  # the Implementer's evidence
+        self.assertIn("- R1 (major, blocking) at app.py:5", text)
+        self.assertIn(f"- Head commit: {self.head}", text)
+        self.assertIn(str(Path(inputs["snapshot_dir"]) / "diff.patch"), text)
+        # Nothing was committed: the head is the one the finding is about.
+        self.assertEqual((len(self.record()["commits"]), self.sha(self.record()["branch"])), (1, self.head))
+
+        # The routes that could drop the finding without a review are closed.
+        self.assert_refused(ValidationError, lambda: self.submit(result, expert_report(inputs, "rejected",
+                                                                                         agent=self.reviewer)),
+                            "is the Reviewer of this phase")
+        self.assert_refused(ValidationError, lambda: self.submit(result, expert_report(inputs, "rejected",
+                                                                                         head_sha=self.base_sha)),
+                            "report.head_sha")
+        self.assert_refused(ValidationError, lambda: self.submit(result, expert_report(inputs, "rejected",
+                                                                                         results=[])),
+                            "R1 has no result")
+        bare = expert_report(inputs, "rejected")
+        bare["results"][0]["evidence"] = []
+        self.assert_refused(ValidationError, lambda: self.submit(result, bare), "needs concrete evidence")
+        self.assert_refused(ActionMismatch, lambda: self.engine().submit(
+            "REVIEW", result.action["expected_revision"], report(inputs | {"pr": 1, "base_sha": self.base_sha,
+                                                                            "round": 1}, "PASS")))
+
+        result = self.submit(result, expert_report(inputs, "rejected"))
+        self.assertEqual((result.action["action"], result.action["inputs"]["head_sha"]), ("REVIEW", self.head))
+        self.assertEqual(result.action["inputs"]["round"], 2)
+        record = self.record()
+        # The finding stays open until the updated review decides.
+        self.assertEqual([item["id"] for item in record["open_findings"]], ["R1"])
+        self.assertEqual(record["disputes"]["results"][0]["outcome"], "rejected")
+        self.assertEqual(record["disputes"]["results"][0]["agent"], inputs["agent_id"])
+        text = brief(result)
+        self.assertIn("## Evidence of an independent expert against earlier findings", text)
+        self.assertIn("input app.bye('Ada'); expected no test calls bye; actual ByeTest.test_bye calls bye", text)
+        self.assertNotIn("already calls bye on line 9", text)  # nothing the Implementer wrote
+        self.assertEqual(len(self.pulls()), 1)
+
+        result = self.submit(result, report(result.action["inputs"], "PASS"))
+        record = self.record()
+        self.assertEqual((record["open_findings"], record["disputes"]["contested"]), ([], []))
+        self.assertEqual(record["reviews"][-1]["head_sha"], self.head)
+        self.assertEqual(record["loop"]["unsuccessful"], 0)
+        # The phase went on to the merge gate; this run has no right to merge, so the gate stops there.
+        self.assertEqual(record["stage"], "MERGE_CHECK")
+        self.assertEqual(self.seen.count("ESCALATE"), 1)
+        self.assertFalse(result.action["reason"].startswith(BLOCKS["dispute_unsettled"].reason))
+
+    def test_an_upheld_finding_must_be_fixed_and_disputing_it_again_asks_the_owner(self) -> None:
+        result = self.to_dispute()
+        result = self.submit(result, expert_report(result.action["inputs"], "upheld"))
+        self.assertEqual((result.action["action"], result.action["inputs"]["kind"]), ("IMPLEMENT", "fix"))
+        self.assertEqual(result.action["reason"], "an expert upheld R1: the findings have to be fixed")
+        self.assertIn("An independent expert upheld R1: these findings stand.", brief(result))
+        record = self.record()
+        # An upheld dispute is no progress: it counts as an unsuccessful round, on the same head.
+        self.assertEqual((record["loop"]["unsuccessful"], record["loop"]["failures"][-1]["source"]), (1, "dispute"))
+        self.assertEqual(record["loop"]["failures"][-1]["sha"], self.head)
+        # Without the finding, or "fixed" without a change, nothing is recorded.
+        self.assert_refused(ValidationError, lambda: self.submit(result, {"summary": "nothing"}),
+                            "the blocking finding R1 is not answered")
+        (Path(result.action["inputs"]["worktree"]) / "tests" / "test_bye.py").unlink()
+        self.assert_refused(ValidationError, lambda: self.submit(
+            result, {"summary": "x", "findings": [{"id": "R1", "resolution": "fixed"}]}), "changed nothing")
+        stopped = self.submit(result, disputed("still wrong"))
+        self.assertEqual((stopped.action["action"], stopped.state["wait"]), ("ESCALATE", "NEEDS_OWNER"))
+        self.assertTrue(stopped.action["reason"].startswith(BLOCKS["dispute_unsettled"].reason))
+        self.assertIn("R1 (earlier: upheld in dispute 1)", stopped.action["reason"])
+        self.assertEqual(stopped.action["inputs"]["question"], BLOCKS["dispute_unsettled"].question)
+        evidence = "\n".join(stopped.action["inputs"]["evidence"])
+        self.assertIn("dispute 1 (expert", evidence)
+        self.assertIn("R1 upheld", evidence)
+        self.assertEqual((len(self.record()["commits"]), self.sha(self.record()["branch"])), (1, self.head))
+
+    def test_two_inconclusive_reports_ask_the_owner(self) -> None:
+        result = self.to_dispute()
+        first = result.action["inputs"]["agent_id"]
+        result = self.submit(result, expert_report(result.action["inputs"], "inconclusive"))
+        # Another fresh expert looks again; the first one's identity is not taken a second time.
+        self.assertEqual(result.action["action"], "DISPUTE")
+        self.assertNotEqual(result.action["inputs"]["agent_id"], first)
+        self.assertEqual(result.action["inputs"]["action_id"], "P1-dispute-1-a2")
+        self.assert_refused(ValidationError, lambda: self.submit(
+            result, expert_report(result.action["inputs"], "upheld", agent=first)), "this action was given to")
+        stopped = self.submit(result, expert_report(result.action["inputs"], "inconclusive"))
+        self.assertEqual((stopped.action["action"], stopped.state["wait"]), ("ESCALATE", "NEEDS_OWNER"))
+        self.assertIn("two experts could not decide R1", stopped.action["reason"])
+        self.assertEqual([item["id"] for item in self.record()["open_findings"]], ["R1"])
+
+
+class IdleTest(Scenario):
+    """P3-AC9: an agent action without a result in time is issued again, the same, and answered once."""
+
+    def test_an_overdue_action_is_issued_again_with_the_same_id_and_answered_once(self) -> None:
+        result = self.start()
+        revision = result.action["expected_revision"]
+        self.assertEqual(result.action["inputs"]["action_id"], "survey-r1")
+        status = self.engine().status()
+        self.assertEqual(status.state["waiting"]["condition"], "WORKING")
+        self.assertIn("Issued: SURVEY at 2030-01-01 00:00 UTC (action id survey-r1); a result is expected by "
+                      "2030-01-01 02:00 UTC.", status.text)
+        self.assertNotIn("idle", status.text)
+
+        self.clock.advance(leases_module.AGENT_SECONDS + 60)
+        status = self.engine().status()
+        self.assertEqual(status.state["waiting"]["condition"], "IDLE")
+        self.assertIn("No result came in time: the run is idle. /gvidanto:resume issues the same action again, "
+                      "with the same action id; nothing is done twice.", status.text)
+        self.assertTrue(status.state["waiting"]["wake_up"].startswith("none: run /gvidanto:resume"))
+        self.assertIn("When no result comes by then, the run is idle", (
+            self.root / "projects" / result.state["project_id"] / "STATUS.md").read_text(encoding="utf-8"))
+
+        again = self.step()
+        self.assertEqual((again.action["action"], again.action["inputs"]["action_id"]), ("SURVEY", "survey-r1"))
+        self.assertEqual(again.action["inputs"]["result_file"], result.action["inputs"]["result_file"])
+        self.assertEqual(again.action["expected_revision"], revision + 1)
+        issued = self.state()["issued"]
+        self.assertEqual((issued["id"], issued["count"]), ("survey-r1", 2))
+        self.assertEqual(self.events("action_reissued")[0]["id"], "survey-r1")
+        self.assertIn("issued again 1 time", self.engine().status().text)
+        # The late answer to the first issue is refused clearly; the answer to the new one counts once.
+        self.assert_refused(StaleRevision, lambda: self.submit(result, survey_payload()), "revision")
+        asked = self.submit(again, survey_payload())
+        self.assertEqual(asked.action["action"], "ASK_OWNER")
+        self.assert_refused(StaleRevision, lambda: self.submit(again, survey_payload()))
+        self.assertEqual(self.state()["counters"]["survey_rounds"], 1)
+        self.assertIsNone(self.state()["issued"])
+
+    def test_a_sudden_stop_is_continued_from_the_last_save_with_the_same_action(self) -> None:
+        result = self.to_implement()
+        before = self.state()
+        # The process ends here, without a last word. A new one resumes.
+        resumed = self.note(self.engine().resume())
+        self.assertEqual(resumed.action["action"], "IMPLEMENT")
+        for key in ("action_id", "brief_file", "result_file", "worktree"):
+            self.assertEqual(resumed.action["inputs"][key], result.action["inputs"][key])
+        self.assertEqual(resumed.action["expected_revision"], result.action["expected_revision"])
+        self.assertEqual(self.state(), before)
+
+
+class LimitTest(Scenario):
+    """P3-AC9: the usage limit is recorded, shown with a real time only, and left only by resume."""
+
+    def test_a_limit_without_a_time_says_the_time_is_unknown(self) -> None:
+        result = self.to_implement()
+        grants = self.state()["grants"]
+        limited = self.note(self.engine().limit())
+        self.assertEqual((limited.action["action"], limited.state["wait"]), ("NONE", "WAIT_LIMIT"))
+        self.assertIn("The usage limit resets: unknown; run /gvidanto:resume when the limit resets.", limited.text)
+        self.assertIn(render.NO_WAKEUP, limited.text)
+        self.assertIn("Issued: IMPLEMENT of phase P1", limited.text)
+        waiting = limited.state["waiting"]
+        self.assertEqual((waiting["condition"], waiting["limit_until"]), ("WAIT_LIMIT", None))
+        self.assertEqual(waiting["wake_up"], "none: nothing watches this run; run /gvidanto:resume")
+        status_md = (self.root / "projects" / result.state["project_id"] / "STATUS.md").read_text(encoding="utf-8")
+        self.assertIn("- State: WAIT_LIMIT", status_md)
+        self.assertIn("- The usage limit resets: unknown; run /gvidanto:resume when the limit resets", status_md)
+        self.assertIn("- Wake-up: none: no automatic wake-up is configured or possible", status_md)
+        # Nothing new is issued, and nothing is taken for the current revision.
+        self.assertEqual(self.step().action["action"], "NONE")
+        self.assert_refused(ActionMismatch, lambda: self.engine().submit(
+            "IMPLEMENT", self.state()["revision"], {"summary": "x"}), "usage limit")
+        # The owner names the time later: it is shown as recorded; a time that is not one is refused.
+        later = self.note(self.engine().limit("2030-01-01T05:00:00Z"))
+        self.assertIn("The usage limit resets: 2030-01-01 05:00 UTC (as recorded).", later.text)
+        self.assertEqual(later.state["waiting"]["limit_until"], "2030-01-01T05:00:00Z")
+        self.assert_refused(ValidationError, lambda: self.engine().limit("tomorrow"), "until")
+        self.assert_refused(ValidationError, lambda: self.engine().limit("2029-12-31T00:00:00Z"), "has passed")
+
+        resumed = self.note(self.engine().resume())
+        self.assertEqual((resumed.action["action"], resumed.action["inputs"]["action_id"]),
+                         ("IMPLEMENT", result.action["inputs"]["action_id"]))
+        state = self.state()
+        self.assertEqual((state["limit"], state["grants"], state["project_id"]),
+                         (None, grants, result.state["project_id"]))
+        self.assertEqual([item["event"] for item in self.events("limit_recorded") + self.events("limit_cleared")],
+                         ["limit_recorded", "limit_recorded", "limit_cleared"])
+
+    def test_the_result_of_the_action_issued_before_the_limit_is_taken_once(self) -> None:
+        result = self.start()
+        self.engine().limit()
+        taken = self.submit(result, survey_payload())
+        self.assertEqual((taken.action["action"], taken.state["wait"]), ("NONE", "WAIT_LIMIT"))
+        self.assertEqual(self.state()["prep"], "ASK")
+        self.assert_refused(StaleRevision, lambda: self.submit(result, survey_payload()))
+        self.assertEqual(self.note(self.engine().resume()).action["action"], "ASK_OWNER")
+
+    def test_a_pause_stays_distinct_from_a_limit(self) -> None:
+        self.start()
+        self.engine().limit()
+        paused = self.note(self.engine().pause())
+        self.assertEqual(paused.state["wait"], "PAUSED")
+        self.assertEqual(paused.state["waiting"]["condition"], "PAUSED")
+        self.assertEqual(self.note(self.engine().resume()).action["action"], "SURVEY")
+        self.assertEqual((self.state()["limit"], self.state()["pause_requested"]), (None, False))
+
+
+class NoWakeUpTest(MergeScenario):
+    """P3-AC9: a wait that only an outside change ends says that nothing watches it."""
+
+    def test_a_gate_that_cannot_decide_says_nothing_watches_it_and_resume_continues(self) -> None:
+        pending = [{"name": "tests", "status": "in_progress", "conclusion": None}]
+        result = self.to_gate(hold=lambda sim, head: sim.set_check_runs(head, pending))
+        self.assertEqual((result.action["action"], result.state["wait"]), ("ESCALATE", "BLOCKED"))
+        status = self.engine().status()
+        self.assertEqual(status.state["waiting"]["condition"], "NO_WAKEUP")
+        self.assertIn(render.NO_WAKEUP, status.text)
+        self.assertNotIn("Next check", status.text)
+        status_md = (self.root / "projects" / result.state["project_id"] / "STATUS.md").read_text(encoding="utf-8")
+        self.assertIn("- Wake-up: none: no automatic wake-up is configured or possible; nothing watches this run. "
+                      "Continue with /gvidanto:resume", status_md)
+        grants = self.state()["grants"]
+        self.sim().set_check_runs(self.inputs["head_sha"], [{"name": "tests"}])
+        resumed = self.note(self.engine().resume())
+        self.assertEqual(resumed.action["action"], "NONE")
+        self.assertTrue(self.pulls()[0]["merged"])
+        self.assertEqual((self.state()["grants"], self.state()["project_id"]), (grants, result.state["project_id"]))
+
+
+if __name__ == "__main__":
+    import unittest
+
+    unittest.main()
 
 
 if __name__ == "__main__":

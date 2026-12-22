@@ -100,6 +100,12 @@ _SPECS = (
         "Check a disputed finding with a minimal reproduction; return evidence.",
         ROLE_EXPERT,
     ),
+    _spec(
+        "ANALYZE",
+        ACTOR_AGENT,
+        "Analyse a phase that kept failing: a root-cause hypothesis, its evidence and a recommendation.",
+        ROLE_EXPERT,
+    ),
     _spec("MERGE_CHECK", ACTOR_MODULE, "Evaluate the merge gate on fresh GitHub data."),
     _spec(
         "WAIT",

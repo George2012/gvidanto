@@ -1,7 +1,8 @@
 """Readable views of a run, generated from its state.
 
 Every function here is a pure function of the state: no clock, no file, no
-environment. The views are written by the store and never parsed back, so a
+environment. Where the current time matters (whether an issued action is
+overdue), the caller passes it in. The views are written by the store and never parsed back, so a
 fact has one source and a view cannot drift away from it.
 
 The plan, the survey and the execution records are filled in by other
@@ -59,12 +60,22 @@ _PHASE_NEXT = {
     "PR": ("module", "open or update the pull request of the phase"),
     "REVIEW": ("agent: reviewer", "a fresh Reviewer reviews the pull request"),
     "FIX": ("agent: implementer", "the Implementer fixes the findings in the same branch"),
+    "DISPUTE": ("agent: expert", "a fresh expert settles the disputed findings by evidence"),
+    "ANALYZE": ("agent: expert", "a fresh expert analyses why the fixes keep failing"),
     "MERGE_CHECK": ("module", "evaluate the merge gate on fresh data"),
     "MERGING": ("module", "reconcile the merge with the repository"),
     "POST_MERGE": ("module", "verify the target branch after the merge"),
 }
 
-_OWNER_WAITS = ("NEEDS_OWNER", "WAIT_PERMISSION", "BLOCKED")
+_OWNER_WAITS = ("NEEDS_OWNER", "WAIT_PERMISSION", "BLOCKED", "WAIT_LIMIT")
+
+#: What the status says when nothing can wake the run up by itself.
+NO_WAKEUP = (
+    "No automatic wake-up is configured or possible here: nothing watches this run. To continue, run "
+    + RESUME_COMMAND
+)
+#: The reset time of a usage limit that was recorded without one.
+LIMIT_UNKNOWN = f"unknown; run {RESUME_COMMAND} when the limit resets"
 
 _ORIGIN_MEANING = {"source": "from the source plan", "added": "added by the Planner"}
 
@@ -399,12 +410,86 @@ def _facts(state: dict[str, Any]) -> list[str]:
     return lines
 
 
-def status_text(state: dict[str, Any]) -> str:
+def _overdue(state: dict[str, Any], now: str | None) -> bool:
+    issued = state.get("issued")
+    if not isinstance(issued, dict) or not is_time(now) or not is_time(issued.get("deadline")):
+        return False
+    return parse_time(str(now)) >= parse_time(issued["deadline"])
+
+
+def _no_wakeup(wait: dict[str, Any] | None) -> bool:
+    return wait is not None and (wait["state"] == "WAIT_LIMIT" or wait["wake"] == "none")
+
+
+def _issued_line(issued: dict[str, Any]) -> str:
+    again = issued.get("count", 1) - 1
+    times = f", issued again {_plural(again, 'time')}" if again > 0 else ""
+    phase = f" of phase {_line(issued.get('phase_id'))}" if issued.get("phase_id") else ""
+    return (
+        f"Issued: {_line(issued.get('action'))}{phase} at {_when(issued.get('at'))} (action id "
+        f"{_line(issued.get('id'))}{times}); a result is expected by {_when(issued.get('deadline'))}."
+    )
+
+
+def _limit_until(state: dict[str, Any]) -> str:
+    limit = _dict(state.get("limit"))
+    until = limit.get("until")
+    return f"{_when(until)} (as recorded)" if is_time(until) else LIMIT_UNKNOWN
+
+
+def waiting(state: dict[str, Any], now: str | None = None) -> dict[str, Any]:
+    """What the run waits for, as data for ``status --json`` (R-WAIT-2, R-WAIT-4).
+
+    ``condition`` tells the three situations of R-WAIT-4 apart from each
+    other and from a pause: ``IDLE`` (an agent action is out and its result
+    is overdue), ``WAIT_LIMIT`` (the Claude usage limit was recorded),
+    ``NO_WAKEUP`` (an outside fact must change and nothing watches it),
+    ``PAUSED``; otherwise the wait state itself, or ``WORKING``. A time is
+    given only when one is recorded.
+    """
+    wait = state["wait"]
+    issued = state.get("issued")
+    if wait is None:
+        condition = "IDLE" if _overdue(state, now) else "WORKING"
+    elif wait["state"] in ("WAIT_LIMIT", "PAUSED"):
+        condition = wait["state"]
+    elif wait["wake"] == "none":
+        condition = "NO_WAKEUP"
+    else:
+        condition = wait["state"]
+    if _finished(state):
+        wake_up = "none: the run is finished"
+    elif wait is not None and is_time(wait["wake"]):
+        wake_up = wait["wake"]
+    elif condition == "WORKING":
+        wake_up = "the result of the issued action, submitted by the Manager"
+    elif condition == "IDLE":
+        wake_up = f"none: run {RESUME_COMMAND}; it issues the same action again"
+    elif _no_wakeup(wait):
+        wake_up = f"none: nothing watches this run; run {RESUME_COMMAND}"
+    else:
+        wake_up = f"manual: the owner acts, then {RESUME_COMMAND}"
+    limit = state.get("limit")
+    return {
+        "condition": condition,
+        "state": wait["state"] if wait is not None else None,
+        "since": wait["since"] if wait is not None else None,
+        "observation": _line(wait["observation"]) if wait is not None else None,
+        "next_step": _next(state)[1],
+        "wake_up": wake_up,
+        "issued": dict(issued) if isinstance(issued, dict) else None,
+        "limit_until": (limit or {}).get("until") if isinstance(limit, dict) else None,
+        "continue_with": None if _finished(state) else RESUME_COMMAND,
+    }
+
+
+def status_text(state: dict[str, Any], now: str | None = None) -> str:
     """The compact progress message (docs/SPEC.md, section 3).
 
     A time for the next check is printed only when the wait state records a
     real wake-up time. Otherwise the text says that nothing runs in the
-    background and names the command that continues the run.
+    background and names the command that continues the run. ``now``, when
+    given, shows whether the result of an issued action is overdue.
     """
     lines = [_headline(state)]
     if state["prep"] in ("EXEC", "DONE"):
@@ -414,14 +499,26 @@ def status_text(state: dict[str, Any]) -> str:
         text = f"Waiting ({wait['state']}) since {_when(wait['since'])}"
         observation = _line(wait["observation"])
         lines.append(f"{text}: {observation}" if observation else f"{text}.")
+    if wait is not None and wait["state"] == "WAIT_LIMIT":
+        lines.append(f"The usage limit resets: {_limit_until(state)}.")
     if state["pause_requested"] and not (wait is not None and wait["state"] == "PAUSED"):
         lines.append("A pause is requested: the run stops before its next external action.")
+    issued = state.get("issued")
+    if isinstance(issued, dict) and not _finished(state):
+        lines.append(_issued_line(issued))
+        if wait is None and _overdue(state, now):
+            lines.append(
+                f"No result came in time: the run is idle. {RESUME_COMMAND} issues the same action again, with "
+                "the same action id; nothing is done twice."
+            )
     actor, step = _next(state)
     lines.append(f"Next: {step.rstrip('.')}. Acts next: {actor}.")
     if _finished(state):
         lines.append("The run is finished. Nothing is running in the background.")
     elif wait is not None and is_time(wait["wake"]):
         lines.append(f"Next check: {_when(wait['wake'])}.")
+    elif _no_wakeup(wait):
+        lines.append(NO_WAKEUP)
     else:
         lines.append(f"Nothing is running in the background. To continue, run {RESUME_COMMAND}")
     return "\n".join(lines) + "\n"
@@ -690,6 +787,22 @@ def _phase_status(state: dict[str, Any], phase_id: Any, title: Any) -> list[str]
     ]
     if isinstance(fix, dict):
         lines.append(f"- Pending fix: findings from {_line(fix.get('source')) or 'an unrecorded source'}")
+        if fix.get("method"):
+            lines.append(f"- Diagnostic method of the next fix: {_line(fix['method'])}")
+    loop = _dict(record.get("loop"))
+    if _list(loop.get("failures")):
+        lines.append(
+            f"- Unsuccessful fix rounds: {_line(loop.get('unsuccessful'))} "
+            f"(analyses by an expert: {len(_list(loop.get('analyses')))})"
+        )
+    disputes = _dict(record.get("disputes"))
+    if disputes.get("count"):
+        outcomes = ", ".join(
+            f"{_line(item.get('finding'))} {_line(item.get('outcome'))}"
+            for item in _list(disputes.get("results"))
+            if isinstance(item, dict)
+        )
+        lines.append(f"- Disputes: {_line(disputes['count'])} ({outcomes or 'open'})")
     commits = ", ".join(_commit_text(item) for item in _list(record.get("commits")))
     lines.append(f"- Commits: {commits or 'none'}")
     lines.append(f"- Merge: {_merge_line(record.get('merge'))}")
@@ -732,18 +845,35 @@ def status_md(state: dict[str, Any]) -> str:
         "## Waiting",
         "",
     ]
+    issued = state.get("issued")
+    issued_lines = [f"- {_issued_line(issued)}"] if isinstance(issued, dict) and not _finished(state) else []
     if wait is None:
         lines += ["The run is not in a wait state.", ""]
+        if issued_lines:
+            lines += issued_lines + [
+                f"- When no result comes by then, the run is idle: {RESUME_COMMAND} issues the same action again.",
+                "",
+            ]
     else:
-        wake = _when(wait["wake"]) if is_time(wait["wake"]) else (_line(wait["wake"]) or "manual")
+        if is_time(wait["wake"]):
+            wake = _when(wait["wake"])
+        elif _no_wakeup(wait):
+            wake = (
+                "none: no automatic wake-up is configured or possible; nothing watches this run. Continue with "
+                + RESUME_COMMAND
+            )
+        else:
+            wake = _line(wait["wake"]) or "manual"
         lines += [
             f"- State: {wait['state']}",
             f"- Since: {_when(wait['since'])}",
             f"- Last observation: {_line(wait['observation']) or '-'}",
             f"- Next step: {_line(wait['next_step']) or '-'}",
             f"- Wake-up: {wake}",
-            "",
         ]
+        if wait["state"] == "WAIT_LIMIT":
+            lines.append(f"- The usage limit resets: {_limit_until(state)}")
+        lines += issued_lines + [""]
 
     lines += ["## Phases", ""]
     phases = _phases(state)

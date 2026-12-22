@@ -13,7 +13,7 @@ from typing import Any
 from gvidanto.clock import compact, is_time, parse_time
 from gvidanto.errors import StateError, ValidationError
 
-SCHEMA = 3
+SCHEMA = 4
 
 #: Rights the owner decides one by one. Nothing here is implied by another.
 PERMISSION_KINDS = (
@@ -41,6 +41,8 @@ PHASE_STAGES = (
     "PR",
     "REVIEW",
     "FIX",
+    "DISPUTE",
+    "ANALYZE",
     "MERGE_CHECK",
     "MERGING",
     "POST_MERGE",
@@ -106,7 +108,17 @@ _TOP_LEVEL = {
     "pause_requested": bool,
     "counters": dict,
     "views": dict,
+    "loop_limits": dict,
+    "issued": (dict, type(None)),
+    "limit": (dict, type(None)),
 }
+
+#: Loop protection (R-WAIT-9): the defaults and the bounds of each counter.
+#: ``same_error``: how often the same error is seen on new heads in a row before the
+#: diagnostic method changes; ``fix_rounds``: unsuccessful fix rounds before an
+#: independent analysis; ``after_analysis``: further fix rounds allowed after it.
+LOOP_DEFAULTS = {"same_error": 2, "fix_rounds": 3, "after_analysis": 1}
+LOOP_BOUNDS = {"same_error": (2, 10), "fix_rounds": (1, 20), "after_analysis": (0, 10)}
 
 _QUESTION_KEYS = {
     "id",
@@ -140,7 +152,16 @@ _PHASE_EXEC_KEYS = {
     "pending_fix",
     "merge",
     "post_merge",
+    "loop",
+    "disputes",
 }
+#: What loop protection keeps per phase (``gvidanto.loop``).
+_LOOP_KEYS = {"unsuccessful", "since_analysis", "failures", "streaks", "methods", "analysis", "analyses"}
+#: What a phase keeps of its disputes: the open one, the settled results, and the
+#: findings an expert rejected that wait for an updated verdict.
+_DISPUTE_KEYS = {"pending", "results", "contested", "count"}
+_ISSUED_KEYS = {"id", "action", "phase_id", "at", "last_at", "deadline", "count"}
+_LIMIT_KEYS = {"at", "until", "revision"}
 #: What a phase record keeps of its merge, once the gate allowed it.
 _MERGE_KEYS = {"head", "base", "method", "merge_sha", "merged_at", "external"}
 #: What a phase record keeps of the check after its merge.
@@ -198,7 +219,56 @@ def new_phase_exec() -> dict[str, Any]:
         "pending_fix": None,
         "merge": None,
         "post_merge": None,
+        "loop": new_loop(),
+        "disputes": new_disputes(),
     }
+
+
+def new_loop() -> dict[str, Any]:
+    """The loop-protection record of a phase that has not failed yet."""
+    return {
+        "unsuccessful": 0,
+        "since_analysis": 0,
+        "failures": [],
+        "streaks": {},
+        "methods": [],
+        "analysis": None,
+        "analyses": [],
+    }
+
+
+def new_disputes() -> dict[str, Any]:
+    return {"pending": None, "results": [], "contested": [], "count": 0}
+
+
+def loop_limits(value: Any = None) -> dict[str, int]:
+    """The loop limits of a request: the defaults with what it names; :class:`ValidationError` otherwise."""
+    if value is None:
+        return dict(LOOP_DEFAULTS)
+    problems = loop_limit_problems(value, "request.loop")
+    if problems:
+        raise ValidationError("the loop limits are not valid", problems=problems)
+    return {**LOOP_DEFAULTS, **value}
+
+
+def loop_limit_problems(value: Any, where: str, *, complete: bool = False) -> list[str]:
+    """What is wrong with loop limits; ``complete`` asks for every counter."""
+    if not isinstance(value, dict):
+        return [f"{where}: expected an object with {', '.join(LOOP_DEFAULTS)}"]
+    problems: list[str] = []
+    unknown = sorted(str(key) for key in value if key not in LOOP_DEFAULTS)
+    if unknown:
+        problems.append(f"{where}: unknown {', '.join(unknown)}")
+    if complete:
+        missing = [key for key in LOOP_DEFAULTS if key not in value]
+        if missing:
+            problems.append(f"{where}: missing {', '.join(missing)}")
+    for key, (low, high) in LOOP_BOUNDS.items():
+        if key in value:
+            number = value[key]
+            if not _is(number, int) or not low <= number <= high:
+                problems.append(f"{where}.{key}: expected a whole number from {low} to {high}")
+    return problems
 
 
 def new_state(
@@ -219,6 +289,7 @@ def new_state(
     language: str | None = None,
     timezone: str | None = None,
     merge_method: str | None = None,
+    loop: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """The state of a run that has just been started."""
     state: dict[str, Any] = {
@@ -253,6 +324,9 @@ def new_state(
         "pause_requested": False,
         "counters": {"survey_rounds": 0, "actions": 0},
         "views": {},
+        "loop_limits": loop_limits(loop),
+        "issued": None,
+        "limit": None,
     }
     return validate_state(state)
 
@@ -537,6 +611,48 @@ def _check_phase_exec(problems: list[str], where: str, item: Any) -> None:
             _optional_text(problems, f"{where}.post_merge.{key}", checked[key])
     if item["stage"] in ("MERGING", "POST_MERGE") and merge is None:
         problems.append(f"{where}: a phase that is merged or being merged records its merge")
+    _check_loop(problems, f"{where}.loop", item["loop"])
+    _check_disputes(problems, f"{where}.disputes", item["disputes"])
+    if item["stage"] == "DISPUTE" and not (isinstance(item["disputes"], dict) and item["disputes"].get("pending")):
+        problems.append(f"{where}: a phase in DISPUTE records the open dispute")
+    if item["stage"] == "ANALYZE" and not (isinstance(item["loop"], dict) and item["loop"].get("analysis")):
+        problems.append(f"{where}: a phase in ANALYZE records the requested analysis")
+
+
+def _check_loop(problems: list[str], where: str, loop: Any) -> None:
+    if not isinstance(loop, dict):
+        problems.append(f"{where}: expected an object")
+        return
+    if not _keys(problems, where, loop, _LOOP_KEYS):
+        return
+    for key in ("unsuccessful", "since_analysis"):
+        if not _is(loop[key], int) or loop[key] < 0:
+            problems.append(f"{where}.{key}: expected a number from 0")
+    for key in ("failures", "methods", "analyses"):
+        if not isinstance(loop[key], list) or not all(isinstance(entry, dict) for entry in loop[key]):
+            problems.append(f"{where}.{key}: expected a list of objects")
+    streaks = loop["streaks"]
+    if not isinstance(streaks, dict) or not all(
+        isinstance(entry, dict) and _is(entry.get("count"), int) and entry["count"] >= 1 for entry in streaks.values()
+    ):
+        problems.append(f"{where}.streaks: expected an object of counts from 1")
+    if loop["analysis"] is not None and not isinstance(loop["analysis"], dict):
+        problems.append(f"{where}.analysis: expected an object or null")
+
+
+def _check_disputes(problems: list[str], where: str, disputes: Any) -> None:
+    if not isinstance(disputes, dict):
+        problems.append(f"{where}: expected an object")
+        return
+    if not _keys(problems, where, disputes, _DISPUTE_KEYS):
+        return
+    if disputes["pending"] is not None and not isinstance(disputes["pending"], dict):
+        problems.append(f"{where}.pending: expected an object or null")
+    for key in ("results", "contested"):
+        if not isinstance(disputes[key], list) or not all(isinstance(entry, dict) for entry in disputes[key]):
+            problems.append(f"{where}.{key}: expected a list of objects")
+    if not _is(disputes["count"], int) or disputes["count"] < 0:
+        problems.append(f"{where}.count: expected a number from 0")
 
 
 def _check_plan(problems: list[str], plan: dict[str, Any]) -> None:
@@ -622,8 +738,11 @@ def upgrade(value: Any) -> Any:
 
     Schema 1 had no operation journal and no lease; both start empty.
     Schema 2 had no merge: every phase record gets an empty merge and
-    post-merge record, and the request names no merge method. Anything else
-    is returned as it is, for :func:`validate_state` to judge.
+    post-merge record, and the request names no merge method. Schema 3 had
+    no loop protection, disputes or wait records: the run gets the default
+    loop limits, no issued action and no recorded limit, and every phase an
+    empty loop and dispute record. Anything else is returned as it is, for
+    :func:`validate_state` to judge.
     """
     if isinstance(value, dict) and value.get("schema") == 1 and "operations" not in value and "lease" not in value:
         value = dict(value)
@@ -646,6 +765,25 @@ def upgrade(value: Any) -> Any:
             value["execution"] = {
                 **execution,
                 "phases": {key: {**item, "merge": None, "post_merge": None} for key, item in phases.items()},
+            }
+    if isinstance(value, dict) and value.get("schema") == 3:
+        execution = value.get("execution")
+        phases = execution.get("phases") if isinstance(execution, dict) else None
+        if (
+            not {"loop_limits", "issued", "limit"} & set(value)
+            and isinstance(phases, dict)
+            and all(isinstance(item, dict) and "loop" not in item and "disputes" not in item
+                    for item in phases.values())
+        ):
+            value = dict(value)
+            value["schema"] = 4
+            value["loop_limits"] = dict(LOOP_DEFAULTS)
+            value["issued"] = None
+            value["limit"] = None
+            value["execution"] = {
+                **execution,
+                "phases": {key: {**item, "loop": new_loop(), "disputes": new_disputes()}
+                           for key, item in phases.items()},
             }
     return value
 
@@ -747,6 +885,28 @@ def validate_state(value: Any) -> dict[str, Any]:
         for key in ("observation", "next_step", "wake"):
             if not isinstance(wait[key], str):
                 problems.append(f"wait.{key}: expected text")
+
+    problems.extend(loop_limit_problems(value["loop_limits"], "loop_limits", complete=True))
+    issued = value["issued"]
+    if issued is not None and _keys(problems, "issued", issued, _ISSUED_KEYS):
+        if not isinstance(issued["id"], str) or not issued["id"]:
+            problems.append("issued.id: expected an action identifier")
+        if not isinstance(issued["action"], str) or not issued["action"]:
+            problems.append("issued.action: expected the name of an action")
+        _optional_text(problems, "issued.phase_id", issued["phase_id"])
+        for key in ("at", "last_at", "deadline"):
+            if not is_time(issued[key]):
+                problems.append(f"issued.{key}: expected a time")
+        if not _is(issued["count"], int) or issued["count"] < 1:
+            problems.append("issued.count: expected a number from 1")
+    limit = value["limit"]
+    if limit is not None and _keys(problems, "limit", limit, _LIMIT_KEYS):
+        if not is_time(limit["at"]):
+            problems.append("limit.at: expected a time")
+        if limit["until"] is not None and not is_time(limit["until"]):
+            problems.append("limit.until: expected a time or null")
+        if not _is(limit["revision"], int) or limit["revision"] < 0:
+            problems.append("limit.revision: expected a number from 0")
 
     seen_keys: set[str] = set()
     for index, item in enumerate(value["operations"]):

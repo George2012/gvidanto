@@ -19,7 +19,7 @@ SHA_B = "2" * 40
 def minimal() -> dict:
     """A valid state written out by hand, so that it does not depend on ``new_state``."""
     return {
-        "schema": 3,
+        "schema": 4,
         "project_id": "reports-export",
         "revision": 0,
         "created_at": NOW,
@@ -45,6 +45,9 @@ def minimal() -> dict:
         "pause_requested": False,
         "counters": {"survey_rounds": 0, "actions": 0},
         "views": {},
+        "loop_limits": {"same_error": 2, "fix_rounds": 3, "after_analysis": 1},
+        "issued": None,
+        "limit": None,
     }
 
 
@@ -123,6 +126,9 @@ def phase_record(stage: str = "READY") -> dict:
         "pending_fix": None,
         "merge": None,
         "post_merge": None,
+        "loop": {"unsuccessful": 0, "since_analysis": 0, "failures": [], "streaks": {}, "methods": [],
+                 "analysis": None, "analyses": []},
+        "disputes": {"pending": None, "results": [], "contested": [], "count": 0},
     }
 
 
@@ -204,7 +210,7 @@ class ValidFormsTest(Base):
             state.validate_state(value)
 
     def test_the_constants_are_the_documented_lists(self):
-        self.assertEqual(state.SCHEMA, 3)
+        self.assertEqual(state.SCHEMA, 4)
         self.assertEqual(
             state.PERMISSION_KINDS,
             ("state_write", "push", "pull_request", "merge", "comment", "deploy", "paid", "background", "run_checks"),
@@ -212,7 +218,8 @@ class ValidFormsTest(Base):
         self.assertEqual(state.PREP_STAGES, ("SURVEY", "ASK", "PLAN", "SHOW", "ORDER", "EXEC", "DONE"))
         self.assertEqual(
             state.PHASE_STAGES,
-            ("READY", "IMPLEMENT", "VERIFY", "PR", "REVIEW", "FIX", "MERGE_CHECK", "MERGING", "POST_MERGE", "DONE"),
+            ("READY", "IMPLEMENT", "VERIFY", "PR", "REVIEW", "FIX", "DISPUTE", "ANALYZE", "MERGE_CHECK", "MERGING",
+             "POST_MERGE", "DONE"),
         )
         self.assertEqual(
             state.WAIT_STATES,
@@ -276,6 +283,9 @@ class TopLevelTest(Base):
             "pause_requested": 0,
             "counters": [],
             "views": [],
+            "loop_limits": [],
+            "issued": "IMPLEMENT",
+            "limit": True,
         }
         self.assertEqual(set(wrong), set(minimal()))
         for key, bad in wrong.items():
@@ -316,7 +326,7 @@ class TopLevelTest(Base):
         self.assertEqual(len(found), 3)
 
     def test_another_schema_is_refused(self):
-        for schema in (0, 1, 2, 4):
+        for schema in (0, 1, 2, 3, 5):
             with self.subTest(schema=schema):
                 value = minimal()
                 value["schema"] = schema
@@ -1187,10 +1197,11 @@ class OperationsAndLeaseTest(unittest.TestCase):
         old = minimal()
         old["schema"] = 1
         del old["operations"], old["lease"], old["request"]["merge_method"]
+        del old["loop_limits"], old["issued"], old["limit"]
         before = copy.deepcopy(old)
         new = state.upgrade(old)
         self.assertEqual(old, before)  # the value that was read is left as it is
-        self.assertEqual((new["schema"], new["operations"], new["lease"]), (3, [], None))
+        self.assertEqual((new["schema"], new["operations"], new["lease"]), (4, [], None))
         self.assertEqual(state.validate_state(new), minimal())
 
     def test_a_state_of_the_second_schema_gets_an_empty_merge_record(self):
@@ -1202,8 +1213,9 @@ class OperationsAndLeaseTest(unittest.TestCase):
         old = copy.deepcopy(current)
         old["schema"] = 2
         del old["request"]["merge_method"]
+        del old["loop_limits"], old["issued"], old["limit"]
         for item in old["execution"]["phases"].values():
-            del item["merge"], item["post_merge"]
+            del item["merge"], item["post_merge"], item["loop"], item["disputes"]
         before = copy.deepcopy(old)
         new = state.upgrade(old)
         self.assertEqual(old, before)
@@ -1212,6 +1224,74 @@ class OperationsAndLeaseTest(unittest.TestCase):
         odd = copy.deepcopy(before)
         odd["execution"]["phases"]["P1"]["merge"] = None
         self.assertIs(state.upgrade(odd), odd)
+
+    def test_a_state_of_the_third_schema_gets_the_default_loop_limits_and_empty_records(self):
+        """P3 part B: schema 3 had no loop protection, disputes, issued action or usage limit."""
+        current = minimal()
+        current["prep"] = "EXEC"
+        current["plan"] = two_phase_plan()
+        current["execution"] = {"current": "P1", "phases": {"P1": phase_record("FIX"), "P2": phase_record()}}
+        current["execution"]["phases"]["P1"]["fix_rounds"] = 4
+        old = copy.deepcopy(current)
+        old["schema"] = 3
+        del old["loop_limits"], old["issued"], old["limit"]
+        for item in old["execution"]["phases"].values():
+            del item["loop"], item["disputes"]
+        before = copy.deepcopy(old)
+        new = state.upgrade(old)
+        self.assertEqual(old, before)
+        self.assertEqual(state.validate_state(new), current)
+        # The counters of loop protection start from nothing: earlier fix rounds are not guessed at.
+        self.assertEqual(new["execution"]["phases"]["P1"]["loop"]["unsuccessful"], 0)
+        self.assertEqual(new["loop_limits"], {"same_error": 2, "fix_rounds": 3, "after_analysis": 1})
+        # A schema-3 state that already has a field of schema 4 is not guessed at.
+        for key in ("loop_limits", "issued", "limit"):
+            odd = copy.deepcopy(before)
+            odd[key] = None
+            self.assertIs(state.upgrade(odd), odd)
+        odd = copy.deepcopy(before)
+        odd["execution"]["phases"]["P2"]["disputes"] = None
+        self.assertIs(state.upgrade(odd), odd)
+
+    def test_loop_records_issued_actions_and_limits_are_checked(self):
+        """P3 part B: the records of loop protection, disputes and wait states are validated."""
+        value = minimal()
+        value["prep"] = "EXEC"
+        value["plan"] = two_phase_plan()
+        value["execution"] = {"current": "P1", "phases": {"P1": phase_record("FIX")}}
+        value["issued"] = {"id": "P1-implement-1", "action": "IMPLEMENT", "phase_id": "P1", "at": NOW,
+                           "last_at": NOW, "deadline": NOW, "count": 1}
+        value["limit"] = {"at": NOW, "until": None, "revision": 0}
+        state.validate_state(value)
+        cases = [
+            ({"loop_limits": {"same_error": 2, "fix_rounds": 3}}, "loop_limits: missing after_analysis"),
+            ({"loop_limits": {"same_error": 1, "fix_rounds": 3, "after_analysis": 1}}, "loop_limits.same_error"),
+            ({"issued": dict(value["issued"], count=0)}, "issued.count"),
+            ({"issued": dict(value["issued"], deadline="soon")}, "issued.deadline"),
+            ({"issued": {"id": "x"}}, "issued: missing"),
+            ({"limit": dict(value["limit"], until="tomorrow")}, "limit.until"),
+            ({"limit": dict(value["limit"], revision=-1)}, "limit.revision"),
+        ]
+        phase_cases = [
+            ({"stage": "DISPUTE"}, "records the open dispute"),
+            ({"stage": "ANALYZE"}, "records the requested analysis"),
+            ({"loop": dict(phase_record()["loop"], unsuccessful=-1)}, ".loop.unsuccessful"),
+            ({"loop": dict(phase_record()["loop"], streaks={"f": {"count": 0}})}, ".loop.streaks"),
+            ({"loop": {"unsuccessful": 0}}, ".loop: missing"),
+            ({"disputes": dict(phase_record()["disputes"], count="1")}, ".disputes.count"),
+            ({"disputes": dict(phase_record()["disputes"], results=None)}, ".disputes.results"),
+        ]
+        for change, expected in cases + [({"phase": item}, text) for item, text in phase_cases]:
+            with self.subTest(change=str(change)[:60]):
+                broken = copy.deepcopy(value)
+                if "phase" in change:
+                    broken["execution"]["phases"]["P1"].update(change["phase"])
+                else:
+                    broken.update(change)
+                with self.assertRaises(ValidationError) as caught:
+                    state.validate_state(broken)
+                self.assertTrue(any(expected in problem for problem in caught.exception.problems),
+                                caught.exception.problems)
 
     def test_a_merge_record_is_checked(self):
         value = minimal()
@@ -1251,7 +1331,7 @@ class OperationsAndLeaseTest(unittest.TestCase):
     def test_nothing_else_is_brought_forward(self):
         current = minimal()
         self.assertIs(state.upgrade(current), current)
-        for odd in (None, [], "text", {"schema": 1, "operations": []}, {"schema": 3}, {"schema": 0}):
+        for odd in (None, [], "text", {"schema": 1, "operations": []}, {"schema": 3}, {"schema": 4}, {"schema": 0}):
             self.assertIs(state.upgrade(odd), odd)
         claimed = minimal()
         claimed["schema"] = 1
@@ -1262,7 +1342,10 @@ class OperationsAndLeaseTest(unittest.TestCase):
         detection = {"mode": "GOAL", "stages": [], "evidence": [], "ambiguous_order": False}
         value = state.new_state(project_id="reports-export", request_text="Add report export", mode="GOAL",
                                 detection=detection, target="main", now=NOW)
-        self.assertEqual((value["schema"], value["operations"], value["lease"]), (3, [], None))
+        self.assertEqual((value["schema"], value["operations"], value["lease"]), (4, [], None))
+        self.assertEqual(value["loop_limits"], state.LOOP_DEFAULTS)
+        self.assertIsNone(value["issued"])
+        self.assertIsNone(value["limit"])
 
 
 if __name__ == "__main__":

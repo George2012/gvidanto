@@ -143,6 +143,7 @@ Actions (the list is closed; adding one is a specification change):
 | `OPEN_PR` | module | Push the phase branch and open or update the single ready pull request. |
 | `REVIEW` | agent: reviewer | Review the prepared snapshot for the current head and base. |
 | `DISPUTE` | agent: expert | Check a disputed finding with a minimal reproduction; return evidence. |
+| `ANALYZE` | agent: expert | Analyse a phase that kept failing: a root-cause hypothesis, its evidence and a recommendation. |
 | `MERGE_CHECK` | module | Evaluate the merge gate on fresh GitHub data. |
 | `WAIT` | module | Bounded polling, or a saved continuation point for a long wait. |
 | `MERGE` | module | Record the intent, call the permitted merge method, reconcile the result. |

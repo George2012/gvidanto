@@ -4,7 +4,7 @@ Exit codes: ``0`` success, ``1`` a blocking problem was found, ``2`` wrong
 usage, ``3`` unexpected internal error.
 
 The commands of a run (``start``, ``step``, ``submit``, ``status``,
-``pause``, ``resume``, ``order``, ``archive``) print one JSON object with ``--json``:
+``pause``, ``limit``, ``resume``, ``order``, ``archive``) print one JSON object with ``--json``:
 the next action, or ``{"ok": false, "error": {...}}`` when the module
 refused. What the user wrote reaches them in files, never as an argument.
 """
@@ -148,6 +148,18 @@ def build_parser() -> argparse.ArgumentParser:
         "Reads only: no file and no directory is created or changed.",
     )
     _run_parser(commands, "pause", "pause the run", "Nothing is closed, deleted or undone.")
+    cmd = _run_parser(
+        commands,
+        "limit",
+        "record that the Claude usage limit was reached",
+        "The run waits in WAIT_LIMIT: nothing new is issued and nothing wakes it up by itself. Run resume when "
+        "the limit resets; the same action is issued again.",
+    )
+    cmd.add_argument(
+        "--until",
+        metavar="TIME",
+        help="when the limit resets, as a UTC time such as 2030-01-31T18:00:00Z; leave it out when it is unknown",
+    )
     cmd = _run_parser(
         commands,
         "resume",
@@ -365,6 +377,10 @@ def _run_pause(args: argparse.Namespace, project: Path) -> Any:
     return _engine(project, args).pause()
 
 
+def _run_limit(args: argparse.Namespace, project: Path) -> Any:
+    return _engine(project, args).limit(args.until)
+
+
 def _run_resume(args: argparse.Namespace, project: Path) -> Any:
     payload = _read_input(project, args.result_file, "language file") if args.result_file else None
     return _engine(project, args).resume(payload)
@@ -457,6 +473,7 @@ _COMMANDS: dict[str, Callable[[argparse.Namespace], int]] = {
     "submit": _cmd_run(_run_submit),
     "status": _cmd_run(_run_status),
     "pause": _cmd_run(_run_pause),
+    "limit": _cmd_run(_run_limit),
     "resume": _cmd_run(_run_resume),
     "order": _cmd_run(_run_order),
     "archive": _cmd_run(_run_archive),
