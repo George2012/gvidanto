@@ -32,6 +32,9 @@ EXIT_INTERNAL = 3
 #: The largest request, result or order file that is read.
 MAX_INPUT_BYTES = 4 * 1024 * 1024
 
+#: The scenarios of ``acceptance``, in the order they run (see :mod:`gvidanto.acceptance`).
+ACCEPTANCE_SCENARIOS = ("unit", "demo", "handover", "package")
+
 #: Options of ``start`` that describe the request. They belong to ``--text``;
 #: a request file carries them itself.
 _REQUEST_OPTIONS = (
@@ -242,6 +245,29 @@ def build_parser() -> argparse.ArgumentParser:
         help="run the handover scenario instead: a run on a service branch goes on in a fresh clone with a new "
         "session after the first checkout was deleted",
     )
+    cmd.add_argument("--json", action="store_true", help="print JSON instead of text")
+
+    cmd = commands.add_parser(
+        "package",
+        help="build the installable plugin package as a local zip",
+        description="Build a reproducible zip of the plugin: the manifest, the skills, the agents, the control "
+        "module, the launcher, the wake-up template and the README, read from the commit HEAD names. It prints "
+        "the SHA-256 and the file list. Nothing is uploaded, tagged or released.",
+    )
+    cmd.add_argument("--out", metavar="DIR", help="write the zip into this directory (default: ./dist)")
+    cmd.add_argument("--json", action="store_true", help="print JSON instead of text")
+
+    cmd = commands.add_parser(
+        "acceptance",
+        help="run the offline acceptance scenarios with the network switched off",
+        description="Run the unit tests, the demo, the handover scenario and the package check, each in its own "
+        "process with the network guard on, and report each scenario with the requirements it covers. A "
+        "failed scenario or a recorded network attempt ends with exit code 1. No key is needed and nothing is "
+        "paid for.",
+    )
+    cmd.add_argument("--fast", action="store_true", help="a short selection of the unit tests; for the tests")
+    cmd.add_argument("--only", nargs="+", choices=ACCEPTANCE_SCENARIOS, metavar="NAME",
+                     help="run only these scenarios: " + ", ".join(ACCEPTANCE_SCENARIOS))
     cmd.add_argument("--json", action="store_true", help="print JSON instead of text")
     return parser
 
@@ -500,6 +526,24 @@ def _cmd_demo(args: argparse.Namespace) -> int:
     return EXIT_OK if result.ok else EXIT_BLOCKED
 
 
+def _cmd_package(args: argparse.Namespace) -> int:
+    from gvidanto import package
+
+    built = package.build(args.out)
+    _write(_dump(built.to_dict()) if args.json else package.render(built))
+    return EXIT_OK
+
+
+def _cmd_acceptance(args: argparse.Namespace) -> int:
+    from gvidanto import acceptance
+
+    if not args.json:
+        return EXIT_OK if acceptance.run(fast=args.fast, only=args.only).ok else EXIT_BLOCKED
+    report = acceptance.run(fast=args.fast, only=args.only, out=io.StringIO())
+    _write(_dump(report.to_dict()))
+    return EXIT_OK if report.ok else EXIT_BLOCKED
+
+
 def _cmd_observe(args: argparse.Namespace) -> int:
     from gvidanto import ghapi, ghrest, observe
     from gvidanto.gitio import Git
@@ -539,6 +583,8 @@ _COMMANDS: dict[str, Callable[[argparse.Namespace], int]] = {
     "order": _cmd_run(_run_order),
     "archive": _cmd_run(_run_archive),
     "demo": _cmd_demo,
+    "package": _cmd_package,
+    "acceptance": _cmd_acceptance,
     "observe": _cmd_observe,
 }
 
