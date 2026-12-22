@@ -11,14 +11,16 @@ A documented behaviour that was not exercised is `NOT_RUN`, not `PASS`. This
 table grows with every phase; the date of the last update is at the bottom.
 
 The same checks for your own machine and repository come from
-`/gvidanto:doctor`.
+`/gvidanto:doctor`. The checks of phase P4, split into live checks,
+simulations and scenarios not run, are in the
+[verification report](VERIFICATION.md).
 
 ## Environments used
 
 | | Local | Cloud |
 | --- | --- | --- |
 | Where | A developer workstation, Windows 11 | Claude Code on the web |
-| Tools | Python 3.12, 3.13, 3.14 and 3.15 (release candidate), Git 2.39, GitHub CLI 2.95, Claude Code 2.1.351 | Not available to this development so far |
+| Tools | Python 3.12.10, 3.13.12, 3.14.3 and 3.15.0rc2, Git 2.39, GitHub CLI 2.95, Claude Code 2.1.351 | Not available to this development so far |
 
 ## Table
 
@@ -40,11 +42,12 @@ The same checks for your own machine and repository come from
 | Gate reads on live facts (`observe`) | PASS | NOT_RUN | `observe` read pull requests of this repository with the gate's own reads; see "Live reads" below. |
 | Gate decision of a module run on live facts | NOT_RUN | NOT_RUN | No run of the module reached `MERGE_CHECK` against GitHub in this development; the decision is covered by tests with the simulator and recorded REST answers (`tests/test_gate.py`, `tests/test_engine.py` `GateTest`). |
 | Store on a service branch | NOT_RUN | NOT_RUN | Tested against bare repositories on this machine, with two checkouts writing at once (`tests/test_branchstore.py`). No service branch was created on GitHub. |
-| Manifest validation | PASS | NOT_RUN | `claude plugin validate .` passes with one expected warning about the root `CLAUDE.md`, which is a development note. `--strict` therefore fails by design. |
+| Manifest validation | PASS | NOT_RUN | `claude plugin validate .` validates the manifest and the marketplace file and passes with two warnings: the root `CLAUDE.md`, which is a development note, and no icon set (a catalogue check). `--strict` therefore fails by design. `claude plugin validate .claude-plugin/marketplace.json` passes without a warning. The licence is MIT (`LICENSE`, D-080). |
 | Plugin loaded with `--plugin-dir`, `/gvidanto:doctor` executed | PASS | NOT_RUN | A separate headless Claude Code session loaded the plugin from a directory and ran the skill against a fresh clone: the skill resolved the module through `${CLAUDE_PLUGIN_ROOT}` and relayed 25 `PASS`, 3 `NOT_RUN`. In the cloud the documented route is the claude.ai plugin list, not this flag. |
-| Plugin installed through claude.ai for cloud sessions | UNSUPPORTED | NOT_RUN | Not a local route. Documented: add the plugin at claude.ai, then start a new session; a plugin with a top-level `bin/` is refused, so this package has none. |
-| Installation from the repository as a marketplace | NOT_RUN | NOT_RUN | Planned for P4. |
-| Repository-level fallback (`.claude/skills`, `.claude/agents`) | NOT_RUN | NOT_RUN | Planned for P4. Documented to load in cloud sessions as part of the clone. |
+| Plugin installed through claude.ai for cloud sessions | UNSUPPORTED | NOT_RUN | Not a local route. Documented: add the marketplace `George2012/gvidanto` at claude.ai/customize/plugins, turn the plugin on, then start a new session; a plugin with a top-level `bin/` is refused, so this package has none. Steps in `docs/GUIDE.md` ("Claude Code on the web") and `docs/VERIFICATION.md`. |
+| Installation from a local marketplace (clone or unpacked package) | PASS | NOT_RUN | `claude plugin marketplace add`, `install`, `list`, `details`, `disable`, `uninstall` and `marketplace remove` with `CLAUDE_CONFIG_DIR` in a temporary folder with a space and a non-ASCII letter; the plugin showed six skills and four agents, and after the removal no plugin was installed, enabled or known as a marketplace. Claude Code keeps its cached copy marked as orphaned. The user's own configuration files were unchanged (`docs/VERIFICATION.md`). |
+| Installation from the GitHub repository as a marketplace | NOT_RUN | NOT_RUN | `claude plugin marketplace add George2012/gvidanto` needs the marketplace file on the default branch, which comes with the merge of P4. Exact steps in `docs/VERIFICATION.md`. |
+| Repository-level fallback (`.claude/skills`, `.claude/agents`) | PASS (installation, removal, launcher) | NOT_RUN | `install-fallback` and `uninstall-fallback` (D-083), `tests/test_fallback.py`. A live trial in a temporary project: its `.claude` passed `claude plugin validate`, and `doctor`, `status`, `start --simulate` and `continue` ran from the copy. That a session loads the copied skills and agents was not run, locally or in the cloud, where they are documented to load as part of the clone. |
 | Manager launches the plugin's subagents | PASS | NOT_RUN | A headless Claude Code session on a small model, with the plugin loaded from a directory, ran `/gvidanto:start` with `--simulate` in a throw-away project and was continued twice with a user's answers. The Manager started `gvidanto:planner` three times, `gvidanto:implementer` twice and `gvidanto:reviewer` once, each as a new subagent that got only the issued prompt; it wrote every result to the file the module named, and the module accepted each one. No tool call was denied. The run went through the survey, the answers, a second round with one more question, the plan, the implementation in the phase work tree, passing checks on the commit, simulated pull request #1 and a review with one blocking finding; the Implementer disputed the finding and the run stopped for the owner. A second review round was not reached in that session; the offline demo covers it with scripted roles. |
 | `${CLAUDE_SESSION_ID}` filled in for the skills' `--session` | NOT_RUN | NOT_RUN | Documented for skills; not seen in a live session of this development. An empty or unfilled value is refused (`tests/test_cli.py`), so sessions are never merged silently. |
 | Per-role model and effort | NOT_RUN | NOT_RUN | No definition sets a model or an effort (D-030). In the live session every subagent ran on the model of the session. Setting them per role was not exercised. |
@@ -87,9 +90,8 @@ test pull request was created.
 
 ## How to check the cloud column yourself
 
-1. Add the plugin to your Claude account (the route is described in the
-   installation instructions that arrive with P4), or use the repository-level
-   fallback.
+1. Add the plugin to your Claude account (the route is in `docs/GUIDE.md`,
+   "Claude Code on the web"), or commit the repository-level fallback.
 2. Start a cloud session on a repository of yours.
 3. Run `/gvidanto:doctor`.
 4. Expected: session kind `cloud`; `env.graphql` is `UNSUPPORTED`;
@@ -117,4 +119,4 @@ only. The same steps check it in a cloud session, or with another model.
 5. Expected as well: your branch did not move, nothing was pushed, and the
    only pull request is an entry in `.gvidanto/sim/pulls.json`.
 
-Last updated in phase P4 (part A).
+Last updated in phase P4 (part B).

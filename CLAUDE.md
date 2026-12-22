@@ -20,6 +20,7 @@ A Claude Code plugin. The repository root is the plugin root.
 | `docs/STATUS.md` | What is implemented and verified. |
 | `docs/DECISIONS.md` | Decisions and their reasons. |
 | `docs/CAPABILITIES.md` | Verified capabilities, Local and Cloud. |
+| `docs/VERIFICATION.md` | The verification report of P4: live checks, simulations and scenarios not run, in separate tables. |
 
 ## Modules of `gvidanto/`
 
@@ -62,8 +63,11 @@ python scripts/gvidanto.py acceptance
 python scripts/gvidanto.py package --out <dir>
 ```
 
-`claude plugin validate .` passes with one expected warning: this file sits at
-the plugin root and is not loaded as plugin context, which is intended.
+`claude plugin validate .` checks the manifest and the marketplace file and
+passes with two expected warnings: this file sits at the plugin root and is not
+loaded as plugin context, which is intended, and no icon is set. Run `claude
+plugin ...` commands only with `CLAUDE_CONFIG_DIR` pointing at a temporary
+directory, so that your own configuration is never changed.
 
 Run the suite on every installed Python from 3.11 up (for example
 `py -3.12 -m unittest discover -s tests`). Never report a test that was not
