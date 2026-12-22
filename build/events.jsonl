@@ -41,3 +41,5 @@
 {"at": "2026-12-22T21:08:40Z", "event": "review_answered", "phase": "P4", "round": 1, "head": "bf8367f232064f7ce424bd46014f790e31f07b42", "comment": 7967758909, "checks": "1549 passed on Python 3.12.10, 3.13.12, 3.14.3 and 3.15.0rc2 without UTF-8 mode; acceptance 4/4; package d37ea11d"}
 {"at": "2026-12-22T21:08:40Z", "event": "review_requested", "phase": "P4", "round": 2, "head": "bf8367f232064f7ce424bd46014f790e31f07b42"}
 {"at": "2026-12-22T21:31:58Z", "event": "review_recorded", "phase": "P4", "round": 2, "head": "bf8367f232064f7ce424bd46014f790e31f07b42", "verdict": "PASS", "findings": "3 minor, 3 notes", "report": "build/reviews/P4/round-2-bf8367f.md", "decision": "fix the minor findings before the merge; review round 3"}
+{"at": "2026-12-22T22:59:59Z", "event": "review_answered", "phase": "P4", "round": 2, "head": "96103315f906f79bfba58d7aa9521594aa339b72", "checks": "1557 passed on Python 3.12.10 and 3.15.0rc2 without UTF-8 mode; acceptance 4/4; package b81804b8"}
+{"at": "2026-12-22T22:59:59Z", "event": "review_requested", "phase": "P4", "round": 3, "head": "96103315f906f79bfba58d7aa9521594aa339b72"}
