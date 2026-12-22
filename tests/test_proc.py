@@ -10,6 +10,7 @@ import time
 import unittest
 import unittest.mock
 from pathlib import Path
+from typing import Any
 
 import _support  # noqa: F401
 
@@ -56,6 +57,91 @@ class RunTest(unittest.TestCase):
     def test_timeout(self) -> None:
         with self.assertRaises(errors.ToolTimeout):
             proc.run([sys.executable, "-c", "import time; time.sleep(30)"], timeout=0.5)
+
+
+class NetworkGuardTest(unittest.TestCase):
+    """P4-AC7: with the guard on, nothing that would reach a network starts, and the attempt is recorded."""
+
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="gvidanto guard ü "))
+        self.addCleanup(lambda: __import__("shutil").rmtree(self.tmp, ignore_errors=True))
+        self.log = self.tmp / "network.log"
+
+    def guarded(self) -> "unittest.mock._patch[Any]":
+        return unittest.mock.patch.dict(
+            os.environ, {proc.OFFLINE_VARIABLE: "1", proc.NETWORK_LOG_VARIABLE: str(self.log)}
+        )
+
+    def test_what_would_reach_a_network_is_named(self) -> None:
+        refused = [
+            ["gh", "api", "user"],
+            ["GH.EXE", "auth", "status"],
+            [os.path.join("somewhere", "gh.cmd"), "pr", "list"],
+            ["curl", "https://example.invalid"],
+            ["wget.exe", "x"],
+            ["ssh", "git@example.invalid"],
+            ["git", "-C", "here", "fetch", "https://example.invalid/example/reports.git"],
+            ["git", "-c", "core.quotepath=off", "clone", "--quiet", "git@example.invalid:example/reports.git", "c"],
+            ["git", "push", "--repo=ssh://example.invalid/example/reports.git"],
+            ["git", "ls-remote", "git://example.invalid/reports"],
+        ]
+        for argv in refused:
+            with self.subTest(argv=argv):
+                self.assertIsNotNone(proc.network_attempt(argv))
+        allowed = [
+            ["gh", "--version"],
+            ["gh", "version"],
+            [sys.executable, "-c", "print('https://example.invalid')"],
+            ["git", "remote", "add", "origin", "https://github.com/example/reports.git"],
+            ["git", "-C", "here", "fetch", "origin"],
+            ["git", "clone", "--no-checkout", "C:/work/origin.git", "copy"],
+            ["git", "push", "file:///work/origin.git", "main"],
+            ["git", "status"],
+            [],
+        ]
+        for argv in allowed:
+            with self.subTest(argv=argv):
+                self.assertIsNone(proc.network_attempt(argv))
+
+    def test_a_refused_program_is_not_started_and_the_attempt_is_recorded(self) -> None:
+        with self.guarded():
+            for argv in (["gh", "api", "user"], ["curl", "https://user:secret@example.invalid/x"]):
+                with self.subTest(argv=argv[0]):
+                    # Refused before it is looked up: whether it is installed plays no part.
+                    with self.assertRaises(errors.NetworkOff) as caught:
+                        proc.run(argv)
+                    self.assertIsInstance(caught.exception, errors.ToolMissing)
+                    self.assertIn(proc.OFFLINE_VARIABLE, caught.exception.message)
+            with self.assertRaises(errors.NetworkOff):
+                proc.run_bytes(["git", "ls-remote", "https://example.invalid/example/reports.git"])
+        lines = self.log.read_text(encoding="utf-8").splitlines()
+        self.assertEqual([line.split()[0] for line in lines], ["gh", "curl", "git"])
+        self.assertNotIn("secret", self.log.read_text(encoding="utf-8"))
+
+    def test_without_the_guard_nothing_is_recorded(self) -> None:
+        with unittest.mock.patch.dict(os.environ, {proc.NETWORK_LOG_VARIABLE: str(self.log)}):
+            os.environ.pop(proc.OFFLINE_VARIABLE, None)
+            self.assertFalse(proc.offline())
+            done = proc.run([sys.executable, "-c", "import os; print(os.environ.get('GIT_ALLOW_PROTOCOL'))"],
+                            env={**os.environ, "GIT_ALLOW_PROTOCOL": "ssh:file"})
+        self.assertEqual(done.stdout.strip(), "ssh:file")
+        self.assertFalse(self.log.exists())
+
+    def test_children_keep_the_guard_and_git_uses_local_paths_only(self) -> None:
+        script = "import os; print(os.environ.get('GIT_ALLOW_PROTOCOL'), os.environ.get('GVIDANTO_OFFLINE'))"
+        with self.guarded():
+            # Also an environment the caller built itself, that asks for more.
+            done = proc.run([sys.executable, "-c", script], env={"SYSTEMROOT": os.environ.get("SYSTEMROOT", ""),
+                                                                 "GIT_ALLOW_PROTOCOL": "https:file"})
+            self.assertEqual(done.stdout.split(), ["file", "1"])
+            # A remote named by Git itself: Git refuses the transport before any connection.
+            repo = self.tmp / "repo"
+            proc.run(["git", "init", "--quiet", str(repo)])
+            proc.run(["git", "-C", str(repo), "remote", "add", "origin", "https://example.invalid/reports.git"])
+            fetched = proc.run(["git", "-C", str(repo), "fetch", "origin"], timeout=30)
+        self.assertFalse(fetched.ok)
+        self.assertIn("transport 'https' not allowed", fetched.stderr)
+        self.assertFalse(self.log.exists())
 
 
 class EnvironmentTest(unittest.TestCase):

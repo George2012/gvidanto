@@ -68,6 +68,12 @@ class ToolTimeout(GvidantoError):
     code = "TOOL_TIMEOUT"
 
 
+class NetworkOff(ToolMissing):
+    """A program that would reach a network was not started: the network guard is on (P4-AC7)."""
+
+    code = "NETWORK_OFF"
+
+
 class GitError(GvidantoError):
     """A Git command failed."""
 

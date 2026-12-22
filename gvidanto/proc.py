@@ -14,7 +14,8 @@ import subprocess
 from dataclasses import dataclass
 from typing import Any, Mapping, Protocol, Sequence
 
-from gvidanto.errors import ToolMissing, ToolTimeout
+from gvidanto.errors import NetworkOff, ToolMissing, ToolTimeout
+from gvidanto.textutil import redact
 
 DEFAULT_TIMEOUT = 60.0
 
@@ -44,6 +45,87 @@ REPOSITORY_VARIABLES = (
     "GIT_NAMESPACE",
     "GIT_PREFIX",
 )
+
+
+#: Set to ``1`` in the environment, it switches the network guard on (P4-AC7): no program that would
+#: reach a network is started, and Git may use local paths only. ``acceptance`` sets it for its children.
+OFFLINE_VARIABLE = "GVIDANTO_OFFLINE"
+#: With the guard on, every refused attempt is appended to the file this variable names, one line each.
+NETWORK_LOG_VARIABLE = "GVIDANTO_NETWORK_LOG"
+
+#: Programs that exist to reach another machine.
+NETWORK_PROGRAMS = frozenset({"gh", "curl", "wget", "ssh", "scp", "sftp", "ftp", "telnet", "nc", "ncat"})
+#: Commands of Git that talk to a remote.
+GIT_REMOTE_COMMANDS = frozenset({"fetch", "pull", "push", "clone", "ls-remote", "archive", "submodule"})
+#: Options of Git before the command that take a value of their own.
+_GIT_VALUE_OPTIONS = frozenset({"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env", "--exec-path"})
+#: An argument that names a remote address.
+REMOTE_ADDRESS = re.compile(r"^(?:[a-z][a-z0-9+.-]*://|[A-Za-z0-9._-]+@[^/:\\]+:)", re.IGNORECASE)
+_PROGRAM_SUFFIXES = (".exe", ".cmd", ".bat", ".com")
+
+
+def offline() -> bool:
+    """Whether the network guard is on for this process."""
+    return os.environ.get(OFFLINE_VARIABLE) == "1"
+
+
+def network_attempt(argv: Sequence[str]) -> str | None:
+    """What in ``argv`` would reach a network, or ``None``.
+
+    The GitHub CLI may only say its version. A command of Git that talks to
+    a remote may name only a local path; a remote that is named (``origin``)
+    is left to Git, which the guard limits to local paths
+    (``GIT_ALLOW_PROTOCOL=file``).
+    """
+    parts = [str(part) for part in argv]
+    if not parts:
+        return None
+    program = os.path.basename(parts[0]).lower()
+    for suffix in _PROGRAM_SUFFIXES:
+        program = program.removesuffix(suffix)
+    if program == "gh":
+        return None if parts[1:] in (["--version"], ["version"]) else "the GitHub CLI"
+    if program in NETWORK_PROGRAMS:
+        return f"the network program {program}"
+    if program != "git":
+        return None
+    rest = parts[1:]
+    index = 0
+    while index < len(rest) and rest[index].startswith("-"):
+        index += 2 if rest[index] in _GIT_VALUE_OPTIONS else 1
+    command = rest[index] if index < len(rest) else ""
+    if command in GIT_REMOTE_COMMANDS:
+        for part in rest[index + 1:]:
+            value = part.partition("=")[2] if part.startswith("--") else part
+            if REMOTE_ADDRESS.match(value) and not value.lower().startswith("file://"):
+                return f"git {command} with the remote address {redact(value)}"
+    return None
+
+
+def _guard(args: Sequence[str]) -> None:
+    """Refuse and record a program that would reach a network while the guard is on."""
+    if not offline():
+        return
+    what = network_attempt(args)
+    if what is None:
+        return
+    shown = " ".join(redact(part) for part in [os.path.basename(args[0]), *args[1:4]])
+    log = os.environ.get(NETWORK_LOG_VARIABLE)
+    if log:
+        with open(log, "a", encoding="utf-8") as handle:
+            handle.write(f"{shown}\n")
+    raise NetworkOff(f"the network is switched off ({OFFLINE_VARIABLE}=1): {what} was not started ({shown})")
+
+
+def _guarded_env(env: dict[str, str]) -> dict[str, str]:
+    """The environment of a child while the guard is on: it stays on there, and Git uses local paths only."""
+    if offline():
+        env["GIT_ALLOW_PROTOCOL"] = "file"
+        env[OFFLINE_VARIABLE] = "1"
+        log = os.environ.get(NETWORK_LOG_VARIABLE)
+        if log:
+            env[NETWORK_LOG_VARIABLE] = log
+    return env
 
 
 @dataclass(frozen=True)
@@ -354,6 +436,7 @@ def _run(
     args = [str(part) for part in argv]
     if not args:
         raise ToolMissing("empty command")
+    _guard(args)
     if cwd is not None and not os.path.isdir(cwd):
         raise ToolMissing(f"working directory does not exist: {cwd}")
     resolved = which(args[0], avoid=(cwd,))
@@ -373,7 +456,7 @@ def _run(
         child = subprocess.Popen(
             args,
             cwd=cwd,
-            env=dict(env) if env is not None else base_env(),
+            env=_guarded_env(dict(env) if env is not None else base_env()),
             stdin=subprocess.PIPE if input is not None else subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
