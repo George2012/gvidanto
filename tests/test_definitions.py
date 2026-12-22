@@ -15,7 +15,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 
 SKILLS = ("doctor", "start", "status", "pause", "resume")
-AGENTS = ("planner", "implementer", "reviewer")
+AGENTS = ("planner", "implementer", "reviewer", "expert")
 
 READ_TOOLS = {"Read", "Grep", "Glob"}
 WRITE_TOOLS = {"Edit", "Write"}
@@ -157,10 +157,28 @@ class AgentDefinitionsTest(unittest.TestCase):
                 self.assertEqual(fields.get("name"), name)
                 self.assertGreater(len(str(fields.get("description", ""))), 40)
 
-    def test_planner_and_reviewer_can_only_read(self) -> None:
-        for name in ("planner", "reviewer"):
+    def test_planner_reviewer_and_expert_can_only_read(self) -> None:
+        for name in ("planner", "reviewer", "expert"):
             with self.subTest(agent=name):
                 self.assertEqual(self.tools(name), READ_TOOLS)
+
+    def test_the_expert_is_fresh_independent_and_evidence_first(self) -> None:
+        """P3-AC7: the expert of a dispute or an analysis reads only and never edits the branch."""
+        fields, body = definition(ROOT / "agents" / "expert.md")
+        flat = " ".join(body.split())
+        self.assertIn("as a new run every time", str(fields["description"]))
+        self.assertIn("Evidence first.", flat)
+        self.assertIn("You read; you never change anything.", flat)
+        self.assertIn("you do not edit the branch", flat)
+        self.assertIn("neither the Reviewer nor the Implementer", flat)
+
+    def test_the_manager_launches_the_expert_for_disputes_and_analyses(self) -> None:
+        for skill in ("start", "resume"):
+            _, body = definition(ROOT / "skills" / skill / "SKILL.md")
+            flat = " ".join(body.split())
+            with self.subTest(skill=skill):
+                self.assertIn("`DISPUTE` and `ANALYZE` are agent actions for the **expert**", flat)
+                self.assertIn("never the Reviewer or the Implementer of the phase", flat)
 
     def test_implementer_can_edit_files_and_nothing_more(self) -> None:
         self.assertEqual(self.tools("implementer"), READ_TOOLS | WRITE_TOOLS)
