@@ -1,6 +1,7 @@
 ---
 name: start
 description: Start a Gvidanto project in this repository, or show the next step of the one that is already running. Use when the user runs /gvidanto:start, or asks Gvidanto to build, add or change something through phases, pull requests and independent review, or hands over a plan to carry out.
+disable-model-invocation: true
 argument-hint: "<what to build> | --plan FILE [--target BRANCH] [--plan-only] [--simulate] [--store-branch] [--store-public] [--merge-method merge|squash|rebase] [--same-error N] [--fix-rounds N] [--after-analysis N]"
 allowed-tools:
   - Bash(python3 "${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py" *)

@@ -1,6 +1,7 @@
 ---
 name: resume
 description: Continue the Gvidanto project of this repository from its saved state. Use when the user runs /gvidanto:resume, or asks to continue, resume or wake up the Gvidanto project, also in a new session.
+disable-model-invocation: true
 allowed-tools:
   - Bash(python3 "${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py" *)
   - Bash(python "${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py" *)

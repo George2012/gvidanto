@@ -1,6 +1,7 @@
 ---
 name: pause
 description: Pause the Gvidanto project of this repository before its next external action. Use when the user runs /gvidanto:pause, or asks to pause, hold or stop the Gvidanto project.
+disable-model-invocation: true
 allowed-tools:
   - Bash(python3 "${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py" pause *)
   - Bash(python "${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py" pause *)

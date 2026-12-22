@@ -19,6 +19,9 @@ ROOT = Path(__file__).resolve().parent.parent
 
 SKILLS = ("doctor", "start", "status", "pause", "resume", "continue")
 
+#: Skills that run only on the owner's explicit command: Claude never invokes them on its own (R-WAIT-7, D-082).
+EXPLICIT_ONLY = ("start", "pause", "resume")
+
 #: The only subcommands the continuation handler of a wake-up may run (P4-AC4).
 CONTINUE_COMMANDS = ("continue", "submit", "step")
 AGENTS = ("planner", "implementer", "reviewer", "expert")
@@ -96,6 +99,22 @@ class SkillDefinitionsTest(unittest.TestCase):
         for command in set(cli._COMMANDS) - set(CONTINUE_COMMANDS):
             with self.subTest(command=command):
                 self.assertNotIn(f"{MODULE} {command} ", "\n".join(fields["allowed-tools"]))
+
+    def test_only_the_owner_starts_pauses_or_resumes_a_run(self) -> None:
+        """R-WAIT-7, D-082: a wake-up or the text of an event cannot start, pause or resume a run through a skill.
+
+        The read-only skills and the continuation handler stay model-invocable, so that "run the Gvidanto
+        doctor" or "continue the Gvidanto project" works in words (section 3 of the specification).
+        """
+        for name in SKILLS:
+            fields, _ = definition(ROOT / "skills" / name / "SKILL.md")
+            with self.subTest(skill=name):
+                if name in EXPLICIT_ONLY:
+                    self.assertEqual(fields.get("disable-model-invocation"), "true")
+                else:
+                    self.assertNotIn("disable-model-invocation", fields)
+                # The user can always type the command.
+                self.assertNotIn("user-invocable", fields)
 
     def test_read_only_skills_approve_only_their_own_subcommand(self) -> None:
         for name in ("doctor", "status", "pause"):
