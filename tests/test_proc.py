@@ -143,6 +143,18 @@ class NetworkGuardTest(unittest.TestCase):
         self.assertIn("transport 'https' not allowed", fetched.stderr)
         self.assertFalse(self.log.exists())
 
+    def test_a_child_keeps_the_log_its_caller_named_and_otherwise_gets_this_one(self) -> None:
+        """An acceptance run inside the tests records its children's attempts in its own log."""
+        script = "import os; print(os.environ.get('GVIDANTO_NETWORK_LOG'))"
+        own = str(self.tmp / "inner.log")
+        with self.guarded():
+            named = proc.run([sys.executable, "-c", script], env={**os.environ, proc.NETWORK_LOG_VARIABLE: own})
+            unnamed = proc.run([sys.executable, "-c", script],
+                               env={key: value for key, value in os.environ.items()
+                                    if key != proc.NETWORK_LOG_VARIABLE})
+        self.assertEqual(named.stdout.strip(), own)
+        self.assertEqual(unnamed.stdout.strip(), str(self.log))
+
 
 class EnvironmentTest(unittest.TestCase):
     def test_base_env_disables_prompts_and_optional_locks(self) -> None:

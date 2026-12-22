@@ -118,12 +118,17 @@ def _guard(args: Sequence[str]) -> None:
 
 
 def _guarded_env(env: dict[str, str]) -> dict[str, str]:
-    """The environment of a child while the guard is on: it stays on there, and Git uses local paths only."""
+    """The environment of a child while the guard is on: it stays on there, and Git uses local paths only.
+
+    A log the caller named for the child is kept: an acceptance run inside
+    the tests records its children's attempts in its own log, not in the log
+    of the run that started the tests.
+    """
     if offline():
         env["GIT_ALLOW_PROTOCOL"] = "file"
         env[OFFLINE_VARIABLE] = "1"
         log = os.environ.get(NETWORK_LOG_VARIABLE)
-        if log:
+        if log and not env.get(NETWORK_LOG_VARIABLE):
             env[NETWORK_LOG_VARIABLE] = log
     return env
 
