@@ -764,6 +764,7 @@ class PreparationStatusTest(Base):
                 "All 2 phases done",
                 "Next: nothing: the run is finished. Acts next: nobody.",
                 "The run is finished. Nothing is running in the background.",
+                render.FINISHED_WAKEUPS,
             ],
         )
 
@@ -993,6 +994,7 @@ class WaitStatusTest(Base):
                 "Waiting (DONE) since 2030-01-01 08:00 UTC: Two checks are pending",
                 "Next: nothing: the run is finished. Acts next: nobody.",
                 "The run is finished. Nothing is running in the background.",
+                render.FINISHED_WAKEUPS,
             ],
         )
 

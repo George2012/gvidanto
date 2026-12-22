@@ -50,6 +50,7 @@ from gvidanto.errors import (
     GvidantoError,
     LeaseHeld,
     NoActiveRun,
+    NotContinued,
     ProjectError,
     SourceMissing,
     StaleRevision,
@@ -1501,6 +1502,111 @@ class Engine:
             events += self._hold_for_agent(new, now)
             self.store.save(new, expected_revision=state["revision"], events=events)
         return self._step({})
+
+    def continue_run(self) -> Result:
+        """The continuation handler of a wake-up (P4-AC4, R-WAIT-5, R-WAIT-7, R-WAIT-8).
+
+        It goes on with a run only when the owner already started and
+        permitted it here: an active run of this repository, in execution, not
+        archived, not paused, not at a usage limit, and no other manager's
+        lease in force. Otherwise nothing changes and :class:`NotContinued`
+        says why. It never starts a run, never changes a right, takes no text
+        of the event that woke it, and answers no question of the owner. The
+        policy comes from the installed plugin, never from the project. A stop
+        that waits for an outside fact (``wake == "none"``) is looked at
+        again; a stop that waits for the owner stays.
+        """
+        git = Git(str(self.project), runner=self.runner)
+        try:
+            self._require_project(git, allow_self=False)
+        except ProjectError as error:
+            raise NotContinued(f"nothing was continued: {error.message}") from None
+        if paths.is_inside(self.plugin_root, self.project):
+            raise NotContinued(
+                "nothing was continued: the plugin runs from inside the project, so the project would supply its "
+                "own rules; a wake-up uses only the installed plugin"
+            )
+        self._discover_store()
+        active = self.store.active_project()
+        if active is None:
+            archived = self.store.read_index()["archived"]
+            raise NotContinued(
+                "there is no active Gvidanto run in this repository"
+                + (" (the last one was archived)" if archived else "")
+                + "; a wake-up never starts one. Disable the scheduled task if it is no longer needed"
+            )
+        state = self.store.load(active)
+        now = self.clock()
+        problem = self._repository_problem(state, git)
+        if problem is not None:
+            raise NotContinued(f"the run {active!r} belongs to another repository ({problem}); nothing was continued")
+        if state["prep"] == "DONE" or (state["wait"] is not None and state["wait"]["state"] == "DONE"):
+            raise NotContinued(
+                f"the run {active!r} is finished; nothing was continued. Disable the scheduled task: Gvidanto "
+                "created none and does not remove one"
+            )
+        if state["prep"] != "EXEC":
+            raise NotContinued(
+                f"the run {active!r} is still being prepared with the owner (stage {state['prep']}); only the "
+                "owner continues it, with /gvidanto:resume"
+            )
+        if state["pause_requested"]:
+            raise NotContinued(f"the run {active!r} is paused; only the owner continues it, with /gvidanto:resume")
+        if state["limit"] is not None:
+            raise NotContinued(
+                f"the run {active!r} waits for the Claude usage limit to reset; the owner continues it with "
+                "/gvidanto:resume"
+            )
+        try:
+            self._lease_free(state, now)
+        except LeaseHeld:
+            holder = state["lease"] or {}
+            raise NotContinued(
+                f"another session holds the run {active!r} until {holder.get('expires_at')}; this wake-up did "
+                "nothing"
+            ) from None
+        for event in [*self._restore_work(state), {"event": "continued", "session": self._session}]:
+            self.store.append_event(active, event)
+        new = copy.deepcopy(state)
+        events: list[dict[str, Any]] = []
+        wait = new["wait"]
+        if is_stop(wait) and block_for(wait["observation"]).wake == "none" and new["counters"].get("recheck"):
+            # Only a fact outside can end this stop, and a wake-up is the moment to read it again.
+            new["wait"] = None
+            new["counters"].pop("recheck", None)
+            events.append({"event": "block_rechecked", "observation": wait["observation"], "by": "wake-up"})
+        if not is_stop(new["wait"]):
+            missing = self._missing_work(new)
+            if missing:
+                events.append(_block(new, "missing_work", now=now, detail="; ".join(missing), recheck=True))
+            else:
+                moved = self._moved_head(new)
+                if moved is not None:
+                    events.append(_block(new, "pr_head", now=now, detail=moved, recheck=True))
+        settle(new, now)
+        if new != state or self._overdue(new, now):
+            events += self._take_lease(new, now)
+            events += self._hold_for_agent(new, now)
+            self.store.save(new, expected_revision=state["revision"], events=events)
+        return self._step({"continued": True})
+
+    def _repository_problem(self, state: dict[str, Any], git: Git) -> str | None:
+        """Why the stored run is not one of this checkout's repository, or ``None``."""
+        url = git.remote_url("origin")
+        host = slug = None
+        if url is not None:
+            try:
+                ref = ghapi.RepoRef.from_remote(url)
+            except UsageError:
+                pass
+            else:
+                host, slug = ref.host, ref.slug
+        repo = state["repo"]
+        if repo["slug"] is not None and (repo["slug"], repo["host"]) != (slug, host):
+            return f"it was started for {repo['slug']}, and the origin of this checkout is {slug or 'not on GitHub'}"
+        if repo["slug"] is None and slug is not None:
+            return f"it was started without a repository on GitHub, and the origin of this checkout is {slug}"
+        return None
 
     def _discover_store(self) -> None:
         """In a checkout that keeps no run itself, find the run on the service branch of the origin.

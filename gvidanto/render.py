@@ -339,6 +339,13 @@ def _upcoming(state: dict[str, Any], after: str | None) -> str | None:
     return None
 
 
+#: Gvidanto never creates a scheduled wake-up (P4-AC4), so it cannot disable one either.
+FINISHED_WAKEUPS = (
+    "Gvidanto created no scheduled wake-up and cannot see one: if you created a scheduled task from "
+    "templates/scheduled-task.md for this run, disable it now."
+)
+
+
 def _finished(state: dict[str, Any]) -> bool:
     wait = state["wait"]
     return state["prep"] == "DONE" or (wait is not None and wait["state"] == "DONE")
@@ -532,6 +539,7 @@ def status_text(state: dict[str, Any], now: str | None = None) -> str:
     lines.append(f"Next: {step.rstrip('.')}. Acts next: {actor}.")
     if _finished(state):
         lines.append("The run is finished. Nothing is running in the background.")
+        lines.append(FINISHED_WAKEUPS)
     elif wait is not None and is_time(wait["wake"]):
         lines.append(f"Next check: {_when(wait['wake'])}.")
     elif _no_wakeup(wait):

@@ -4,7 +4,8 @@ Exit codes: ``0`` success, ``1`` a blocking problem was found, ``2`` wrong
 usage, ``3`` unexpected internal error.
 
 The commands of a run (``start``, ``step``, ``submit``, ``status``,
-``pause``, ``limit``, ``resume``, ``answer``, ``order``, ``archive``) print one JSON object with ``--json``:
+``pause``, ``limit``, ``resume``, ``continue``, ``answer``, ``order``, ``archive``) print one JSON object with
+``--json``:
 the next action, or ``{"ok": false, "error": {...}}`` when the module
 refused. What the user wrote reaches them in files, never as an argument;
 only ``start --text`` and ``answer --note`` take words, for use by hand.
@@ -176,6 +177,16 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="FILE",
         help='optional JSON file inside the project that names the language the user writes in now: '
         '{"language": "..."}',
+    )
+
+    _run_parser(
+        commands,
+        "continue",
+        "continue the run after a wake-up; never starts one",
+        "The continuation handler of a scheduled wake-up. It goes on only with an active run of this repository "
+        "that is in execution, not paused, not at a usage limit and not held by another session; otherwise it "
+        "changes nothing and says why. It takes no text of the event that woke it, never starts a run, never "
+        "changes a right and answers no question of the owner.",
     )
 
     cmd = _run_parser(
@@ -420,6 +431,10 @@ def _run_answer(args: argparse.Namespace, project: Path) -> Any:
     return _engine(project, args).answer(args.choice, args.revision, payload)
 
 
+def _run_continue(args: argparse.Namespace, project: Path) -> Any:
+    return _engine(project, args).continue_run()
+
+
 def _run_order(args: argparse.Namespace, project: Path) -> Any:
     return _engine(project, args).order_execute(_read_input(project, args.result_file, "order file"))
 
@@ -519,6 +534,7 @@ _COMMANDS: dict[str, Callable[[argparse.Namespace], int]] = {
     "pause": _cmd_run(_run_pause),
     "limit": _cmd_run(_run_limit),
     "resume": _cmd_run(_run_resume),
+    "continue": _cmd_run(_run_continue),
     "answer": _cmd_run(_run_answer),
     "order": _cmd_run(_run_order),
     "archive": _cmd_run(_run_archive),

@@ -530,6 +530,9 @@ class RunCommandTest(unittest.TestCase):
         self.refused("NO_ACTIVE_RUN", "resume")
         self.refused("NO_ACTIVE_RUN", "submit", "--action", "SURVEY", "--revision", "0", "--empty")
         self.refused("NO_ACTIVE_RUN", "answer", "fix", "--revision", "0", "--note", "fix it")
+        # P4-AC4: a wake-up without a run neither starts one nor writes a byte.
+        error = self.refused("NOT_CONTINUED", "continue", "--session", "wake-up")
+        self.assertIn("never starts one", error["message"])
         self.assertEqual(files_of(self.project), before)
 
     def test_a_refused_submission_changes_no_byte_of_the_run(self) -> None:
@@ -589,6 +592,8 @@ class RunCommandTest(unittest.TestCase):
             ["order", *repo, "--execute"],
             ["pause", *repo, "--force"],
             ["resume", *repo, "extra"],
+            ["continue", *repo, "extra"],
+            ["continue", *repo, "--text", REQUEST],
             ["answer", *repo, "approve", "--revision", "0", "--note", "merge it"],
             ["answer", *repo, "fix", "--revision", "0"],
             ["answer", *repo, "fix", "--revision", "0", "--note", "x", "--result-file", "a.json"],
@@ -694,11 +699,11 @@ class RunCommandTest(unittest.TestCase):
     def test_the_parser_lists_the_commands_of_a_run(self) -> None:
         text = cli.build_parser().format_help()
         for name in ("start", "step", "submit", "status", "pause", "limit", "resume", "order", "doctor", "actions",
-                     "version", "demo", "archive", "answer"):
+                     "version", "demo", "archive", "answer", "continue"):
             self.assertIn(name, text)
         self.assertEqual(sorted(cli._COMMANDS), sorted(
-            ["actions", "answer", "archive", "demo", "doctor", "limit", "observe", "order", "pause", "resume", "start",
-             "status", "step", "submit", "version"]
+            ["actions", "answer", "archive", "continue", "demo", "doctor", "limit", "observe", "order", "pause",
+             "resume", "start", "status", "step", "submit", "version"]
         ))
 
     def test_the_launcher_answers_in_utf8_from_another_directory(self) -> None:

@@ -116,6 +116,12 @@ class LeaseHeld(StateError):
     code = "LEASE_HELD"
 
 
+class NotContinued(StateError):
+    """A wake-up found no run it may continue: it did nothing (P4-AC4)."""
+
+    code = "NOT_CONTINUED"
+
+
 class SourceMissing(GvidantoError):
     """A document the user referred to cannot be read."""
 
