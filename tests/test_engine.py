@@ -4834,6 +4834,49 @@ class OwnerAnswerTest(Scenario):
         self.assertIn("An independent expert upheld R1", text)
         self.assertIn("R1 was weighed", text)
 
+    def two_findings_after_an_undecided_first_expert(self, outcome: str) -> Any:
+        """R1 and R2 disputed, the first expert decides neither, the second decides R1 and not R2: the stop."""
+        second = dict(FINDING, id="R2", path="README.md", line=1, impact="the README does not name bye",
+                      reproduce="read README.md", expected="a line about bye in the README")
+        result = self.to_review()
+        result = self.submit(result, report(result.action["inputs"], "CHANGES_REQUESTED", findings=[FINDING, second]))
+        write(Path(result.action["inputs"]["worktree"]) / "tests" / "test_bye.py", BYE_TEST)
+        result = self.submit(result, {"summary": "R1 and R2 are wrong", "findings": [
+            {"id": "R1", "resolution": "disputed", "note": "tests/test_bye.py calls bye"},
+            {"id": "R2", "resolution": "disputed", "note": "the README is not part of the phase"},
+        ]})
+        result = self.submit(result, expert_report(result.action["inputs"], "inconclusive"))
+        self.assertEqual((result.action["action"], result.action["inputs"]["findings"]), ("DISPUTE", ["R1", "R2"]))
+        decided = expert_report(result.action["inputs"], outcome)
+        undecided = expert_report(result.action["inputs"], "inconclusive")
+        stopped = self.submit(result, dict(decided, results=[decided["results"][0], undecided["results"][1]]))
+        self.assertTrue(stopped.action["reason"].startswith(BLOCKS["dispute_unsettled"].reason))
+        # The stop names only what no expert decided; the second expert's decision is already kept.
+        self.assertIn("two experts could not decide R2 on", stopped.action["reason"])
+        self.assertNotIn("R1", stopped.action["reason"])
+        return stopped
+
+    def test_a_rejection_in_the_report_that_ends_a_dispute_is_kept_for_the_owners_fix(self) -> None:
+        """Review round 2 of P4, F1: the second expert rejects R1 and cannot decide R2; ``fix`` covers only R2."""
+        stopped = self.two_findings_after_an_undecided_first_expert("rejected")
+        result = self.answer_with(stopped, "fix", "Fix what is open.")
+        self.assertEqual((result.action["action"], result.action["inputs"]["kind"]), ("IMPLEMENT", "fix"))
+        record = self.record()
+        self.assertEqual([item["finding"] for item in record["disputes"]["contested"]], ["R1"])
+        self.assertEqual(record["pending_fix"]["findings"], ["R2"])
+        self.assertEqual([item["id"] for item in result.action["inputs"]["findings"]], ["R2"])
+        self.assertEqual([item["id"] for item in record["open_findings"]], ["R1", "R2"])  # nothing is dropped
+        self.assertIn("The expert found evidence against R1", brief(result))
+
+    def test_an_upheld_finding_in_the_report_that_ends_a_dispute_is_fixed_as_upheld(self) -> None:
+        """Review round 2 of P4, F1: the second expert upholds R1 and cannot decide R2; both are fixed, R1 upheld."""
+        stopped = self.two_findings_after_an_undecided_first_expert("upheld")
+        result = self.answer_with(stopped, "fix", "Fix what is open.")
+        record = self.record()
+        self.assertEqual((record["pending_fix"]["findings"], record["pending_fix"]["upheld"]), (["R1", "R2"], ["R1"]))
+        self.assertEqual(record["disputes"]["contested"], [])
+        self.assertIn("An independent expert upheld R1", brief(result))
+
 
 class ContinueTest(Scenario):
     """P4-AC4: a wake-up continues only a run the owner started and permitted, and otherwise does nothing."""
@@ -5046,6 +5089,77 @@ class TrackedRunDirectoryTest(Scenario):
         self.assertEqual(workspace.tracked_run_paths(self.project), [".GVIDANTO/gvidanto.json"])
         with self.assertRaises(StateTracked):
             self.engine().resume()
+
+    def failing_ls_files(self, message: str = "fatal: index file corrupt") -> Callable[..., proc.Completed]:
+        """The test's runner, except that every ``git ls-files`` fails as Git does on a damaged index."""
+        def runner(argv: Sequence[str], **options: Any) -> proc.Completed:
+            if "ls-files" in [str(part) for part in argv]:
+                return proc.Completed(tuple(str(part) for part in argv), 128, "", message + "\n")
+            return self.runner(argv, **options)
+        return runner
+
+    def test_a_run_directory_git_cannot_list_is_refused_naming_the_git_error(self) -> None:
+        """Review round 2 of P4, F2: the guard fails closed; nothing of the run is read, written or journalled."""
+        self.to_implement()
+        self.clock.advance(leases_module.AGENT_SECONDS + 1)
+        before, refs = tree(self.project), real_git(self.project, "for-each-ref")
+        forbidden = mock.Mock(side_effect=AssertionError("a file of the run directory was read"))
+        runner = self.failing_ls_files()
+        with mock.patch.multiple(LocalStore, load=forbidden, read_index=forbidden, read_only_index=forbidden,
+                                 read_only_load=forbidden, events=forbidden), \
+                mock.patch.object(engine_module, "read_json", forbidden):
+            for name, call in (("status", lambda engine: engine.status()),
+                               ("resume", lambda engine: engine.resume()),
+                               ("step", lambda engine: engine.step()),
+                               ("pause", lambda engine: engine.pause()),
+                               ("answer", lambda engine: engine.answer("fix", 1, {"quote": "fix it"}))):
+                with self.subTest(command=name):
+                    with self.assertRaises(StateTracked) as caught:
+                        call(self.engine(runner=runner, session="owner-session"))
+                    self.assertIn("Git could not list what it tracks under the run directory .gvidanto/",
+                                  caught.exception.message)
+                    self.assertIn("fatal: index file corrupt", caught.exception.message)
+                    self.assertEqual(caught.exception.detail, {"git_error": "fatal: index file corrupt"})
+            with self.assertRaises(NotContinued) as caught:
+                self.engine(runner=runner, session="wake-up-session").continue_run()
+            self.assertIn("nothing was continued: Git could not list", caught.exception.message)
+            self.assertIn("fatal: index file corrupt", caught.exception.message)
+        self.assertEqual(forbidden.call_count, 0)
+        self.assertEqual(tree(self.project), before)
+        self.assertEqual(real_git(self.project, "for-each-ref"), refs)
+        # Git answering again, the run is read as before.
+        self.assertEqual(self.note(self.engine().status()).action["action"], "IMPLEMENT")
+
+    def test_a_corrupted_index_refuses_a_committed_run_directory(self) -> None:
+        """Review round 2 of P4, F2, as the reviewer reproduced it: a damaged index does not open the guard."""
+        self.forged_run()
+        index = self.project / ".git" / "index"
+        kept = index.read_bytes()
+        index.write_bytes(b"DIRC" + b"\x00" * 64)
+        try:
+            damaged = proc.run(["git", "-C", str(self.project), "ls-files"])
+            self.assertNotEqual(damaged.returncode, 0, damaged.stdout)
+            with self.assertRaises(StateTracked) as caught:
+                self.engine().status()
+            self.assertIn("Git could not list", caught.exception.message)
+            self.assertIn("nothing was changed", caught.exception.message)
+            with self.assertRaises(NotContinued):
+                self.engine(session="wake-up-session").continue_run()
+            done = run_launcher("status", "--repo", str(self.project), "--json", cwd=self.base)
+            self.assertEqual(done.returncode, 1, done.stderr)
+            self.assertEqual(json.loads(done.stdout.decode("utf-8"))["error"]["code"], "STATE_TRACKED")
+        finally:
+            index.write_bytes(kept)
+        with self.assertRaises(StateTracked) as caught:
+            self.engine().status()
+        self.assertIn("Git tracks the run directory .gvidanto/", caught.exception.message)
+
+    def test_a_run_directory_in_another_letter_case_is_refused_when_git_cannot_answer(self) -> None:
+        """Any letter case counts as the run directory, also on a file system that tells them apart."""
+        (self.project / ".GVIDANTO").mkdir()
+        with self.assertRaises(StateTracked) as caught:
+            self.engine(runner=self.failing_ls_files("fatal: unable to read tree")).status()
+        self.assertIn("fatal: unable to read tree", caught.exception.message)
 
     def test_an_untracked_run_directory_still_works(self) -> None:
         """The guard: the module's own directory, kept out of Git, is read as before, also without the exclude line."""

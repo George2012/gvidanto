@@ -19,6 +19,10 @@ and agents:
     Each role, named ``gvidanto-<role>``, which the module already names as
     the fallback of ``gvidanto:<role>``.
 
+In a Git checkout of the plugin the files come from the commit ``HEAD``
+names, as for the package: untracked, ignored and changed files are never
+installed, and the changed and new ones are named (D-083).
+
 The installation refuses to overwrite a file it did not write, and refuses
 while the plugin is enabled for the project in a settings file it can read,
 because two copies are never enabled at once. The removal deletes exactly
@@ -39,7 +43,7 @@ from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Any, Mapping
 
-from gvidanto import __version__, package, paths
+from gvidanto import __version__, package, paths, proc
 from gvidanto.errors import GvidantoError
 
 #: The module copy inside the project, as a path relative to the project with ``/``.
@@ -84,6 +88,10 @@ class Outcome:
     skills: list[str] = field(default_factory=list)
     agents: list[str] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
+    #: Where an installation took the plugin's files from: a commit, or the files on disk.
+    source: str | None = None
+    #: Packaged paths of the plugin's checkout that differ from that commit (not installed).
+    uncommitted: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -97,6 +105,8 @@ class Outcome:
             "skills": list(self.skills),
             "agents": list(self.agents),
             "notes": list(self.notes),
+            "source": self.source,
+            "uncommitted": list(self.uncommitted),
         }
 
 
@@ -140,9 +150,27 @@ def agent_text(text: str, name: str) -> str:
     return f"---\n{head}\n---\n{body}"
 
 
-def planned_files(root: Path) -> dict[str, bytes]:
+def plugin_sources(root: Path, *, runner: proc.Runner = proc.run) -> tuple[dict[str, bytes], str | None, list[str]]:
+    """The files of the plugin at ``root`` as the package holds them, the commit, and what is left out.
+
+    In a Git checkout the files come from the commit ``HEAD`` names, as for
+    ``package``: a file that is untracked, ignored or changed in the work
+    tree is never installed (review round 2 of P4, N2); the changed and new
+    ones are named. Outside Git (an unpacked package) the files on disk are
+    used.
+    """
+    found = package._from_git(root, runner)
+    if found is not None:
+        return found
+    return package._from_disk(root), None, []
+
+
+def planned_files(root: Path, *, runner: proc.Runner = proc.run) -> dict[str, bytes]:
     """Every file the fallback writes, relative to the project, from the plugin at ``root``."""
-    sources = package._from_disk(root)
+    return _planned(plugin_sources(root, runner=runner)[0])
+
+
+def _planned(sources: Mapping[str, bytes]) -> dict[str, bytes]:
     for needed in (paths.MANIFEST_RELATIVE.as_posix(), "scripts/gvidanto.py", "gvidanto/cli.py"):
         if needed not in sources:
             raise FallbackRefused(f"the plugin is incomplete: {needed} is missing; nothing was installed")
@@ -337,7 +365,7 @@ def _check_project(project: Path, root: Path) -> Path:
 
 
 def install(project: os.PathLike[str] | str, *, root: Path | None = None,
-            user_config: Path | None = None) -> Outcome:
+            user_config: Path | None = None, runner: proc.Runner = proc.run) -> Outcome:
     """Install the fallback into ``project``, or bring an earlier one up to date."""
     source = Path(root) if root is not None else paths.plugin_root()
     target = _check_project(Path(project), source)
@@ -354,7 +382,8 @@ def install(project: os.PathLike[str] | str, *, root: Path | None = None,
             "uninstall the plugin first (claude plugin disable gvidanto@gvidanto), or keep using it",
             problems=enabled,
         )
-    planned = planned_files(source)
+    sources, commit, left_out = plugin_sources(source, runner=runner)
+    planned = _planned(sources)
     record = _read_record(target)
     if record is None:
         taken = [name for name in [MODULE_DIR, *_own_trees(None, planned)] if (target / name).exists()]
@@ -417,6 +446,13 @@ def install(project: os.PathLike[str] | str, *, root: Path | None = None,
         "only from an installed plugin, never from the project (R-WAIT-7). Use the plugin for wake-ups.",
         "Never enable the plugin for this project as well. Remove the fallback with uninstall-fallback.",
     ]
+    if commit is not None:
+        outcome.notes.insert(0, f"Installed from commit {commit} of the plugin's checkout.")
+    if left_out:
+        shown = ", ".join(left_out[:10]) + (f" and {len(left_out) - 10} more" if len(left_out) > 10 else "")
+        outcome.notes.insert(1, f"Not installed (changed or new in the plugin's work tree, not committed): {shown}.")
+    outcome.source = f"commit {commit}" if commit is not None else "files on disk (no Git checkout)"
+    outcome.uncommitted = list(left_out)
     return outcome
 
 
@@ -504,5 +540,5 @@ def render(outcome: Outcome) -> str:
     return "\n".join(lines)
 
 
-__all__ = ["FallbackRefused", "Outcome", "agent_text", "enabled_plugin", "install", "planned_files", "render",
-           "skill_text", "uninstall"]
+__all__ = ["FallbackRefused", "Outcome", "agent_text", "enabled_plugin", "install", "planned_files",
+           "plugin_sources", "render", "skill_text", "uninstall"]

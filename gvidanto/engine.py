@@ -1048,7 +1048,15 @@ class _RefusedStore:
         raise StateTracked(self._error.message, detail=self._error.detail)
 
 
-def _tracked_error(found: list[str]) -> StateTracked:
+def _tracked_error(found: list[str], unknown: str | None = None) -> StateTracked:
+    if unknown is not None:
+        # Git could not say what it tracks there: the directory is treated as tracked (fail closed, F2).
+        return StateTracked(
+            f"Git could not list what it tracks under the run directory {workspace.RUN_DIRECTORY}/ of this "
+            f"checkout ({unknown}), so its files may come from a commit: none of them was read and nothing was "
+            "changed. Repair the repository until `git ls-files` works, and keep the directory untracked",
+            detail={"git_error": unknown},
+        )
     shown = ", ".join(found[:3]) + (f" and {len(found) - 3} more" if len(found) > 3 else "")
     return StateTracked(
         f"Git tracks the run directory {workspace.RUN_DIRECTORY}/ of this checkout ({shown}): its files come from "
@@ -1083,12 +1091,14 @@ class Engine:
         self.root = self.project / workspace.RUN_DIRECTORY
         self.runner = runner
         # A run directory that Git tracks came with a commit: nothing of it is read, not even the marker
-        # of the store (F1). Where there is no directory, nothing can be read from it.
-        self._tracked = (
-            workspace.tracked_run_paths(self.project, runner=runner) if os.path.lexists(self.root) else []
-        )
-        if self._tracked:
-            self.store: Any = _RefusedStore(_tracked_error(self._tracked))
+        # of the store (F1). Where there is no directory, nothing can be read from it. Where Git cannot
+        # say what it tracks there, the directory counts as tracked (F2).
+        self._tracked: list[str] = []
+        self._tracked_unknown: str | None = None
+        if workspace.run_directory_present(self.project):
+            self._note_tracked(workspace.tracked_run(self.project, runner=runner))
+        if self._refused():
+            self.store: Any = _RefusedStore(self._tracked_refusal())
         else:
             self.store = store if store is not None else self._open_store(clock)
         self._github = github
@@ -1577,6 +1587,17 @@ class Engine:
             self.store.save(new, expected_revision=state["revision"], events=events)
         return self._step({})
 
+    def _note_tracked(self, found: workspace.TrackedRun) -> None:
+        self._tracked = list(found.paths)
+        self._tracked_unknown = found.error if not found.paths else None
+
+    def _refused(self) -> bool:
+        """Whether the run directory is tracked by Git, or Git could not say (D-086)."""
+        return bool(self._tracked) or self._tracked_unknown is not None
+
+    def _tracked_refusal(self) -> StateTracked:
+        return _tracked_error(self._tracked, self._tracked_unknown)
+
     def continue_run(self) -> Result:
         """The continuation handler of a wake-up (P4-AC4, R-WAIT-5, R-WAIT-7, R-WAIT-8).
 
@@ -1594,8 +1615,8 @@ class Engine:
         answered ``NOT_CONTINUED`` with the answer it needs (F9). The journal
         gets ``continued`` only with a save.
         """
-        if self._tracked:
-            raise NotContinued(f"nothing was continued: {_tracked_error(self._tracked).message}")
+        if self._refused():
+            raise NotContinued(f"nothing was continued: {self._tracked_refusal().message}")
         git = Git(str(self.project), runner=self.runner)
         try:
             self._require_project(git, allow_self=False)
@@ -1728,10 +1749,12 @@ class Engine:
         directory is kept out of Git before the copy of the branch is written
         into it.
         """
-        tracked = self._tracked or workspace.tracked_run_paths(self.project, runner=self.runner)
-        if tracked:
-            self._tracked = tracked
-            error = _tracked_error(tracked)
+        if not self._refused():
+            found = workspace.tracked_run(self.project, runner=self.runner)
+            if found.paths or workspace.run_directory_present(self.project):
+                self._note_tracked(found)
+        if self._refused():
+            error = self._tracked_refusal()
             self.store = _RefusedStore(error)
             raise error
         if isinstance(self.store, BranchStore) or (self.root / INDEX_NAME).exists():
@@ -3475,6 +3498,10 @@ class Engine:
                 {"event": "dispute_decided", "phase": phase_id, "dispute": open_dispute["n"],
                  "finding": result["finding"], "outcome": result["outcome"], "agent": report["agent"]}
             )
+        # What this report decided is kept before anything else, also when the dispute ends here undecided
+        # (review round 2 of P4, F1): an owner's ``fix`` then fixes no finding an expert rejected.
+        open_dispute["decided"] += [item for item in disputes["results"][-len(report["results"]):]
+                                    if item["outcome"] != "inconclusive"]
         inconclusive = [item for item in report["results"] if item["outcome"] == "inconclusive"]
         twice = [
             item["finding"]
@@ -3490,8 +3517,6 @@ class Engine:
             detail = f"{phase_id}: two experts could not decide {', '.join(twice)} on {open_dispute['sha']}"
             events.append(_block(state, "dispute_unsettled", now=now, detail=detail))
             return events
-        open_dispute["decided"] += [item for item in disputes["results"][-len(report["results"]):]
-                                    if item["outcome"] != "inconclusive"]
         if inconclusive:
             # Another fresh expert looks at what the first one could not decide.
             open_dispute["findings"] = [by_id[item["finding"]] for item in inconclusive]

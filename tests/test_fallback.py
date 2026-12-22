@@ -82,8 +82,9 @@ class InstallTest(FallbackCase):
         outcome = self.install()
         self.assertEqual(outcome.skills, [f"/gvidanto-{name}" for name in SKILLS])
         self.assertEqual(outcome.agents, [f"gvidanto-{name}" for name in AGENTS])
-        # The module copy holds exactly the files of the package, byte for byte.
-        sources = package._from_disk(ROOT)
+        # The module copy holds exactly the files of the package, byte for byte: in a checkout, those of HEAD.
+        sources = fallback.plugin_sources(ROOT)[0]
+        self.assertEqual(sorted(sources), sorted(package.build(self.tmp / "dist", root=ROOT).files))
         for name, data in sources.items():
             with self.subTest(file=name):
                 self.assertEqual((self.project / ".claude" / "gvidanto" / name).read_bytes(), data)
@@ -111,6 +112,49 @@ class InstallTest(FallbackCase):
         for name, content in FOREIGN.items():
             with self.subTest(foreign=name):
                 self.assertEqual((self.project / name).read_text(encoding="utf-8"), content)
+
+    def test_untracked_ignored_and_changed_files_of_the_plugins_checkout_are_not_installed(self) -> None:
+        """Review round 2 of P4, N2: from a Git checkout the fallback installs the files of HEAD, as the package."""
+        source = self.tmp / "plugin checkout"
+        for name, data in package._from_disk(ROOT).items():
+            (source / name).parent.mkdir(parents=True, exist_ok=True)
+            (source / name).write_bytes(data)
+        (source / ".gitignore").write_bytes(b"gvidanto/local_settings.py\n")
+        real_git(source, "init", "--quiet")
+        real_git(source, "add", "--all")
+        real_git(source, "commit", "--quiet", "-m", "the plugin")
+        commit = real_git(source, "rev-parse", "HEAD").strip()
+        committed_readme = (source / "README.md").read_bytes()
+        untracked = {"skills/extra/SKILL.md": b"---\nname: extra\ndescription: not committed\n---\nbody\n",
+                     "agents/stranger.md": b"---\nname: stranger\ndescription: not committed\n---\nbody\n",
+                     "gvidanto/notes.py": b"TOKEN = 'not committed'\n"}
+        for name, data in untracked.items():
+            (source / name).parent.mkdir(parents=True, exist_ok=True)
+            (source / name).write_bytes(data)
+        (source / "gvidanto" / "local_settings.py").write_bytes(b"IGNORED = True\n")
+        (source / "README.md").write_bytes(committed_readme + b"\nA line that was never committed.\n")
+        self.assertIn("?? gvidanto/notes.py", real_git(source, "status", "--porcelain", "--untracked-files=all"))
+
+        outcome = fallback.install(self.project, root=source, user_config=self.config)
+        module = self.project / ".claude" / "gvidanto"
+        for name in [*untracked, "gvidanto/local_settings.py"]:
+            with self.subTest(left_out=name):
+                self.assertFalse((module / name).exists())
+        self.assertFalse((self.project / ".claude" / "skills" / "gvidanto-extra").exists())
+        self.assertFalse((self.project / ".claude" / "agents" / "gvidanto-stranger.md").exists())
+        self.assertEqual((module / "README.md").read_bytes(), committed_readme)
+        self.assertEqual(outcome.skills, [f"/gvidanto-{name}" for name in SKILLS])
+        self.assertEqual(outcome.agents, [f"gvidanto-{name}" for name in AGENTS])
+        self.assertEqual(outcome.source, f"commit {commit}")
+        self.assertEqual(outcome.uncommitted, sorted(["README.md", *untracked]))
+        notes = "\n".join(outcome.notes)
+        self.assertIn(f"Installed from commit {commit}", notes)
+        self.assertIn("Not installed (changed or new in the plugin's work tree, not committed): README.md, "
+                      "agents/stranger.md, gvidanto/notes.py, skills/extra/SKILL.md.", notes)
+        self.assertNotIn("local_settings", notes)  # an ignored file is neither installed nor named
+        record = json.loads((self.project / paths.FALLBACK_RECORD).read_text(encoding="utf-8"))
+        self.assertFalse([name for name in record["files"] if "extra" in name or "stranger" in name
+                          or name.endswith(("notes.py", "local_settings.py"))])
 
     def test_removal_leaves_the_project_as_it_was(self) -> None:
         self.put(FOREIGN)

@@ -106,6 +106,12 @@ python "<path to a clone>/scripts/gvidanto.py" install-fallback --project "<path
 | `.claude/skills/gvidanto-<name>/SKILL.md` | The skills; the commands are `/gvidanto-doctor`, `/gvidanto-start`, `/gvidanto-status`, `/gvidanto-pause`, `/gvidanto-resume`, `/gvidanto-continue` |
 | `.claude/agents/gvidanto-<role>.md` | The roles: `gvidanto-planner`, `gvidanto-implementer`, `gvidanto-reviewer`, `gvidanto-expert` |
 
+From a Git clone of the plugin the installation takes the files of the commit
+`HEAD` names, as `package` does: a file that is untracked, ignored or changed
+in the clone is never installed, and the output names the commit and the
+changed or new files it left out (D-083). From an unpacked package it takes
+the files on disk.
+
 The installed skills start the module as
 `python3 "${CLAUDE_PROJECT_DIR}/.claude/gvidanto/scripts/gvidanto.py"`, and the
 module's guides name the same launcher. Where a message of the module names
@@ -329,7 +335,10 @@ shell, and GitHub is read and written only through REST with `gh api`.
   tracks any path under `.gvidanto/`, refuses with `STATE_TRACKED` before it
   reads a single file of the run and changes nothing; remove the directory
   from Git (`git rm -r --cached .gvidanto`) and keep it untracked (D-076,
-  D-086). Gvidanto keeps it untracked itself through `.git/info/exclude`.
+  D-086). When `.gvidanto/` is there and Git cannot say what it tracks (a
+  damaged index, for example), the command refuses the same way and names
+  Git's error: the guard fails closed. Gvidanto keeps the directory
+  untracked itself through `.git/info/exclude`.
   A run kept on a service branch is read from that branch, never from local
   files that differ from it: a stale or changed local copy is overwritten
   with the branch's content before anything is decided.

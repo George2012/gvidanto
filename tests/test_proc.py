@@ -141,8 +141,10 @@ class NetworkGuardTest(unittest.TestCase):
             # (review round 1 of P4, F6).
             with self.assertRaises(errors.NetworkOff):
                 proc.run(["git", "-C", str(repo), "fetch", "origin"], timeout=30)
-            # A command the guard does not read: Git itself refuses the transport before any connection.
-            updated = proc.run(["git", "-C", str(repo), "remote", "update", "origin"], timeout=30)
+            # A group of remotes, which the guard does not resolve (D-079): Git itself refuses the transport
+            # before any connection.
+            proc.run(["git", "-C", str(repo), "config", "remotes.everything", "origin"])
+            updated = proc.run(["git", "-C", str(repo), "fetch", "--multiple", "everything"], timeout=30)
         self.assertFalse(updated.ok)
         self.assertIn("transport 'https' not allowed", updated.stderr)
         lines = self.log.read_text(encoding="utf-8").splitlines()
@@ -194,6 +196,43 @@ class NetworkGuardTest(unittest.TestCase):
         # The guard off: nothing is looked up or recorded.
         os.environ.pop(proc.OFFLINE_VARIABLE, None)
         self.assertIsNone(proc.network_attempt(["git", "-C", str(repo), "fetch", "origin"]))
+
+    def test_ls_remote_without_a_name_remote_update_and_all_are_checked(self) -> None:
+        """Review round 2 of P4, N1: ``ls-remote`` alone reaches origin; ``remote update`` and ``--all`` every remote."""
+        repo = self.tmp / "repo"
+        local = self.tmp / "local origin.git"
+        with self.guarded():
+            proc.run(["git", "init", "--quiet", str(repo)])
+            proc.run(["git", "init", "--quiet", "--bare", str(local)])
+            proc.run(["git", "-C", str(repo), "remote", "add", "near", str(local)])
+            proc.run(["git", "-C", str(repo), "remote", "add", "origin", "https://user:secret@example.invalid/r.git"])
+            refused = [
+                ["git", "-C", str(repo), "ls-remote"],
+                ["git", "-C", str(repo), "ls-remote", "--heads"],
+                ["git", "-C", str(repo), "remote", "update"],
+                ["git", "-C", str(repo), "remote", "update", "near"],  # what a default group selects is unknown
+                ["git", "-C", str(repo), "remote", "update", "--prune"],
+                ["git", "-C", str(repo), "fetch", "--all"],
+                ["git", "-C", str(repo), "pull", "--all"],
+                ["git", "-C", str(repo), "push", "--all"],  # every branch, to origin
+            ]
+            for argv in refused:
+                with self.subTest(argv=argv[3:]):
+                    with self.assertRaises(errors.NetworkOff) as caught:
+                        proc.run(argv, timeout=30)
+                    self.assertIn("through the remote origin", caught.exception.message)
+            self.assertIn("git remote update through", proc.named_remote_attempt(refused[2]) or "")
+            # Only local remotes: nothing is refused, and Git does the rest.
+            proc.run(["git", "-C", str(repo), "remote", "set-url", "origin", str(local)])
+            for argv in (["git", "-C", str(repo), "remote", "update"],
+                         ["git", "-C", str(repo), "fetch", "--all"],
+                         ["git", "-C", str(repo), "ls-remote"],
+                         ["git", "-C", str(repo), "remote", "show"]):
+                with self.subTest(argv=argv[3:]):
+                    proc.run(argv, timeout=30)
+        lines = self.log.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(len(lines), len(refused))
+        self.assertNotIn("secret", self.log.read_text(encoding="utf-8"))
 
     def test_a_child_keeps_the_log_its_caller_named_and_otherwise_gets_this_one(self) -> None:
         """An acceptance run inside the tests records its children's attempts in its own log."""

@@ -133,9 +133,23 @@ def _named_remotes(command: str, rest: Sequence[str]) -> list[str]:
         positional += 1
         if _REMOTE_NAME.match(part):
             names.append(part)
-    if not positional and command in ("fetch", "pull", "push") and "--all" not in rest:
-        names.append("origin")  # what Git reaches without a name, unless the branch names another remote
+    # What Git reaches without a name, unless the branch names another remote. ``push --all`` pushes
+    # every branch, not to every remote; ``fetch --all`` and ``pull --all`` are read as every remote.
+    every = command in ("fetch", "pull") and "--all" in rest
+    if not positional and not every and command in ("fetch", "pull", "push", "ls-remote"):
+        names.append("origin")
     return list(dict.fromkeys(names))
+
+
+def _every_remote(git: str, prefix: Sequence[str], cwd: str | None, env: Mapping[str, str]) -> list[str]:
+    """The names of all remotes of the repository; empty where Git cannot read them (it then fails as well)."""
+    done = subprocess.run(
+        [git, *prefix[1:], "remote"], cwd=cwd, env=dict(env), stdin=subprocess.DEVNULL, capture_output=True,
+        timeout=_REMOTE_LOOKUP_TIMEOUT, check=False,
+    )
+    if done.returncode != 0:
+        return []
+    return [line.strip() for line in done.stdout.decode("utf-8", errors="replace").splitlines() if line.strip()]
 
 
 def named_remote_attempt(argv: Sequence[str], *, cwd: str | None = None,
@@ -148,7 +162,11 @@ def named_remote_attempt(argv: Sequence[str], *, cwd: str | None = None,
     ``git remote get-url`` in the same repository and with the same options
     before the command, so ``insteadOf`` rewrites count: the push address for
     ``push``, the fetch address for the others (``fetch``, ``pull`` and
-    ``ls-remote`` never use the push address).
+    ``ls-remote`` never use the push address). ``ls-remote`` without a name
+    reaches ``origin``; ``remote update``, ``fetch --all`` and ``pull --all``
+    are checked against every remote of the repository. A group named on
+    the command line and a path that ``insteadOf`` rewrites into an address
+    are left to ``GIT_ALLOW_PROTOCOL=file`` (D-079).
     """
     parts = [str(part) for part in argv]
     if not parts:
@@ -159,13 +177,24 @@ def named_remote_attempt(argv: Sequence[str], *, cwd: str | None = None,
     if program != "git":
         return None
     prefix, command, rest = _git_split(parts)
-    if command not in GIT_NAMED_REMOTE_COMMANDS or (command == "ls-remote" and "--get-url" in rest):
+    update = command == "remote" and bool(rest) and rest[0] == "update"
+    if not update and (command not in GIT_NAMED_REMOTE_COMMANDS or (command == "ls-remote" and "--get-url" in rest)):
         return None
     git = which(parts[0], avoid=(cwd,))
     if git is None:
         return None
     lookup_env = _guarded_env(dict(env) if env is not None else base_env())
-    for name in _named_remotes(command, rest):
+    names = [] if update else _named_remotes(command, rest)
+    if update or (command in ("fetch", "pull") and "--all" in rest):
+        # ``remote update`` and ``--all`` reach remotes by group or by configuration (review round 2 of
+        # P4, N1): every remote of the repository is checked, which covers whatever they select.
+        try:
+            names += _every_remote(git, prefix, cwd, lookup_env)
+        except (OSError, subprocess.SubprocessError):
+            return f"git {command} through remotes whose names could not be read"
+        if update:
+            command = "remote update"
+    for name in dict.fromkeys(names):
         urls: list[str] = []
         for mode in (["--push"],) if command == "push" else ([],):
             try:

@@ -139,17 +139,39 @@ class DocumentedCommandsTest(unittest.TestCase):
         self.assertGreater(checked, 2)
 
 
+#: Where the documents the package does not hold are read: the repository on GitHub.
+REPOSITORY_FILES = "https://github.com/George2012/gvidanto/blob/main/"
+
+
 class PublicDocumentsTest(unittest.TestCase):
     def test_the_readme_links_the_guide_the_report_and_the_licence(self) -> None:
         readme = text_of("README.md")
-        for target in ("docs/GUIDE.md", "docs/VERIFICATION.md", "LICENSE", "docs/STATUS.md"):
+        for target in ("docs/GUIDE.md", "docs/VERIFICATION.md", "docs/STATUS.md"):
             with self.subTest(target=target):
-                self.assertIn(f"]({target}", readme)
+                self.assertIn(f"]({REPOSITORY_FILES}{target}", readme)
                 self.assertTrue((ROOT / target).is_file())
+        self.assertIn("](LICENSE)", readme)
         self.assertIn("## License", readme)
         flat = " ".join(readme.split())
         self.assertIn("no tag, no GitHub release", flat)
         self.assertIn("no submission to a plugin catalogue", flat)
+
+    def test_every_link_of_the_readme_works_in_the_package_too(self) -> None:
+        """Review round 2 of P4, N3: the packaged README links only files the package holds, else the repository."""
+        from gvidanto import package
+
+        targets = re.findall(r"\]\(([^)\s]+)\)", text_of("README.md"))
+        self.assertGreater(len(targets), 10)
+        for target in targets:
+            path = target.partition("#")[0]
+            with self.subTest(target=target):
+                if target.startswith(REPOSITORY_FILES):
+                    self.assertTrue((ROOT / path[len(REPOSITORY_FILES):]).is_file())
+                elif re.match(r"^https://", target):
+                    continue
+                else:
+                    self.assertTrue(package.wanted(path), "a relative link to a file the package does not hold")
+                    self.assertTrue((ROOT / path).is_file())
 
     def test_the_guide_covers_what_the_release_promises(self) -> None:
         """Section 13 of the specification and P4-AC5, in English (D-084)."""

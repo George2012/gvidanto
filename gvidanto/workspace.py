@@ -27,7 +27,7 @@ from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
 from gvidanto import proc
-from gvidanto.errors import GitError, ProjectError, ReadOnlyViolation, UsageError
+from gvidanto.errors import GitError, ProjectError, ReadOnlyViolation, ToolMissing, ToolTimeout, UsageError
 from gvidanto.gitio import Git, is_branch_name
 from gvidanto.paths import same_path
 from gvidanto.state import is_phase_id, is_project_id, phase_branch
@@ -627,24 +627,62 @@ def _write_bytes_atomic(path: Path, data: bytes) -> None:
 TRACKED_PATHSPEC = ":(icase)" + RUN_DIRECTORY
 
 
-def tracked_run_paths(project: os.PathLike[str] | str, *, runner: proc.Runner = proc.run) -> list[str]:
-    """Paths of the run directory that Git tracks in ``project``: in the index or in the tree of ``HEAD``.
+def run_directory_present(project: os.PathLike[str] | str) -> bool:
+    """Whether the project holds an entry named like the run directory, in any letter case."""
+    wanted = RUN_DIRECTORY.casefold()
+    try:
+        with os.scandir(str(project)) as entries:
+            return any(entry.name.casefold() == wanted for entry in entries)
+    except OSError:
+        return os.path.lexists(os.path.join(str(project), RUN_DIRECTORY))
+
+
+@dataclass(frozen=True)
+class TrackedRun:
+    """What Git answered about the run directory: the tracked paths, or why it could not answer."""
+
+    paths: tuple[str, ...]
+    #: The first line of Git's error when it could not list the tracked paths, else ``None``.
+    error: str | None = None
+
+
+def _git_failure(done: proc.Completed) -> str:
+    reason = (done.stderr or done.stdout).strip().splitlines()
+    return redact(reason[0]) if reason else f"exit code {done.returncode}"
+
+
+def tracked_run(project: os.PathLike[str] | str, *, runner: proc.Runner = proc.run) -> TrackedRun:
+    """Paths of the run directory that Git tracks in ``project`` (in the index or in the tree of ``HEAD``).
 
     The run directory is the module's own and is never committed. When the
     checked-out tree brings files there (for example the head of a pull
     request that a wake-up opened), their content is the author's, not a
     record of the module, so no command may read it (review round 1 of P4,
-    F1). An empty list where Git cannot answer (no repository, no Git): the
-    commands that need a repository refuse on their own.
+    F1). When Git cannot answer (a damaged index, no repository, no Git),
+    :attr:`TrackedRun.error` says why; the caller fails closed when a run
+    directory is there (review round 2 of P4, F2). The index alone is asked
+    only when ``HEAD`` names no commit yet.
     """
     git = _reader(project, runner)
-    done = git.read_raw(["ls-files", "-z", "--cached", "--with-tree=HEAD", "--", TRACKED_PATHSPEC])
+    try:
+        done = git.read_raw(["ls-files", "-z", "--cached", "--with-tree=HEAD", "--", TRACKED_PATHSPEC])
+        if not done.ok:
+            head = git.read_raw(["rev-parse", "--verify", "--quiet", "HEAD^{commit}"])
+            if head.ok:
+                # HEAD is a commit, so the failure is not a missing tree: Git could not answer.
+                return TrackedRun((), _git_failure(done))
+            # No commit yet: there is no tree of HEAD, only the index.
+            done = git.read_raw(["ls-files", "-z", "--cached", "--", TRACKED_PATHSPEC])
+    except (GitError, ToolMissing, ToolTimeout) as error:
+        return TrackedRun((), redact(error.message))
     if not done.ok:
-        # No commit yet: there is no tree of HEAD, only the index.
-        done = git.read_raw(["ls-files", "-z", "--cached", "--", TRACKED_PATHSPEC])
-    if not done.ok:
-        return []
-    return sorted({path for path in done.stdout.split("\0") if path})
+        return TrackedRun((), _git_failure(done))
+    return TrackedRun(tuple(sorted({path for path in done.stdout.split("\0") if path})))
+
+
+def tracked_run_paths(project: os.PathLike[str] | str, *, runner: proc.Runner = proc.run) -> list[str]:
+    """The tracked paths of :func:`tracked_run`; an empty list where Git cannot answer."""
+    return list(tracked_run(project, runner=runner).paths)
 
 
 def ensure_excluded(project: os.PathLike[str] | str, *, runner: proc.Runner = proc.run) -> bool:

@@ -12,8 +12,10 @@ merge. You do not relay messages between agents.
 > **Status: version 0.1.0, not released.** There is no tag, no GitHub release
 > and no submission to a plugin catalogue; you install it straight from this
 > repository. What was verified for real, what was simulated and what was not
-> run is listed in [docs/VERIFICATION.md](docs/VERIFICATION.md); the state of
-> every criterion is in [docs/STATUS.md](docs/STATUS.md).
+> run is listed in
+> [docs/VERIFICATION.md](https://github.com/George2012/gvidanto/blob/main/docs/VERIFICATION.md);
+> the state of every criterion is in
+> [docs/STATUS.md](https://github.com/George2012/gvidanto/blob/main/docs/STATUS.md).
 
 ## How it works
 
@@ -32,7 +34,8 @@ merge. You do not relay messages between agents.
   grants none of them, and neither do silence, a wake-up or a text in a pull
   request.
 
-The [user guide](docs/GUIDE.md) explains all of this in detail.
+The [user guide](https://github.com/George2012/gvidanto/blob/main/docs/GUIDE.md) explains all of
+this in detail.
 
 ## Requirements
 
@@ -93,9 +96,9 @@ plugin to your claude.ai account instead: on
 [claude.ai/customize/plugins](https://claude.ai/customize/plugins) add the
 marketplace `George2012/gvidanto` and turn on `gvidanto`, then start a **new**
 cloud session on your repository and run `/gvidanto:doctor`. The
-[guide](docs/GUIDE.md#claude-code-on-the-web) says how to check that the skills
-and agents were loaded. This route has not been run yet (`NOT_RUN` in the
-verification report).
+[guide](https://github.com/George2012/gvidanto/blob/main/docs/GUIDE.md#claude-code-on-the-web)
+says how to check that the skills and agents were loaded. This route has not
+been run yet (`NOT_RUN` in the verification report).
 
 ### Fallback: inside the project
 
@@ -110,13 +113,14 @@ python "<path to a clone>/scripts/gvidanto.py" uninstall-fallback --project "<pa
 The module goes to `.claude/gvidanto/`, the skills to
 `.claude/skills/gvidanto-<name>/` and the agents to
 `.claude/agents/gvidanto-<role>.md`; the commands are then `/gvidanto-start`,
-`/gvidanto-status` and so on. The installation never overwrites a file it did
-not write and refuses while the plugin is enabled for the project; the removal
-deletes exactly what was installed. Committed to the repository, the fallback
+`/gvidanto-status` and so on. From a Git clone it installs the files of the
+commit `HEAD` names, never uncommitted ones. The installation never overwrites
+a file it did not write and refuses while the plugin is enabled for the
+project; the removal deletes exactly what was installed. Committed to the repository, the fallback
 is meant to load in a cloud session as well (documented by Claude Code, not
 run here). Wake-ups need the plugin: the continuation handler refuses to run
 from a copy inside the project. Details:
-[guide, "Fallback installation"](docs/GUIDE.md#fallback-installation).
+[guide, "Fallback installation"](https://github.com/George2012/gvidanto/blob/main/docs/GUIDE.md#fallback-installation).
 
 ### Remove it
 
@@ -126,7 +130,7 @@ claude plugin marketplace remove gvidanto
 ```
 
 The guide lists everything else a run may leave behind:
-[disabling and removal](docs/GUIDE.md#disabling-and-removal).
+[disabling and removal](https://github.com/George2012/gvidanto/blob/main/docs/GUIDE.md#disabling-and-removal).
 
 ## Quick start
 
@@ -208,7 +212,8 @@ The launcher `scripts/gvidanto.py` has more commands for use by hand, among
 them `answer` (your answer to a stop that needs you), `limit` (the Claude
 usage limit was reached), `observe` (a read-only look at a pull request),
 `package`, `acceptance` and the fallback commands. The
-[command reference](docs/GUIDE.md#command-reference) lists them all.
+[command reference](https://github.com/George2012/gvidanto/blob/main/docs/GUIDE.md#command-reference)
+lists them all.
 
 ## Checks
 
@@ -229,14 +234,14 @@ request, no spending.
 
 | Document | Content |
 | --- | --- |
-| [docs/GUIDE.md](docs/GUIDE.md) | The user guide: both input modes, the first survey, architecture, permissions, recovery, waits, limitations, removal |
-| [docs/VERIFICATION.md](docs/VERIFICATION.md) | Live checks, simulations and scenarios that were not run, separately |
-| [docs/SPEC.md](docs/SPEC.md) | What the plugin must do, with requirement IDs |
-| [docs/PLAN.md](docs/PLAN.md) | The five development phases and their acceptance criteria |
-| [docs/STATUS.md](docs/STATUS.md) | What is implemented and verified now |
-| [docs/DECISIONS.md](docs/DECISIONS.md) | Technical decisions and their reasons |
-| [docs/CAPABILITIES.md](docs/CAPABILITIES.md) | What was verified in local and cloud sessions |
-| [CLAUDE.md](CLAUDE.md) | Navigation and check commands for working on this repository |
+| [docs/GUIDE.md](https://github.com/George2012/gvidanto/blob/main/docs/GUIDE.md) | The user guide: both input modes, the first survey, architecture, permissions, recovery, waits, limitations, removal |
+| [docs/VERIFICATION.md](https://github.com/George2012/gvidanto/blob/main/docs/VERIFICATION.md) | Live checks, simulations and scenarios that were not run, separately |
+| [docs/SPEC.md](https://github.com/George2012/gvidanto/blob/main/docs/SPEC.md) | What the plugin must do, with requirement IDs |
+| [docs/PLAN.md](https://github.com/George2012/gvidanto/blob/main/docs/PLAN.md) | The five development phases and their acceptance criteria |
+| [docs/STATUS.md](https://github.com/George2012/gvidanto/blob/main/docs/STATUS.md) | What is implemented and verified now |
+| [docs/DECISIONS.md](https://github.com/George2012/gvidanto/blob/main/docs/DECISIONS.md) | Technical decisions and their reasons |
+| [docs/CAPABILITIES.md](https://github.com/George2012/gvidanto/blob/main/docs/CAPABILITIES.md) | What was verified in local and cloud sessions |
+| [CLAUDE.md](https://github.com/George2012/gvidanto/blob/main/CLAUDE.md) | Navigation and check commands for working on this repository |
 
 ## What is not done
 
@@ -248,7 +253,8 @@ request, no spending.
   report gives the exact steps for each.
 - The usage limit is not noticed by the module; you record it with `limit`.
 
-The known limitations are listed in the [guide](docs/GUIDE.md#known-limitations).
+The known limitations are listed in the
+[guide](https://github.com/George2012/gvidanto/blob/main/docs/GUIDE.md#known-limitations).
 
 ## License
 
