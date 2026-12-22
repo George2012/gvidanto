@@ -270,8 +270,12 @@ class PathHelpersTest(unittest.TestCase):
 
 class NamingTest(unittest.TestCase):
     def test_state_branch_names(self) -> None:
-        self.assertEqual(paths.state_branch("main"), "claude/gvidanto-state/main")
-        self.assertEqual(paths.state_branch("release/1.x"), "claude/gvidanto-state/release-1.x")
+        from gvidanto import workspace
+
+        # doctor and the store name the same service branch (one definition, in workspace)
+        self.assertEqual(workspace.store_branch("main"), "gvidanto/_state/main")
+        self.assertEqual(workspace.store_branch("release/1.x"), "gvidanto/_state/release/1.x")
+        self.assertFalse(hasattr(paths, "state_branch"))
         self.assertEqual(paths.target_id("feature/ünïcode name"), "feature-n-code-name")
 
     def test_empty_identifier_is_refused(self) -> None:

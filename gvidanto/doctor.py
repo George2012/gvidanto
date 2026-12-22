@@ -22,7 +22,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
-from gvidanto import __version__, paths, proc
+from gvidanto import __version__, paths, proc, workspace
 from gvidanto.errors import (
     Forbidden,
     GitError,
@@ -1094,8 +1094,8 @@ class Doctor:
 
     def _check_state_branch(self, report: Report, reader: GitHubReader, branch: str) -> None:
         try:
-            name = paths.state_branch(branch)
-        except ProjectError as exc:
+            name = workspace.store_branch(branch)
+        except (ProjectError, UsageError) as exc:
             report.add(
                 Capability(
                     "github.state_branch", "github", "Service branch for project memory", FAIL, exc.message
@@ -1103,7 +1103,7 @@ class Doctor:
             )
             return
         try:
-            refs = reader.list_matching_refs("heads/" + paths.STATE_BRANCH_PREFIX)
+            refs = reader.list_matching_refs("heads/" + workspace.STORE_BRANCH_PREFIX)
         except GitHubError as exc:
             report.add(
                 Capability(

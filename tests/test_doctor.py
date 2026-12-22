@@ -6,6 +6,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 from typing import Any
 
 import _support  # noqa: F401
@@ -22,11 +23,12 @@ from _support import (
     route_gh,
 )
 
-from gvidanto import doctor, errors
+from gvidanto import doctor, errors, workspace
+from gvidanto.errors import UsageError
 from gvidanto.gitio import is_read_only
 
 SHA = "a" * 40
-STATE_REFS = "repos/octo/demo/git/matching-refs/heads/claude/gvidanto-state/"
+STATE_REFS = "repos/octo/demo/git/matching-refs/heads/gvidanto/_state/"
 
 
 def repo_info(**changes: Any) -> dict[str, Any]:
@@ -413,10 +415,10 @@ class LimitsTest(unittest.TestCase):
 
     def test_existing_state_branch_is_recognised(self) -> None:
         scenario = Scenario(self)
-        scenario.routes[STATE_REFS] = gh_reply(200, [{"ref": "refs/heads/claude/gvidanto-state/main"}])
+        scenario.routes[STATE_REFS] = gh_reply(200, [{"ref": "refs/heads/gvidanto/_state/main"}])
         item = cap(scenario.run(), "github.state_branch")
         self.assertIn("can be resumed", item.detail)
-        self.assertEqual(item.data["expected"], "claude/gvidanto-state/main")
+        self.assertEqual(item.data["expected"], "gvidanto/_state/main")
 
     def test_target_option_selects_another_branch(self) -> None:
         scenario = Scenario(self)
@@ -427,7 +429,7 @@ class LimitsTest(unittest.TestCase):
         scenario.routes["repos/octo/demo/rules/branches/release/1.x"] = gh_reply(200, [])
         report = scenario.run(target="release/1.x")
         self.assertEqual(cap(report, "github.target").data["branch"], "release/1.x")
-        self.assertEqual(cap(report, "github.state_branch").data["expected"], "claude/gvidanto-state/release-1.x")
+        self.assertEqual(cap(report, "github.state_branch").data["expected"], "gvidanto/_state/release/1.x")
 
 
 class BlockingProblemsTest(unittest.TestCase):
@@ -721,7 +723,7 @@ class InputValidationTest(unittest.TestCase):
                 scenario.run(target=target)
             self.assertEqual(scenario.runner.calls, [])
 
-    def test_branch_without_a_usable_identifier_keeps_the_report(self) -> None:
+    def test_an_unusual_branch_name_keeps_the_report_and_names_the_store_s_branch(self) -> None:
         scenario = Scenario(self)
         scenario.routes["repos/octo/demo/branches/%2B"] = gh_reply(
             200, {"name": "+", "protected": False, "commit": {"sha": SHA}}
@@ -729,6 +731,15 @@ class InputValidationTest(unittest.TestCase):
         scenario.ls_remote = Reply(0, f"{SHA}\trefs/heads/+\n", "")
         report = scenario.run(target="+")
         self.assertEqual(cap(report, "github.target").status, doctor.PASS)
+        item = cap(report, "github.state_branch")
+        self.assertEqual(item.status, doctor.PASS)
+        self.assertEqual(item.data["expected"], workspace.store_branch("+"))
+        self.assertGreater(len(report.capabilities), 20)
+
+    def test_a_name_the_store_refuses_is_a_failure(self) -> None:
+        scenario = Scenario(self)
+        with mock.patch.object(workspace, "store_branch", side_effect=UsageError("not a branch name: 'main'")):
+            report = scenario.run()
         self.assertEqual(cap(report, "github.state_branch").status, doctor.FAIL)
         self.assertGreater(len(report.capabilities), 20)
 

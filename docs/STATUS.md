@@ -236,11 +236,6 @@ listed separately in the [verification report](VERIFICATION.md).
   MIT (D-080). No tag, no GitHub release and no catalogue submission is made
   or planned in this phase. Loading from a directory and from a repository
   does not need an icon.
-- `doctor` names the service branch of a target as
-  `claude/gvidanto-state/<target>` (`github.state_branch`), while the engine
-  stores a run on `gvidanto/_state/<target>`. The check therefore looks at a
-  branch the store does not use. Not fixed in this part; named in the guide's
-  known limitations.
 - Installation from the GitHub repository and the cloud route were not run;
   the steps are in `docs/VERIFICATION.md`. The local installation was
   checked with an isolated configuration on Windows only.

@@ -516,8 +516,6 @@ likely to meet:
   command is `/gvidanto-<name>`, and wake-ups are refused.
 - The fallback cannot see managed settings, `--plugin-dir` sessions or a
   plugin added at claude.ai; keeping a single copy there is up to you.
-- `doctor` names the service branch `claude/gvidanto-state/<target>`, while
-  runs keep their memory on `gvidanto/_state/<target>`.
 
 ## Disabling and removal
 

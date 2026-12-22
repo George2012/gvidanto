@@ -17,7 +17,6 @@ from typing import Any
 from gvidanto.errors import ProjectError
 
 MANIFEST_RELATIVE = Path(".claude-plugin") / "plugin.json"
-STATE_BRANCH_PREFIX = "claude/gvidanto-state/"
 FALLBACK_MODULE_DIR = Path(".claude") / "gvidanto"
 #: The record that ``install-fallback`` writes into the module copy it installs.
 FALLBACK_RECORD_NAME = "fallback.json"
@@ -80,6 +79,3 @@ def target_id(branch: str) -> str:
     return cleaned
 
 
-def state_branch(branch: str) -> str:
-    """Name of the service branch that stores the run for ``branch``."""
-    return STATE_BRANCH_PREFIX + target_id(branch)
