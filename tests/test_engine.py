@@ -4630,7 +4630,7 @@ class EarlierDisputeStopTest(Scenario):
         stored = json.loads(path.read_text(encoding="utf-8"))
         stored["schema"] = 2
         del stored["request"]["merge_method"]
-        for key in ("loop_limits", "issued", "limit"):
+        for key in ("loop_limits", "issued", "limit", "answers"):
             del stored[key]
         for item in stored["execution"]["phases"].values():
             for key in ("merge", "post_merge", "loop", "disputes"):
@@ -4649,7 +4649,7 @@ class EarlierDisputeStopTest(Scenario):
         resumed = self.note(self.engine().resume())
         self.assertEqual((resumed.action["action"], resumed.action["inputs"]["kind"]), ("IMPLEMENT", "fix"))
         self.assertEqual([item["id"] for item in resumed.action["inputs"]["findings"]], ["R1"])
-        self.assertEqual(self.state()["schema"], 4)
+        self.assertEqual(self.state()["schema"], 5)
         write(Path(resumed.action["inputs"]["worktree"]) / "tests" / "test_bye.py", BYE_TEST)
         disputing = self.submit(resumed, disputed())
         self.assertEqual((disputing.action["action"], disputing.role), ("DISPUTE", "expert"))
@@ -4668,7 +4668,7 @@ class EarlierPauseTest(Scenario):
         self.assertEqual((stored["revision"], stored["pause_requested"]), (issued + 1, True))
         stored["schema"] = 2
         del stored["request"]["merge_method"]
-        for key in ("loop_limits", "issued", "limit"):
+        for key in ("loop_limits", "issued", "limit", "answers"):
             del stored[key]
         for item in stored["execution"]["phases"].values():
             for key in ("merge", "post_merge", "loop", "disputes"):
@@ -4682,7 +4682,7 @@ class EarlierPauseTest(Scenario):
         taken = self.implement(result, {"app.py": APP + BYE})
         self.assertEqual((taken.action["action"], taken.state["wait"]), ("NONE", "PAUSED"))
         state = self.state()
-        self.assertEqual(state["schema"], 4)
+        self.assertEqual(state["schema"], 5)
         self.assertNotIn("paused_from", state["counters"])
         self.assertEqual(len(state["execution"]["phases"]["P1"]["commits"]), 1)
         # Once only: the same result again, or another one, is refused.

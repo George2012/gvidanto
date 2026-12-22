@@ -25,7 +25,7 @@ SHA_TWO = "3333333ccccccccccccccccccccccccccccccccc"
 
 def base():
     return {
-        "schema": 4, "project_id": "reports-export", "revision": 0, "created_at": T0, "updated_at": T0,
+        "schema": 5, "project_id": "reports-export", "revision": 0, "created_at": T0, "updated_at": T0,
         "language": None, "timezone": None,
         "repo": {"host": None, "slug": None, "target": "main", "backend": "none", "push": False},
         "request": {"text": "Add report export", "plan_source": None, "plan_only": False, "requester": None,
@@ -37,6 +37,7 @@ def base():
         "wait": None, "operations": [], "lease": None, "pause_requested": False,
         "counters": {"survey_rounds": 0, "actions": 0}, "views": {},
         "loop_limits": {"same_error": 2, "fix_rounds": 3, "after_analysis": 1}, "issued": None, "limit": None,
+        "answers": [],
     }
 
 
@@ -63,7 +64,7 @@ def record(stage="READY", **changes):
             "round": 0, "review_run": None, "commits": [], "verifications": [], "reviews": [], "open_findings": [],
             "fix_rounds": 0, "pending_fix": None, "merge": None, "post_merge": None,
             "loop": {"unsuccessful": 0, "since_analysis": 0, "failures": [], "streaks": {}, "methods": [],
-                     "analysis": None, "analyses": []},
+                     "analysis": None, "analyses": [], "owner_rounds": 0},
             "disputes": {"pending": None, "results": [], "contested": [], "count": 0}}
     if stage == "DISPUTE" and "disputes" not in changes:
         # A phase in DISPUTE always holds the open dispute.
@@ -77,7 +78,8 @@ def record(stage="READY", **changes):
     if stage == "ANALYZE" and "loop" not in changes:
         # A phase in ANALYZE always holds the analysis it asked for.
         item["loop"] = {"unsuccessful": 3, "since_analysis": 0, "failures": [], "streaks": {}, "methods": [],
-                        "analysis": {"n": 1, "agent": "expert-0002", "sha": SHA_TWO, "at": T0}, "analyses": []}
+                        "analysis": {"n": 1, "agent": "expert-0002", "sha": SHA_TWO, "at": T0}, "analyses": [],
+                        "owner_rounds": 0}
     if stage in ("MERGING", "POST_MERGE") and "merge" not in changes:
         # The state of a phase that is being merged always holds what the gate allowed.
         item["merge"] = {"head": SHA_TWO, "base": SHA_BASE, "method": None, "merge_sha": None, "merged_at": None,
@@ -787,6 +789,7 @@ class PhaseStatusTest(Base):
         ("MERGING", "reconcile the merge with the repository", "module"),
         ("POST_MERGE", "verify the target branch after the merge", "module"),
         ("DONE", "start phase P2", "module"),
+        ("STOPPED", "the owner stopped the phase without a merge; its pull request stays open, archive the run and start a new one", "owner"),
     )
 
     def test_the_table_covers_every_stage_in_order(self):

@@ -13,7 +13,7 @@ from typing import Any
 from gvidanto.clock import compact, is_time, parse_time
 from gvidanto.errors import StateError, ValidationError
 
-SCHEMA = 4
+SCHEMA = 5
 
 #: Rights the owner decides one by one. Nothing here is implied by another.
 PERMISSION_KINDS = (
@@ -47,6 +47,8 @@ PHASE_STAGES = (
     "MERGING",
     "POST_MERGE",
     "DONE",
+    # The owner ended the phase without a merge (P4-AC9); the run does not go on.
+    "STOPPED",
 )
 
 WAIT_STATES = (
@@ -111,6 +113,7 @@ _TOP_LEVEL = {
     "loop_limits": dict,
     "issued": (dict, type(None)),
     "limit": (dict, type(None)),
+    "answers": list,
 }
 
 #: Loop protection (R-WAIT-9): the defaults and the bounds of each counter.
@@ -156,7 +159,17 @@ _PHASE_EXEC_KEYS = {
     "disputes",
 }
 #: What loop protection keeps per phase (``gvidanto.loop``).
-_LOOP_KEYS = {"unsuccessful", "since_analysis", "failures", "streaks", "methods", "analysis", "analyses"}
+_LOOP_KEYS = {
+    "unsuccessful", "since_analysis", "failures", "streaks", "methods", "analysis", "analyses", "owner_rounds",
+}
+#: The owner's answers to stops that need the owner (P4-AC9).
+_OWNER_ANSWER_KEYS = {"n", "phase", "stop", "choice", "quote", "observation", "revision", "at", "status", "applied_at"}
+#: The stops an answer of the owner fits, and what the owner can answer.
+ANSWER_STOPS = ("loop", "dispute_unsettled")
+ANSWER_CHOICES = ("fix", "stop-phase")
+#: ``recorded``: not applied yet (the run was paused or limited); ``applied``; ``void``: the stop it
+#: answered was gone when it was to be applied.
+ANSWER_STATUSES = ("recorded", "applied", "void")
 #: What a phase keeps of its disputes: the open one, the settled results, and the
 #: findings an expert rejected that wait for an updated verdict.
 _DISPUTE_KEYS = {"pending", "results", "contested", "count"}
@@ -234,6 +247,8 @@ def new_loop() -> dict[str, Any]:
         "methods": [],
         "analysis": None,
         "analyses": [],
+        # Fix rounds the owner granted after a stop (P4-AC9).
+        "owner_rounds": 0,
     }
 
 
@@ -327,6 +342,7 @@ def new_state(
         "loop_limits": loop_limits(loop),
         "issued": None,
         "limit": None,
+        "answers": [],
     }
     return validate_state(state)
 
@@ -625,7 +641,7 @@ def _check_loop(problems: list[str], where: str, loop: Any) -> None:
         return
     if not _keys(problems, where, loop, _LOOP_KEYS):
         return
-    for key in ("unsuccessful", "since_analysis"):
+    for key in ("unsuccessful", "since_analysis", "owner_rounds"):
         if not _is(loop[key], int) or loop[key] < 0:
             problems.append(f"{where}.{key}: expected a number from 0")
     for key in ("failures", "methods", "analyses"):
@@ -716,6 +732,35 @@ def _check_operation(problems: list[str], where: str, item: Any, seen: set[str])
         problems.append(f"{where}: an operation that ended has the time it ended")
 
 
+def _check_answer(problems: list[str], where: str, item: Any, number: int, phases: Any) -> None:
+    if not isinstance(item, dict):
+        problems.append(f"{where}: expected an object")
+        return
+    if not _keys(problems, where, item, _OWNER_ANSWER_KEYS):
+        return
+    if item["n"] != number or not _is(item["n"], int):
+        problems.append(f"{where}.n: expected {number}")
+    if not isinstance(item["phase"], str) or not isinstance(phases, dict) or item["phase"] not in phases:
+        problems.append(f"{where}.phase: expected a phase of the run")
+    if item["stop"] not in ANSWER_STOPS:
+        problems.append(f"{where}.stop: expected one of {', '.join(ANSWER_STOPS)}")
+    if item["choice"] not in ANSWER_CHOICES:
+        problems.append(f"{where}.choice: expected one of {', '.join(ANSWER_CHOICES)}")
+    for key in ("quote", "observation"):
+        if not isinstance(item[key], str) or not item[key].strip():
+            problems.append(f"{where}.{key}: expected text")
+    if not _is(item["revision"], int) or item["revision"] < 0:
+        problems.append(f"{where}.revision: expected a number from 0")
+    if not is_time(item["at"]):
+        problems.append(f"{where}.at: expected a time")
+    if item["status"] not in ANSWER_STATUSES:
+        problems.append(f"{where}.status: expected one of {', '.join(ANSWER_STATUSES)}")
+    if (item["status"] == "recorded") != (item["applied_at"] is None) or (
+        item["applied_at"] is not None and not is_time(item["applied_at"])
+    ):
+        problems.append(f"{where}.applied_at: expected a time once the answer is applied or void, else null")
+
+
 def _check_lease(problems: list[str], lease: Any) -> None:
     if lease is None:
         return
@@ -749,6 +794,10 @@ EARLIER_MERGE_NEXT = (
 )
 
 
+def _loop_of_schema_4() -> dict[str, Any]:
+    return {key: item for key, item in new_loop().items() if key != "owner_rounds"}
+
+
 def upgrade(value: Any) -> Any:
     """A stored state in the form this version reads.
 
@@ -763,8 +812,10 @@ def upgrade(value: Any) -> Any:
     disputed finding (a stop without a way on) gets a stop that ``resume``
     ends: the Implementer is asked again. A pause of an earlier version kept
     the revision of the action it waits for as ``paused_from``; it becomes
-    ``held_from`` and ``held_at``. Anything else is returned as it is,
-    for :func:`validate_state` to judge.
+    ``held_from`` and ``held_at``. Schema 4 had no answers of the owner:
+    the run gets an empty list, and every loop record no rounds granted by
+    the owner. Anything else is returned as it is, for
+    :func:`validate_state` to judge.
     """
     if isinstance(value, dict) and value.get("schema") == 1 and "operations" not in value and "lease" not in value:
         value = dict(value)
@@ -817,7 +868,8 @@ def upgrade(value: Any) -> Any:
             value["limit"] = None
             value["execution"] = {
                 **execution,
-                "phases": {key: {**item, "loop": new_loop(), "disputes": new_disputes()}
+                # Schema 4 had no rounds granted by the owner; the step to 5 adds them.
+                "phases": {key: {**item, "loop": _loop_of_schema_4(), "disputes": new_disputes()}
                            for key, item in phases.items()},
             }
             wait, counters = value.get("wait"), value.get("counters")
@@ -844,6 +896,20 @@ def upgrade(value: Any) -> Any:
                 if "held_from" not in counters and "held_at" not in counters:
                     counters.update(held_from=held, held_at=held + 1)
                 value["counters"] = counters
+    if isinstance(value, dict) and value.get("schema") == 4:
+        execution = value.get("execution")
+        phases = execution.get("phases") if isinstance(execution, dict) else None
+        if "answers" not in value and isinstance(phases, dict) and all(
+            isinstance(item, dict) and isinstance(item.get("loop"), dict) and "owner_rounds" not in item["loop"]
+            for item in phases.values()
+        ):
+            value = dict(value)
+            value["schema"] = 5
+            value["answers"] = []
+            value["execution"] = {
+                **execution,
+                "phases": {key: {**item, "loop": {"owner_rounds": 0, **item["loop"]}} for key, item in phases.items()},
+            }
     return value
 
 
@@ -971,6 +1037,8 @@ def validate_state(value: Any) -> dict[str, Any]:
     for index, item in enumerate(value["operations"]):
         _check_operation(problems, f"operations[{index}]", item, seen_keys)
     _check_lease(problems, value["lease"])
+    for index, item in enumerate(value["answers"]):
+        _check_answer(problems, f"answers[{index}]", item, index + 1, value["execution"]["phases"])
 
     for key, count in value["counters"].items():
         if not _is(count, int) or count < 0:

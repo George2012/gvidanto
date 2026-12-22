@@ -65,6 +65,7 @@ _PHASE_NEXT = {
     "MERGE_CHECK": ("module", "evaluate the merge gate on fresh data"),
     "MERGING": ("module", "reconcile the merge with the repository"),
     "POST_MERGE": ("module", "verify the target branch after the merge"),
+    "STOPPED": ("owner", "the owner stopped the phase without a merge; its pull request stays open, archive the run and start a new one"),
 }
 
 _OWNER_WAITS = ("NEEDS_OWNER", "WAIT_PERMISSION", "BLOCKED", "WAIT_LIMIT")
