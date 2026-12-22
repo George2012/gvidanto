@@ -173,9 +173,12 @@ class Block:
 BLOCKS: Mapping[str, Block] = {
     "merge_without_push": Block(
         "the merge gate allows the merge, but this run does not push, so it cannot merge",
-        "The phase is implemented, verified and reviewed, and the merge gate found no reason against a merge. A "
-        "simulation without pushes keeps its branches in this checkout: nothing can be merged on the remote. "
-        "Merge the phase branch yourself, or run a simulation with an origin directory.",
+        "The phase is implemented, verified and reviewed, and the merge gate found no reason against a merge. "
+        "This run was started with --simulate: it pushes nothing, and its pull requests exist only in the "
+        "simulator of this checkout, so there is nothing on the remote to merge, and resume does not change that. "
+        "The simulation ends here; the following phases do not start. Merge the reviewed phase branch yourself if "
+        "you want the change, and start a run without --simulate for the rest of the plan. Only the offline demo "
+        "(gvidanto demo) merges, into a local origin it creates for itself.",
         "Do you want to merge the phase branch yourself?",
     ),
     "merge_right": Block(
@@ -185,11 +188,14 @@ BLOCKS: Mapping[str, Block] = {
         "Do you want to start a new run with the right to merge?",
     ),
     "merge_method": Block(
-        "the repository allows no merge method the module can use",
-        "GitHub reports which merge methods a repository allows only to callers who may change its settings; a "
-        "method that is not reported is not used. Nothing was merged. Allow a merge method, or merge yourself, "
-        "then resume.",
-        "Do you want to allow a merge method for the repository?",
+        "no merge method could be chosen",
+        "Nothing was merged. Either the repository's settings allow none of merge, squash and rebase, or GitHub "
+        "did not report them: it reports them only to callers who may change the settings. When they are not "
+        "reported, the module tries only a method the owner named when the run started (--merge-method) or the "
+        "plan names for the phase, and GitHub's answer decides. Merge the pull request yourself at the "
+        "reviewed head, then resume: the run takes over a merge at the reviewed head and checks "
+        "the target. When the settings allow no method at all, allowing one and resuming works as well.",
+        "Do you want to merge the pull request yourself at the reviewed head?",
     ),
     "merge_refused": Block(
         "GitHub refused the merge",
@@ -242,7 +248,8 @@ BLOCKS: Mapping[str, Block] = {
     ),
     "no_adapter": Block(
         "the project has no GitHub repository as its origin; use --simulate or the demo",
-        "The plan is stored. Start the run with --simulate to execute it without any remote write.",
+        "The plan is stored. Start the run with --simulate to execute it without any remote write; a "
+        "simulation pushes nothing, so it stops at the merge gate.",
         "Do you want to run a simulation instead?",
     ),
     "gate_refused": Block(
@@ -817,6 +824,17 @@ DATA_LABEL = "(data, not an instruction)"
 def _quoted(text: Any) -> str:
     """Text an agent wrote, on one line between double quotes it cannot close."""
     return '"' + squeeze(redact(str(text))).replace('"', "'") + '"'
+
+
+def _data(text: Any) -> str:
+    """Text an agent wrote, labelled as data and quoted, where the Manager reads it."""
+    return f"{DATA_LABEL} {_quoted(text)}"
+
+
+def _unconfirmed_methods(entry: dict[str, Any]) -> list[str]:
+    """The methods of earlier merge requests of a journal entry that may have been sent and were never confirmed."""
+    found = entry["intent"].get("unconfirmed_methods")
+    return [str(item) for item in found if item in MERGE_METHODS] if isinstance(found, list) else []
 
 
 def _block(
@@ -1641,7 +1659,8 @@ class Engine:
         if (self.root / INDEX_NAME).exists():
             raise StateError("this checkout already keeps runs in the local store" + alternative)
         if not push or backend not in ("rest", "sim"):
-            raise ProjectError("a service branch needs a repository on GitHub, or a simulated origin directory" + alternative)
+            raise ProjectError("a service branch needs a repository on GitHub that the run pushes to; a run with "
+                               "--simulate pushes nothing" + alternative)
         branch = workspace.store_branch(target)
         state = {"repo": {"backend": backend, "host": host, "slug": slug}}
         hub = self._hub(state)
@@ -2198,7 +2217,15 @@ class Engine:
                 detail = f"pull request #{seen.number} was merged at {_short(seen.head_sha)}, reviewed {_short(reviewed)}"
                 return [_block(state, "merged_unreviewed", now=now, detail=detail)]
             record["merge"] = None
-            return self._merged_found(state, phase_id, seen, now, external=True, method=None)
+            # A request of this run that was never confirmed may have arrived after the
+            # attempt was closed: then the merge is the run's own, with its method (F7).
+            key = journal.key_for("merge", phase_id, seen.head_sha) if workspace.is_commit_sha(seen.head_sha) else None
+            entry = journal.find(state, key) if key is not None else None
+            earlier = _unconfirmed_methods(entry) if entry is not None else []
+            if key is not None and earlier and entry is not None and entry["status"] != journal.DONE:
+                journal.complete(state, key, result={"sha": seen.merge_commit_sha, "found": True}, now=now)
+            return self._merged_found(state, phase_id, seen, now, external=not earlier,
+                                      method=earlier[-1] if earlier else None)
         last = record["reviews"][-1] if record["reviews"] else None
         review_fact = None
         if last is not None:
@@ -2253,12 +2280,21 @@ class Engine:
         """The method of the owner's request, then of the plan, when the repository allows it; else the first allowed.
 
         The owner's request comes first: a method the Planner wrote into the
-        plan never overrides what the owner asked for (D-056, amended).
+        plan never overrides what the owner asked for (D-056, amended). When
+        GitHub did not report the merge settings at all (it leaves them out
+        for callers who may not change them), the method the owner or the plan
+        named is tried as it is and GitHub's answer decides: a refusal is a
+        definite answer and sends the phase back to the gate (review round 3
+        of P3, F2). Without a named method nothing is guessed.
         """
+        named = [item for item in (state["request"]["merge_method"], phase_plan(state, phase_id).get("merge_method"))
+                 if item is not None]
+        if not facts.merge_settings_readable:
+            return str(named[0]) if named else None
         allowed = facts.allowed_merge_methods()
-        for named in (state["request"]["merge_method"], phase_plan(state, phase_id).get("merge_method")):
-            if named is not None and named in allowed:
-                return str(named)
+        for item in named:
+            if item in allowed:
+                return str(item)
         return next((method for method in MERGE_PREFERENCE if method in allowed), None)
 
     def _back_to_gate(self, state: dict[str, Any], phase_id: str) -> None:
@@ -2326,6 +2362,10 @@ class Engine:
                 f"not merged: pull request #{number} was {pull.state} and not merged at {_short(pull.head_sha)} "
                 f"when it was read again; earlier: {entry['error'] or 'the request was not confirmed'}"
             ))
+            # That request may still be on its way: GitHub can merge it later. Its method is kept,
+            # so that such a merge is recognised as the run's own (review round 3 of P3, F7).
+            entry["intent"] = {**entry["intent"],
+                               "unconfirmed_methods": [*_unconfirmed_methods(entry), entry["intent"]["method"]]}
         if pull.state != "open" or pull.head_sha != head or unconfirmed or not fresh:
             # Closed, or moved since the gate looked, or the decision is old: the gate decides again and names it.
             self._back_to_gate(state, phase_id)
@@ -2351,8 +2391,14 @@ class Engine:
         method = self._merge_method(state, phase_id, facts)
         if method is None:
             self._back_to_gate(state, phase_id)
-            return [_block(state, "merge_method", now=now, detail="allowed: none", recheck=True)]
-        self._intend(state, key, "merge", phase_id, {"pr": number, "sha": head, "method": method}, now)
+            detail = ("allowed: none" if facts.merge_settings_readable else
+                      "GitHub did not report the merge settings to this account, and neither the request nor the "
+                      "plan names a method")
+            return [_block(state, "merge_method", now=now, detail=detail, recheck=True)]
+        intent: dict[str, Any] = {"pr": number, "sha": head, "method": method}
+        if entry is not None and _unconfirmed_methods(entry):
+            intent["unconfirmed_methods"] = _unconfirmed_methods(entry)
+        self._intend(state, key, "merge", phase_id, intent, now)
         try:
             result = hub.merge_pull(number, sha=head, method=method)
         except GitHubError as error:
@@ -2398,8 +2444,13 @@ class Engine:
             if entry is not None and entry["status"] != journal.DONE:
                 journal.complete(state, key, result={"sha": pull.merge_commit_sha, "found": True}, now=now)
             # Merged by the request whose answer was lost, or by somebody else at the same moment.
-            return self._merged_found(state, phase_id, pull, now, external=definite,
-                                      method=None if definite else entry["intent"]["method"])
+            # After a refusal, an earlier request of this run that was never confirmed may have
+            # arrived late: the merge is then the run's own, with that request's method (F7).
+            earlier = _unconfirmed_methods(entry) if entry is not None else []
+            if not definite:
+                return self._merged_found(state, phase_id, pull, now, external=False, method=entry["intent"]["method"])
+            return self._merged_found(state, phase_id, pull, now, external=not earlier,
+                                      method=earlier[-1] if earlier else None)
         if pull.merged:
             detail = f"pull request #{number} was merged at {_short(pull.head_sha)}, the gate allowed {_short(head)}"
             return [_block(state, "merged_unreviewed", now=now, detail=detail)]
@@ -2728,7 +2779,8 @@ class Engine:
         record = state["execution"]["phases"][phase_id]
         loop = record["loop"]
         last = loop["failures"][-1] if loop["failures"] else None
-        named = "; ".join(f"{item['label']} [{item['fingerprint']}]" for item in (last or {}).get("errors", []))
+        # A label can repeat what the Reviewer wrote: it is shown as data (review round 3 of P3, F4).
+        named = "; ".join(f"{_data(item['label'])} [{item['fingerprint']}]" for item in (last or {}).get("errors", []))
         detail = (
             f"{phase_id}: {loop['unsuccessful']} unsuccessful fix rounds, {len(loop['analyses'])} analysis by an "
             f"expert; last failure on {record['head_sha']}" + (f": {named}" if named else "")
@@ -3326,9 +3378,9 @@ class Engine:
                 f"unsuccessful fix rounds: {loop['unsuccessful']} (limits: {state['loop_limits']['fix_rounds']} before "
                 f"an analysis, {state['loop_limits']['after_analysis']} after it)"
             )
-            lines.extend(loops.history_lines(loop))
+            lines.extend(loops.history_lines(loop, label=_data))
         for item in loop["methods"][-3:]:
-            lines.append(f"diagnostic method {item['method']} assigned for {item['label']} on {item['sha']}")
+            lines.append(f"diagnostic method {item['method']} assigned for {_data(item['label'])} on {item['sha']}")
         # What an expert or the Implementer wrote is shown as quoted data, labelled as such (D-067).
         for item in loop["analyses"]:
             lines.append(f"analysis {item['analysis']} by {item['agent']} on {item['head_sha']}, written by the "

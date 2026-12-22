@@ -140,6 +140,7 @@ report, the installable package.
 | P4-AC6 | One documented command builds the installable package locally and reproducibly. No release, tag or catalogue submission is made. | section 13 |
 | P4-AC7 | One documented command runs the whole offline acceptance suite: no network, no key, no real pull request, no spending. | section 12 |
 | P4-AC8 | A verification report lists live checks, simulations and scenarios that were not run, separately. | section 13 |
+| P4-AC9 | The owner can answer a stop that needs the owner (`NEEDS_OWNER`: `loop`, `dispute_unsettled`). A command records the answer with the owner's own words, offering at least "fix as the Reviewer describes" (the Implementer gets another fix round for the findings, which stay open) and "stop this phase" (nothing of the phase is merged); `resume` continues the run from the recorded answer. No answer approves a change or drops a finding; an answer that does not fit the stop is refused and changes nothing. | R-WAIT-9, R-REVIEW-3, R-ACC-6 |
 
 ## Continuing in a new session
 

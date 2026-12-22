@@ -20,6 +20,7 @@ import json
 import os
 import re
 import tempfile
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -410,7 +411,11 @@ class SimGitHub:
 
     def repo_facts(self) -> RepoFacts:
         self._enter("repo_facts", {})
-        return self._made(RepoFacts, self._facts()["repo"], "repo")
+        repo = self._made(RepoFacts, self._facts()["repo"], "repo")
+        if not repo.merge_settings_readable:
+            # As GitHub does for a caller who may not change the settings: the fields are left out.
+            repo = replace(repo, allow_merge_commit=False, allow_squash_merge=False, allow_rebase_merge=False)
+        return repo
 
     def branch_sha(self, branch: str) -> str | None:
         self._enter("branch_sha", {"branch": branch})
@@ -591,7 +596,12 @@ class SimGitHub:
     # -- what a test or a demo puts on "GitHub" -------------------------------------------
 
     def set_repo(self, **fields: Any) -> None:
-        """Name, default branch and visibility of the simulated repository."""
+        """Name, default branch, visibility and merge settings of the simulated repository.
+
+        ``merge_settings_readable=False`` hides the merge settings from
+        :meth:`repo_facts`, as GitHub does for a caller who may not change
+        them; a merge is still judged by the settings themselves.
+        """
         repo = {**self._facts()["repo"], **fields}
         self._made(RepoFacts, repo, "repo")
         self._change("repo", None, repo)

@@ -100,7 +100,11 @@ def build_parser() -> argparse.ArgumentParser:
     cmd.add_argument("--project", metavar="ID", help="identifier of the run (default: made from the request)")
     cmd.add_argument("--language", metavar="TAG", help="language of the user, such as en or pt-BR")
     cmd.add_argument("--plan-only", action="store_true", help="plan only; nothing is implemented without an order")
-    cmd.add_argument("--simulate", action="store_true", help="simulate pull requests; nothing leaves this machine")
+    cmd.add_argument(
+        "--simulate",
+        action="store_true",
+        help="simulate pull requests; nothing is pushed, so the run stops at the merge gate (only the demo merges)",
+    )
     cmd.add_argument(
         "--store",
         choices=("local", "branch"),

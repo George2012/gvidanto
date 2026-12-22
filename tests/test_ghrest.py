@@ -541,10 +541,13 @@ class FactsTest(unittest.TestCase):
         self.assertEqual((facts.allow_merge_commit, facts.allow_squash_merge, facts.allow_rebase_merge),
                          (False, True, False))
         self.assertEqual(facts.allowed_merge_methods(), ("squash",))
-        # A caller without the right to change the settings is told nothing: nothing is allowed.
+        self.assertIs(facts.merge_settings_readable, True)
+        # A caller without the right to change the settings is told nothing: nothing is allowed, and the
+        # settings are known to be unread (review round 3 of P3, F2).
         server = Server().add("GET", "", gh_reply(200, {"full_name": "octo/demo", "default_branch": "main",
                                                         "private": True}))
-        self.assertEqual(server.github.repo_facts().allowed_merge_methods(), ())
+        hidden = server.github.repo_facts()
+        self.assertEqual((hidden.allowed_merge_methods(), hidden.merge_settings_readable), ((), False))
 
     def test_a_repository_without_visibility_is_refused(self) -> None:
         server = Server().add("GET", "", gh_reply(200, {"full_name": "octo/demo", "default_branch": "main"}))

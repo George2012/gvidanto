@@ -12,6 +12,9 @@ import re
 import unittest
 from pathlib import Path
 
+import _support  # noqa: F401
+from gvidanto import cli, engine
+
 ROOT = Path(__file__).resolve().parent.parent
 
 SKILLS = ("doctor", "start", "status", "pause", "resume")
@@ -119,8 +122,33 @@ class SkillDefinitionsTest(unittest.TestCase):
         self.assertEqual(len(request), 1)
         self.assertEqual(
             sorted(json.loads(request[0])),
-            ["language", "plan_file", "plan_only", "simulate", "store", "target", "text"],
+            ["language", "loop", "merge_method", "plan_file", "plan_only", "simulate", "store", "store_public",
+             "target", "text"],
         )
+
+    def test_start_can_pass_every_option_of_a_request(self) -> None:
+        """Review round 3 of P3, F6: what the request accepts, the start skill can fill in."""
+        fields, body = definition(ROOT / "skills" / "start" / "SKILL.md")
+        (template,) = [json.loads(block) for block in fenced_blocks(body) if '"text"' in block]
+        # The template is a valid request as it is; only the grants (never written by the skill) are left out.
+        self.assertEqual(engine.validate_request(template)["merge_method"], None)
+        self.assertEqual(set(engine._REQUEST_KEYS) - set(template), {"grants", "project"})
+        flat = " ".join(body.split())
+        hint = str(fields["argument-hint"])
+        for option in ("--store-public", "--merge-method", "--same-error", "--fix-rounds", "--after-analysis"):
+            with self.subTest(option=option):
+                self.assertIn(option, hint)
+                self.assertIn(f"`{option}", flat)
+        # Each option of the command line's start that describes the request has its field in the template.
+        for name in cli._REQUEST_OPTIONS:
+            field = {"plan": "plan_file", "store": "store"}.get(name, name)
+            if name != "project":
+                with self.subTest(field=field):
+                    self.assertIn(field, template)
+        # Loop limits as the skill describes them are accepted.
+        filled = dict(template, merge_method="rebase", store_public=True,
+                      loop={"same_error": 3, "fix_rounds": 5, "after_analysis": 2})
+        self.assertEqual(engine.validate_request(filled)["merge_method"], "rebase")
 
     def test_manager_rules_are_stated_where_the_loop_runs(self) -> None:
         for name in ("start", "resume"):

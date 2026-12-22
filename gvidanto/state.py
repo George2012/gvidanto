@@ -751,7 +751,9 @@ def upgrade(value: Any) -> Any:
     loop limits, no issued action and no recorded limit, and every phase an
     empty loop and dispute record. A run that an earlier version stopped at a
     disputed finding (a stop without a way on) gets a stop that ``resume``
-    ends: the Implementer is asked again. Anything else is returned as it is,
+    ends: the Implementer is asked again. A pause of an earlier version kept
+    the revision of the action it waits for as ``paused_from``; it becomes
+    ``held_from`` and ``held_at``. Anything else is returned as it is,
     for :func:`validate_state` to judge.
     """
     if isinstance(value, dict) and value.get("schema") == 1 and "operations" not in value and "lease" not in value:
@@ -808,6 +810,17 @@ def upgrade(value: Any) -> Any:
                 # asks the Implementer for the fix again (review round 2 of P3, F5).
                 value["wait"] = {**wait, "next_step": EARLIER_DISPUTE_NEXT}
                 value["counters"] = {**counters, "recheck": 1}
+            counters = value.get("counters")
+            held = counters.get("paused_from") if isinstance(counters, dict) else None
+            if isinstance(held, int) and not isinstance(held, bool):
+                # An earlier version kept the revision of the action a paused run waits for
+                # as ``paused_from``, saved with the pause one revision later. This one keeps
+                # ``held_from`` and ``held_at``, the revision after the record (review round 3
+                # of P3, F5): the result of that action is still taken once.
+                counters = {key: item for key, item in counters.items() if key != "paused_from"}
+                if "held_from" not in counters and "held_at" not in counters:
+                    counters.update(held_from=held, held_at=held + 1)
+                value["counters"] = counters
     return value
 
 

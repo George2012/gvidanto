@@ -27,7 +27,7 @@ happened, so that the engine can save it in the same change set.
 
 from __future__ import annotations
 
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 #: The diagnostic methods, in the order they are assigned. Each one is
 #: another way of looking at the same failure than the one before it.
@@ -157,8 +157,13 @@ def outcome(loop: dict[str, Any], limits: Mapping[str, int]) -> str:
     return OUTCOME_FIX
 
 
-def history_lines(loop: dict[str, Any], *, limit: int = 12) -> list[str]:
-    """The failures of a phase as lines with their commits and fingerprints, newest last."""
+def history_lines(loop: dict[str, Any], *, limit: int = 12, label: Callable[[str], str] = str) -> list[str]:
+    """The failures of a phase as lines with their commits and fingerprints, newest last.
+
+    ``label`` shows the label of an error. A label can repeat what the
+    Reviewer wrote (the expected behaviour of a finding), so a reader that
+    passes it on to the Manager marks it as data (review round 3 of P3, F4).
+    """
     lines = []
     for entry in loop["failures"][-limit:]:
         counted = "unsuccessful fix round" if entry["counted"] else "not counted as a fix round"
@@ -166,7 +171,7 @@ def history_lines(loop: dict[str, Any], *, limit: int = 12) -> list[str]:
         if not entry["errors"]:
             lines.append(f"{head}: no error was named")
         for error in entry["errors"]:
-            lines.append(f"{head}: {error['label']} [fingerprint {error['fingerprint']}]")
+            lines.append(f"{head}: {label(error['label'])} [fingerprint {error['fingerprint']}]")
     return lines
 
 

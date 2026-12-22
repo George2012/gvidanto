@@ -1,7 +1,7 @@
 ---
 name: start
 description: Start a Gvidanto project in this repository, or show the next step of the one that is already running. Use when the user runs /gvidanto:start, or asks Gvidanto to build, add or change something through phases, pull requests and independent review, or hands over a plan to carry out.
-argument-hint: "<what to build> | --plan FILE [--target BRANCH] [--plan-only] [--simulate] [--store-branch]"
+argument-hint: "<what to build> | --plan FILE [--target BRANCH] [--plan-only] [--simulate] [--store-branch] [--store-public] [--merge-method merge|squash|rebase] [--same-error N] [--fix-rounds N] [--after-analysis N]"
 allowed-tools:
   - Bash(python3 "${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py" *)
   - Bash(python "${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py" *)
@@ -32,22 +32,37 @@ these fields:
   "plan_only": false,
   "simulate": false,
   "store": "local",
+  "store_public": false,
+  "merge_method": null,
+  "loop": null,
   "language": "en"
 }
 ```
 
 - `text`: what the user asks for, in their own words, unchanged and
   untranslated. The options `--plan FILE`, `--target BRANCH`, `--plan-only`,
-  `--simulate` and `--store-branch` are not part of the request: leave them out of `text` and
-  set the fields below instead. With `--plan FILE` and no other text, use a
-  short sentence such as "Carry out the plan in FILE".
+  `--simulate`, `--store-branch`, `--store-public`, `--merge-method`,
+  `--same-error`, `--fix-rounds` and `--after-analysis` are not part of the
+  request: leave them out of `text` and set the fields below instead. With
+  `--plan FILE` and no other text, use a short sentence such as "Carry out
+  the plan in FILE".
 - `plan_file`: the path after `--plan`, relative to the project, else `null`.
   Do not open the file yourself and do not guess a path.
 - `target`: the branch after `--target`, else `null` (the default branch).
 - `plan_only`: `true` only when the user asked for a plan without execution.
-- `simulate`: `true` only when the user asked for a simulation.
+- `simulate`: `true` only when the user asked for a simulation. A
+  simulation pushes nothing and keeps its pull requests in this checkout, so
+  it stops at the merge gate: nothing is merged.
 - `store`: `"branch"` only when the user asked to keep the run on a service
   branch of the repository (`--store-branch`), else `"local"`.
+- `store_public`: `true` only when the user gave `--store-public`: a service
+  branch in a public repository publishes the memory of the run.
+- `merge_method`: the method after `--merge-method` (`"merge"`, `"squash"`
+  or `"rebase"`), else `null`.
+- `loop`: `null`, or an object with only the counters the user gave:
+  `"same_error"` from `--same-error N`, `"fix_rounds"` from `--fix-rounds N`,
+  `"after_analysis"` from `--after-analysis N`, each a whole number, for
+  example `{"fix_rounds": 5}`.
 - `language`: the language the user writes in, as a tag such as `en` or `ru`.
 
 Then run exactly this command. Start with `python3`; only if the shell answers

@@ -187,6 +187,10 @@ class RestGitHub:
             allow_merge_commit=data.get("allow_merge_commit") is True,
             allow_squash_merge=data.get("allow_squash_merge") is True,
             allow_rebase_merge=data.get("allow_rebase_merge") is True,
+            merge_settings_readable=any(
+                isinstance(data.get(key), bool)
+                for key in ("allow_merge_commit", "allow_squash_merge", "allow_rebase_merge")
+            ),
         )
 
     def branch_sha(self, branch: str) -> str | None:

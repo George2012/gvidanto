@@ -41,7 +41,8 @@ check. You do not relay messages between agents.
   settled by a fresh expert from evidence, and only an updated review can
   drop it. No limit ever approves a change. The counters can be set per run
   in the request file (`"loop": {"same_error": 2, "fix_rounds": 3,
-  "after_analysis": 1}`).
+  "after_analysis": 1}`), or with `/gvidanto:start --fix-rounds 5` and the
+  like.
 - `gvidanto limit --repo <project> [--until <UTC time>]` records that the
   Claude usage limit was reached; `/gvidanto:resume` continues the run.
   `/gvidanto:status` tells an idle run, a run at the usage limit, a run that
@@ -55,13 +56,28 @@ check. You do not relay messages between agents.
 Options of `start` that change the cycle: `--merge-method merge|squash|rebase`
 names the preferred merge method (used only when the repository allows it;
 it comes before a method the plan names for a phase, then the first allowed
-of squash, merge, rebase is taken; `PLAN.md` shows each phase's method), and
+of squash, merge, rebase is taken; `PLAN.md` shows each phase's method; when
+GitHub does not report the repository's merge settings to your account, only
+the method you or the plan named is tried, and GitHub's answer decides), and
 `--store-public` accepts a service branch (`--store branch`) in a public
-repository, where it publishes the memory of the run. `--simulate` keeps
-pull requests and merges in a simulator, so that nothing leaves the machine.
+repository, where it publishes the memory of the run. `/gvidanto:start`
+takes both (`--merge-method`, `--store-public`, `--store-branch`) and the
+loop counters as `--same-error N`, `--fix-rounds N` and `--after-analysis N`;
+the command line `gvidanto start --text` takes the first two, and the loop
+counters only in a request file (`--request-json`).
+
+`--simulate` (on the command line or with `/gvidanto:start`) keeps pull
+requests in a simulator inside your checkout and pushes nothing, so nothing
+leaves the machine. Because nothing was pushed, there is nothing to merge: a
+simulated run stops at the merge gate of its first phase (when the gate
+allows the merge, with `merge_without_push`), and `resume` does not change
+that. Only the offline
+demo (`gvidanto demo`, below) merges, into a local origin it creates for
+itself.
 
 What this version does **not** do yet: it cannot record the owner's answer
-after loop protection or an unsettled dispute stopped a phase and continue,
+after loop protection or an unsettled dispute stopped a phase and continue
+(planned for P4, criterion P4-AC9 in [docs/PLAN.md](docs/PLAN.md)),
 it does not notice the usage limit by itself, and a merge through GitHub
 itself has not been run live yet (see
 [docs/CAPABILITIES.md](docs/CAPABILITIES.md)).

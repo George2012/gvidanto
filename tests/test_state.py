@@ -1254,6 +1254,26 @@ class OperationsAndLeaseTest(unittest.TestCase):
         self.assertNotIn("recheck", kept["counters"])
         self.assertEqual(kept["wait"], other["wait"])
 
+    def test_a_pause_of_an_earlier_version_keeps_the_result_it_waits_for(self):
+        """Review round 3 of P3, F5: P2's ``paused_from`` becomes ``held_from`` and ``held_at``."""
+        current = minimal()
+        current["revision"] = 8
+        current["pause_requested"] = True
+        old = copy.deepcopy(current)
+        old["schema"] = 2
+        del old["request"]["merge_method"]
+        del old["loop_limits"], old["issued"], old["limit"]
+        old["counters"]["paused_from"] = 7
+        before = copy.deepcopy(old)
+        new = state.validate_state(state.upgrade(old))
+        self.assertEqual(old, before)
+        self.assertEqual({key: new["counters"].get(key) for key in ("paused_from", "held_from", "held_at")},
+                         {"paused_from": None, "held_from": 7, "held_at": 8})
+        # Without ``paused_from`` nothing is held.
+        plain = copy.deepcopy(before)
+        del plain["counters"]["paused_from"]
+        self.assertNotIn("held_from", state.validate_state(state.upgrade(plain))["counters"])
+
     def test_a_state_of_the_third_schema_gets_the_default_loop_limits_and_empty_records(self):
         """P3 part B: schema 3 had no loop protection, disputes, issued action or usage limit."""
         current = minimal()

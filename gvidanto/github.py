@@ -70,6 +70,9 @@ class RepoFacts:
     allow_merge_commit: bool = False
     allow_squash_merge: bool = False
     allow_rebase_merge: bool = False
+    #: Whether GitHub reported the merge settings at all. It leaves them out for callers
+    #: who may not change the settings; then nothing is known about them (D-056).
+    merge_settings_readable: bool = True
 
     def allowed_merge_methods(self) -> tuple[str, ...]:
         """The methods of :data:`MERGE_METHODS` the repository allows, in that order."""
