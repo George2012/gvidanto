@@ -110,6 +110,18 @@ class ManifestTest(unittest.TestCase):
 
         self.assertTrue(package.wanted("LICENSE"))
 
+    def test_the_repository_is_a_marketplace_of_this_plugin_alone(self) -> None:
+        """P4-AC1, R-COMPAT-2: installation straight from the repository, without a catalogue (D-081)."""
+        market = json.loads((ROOT / ".claude-plugin" / "marketplace.json").read_text(encoding="utf-8"))
+        self.assertEqual(market["name"], "gvidanto")
+        self.assertTrue(market["owner"]["name"])
+        self.assertEqual(len(market["plugins"]), 1)
+        entry = market["plugins"][0]
+        self.assertEqual((entry["name"], entry["source"]), (self.manifest["name"], "./"))
+        self.assertEqual(entry["description"], self.manifest["description"])
+        # The version lives in plugin.json only, so the two can never disagree.
+        self.assertNotIn("version", entry)
+
     def test_manifest_is_alone_in_its_directory_apart_from_known_files(self) -> None:
         names = {p.name for p in (ROOT / ".claude-plugin").iterdir()}
         self.assertLessEqual(names, {"plugin.json", "marketplace.json"})

@@ -1,0 +1,16 @@
+{
+  "name": "gvidanto",
+  "owner": {
+    "name": "George2012"
+  },
+  "metadata": {
+    "description": "The Gvidanto plugin, installed straight from its own repository."
+  },
+  "plugins": [
+    {
+      "name": "gvidanto",
+      "source": "./",
+      "description": "Phased development run by one manager session: clarified requirements, an independent review of every pull request, and a guarded merge."
+    }
+  ]
+}
