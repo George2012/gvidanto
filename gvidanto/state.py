@@ -163,13 +163,11 @@ _LOOP_KEYS = {
     "unsuccessful", "since_analysis", "failures", "streaks", "methods", "analysis", "analyses", "owner_rounds",
 }
 #: The owner's answers to stops that need the owner (P4-AC9).
-_OWNER_ANSWER_KEYS = {"n", "phase", "stop", "choice", "quote", "observation", "revision", "at", "status", "applied_at"}
+#: An answer is recorded and applied in one save: it is never kept for later.
+_OWNER_ANSWER_KEYS = {"n", "phase", "stop", "choice", "quote", "observation", "revision", "at"}
 #: The stops an answer of the owner fits, and what the owner can answer.
 ANSWER_STOPS = ("loop", "dispute_unsettled")
 ANSWER_CHOICES = ("fix", "stop-phase")
-#: ``recorded``: not applied yet (the run was paused or limited); ``applied``; ``void``: the stop it
-#: answered was gone when it was to be applied.
-ANSWER_STATUSES = ("recorded", "applied", "void")
 #: What a phase keeps of its disputes: the open one, the settled results, and the
 #: findings an expert rejected that wait for an updated verdict.
 _DISPUTE_KEYS = {"pending", "results", "contested", "count"}
@@ -753,12 +751,6 @@ def _check_answer(problems: list[str], where: str, item: Any, number: int, phase
         problems.append(f"{where}.revision: expected a number from 0")
     if not is_time(item["at"]):
         problems.append(f"{where}.at: expected a time")
-    if item["status"] not in ANSWER_STATUSES:
-        problems.append(f"{where}.status: expected one of {', '.join(ANSWER_STATUSES)}")
-    if (item["status"] == "recorded") != (item["applied_at"] is None) or (
-        item["applied_at"] is not None and not is_time(item["applied_at"])
-    ):
-        problems.append(f"{where}.applied_at: expected a time once the answer is applied or void, else null")
 
 
 def _check_lease(problems: list[str], lease: Any) -> None:

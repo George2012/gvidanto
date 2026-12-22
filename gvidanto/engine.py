@@ -61,6 +61,8 @@ from gvidanto.errors import (
 from gvidanto.gitio import Git, is_branch_name
 from gvidanto.sim import SimGitHub
 from gvidanto.state import (
+    ANSWER_CHOICES,
+    ANSWER_STOPS,
     GRANT_DECISIONS,
     MERGE_METHODS,
     PERMISSION_KINDS,
@@ -99,6 +101,16 @@ MODULE_KINDS = ("push", "pull_request")
 
 SOURCE_PLAN_NAME = "source-plan.md"
 ORDER_RESULT_NAME = "order"
+ANSWER_RESULT_NAME = "answer"
+
+#: What each answer of the owner does (P4-AC9). No answer approves a change,
+#: allows a merge, drops a finding or changes a right.
+ANSWER_TEXT: Mapping[str, str] = {
+    "fix": "The Implementer gets one more fix round for the open findings or the failed checks, which stay open. "
+    "It may not dispute a finding in that round. If the round fails again, the run stops here again.",
+    "stop-phase": "The phase ends without a merge. The run stops; the pull request of the phase stays open and its "
+    "branch and work tree stay where they are. The module never closes the pull request.",
+}
 
 AGENT_PREFIX = "gvidanto:"
 AGENT_FALLBACK_PREFIX = "gvidanto-"
@@ -305,6 +317,13 @@ BLOCKS: Mapping[str, Block] = {
         "Do you want to fix the remaining failure yourself, or stop this phase?",
         wait_state="NEEDS_OWNER",
     ),
+    "phase_stopped": Block(
+        "the owner stopped the phase without a merge",
+        "Nothing was merged and the following phases do not start. The pull request of the phase stays open: the "
+        "module never closes it, and the branch and the work tree stay where they are. Merge or close the pull "
+        "request yourself on GitHub if you want, and archive this run to start a new one.",
+        "Do you want to archive this run and start a new one?",
+    ),
     "review_blocked": Block(
         "the Reviewer could not verify the change",
         "The review report names what could not be checked. Provide what is missing.",
@@ -483,7 +502,28 @@ def _phase_action(state: dict[str, Any]) -> Pending:
         return Pending("MERGE", current, f"the merge gate allows pull request #{record['pr']} at {_short(head)}")
     if stage == "POST_MERGE":
         return Pending("POST_MERGE", current, f"pull request #{record['pr']} is merged: the target branch is checked")
+    if stage == "STOPPED":
+        return Pending("ESCALATE", current, BLOCKS["phase_stopped"].reason)
     return Pending("ESCALATE", current, BLOCKS["not_supported"].reason)
+
+
+def answerable(state: dict[str, Any]) -> tuple[str, str] | None:
+    """The stop an answer of the owner can settle now, as (block code, phase), or ``None``.
+
+    Only a stop that needs one decision of the owner (loop protection, an
+    unsettled dispute) takes an answer, and only while the current phase is
+    where that stop left it.
+    """
+    wait = state["wait"]
+    current = state["execution"]["current"]
+    record = state["execution"]["phases"].get(current) if current is not None else None
+    if wait is None or wait["state"] != "NEEDS_OWNER" or record is None or record["pending_fix"] is None:
+        return None
+    for code in ANSWER_STOPS:
+        if wait["observation"].startswith(BLOCKS[code].reason):
+            stages = ("FIX",) if code == "loop" else ("FIX", "DISPUTE")
+            return (code, str(current)) if record["stage"] in stages else None
+    return None
 
 
 def next_action(state: dict[str, Any], *, ignore_pause: bool = False) -> Pending:
@@ -1479,6 +1519,97 @@ class Engine:
         events.insert(0, {"event": "execution_ordered", "quote": redact(payload["quote"].strip())})
         self.store.save(new, expected_revision=state["revision"], events=events)
         return self._step({})
+
+    def answer(self, choice: Any, revision: Any, payload: Any) -> Result:
+        """The owner's answer to a stop that needs one decision of the owner (P4-AC9).
+
+        ``fix`` gives the Implementer one more fix round for what is open;
+        ``stop-phase`` ends the phase without a merge and leaves its pull
+        request open. The owner's words are stored as data. The answer is
+        recorded and applied in one save; anything that does not fit (no
+        such stop, another stop, a stale revision, an unknown choice, a
+        paused run, another manager's lease) is refused before a byte
+        changes. No answer approves a change, allows a merge, drops a finding
+        or changes a right.
+        """
+        if not isinstance(choice, str) or choice not in ANSWER_CHOICES:
+            raise ValidationError(
+                "the answer is not one a stop takes; nothing was recorded",
+                problems=[f"choice: expected one of {', '.join(ANSWER_CHOICES)}"],
+            )
+        if isinstance(revision, bool) or not isinstance(revision, int) or revision < 0:
+            raise ValidationError("the revision is a whole number from 0")
+        if isinstance(payload, str):
+            payload, _ = agentio.parse_result(payload)
+        if not isinstance(payload, dict) or set(payload) != {"quote"} or not _is_text(payload["quote"]):
+            raise ValidationError(
+                "the answer is not valid; nothing was recorded",
+                problems=["answer: expected exactly quote, with the owner's own words"],
+            )
+        state = self.store.load(self._active())
+        now = self.clock()
+        self._lease_free(state, now)  # refused while another manager holds the run
+        if state["pause_requested"] or state["limit"] is not None:
+            why = "paused" if state["pause_requested"] else "stopped at the Claude usage limit"
+            raise StateError(f"the run is {why}; resume it first, then answer; nothing was recorded")
+        if revision != state["revision"]:
+            raise StaleRevision(
+                f"the answer was given for revision {revision}, but the run is at revision {state['revision']}; "
+                "show the stop again and answer that one",
+                detail={"expected": revision, "stored": state["revision"]},
+            )
+        found = answerable(state)
+        if found is None:
+            raise StateError(
+                "the run is not stopped where an answer of the owner decides (loop protection or an unsettled "
+                "dispute); nothing was recorded"
+            )
+        code, phase_id = found
+        new = copy.deepcopy(state)
+        number = len(new["answers"]) + 1
+        entry = {
+            "n": number,
+            "phase": phase_id,
+            "stop": code,
+            "choice": choice,
+            "quote": redact(payload["quote"].strip()),
+            "observation": state["wait"]["observation"],
+            "revision": revision,
+            "at": now,
+        }
+        new["answers"].append(entry)
+        events: list[dict[str, Any]] = [
+            {"event": "owner_answered", "n": number, "phase": phase_id, "stop": code, "choice": choice,
+             "quote": entry["quote"]}
+        ]
+        events += self._take_lease(new, now)
+        record = new["execution"]["phases"][phase_id]
+        if choice == "fix":
+            if record["stage"] == "DISPUTE":
+                # The open dispute ends undecided: the findings stand as the Reviewer wrote them.
+                record["disputes"]["pending"] = None
+                record["stage"] = "FIX"
+            fix = record["pending_fix"]
+            if fix.get("source") == "review":
+                contested = {item["finding"] for item in record["disputes"]["contested"]}
+                fix["findings"] = [item["id"] for item in record["open_findings"] if item["id"] not in contested]
+            fix["owner"] = number
+            record["loop"]["owner_rounds"] += 1
+            new["wait"] = None
+            new["counters"].pop("recheck", None)
+            events.append({"event": "fix_round_granted", "phase": phase_id, "answer": number,
+                           "owner_rounds": record["loop"]["owner_rounds"]})
+        else:
+            record["stage"] = "STOPPED"
+            record["pending_fix"] = None
+            record["disputes"]["pending"] = None
+            left = (f"pull request #{record['pr']} stays open" if record["pr"] is not None
+                    else "no pull request was opened")
+            events.append(_block(new, "phase_stopped", now=now, detail=f"{phase_id}: {left}"))
+        settle(new, now)
+        events += self._hold_for_agent(new, now)
+        self.store.save(new, expected_revision=state["revision"], events=events)
+        return self._step({"answered": number})
 
     def archive(self, payload: Any = None) -> str:
         """Close the active run, so that a new one can be started; returns its id.
@@ -2862,6 +2993,12 @@ class Engine:
         by another round: it goes to the owner (D-066).
         """
         record = state["execution"]["phases"][phase_id]
+        owner = (record["pending_fix"] or {}).get("owner")
+        if owner is not None:
+            # The owner answered that the findings are fixed: a dispute is not another way around that.
+            named = ", ".join(answer["id"] for answer in disputed)
+            detail = f"{phase_id}: disputed again after the owner's answer {owner} to fix them: {named}"
+            return [_block(state, "dispute_unsettled", now=now, detail=detail)]
         disputes = record["disputes"]
         findings = {item["id"]: item for item in record["open_findings"]}
         items = []
@@ -3100,7 +3237,7 @@ class Engine:
         """Recorded branch and work tree of the current phase that are gone."""
         current = state["execution"]["current"]
         record = state["execution"]["phases"].get(current) if current is not None else None
-        if record is None or record["branch"] is None or record["stage"] in ("READY", "DONE"):
+        if record is None or record["branch"] is None or record["stage"] in ("READY", "DONE", "STOPPED"):
             return []
         missing: list[str] = []
         git = Git(str(self.project), runner=self.runner)
@@ -3340,6 +3477,18 @@ class Engine:
             inputs["recommendation"] = wait.get("next_step") or block.recommendation
             inputs["question"] = block.question
             inputs["resume_rechecks"] = bool(counters.get("recheck"))
+            if answerable(state) is not None:
+                result = run / "results" / f"{ANSWER_RESULT_NAME}-{len(state['answers']) + 1}.json"
+                relative = self._relative(result)
+                inputs["result_file"] = str(result)
+                inputs["answer_format"] = {"quote": "the owner's own words that give the answer"}
+                inputs["answer_choices"] = dict(ANSWER_TEXT)
+                inputs["answer_args"] = {
+                    choice: self._safe(
+                        ["answer", choice, "--revision", str(revision), "--result-file", relative, "--json"]
+                    )
+                    for choice in ANSWER_CHOICES
+                }
         elif name == "NONE" and state["prep"] == "ORDER" and not state["pause_requested"]:
             result = run / "results" / f"{ORDER_RESULT_NAME}.json"
             inputs["result_file"] = str(result)
@@ -3444,12 +3593,14 @@ class Engine:
 
 
 __all__ = [
+    "ANSWER_TEXT",
     "BLOCKS",
     "Block",
     "Engine",
     "Pending",
     "Result",
     "action_key",
+    "answerable",
     "block_for",
     "is_stop",
     "next_action",

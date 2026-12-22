@@ -1389,11 +1389,10 @@ class OperationsAndLeaseTest(unittest.TestCase):
         value["plan"] = two_phase_plan()
         value["execution"] = {"current": "P1", "phases": {"P1": phase_record("FIX"), "P2": phase_record()}}
         good = {"n": 1, "phase": "P1", "stop": "loop", "choice": "fix", "quote": "One more round, please.",
-                "observation": "o", "revision": 7, "at": NOW, "status": "recorded", "applied_at": None}
+                "observation": "o", "revision": 7, "at": NOW}
         value["answers"] = [good]
         state.validate_state(value)
-        value["answers"] = [{**good, "status": "applied", "applied_at": NOW},
-                            {**good, "n": 2, "choice": "stop-phase", "stop": "dispute_unsettled"}]
+        value["answers"] = [good, {**good, "n": 2, "choice": "stop-phase", "stop": "dispute_unsettled"}]
         state.validate_state(value)
         broken = {
             "n": ({**good, "n": 2}, "answers[0].n"),
@@ -1403,9 +1402,6 @@ class OperationsAndLeaseTest(unittest.TestCase):
             "quote": ({**good, "quote": "  "}, "answers[0].quote"),
             "revision": ({**good, "revision": True}, "answers[0].revision"),
             "at": ({**good, "at": "today"}, "answers[0].at"),
-            "status": ({**good, "status": "done"}, "answers[0].status"),
-            "applied": ({**good, "status": "applied"}, "answers[0].applied_at"),
-            "recorded": ({**good, "applied_at": NOW}, "answers[0].applied_at"),
             "extra": ({**good, "grant": "merge"}, "answers[0]"),
             "kind": ("fix", "answers[0]"),
         }

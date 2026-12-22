@@ -206,6 +206,25 @@ class LoopTest(unittest.TestCase):
         self.assertEqual(loops.outcome(loop, LIMITS), loops.OUTCOME_STOP)
         self.assertEqual(loops.outcome(loop, dict(LIMITS, after_analysis=2)), loops.OUTCOME_FIX)
 
+    def test_a_round_the_owner_granted_adds_one_and_the_stop_comes_back(self):
+        """P4-AC9: the owner's answer "fix" moves the limit by one round, not the counters."""
+        loop = fresh()
+        loop["analyses"].append({"analysis": 1})
+        self.failure(loop, SHA_A, fix=False)
+        self.failure(loop, SHA_B)
+        self.assertEqual(loops.outcome(loop, LIMITS), loops.OUTCOME_STOP)
+        loop["owner_rounds"] = 1
+        self.assertEqual(loops.outcome(loop, LIMITS), loops.OUTCOME_FIX)
+        self.failure(loop, SHA_C)
+        self.assertEqual(loops.outcome(loop, LIMITS), loops.OUTCOME_STOP)
+        self.assertEqual((loop["unsuccessful"], loop["since_analysis"]), (2, 2))
+        before = fresh()
+        for sha in (SHA_A, SHA_B, SHA_C):
+            self.failure(before, sha)
+        self.assertEqual(loops.outcome(before, LIMITS), loops.OUTCOME_ANALYZE)
+        before["owner_rounds"] = 1
+        self.assertEqual(loops.outcome(before, LIMITS), loops.OUTCOME_FIX)
+
     def test_more_failures_never_lead_away_from_a_stop(self):
         """Review of P3, F7: whatever the limits and the failures, the loop ends with the owner, never a pass.
 

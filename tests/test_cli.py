@@ -529,6 +529,7 @@ class RunCommandTest(unittest.TestCase):
         self.refused("NO_ACTIVE_RUN", "pause")
         self.refused("NO_ACTIVE_RUN", "resume")
         self.refused("NO_ACTIVE_RUN", "submit", "--action", "SURVEY", "--revision", "0", "--empty")
+        self.refused("NO_ACTIVE_RUN", "answer", "fix", "--revision", "0", "--note", "fix it")
         self.assertEqual(files_of(self.project), before)
 
     def test_a_refused_submission_changes_no_byte_of_the_run(self) -> None:
@@ -556,6 +557,10 @@ class RunCommandTest(unittest.TestCase):
         self.refused("INVALID", "order", "--execute", "--result-file", result)
         order = self.write("order.json", {"quote": "carry it out"})
         self.refused("STATE", "order", "--execute", "--result-file", order)
+        # P4-AC9: an answer of the owner fits only a stop that asks for it.
+        self.refused("STATE", "answer", "fix", "--revision", str(revision), "--note", "fix it")
+        self.refused("STATE", "answer", "stop-phase", "--revision", str(revision), "--result-file", order)
+        self.refused("INVALID", "answer", "fix", "--revision", str(revision), "--result-file", result)
         self.assertEqual(files_of(self.project / ".gvidanto" / "projects"), before)
 
         # The run is still where it was, and the right result is accepted.
@@ -584,6 +589,10 @@ class RunCommandTest(unittest.TestCase):
             ["order", *repo, "--execute"],
             ["pause", *repo, "--force"],
             ["resume", *repo, "extra"],
+            ["answer", *repo, "approve", "--revision", "0", "--note", "merge it"],
+            ["answer", *repo, "fix", "--revision", "0"],
+            ["answer", *repo, "fix", "--revision", "0", "--note", "x", "--result-file", "a.json"],
+            ["answer", *repo, "--revision", "0", "--note", "x"],
         ]
         before = files_of(self.project)
         for arguments in cases:
@@ -685,11 +694,11 @@ class RunCommandTest(unittest.TestCase):
     def test_the_parser_lists_the_commands_of_a_run(self) -> None:
         text = cli.build_parser().format_help()
         for name in ("start", "step", "submit", "status", "pause", "limit", "resume", "order", "doctor", "actions",
-                     "version", "demo", "archive"):
+                     "version", "demo", "archive", "answer"):
             self.assertIn(name, text)
         self.assertEqual(sorted(cli._COMMANDS), sorted(
-            ["actions", "archive", "demo", "doctor", "limit", "observe", "order", "pause", "resume", "start", "status",
-             "step", "submit", "version"]
+            ["actions", "answer", "archive", "demo", "doctor", "limit", "observe", "order", "pause", "resume", "start",
+             "status", "step", "submit", "version"]
         ))
 
     def test_the_launcher_answers_in_utf8_from_another_directory(self) -> None:

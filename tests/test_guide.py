@@ -235,6 +235,37 @@ class OwnerActionTest(unittest.TestCase):
         self.assertEqual(command_lines(lines), [])
 
 
+    def test_an_escalation_the_owner_can_answer_names_each_command_only_for_a_real_message(self) -> None:
+        """P4-AC9: the commands of the answers are the module's; the Manager never chooses."""
+        result = ".gvidanto/run/demo-1/results/answer-1.json"
+        inputs = {
+            "evidence": [], "recommendation": "r", "question": "q", "resume_rechecks": False,
+            "result_file": "/work/example reports/" + result,
+            "answer_choices": {"fix": "one more round", "stop-phase": "the phase ends"},
+            "answer_args": {
+                "fix": ["answer", "fix", "--revision", "3", "--result-file", result, "--json"],
+                "stop-phase": ["answer", "stop-phase", "--revision", "3", "--result-file", result, "--json"],
+            },
+        }
+        lines = guide.for_action(make("ESCALATE", inputs, phase_id="P1"), session="session-1")
+        text = "\n".join(lines)
+        self.assertIn("Wait for a real message of the user.", text)
+        self.assertIn("you never choose for the user", text)
+        self.assertIn("An answer approves no change, allows no merge, drops no finding and grants no right.", text)
+        self.assertNotIn("Nothing can be submitted", text)
+        found = command_lines(lines)
+        self.assertEqual(len(found), 2)
+        self.assertTrue(found[0].startswith("Only when the user chose fix in a real message"))
+        self.assertTrue(found[0].endswith(
+            f'gvidanto.py" answer --repo "${{CLAUDE_PROJECT_DIR}}" --session session-1 fix --revision 3 '
+            f"--result-file {result} --json"))
+        # A command that cannot be trusted is not shown: the Manager builds none itself.
+        inputs["answer_args"] = {"fix": ["answer", "fix; rm -rf .", "--json"]}
+        lines = guide.for_action(make("ESCALATE", inputs, phase_id="P1"))
+        self.assertEqual(command_lines(lines), [])
+        self.assertIn("Nothing can be submitted for this stop in this version.", lines)
+
+
 class ManagerAndModuleActionTest(unittest.TestCase):
     def test_showing_the_plan_is_not_a_question(self) -> None:
         inputs = {

@@ -4,9 +4,10 @@ Exit codes: ``0`` success, ``1`` a blocking problem was found, ``2`` wrong
 usage, ``3`` unexpected internal error.
 
 The commands of a run (``start``, ``step``, ``submit``, ``status``,
-``pause``, ``limit``, ``resume``, ``order``, ``archive``) print one JSON object with ``--json``:
+``pause``, ``limit``, ``resume``, ``answer``, ``order``, ``archive``) print one JSON object with ``--json``:
 the next action, or ``{"ok": false, "error": {...}}`` when the module
-refused. What the user wrote reaches them in files, never as an argument.
+refused. What the user wrote reaches them in files, never as an argument;
+only ``start --text`` and ``answer --note`` take words, for use by hand.
 """
 
 from __future__ import annotations
@@ -176,6 +177,22 @@ def build_parser() -> argparse.ArgumentParser:
         help='optional JSON file inside the project that names the language the user writes in now: '
         '{"language": "..."}',
     )
+
+    cmd = _run_parser(
+        commands,
+        "answer",
+        "record the owner's answer to a stop that needs the owner",
+        "For a run stopped by loop protection or by a dispute that could not be settled. fix gives the "
+        "Implementer one more fix round for what is open; stop-phase ends the phase without a merge and leaves "
+        "its pull request open. No answer approves a change, allows a merge, drops a finding or grants a right.",
+    )
+    cmd.add_argument("choice", choices=("fix", "stop-phase"), help="what the owner decided")
+    cmd.add_argument("--revision", metavar="N", required=True, type=_revision, help="the revision of the stop")
+    words = cmd.add_mutually_exclusive_group(required=True)
+    words.add_argument(
+        "--result-file", metavar="FILE", help='a JSON file inside the project: {"quote": "the owner\'s words"}'
+    )
+    words.add_argument("--note", metavar="TEXT", help="the owner's words (for use by hand)")
 
     cmd = _run_parser(
         commands,
@@ -390,6 +407,13 @@ def _run_resume(args: argparse.Namespace, project: Path) -> Any:
     return _engine(project, args).resume(payload)
 
 
+def _run_answer(args: argparse.Namespace, project: Path) -> Any:
+    payload: Any = (
+        {"quote": args.note} if args.note is not None else _read_input(project, args.result_file, "answer file")
+    )
+    return _engine(project, args).answer(args.choice, args.revision, payload)
+
+
 def _run_order(args: argparse.Namespace, project: Path) -> Any:
     return _engine(project, args).order_execute(_read_input(project, args.result_file, "order file"))
 
@@ -479,6 +503,7 @@ _COMMANDS: dict[str, Callable[[argparse.Namespace], int]] = {
     "pause": _cmd_run(_run_pause),
     "limit": _cmd_run(_run_limit),
     "resume": _cmd_run(_run_resume),
+    "answer": _cmd_run(_run_answer),
     "order": _cmd_run(_run_order),
     "archive": _cmd_run(_run_archive),
     "demo": _cmd_demo,

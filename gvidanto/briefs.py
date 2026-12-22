@@ -497,6 +497,15 @@ def implement(state: dict[str, Any], phase_id: str, paths: Mapping[str, Any]) ->
             if failure.get("excerpt"):
                 lines += ["", fenced(redact(str(failure["excerpt"]))), ""]
         lines.append("")
+    if fixing and fix.get("owner"):
+        lines += [
+            "## The owner's decision",
+            "",
+            "The run stopped and the owner decided that you get one more fix round: fix what is listed above "
+            "as it is described. Do not dispute a finding in this round: a dispute goes back to the owner. If "
+            "this round fails as well, the run stops again and the owner decides.",
+            "",
+        ]
     if fixing:
         lines += _loop_part(state, record)
     lines += [
@@ -581,11 +590,12 @@ def _loop_part(state: dict[str, Any], record: dict[str, Any]) -> list[str]:
             "",
         ]
     if loop["unsuccessful"]:
+        granted = loop.get("owner_rounds", 0)
         if loop["analyses"]:
-            left = max(limits["after_analysis"] - loop["since_analysis"], 0)
+            left = max(limits["after_analysis"] + granted - loop["since_analysis"], 0)
             after = "the run stops and the owner decides"
         else:
-            left = max(limits["fix_rounds"] - loop["unsuccessful"], 0)
+            left = max(limits["fix_rounds"] + granted - loop["unsuccessful"], 0)
             after = "an independent expert analyses the failures"
         lines += [
             f"Unsuccessful fix rounds in this phase so far: {loop['unsuccessful']}. If {left} more fail, {after}.",

@@ -13,6 +13,10 @@ limits of the run (``state["loop_limits"]``) decide what follows:
 * ``after_analysis``: the fix rounds allowed after that analysis. When they
   are used up the run goes to the owner.
 
+When the owner answers a stop with "fix" (P4-AC9), ``owner_rounds`` counts
+the round granted: it is added to the limit that applies, so that the same
+stop comes back when that round fails as well.
+
 A fix round is unsuccessful when the commit it made fails again (checks or
 review), when an expert upholds a finding the Implementer disputed, or when
 an expert rejected a finding and the updated review of the same commit
@@ -149,10 +153,15 @@ def record_failure(
 
 
 def outcome(loop: dict[str, Any], limits: Mapping[str, int]) -> str:
-    """What follows a failure: another fix, an independent analysis, or the owner."""
+    """What follows a failure: another fix, an independent analysis, or the owner.
+
+    A fix round the owner granted (``owner_rounds``) adds one to the limit
+    that applies; it never ends a stop by itself.
+    """
+    granted = int(loop.get("owner_rounds", 0))
     if loop["analyses"]:
-        return OUTCOME_STOP if loop["since_analysis"] >= limits["after_analysis"] else OUTCOME_FIX
-    if loop["unsuccessful"] >= limits["fix_rounds"]:
+        return OUTCOME_STOP if loop["since_analysis"] >= limits["after_analysis"] + granted else OUTCOME_FIX
+    if loop["unsuccessful"] >= limits["fix_rounds"] + granted:
         return OUTCOME_ANALYZE
     return OUTCOME_FIX
 

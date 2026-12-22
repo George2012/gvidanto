@@ -576,6 +576,40 @@ class NextActionTest(unittest.TestCase):
             self.assertEqual(BLOCKS[code].wait_state, "NEEDS_OWNER")
         self.assertNotIn("dispute", BLOCKS)
 
+    def test_only_a_stop_that_needs_one_decision_of_the_owner_takes_an_answer(self) -> None:
+        """P4-AC9: ``answerable`` names the stop and its phase, or nothing; a stopped phase stays stopped."""
+        answerable = engine_module.answerable
+        state = planned_state("FIX")
+        record = state["execution"]["phases"]["P1"]
+        record["pending_fix"] = {"source": "verify", "sha": "a" * 40, "failures": []}
+        self.assertIsNone(answerable(state))  # no stop at all
+        engine_module._block(state, "loop", now=NOW, detail="P1: 4 unsuccessful fix rounds")
+        self.assertEqual(answerable(state), ("loop", "P1"))
+        record["stage"] = "DISPUTE"
+        self.assertIsNone(answerable(state))  # loop protection stops a phase in FIX only
+        engine_module._block(state, "dispute_unsettled", now=NOW, detail="P1: two experts could not decide R1")
+        self.assertEqual(answerable(state), ("dispute_unsettled", "P1"))
+        record["pending_fix"] = None
+        self.assertIsNone(answerable(state))  # nothing to fix: the state was changed outside the module
+        record.update(stage="FIX", pending_fix={"source": "review", "round": 1, "findings": ["R1"]})
+        for code in ("gate_refused", "review_blocked", "merge_unknown", "missing_work", "phase_stopped"):
+            engine_module._block(state, code, now=NOW, detail="P1")
+            self.assertIsNone(answerable(state), code)
+        asking = blank_state()
+        asking["survey"] = {"understanding": "x"}
+        asking["prep"] = "ASK"
+        asking["questions"] = [stored_question("Q1")]
+        settle(asking, NOW)
+        self.assertEqual(asking["wait"]["state"], "NEEDS_OWNER")
+        self.assertIsNone(answerable(asking))  # a product question is answered as a question
+        stopped = planned_state("STOPPED")
+        self.assertEqual(self.name(stopped), ("ESCALATE", "P1"))
+        self.assertEqual(next_action(stopped).reason, BLOCKS["phase_stopped"].reason)
+        settle(stopped, NOW)
+        self.assertEqual(stopped["wait"]["state"], "BLOCKED")
+        self.assertTrue(engine_module.is_stop(stopped["wait"]))
+        self.assertEqual(stopped["prep"], "EXEC")  # a stopped phase is not done: the run does not finish
+
     def test_a_recorded_limit_issues_nothing_and_a_wait_nothing_watches_says_so(self) -> None:
         state = planned_state("IMPLEMENT")
         state["limit"] = {"at": NOW, "until": None, "revision": 3}
@@ -4546,6 +4580,147 @@ class DisputeTest(Scenario):
         self.assertEqual((stopped.action["action"], stopped.state["wait"]), ("ESCALATE", "NEEDS_OWNER"))
         self.assertIn("two experts could not decide R1", stopped.action["reason"])
         self.assertEqual([item["id"] for item in self.record()["open_findings"]], ["R1"])
+
+
+class OwnerAnswerTest(Scenario):
+    """P4-AC9: the owner answers a stop that needs one decision; nothing else changes through it."""
+
+    def record(self) -> dict[str, Any]:
+        return self.state()["execution"]["phases"]["P1"]
+
+    def to_loop_stop(self) -> Any:
+        """Loop protection stops the phase: one failed fix, an analysis, no round after it."""
+        result = self.submit(self.start(loop={"fix_rounds": 1, "after_analysis": 0}), survey_payload())
+        result = self.submit(self.submit(self.answer(result), plan_payload()), {})
+        result = self.implement(result, {"app.py": APP + BYE, "tests/test_broken.py": BROKEN_TEST})
+        self.assertEqual(result.action["action"], "IMPLEMENT")
+        self.assert_refused(StateError, lambda: self.engine().answer("fix", result.action["expected_revision"],
+                                                                     {"quote": "fix it"}), "nothing was recorded")
+        result = self.implement(result, {"README.md": "# Fix 1\n"})
+        self.assertEqual(result.action["action"], "ANALYZE")
+        result = self.submit(result, analysis(result.action["inputs"]))
+        self.assertEqual((result.action["action"], result.state["wait"]), ("ESCALATE", "NEEDS_OWNER"))
+        self.assertTrue(result.action["reason"].startswith(BLOCKS["loop"].reason))
+        return result
+
+    def answer_with(self, result: Any, choice: str, quote: str, **options: Any) -> Any:
+        """The Manager's part after a real message of the owner: the file, then the command the guide names."""
+        inputs = result.action["inputs"]
+        write(Path(inputs["result_file"]), json.dumps({"quote": quote}))
+        args = inputs["answer_args"][choice]
+        self.assertEqual(args[:2], ["answer", choice])
+        text = (self.project / args[args.index("--result-file") + 1]).read_text(encoding="utf-8")
+        revision = int(args[args.index("--revision") + 1])
+        return self.note(self.engine(**options).answer(choice, revision, text))
+
+    def test_fix_grants_one_round_the_same_stop_returns_and_stop_phase_ends_the_phase(self) -> None:
+        result = self.to_loop_stop()
+        inputs = result.action["inputs"]
+        self.assertEqual(set(inputs["answer_args"]), {"fix", "stop-phase"})
+        self.assertEqual(inputs["answer_choices"], engine_module.ANSWER_TEXT)
+        revision = result.action["expected_revision"]
+        steps = "\n".join(result.guide)
+        self.assertIn("Wait for a real message of the user", steps)
+        self.assertIn(f"fix --revision {revision} --result-file .gvidanto/run/demo-1/results/answer-1.json --json",
+                      steps)
+        self.assertNotIn("Nothing can be submitted", steps)
+
+        # What does not fit is refused, and nothing changes.
+        engine = self.engine
+        self.assert_refused(ValidationError, lambda: engine().answer("approve", revision, {"quote": "merge it"}),
+                            "choice: expected one of fix, stop-phase")
+        self.assert_refused(ValidationError, lambda: engine().answer("fix", revision, {"quote": " "}))
+        self.assert_refused(ValidationError, lambda: engine().answer("fix", revision, {"quote": "x", "grant": "merge"}))
+        self.assert_refused(ValidationError, lambda: engine().answer("fix", True, {"quote": "x"}))
+        self.assert_refused(StaleRevision, lambda: engine().answer("fix", revision - 1, {"quote": "x"}))
+        self.assert_refused(LeaseHeld, lambda: engine(session="another-session").answer("fix", revision,
+                                                                                        {"quote": "x"}))
+        self.engine().pause()
+        paused = self.state()["revision"]
+        self.assert_refused(StateError, lambda: engine().answer("fix", paused, {"quote": "x"}), "resume it first")
+        resumed = self.note(self.engine().resume())
+        self.assertEqual((resumed.action["action"], resumed.state["wait"]), ("ESCALATE", "NEEDS_OWNER"))
+        self.assertEqual(self.state()["answers"], [])
+
+        # fix: one more round; the findings stay what they were and nothing is approved.
+        result = self.answer_with(resumed, "fix", "Give it one more try, then stop.")
+        self.assertEqual((result.action["action"], result.action["inputs"]["kind"]), ("IMPLEMENT", "fix"))
+        record = self.record()
+        self.assertEqual((record["stage"], record["loop"]["owner_rounds"], record["pending_fix"]["owner"]),
+                         ("FIX", 1, 1))
+        answer = self.state()["answers"][0]
+        self.assertEqual((answer["n"], answer["choice"], answer["stop"], answer["quote"]),
+                         (1, "fix", "loop", "Give it one more try, then stop."))
+        self.assertEqual(self.events("owner_answered")[0]["quote"], "Give it one more try, then stop.")
+        text = brief(result)
+        self.assertIn("## The owner's decision", text)
+        self.assertIn("If 1 more fail, the run stops and the owner decides.", text)
+        self.assertNotIn("Give it one more try", text)  # the owner's words are kept, not passed to an agent
+
+        result = self.implement(result, {"README.md": "# Fix 2\n"})
+        self.assertEqual((result.action["action"], result.state["wait"]), ("ESCALATE", "NEEDS_OWNER"))
+        self.assertTrue(result.action["reason"].startswith(BLOCKS["loop"].reason))
+        self.assertEqual(Path(result.action["inputs"]["result_file"]).name, "answer-2.json")
+
+        # stop-phase: the phase ends without a merge and the run stops honestly.
+        result = self.answer_with(result, "stop-phase", "Stop this phase.")
+        self.assertEqual((result.action["action"], result.state["wait"]), ("ESCALATE", "BLOCKED"))
+        self.assertEqual(result.action["reason"], f"{BLOCKS['phase_stopped'].reason}: P1: no pull request was opened")
+        self.assertNotIn("answer_args", result.action["inputs"])
+        self.assertIn("Nothing can be submitted for this stop", "\n".join(result.guide))
+        state = self.state()
+        self.assertEqual((state["execution"]["phases"]["P1"]["stage"], state["prep"]), ("STOPPED", "EXEC"))
+        self.assertEqual([item["choice"] for item in state["answers"]], ["fix", "stop-phase"])
+        self.assertIn("gvidanto/demo-1/p1", self.branches())
+        for call in (self.engine().step, self.engine().resume):
+            again = self.note(call())
+            self.assertEqual((again.action["action"], again.state["wait"]), ("ESCALATE", "BLOCKED"))
+        stopped = self.state()["revision"]
+        self.assert_refused(StateError, lambda: engine().answer("fix", stopped, {"quote": "go on"}))
+        self.assertNotIn("MERGE_CHECK", self.seen)
+        self.assertEqual(self.pulls(), [])
+
+    def test_an_answer_whose_save_dies_changes_nothing_and_the_next_one_is_taken_once(self) -> None:
+        result = self.to_loop_stop()
+        revision = result.action["expected_revision"]
+        before = self.projects()
+        with self.assertRaises(Interrupted):
+            self.engine(store=FlakyStore(self.root, self.clock, fail_on=1)).answer("fix", revision, {"quote": "fix"})
+        self.assertEqual(self.projects(), before)
+        # Given again, the answer is saved; that session ends there, and the next one goes on from it.
+        self.engine().answer("fix", revision, {"quote": "fix"})
+        self.assertEqual(len(self.state()["answers"]), 1)
+        self.assertEqual(self.note(self.engine().resume()).action["action"], "IMPLEMENT")
+        self.assert_refused(StaleRevision, lambda: self.engine().answer("fix", revision, {"quote": "fix"}))
+        self.assertEqual((len(self.state()["answers"]), self.record()["loop"]["owner_rounds"]), (1, 1))
+
+    def test_an_unsettled_dispute_fix_returns_on_a_new_dispute_and_stop_phase_leaves_the_pull_request(self) -> None:
+        result = self.to_review()
+        result = self.submit(result, report(result.action["inputs"], "CHANGES_REQUESTED", findings=[FINDING]))
+        write(Path(result.action["inputs"]["worktree"]) / "tests" / "test_bye.py", BYE_TEST)
+        result = self.submit(result, disputed())
+        result = self.submit(result, expert_report(result.action["inputs"], "inconclusive"))
+        stopped = self.submit(result, expert_report(result.action["inputs"], "inconclusive"))
+        self.assertEqual(self.record()["stage"], "DISPUTE")
+        self.assertTrue(stopped.action["reason"].startswith(BLOCKS["dispute_unsettled"].reason))
+
+        result = self.answer_with(stopped, "fix", "Fix R1 as the Reviewer says.")
+        self.assertEqual((result.action["action"], result.action["inputs"]["kind"]), ("IMPLEMENT", "fix"))
+        self.assertEqual([item["id"] for item in result.action["inputs"]["findings"]], ["R1"])
+        record = self.record()
+        self.assertEqual((record["stage"], record["disputes"]["pending"]), ("FIX", None))
+        self.assertIn("Do not dispute a finding in this round", brief(result))
+        # Disputing again is not a way around the answer: the same stop comes back, and no expert is asked.
+        again = self.submit(result, disputed("still covered"))
+        self.assertEqual((again.action["action"], again.state["wait"]), ("ESCALATE", "NEEDS_OWNER"))
+        self.assertIn("after the owner's answer 1 to fix them: R1", again.action["reason"])
+        self.assertEqual(self.seen.count("DISPUTE"), 2)
+
+        result = self.answer_with(again, "stop-phase", "Leave it.")
+        self.assertEqual(result.action["reason"], f"{BLOCKS['phase_stopped'].reason}: P1: pull request #1 stays open")
+        self.assertEqual([(pull["state"], pull["merged"]) for pull in self.pulls()], [("open", False)])
+        self.assertEqual(self.record()["stage"], "STOPPED")
+        self.assertEqual([item["id"] for item in self.record()["open_findings"]], ["R1"])  # nothing is dropped
 
 
 #: What an expert might write to steer the next agent or the Manager (review round 2 of P3, F4).
