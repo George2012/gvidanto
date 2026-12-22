@@ -1254,6 +1254,43 @@ class OperationsAndLeaseTest(unittest.TestCase):
         self.assertNotIn("recheck", kept["counters"])
         self.assertEqual(kept["wait"], other["wait"])
 
+    def test_a_run_stopped_at_the_merge_by_p2_says_that_resume_merges_now(self):
+        """Review round 4 of P3, F5: P2's "merging is not part of this version" stop is rewritten on upgrade."""
+        current = minimal()
+        current["prep"] = "EXEC"
+        current["plan"] = two_phase_plan()
+        current["execution"] = {"current": "P1", "phases": {"P1": phase_record("MERGE_CHECK"), "P2": phase_record()}}
+        detail = ": pull request #1 at 0123456 on 89abcde"
+        current["wait"] = {"state": "BLOCKED", "since": "2030-01-01T00:00:00Z",
+                           "observation": "the merge gate allows the merge, but merging is not part of this "
+                                          "version" + detail,
+                           "next_step": "The phase is implemented, verified and reviewed, and the merge gate found no "
+                                        "reason against a merge. This version never merges: decide yourself what "
+                                        "happens to the phase branch.", "wake": "manual"}
+        current["counters"]["recheck"] = 1
+        old = copy.deepcopy(current)
+        old["schema"] = 2
+        del old["request"]["merge_method"]
+        del old["loop_limits"], old["issued"], old["limit"]
+        for item in old["execution"]["phases"].values():
+            del item["merge"], item["post_merge"], item["loop"], item["disputes"]
+        before = copy.deepcopy(old)
+        new = state.validate_state(state.upgrade(old))
+        self.assertEqual(old, before)
+        for text in (new["wait"]["observation"], new["wait"]["next_step"]):
+            self.assertNotIn("not part of this version", text)
+            self.assertNotIn("never merges", text)
+        self.assertEqual(new["counters"]["recheck"], 1)
+        self.assertEqual((new["wait"]["state"], new["wait"]["observation"]),
+                         ("BLOCKED", state.EARLIER_MERGE_SEEN + detail))
+        self.assertEqual(new["wait"]["next_step"], state.EARLIER_MERGE_NEXT)
+        self.assertTrue(new["wait"]["next_step"].startswith("An earlier version stopped here because it did not "
+                                                            "merge. This version merges: resume asks the merge gate"))
+        # Any other stop of P2 is kept as it was.
+        other = copy.deepcopy(before)
+        other["wait"]["observation"] = "the merge gate refuses the merge: ci_failure: tests"
+        self.assertEqual(state.upgrade(other)["wait"], other["wait"])
+
     def test_a_pause_of_an_earlier_version_keeps_the_result_it_waits_for(self):
         """Review round 3 of P3, F5: P2's ``paused_from`` becomes ``held_from`` and ``held_at``."""
         current = minimal()

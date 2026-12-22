@@ -194,7 +194,9 @@ BLOCKS: Mapping[str, Block] = {
         "reported, the module tries only a method the owner named when the run started (--merge-method) or the "
         "plan names for the phase, and GitHub's answer decides. Merge the pull request yourself at the "
         "reviewed head, then resume: the run takes over a merge at the reviewed head and checks "
-        "the target. When the settings allow no method at all, allowing one and resuming works as well.",
+        "the target. When the settings allow no method at all, allowing one and resuming works as well. When the "
+        "target branch requires a linear history, merge (a merge commit) is never used: squash or rebase is, when "
+        "the repository allows one, or the one the owner or the plan names.",
         "Do you want to merge the pull request yourself at the reviewed head?",
     ),
     "merge_refused": Block(
@@ -1000,6 +1002,9 @@ class Engine:
         #: (run, phase, head, revision of that save). A merge is sent only on
         #: it, and only while the stored run is still at that revision (D-057).
         self._decided: tuple[str, str, str, int] | None = None
+        #: Whether the target branch of that decision requires a linear history,
+        #: as the gate read it in the same step (review round 4 of P3, F3).
+        self._linear = False
 
     #: The pure rule of the engine, also reachable from an instance.
     next_action = staticmethod(next_action)
@@ -2255,7 +2260,8 @@ class Engine:
             read.append(found)
             return found
 
-        decision, _ = gate.check(hub, expected, results=results)
+        decision, observed = gate.check(hub, expected, results=results)
+        self._linear = bool(observed.rules is not None and observed.rules.linear_history)
         event = {"event": "gate_checked", "phase": phase_id, "pr": record["pr"], **decision.to_dict()}
         reasons = "; ".join(f"{item.code}: {item.text}" for item in decision.refusals)
         retry_after = next((found.retry_after for found in reversed(read) if found.retry_after is not None), None)
@@ -2276,7 +2282,7 @@ class Engine:
         code = "gate_wait" if decision.retry else "gate_refused"
         return [event, _block(state, code, now=now, detail=reasons, recheck=True)]
 
-    def _merge_method(self, state: dict[str, Any], phase_id: str, facts: Any) -> str | None:
+    def _merge_method(self, state: dict[str, Any], phase_id: str, facts: Any, *, linear: bool = False) -> str | None:
         """The method of the owner's request, then of the plan, when the repository allows it; else the first allowed.
 
         The owner's request comes first: a method the Planner wrote into the
@@ -2286,12 +2292,17 @@ class Engine:
         named is tried as it is and GitHub's answer decides: a refusal is a
         definite answer and sends the phase back to the gate (review round 3
         of P3, F2). Without a named method nothing is guessed.
+
+        When the target branch requires a linear history, ``merge`` (a merge
+        commit) is never chosen: a named ``merge`` is passed over like a method
+        the repository does not allow, and when nothing else is left there is
+        no method (review round 4 of P3, F3).
         """
         named = [item for item in (state["request"]["merge_method"], phase_plan(state, phase_id).get("merge_method"))
-                 if item is not None]
+                 if item is not None and not (linear and item == "merge")]
         if not facts.merge_settings_readable:
             return str(named[0]) if named else None
-        allowed = facts.allowed_merge_methods()
+        allowed = tuple(item for item in facts.allowed_merge_methods() if not (linear and item == "merge"))
         for item in named:
             if item in allowed:
                 return str(item)
@@ -2347,10 +2358,18 @@ class Engine:
             if pull.head_sha != head:
                 detail = f"pull request #{number} was merged at {_short(pull.head_sha)}, the gate allowed {_short(head)}"
                 return [_block(state, "merged_unreviewed", now=now, detail=detail)]
-            if entry is not None and entry["status"] != journal.DONE and sent_before:
+            # The same rule as at the gate and after an error: a request of this run that was
+            # never confirmed may arrive late, even after a new gate decision; the merge is then
+            # the run's own, with that request's method (review round 4 of P3, F1).
+            earlier = _unconfirmed_methods(entry) if entry is not None else []
+            if entry is not None and entry["status"] != journal.DONE and (sent_before or earlier):
                 journal.complete(state, key, result={"sha": pull.merge_commit_sha, "found": True}, now=now)
-            return self._merged_found(state, phase_id, pull, now, external=not sent_before,
-                                      method=(entry or {}).get("intent", {}).get("method") if sent_before else None)
+            if sent_before:
+                method = entry["intent"]["method"] if entry is not None else None
+            else:
+                method = earlier[-1] if earlier else None
+            return self._merged_found(state, phase_id, pull, now, external=not (sent_before or earlier),
+                                      method=method)
         if unconfirmed:
             # An earlier attempt was intended (and perhaps sent) but never confirmed:
             # a pause between the intent and the request, a lost answer, a process
@@ -2388,12 +2407,18 @@ class Engine:
             # Nothing was sent; by the time GitHub answers again the decision is old.
             self._back_to_gate(state, phase_id)
             return [_block(state, "merge_unknown", now=now, detail=f"merge methods: {error.message}", recheck=True)]
-        method = self._merge_method(state, phase_id, facts)
+        linear, self._linear = self._linear, False
+        method = self._merge_method(state, phase_id, facts, linear=linear)
         if method is None:
             self._back_to_gate(state, phase_id)
             detail = ("allowed: none" if facts.merge_settings_readable else
                       "GitHub did not report the merge settings to this account, and neither the request nor the "
                       "plan names a method")
+            if linear:
+                detail = (f"the target branch {target} requires a linear history, so merge (a merge commit) is "
+                          f"never used; " + ("allowed otherwise: none" if facts.merge_settings_readable else
+                                             "GitHub did not report the merge settings to this account, and the "
+                                             "request and the plan name no other method"))
             return [_block(state, "merge_method", now=now, detail=detail, recheck=True)]
         intent: dict[str, Any] = {"pr": number, "sha": head, "method": method}
         if entry is not None and _unconfirmed_methods(entry):
@@ -2407,20 +2432,37 @@ class Engine:
                 journal.fail(state, key, error=f"{error.code}: {error.message}", now=now)
             else:
                 journal.lose(state, key, error=f"{error.code}: {error.message}")
-            return self._after_merge_error(state, phase_id, key, error, now, definite=definite)
+            return self._after_merge_error(state, phase_id, key, error, now, definite=definite,
+                                           advice=self._by_hand(facts, method, head))
         if not result.merged:
             journal.fail(state, key, error=f"not merged: {result.message}", now=now)
             self._back_to_gate(state, phase_id)
             return [_block(state, "merge_refused", now=now, detail=result.message or "GitHub did not merge",
-                           recheck=True)]
+                           recheck=True, advice=self._by_hand(facts, method, head))]
         journal.complete(state, key, result={"sha": result.sha, "method": method}, now=now)
         record["merge"].update(method=method, merge_sha=result.sha, merged_at=now, external=False)
         record["stage"] = "POST_MERGE"
         return [{"event": "merged", "phase": phase_id, "pr": number, "head_sha": head, "merge_sha": result.sha,
                  "method": method, "external": False}]
 
+    @staticmethod
+    def _by_hand(facts: Any, method: str, head: str) -> str:
+        """The advice after a refusal when GitHub hid the merge settings (review round 4 of P3, F2).
+
+        The method was tried only because the owner or the plan named it; a
+        refusal may mean that the repository does not allow it, which this
+        account cannot read. Another resume would try the same method again.
+        """
+        if facts.merge_settings_readable:
+            return ""
+        return (f"GitHub did not report the merge settings to this account, so the method {method} was tried "
+                f"because it was named. If the repository does not allow it, merge the pull request yourself at "
+                f"the reviewed head {_short(head)}, then resume: the run takes over a merge at the reviewed head "
+                "and checks the target.")
+
     def _after_merge_error(
-        self, state: dict[str, Any], phase_id: str, key: str, error: GitHubError, now: str, *, definite: bool
+        self, state: dict[str, Any], phase_id: str, key: str, error: GitHubError, now: str, *, definite: bool,
+        advice: str = "",
     ) -> list[dict[str, Any]]:
         """Read the pull request and the target branch before anything else happens (R-GATE-5)."""
         record = state["execution"]["phases"][phase_id]
@@ -2459,7 +2501,7 @@ class Engine:
             return [_block(state, "merge_unknown", now=now, detail=what + where, recheck=True)]
         self._back_to_gate(state, phase_id)
         moved = "" if pull.head_sha == head else f"; the head moved to {_short(pull.head_sha)}"
-        return [_block(state, "merge_refused", now=now, detail=what + moved + where, recheck=True)]
+        return [_block(state, "merge_refused", now=now, detail=what + moved + where, recheck=True, advice=advice)]
 
     def _post_merge(self, state: dict[str, Any], pending: Pending, now: str) -> list[dict[str, Any]]:
         """Confirm the merge on the target branch and run the agreed checks on it (R-GATE-6, D-058).
@@ -2702,7 +2744,9 @@ class Engine:
             events += self._failed(state, phase_id, source="review", errors=errors, now=now, round=record["round"],
                                    after_rejection=after_rejection)
         else:
-            events.append(_block(state, "review_blocked", now=now, detail="; ".join(entry["unverified"])))
+            # The Reviewer wrote these lines: the Manager reads them as data (review round 4 of P3, F4).
+            events.append(_block(state, "review_blocked", now=now,
+                                 detail="; ".join(_data(item) for item in entry["unverified"])))
         return events
 
     # -- loop protection, disputes and analyses (R-WAIT-9, R-REVIEW-3) ---------------------
@@ -3368,7 +3412,7 @@ class Engine:
         if record["reviews"]:
             last = record["reviews"][-1]
             lines.append(f"last review: round {last['round']} on {last['head_sha']}: {last['verdict']}")
-            lines.extend(f"not verified by the Reviewer: {item}" for item in last["unverified"])
+            lines.extend(f"not verified by the Reviewer: {_data(item)}" for item in last["unverified"])
         if record["open_findings"]:
             names = ", ".join(str(item.get("id")) for item in record["open_findings"])
             lines.append(f"open findings: {names}")

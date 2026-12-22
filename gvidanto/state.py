@@ -740,13 +740,23 @@ EARLIER_DISPUTE_NEXT = (
     "again; a finding it still disputes goes to an expert, who decides by evidence."
 )
 
+#: The reason of the stop P2 made where the merge gate allowed a merge, and what continues it now.
+EARLIER_MERGE_STOP = "the merge gate allows the merge, but merging is not part of this version"
+EARLIER_MERGE_SEEN = "an earlier version, which did not merge, stopped where the merge gate allowed the merge"
+EARLIER_MERGE_NEXT = (
+    "An earlier version stopped here because it did not merge. This version merges: resume asks the merge gate "
+    "again on fresh facts and, when it allows the merge, merges the pull request once at the reviewed head."
+)
+
 
 def upgrade(value: Any) -> Any:
     """A stored state in the form this version reads.
 
     Schema 1 had no operation journal and no lease; both start empty.
     Schema 2 had no merge: every phase record gets an empty merge and
-    post-merge record, and the request names no merge method. Schema 3 had
+    post-merge record, and the request names no merge method; a run that P2
+    stopped where the merge gate allowed a merge, because P2 did not merge,
+    gets a stop that says that ``resume`` now merges. Schema 3 had
     no loop protection, disputes or wait records: the run gets the default
     loop limits, no issued action and no recorded limit, and every phase an
     empty loop and dispute record. A run that an earlier version stopped at a
@@ -778,6 +788,19 @@ def upgrade(value: Any) -> Any:
                 **execution,
                 "phases": {key: {**item, "merge": None, "post_merge": None} for key, item in phases.items()},
             }
+            wait, counters = value.get("wait"), value.get("counters")
+            if (
+                isinstance(wait, dict)
+                and wait.get("state") == "BLOCKED"
+                and isinstance(wait.get("observation"), str)
+                and wait["observation"].startswith(EARLIER_MERGE_STOP)
+                and isinstance(counters, dict)
+            ):
+                # P2 never merged and said so in its stop; this version merges once the gate
+                # allows it again (review round 4 of P3, F5).
+                observation = EARLIER_MERGE_SEEN + wait["observation"][len(EARLIER_MERGE_STOP):]
+                value["wait"] = {**wait, "observation": observation, "next_step": EARLIER_MERGE_NEXT}
+                value["counters"] = {**counters, "recheck": 1}
     if isinstance(value, dict) and value.get("schema") == 3:
         execution = value.get("execution")
         phases = execution.get("phases") if isinstance(execution, dict) else None
