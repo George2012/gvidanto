@@ -251,8 +251,8 @@ def build_parser() -> argparse.ArgumentParser:
         "package",
         help="build the installable plugin package as a local zip",
         description="Build a reproducible zip of the plugin: the manifest, the skills, the agents, the control "
-        "module, the launcher, the wake-up template and the README, read from the commit HEAD names. It prints "
-        "the SHA-256 and the file list. Nothing is uploaded, tagged or released.",
+        "module, the launcher, the wake-up template, the README and the licence, read from the commit HEAD names. "
+        "It prints the SHA-256 and the file list. Nothing is uploaded, tagged or released.",
     )
     cmd.add_argument("--out", metavar="DIR", help="write the zip into this directory (default: ./dist)")
     cmd.add_argument("--json", action="store_true", help="print JSON instead of text")

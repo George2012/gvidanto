@@ -2,8 +2,8 @@
 
 The package is a zip of exactly the files the plugin needs at run time:
 the manifest, the skills, the agents, the control module, the launcher, the
-wake-up template and the README. Tests, caches, the Git directory, local run
-state and the development documents stay out.
+wake-up template, the README and the licence. Tests, caches, the Git
+directory, local run state and the development documents stay out.
 
 Two builds of the same commit are byte for byte the same: the entries are
 sorted, every entry has the same fixed time and a fixed mode, nothing is
@@ -33,7 +33,7 @@ from gvidanto.gitio import Git
 #: Directories that belong to the package, relative to the plugin root.
 INCLUDED_DIRECTORIES = (".claude-plugin", "agents", "gvidanto", "scripts", "skills", "templates")
 #: Single files that belong to the package.
-INCLUDED_FILES = ("README.md",)
+INCLUDED_FILES = ("LICENSE", "README.md")
 #: Names that never belong to it, wherever they appear.
 EXCLUDED_PARTS = frozenset({"__pycache__", ".git", ".gvidanto", "tests", ".pytest_cache", ".mypy_cache"})
 EXCLUDED_SUFFIXES = (".pyc", ".pyo", ".tmp", ".orig", ".rej")

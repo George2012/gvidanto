@@ -21,6 +21,7 @@ AWKWARD = "plugin ü ж"
 #: A small plugin: what belongs to the package, and what never does.
 PLUGIN = {
     ".claude-plugin/plugin.json": '{"name": "gvidanto", "version": "9.8.7"}\n',
+    "LICENSE": "MIT License\n",
     "README.md": "# Example\n",
     "agents/reviewer.md": "reviewer\n",
     "gvidanto/__init__.py": "",

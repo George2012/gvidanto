@@ -98,9 +98,17 @@ class ManifestTest(unittest.TestCase):
             self.assertTrue(self.manifest.get(key), key)
         self.assertTrue(self.manifest["author"].get("name"))
 
-    def test_no_license_is_claimed(self) -> None:
-        self.assertNotIn("license", self.manifest)
-        self.assertEqual([p.name for p in ROOT.glob("LICEN[CS]E*")], [])
+    def test_the_licence_is_mit_in_the_manifest_and_in_the_licence_file(self) -> None:
+        """Owner decision D-080: MIT, held by the GitHub handle of the repository owner."""
+        self.assertEqual(self.manifest["license"], "MIT")
+        self.assertEqual([p.name for p in ROOT.glob("LICEN[CS]E*")], ["LICENSE"])
+        text = (ROOT / "LICENSE").read_text(encoding="utf-8")
+        owner = self.manifest["repository"].rstrip("/").split("/")[-2]
+        self.assertTrue(text.startswith("MIT License\n\nCopyright (c) 2026 " + owner + "\n"))
+        self.assertIn("THE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND", text)
+        from gvidanto import package
+
+        self.assertTrue(package.wanted("LICENSE"))
 
     def test_manifest_is_alone_in_its_directory_apart_from_known_files(self) -> None:
         names = {p.name for p in (ROOT / ".claude-plugin").iterdir()}
