@@ -24,5 +24,5 @@
 {"at": "2026-12-21T21:25:00Z", "event": "post_merge_checked", "phase": "P2", "main": "790fc1df913dbec59f5a2af73d1fc1b74fd49f66", "suite": "1310 passed on Python 3.12.10 and 3.15.0rc2 on a fresh main", "doctor": "25 PASS, 0 FAIL, 3 NOT_RUN", "demo": "Result: OK", "validator": "passed with the expected warnings"}
 {"at": "2026-12-22T08:00:00Z", "event": "pr_opened", "phase": "P3", "pr": 4, "base": "790fc1df913dbec59f5a2af73d1fc1b74fd49f66", "head": "ed72ec77a2ae63c1ba0c4368b583ec5c9921f512", "checks": "1429 passed on Python 3.12.10, 3.13.12, 3.14.3 and 3.15.0rc2"}
 {"at": "2026-12-22T08:45:00Z", "event": "review_recorded", "phase": "P3", "round": 1, "head": "ed72ec77a2ae63c1ba0c4368b583ec5c9921f512", "verdict": "CHANGES_REQUESTED", "findings": "2 major, 6 minor, 5 notes", "report": "build/reviews/P3/round-1-ed72ec7.md"}
-{"phase": "P3", "event": "fix_pushed", "round": 1, "head": "5b196374259825df7bda25a9a274909a7715944f", "result": "13 findings answered; suite 1444 OK on 3.12 and 3.15; demo OK"}
-{"phase": "P3", "event": "review_requested", "round": 2, "head": "5b196374259825df7bda25a9a274909a7715944f"}
+{"at": "2026-12-22T10:20:00Z", "event": "fix_pushed", "phase": "P3", "round": 1, "head": "5b196374259825df7bda25a9a274909a7715944f", "result": "13 findings answered; suite 1444 OK on 3.12 and 3.15; demo OK"}
+{"at": "2026-12-22T10:25:00Z", "event": "review_requested", "phase": "P3", "round": 2, "head": "5b196374259825df7bda25a9a274909a7715944f"}
