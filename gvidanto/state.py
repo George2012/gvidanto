@@ -733,6 +733,14 @@ def _check_lease(problems: list[str], lease: Any) -> None:
             problems.append(f"lease.{key}: expected a time")
 
 
+#: The reason of the stop an earlier version made at a disputed finding, and what continues it now.
+EARLIER_DISPUTE_STOP = "dispute handling is not part of this version"
+EARLIER_DISPUTE_NEXT = (
+    "This version settles a disputed finding with a fresh expert. Resume asks the Implementer for the fix "
+    "again; a finding it still disputes goes to an expert, who decides by evidence."
+)
+
+
 def upgrade(value: Any) -> Any:
     """A stored state in the form this version reads.
 
@@ -741,8 +749,10 @@ def upgrade(value: Any) -> Any:
     post-merge record, and the request names no merge method. Schema 3 had
     no loop protection, disputes or wait records: the run gets the default
     loop limits, no issued action and no recorded limit, and every phase an
-    empty loop and dispute record. Anything else is returned as it is, for
-    :func:`validate_state` to judge.
+    empty loop and dispute record. A run that an earlier version stopped at a
+    disputed finding (a stop without a way on) gets a stop that ``resume``
+    ends: the Implementer is asked again. Anything else is returned as it is,
+    for :func:`validate_state` to judge.
     """
     if isinstance(value, dict) and value.get("schema") == 1 and "operations" not in value and "lease" not in value:
         value = dict(value)
@@ -785,6 +795,19 @@ def upgrade(value: Any) -> Any:
                 "phases": {key: {**item, "loop": new_loop(), "disputes": new_disputes()}
                            for key, item in phases.items()},
             }
+            wait, counters = value.get("wait"), value.get("counters")
+            if (
+                isinstance(wait, dict)
+                and wait.get("state") == "BLOCKED"
+                and isinstance(wait.get("observation"), str)
+                and wait["observation"].startswith(EARLIER_DISPUTE_STOP)
+                and isinstance(counters, dict)
+            ):
+                # An earlier version stopped at every disputed finding and had no
+                # way on. This one settles a dispute with a fresh expert: resume
+                # asks the Implementer for the fix again (review round 2 of P3, F5).
+                value["wait"] = {**wait, "next_step": EARLIER_DISPUTE_NEXT}
+                value["counters"] = {**counters, "recheck": 1}
     return value
 
 

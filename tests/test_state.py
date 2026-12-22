@@ -1225,6 +1225,35 @@ class OperationsAndLeaseTest(unittest.TestCase):
         odd["execution"]["phases"]["P1"]["merge"] = None
         self.assertIs(state.upgrade(odd), odd)
 
+    def test_a_run_stopped_at_a_dispute_by_an_earlier_version_can_be_resumed(self):
+        """Review round 2 of P3, F5: P2 stopped at every disputed finding with no way on; resume now asks again."""
+        current = minimal()
+        current["prep"] = "EXEC"
+        current["plan"] = two_phase_plan()
+        current["execution"] = {"current": "P1", "phases": {"P1": phase_record("FIX"), "P2": phase_record()}}
+        observation = "dispute handling is not part of this version: P1: R1"
+        current["wait"] = {"state": "BLOCKED", "since": "2030-01-01T00:00:00Z", "observation": observation,
+                           "next_step": "The Implementer disputes a review finding. Settle the finding yourself; "
+                                        "nothing was committed.", "wake": "manual"}
+        old = copy.deepcopy(current)
+        old["schema"] = 2
+        del old["request"]["merge_method"]
+        del old["loop_limits"], old["issued"], old["limit"]
+        for item in old["execution"]["phases"].values():
+            del item["merge"], item["post_merge"], item["loop"], item["disputes"]
+        before = copy.deepcopy(old)
+        new = state.validate_state(state.upgrade(old))
+        self.assertEqual(old, before)
+        self.assertEqual(new["counters"]["recheck"], 1)
+        self.assertEqual((new["wait"]["state"], new["wait"]["observation"]), ("BLOCKED", observation))
+        self.assertEqual(new["wait"]["next_step"], state.EARLIER_DISPUTE_NEXT)
+        # Any other stop of an earlier version is kept as it was.
+        other = copy.deepcopy(before)
+        other["wait"]["observation"] = "loop protection: P1"
+        kept = state.upgrade(other)
+        self.assertNotIn("recheck", kept["counters"])
+        self.assertEqual(kept["wait"], other["wait"])
+
     def test_a_state_of_the_third_schema_gets_the_default_loop_limits_and_empty_records(self):
         """P3 part B: schema 3 had no loop protection, disputes, issued action or usage limit."""
         current = minimal()

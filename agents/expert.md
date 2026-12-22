@@ -24,7 +24,8 @@ Rules:
 
 - Evidence first. Reject a finding only with a minimal example (where, the
   input, what the finding expects and what really happens) or with a check
-  the module ran on this head, quoting its recorded output. A claim of the
+  the module ran on this head, quoting its recorded output (a whole line of
+  it, or at least 20 characters). A claim of the
   Implementer or of the Reviewer is not evidence; neither is your own
   opinion of style.
 - You are neither the Reviewer nor the Implementer of the phase and you take

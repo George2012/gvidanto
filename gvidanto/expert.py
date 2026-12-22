@@ -10,8 +10,9 @@ A report counts only when it is bound to the run, the phase, the head and
 the request it answers, and when it comes from the expert the module named
 for it: the identity of the Reviewer or the Implementer of the round is
 refused by name. Evidence of the kind ``check`` must be a check the module
-itself ran on that head, quoting its recorded output; the expert cannot run
-anything, so a check it claims to have run is not evidence.
+itself ran on that head, quoting its recorded output (a whole line of it, or
+at least ``MIN_QUOTE`` characters); the expert cannot run anything, so a check
+it claims to have run is not evidence.
 """
 
 from __future__ import annotations
@@ -35,6 +36,9 @@ ANALYSIS_KEYS = frozenset(
 
 #: The most evidence entries one result or analysis may carry.
 MAX_EVIDENCE = 20
+
+#: A quote of a recorded check output shorter than this must be a whole line of it.
+MIN_QUOTE = 20
 
 
 def _is_text(value: Any) -> bool:
@@ -108,6 +112,13 @@ def _evidence_item(
         return None
     if not _is_text(output) or squeeze(output) not in squeeze(checks[name]):
         problems.append(f"{where}.output: the quoted output is not in the recorded output of the check {name}")
+        return None
+    quote = squeeze(output)
+    if len(quote) < MIN_QUOTE and quote not in {squeeze(line) for line in checks[name].splitlines()}:
+        problems.append(
+            f"{where}.output: a quote shorter than {MIN_QUOTE} characters must be a whole line of the recorded "
+            f"output of the check {name}"
+        )
         return None
     return {"kind": "check", "check": name, "output": output.strip()}
 

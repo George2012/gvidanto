@@ -354,6 +354,22 @@ class DisputeReportTest(unittest.TestCase):
                                           "evidence": [{"kind": "check", "check": "unit", "output": "OK"}]}])
         self.assertTrue(any("not in the recorded output" in line for line in self.problems(quoted)))
 
+    def test_a_quote_of_a_check_is_a_whole_line_or_long_enough(self):
+        """Review round 2 of P3, F3: one character of a recorded output is not evidence."""
+        def rejected_with(output: str) -> dict:
+            return dispute_report(results=[{"finding": "R1", "outcome": "rejected", "explanation": "the check shows it",
+                                            "evidence": [{"kind": "check", "check": "unit", "output": output}]}])
+
+        for short in ("a", "F", "bye", "Ran 3", " 'bye' != "):
+            with self.subTest(output=short):
+                found = self.problems(rejected_with(short))
+                self.assertTrue(any("must be a whole line" in line for line in found), found)
+        # A whole line, however short, and a long enough part of the output are quotes.
+        for good in ("FAIL: test_bye", "  FAIL:   test_bye ", "AssertionError: 'bye' != 'Bye'", "'bye' != 'Bye'\nRan 3",
+                     "test_bye\nAssertionError"):
+            with self.subTest(output=good):
+                self.assertEqual(validate(rejected_with(good))["results"][0]["evidence"][0]["check"], "unit")
+
     def test_the_reviewer_or_the_implementer_cannot_settle_their_own_dispute(self):
         for agent, role in (("review-0001", "Reviewer"), ("P1-implement-1", "Implementer")):
             with self.subTest(role=role):
