@@ -869,6 +869,20 @@ class MergeTest(unittest.TestCase):
                 self.assertEqual(sorted(path.name for path in self.data_file.parent.iterdir()),
                                  ["facts.json", "pulls.json"])
 
+    def test_the_user_s_global_and_system_configuration_do_not_reach_the_merge(self) -> None:
+        """Review of P3, F12 (D-062): the simulator's clone reads no configuration of the user or the machine."""
+        config = self.base / "user.gitconfig"
+        config.write_text("[i18n]\n\tcommitEncoding = ISO-8859-1\n", encoding="utf-8")
+        for method in ("merge", "squash"):
+            with self.subTest(method=method):
+                self.setUp()
+                with mock.patch.dict(os.environ, {"GIT_CONFIG_GLOBAL": str(config)}):
+                    result = self.hub.merge_pull(1, sha=self.head, method=method)
+                raw = real_git(self.origin, f"--git-dir={self.origin}", "cat-file", "commit", result.sha)
+                headers = raw.split("\n\n", 1)[0].splitlines()
+                self.assertFalse([line for line in headers if line.startswith("encoding")], headers)
+                self.assertIn(f"author {sim.MERGER_NAME} <{sim.MERGER_EMAIL}>", raw)
+
     def test_a_moved_head_is_a_conflict_and_nothing_is_merged(self) -> None:
         with self.assertRaises(errors.Conflict) as caught:
             self.hub.merge_pull(1, sha=self.main, method="squash")

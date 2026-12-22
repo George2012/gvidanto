@@ -333,8 +333,8 @@ def plan(state: dict[str, Any], paths: Mapping[str, Any]) -> str:
             + "\n      ],\n"
             '      "permissions": [],         optional; any of: ' + ", ".join(PERMISSION_KINDS) + "\n"
             '      "merge_conditions": ["..."],   optional\n'
-            '      "post_merge": ["..."],     optional; what is checked after a merge\n'
-            '      "merge_method": "squash"   optional; merge, squash or rebase, if the repository allows it\n'
+            '      "post_merge": ["..."],     optional; items to check after a merge (the module runs agreed checks only)\n'
+            '      "merge_method": "squash"   optional; merge, squash or rebase; the owner\'s --merge-method comes first\n'
             "    }\n"
             "  ],\n"
             '  "coverage": [                  optional; required for every answered question\n'
@@ -436,7 +436,8 @@ def implement(state: dict[str, Any], phase_id: str, paths: Mapping[str, Any]) ->
             "When you are sure a finding is wrong, mark it disputed and give the evidence: a fresh expert, not "
             "the Reviewer and not you, decides by evidence. A result that disputes a finding commits nothing; "
             "your changes stay in the work tree and are committed with your next fix. A finding is disputed "
-            "once: an expert's decision is not disputed again.",
+            "once, and a commit once: an expert's decision is not disputed again, and a second dispute on the "
+            "same commit, in whatever words, goes to the owner.",
             "",
         ]
         for finding in answer:

@@ -222,6 +222,7 @@ EXPECTED_PLAN_MD = """\
 - Boundaries: No user interface
 - Depends on: no other phase
 - Rights needed: `push`, `pull_request`
+- Merge method: the first of squash, merge, rebase that the repository allows
 
 #### Criteria
 
@@ -250,6 +251,7 @@ EXPECTED_PLAN_MD = """\
 - Boundaries: No new formats
 - Depends on: P1
 - Rights needed: `push`, `pull_request`, `deploy`
+- Merge method: the first of squash, merge, rebase that the repository allows
 
 #### Criteria
 

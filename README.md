@@ -54,10 +54,11 @@ check. You do not relay messages between agents.
 
 Options of `start` that change the cycle: `--merge-method merge|squash|rebase`
 names the preferred merge method (used only when the repository allows it;
-otherwise the first allowed of squash, merge, rebase), and `--store-public`
-accepts a service branch (`--store branch`) in a public repository, where it
-publishes the memory of the run. `--simulate` keeps pull requests and merges
-in a simulator, so that nothing leaves the machine.
+it comes before a method the plan names for a phase, then the first allowed
+of squash, merge, rebase is taken; `PLAN.md` shows each phase's method), and
+`--store-public` accepts a service branch (`--store branch`) in a public
+repository, where it publishes the memory of the run. `--simulate` keeps
+pull requests and merges in a simulator, so that nothing leaves the machine.
 
 What this version does **not** do yet: it cannot record the owner's answer
 after loop protection or an unsettled dispute stopped a phase and continue,

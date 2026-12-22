@@ -361,7 +361,10 @@ class SimGitHub:
         self.data_file.parent.mkdir(parents=True, exist_ok=True)
         scratch = Path(tempfile.mkdtemp(prefix="merge-", dir=self.data_file.parent))
         box = scratch / "origin"
+        # The clone reads no Git configuration of the user or the machine (D-062):
+        # what it makes depends only on the origin and the settings set below.
         env = workspace.checkout_env()
+        env.update({"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"})
         try:
             workspace.GitWrite(self.repo, self._runner, env=env).run(
                 ["clone", "--quiet", "--no-checkout", "--no-hardlinks", origin, str(box)]

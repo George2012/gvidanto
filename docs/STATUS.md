@@ -13,7 +13,7 @@ commit.
 | P0 Environment check | Merged | Documents, manifest, action schema, read-only REST adapter, `doctor` |
 | P1 Working minimum | Merged | Engine, three roles, both input modes, survey and planning, one phase with verification and review, generated documents, pause and resume, offline demo |
 | P2 GitHub and storage | Merged | GitHub interface with REST and simulator implementations, merge gate, CI waiting, rights with scope and expiry, journal of external writes, lease, store on a service branch, `observe` |
-| P3 Full cycle | In progress (parts A and B implemented, not yet reviewed) | Merge through the GitHub interface, check after the merge, the next phase from the updated target, pause before every write, foreign pull requests, two-phase demo; loop protection, disputes settled by a fresh expert, the wait states of an idle or limited run |
+| P3 Full cycle | In progress (parts A and B implemented; review round 1 answered, not yet reviewed again) | Merge through the GitHub interface, check after the merge, the next phase from the updated target, pause before every write, foreign pull requests, two-phase demo; loop protection, disputes settled by a fresh expert, the wait states of an idle or limited run |
 | P4 Cloud and local release | Not started | |
 
 ## P0 criteria
@@ -67,15 +67,15 @@ commit.
 
 | ID | State | Evidence |
 | --- | --- | --- |
-| P3-AC1 | Done (simulator and recorded REST answers) | `gvidanto/github.py` (`merge_pull`, `MergeResult`, allowed methods of `RepoFacts`), `gvidanto/ghrest.py` (`PUT …/pulls/{n}/merge` with `sha` and `merge_method`), `gvidanto/sim.py`; `tests/test_ghrest.py` (`MergeTest`: the request and its answer, 405 and 409, a malformed answer), `tests/test_sim.py` (`MergeTest`: each method on a real history, a moved head, a lost answer), `tests/test_engine.py` (`GateTest`: an allowed gate merges once; `MergeTest`: the method follows the repository, the plan and the request, no allowed method, the right to merge checked when merging, a lost answer looked up and not sent again, a timeout looked up before a new attempt, 405 and 409 back to the gate, a head that moved after the gate). A live merge on GitHub is `NOT_RUN` |
-| P3-AC2 | Done (simulator) | `tests/test_engine.py` (`AfterMergeTest`: a failing check on the target stops the run and the next phase, a merge commit missing from the target is not success; `ExternalMergeTest`: a merge by somebody else at the reviewed head is taken over without a request, at another head it stops, a pull request closed without a merge is never a success), `tests/test_render.py` and `GateTest` (the merge in `STATUS.md`) |
+| P3-AC1 | Done (simulator and recorded REST answers) | `gvidanto/github.py` (`merge_pull`, `MergeResult`, allowed methods of `RepoFacts`), `gvidanto/ghrest.py` (`PUT …/pulls/{n}/merge` with `sha` and `merge_method`), `gvidanto/sim.py`; `tests/test_ghrest.py` (`MergeTest`: the request and its answer, 405 and 409, a malformed answer), `tests/test_sim.py` (`MergeTest`: each method on a real history, a moved head, a lost answer), `tests/test_engine.py` (`GateTest`: an allowed gate merges once; `MergeTest`: the method follows the repository, the owner's request before the plan and `PLAN.md` shows it, no allowed method, the right to merge checked when merging, a lost answer looked up and not sent again, a timeout looked up before a new attempt, 405 and 409 back to the gate, a head that moved after the gate; `UnconfirmedMergeTest`: after a pause between the intent and the request, or a lost answer, a failing check, a moved base or a new required approval stops the merge, with nothing changed the merge follows a new gate decision, a merge that arrived before the process died is recorded and not sent again). A live merge on GitHub is `NOT_RUN` |
+| P3-AC2 | Done (simulator) | `tests/test_engine.py` (`AfterMergeTest`: a failing check on the target stops the run and the next phase, a merge commit missing from the target is not success; `UncheckedAfterMergeTest`: items to check after the merge that no agreed check covered stop for the owner once, and `STATUS.md` lists them as not checked; `ExternalMergeTest`: a merge by somebody else at the reviewed head is taken over without a request, at another head it stops, a pull request closed without a merge is never a success), `tests/test_render.py` and `GateTest` (the merge in `STATUS.md`) |
 | P3-AC3 | Done | `tests/test_engine.py` (`AfterMergeTest`: the second phase's base is the first merge commit and its branch contains it), `tests/test_demo.py` (`SequenceTest`) |
 | P3-AC4 | Done | `tests/test_engine.py` (`AfterMergeTest`: two phases without a manual continue; every save of a two-phase run dies once and the run ends with two pull requests, two merges, one attempt each and the same files on the target) |
 | P3-AC5 | Done | `tests/test_engine.py` (`PauseMergeTest`: a pause after the gate, a pause between the intent and the request, a manager that lost the lease sends no merge; step, status, pause and a submission leave the run paused, only `resume` merges; nothing is closed or deleted), `PauseTest` |
-| P3-AC6 | Done | `gvidanto/loop.py`, `gvidanto/textutil.py` (`normalize_output`, `fingerprint`), `gvidanto/verify.py` (`failure_fingerprint`), `gvidanto/review.py` (`finding_fingerprint`, `errors_of`); `tests/test_loop.py` (`NormalizeTest`, `FingerprintTest`, `LoopTest`: the first implementation is not a fix round, the same error on a new head changes the method, a repeat on the same head is not counted, `test_no_outcome_is_an_approval`; `LimitsTest`); `tests/test_engine.py` (`LoopProtectionTest`: failing checks change the method, then get an analysis by an expert, then stop for the owner with the history and one question; repeated review findings reach the owner and never pass; a fix round is counted once when its save is interrupted; `ExecutionTest.test_fix_rounds_are_limited_and_the_limit_approves_nothing`, `ValidatorTest.test_the_loop_limits_of_a_request`, `NextActionTest.test_a_stop_that_needs_the_owner_is_not_a_question`), `tests/test_state.py` (schema 4 and its upgrade), `tests/test_briefs.py` (`ExpertBriefTest`) |
-| P3-AC7 | Done | `gvidanto/expert.py`, `agents/expert.md`, the `DISPUTE` and `ANALYZE` actions; `tests/test_loop.py` (`DisputeReportTest`: a rejection needs an example or a check the module ran, the Reviewer or the Implementer cannot settle their own dispute, a report for another head, round or dispute is refused; `AnalysisReportTest`); `tests/test_engine.py` (`DisputeTest`: a rejected finding goes to an updated review of the same head; an upheld finding must be fixed and disputing it again asks the owner; two inconclusive reports ask the owner; `ExecutionTest.test_a_disputed_finding_commits_nothing`), `tests/test_briefs.py` (`ExpertBriefTest`: the Implementer's note is data, its summary is not shown), `tests/test_definitions.py` (the expert can only read and is launched fresh for every action) |
+| P3-AC6 | Done | `gvidanto/loop.py`, `gvidanto/textutil.py` (`normalize_output`, `fingerprint`), `gvidanto/verify.py` (`failure_fingerprint`), `gvidanto/review.py` (`finding_fingerprint`, `errors_of`); `tests/test_loop.py` (`NormalizeTest`, `FingerprintTest`: a new test does not change the fingerprint of the same failure; `LoopTest`: the first implementation is not a fix round, the same error on a new head changes the method, a repeat on the same head is not counted unless it follows a rejected dispute, more failures never lead away from a stop under any limits; `LimitsTest`); `tests/test_engine.py` (`LoopProtectionTest`: failing checks change the method, then get an analysis by an expert, then stop for the owner with the history and one question; repeated review findings reach the owner and never pass; a fix round is counted once when its save is interrupted; `ExecutionTest.test_fix_rounds_are_limited_and_the_limit_approves_nothing`, `ValidatorTest.test_the_loop_limits_of_a_request`, `NextActionTest.test_a_stop_that_needs_the_owner_is_not_a_question`), `tests/test_state.py` (schema 4 and its upgrade), `tests/test_briefs.py` (`ExpertBriefTest`) |
+| P3-AC7 | Done | `gvidanto/expert.py`, `agents/expert.md`, the `DISPUTE` and `ANALYZE` actions; `tests/test_loop.py` (`DisputeReportTest`: a rejection needs an example or a check the module ran, the Reviewer or the Implementer cannot settle their own dispute, a report for another head, round or dispute is refused; `AnalysisReportTest`); `tests/test_engine.py` (`DisputeTest`: a rejected finding goes to an updated review of the same head; an upheld finding must be fixed and disputing it again asks the owner; a review that keeps changes after a rejection is an unsuccessful round; a reworded finding disputed again on the same head asks the owner; a dispute on a new head goes to a fresh expert; two inconclusive reports ask the owner; `ExecutionTest.test_a_disputed_finding_commits_nothing`), `tests/test_briefs.py` (`ExpertBriefTest`: the Implementer's note is data, its summary is not shown), `tests/test_definitions.py` (the expert can only read and is launched fresh for every action) |
 | P3-AC8 | Done | `tests/test_engine.py` (`GateTest`: a first review without findings is merged), `tests/test_demo.py` (`SequenceTest`: phase P2 passes its first review and is merged) |
-| P3-AC9 | Done (simulated: no real usage limit, no real scheduled wake-up) | `gvidanto/render.py` (`waiting`, the `Waiting` section of `STATUS.md`), `gvidanto/engine.py` (`action_key`, `limit`), the command `limit`; `tests/test_engine.py` (`IdleTest`: an overdue action is issued again with the same id and answered once; a sudden stop is continued from the last save with the same action; `LimitTest`: a limit without a time says it is unknown, the result issued before the limit is taken once, a pause stays distinct from a limit; `NoWakeUpTest`: a gate that cannot decide says nothing watches it and `resume` continues; `NextActionTest`: a recorded limit issues nothing, the identifier of an agent action follows the work), `tests/test_render.py` (`DistinctWaitTest`), `tests/test_cli.py` (`RunCommandTest.test_the_usage_limit_is_recorded_and_only_resume_continues`) |
+| P3-AC9 | Done (simulated: no real usage limit, no real scheduled wake-up) | `gvidanto/render.py` (`waiting`, the `Waiting` section of `STATUS.md`), `gvidanto/engine.py` (`action_key`, `limit`), the command `limit`; `tests/test_engine.py` (`IdleTest`: an overdue action is issued again with the same id and answered once; a sudden stop is continued from the last save with the same action; `LimitTest`: a limit without a time says it is unknown, the result issued before the limit is taken once, also when a pause follows the limit or precedes it, a pause stays distinct from a limit; `NoWakeUpTest`: a gate that cannot decide says nothing watches it and `resume` continues; `NextActionTest`: a recorded limit issues nothing, the identifier of an agent action follows the work), `tests/test_render.py` (`DistinctWaitTest`), `tests/test_cli.py` (`RunCommandTest.test_the_usage_limit_is_recorded_and_only_resume_continues`) |
 | P3-AC10 | Done | `python scripts/gvidanto.py demo` prints every action, the module's included, and reconciles the simulated origin; `tests/test_demo.py` (`SequenceTest`, `ClaimsTest`: every broken claim and every difference of the origin is named and fails the run) |
 | P3-AC11 | Done | `gvidanto/gate.py` (the author is part of the identity), `tests/test_gate.py`, `tests/test_engine.py` (`ForeignPullTest`: another author or a fork at the gate, merged or not; another pull request of the branch; at the merge; after the merge) |
 
@@ -94,7 +94,26 @@ commit.
   merge, squash or rebase, but it does not apply GitHub's own rules (merge
   queues, required linear history, signed merge commits).
 - The check after a merge runs the agreed checks of the phase on the target
-  as fetched; it does not wait for remote CI of the merge commit.
+  as fetched; it does not wait for remote CI of the merge commit. The items
+  a plan names for after the merge are not run by the module: when no agreed
+  check ran on the target, the run stops once and lists them, and the
+  owner's `resume` records the phase as done with them marked as not checked
+  (D-058).
+- A base change at the moment of the merge request: the request names the
+  head SHA, which guards the head only. The gate refuses a base that moved
+  since the review and a branch GitHub reports as behind where its rules
+  require it to be up to date, but the base can still move between the
+  gate's read and GitHub's merge; GitHub then merges onto the new base
+  unless the target's rule "require branches to be up to date before
+  merging" is on. Merge queues are refused, not used. The check after the
+  merge runs on the target as it is after the merge (D-057).
+- A pull request found open on the run's branch after a lost answer of its
+  creation is adopted when its head is the verified commit; its author is
+  recorded from GitHub's answer and is not compared with the authenticated
+  account (D-061).
+- The wait states `WAIT_CHECKS` and `WAIT_EXTERNAL_REVIEW` are not set yet: a
+  wait for remote CI is a `BLOCKED` stop with the reason `gate_wait`, a
+  missing approval one with `gate_refused` (D-070).
 - A merge the owner made by hand at the reviewed head is taken over; a
   pull request that somebody re-opened after the run's merge is not looked at
   again.
@@ -151,6 +170,9 @@ commit.
   not found; name a program that is on `PATH`.
 - Test counts are read from the last summary a check prints. A check that
   runs two suites reports the counts of the second; its exit code decides.
+  For the fingerprint of a failure the summary, count and progress lines of
+  `unittest` and `pytest` are left out; other runners' count lines are not
+  recognised and still count.
 - The simulator accepts a pull request whose head is behind its base, where
   GitHub would refuse it.
 - A stop for the owner after loop protection or an unsettled dispute asks
@@ -173,5 +195,5 @@ commit.
 
 ## Next step
 
-The independent review of P3 (parts A and B) and its merge; then P4 Cloud
-and local release.
+The independent review of P3 after review round 1 and its merge; then P4
+Cloud and local release.

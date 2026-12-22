@@ -268,8 +268,9 @@ def failure_fingerprint(check: dict[str, Any]) -> str:
     """The identity of a failed check, the same on every head where it fails the same way.
 
     It is made of the check's id, whether it timed out, and its normalised
-    error and output excerpt: commit hashes, times, durations and the paths
-    of the temporary copy do not count (``textutil.normalize_output``).
+    error and output excerpt: test counts, summary and progress lines, commit
+    hashes, times, durations and the paths of the temporary copy do not count
+    (``textutil.normalize_output``); the failing tests and their messages do.
     """
     return fingerprint(
         "check",

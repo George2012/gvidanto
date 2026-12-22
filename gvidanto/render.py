@@ -238,6 +238,22 @@ def _merge_line(merge: Any) -> str:
     return f"{_code(merge.get('merge_sha'))}, {who}, head {head}, {_when(merge.get('merged_at'))}"
 
 
+def _merge_method_text(state: dict[str, Any], phase: dict[str, Any]) -> str:
+    """Which merge method a phase is merged with, and who named it (D-056).
+
+    The owner's request comes before the plan; either is used only when the
+    repository allows it when the merge is made.
+    """
+    requested = _line(_dict(state.get("request")).get("merge_method"))
+    planned = _line(phase.get("merge_method"))
+    if requested:
+        also = f"; the plan names {planned}" if planned and planned != requested else ""
+        return f"{requested} (the owner's request{also})"
+    if planned:
+        return f"{planned} (the plan)"
+    return "the first of squash, merge, rebase that the repository allows"
+
+
 def _after_merge(item: dict[str, Any]) -> dict[str, Any]:
     """The check after a merge, in the shape of a verification."""
     return {"status": item.get("status"), "sha": item.get("target_sha"), "checks": item.get("checks"),
@@ -626,6 +642,7 @@ def plan_md(state: dict[str, Any]) -> str:
             f"- Boundaries: {_line(phase.get('boundaries')) or '-'}",
             f"- Depends on: {depends or 'no other phase'}",
             f"- Rights needed: {rights or 'none'}",
+            f"- Merge method: {_merge_method_text(state, phase)}",
             "",
             "#### Criteria",
             "",
@@ -808,6 +825,10 @@ def _phase_status(state: dict[str, Any], phase_id: Any, title: Any) -> list[str]
     lines.append(f"- Merge: {_merge_line(record.get('merge'))}")
     after = record.get("post_merge")
     lines.append(f"- Check after the merge: {_verification_line(_after_merge(after)) if isinstance(after, dict) else 'none'}")
+    planned = next((phase for phase in _phases(state) if phase.get("id") == phase_id), {})
+    items = [_line(item) for item in _list(planned.get("post_merge")) if _line(item)]
+    if isinstance(after, dict) and after.get("status") == "ABSENT" and items:
+        lines.append(f"- Not checked by the module after the merge (items of the plan): {'; '.join(items)}")
     for title_text, items, describe in (
         ("Verifications", record.get("verifications"), _verification_line),
         ("Reviews", record.get("reviews"), _review_line),

@@ -200,7 +200,8 @@ BLOCKS: Mapping[str, Block] = {
     "merge_unknown": Block(
         "it is not known whether the merge happened",
         "The merge was sent, and no answer came, or GitHub could not be read afterwards. Nothing is sent again "
-        "blindly: on resume the pull request is read first.",
+        "blindly: on resume the pull request is read first. Merged at the allowed head counts as done; not merged "
+        "sends the phase back to the merge gate, which reads every fact again before a new request.",
         "Do you want to check again later?",
         wake="none",
     ),
@@ -221,6 +222,14 @@ BLOCKS: Mapping[str, Block] = {
         "The pull request is merged, but the target branch does not pass what was checked after it. The next phase "
         "does not start. Fix the target branch, then resume: the check runs again.",
         "Do you want to fix the target branch first?",
+    ),
+    "post_merge_unchecked": Block(
+        "nothing was checked on the target after the merge",
+        "The pull request is merged and its merge commit is on the target branch, but no agreed check ran there, "
+        "and the plan names what is to be checked after the merge. The module did not check these items. Check "
+        "each one on the target branch, then resume: the phase is recorded as done with the items listed as not "
+        "checked by the module, and the next phase starts.",
+        "Have you checked the items after the merge on the target branch?",
     ),
     "post_merge_unknown": Block(
         "the merge could not be confirmed",
@@ -269,9 +278,10 @@ BLOCKS: Mapping[str, Block] = {
     ),
     "dispute_unsettled": Block(
         "a disputed finding could not be settled by evidence",
-        "A fresh expert either upheld the finding and the Implementer disputes it again, or two experts could not "
-        "decide it. Nothing was committed and the finding stands: it blocks the merge until a review drops it. The "
-        "evidence of both sides is listed.",
+        "A fresh expert either upheld the finding and the Implementer disputes it again, or the Implementer "
+        "disputes again on a commit an expert already decided on, or two experts could not decide it. Nothing was "
+        "committed and the finding stands: it blocks the merge until a review drops it. The evidence of both sides "
+        "is listed.",
         "Shall the Implementer fix the finding as the Reviewer describes it?",
         wait_state="NEEDS_OWNER",
     ),
@@ -1215,9 +1225,18 @@ class Engine:
                     f"the run is {why}: no action is issued, so no result is recorded until it is resumed",
                     detail={"pending": "NONE", "submitted": action_name},
                 )
-            before = state["revision"] - 1
-            if state["counters"].get("paused_from") == before or (limit is not None and limit["revision"] == before):
-                accepted = before
+            # A limit and a pause may both have been recorded, in either order:
+            # each moved the revision by one, so the action was issued at the
+            # revision before the first of them.
+            records = {limit["revision"]} if limit is not None else set()
+            if state["pause_requested"] and isinstance(state["counters"].get("paused_from"), int):
+                records.add(state["counters"]["paused_from"])
+            issued = state["revision"]
+            while issued - 1 in records:
+                issued -= 1
+                records.discard(issued)
+            if issued != state["revision"]:
+                accepted = issued
         if expected_revision != accepted:
             raise StaleRevision(
                 f"the result was made for revision {expected_revision}, but the run is at revision "
@@ -2182,9 +2201,13 @@ class Engine:
         return [event, _block(state, code, now=now, detail=reasons, recheck=True)]
 
     def _merge_method(self, state: dict[str, Any], phase_id: str, facts: Any) -> str | None:
-        """The method of the plan or the request when the repository allows it, else the first allowed one."""
+        """The method of the owner's request, then of the plan, when the repository allows it; else the first allowed.
+
+        The owner's request comes first: a method the Planner wrote into the
+        plan never overrides what the owner asked for (D-056, amended).
+        """
         allowed = facts.allowed_merge_methods()
-        for named in (phase_plan(state, phase_id).get("merge_method"), state["request"]["merge_method"]):
+        for named in (state["request"]["merge_method"], phase_plan(state, phase_id).get("merge_method")):
             if named is not None and named in allowed:
                 return str(named)
         return next((method for method in MERGE_PREFERENCE if method in allowed), None)
@@ -2230,12 +2253,28 @@ class Engine:
                 journal.complete(state, key, result={"sha": pull.merge_commit_sha, "found": True}, now=now)
             return self._merged_found(state, phase_id, pull, now, external=not sent_before,
                                       method=(entry or {}).get("intent", {}).get("method") if sent_before else None)
-        if pull.state != "open" or pull.head_sha != head:
-            # Closed, or moved since the gate looked: the gate decides again and names it.
+        unconfirmed = entry is not None and entry["status"] in (journal.INTENDED, journal.UNKNOWN)
+        if unconfirmed:
+            # An earlier attempt was intended (and perhaps sent) but never confirmed:
+            # a pause between the intent and the request, a lost answer, a process
+            # that died. The pull request is not merged, so that attempt merged
+            # nothing; it is closed as such. Its gate decision is old: base, CI,
+            # rules, approvals and rights may have changed since, so nothing is
+            # sent on it. The gate reads every fact again first (D-057).
+            journal.fail(state, key, now=now, error=(
+                f"not merged: pull request #{number} was {pull.state} and not merged at {_short(pull.head_sha)} "
+                f"when it was read again; earlier: {entry['error'] or 'the request was not confirmed'}"
+            ))
+        if pull.state != "open" or pull.head_sha != head or unconfirmed:
+            # Closed, or moved since the gate looked, or the decision is old: the gate decides again and names it.
             self._back_to_gate(state, phase_id)
-            return [{"event": "merge_not_sent", "phase": phase_id, "pr": number,
-                     "reason": f"pull request #{number} is {pull.state} at {_short(pull.head_sha)}, "
-                               f"the gate allowed {_short(head)}"}]
+            why = (
+                f"pull request #{number} is {pull.state} at {_short(pull.head_sha)}, the gate allowed {_short(head)}"
+                if pull.state != "open" or pull.head_sha != head
+                else f"attempt {entry['attempts']} of the merge at {_short(head)} was not confirmed; the gate "
+                     "decides again on fresh facts"
+            )
+            return [{"event": "merge_not_sent", "phase": phase_id, "pr": number, "reason": why}]
         answer = rights.permit(state, "merge", repo=slug, branch=target, now=now)
         if not answer.ok:
             self._back_to_gate(state, phase_id)
@@ -2277,11 +2316,14 @@ class Engine:
         head, number = record["merge"]["head"], int(record["pr"])
         hub = self._hub(state)
         what = f"{error.code}: {error.message}"
+        target = state["repo"]["target"]
         try:
             pull = hub.get_pull(number)
-            hub.branch_sha(state["repo"]["target"])
+            target_sha = hub.branch_sha(target)
         except GitHubError as again:
             return [_block(state, "merge_unknown", now=now, detail=f"{what}; then {again.message}", recheck=True)]
+        # Both are read before anything else happens, and the target is named in the stop.
+        where = f"; {target} is at {_short(target_sha)}" if target_sha else f"; {target} was not found"
         if pull.merged and pull.head_sha == head:
             entry = journal.find(state, key)
             if entry is not None and entry["status"] != journal.DONE:
@@ -2294,10 +2336,10 @@ class Engine:
             return [_block(state, "merged_unreviewed", now=now, detail=detail)]
         if not definite:
             # Not merged, as far as GitHub shows now. The next attempt reads first again.
-            return [_block(state, "merge_unknown", now=now, detail=what, recheck=True)]
+            return [_block(state, "merge_unknown", now=now, detail=what + where, recheck=True)]
         self._back_to_gate(state, phase_id)
         moved = "" if pull.head_sha == head else f"; the head moved to {_short(pull.head_sha)}"
-        return [_block(state, "merge_refused", now=now, detail=what + moved, recheck=True)]
+        return [_block(state, "merge_refused", now=now, detail=what + moved + where, recheck=True)]
 
     def _post_merge(self, state: dict[str, Any], pending: Pending, now: str) -> list[dict[str, Any]]:
         """Confirm the merge on the target branch and run the agreed checks on it (R-GATE-6, D-058).
@@ -2308,6 +2350,9 @@ class Engine:
         phase_id = str(pending.phase_id)
         record = state["execution"]["phases"][phase_id]
         target, number = state["repo"]["target"], int(record["pr"])
+        # A check after the merge that ran nothing, recorded while the phase stayed
+        # here, was shown to the owner with the items of the plan (see below).
+        shown = record["post_merge"] is not None and record["post_merge"]["status"] == verify.STATUS_ABSENT
         hub = self._hub(state)
         try:
             name = self._repo_name(state, hub)
@@ -2374,8 +2419,23 @@ class Engine:
             detail = f"{target} at {_short(target_sha)}: {_names(failed)} failed"
             events.append(_block(state, "post_merge_failed", now=now, detail=detail, recheck=True))
             return events
+        items = [str(item) for item in phase_plan(state, phase_id).get("post_merge") or []]
+        unchecked = items if verification.status == verify.STATUS_ABSENT else []
+        if unchecked and not shown:
+            # Nothing ran on the target, and the plan names what is to be checked
+            # after the merge: the phase is not marked done silently. The owner is
+            # shown the items once; their resume records the phase as done, with
+            # the items listed as not checked by the module.
+            detail = f"{target} at {_short(target_sha)}, items of the plan: " + "; ".join(unchecked)
+            events.append(_block(state, "post_merge_unchecked", now=now, detail=detail, recheck=True))
+            return events
         record["stage"] = "DONE"
-        events.append({"event": "phase_done", "phase": phase_id, "merge_sha": merge_sha, "target_sha": target_sha})
+        done: dict[str, Any] = {
+            "event": "phase_done", "phase": phase_id, "merge_sha": merge_sha, "target_sha": target_sha,
+        }
+        if unchecked:
+            done["unchecked"] = unchecked
+        events.append(done)
         return events
 
     # -- execution: results of the agents -------------------------------------------
@@ -2501,6 +2561,10 @@ class Engine:
         ]
         # The evidence an expert found against a finding was given to this
         # review; the report decides, and the evidence is not given again.
+        # When the review keeps changes requested on the head an expert's
+        # rejection was about, the rejection settled nothing: that is an
+        # unsuccessful round (D-063, D-066).
+        after_rejection = any(item["sha"] == record["head_sha"] for item in record["disputes"]["contested"])
         record["disputes"]["contested"] = []
         if verdict == "PASS":
             record["open_findings"] = []
@@ -2515,7 +2579,8 @@ class Engine:
             record["fix_rounds"] += 1
             record["stage"] = "FIX"
             errors = review.errors_of(entry)
-            events += self._failed(state, phase_id, source="review", errors=errors, now=now, round=record["round"])
+            events += self._failed(state, phase_id, source="review", errors=errors, now=now, round=record["round"],
+                                   after_rejection=after_rejection)
         else:
             events.append(_block(state, "review_blocked", now=now, detail="; ".join(entry["unverified"])))
         return events
@@ -2531,6 +2596,7 @@ class Engine:
         errors: list[dict[str, str]],
         now: str,
         round: int | None = None,
+        after_rejection: bool = False,
     ) -> list[dict[str, Any]]:
         """Record a failure of the phase and decide what follows: a fix, an analysis or the owner.
 
@@ -2552,6 +2618,7 @@ class Engine:
             same_error=state["loop_limits"]["same_error"],
             now=now,
             round=round,
+            after_rejection=after_rejection,
         )
         events: list[dict[str, Any]] = [
             {
@@ -2623,10 +2690,11 @@ class Engine:
     ) -> list[dict[str, Any]]:
         """The Implementer disputes findings: nothing is committed, a fresh expert decides.
 
-        A finding is disputed once per phase. A second dispute of the same
-        finding (after an expert upheld it, or after the Reviewer kept it
-        against an expert's evidence) is not settled by another round: it
-        goes to the owner.
+        A finding is disputed once per phase, and a head once: a second
+        dispute of the same finding (after an expert upheld it, or after the
+        Reviewer kept it against an expert's evidence), or any second dispute
+        on the same head, whatever the words of its findings, is not settled
+        by another round: it goes to the owner (D-066).
         """
         record = state["execution"]["phases"][phase_id]
         disputes = record["disputes"]
@@ -2651,6 +2719,17 @@ class Engine:
                 for item in again
             )
             return [_block(state, "dispute_unsettled", now=now, detail=f"{phase_id}: disputed again: {named}")]
+        head = record["head_sha"]
+        earlier = [entry for entry in disputes["results"] if entry["sha"] == head]
+        if earlier:
+            # The Reviewer and the Implementer still disagree about this commit
+            # after an expert decided: rewording a finding does not open a new round.
+            decided = ", ".join(f"{entry['finding']} {entry['outcome']}" for entry in earlier)
+            detail = (
+                f"{phase_id}: a second dispute on the same head {head}: dispute {earlier[0]['n']} decided "
+                f"{decided}; now disputed: {', '.join(item['id'] for item in items)}"
+            )
+            return [_block(state, "dispute_unsettled", now=now, detail=detail)]
         disputes["count"] += 1
         disputes["pending"] = {
             "n": disputes["count"],

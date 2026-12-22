@@ -14,10 +14,12 @@ limits of the run (``state["loop_limits"]``) decide what follows:
   are used up the run goes to the owner.
 
 A fix round is unsuccessful when the commit it made fails again (checks or
-review), or when an expert upholds a finding the Implementer disputed. A
-failure on a head that already failed (an updated review of the same
-commit) is not a new attempt and is not counted again. No limit ever
-approves anything: every outcome here is "fix", "analyse" or "stop".
+review), when an expert upholds a finding the Implementer disputed, or when
+an expert rejected a finding and the updated review of the same commit
+still requests changes: the dispute settled nothing. Any other failure on a
+head that already failed (an updated review of the same commit) is not a
+new attempt and is not counted again. No limit ever approves anything:
+every outcome here is "fix", "analyse" or "stop".
 
 Every function is pure: it changes the record it is given and returns what
 happened, so that the engine can save it in the same change set.
@@ -82,17 +84,21 @@ def record_failure(
     same_error: int,
     now: str,
     round: int | None = None,
+    after_rejection: bool = False,
 ) -> tuple[dict[str, Any], dict[str, Any] | None]:
     """Record one failure in ``loop``; the history entry and a newly assigned method, if any.
 
     ``fix`` says whether the failing head was made by a fix round. A dispute
     that was upheld is always an unsuccessful round and never a new head.
+    ``after_rejection`` says that an expert rejected a finding on this head
+    and the updated review still requests changes: that round is counted
+    too, although the head is not new.
     """
     if source not in SOURCES:
         raise ValueError(f"unknown source of a failure: {source!r}")
     previous = _previous(loop)
     new_head = previous is None or previous["sha"] != sha
-    counted = True if source == "dispute" else (fix and new_head)
+    counted = True if source == "dispute" or after_rejection else (fix and new_head)
     entry = {
         "n": len(loop["failures"]) + 1,
         "source": source,

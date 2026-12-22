@@ -92,9 +92,17 @@ def sha256_text(text: str) -> str:
 
 
 # What changes between two runs of the same failing check without saying
-# anything about the error: commit hashes, times, durations, addresses, the
-# directories of temporary copies and the line numbers of a traceback.
+# anything about the error: the summaries and progress lines of a test
+# runner (a fix adds its regression test, so the counts change), commit
+# hashes, times, durations, addresses, the directories of temporary copies
+# and the line numbers of a traceback. The failing tests and their messages
+# stay: they are the error.
 _NOISE = (
+    (re.compile(r"(?im)^ran \d+ tests? in .*$"), "ran <n> tests"),
+    (re.compile(r"(?m)^(?:OK|FAILED)(?: \([^)\n]*\))?[ \t]*$"), "<result>"),
+    (re.compile(r"(?m)^=+ \d+ [a-z]+(?:, \d+ [a-z]+)* in [^\n=]*=+[ \t]*$"), "<result>"),
+    (re.compile(r"(?m)^[.FEsxu]+[ \t]*$"), "<progress>"),
+    (re.compile(r"(?m)^(\S+\.py) [.FEsxX]+(?:[ \t]+\[ *\d+%\])?[ \t]*$"), r"\1 <progress>"),
     (re.compile(r"\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?"), "<time>"),
     (re.compile(r"\b\d{1,2}:\d{2}:\d{2}(?:\.\d+)?\b"), "<time>"),
     (re.compile(r"\b0x[0-9A-Fa-f]+\b"), "<address>"),
@@ -108,10 +116,11 @@ _NOISE = (
 def normalize_output(text: str) -> str:
     """``text`` without what differs between two runs of the same error.
 
-    Used for fingerprints only: hashes, times, durations, memory addresses,
-    the directory part of absolute paths (a temporary copy has a new name
-    every time) and line numbers are replaced by placeholders, the case and
-    the white space are made uniform.
+    Used for fingerprints only: the count and progress lines of ``unittest``
+    and ``pytest``, hashes, times, durations, memory addresses, the
+    directory part of absolute paths (a temporary copy has a new name every
+    time) and line numbers are replaced by placeholders, the case and the
+    white space are made uniform.
     """
     for pattern, replacement in _NOISE:
         text = pattern.sub(replacement, text)

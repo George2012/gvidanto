@@ -60,6 +60,29 @@ class FingerprintTest(unittest.TestCase):
         self.assertEqual(verify.failure_fingerprint(one), verify.failure_fingerprint(two))
         self.assertEqual(len(verify.failure_fingerprint(one)), 16)
 
+    def test_a_new_test_does_not_change_the_fingerprint_of_the_same_failure(self):
+        """Review of P3, F3: the regression test a fix adds changes the counts, not the error."""
+        one = failed_check(
+            ".F.\n======\nFAIL: test_b (tests.test_b.BTest.test_b)\nAssertionError: 1 != 2\n------\n"
+            "Ran 3 tests in 0.004s\n\nFAILED (failures=1)"
+        )
+        two = failed_check(
+            ".F..s\n======\nFAIL: test_b (tests.test_b.BTest.test_b)\nAssertionError: 1 != 2\n------\n"
+            "Ran 5 tests in 0.006s\n\nFAILED (failures=1, skipped=1)"
+        )
+        self.assertEqual(verify.failure_fingerprint(one), verify.failure_fingerprint(two))
+        pytest_one = failed_check("tests/test_b.py .F.  [100%]\nFAILED tests/test_b.py::test_b - assert 1 == 2\n"
+                                  "==== 1 failed, 2 passed in 0.10s ====")
+        pytest_two = failed_check("tests/test_b.py .F..s  [100%]\nFAILED tests/test_b.py::test_b - assert 1 == 2\n"
+                                  "==== 1 failed, 3 passed, 1 skipped in 0.12s ====")
+        self.assertEqual(verify.failure_fingerprint(pytest_one), verify.failure_fingerprint(pytest_two))
+        # Another failing test, or another assertion, is still another error.
+        other_test = failed_check(two["excerpt"].replace("FAIL: test_b (tests.test_b.BTest.test_b)",
+                                                         "FAIL: test_c (tests.test_b.BTest.test_c)"))
+        other_assertion = failed_check(two["excerpt"].replace("1 != 2", "1 != 3"))
+        for other in (other_test, other_assertion):
+            self.assertNotEqual(verify.failure_fingerprint(one), verify.failure_fingerprint(other))
+
     def test_another_check_another_error_or_a_timeout_is_another_fingerprint(self):
         base = failed_check("AssertionError: 1 != 2")
         others = (
@@ -106,13 +129,14 @@ def error(fingerprint: str = "f1", label: str = "check unit: exit code 1") -> di
 
 
 class LoopTest(unittest.TestCase):
-    def fail(self, loop, sha, errors=None, *, fix=True, source="verify", same_error=2):
+    def failure(self, loop, sha, errors=None, *, fix=True, source="verify", same_error=2):
+        """Record one failure (named so that it does not hide ``TestCase.fail``)."""
         return loops.record_failure(loop, source=source, sha=sha, errors=errors or [error()], fix=fix,
                                     same_error=same_error, now=NOW)
 
     def test_the_first_implementation_failing_is_not_an_unsuccessful_fix_round(self):
         loop = fresh()
-        entry, assigned = self.fail(loop, SHA_A, fix=False)
+        entry, assigned = self.failure(loop, SHA_A, fix=False)
         self.assertFalse(entry["counted"])
         self.assertEqual(loop["unsuccessful"], 0)
         self.assertIsNone(assigned)
@@ -120,30 +144,30 @@ class LoopTest(unittest.TestCase):
 
     def test_the_same_error_on_a_new_head_assigns_another_method(self):
         loop = fresh()
-        self.fail(loop, SHA_A, fix=False)
-        entry, assigned = self.fail(loop, SHA_B)
+        self.failure(loop, SHA_A, fix=False)
+        entry, assigned = self.failure(loop, SHA_B)
         self.assertTrue(entry["counted"])
         self.assertEqual(assigned["method"], "reproduce")
         self.assertEqual(assigned["count"], 2)
-        _, again = self.fail(loop, SHA_C)
+        _, again = self.failure(loop, SHA_C)
         self.assertEqual(again["method"], "bisect")  # each repetition gets the next method
         self.assertEqual([item["method"] for item in loop["methods"]], ["reproduce", "bisect"])
 
     def test_a_different_error_resets_the_repetition_count(self):
         loop = fresh()
-        self.fail(loop, SHA_A, fix=False)
-        _, assigned = self.fail(loop, SHA_B, [error("f2", "check lint: exit code 1")])
+        self.failure(loop, SHA_A, fix=False)
+        _, assigned = self.failure(loop, SHA_B, [error("f2", "check lint: exit code 1")])
         self.assertIsNone(assigned)
         self.assertEqual(loop["streaks"], {"f2": {"count": 1, "label": "check lint: exit code 1", "sha": SHA_B}})
-        _, assigned = self.fail(loop, SHA_C, [error("f1")])
+        _, assigned = self.failure(loop, SHA_C, [error("f1")])
         self.assertIsNone(assigned)  # f1 came back after a gap: its count starts again
         self.assertEqual(loop["streaks"]["f1"]["count"], 1)
 
     def test_a_repeat_on_the_same_head_is_not_progress_and_not_counted(self):
         loop = fresh()
-        self.fail(loop, SHA_A, fix=False)
-        self.fail(loop, SHA_B)
-        entry, assigned = self.fail(loop, SHA_B, source="review")
+        self.failure(loop, SHA_A, fix=False)
+        self.failure(loop, SHA_B)
+        entry, assigned = self.failure(loop, SHA_B, source="review")
         self.assertFalse(entry["counted"])
         self.assertIsNone(assigned)
         self.assertEqual(loop["unsuccessful"], 1)
@@ -151,44 +175,92 @@ class LoopTest(unittest.TestCase):
 
     def test_a_larger_same_error_limit_waits_longer(self):
         loop = fresh()
-        self.fail(loop, SHA_A, fix=False, same_error=3)
-        _, first = self.fail(loop, SHA_B, same_error=3)
-        _, second = self.fail(loop, SHA_C, same_error=3)
+        self.failure(loop, SHA_A, fix=False, same_error=3)
+        _, first = self.failure(loop, SHA_B, same_error=3)
+        _, second = self.failure(loop, SHA_C, same_error=3)
         self.assertIsNone(first)
         self.assertEqual(second["method"], "reproduce")
 
     def test_an_upheld_dispute_counts_but_is_no_new_head(self):
         loop = fresh()
-        self.fail(loop, SHA_A, fix=False, source="review")
-        entry, assigned = self.fail(loop, SHA_A, source="dispute", fix=False)
+        self.failure(loop, SHA_A, fix=False, source="review")
+        entry, assigned = self.failure(loop, SHA_A, source="dispute", fix=False)
         self.assertTrue(entry["counted"])
         self.assertIsNone(assigned)
         self.assertEqual(loop["unsuccessful"], 1)
 
     def test_fix_rounds_lead_to_an_analysis_then_after_analysis_to_the_owner(self):
         loop = fresh()
-        self.fail(loop, SHA_A, fix=False)
+        self.failure(loop, SHA_A, fix=False)
         for sha in (SHA_B, SHA_C):
-            self.fail(loop, sha)
+            self.failure(loop, sha)
             self.assertEqual(loops.outcome(loop, LIMITS), loops.OUTCOME_FIX)
-        self.fail(loop, SHA_D)
+        self.failure(loop, SHA_D)
         self.assertEqual(loop["unsuccessful"], 3)
         self.assertEqual(loops.outcome(loop, LIMITS), loops.OUTCOME_ANALYZE)
         loop["analyses"].append({"analysis": 1})
         loop["since_analysis"] = 0
         self.assertEqual(loops.outcome(loop, LIMITS), loops.OUTCOME_FIX)
-        self.fail(loop, "e" * 40)
+        self.failure(loop, "e" * 40)
         self.assertEqual(loop["since_analysis"], 1)
         self.assertEqual(loops.outcome(loop, LIMITS), loops.OUTCOME_STOP)
         self.assertEqual(loops.outcome(loop, dict(LIMITS, after_analysis=2)), loops.OUTCOME_FIX)
 
-    def test_no_outcome_is_an_approval(self):
-        self.assertEqual({loops.OUTCOME_FIX, loops.OUTCOME_ANALYZE, loops.OUTCOME_STOP}, {"fix", "analyze", "stop"})
+    def test_more_failures_never_lead_away_from_a_stop(self):
+        """Review of P3, F7: whatever the limits and the failures, the loop ends with the owner, never a pass.
+
+        Every outcome is a fix, an analysis or a stop; the counter never goes
+        down; and once the run must stop, more failures (of any source) keep
+        it stopped.
+        """
+        sources = ("verify", "review", "dispute")
+        for fix_rounds in (1, 2, 3):
+            for after_analysis in (0, 1, 2):
+                limits = dict(LIMITS, fix_rounds=fix_rounds, after_analysis=after_analysis)
+                with self.subTest(limits=limits):
+                    loop = fresh()
+                    self.failure(loop, SHA_A, fix=False)
+                    seen, stopped_at, unsuccessful = [], None, 0
+                    for index in range(12):
+                        sha = f"{index + 1:040x}"
+                        self.failure(loop, sha, source=sources[index % 3])
+                        decision = loops.outcome(loop, limits)
+                        self.assertIn(decision, (loops.OUTCOME_FIX, loops.OUTCOME_ANALYZE, loops.OUTCOME_STOP))
+                        self.assertGreaterEqual(loop["unsuccessful"], unsuccessful)
+                        unsuccessful = loop["unsuccessful"]
+                        if stopped_at is not None:
+                            self.assertEqual(decision, loops.OUTCOME_STOP, seen)
+                        seen.append(decision)
+                        if decision == loops.OUTCOME_ANALYZE:
+                            # What the engine records with the expert's analysis, and what follows it.
+                            loop["analyses"].append({"analysis": 1})
+                            loop["since_analysis"] = 0
+                            decision = loops.outcome(loop, limits)
+                            self.assertEqual(decision, loops.OUTCOME_STOP if after_analysis == 0
+                                             else loops.OUTCOME_FIX)
+                        if decision == loops.OUTCOME_STOP and stopped_at is None:
+                            stopped_at = index
+                    self.assertEqual(seen.count(loops.OUTCOME_ANALYZE), 1, seen)
+                    self.assertEqual(seen.index(loops.OUTCOME_ANALYZE), fix_rounds - 1, seen)
+                    self.assertEqual(stopped_at, fix_rounds - 1 + after_analysis, seen)
+
+    def test_a_review_that_keeps_changes_after_a_rejection_is_counted(self):
+        """Review of P3, F2: the same head failing again after an expert rejected a finding is a lost round."""
+        loop = fresh()
+        self.failure(loop, SHA_A, fix=False, source="review")
+        entry, _ = loops.record_failure(loop, source="review", sha=SHA_A, errors=[error("f2")], fix=False,
+                                        same_error=2, now=NOW, after_rejection=True)
+        self.assertTrue(entry["counted"])
+        self.assertEqual(loop["unsuccessful"], 1)
+        # Without a rejection before it, an updated review of the same head is still not counted again.
+        entry, _ = self.failure(loop, SHA_A, [error("f2")], fix=False, source="review")
+        self.assertFalse(entry["counted"])
+        self.assertEqual(loop["unsuccessful"], 1)
 
     def test_the_history_names_commits_and_fingerprints(self):
         loop = fresh()
-        self.fail(loop, SHA_A, fix=False)
-        self.fail(loop, SHA_B)
+        self.failure(loop, SHA_A, fix=False)
+        self.failure(loop, SHA_B)
         lines = loops.history_lines(loop)
         self.assertEqual(lines[0], f"failure 1 (verify, not counted as a fix round) on {SHA_A}: "
                                    "check unit: exit code 1 [fingerprint f1]")
@@ -196,7 +268,7 @@ class LoopTest(unittest.TestCase):
 
     def test_an_unknown_source_is_refused(self):
         with self.assertRaises(ValueError):
-            self.fail(fresh(), SHA_A, source="owner")
+            self.failure(fresh(), SHA_A, source="owner")
 
 
 class LimitsTest(unittest.TestCase):
