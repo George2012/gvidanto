@@ -8,7 +8,7 @@ A Claude Code plugin. The repository root is the plugin root.
 | --- | --- |
 | `.claude-plugin/plugin.json` | Plugin manifest. Its version equals `gvidanto.__version__`. |
 | `skills/<name>/SKILL.md` | User commands, invoked as `/gvidanto:<name>`. |
-| `agents/<name>.md` | Role definitions, launched as `gvidanto:<name>`. |
+| `agents/<name>.md` | Role definitions, launched as `gvidanto:<name>`: `planner`, `implementer`, `reviewer`, and `expert` for disputes and analyses. |
 | `gvidanto/` | Control module: Python 3.11+, standard library only. |
 | `scripts/gvidanto.py` | Launcher. Skills call it through `${CLAUDE_PLUGIN_ROOT}`. |
 | `tests/` | `unittest` suite. `_support.py` holds the fakes. |
@@ -22,8 +22,9 @@ A Claude Code plugin. The repository root is the plugin root.
 
 | Module | Role |
 | --- | --- |
-| `cli.py` | Commands: `doctor`, `actions`, `start`, `step`, `submit`, `status`, `pause`, `resume`, `order`, `archive`, `demo`, `observe`. `start` takes `--merge-method` and `--store-public` among its options. |
-| `engine.py` | The pure rule `next_action`, the handlers of submissions, the module's own actions (push, pull request, merge gate, merge, check after the merge), the lease, pause and recovery. |
+| `cli.py` | Commands: `doctor`, `actions`, `start`, `step`, `submit`, `status`, `pause`, `limit`, `resume`, `order`, `archive`, `demo`, `observe`. `start` takes `--merge-method` and `--store-public` among its options; `limit` takes `--until`. |
+| `engine.py` | The pure rule `next_action`, the handlers of submissions, the module's own actions (push, pull request, merge gate, merge, check after the merge), the lease, pause, the usage limit, the identifiers of issued actions and recovery. |
+| `loop.py`, `expert.py` | Loop protection: failures with their fingerprints, diagnostic methods, the counters and what follows them; validation of the expert's dispute and analysis reports. |
 | `actions.py` | The closed list of actions and who performs each. |
 | `state.py`, `store.py`, `branchstore.py`, `render.py` | State schema; the local store under `<project>/.gvidanto/`; the store on a service branch; the generated `PLAN.md`, `DECISIONS.md`, `STATUS.md`. |
 | `intake.py`, `survey.py`, `plan.py`, `review.py`, `agentio.py` | Mode detection; questions, answers and rights; plan and review-report validation; reading an agent's result. |

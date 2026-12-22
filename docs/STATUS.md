@@ -13,7 +13,7 @@ commit.
 | P0 Environment check | Merged | Documents, manifest, action schema, read-only REST adapter, `doctor` |
 | P1 Working minimum | Merged | Engine, three roles, both input modes, survey and planning, one phase with verification and review, generated documents, pause and resume, offline demo |
 | P2 GitHub and storage | Merged | GitHub interface with REST and simulator implementations, merge gate, CI waiting, rights with scope and expiry, journal of external writes, lease, store on a service branch, `observe` |
-| P3 Full cycle | In progress (part A) | Merge through the GitHub interface, check after the merge, the next phase from the updated target, pause before every write, foreign pull requests, two-phase demo. Part B (loop protection, disputes, wait states) is open |
+| P3 Full cycle | In progress (parts A and B implemented, not yet reviewed) | Merge through the GitHub interface, check after the merge, the next phase from the updated target, pause before every write, foreign pull requests, two-phase demo; loop protection, disputes settled by a fresh expert, the wait states of an idle or limited run |
 | P4 Cloud and local release | Not started | |
 
 ## P0 criteria
@@ -72,10 +72,10 @@ commit.
 | P3-AC3 | Done | `tests/test_engine.py` (`AfterMergeTest`: the second phase's base is the first merge commit and its branch contains it), `tests/test_demo.py` (`SequenceTest`) |
 | P3-AC4 | Done | `tests/test_engine.py` (`AfterMergeTest`: two phases without a manual continue; every save of a two-phase run dies once and the run ends with two pull requests, two merges, one attempt each and the same files on the target) |
 | P3-AC5 | Done | `tests/test_engine.py` (`PauseMergeTest`: a pause after the gate, a pause between the intent and the request, a manager that lost the lease sends no merge; step, status, pause and a submission leave the run paused, only `resume` merges; nothing is closed or deleted), `PauseTest` |
-| P3-AC6 | Open (part B) | |
-| P3-AC7 | Open (part B) | |
+| P3-AC6 | Done | `gvidanto/loop.py`, `gvidanto/textutil.py` (`normalize_output`, `fingerprint`), `gvidanto/verify.py` (`failure_fingerprint`), `gvidanto/review.py` (`finding_fingerprint`, `errors_of`); `tests/test_loop.py` (`NormalizeTest`, `FingerprintTest`, `LoopTest`: the first implementation is not a fix round, the same error on a new head changes the method, a repeat on the same head is not counted, `test_no_outcome_is_an_approval`; `LimitsTest`); `tests/test_engine.py` (`LoopProtectionTest`: failing checks change the method, then get an analysis by an expert, then stop for the owner with the history and one question; repeated review findings reach the owner and never pass; a fix round is counted once when its save is interrupted; `ExecutionTest.test_fix_rounds_are_limited_and_the_limit_approves_nothing`, `ValidatorTest.test_the_loop_limits_of_a_request`, `NextActionTest.test_a_stop_that_needs_the_owner_is_not_a_question`), `tests/test_state.py` (schema 4 and its upgrade), `tests/test_briefs.py` (`ExpertBriefTest`) |
+| P3-AC7 | Done | `gvidanto/expert.py`, `agents/expert.md`, the `DISPUTE` and `ANALYZE` actions; `tests/test_loop.py` (`DisputeReportTest`: a rejection needs an example or a check the module ran, the Reviewer or the Implementer cannot settle their own dispute, a report for another head, round or dispute is refused; `AnalysisReportTest`); `tests/test_engine.py` (`DisputeTest`: a rejected finding goes to an updated review of the same head; an upheld finding must be fixed and disputing it again asks the owner; two inconclusive reports ask the owner; `ExecutionTest.test_a_disputed_finding_commits_nothing`), `tests/test_briefs.py` (`ExpertBriefTest`: the Implementer's note is data, its summary is not shown), `tests/test_definitions.py` (the expert can only read and is launched fresh for every action) |
 | P3-AC8 | Done | `tests/test_engine.py` (`GateTest`: a first review without findings is merged), `tests/test_demo.py` (`SequenceTest`: phase P2 passes its first review and is merged) |
-| P3-AC9 | Open (part B) | |
+| P3-AC9 | Done (simulated: no real usage limit, no real scheduled wake-up) | `gvidanto/render.py` (`waiting`, the `Waiting` section of `STATUS.md`), `gvidanto/engine.py` (`action_key`, `limit`), the command `limit`; `tests/test_engine.py` (`IdleTest`: an overdue action is issued again with the same id and answered once; a sudden stop is continued from the last save with the same action; `LimitTest`: a limit without a time says it is unknown, the result issued before the limit is taken once, a pause stays distinct from a limit; `NoWakeUpTest`: a gate that cannot decide says nothing watches it and `resume` continues; `NextActionTest`: a recorded limit issues nothing, the identifier of an agent action follows the work), `tests/test_render.py` (`DistinctWaitTest`), `tests/test_cli.py` (`RunCommandTest.test_the_usage_limit_is_recorded_and_only_resume_continues`) |
 | P3-AC10 | Done | `python scripts/gvidanto.py demo` prints every action, the module's included, and reconciles the simulated origin; `tests/test_demo.py` (`SequenceTest`, `ClaimsTest`: every broken claim and every difference of the origin is named and fails the run) |
 | P3-AC11 | Done | `gvidanto/gate.py` (the author is part of the identity), `tests/test_gate.py`, `tests/test_engine.py` (`ForeignPullTest`: another author or a fork at the gate, merged or not; another pull request of the branch; at the merge; after the merge) |
 
@@ -98,8 +98,14 @@ commit.
 - A merge the owner made by hand at the reviewed head is taken over; a
   pull request that somebody re-opened after the run's merge is not looked at
   again.
-- Loop protection beyond the fix-round limit, disputes settled by a fresh
-  expert and the wait states of a long idle run are P3 part B.
+- The Claude usage limit is not observed by the module: it is recorded with
+  `gvidanto limit` (no skill runs that command), and its reset time is shown
+  only when one was given. A real usage limit and a real scheduled wake-up
+  were not exercised; the tests simulate the clock (`docs/CAPABILITIES.md`).
+- The expert's independence is checked by identifiers: the module refuses a
+  report from the Reviewer or the Implementer of the phase, but that the
+  Manager really launched a new subagent rests on the skills' instruction.
+  No live session has run a `DISPUTE` or an `ANALYZE` action yet.
 - Branch rules that cannot be read (for example classic protection without
   administrator rights) make the gate refuse; it never assumes there are none.
 - The store on a service branch is offered only where no workflow is active
@@ -147,8 +153,9 @@ commit.
   runs two suites reports the counts of the second; its exit code decides.
 - The simulator accepts a pull request whose head is behind its base, where
   GitHub would refuse it.
-- When the Implementer disputes a review finding, the run stops and asks the
-  owner. The module cannot yet record the owner's ruling and continue.
+- A stop for the owner after loop protection or an unsettled dispute asks
+  one question, but the module cannot yet record the owner's answer and
+  continue the phase; `resume` keeps the stop, and `archive` closes the run.
 - A run is closed with `archive` on the owner's word; its branches and work
   trees stay and are not cleaned up by the module.
 - A request file may carry rights that were decided beforehand (`grants`).
@@ -166,5 +173,5 @@ commit.
 
 ## Next step
 
-P3 Full cycle, started from the default branch after the P2 pull request is
-merged and verified.
+The independent review of P3 (parts A and B) and its merge; then P4 Cloud
+and local release.

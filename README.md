@@ -34,6 +34,19 @@ check. You do not relay messages between agents.
   phase start, from the updated target. A run can be paused before any of
   these writes, and a new session continues it from the stored state; one
   session holds a run at a time.
+- Loop protection and disputes. When the same error comes back, the next fix
+  gets another diagnostic method; after three unsuccessful fix rounds a fresh
+  expert analyses the failures, and after one more the phase stops for you
+  with the evidence and one question. A finding the Implementer disputes is
+  settled by a fresh expert from evidence, and only an updated review can
+  drop it. No limit ever approves a change. The counters can be set per run
+  in the request file (`"loop": {"same_error": 2, "fix_rounds": 3,
+  "after_analysis": 1}`).
+- `gvidanto limit --repo <project> [--until <UTC time>]` records that the
+  Claude usage limit was reached; `/gvidanto:resume` continues the run.
+  `/gvidanto:status` tells an idle run, a run at the usage limit, a run that
+  waits for an outside fact and a paused run apart, and says when nothing
+  will wake the run by itself.
 - `gvidanto observe --repo <project> --pr <n>` — a read-only look at one pull
   request, as the merge gate sees it.
 - `gvidanto demo` — the same cycle offline, with scripted stand-ins for the
@@ -46,9 +59,11 @@ accepts a service branch (`--store branch`) in a public repository, where it
 publishes the memory of the run. `--simulate` keeps pull requests and merges
 in a simulator, so that nothing leaves the machine.
 
-What this version does **not** do yet: it cannot record the owner's ruling on
-a disputed finding and continue, and a merge through GitHub itself has not
-been run live yet (see [docs/CAPABILITIES.md](docs/CAPABILITIES.md)).
+What this version does **not** do yet: it cannot record the owner's answer
+after loop protection or an unsettled dispute stopped a phase and continue,
+it does not notice the usage limit by itself, and a merge through GitHub
+itself has not been run live yet (see
+[docs/CAPABILITIES.md](docs/CAPABILITIES.md)).
 
 ## Requirements
 
