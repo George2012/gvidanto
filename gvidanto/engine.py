@@ -1226,7 +1226,7 @@ class Engine:
                     f"the run {active!r} for target branch {state['repo']['target']!r} is active in this "
                     "project; one run at a time is supported, so no second run was started"
                 )
-            return self._step({"resumed_existing": True})
+            return self._reattach({"resumed_existing": True})
 
         plan_text: str | None = None
         source: dict[str, Any] | None = None
@@ -1245,7 +1245,7 @@ class Engine:
             active = self.store.active_project()
             if active is not None:
                 # Another checkout started a run on this service branch: it is continued, not doubled.
-                return self._step({"resumed_existing": True})
+                return self._reattach({"resumed_existing": True})
         detection = intake.detect(plan_text, from_plan_flag=True) if plan_text is not None else intake.detect(
             wanted["text"]
         )
@@ -1458,10 +1458,15 @@ class Engine:
         ``{"language": tag}``; nothing else can be handed in here.
         """
         language = _language_payload(payload) if payload is not None else None
-        state = self.store.load(self._active())
-        new = copy.deepcopy(state)
+        self._discover_store()
+        active = self._active()
+        state = self.store.load(active)
         now = self.clock()
         self._lease_free(state, now)  # refused while another manager holds the run
+        for event in self._restore_work(state):
+            # Only this checkout changed: the journal says so, the state stays as it is.
+            self.store.append_event(active, event)
+        new = copy.deepcopy(state)
         events: list[dict[str, Any]] = []
         if language is not None and language != new["language"]:
             new["language"] = language
@@ -1496,6 +1501,66 @@ class Engine:
             events += self._hold_for_agent(new, now)
             self.store.save(new, expected_revision=state["revision"], events=events)
         return self._step({})
+
+    def _discover_store(self) -> None:
+        """In a checkout that keeps no run itself, find the run on the service branch of the origin.
+
+        A fresh clone has no ``.gvidanto/``; a run kept on a service branch is
+        found there, when the origin holds exactly one. Nothing is written by
+        looking.
+        """
+        if isinstance(self.store, BranchStore) or (self.root / INDEX_NAME).exists():
+            return
+        git = Git(str(self.project), runner=self.runner)
+        if git.remote_url("origin") is None:
+            return
+        done = git.read_raw(["ls-remote", "--heads", "origin"])
+        if not done.ok:
+            return
+        prefix = "refs/heads/" + workspace.STORE_BRANCH_PREFIX
+        targets = sorted(
+            ref[len(prefix):]
+            for ref in (line.partition("\t")[2].strip() for line in done.stdout.splitlines())
+            if ref.startswith(prefix)
+        )
+        if not targets:
+            return
+        if len(targets) > 1:
+            raise StateError(
+                "the origin keeps runs on several service branches (" + ", ".join(targets) + "); start the run "
+                "again with its target branch to continue it"
+            )
+        self.store = BranchStore(self.root, self.project, target=targets[0], remote="origin", clock=self.clock,
+                                 runner=self.runner)
+
+    def _restore_work(self, state: dict[str, Any]) -> list[dict[str, Any]]:
+        """Recreate the branch and the work tree of the current phase when this checkout has neither.
+
+        That is the case in a fresh checkout that continues a run of another
+        one (a handover). The commit comes from the remote; when it is not
+        there, nothing is recreated and the run stops with the missing work.
+        Only the checkout changes: the state stays as it is.
+        """
+        current = state["execution"]["current"]
+        record = state["execution"]["phases"].get(current) if current is not None else None
+        if record is None or record["branch"] is None or record["stage"] in ("READY", "DONE", "STOPPED"):
+            return []
+        if len(self._missing_work(state)) != 2:
+            return []  # one of them is here: what is missing is named, not recreated (missing_work)
+        sha = record["head_sha"] or record["base_sha"]
+        try:
+            workspace.restore_phase(self.project, project_id=state["project_id"], phase_id=str(current), sha=sha,
+                                    runner=self.runner)
+        except (GitError, ProjectError) as error:
+            return [{"event": "work_not_restored", "phase": current, "reason": error.message}]
+        return [{"event": "work_restored", "phase": current, "branch": record["branch"], "sha": sha}]
+
+    def _reattach(self, extra: dict[str, Any]) -> Result:
+        """The next step of a run that already exists, after its work came back into this checkout."""
+        active = self._active()
+        for event in self._restore_work(self.store.load(active)):
+            self.store.append_event(active, event)
+        return self._step(extra)
 
     def order_execute(self, payload: Any) -> Result:
         """The owner's explicit order to execute a plan that was only requested."""

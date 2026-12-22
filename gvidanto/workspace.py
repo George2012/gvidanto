@@ -784,6 +784,96 @@ def prepare_phase(
     return PhaseWork(branch, path, base, True)
 
 
+def restore_phase(
+    project: os.PathLike[str] | str,
+    *,
+    project_id: str,
+    phase_id: str,
+    sha: str,
+    remote: str = "origin",
+    runner: proc.Runner = proc.run,
+) -> PhaseWork:
+    """Recreate the branch and the work tree of a phase at ``sha`` in a checkout that has neither.
+
+    This is how a run goes on in another checkout (a handover, P4-AC3): the
+    recorded commit comes from the remote, where the phase branch was pushed,
+    and nothing is guessed. A branch or a work tree that exists is never
+    replaced; a commit that is neither here nor on the remote is refused.
+    """
+    sha = _require_sha(sha, "sha")
+    path = worktree_path(project, project_id, phase_id)
+    branch = phase_branch(project_id, phase_id)
+    if not is_phase_branch(branch):
+        raise UsageError(f"these identifiers do not give a valid branch name: {branch!r}")
+    if not isinstance(remote, str) or _remote_name(remote) is not None:
+        raise UsageError(f"not a remote name: {remote!r}")
+    root = os.path.abspath(str(project))
+    git = _reader(root, runner)
+    top = git.toplevel()
+    if top is None or not same_path(top, root):
+        raise ProjectError(f"not the top directory of a Git work tree: {root}")
+    if _commit_of(git, f"refs/heads/{branch}") is not None or _registered_branch(git, path) is not _ABSENT:
+        raise ProjectError(f"the branch {branch} or its work tree exists in this checkout; nothing is restored over it")
+    if os.path.lexists(path) and (not path.is_dir() or any(path.iterdir())):
+        raise ProjectError(f"{path} exists and is not the work tree of this phase")
+    if _commit_of(git, sha) is None and git.remote_url(remote) is not None:
+        try:
+            GitWrite(root, runner, env=no_hook_env()).run(
+                ["fetch", "--quiet", "--no-tags", "--no-recurse-submodules", remote, branch]
+            )
+        except GitError:
+            pass  # the branch was never pushed: the commit is looked for below all the same
+    if _commit_of(git, sha) is None:
+        raise GitError(f"the recorded commit {sha[:12]} of {branch} is neither in this checkout nor on {remote}")
+    ensure_excluded(root, runner=runner)
+    write = GitWrite(root, runner)
+    write.run(["branch", "--no-track", branch, sha])
+    write.run(["worktree", "add", "--quiet", str(path), branch])
+    return PhaseWork(branch, path, sha, True)
+
+
+def fresh_checkout(
+    origin: os.PathLike[str] | str,
+    dest: os.PathLike[str] | str,
+    *,
+    target: str = "main",
+    author_name: str = "Demo Author",
+    author_email: str = "demo@example.invalid",
+    runner: proc.Runner = proc.run,
+) -> Path:
+    """A new clone of a sandbox ``origin`` in the new directory ``dest``, at the tip of ``target``.
+
+    It stands for "another environment" in the offline scenarios: nothing of
+    an earlier checkout is copied, only what the origin holds.
+    """
+    if not isinstance(target, str) or _branch(target) is not None:
+        raise UsageError(f"not a valid target branch name: {target!r}")
+    source = os.path.abspath(str(origin))
+    top = Path(os.path.abspath(str(dest)))
+    if os.path.lexists(top):
+        raise ProjectError(f"the directory for a fresh checkout already exists: {top}")
+    top.parent.mkdir(parents=True, exist_ok=True)
+    env = checkout_env()
+    try:
+        GitWrite(source, runner, env=env).run(["clone", "--quiet", "--no-checkout", "--no-hardlinks", source, str(top)])
+        _mark_sandbox(top)
+        write = GitWrite(top, runner, env=env)
+        settings = (
+            ("user.name", author_name), ("user.email", author_email),
+            ("commit.gpgsign", "false"), ("core.autocrlf", "false"),
+        )
+        for key, value in settings:
+            write.run(["config", "--local", key, value])
+        tip = _commit_of(_reader(top, runner), f"refs/remotes/origin/{target}")
+        if tip is None:
+            raise GitError(f"the origin has no branch {target!r}")
+        write.run(["checkout", "--quiet", "--detach", tip])
+    except BaseException:
+        remove_tree(top)
+        raise
+    return top
+
+
 def hook_env() -> dict[str, str]:
     """Environment of a Git command that may run a hook of a phase work tree.
 

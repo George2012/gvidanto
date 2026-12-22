@@ -225,6 +225,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     cmd.add_argument("--keep", metavar="DIR", help="build the sandbox in this new or empty directory and keep it")
     cmd.add_argument("--answers", choices=("A", "B"), default="A", help="which fictional owner answers (default: A)")
+    cmd.add_argument(
+        "--handover",
+        action="store_true",
+        help="run the handover scenario instead: a run on a service branch goes on in a fresh clone with a new "
+        "session after the first checkout was deleted",
+    )
     cmd.add_argument("--json", action="store_true", help="print JSON instead of text")
     return parser
 
@@ -462,6 +468,16 @@ def _cmd_demo(args: argparse.Namespace) -> int:
     # Imported here: the demo pulls in the whole engine, which no other command of this table needs at import.
     from gvidanto import demo
 
+    if args.handover:
+        from gvidanto import handover
+
+        if args.answers != "A":
+            raise UsageError("the handover scenario has one fictional owner; leave out --answers")
+        if not args.json:
+            return EXIT_OK if handover.run(args.keep).ok else EXIT_BLOCKED
+        found = handover.run(args.keep, out=io.StringIO())
+        _write(_dump(found.to_dict()))
+        return EXIT_OK if found.ok else EXIT_BLOCKED
     if not args.json:
         return EXIT_OK if demo.run(args.keep, answers=args.answers).ok else EXIT_BLOCKED
     result = demo.run(args.keep, answers=args.answers, out=io.StringIO())

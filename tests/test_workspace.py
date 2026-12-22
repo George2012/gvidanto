@@ -1306,6 +1306,58 @@ class PreparePhaseTest(RepositoryCase):
                     workspace.worktree_path(self.project, project_id, phase_id)
 
 
+class RestorePhaseTest(RepositoryCase):
+    """P4-AC3: a fresh checkout gets the branch and the work tree of a phase back from the remote."""
+
+    def pushed_phase(self) -> str:
+        """The phase is prepared, committed and pushed here; then this checkout is replaced by a fresh clone."""
+        _, sha = self.phase_with_commit()
+        real_git(self.project, "push", "--quiet", "origin", f"{sha}:refs/heads/{BRANCH}")
+        return sha
+
+    def test_a_fresh_clone_restores_the_pushed_commit_and_nothing_else(self) -> None:
+        sha = self.pushed_phase()
+        fresh = workspace.fresh_checkout(self.origin, self.base / "fresh clone", runner=self.runner)
+        self.assertTrue(workspace.is_sandbox(fresh))
+        self.assertEqual(rev(fresh, "HEAD"), self.first)
+        self.assertEqual(real_git(fresh, "status", "--porcelain"), "")
+        self.runner.calls.clear()
+        work = workspace.restore_phase(fresh, project_id=PROJECT_ID, phase_id=PHASE_ID, sha=sha, runner=self.runner)
+        tree = fresh / ".gvidanto" / "work" / PROJECT_ID / PHASE_ID
+        self.assertEqual(work, workspace.PhaseWork(BRANCH, tree, sha, True))
+        self.assertEqual((rev(fresh, "refs/heads/" + BRANCH), rev(tree, "HEAD")), (sha, sha))
+        self.assertEqual((tree / "src" / "app.py").read_bytes(), b"VALUE = 2\n")
+        # The clone has the commit already: no fetch, one branch and one work tree.
+        self.assertEqual(self.runner.writes(), [["branch", "--no-track", BRANCH, sha],
+                                                ["worktree", "add", "--quiet", str(tree), BRANCH]])
+        # Nothing is restored over what exists.
+        before = (refs(fresh), real_git(fresh, "worktree", "list", "--porcelain"))
+        with self.assertRaises(errors.ProjectError):
+            workspace.restore_phase(fresh, project_id=PROJECT_ID, phase_id=PHASE_ID, sha=sha, runner=self.runner)
+        self.assertEqual((refs(fresh), real_git(fresh, "worktree", "list", "--porcelain")), before)
+
+    def test_a_commit_that_is_nowhere_is_not_guessed(self) -> None:
+        sha = self.pushed_phase()
+        fresh = workspace.fresh_checkout(self.origin, self.base / "fresh", runner=self.runner)
+        missing = "e" * 40
+        before = (refs(fresh), real_git(fresh, "worktree", "list", "--porcelain"))
+        with self.assertRaises(errors.GitError) as caught:
+            workspace.restore_phase(fresh, project_id=PROJECT_ID, phase_id=PHASE_ID, sha=missing, runner=self.runner)
+        self.assertIn("neither in this checkout nor on origin", str(caught.exception))
+        self.assertEqual((refs(fresh), real_git(fresh, "worktree", "list", "--porcelain")), before)
+        self.assertNotIn("refs/heads/" + BRANCH, refs(fresh))
+        self.assertNotEqual(sha, missing)
+
+    def test_a_fresh_checkout_needs_a_new_directory(self) -> None:
+        taken = self.base / "taken"
+        taken.mkdir()
+        with self.assertRaises(errors.ProjectError):
+            workspace.fresh_checkout(self.origin, taken, runner=self.runner)
+        with self.assertRaises(errors.GitError):
+            workspace.fresh_checkout(self.origin, self.base / "no such branch", target="release", runner=self.runner)
+        self.assertFalse((self.base / "no such branch").exists())
+
+
 class CommitAllTest(RepositoryCase):
     def setUp(self) -> None:
         super().setUp()
