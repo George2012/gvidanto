@@ -14,6 +14,7 @@ import re
 from typing import Any, Iterable
 
 from gvidanto.errors import StateError, ValidationError
+from gvidanto.textutil import fingerprint, normalize_output, squeeze
 
 VERDICTS = ("PASS", "CHANGES_REQUESTED", "BLOCKED")
 RESULTS = ("PASS", "FAIL", "UNVERIFIED")
@@ -203,3 +204,42 @@ def validate_report(
     if problems:
         raise ValidationError("the review report is not valid", problems=problems)
     return copy.deepcopy({key: obj[key] for key in sorted(REPORT_KEYS)})
+
+
+# -- the identity of a repeated error (R-WAIT-9) ------------------------------------
+
+_FINDING_NAME = re.compile(r"\br[1-9][0-9]{0,3}\b")
+
+
+def finding_fingerprint(finding: dict[str, Any]) -> str:
+    """The identity of a blocking finding across rounds.
+
+    A new round numbers its findings again and may point at another line,
+    so neither counts: the file and the normalised text of what is expected
+    make the identity.
+    """
+    path = str(finding.get("path") or "").replace("\\", "/").strip().lower()
+    expected = _FINDING_NAME.sub("<finding>", normalize_output(str(finding.get("expected") or "")))
+    return fingerprint("finding", path, expected)
+
+
+def criterion_fingerprint(identifier: str) -> str:
+    """The identity of a failed criterion: the criterion itself."""
+    return fingerprint("criterion", identifier)
+
+
+def errors_of(report: dict[str, Any]) -> list[dict[str, str]]:
+    """The errors a report with changes requested names: blocking findings and failed criteria."""
+    errors: list[dict[str, str]] = []
+    for item in report.get("findings", []):
+        if item.get("blocking") is True:
+            place = str(item.get("path") or "") or "no file"
+            errors.append({
+                "fingerprint": finding_fingerprint(item),
+                "label": f"finding {item.get('id')} ({place}): {squeeze(str(item.get('expected') or ''))[:120]}",
+            })
+    for item in report.get("criteria", []):
+        if item.get("result") == "FAIL":
+            errors.append({"fingerprint": criterion_fingerprint(str(item.get("id"))),
+                           "label": f"criterion {item.get('id')} failed"})
+    return errors

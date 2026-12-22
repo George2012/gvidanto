@@ -91,6 +91,38 @@ def sha256_text(text: str) -> str:
     return sha256_bytes(text.encode("utf-8"))
 
 
+# What changes between two runs of the same failing check without saying
+# anything about the error: commit hashes, times, durations, addresses, the
+# directories of temporary copies and the line numbers of a traceback.
+_NOISE = (
+    (re.compile(r"\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?"), "<time>"),
+    (re.compile(r"\b\d{1,2}:\d{2}:\d{2}(?:\.\d+)?\b"), "<time>"),
+    (re.compile(r"\b0x[0-9A-Fa-f]+\b"), "<address>"),
+    (re.compile(r"\b(?=[0-9a-fA-F]*\d)[0-9a-fA-F]{7,64}\b"), "<sha>"),
+    (re.compile(r"\b\d+(?:\.\d+)?\s?(?:ms|s|sec|secs|seconds)\b"), "<duration>"),
+    (re.compile(r"(?:\b[A-Za-z]:)?(?:[\\/][^\\/\s\"'<>|*?]+)+[\\/]"), "<dir>/"),
+    (re.compile(r"\bline \d+"), "line <n>"),
+)
+
+
+def normalize_output(text: str) -> str:
+    """``text`` without what differs between two runs of the same error.
+
+    Used for fingerprints only: hashes, times, durations, memory addresses,
+    the directory part of absolute paths (a temporary copy has a new name
+    every time) and line numbers are replaced by placeholders, the case and
+    the white space are made uniform.
+    """
+    for pattern, replacement in _NOISE:
+        text = pattern.sub(replacement, text)
+    return squeeze(text.lower())
+
+
+def fingerprint(*parts: str) -> str:
+    """A short stable identifier of the given texts."""
+    return sha256_text("\x00".join(parts))[:16]
+
+
 def squeeze(text: str) -> str:
     """Collapse every run of white space, so that copies can be compared."""
     return " ".join(text.split())

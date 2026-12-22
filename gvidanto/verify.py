@@ -37,7 +37,7 @@ from gvidanto.errors import (
 )
 from gvidanto.gitio import Git
 from gvidanto.paths import is_inside
-from gvidanto.textutil import redact, tail
+from gvidanto.textutil import fingerprint, normalize_output, redact, tail
 
 STATUS_PASS = "PASS"
 STATUS_FAIL = "FAIL"
@@ -262,6 +262,33 @@ def _run_one(
         "counts": parse_counts(output) if exit_code is not None else None,
         "excerpt": tail(redact(output if exit_code is not None else (error or "")), lines=40, limit=4000),
     }
+
+
+def failure_fingerprint(check: dict[str, Any]) -> str:
+    """The identity of a failed check, the same on every head where it fails the same way.
+
+    It is made of the check's id, whether it timed out, and its normalised
+    error and output excerpt: commit hashes, times, durations and the paths
+    of the temporary copy do not count (``textutil.normalize_output``).
+    """
+    return fingerprint(
+        "check",
+        str(check.get("id")),
+        "timeout" if check.get("timed_out") else "exit",
+        normalize_output(str(check.get("error") or "")),
+        normalize_output(str(check.get("excerpt") or "")),
+    )
+
+
+def failure_label(check: dict[str, Any]) -> str:
+    """How a failed check is named in the history: its id and how it ended."""
+    if check.get("timed_out"):
+        how = "timed out"
+    elif check.get("exit_code") is None:
+        how = "could not run"
+    else:
+        how = f"exit code {check.get('exit_code')}"
+    return f"check {check.get('id')}: {how}"
 
 
 def _remove(path: Path) -> str | None:
