@@ -127,8 +127,8 @@ two-phase demo.
 
 Scope: installation for both environments and the fallback, continuation
 between sessions and environments, the wake-up template and the
-model-invocable continuation handler, the Russian guide, the verification
-report, the installable package.
+model-invocable continuation handler, the English user guide, the
+verification report, the installable package.
 
 | ID | Criterion | Spec |
 | --- | --- | --- |
@@ -136,7 +136,7 @@ report, the installable package.
 | P4-AC2 | Clean installation and removal are verified; the package has no dependency outside itself; it runs from a path with spaces. | R-ENV-3, R-ENV-4 |
 | P4-AC3 | Continuation in a new session from state in the repository, without the old chat, is demonstrated. | R-GOAL-4, R-ACC-7 |
 | P4-AC4 | A wake-up template and a model-invocable continuation handler with an authority check exist; the handler never starts a new project and never trusts event text; disabling is documented. | R-WAIT-5, R-WAIT-7, R-WAIT-8 |
-| P4-AC5 | English `README.md` and a Russian guide cover both input modes, the first survey, architecture, the permission model, crash recovery, isolation between tasks, known limitations, disabling and removal. | section 13 |
+| P4-AC5 | English `README.md` and an English user guide cover both input modes, the first survey, architecture, the permission model, crash recovery, isolation between tasks, known limitations, disabling and removal. (Amended by owner decision D-084: the guide is in English, not Russian.) | section 13 |
 | P4-AC6 | One documented command builds the installable package locally and reproducibly. No release, tag or catalogue submission is made. | section 13 |
 | P4-AC7 | One documented command runs the whole offline acceptance suite: no network, no key, no real pull request, no spending. | section 12 |
 | P4-AC8 | A verification report lists live checks, simulations and scenarios that were not run, separately. | section 13 |

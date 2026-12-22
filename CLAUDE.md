@@ -7,12 +7,14 @@ A Claude Code plugin. The repository root is the plugin root.
 | Path | What it is |
 | --- | --- |
 | `.claude-plugin/plugin.json` | Plugin manifest. Its version equals `gvidanto.__version__`. |
+| `.claude-plugin/marketplace.json` | The repository as a marketplace named `gvidanto` with the one plugin (D-081). |
 | `skills/<name>/SKILL.md` | User commands, invoked as `/gvidanto:<name>`. |
 | `agents/<name>.md` | Role definitions, launched as `gvidanto:<name>`: `planner`, `implementer`, `reviewer`, and `expert` for disputes and analyses. |
 | `gvidanto/` | Control module: Python 3.11+, standard library only. |
 | `scripts/gvidanto.py` | Launcher. Skills call it through `${CLAUDE_PLUGIN_ROOT}`. |
 | `templates/scheduled-task.md` | The wake-up template; the owner creates the scheduled task, Gvidanto never does. |
 | `tests/` | `unittest` suite. `_support.py` holds the fakes. |
+| `README.md`, `docs/GUIDE.md` | The public documents, in English (D-084). `tests/test_docs.py` checks every command, option, skill and agent they name. |
 | `docs/SPEC.md` | Requirements with IDs (`R-…`). Read before changing behaviour. |
 | `docs/PLAN.md` | Phases P0–P4 and acceptance criteria (`P<n>-AC<m>`). |
 | `docs/STATUS.md` | What is implemented and verified. |

@@ -397,8 +397,9 @@ absence**. A stub answer is never reported as a live-agent check.
 ## 13. Deliverables of the first release
 
 Plugin sources, tests and a demo; a ready-to-install package; an English
-`README.md` and a Russian guide with examples of both input modes and of the
-first survey; a short architecture description; the permission model; crash
+`README.md` and an English user guide with examples of both input modes and
+of the first survey (owner decision D-084: all public documentation is in
+English); a short architecture description; the permission model; crash
 recovery; the rules of isolation between tasks; a verification report that
 separates live checks, simulations and scenarios that were not run; and the
 known limitations.

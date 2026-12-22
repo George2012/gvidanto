@@ -6,149 +6,231 @@ request management.
 You give one task to one Manager session. The Manager clarifies the
 requirements, splits the work into phases, and takes each phase through
 implementation, verification, a pull request, an independent review in a fresh
-context, fixes in the same pull request, a guarded merge and a post-merge
-check. You do not relay messages between agents.
+context, fixes in the same pull request, a guarded merge and a check after the
+merge. You do not relay messages between agents.
 
-> **Status: in development.** The plugin is being built in five phases. What
-> works today is listed in [docs/STATUS.md](docs/STATUS.md). Until the last
-> phase is merged, treat everything else in the specification as a target.
+> **Status: version 0.1.0, not released.** There is no tag, no GitHub release
+> and no submission to a plugin catalogue; you install it straight from this
+> repository. What was verified for real, what was simulated and what was not
+> run is listed in [docs/VERIFICATION.md](docs/VERIFICATION.md); the state of
+> every criterion is in [docs/STATUS.md](docs/STATUS.md).
 
-## What works today
+## How it works
 
-- `/gvidanto:doctor` — read-only diagnostics of the environment and the
-  repository. It sends only `GET` requests, runs only read-only Git commands
-  and reports each capability as `PASS`, `FAIL`, `NOT_RUN` or `UNSUPPORTED`.
-  A right that was not exercised is reported as unverified, never as granted.
-- `/gvidanto:start`, `/gvidanto:resume`, `/gvidanto:status`, `/gvidanto:pause`
-  — every phase of a plan, from a request to a merged pull request. The
-  Manager asks everything it can foresee in one round, keeps a plan with
-  verifiable criteria, has the phase implemented in a separate work tree,
-  runs the agreed checks on the exact commit in a clean checkout, pushes the
-  verified commit, opens the pull request, and gets an independent review for
-  every new commit. Fixes go into the same pull request. The merge gate then
-  reads every fact again (the head, the base, conflicts, rules, remote checks
-  and statuses, approvals, the owner's rights) and decides. When it allows the
-  merge and the owner gave the right to merge, the module merges the pull
-  request once, with a method the repository allows, confirms the merge on
-  the target branch and runs the agreed checks there; only then does the next
-  phase start, from the updated target. A run can be paused before any of
-  these writes, and a new session continues it from the stored state; one
-  session holds a run at a time.
-- Loop protection and disputes. When the same error comes back, the next fix
-  gets another diagnostic method; after three unsuccessful fix rounds a fresh
-  expert analyses the failures, and after one more the phase stops for you
-  with the evidence and one question. A finding the Implementer disputes is
-  settled by a fresh expert from evidence, and only an updated review can
-  drop it. No limit ever approves a change. The counters can be set per run
-  in the request file (`"loop": {"same_error": 2, "fix_rounds": 3,
-  "after_analysis": 1}`), or with `/gvidanto:start --fix-rounds 5` and the
-  like.
-- `gvidanto limit --repo <project> [--until <UTC time>]` records that the
-  Claude usage limit was reached; `/gvidanto:resume` continues the run.
-  `/gvidanto:status` tells an idle run, a run at the usage limit, a run that
-  waits for an outside fact and a paused run apart, and says when nothing
-  will wake the run by itself.
-- `gvidanto observe --repo <project> --pr <n>` — a read-only look at one pull
-  request, as the merge gate sees it.
-- `gvidanto demo` — the same cycle offline, with scripted stand-ins for the
-  roles, in a sandbox that is built for the purpose.
+- **One partner.** You talk to the Manager, the main session. It runs the
+  control module (`gvidanto/`, Python), which decides every step; the Manager
+  passes results between you, the module and four agents.
+- **Four roles.** The Planner asks the questions and builds the phases, the
+  Implementer changes code in a separate work tree, the Reviewer reviews every
+  new commit in a new context, and an Expert settles disputes and analyses
+  repeated failures. Planner, Reviewer and Expert can only read.
+- **Evidence, not narrative.** Checks run on the exact commit in a clean
+  checkout; a review counts only for the head it saw; the merge gate reads
+  every fact again before a merge.
+- **Your rights stay yours.** Push, pull request, merge, deployment and paid
+  services each need your explicit answer. Delegating technical decisions
+  grants none of them, and neither do silence, a wake-up or a text in a pull
+  request.
 
-Options of `start` that change the cycle: `--merge-method merge|squash|rebase`
-names the preferred merge method (used only when the repository allows it;
-it comes before a method the plan names for a phase, then the first allowed
-of squash, merge, rebase is taken; `PLAN.md` shows each phase's method; when
-GitHub does not report the repository's merge settings to your account, only
-the method you or the plan named is tried, and GitHub's answer decides), and
-`--store-public` accepts a service branch (`--store branch`) in a public
-repository, where it publishes the memory of the run. `/gvidanto:start`
-takes both (`--merge-method`, `--store-public`, `--store-branch`) and the
-loop counters as `--same-error N`, `--fix-rounds N` and `--after-analysis N`;
-the command line `gvidanto start --text` takes the first two, and the loop
-counters only in a request file (`--request-json`).
-
-`--simulate` (on the command line or with `/gvidanto:start`) keeps pull
-requests in a simulator inside your checkout and pushes nothing, so nothing
-leaves the machine. Because nothing was pushed, there is nothing to merge: a
-simulated run stops at the merge gate of its first phase (when the gate
-allows the merge, with `merge_without_push`), and `resume` does not change
-that. Only the offline
-demo (`gvidanto demo`, below) merges, into a local origin it creates for
-itself.
-
-What this version does **not** do yet: it cannot record the owner's answer
-after loop protection or an unsettled dispute stopped a phase and continue
-(planned for P4, criterion P4-AC9 in [docs/PLAN.md](docs/PLAN.md)),
-it does not notice the usage limit by itself, and a merge through GitHub
-itself has not been run live yet (see
-[docs/CAPABILITIES.md](docs/CAPABILITIES.md)).
+The [user guide](docs/GUIDE.md) explains all of this in detail.
 
 ## Requirements
 
-- Claude Code with plugin support
-- Python 3.11 or newer (standard library only)
+- Claude Code with plugin support (verified with 2.1.351)
+- Python 3.11 or newer, standard library only (the suite runs on 3.12 to 3.15;
+  3.11 itself was not available, see the verification report)
 - Git
-- GitHub CLI (`gh`), signed in for the host of your repository
+- GitHub CLI (`gh`), signed in for the host of your repository, for runs
+  against GitHub (the demo, a simulated run and the fallback do not need it)
 
 No API key, no third-party AI service, no server and no CI workflow is needed.
 
-## Try it from a clone
+## Install
+
+The repository is its own plugin marketplace, named `gvidanto`, with one
+plugin, `gvidanto`. Install one copy only: never the plugin and the fallback
+for the same project.
+
+### From the GitHub repository
+
+In Claude Code:
+
+```
+/plugin marketplace add George2012/gvidanto
+/plugin install gvidanto@gvidanto
+```
+
+or in a terminal:
+
+```
+claude plugin marketplace add George2012/gvidanto
+claude plugin install gvidanto@gvidanto
+```
+
+Start a new session, then run `/gvidanto:doctor` in a repository of yours.
+
+### From a local clone or a package
 
 ```
 git clone https://github.com/George2012/gvidanto.git
-claude --plugin-dir ./gvidanto
+claude plugin marketplace add ./gvidanto
+claude plugin install gvidanto@gvidanto
 ```
 
-Then, inside a repository of yours:
+For one session only, without installing: `claude --plugin-dir ./gvidanto`.
+
+The package is the same plugin as a reproducible zip, built from the commit you
+have checked out; unpack it and add its folder as a marketplace in the same way:
+
+```
+python gvidanto/scripts/gvidanto.py package --out dist
+```
+
+### Claude Code on the web
+
+A copy installed on your computer does not appear in a cloud session. Add the
+plugin to your claude.ai account instead: on
+[claude.ai/customize/plugins](https://claude.ai/customize/plugins) add the
+marketplace `George2012/gvidanto` and turn on `gvidanto`, then start a **new**
+cloud session on your repository and run `/gvidanto:doctor`. The
+[guide](docs/GUIDE.md#claude-code-on-the-web) says how to check that the skills
+and agents were loaded. This route has not been run yet (`NOT_RUN` in the
+verification report).
+
+### Fallback: inside the project
+
+Where the plugin system is not an option, the same sources can be installed
+into the project's own `.claude/` directory:
+
+```
+python "<path to a clone>/scripts/gvidanto.py" install-fallback --project "<path to your project>"
+python "<path to a clone>/scripts/gvidanto.py" uninstall-fallback --project "<path to your project>"
+```
+
+The module goes to `.claude/gvidanto/`, the skills to
+`.claude/skills/gvidanto-<name>/` and the agents to
+`.claude/agents/gvidanto-<role>.md`; the commands are then `/gvidanto-start`,
+`/gvidanto-status` and so on. The installation never overwrites a file it did
+not write and refuses while the plugin is enabled for the project; the removal
+deletes exactly what was installed. Committed to the repository, the fallback
+is meant to load in a cloud session as well (documented by Claude Code, not
+run here). Wake-ups need the plugin: the continuation handler refuses to run
+from a copy inside the project. Details:
+[guide, "Fallback installation"](docs/GUIDE.md#fallback-installation).
+
+### Remove it
+
+```
+claude plugin uninstall gvidanto@gvidanto
+claude plugin marketplace remove gvidanto
+```
+
+The guide lists everything else a run may leave behind:
+[disabling and removal](docs/GUIDE.md#disabling-and-removal).
+
+## Quick start
+
+### A goal in your own words
 
 ```
 /gvidanto:doctor
+/gvidanto:start Add CSV export of the report, with tests and documentation
 ```
 
-The control module can also be started directly, from any directory:
+The Manager first asks everything it can foresee, in one message, for example:
+
+> 1. Who needs the export? I suggest everyone who can already view the report.
+> 2. Which rows? I suggest all rows matching the current filters, on all pages.
+> 3. CSV, XLSX or both? CSV is simpler for integrations.
+> 4. May I push branches, open pull requests and merge them into `main`?
+
+You answer in your own words ("Everyone with access. All pages. CSV only. Yes
+to branches and pull requests, merge too"). Only then is the plan built, shown
+and carried out phase by phase. Different answers give different criteria.
+
+### A ready plan
+
+Give the plan as a file in your project, with its stages marked, for example
+`docs/EXPORT_PLAN.md`:
+
+```markdown
+## Phase 1: CSV generation
+Acceptance criteria:
+- The header is kept for an empty result
+- Rows the user may not see are excluded
+
+## Phase 2: Download
+Acceptance criteria:
+- The downloaded file equals the filtered data
+```
 
 ```
-python "<path to the clone>/scripts/gvidanto.py" doctor --repo "<path to your project>"
-python "<path to the clone>/scripts/gvidanto.py" actions
+/gvidanto:start --plan docs/EXPORT_PLAN.md
 ```
 
-## Offline demo
+The stages, their order and their criteria are kept as you wrote them; only
+material gaps and the rights are asked.
+
+### Without a project: the offline demo
 
 ```
-python "<path to the clone>/scripts/gvidanto.py" demo
-python "<path to the clone>/scripts/gvidanto.py" demo --answers B --keep "<a new directory>"
+python scripts/gvidanto.py demo
 ```
 
-The demo builds a fictional project with a local bare repository as its
-remote and carries two phases through to their merges. In the first, a
-review finds a defect, the fix arrives in the same pull request together
-with a regression test, a second review run checks the new commit, and the
-module merges the pull request and runs the checks on the updated target.
-The second phase starts from that target, passes its first review and is
-merged as well. The demo prints every action, the module's own included,
-and ends with `Result: OK` only when the simulated origin holds both merges
-on its target, both pull requests are merged and nothing was made twice.
-The control module is the real one.
-The roles are scripted: no agent is started, no GitHub request is made, and a
-guard refuses any command that names the GitHub CLI or a remote address. The
-demo therefore shows how the module behaves, not how an agent behaves.
-`--keep` leaves the sandbox with its history, `PLAN.md`, `DECISIONS.md` and
-`STATUS.md` for inspection; `--answers B` lets a second fictional owner
-answer, which changes the criteria.
+It builds a fictional project with a local origin and carries two phases
+through review, a fix in the same pull request, a second review, the merge and
+the check after the merge, with scripted roles. It ends with `Result: OK` only
+when the local origin holds both merges. Nothing leaves the machine; no agent
+is started, so it shows the module, not an agent.
+
+## Commands
+
+| Skill | What it does |
+| --- | --- |
+| `/gvidanto:doctor` | Read-only diagnostics of the environment and the repository; changes nothing |
+| `/gvidanto:start` | Start a run from a goal or a plan, or show the next step of the active one |
+| `/gvidanto:status` | Read-only: where the run stands, what it waits for, what comes next |
+| `/gvidanto:pause` | Pause before the next external action; closes and deletes nothing |
+| `/gvidanto:resume` | Continue from the stored state, also in a new session or a fresh clone |
+| `/gvidanto:continue` | The continuation handler for wake-ups: continues only a run you already started and permitted |
+
+`start`, `pause` and `resume` run only when you type them; Claude never
+invokes them on its own. The other three may also be asked for in words, such
+as "run the Gvidanto doctor".
+
+Options of `/gvidanto:start`: `--plan FILE`, `--target BRANCH`, `--plan-only`,
+`--simulate` (no push; stops at the merge gate), `--store-branch` and
+`--store-public` (keep the run on a service branch), `--merge-method
+merge|squash|rebase`, and the loop counters `--same-error N`, `--fix-rounds N`
+and `--after-analysis N`.
+
+The launcher `scripts/gvidanto.py` has more commands for use by hand, among
+them `answer` (your answer to a stop that needs you), `limit` (the Claude
+usage limit was reached), `observe` (a read-only look at a pull request),
+`package`, `acceptance` and the fallback commands. The
+[command reference](docs/GUIDE.md#command-reference) lists them all.
 
 ## Checks
 
-Run from the repository root:
+From the repository root:
 
 ```
 python -m unittest discover -s tests
 claude plugin validate .
 python scripts/gvidanto.py demo
+python scripts/gvidanto.py acceptance
 ```
+
+`acceptance` runs the whole suite once more, the demo, the handover scenario
+and the package check with the network switched off: no key, no real pull
+request, no spending.
 
 ## Documents
 
 | Document | Content |
 | --- | --- |
+| [docs/GUIDE.md](docs/GUIDE.md) | The user guide: both input modes, the first survey, architecture, permissions, recovery, waits, limitations, removal |
+| [docs/VERIFICATION.md](docs/VERIFICATION.md) | Live checks, simulations and scenarios that were not run, separately |
 | [docs/SPEC.md](docs/SPEC.md) | What the plugin must do, with requirement IDs |
 | [docs/PLAN.md](docs/PLAN.md) | The five development phases and their acceptance criteria |
 | [docs/STATUS.md](docs/STATUS.md) | What is implemented and verified now |
@@ -156,4 +238,18 @@ python scripts/gvidanto.py demo
 | [docs/CAPABILITIES.md](docs/CAPABILITIES.md) | What was verified in local and cloud sessions |
 | [CLAUDE.md](CLAUDE.md) | Navigation and check commands for working on this repository |
 
-This repository has no license file.
+## What is not done
+
+- No release: no tag, no GitHub release, no package upload and no submission
+  to a plugin catalogue.
+- Not yet run for real: a merge by the module on GitHub, a real Claude usage
+  limit, a real scheduled wake-up, a cloud session, macOS, Linux, Python 3.11
+  itself, and an installation from the GitHub repository. The verification
+  report gives the exact steps for each.
+- The usage limit is not noticed by the module; you record it with `limit`.
+
+The known limitations are listed in the [guide](docs/GUIDE.md#known-limitations).
+
+## License
+
+MIT, see [LICENSE](LICENSE). Copyright (c) 2026 George2012.

@@ -231,11 +231,12 @@ def build_parser() -> argparse.ArgumentParser:
 
     cmd = commands.add_parser(
         "demo",
-        help="run one phase offline with scripted roles",
-        description="Build a fictional project in a sandbox and carry one phase from a request to the merge "
-        "gate: a review finds a defect, the fix arrives in the same simulated pull request with a regression "
-        "test, and a second review run checks the new commit. The roles are scripted: no agent is started, "
-        "no GitHub request is made and nothing leaves this machine.",
+        help="run two phases offline with scripted roles",
+        description="Build a fictional project in a sandbox with a local origin and carry two phases from a "
+        "request to their merges: in the first a review finds a defect, the fix arrives in the same simulated "
+        "pull request with a regression test, a second review run checks the new commit, and the module merges "
+        "and checks the target; the second phase starts from that target. The roles are scripted: no agent is "
+        "started, no GitHub request is made and nothing leaves this machine.",
     )
     cmd.add_argument("--keep", metavar="DIR", help="build the sandbox in this new or empty directory and keep it")
     cmd.add_argument("--answers", choices=("A", "B"), default="A", help="which fictional owner answers (default: A)")
