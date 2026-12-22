@@ -271,13 +271,21 @@ listed separately in the [verification report](VERIFICATION.md).
   repairs the repository.
 - The network guard of `acceptance` reads the address of every remote a Git
   command may reach: the remotes it names, `origin` when it names none, and
-  every remote for `remote update`, `fetch --all` and `pull --all`. Left to
-  `GIT_ALLOW_PROTOCOL=file`, which refuses the transport without a record: a
-  group named to `fetch --multiple`, a path that `insteadOf` rewrites into an
-  address, and a branch's own remote other than `origin` (D-079).
+  every remote for `remote update` (also `remote -v update`), `fetch --all`
+  and `pull --all`; the remotes that `remote show`, `remote prune` and
+  `remote set-head --auto` name. Left to `GIT_ALLOW_PROTOCOL=file`, which
+  refuses the transport without a record: a group named to `fetch --multiple`,
+  a path that `insteadOf` rewrites into an address, an address `host:path`
+  without a user, `git submodule update`, and a branch's own remote other than
+  `origin` (D-079).
+- A wake-up opened on the head of a pull request may also load that head's own
+  project configuration (`.claude/settings.json` with its hooks, `.claude/`
+  skills, `CLAUDE.md`), as Claude Code does for any session; Gvidanto takes its
+  own rules only from the installed plugin but cannot stop Claude Code from
+  loading the rest. Not checked in a cloud session.
 
 ## Next step
 
-Review round 3 of P4 (the answer to review round 2). The scenarios marked
+Review round 4 of P4 (the answer to review round 3). The scenarios marked
 `NOT_RUN` in `docs/VERIFICATION.md` stay open until an environment for them
 exists; installation from GitHub can be checked after the merge.

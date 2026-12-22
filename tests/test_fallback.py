@@ -171,6 +171,17 @@ class InstallTest(FallbackCase):
         after = [name for name in snapshot(self.project) if "gvidanto" in name.lower()]
         self.assertEqual(after, [])
 
+    def test_removal_keeps_a_file_it_did_not_write_in_a_cache_folder(self) -> None:
+        """Review round 3 of P4, F4: only compiled files go with the copy's cache folders."""
+        self.install()
+        cache = self.project / ".claude" / "gvidanto" / "gvidanto" / "__pycache__"
+        cache.mkdir()
+        (cache / "cli.cpython-312.pyc").write_bytes(b"compiled")
+        (cache / "notes.txt").write_text("the owner's", encoding="utf-8")
+        fallback.uninstall(self.project, root=ROOT)
+        self.assertFalse((cache / "cli.cpython-312.pyc").exists())
+        self.assertEqual((cache / "notes.txt").read_text(encoding="utf-8"), "the owner's")
+
     def test_removal_from_an_empty_project_removes_the_claude_directory_it_made(self) -> None:
         self.install()
         fallback.uninstall(self.project, root=ROOT)

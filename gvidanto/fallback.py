@@ -38,7 +38,6 @@ import hashlib
 import json
 import os
 import re
-import shutil
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Any, Mapping
@@ -456,14 +455,30 @@ def install(project: os.PathLike[str] | str, *, root: Path | None = None,
     return outcome
 
 
+def _remove_cache(cache: Path) -> None:
+    """Remove Python's compiled files from a cache folder of the copy, and the folder once it is empty.
+
+    Only ``*.pyc`` and ``*.pyo`` files are removed (review round 3 of P4, F4); a link, a subfolder or any
+    other file stays, and so do the folder and the directory that holds it.
+    """
+    if cache.is_symlink() or not cache.is_dir():
+        return
+    for item in cache.iterdir():
+        if item.is_file() and not item.is_symlink() and item.suffix in (".pyc", ".pyo"):
+            item.unlink()
+    try:
+        cache.rmdir()
+    except OSError:
+        pass
+
+
 def _remove_empty(project: Path, names: set[str]) -> list[str]:
     removed = []
     for name in sorted(names, key=lambda item: (-len(PurePosixPath(item).parts), item)):
         path = project / name
         if path.is_dir() and not path.is_symlink():
             for cache in _CACHE_PARTS:
-                if (path / cache).is_dir():
-                    shutil.rmtree(path / cache)
+                _remove_cache(path / cache)
             try:
                 path.rmdir()
             except OSError:

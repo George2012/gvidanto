@@ -234,6 +234,37 @@ class NetworkGuardTest(unittest.TestCase):
         self.assertEqual(len(lines), len(refused))
         self.assertNotIn("secret", self.log.read_text(encoding="utf-8"))
 
+    def test_remote_subcommands_that_contact_a_remote_are_checked(self) -> None:
+        """Review round 3 of P4, F2: ``remote -v update``, ``remote show``, ``prune`` and ``set-head --auto``."""
+        repo = self.tmp / "repo"
+        local = self.tmp / "local origin.git"
+        with self.guarded():
+            proc.run(["git", "init", "--quiet", str(repo)])
+            proc.run(["git", "init", "--quiet", "--bare", str(local)])
+            proc.run(["git", "-C", str(repo), "remote", "add", "origin", "https://user:secret@example.invalid/r.git"])
+            refused = [
+                ["git", "-C", str(repo), "remote", "-v", "update"],
+                ["git", "-C", str(repo), "remote", "--verbose", "update"],
+                ["git", "-C", str(repo), "remote", "show", "origin"],
+                ["git", "-C", str(repo), "remote", "prune", "origin"],
+                ["git", "-C", str(repo), "remote", "set-head", "origin", "--auto"],
+            ]
+            for argv in refused:
+                with self.subTest(argv=argv[3:]):
+                    with self.assertRaises(errors.NetworkOff) as caught:
+                        proc.run(argv, timeout=30)
+                    self.assertIn("through the remote origin", caught.exception.message)
+            # Local forms of ``git remote`` are not refused.
+            for argv in (["git", "-C", str(repo), "remote", "-v"],
+                         ["git", "-C", str(repo), "remote", "show"],
+                         ["git", "-C", str(repo), "remote", "show", "-n", "origin"],
+                         ["git", "-C", str(repo), "remote", "get-url", "origin"]):
+                with self.subTest(argv=argv[3:]):
+                    proc.run(argv, timeout=30)
+        lines = self.log.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(len(lines), len(refused))
+        self.assertNotIn("secret", self.log.read_text(encoding="utf-8"))
+
     def test_a_child_keeps_the_log_its_caller_named_and_otherwise_gets_this_one(self) -> None:
         """An acceptance run inside the tests records its children's attempts in its own log."""
         script = "import os; print(os.environ.get('GVIDANTO_NETWORK_LOG'))"

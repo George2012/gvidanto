@@ -149,6 +149,13 @@ opened on the head of a pull request, so it takes its rules only from an
 installed plugin, never from the project (R-WAIT-7, D-076). Use the plugin when
 you want scheduled wake-ups.
 
+A session opened on the head of a pull request may still load that head's own
+project configuration as Claude Code does for any session: `.claude/settings.json`
+with its hooks, `.claude/skills`, `.claude/agents` and `CLAUDE.md`. Gvidanto cannot
+prevent that. Trigger wake-ups only on events of pull requests you trust (the
+run's own branches, `gvidanto/<run>/...`, where the platform offers a filter),
+not on pull requests from forks. This was not checked in a cloud session.
+
 ## Giving a task: the two input modes
 
 Gvidanto decides the mode from the text by fixed rules, never by a guess of a

@@ -57,6 +57,10 @@ must be and changes nothing.
 1. Supported pull-request events of the repository, where your plan and the
    GitHub connection offer them: a pull request opened, updated (new commits),
    reviewed or closed. Completion of CI is **not** assumed to be a trigger.
+   Limit them to the run's own branches (`gvidanto/<run>/...`) where a filter
+   exists: a session opened on the head of another pull request (a fork) may
+   load that head's `.claude/` hooks, skills and `CLAUDE.md`, which Gvidanto
+   cannot prevent.
 2. A fallback check every hour while the project is active (for example the
    cron expression `0 * * * *`), so that a missed event delays the run by at
    most an hour.
