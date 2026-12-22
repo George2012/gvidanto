@@ -13,8 +13,8 @@ commit.
 | P0 Environment check | Merged | Documents, manifest, action schema, read-only REST adapter, `doctor` |
 | P1 Working minimum | Merged | Engine, three roles, both input modes, survey and planning, one phase with verification and review, generated documents, pause and resume, offline demo |
 | P2 GitHub and storage | Merged | GitHub interface with REST and simulator implementations, merge gate, CI waiting, rights with scope and expiry, journal of external writes, lease, store on a service branch, `observe` |
-| P3 Full cycle | In progress (parts A and B implemented; review round 3 answered, not yet reviewed again) | Merge through the GitHub interface, check after the merge, the next phase from the updated target, pause before every write, foreign pull requests, two-phase demo; loop protection, disputes settled by a fresh expert, the wait states of an idle or limited run |
-| P4 Cloud and local release | Not started | |
+| P3 Full cycle | Merged | Merge through the GitHub interface, check after the merge, the next phase from the updated target, pause before every write, foreign pull requests, two-phase demo; loop protection, disputes settled by a fresh expert, the wait states of an idle or limited run |
+| P4 Cloud and local release | In progress (part A committed, not yet reviewed) | The owner's answer to a stop, continuation in a fresh checkout with a new session, the wake-up template and the continuation handler, the reproducible package, the offline acceptance command; the last review of P3 answered. Part B (installation routes, clean installation and removal, the guides, the verification report) is not started |
 
 ## P0 criteria
 
@@ -78,6 +78,20 @@ commit.
 | P3-AC9 | Done (simulated: no real usage limit, no real scheduled wake-up) | `gvidanto/render.py` (`waiting`, the `Waiting` section of `STATUS.md`), `gvidanto/engine.py` (`action_key`, `limit`), the command `limit`; `tests/test_engine.py` (`IdleTest`: an overdue action is issued again with the same id and answered once; a sudden stop is continued from the last save with the same action; `LimitTest`: a limit without a time says it is unknown, the result issued before the limit is taken once, also when a pause follows the limit or precedes it, and when the limit is recorded again with or without its reset time in any order with a pause, a pause stays distinct from a limit; `NoWakeUpTest`: a gate that cannot decide says nothing watches it and `resume` continues; `NextActionTest`: a recorded limit issues nothing, the identifier of an agent action follows the work), `tests/test_render.py` (`DistinctWaitTest`), `tests/test_cli.py` (`RunCommandTest.test_the_usage_limit_is_recorded_and_only_resume_continues`) |
 | P3-AC10 | Done | `python scripts/gvidanto.py demo` prints every action, the module's included, and reconciles the simulated origin; `tests/test_demo.py` (`SequenceTest`, `ClaimsTest`: every broken claim and every difference of the origin is named and fails the run) |
 | P3-AC11 | Done | `gvidanto/gate.py` (the author is part of the identity), `tests/test_gate.py`, `tests/test_engine.py` (`ForeignPullTest`: another author or a fork at the gate, merged or not; another pull request of the branch; at the merge; after the merge) |
+
+## P4 criteria
+
+| ID | State | Evidence |
+| --- | --- | --- |
+| P4-AC1 | Not started | Part B |
+| P4-AC2 | Partly | The package runs from a folder with a space and non-ASCII letters and has no dependency outside itself (`tests/test_packaging.py`, `UnpackedTest`; the `package` scenario of `acceptance`). Clean installation and removal: part B |
+| P4-AC3 | Done (local origin and simulator) | `gvidanto/handover.py`, `python scripts/gvidanto.py demo --handover`: a goal run on a service branch of a local origin; after phase P1 the first checkout is deleted, a fresh clone and a new session (`resume`) finish P2 from the service branch alone, and what was carried over is printed; no push, pull request or merge is repeated. `tests/test_handover.py`, `tests/test_workspace.py` (`RestorePhaseTest`: the branch and work tree come back from the pushed commit, a commit that is nowhere is not guessed). Against GitHub and in a cloud session: `NOT_RUN` |
+| P4-AC4 | Done (offline; a real wake-up `NOT_RUN`) | `templates/scheduled-task.md`, `skills/continue/SKILL.md`, the command `continue`; `tests/test_engine.py` (`ContinueTest`: no run, an archived run, a run in preparation, a paused, limited or held run, another repository, a plugin inside the project are refused and change nothing; a free run goes on and a stop that waits for an outside fact is read again; a pull-request text with instructions changes nothing and the handler cannot start a run), `tests/test_cli.py` (`NOT_CONTINUED`, no extra argument), `tests/test_definitions.py` (the skill approves only `continue`, `submit` and `step`), `tests/test_render.py` (a finished run asks to disable the task). No scheduled task was created |
+| P4-AC5 | Not started | Part B |
+| P4-AC6 | Done | `gvidanto/package.py`, the command `package`; `tests/test_packaging.py` (two builds byte for byte the same, only the plugin's files, fixed time and modes, uncommitted changes named and left out, the same package from Git and from disk, an incomplete plugin builds nothing) |
+| P4-AC7 | Done | `gvidanto/acceptance.py`, the command `acceptance`, the network guard in `gvidanto/proc.py`; `tests/test_acceptance.py` (each scenario reported, a recorded network attempt fails a scenario that claims success, a broken scenario does not stop the others, exit codes), `tests/test_proc.py` (`NetworkGuardTest`) |
+| P4-AC8 | Not started | Part B |
+| P4-AC9 | Done | The command `answer`; `tests/test_engine.py` (`OwnerAnswerTest`: `fix` grants one round and the same stop comes back, `stop-phase` ends the phase and leaves the pull request open, an answer whose save dies changes nothing and the next one is taken once, an unsettled dispute answered with `fix` goes back to the owner on a new dispute; `NextActionTest`: only such a stop takes an answer), `tests/test_loop.py` (the granted round adds one), `tests/test_guide.py` (each command is named only for a real message of the user), `tests/test_cli.py` (refusals and usage), `tests/test_state.py` (schema 5 and its upgrade) |
 
 ## Known gaps
 
@@ -175,12 +189,22 @@ commit.
   recognised and still count.
 - The simulator accepts a pull request whose head is behind its base, where
   GitHub would refuse it.
-- A stop for the owner after loop protection or an unsettled dispute asks
-  one question, but the module cannot yet record the owner's answer and
-  continue the phase; `resume` keeps the stop, and `archive` closes the run.
-  Recording that answer ("fix as the Reviewer describes", "stop this phase")
-  and continuing with `resume` is planned for P4 as criterion P4-AC9 in
-  `docs/PLAN.md`.
+- A stop for the owner after loop protection or an unsettled dispute takes
+  the owner's answer with `gvidanto answer` (D-072, D-073): one more fix
+  round, or the phase stops. A stopped phase leaves its pull request open;
+  the module never closes it, and the owner archives the run and starts a new
+  one. No live session has answered such a stop yet.
+- A real wake-up by a scheduled task was not run: the template and the
+  handler are tested offline only, and no scheduled task was created
+  (D-077). Which pull-request events a scheduled task offers depends on the
+  owner's plan and was not checked.
+- A run kept in the local store lives in its checkout and cannot be handed
+  over to a fresh clone; a handover needs the store on a service branch
+  (D-075). The handover was shown against a local origin and the simulator,
+  not against GitHub.
+- The network guard of `acceptance` covers the programs the module starts
+  and Git's transports; it is not a sandbox (D-079). The full `unit`
+  scenario runs the whole suite and takes as long as the suite.
 - A run started with `--simulate` (on the command line or with the start
   skill) pushes nothing, so it cannot merge: its first phase stops at the
   merge gate (`merge_without_push`), and `resume` keeps that stop. Only the
@@ -211,5 +235,6 @@ commit.
 
 ## Next step
 
-The independent review of P3 after review round 3 and its merge; then P4
-Cloud and local release.
+The independent review of P4 part A. Then part B: the installation routes
+(P4-AC1), clean installation and removal (P4-AC2), the English README and the
+Russian guide (P4-AC5) and the verification report (P4-AC8).

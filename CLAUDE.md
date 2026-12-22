@@ -11,6 +11,7 @@ A Claude Code plugin. The repository root is the plugin root.
 | `agents/<name>.md` | Role definitions, launched as `gvidanto:<name>`: `planner`, `implementer`, `reviewer`, and `expert` for disputes and analyses. |
 | `gvidanto/` | Control module: Python 3.11+, standard library only. |
 | `scripts/gvidanto.py` | Launcher. Skills call it through `${CLAUDE_PLUGIN_ROOT}`. |
+| `templates/scheduled-task.md` | The wake-up template; the owner creates the scheduled task, Gvidanto never does. |
 | `tests/` | `unittest` suite. `_support.py` holds the fakes. |
 | `docs/SPEC.md` | Requirements with IDs (`R-…`). Read before changing behaviour. |
 | `docs/PLAN.md` | Phases P0–P4 and acceptance criteria (`P<n>-AC<m>`). |
@@ -22,7 +23,7 @@ A Claude Code plugin. The repository root is the plugin root.
 
 | Module | Role |
 | --- | --- |
-| `cli.py` | Commands: `doctor`, `actions`, `start`, `step`, `submit`, `status`, `pause`, `limit`, `resume`, `order`, `archive`, `demo`, `observe`. `start` takes `--merge-method` and `--store-public` among its options; `limit` takes `--until`. |
+| `cli.py` | Commands: `doctor`, `actions`, `start`, `step`, `submit`, `status`, `pause`, `limit`, `resume`, `continue`, `answer`, `order`, `archive`, `demo`, `observe`, `package`, `acceptance`. `start` takes `--merge-method` and `--store-public` among its options; `limit` takes `--until`; `demo --handover` runs the handover scenario. |
 | `engine.py` | The pure rule `next_action`, the handlers of submissions, the module's own actions (push, pull request, merge gate, merge, check after the merge), the lease, pause, the usage limit, the identifiers of issued actions and recovery. |
 | `loop.py`, `expert.py` | Loop protection: failures with their fingerprints, diagnostic methods, the counters and what follows them; validation of the expert's dispute and analysis reports. |
 | `actions.py` | The closed list of actions and who performs each. |
@@ -33,7 +34,8 @@ A Claude Code plugin. The repository root is the plugin root.
 | `github.py`, `ghrest.py`, `sim.py`, `ghapi.py` | The GitHub interface, its REST implementation through `gh api`, its simulator (which merges for real into its local origin, in a clone of its own), the REST transport and read-only reader. |
 | `gate.py`, `ciwait.py`, `grants.py`, `journal.py`, `lease.py`, `observe.py` | The merge gate, waiting for remote results, rights with scope and expiry, the journal of external writes, the lease of a run, the read-only look at a pull request. |
 | `gitio.py`, `proc.py`, `paths.py` | Read-only Git, starting programs, locating the plugin and the project. |
-| `scripted.py`, `demo.py` | Scripted stand-ins for the roles and the offline demo of two merged phases. |
+| `scripted.py`, `demo.py`, `handover.py` | Scripted stand-ins for the roles, the offline demo of two merged phases, and the handover of a run to a fresh clone and a new session. |
+| `package.py`, `acceptance.py` | The reproducible zip of the plugin; the offline acceptance scenarios with the network guard of `proc.py` on. |
 | `doctor.py`, `clock.py`, `textutil.py`, `errors.py` | Diagnostics and small shared helpers. |
 
 ## Checks
@@ -46,6 +48,15 @@ python -m unittest discover -s tests
 claude plugin validate .
 python scripts/gvidanto.py doctor --allow-self
 python scripts/gvidanto.py demo
+```
+
+Before a release candidate, also run the offline acceptance suite (it runs
+the whole suite once more, the demo, the handover and the package check with
+the network switched off) and build the package twice:
+
+```
+python scripts/gvidanto.py acceptance
+python scripts/gvidanto.py package --out <dir>
 ```
 
 `claude plugin validate .` passes with one expected warning: this file sits at
