@@ -27,6 +27,8 @@ PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 PNG_METADATA = {b"tEXt", b"zTXt", b"iTXt", b"eXIf", b"tIME", b"iCCP"}
 #: Samples per pixel by PNG colour type.
 PNG_CHANNELS = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}
+#: The bit depths the PNG specification allows for each colour type.
+PNG_DEPTHS = {0: {1, 2, 4, 8, 16}, 2: {8, 16}, 3: {1, 2, 4, 8}, 4: {8, 16}, 6: {8, 16}}
 
 
 def png_chunk(kind: bytes, payload: bytes) -> bytes:
@@ -42,11 +44,25 @@ def png_image(width: int, height: int, *chunks: bytes) -> bytes:
             + png_chunk(b"IDAT", zlib.compress(rows)) + png_chunk(b"IEND", b""))
 
 
+def png_raw(width: int, height: int, depth: int, colour: int, filters: list[int], idat: bytes | None = None) -> bytes:
+    """A PNG with any IHDR values: one row per filter byte, zero samples of the size IHDR implies.
+
+    The CRCs are right and the IDAT data is one complete zlib stream (unless ``idat`` replaces it),
+    so a fixture fails only for the value it was built with.
+    """
+    header = width.to_bytes(4, "big") + height.to_bytes(4, "big") + bytes([depth, colour, 0, 0, 0])
+    size = (width * PNG_CHANNELS.get(colour, 1) * depth + 7) // 8
+    rows = b"".join(bytes([kind]) + bytes(size) for kind in filters)
+    return (PNG_SIGNATURE + png_chunk(b"IHDR", header)
+            + png_chunk(b"IDAT", zlib.compress(rows) if idat is None else idat) + png_chunk(b"IEND", b""))
+
+
 def check_png(data: bytes) -> tuple[int, int]:
     """Check the structure of a PNG and return its size; raise AssertionError on any fault.
 
     Not a decoder: it checks the signature, every chunk's bounds and CRC, a valid IHDR first,
-    non-empty IDAT data that inflates as one complete zlib stream of the size IHDR implies,
+    a legal pair of colour type and bit depth, non-empty IDAT data that inflates as one complete
+    zlib stream of the size IHDR implies with a filter type of 0 to 4 at the start of every row,
     an empty IEND last with nothing after it, and no metadata chunk.
     """
     if not data.startswith(PNG_SIGNATURE):
@@ -81,8 +97,10 @@ def check_png(data: bytes) -> tuple[int, int]:
     header = chunks[0][1]
     width, height = int.from_bytes(header[:4], "big"), int.from_bytes(header[4:8], "big")
     depth, colour, compression, filtering, interlace = header[8:]
-    if not width or not height or colour not in PNG_CHANNELS or (compression, filtering, interlace) != (0, 0, 0):
+    if not width or not height or (compression, filtering, interlace) != (0, 0, 0):
         raise AssertionError(f"unsupported IHDR {width}x{height} {tuple(header[8:])}")
+    if depth not in PNG_DEPTHS.get(colour, ()):
+        raise AssertionError(f"illegal colour type {colour} with bit depth {depth}")
     stream = b"".join(payload for kind, payload in chunks if kind == b"IDAT")
     if not stream:
         raise AssertionError("no image data (IDAT)")
@@ -96,6 +114,9 @@ def check_png(data: bytes) -> tuple[int, int]:
     row = 1 + (width * PNG_CHANNELS[colour] * depth + 7) // 8
     if len(pixels) != row * height:
         raise AssertionError(f"IDAT inflates to {len(pixels)} bytes, IHDR implies {row * height}")
+    for index in range(height):
+        if pixels[index * row] > 4:
+            raise AssertionError(f"row {index} has filter type {pixels[index * row]}, not 0 to 4")
     return width, height
 
 
@@ -444,6 +465,35 @@ class PngCheckTest(unittest.TestCase):
             with self.subTest(name):
                 with self.assertRaisesRegex(AssertionError, reason):
                     check_png(data)
+
+    def test_illegal_pairs_of_colour_type_and_bit_depth_are_refused_before_inflating(self) -> None:
+        """Review of PR #7, F2: RGB of 0 or 4 bits and every other pair the specification forbids."""
+        illegal = [(2, 0), (2, 4), (0, 0), (0, 3), (0, 32), (2, 1), (2, 2), (2, 32), (3, 16), (4, 1),
+                   (4, 4), (6, 1), (6, 2), (6, 4), (1, 8), (5, 8), (7, 8)]
+        for colour, depth in illegal:
+            for label, idat in (("a complete stream", None), ("data that does not inflate", b"not zlib")):
+                with self.subTest(colour=colour, depth=depth, idat=label):
+                    with self.assertRaisesRegex(AssertionError, f"illegal colour type {colour} with bit depth {depth}"):
+                        check_png(png_raw(4, 4, depth, colour, [0] * 4, idat))
+
+    def test_every_legal_pair_of_colour_type_and_bit_depth_passes(self) -> None:
+        for colour, depths in PNG_DEPTHS.items():
+            for depth in sorted(depths):
+                with self.subTest(colour=colour, depth=depth):
+                    self.assertEqual(check_png(png_raw(5, 3, depth, colour, [0] * 3)), (5, 3))
+
+    def test_a_filter_type_above_4_is_refused_on_any_row(self) -> None:
+        """Review of PR #7, F2: filter 5 on the first row, on a later row and on the last row."""
+        for filters, row, kind in (([5, 0, 0, 0], 0, 5), ([0, 0, 5, 0], 2, 5), ([0, 0, 0, 5], 3, 5),
+                                   ([0, 0, 0, 255], 3, 255)):
+            with self.subTest(filters=filters):
+                data = png_raw(4, 4, 8, 2, filters)
+                with self.assertRaisesRegex(AssertionError, f"row {row} has filter type {kind}, not 0 to 4"):
+                    check_png(data)
+
+    def test_filter_types_0_to_4_pass(self) -> None:
+        self.assertEqual(check_png(png_raw(4, 5, 8, 2, [0, 1, 2, 3, 4])), (4, 5))
+        self.assertEqual(check_png(png_raw(4, 5, 16, 6, [4, 3, 2, 1, 0])), (4, 5))
 
 if __name__ == "__main__":
     unittest.main()

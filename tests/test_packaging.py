@@ -4,13 +4,16 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import shutil
+import stat
 import sys
 import tempfile
 import unittest
 import warnings
 import zipfile
 from pathlib import Path
+from unittest import mock
 
 from _support import ROOT, real_git, run_launcher
 
@@ -138,29 +141,44 @@ class BuildTest(unittest.TestCase):
 ICON_ENTRY = "gvidanto/.claude-plugin/icon.png"
 
 
+def remove_tree(path: Path) -> None:
+    """Remove a temporary tree, Git's read-only object files included; a failure is raised, not hidden."""
+    if not path.exists():
+        return
+    for folder, folders, files in os.walk(path):
+        for name in folders + files:
+            os.chmod(os.path.join(folder, name), stat.S_IREAD | stat.S_IWRITE | stat.S_IEXEC)
+    shutil.rmtree(path)
+
+
+def write_icon_plugin(target: Path, icon: bytes) -> None:
+    """The synthetic PLUGIN of this module plus the approved icon's bytes: nothing else of the repository."""
+    for name, text in {**PLUGIN, ".claude-plugin/icon.png": icon}.items():
+        path = target / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(text if isinstance(text, bytes) else text.encode("utf-8"))
+
+
 class IconPackagingTest(unittest.TestCase):
     """The approved icon is in the package, once and unchanged, by both ways of building (review of PR #6).
 
-    The expected bytes come from the source file itself, never from the packaging filters.
+    The expected bytes come from the source file itself, never from the packaging filters. The fixtures are
+    the synthetic PLUGIN and the icon alone (review of PR #7, F1): the working repository is never copied.
     """
 
     @classmethod
     def setUpClass(cls) -> None:
         cls.tmp = Path(tempfile.mkdtemp(prefix="gvidanto icon "))
+        cls.addClassCleanup(remove_tree, cls.tmp)  # before anything that can fail
         cls.icon = (ROOT / ".claude-plugin" / "icon.png").read_bytes()
-        # A copy of this plugin's files, so that both paths build what is on disk now.
-        cls.on_disk = cls.tmp / "copy without git"
-        shutil.copytree(ROOT, cls.on_disk, ignore=shutil.ignore_patterns(".git", "__pycache__", "*.pyc"))
-        cls.in_git = cls.tmp / "copy in git"
-        shutil.copytree(cls.on_disk, cls.in_git)
+        cls.on_disk = cls.tmp / "plugin without git"
+        write_icon_plugin(cls.on_disk, cls.icon)
+        cls.in_git = cls.tmp / "plugin in git"
+        write_icon_plugin(cls.in_git, cls.icon)
         real_git(cls.in_git, "init", "--quiet", "--initial-branch=main")
-        real_git(cls.in_git, "add", "--all")
+        real_git(cls.in_git, "add", "--force", ".")
         real_git(cls.in_git, "commit", "--quiet", "-m", "plugin")
         cls.head = real_git(cls.in_git, "rev-parse", "HEAD").strip()
-
-    @classmethod
-    def tearDownClass(cls) -> None:
-        shutil.rmtree(cls.tmp, True)
 
     def assert_icon_packaged(self, archive_path: Path) -> None:
         with zipfile.ZipFile(archive_path) as archive:
@@ -202,6 +220,86 @@ class IconPackagingTest(unittest.TestCase):
                 with self.assertRaises(self.failureException):
                     self.assert_icon_packaged(path)
 
+
+    def test_the_fixtures_hold_the_synthetic_plugin_and_the_icon_and_nothing_else(self) -> None:
+        expected = sorted([*PLUGIN, ".claude-plugin/icon.png"])
+        on_disk = sorted(path.relative_to(self.on_disk).as_posix() for path in self.on_disk.rglob("*") if path.is_file())
+        self.assertEqual(on_disk, expected)
+        self.assertEqual(sorted(real_git(self.in_git, "ls-files", "-z").split("\0")[:-1]), expected)
+
+
+class IconFixtureIsolationTest(unittest.TestCase):
+    """Review of PR #7, F1: local files beside the plugin never reach the fixtures, and no setup leaves a folder."""
+
+    def probe(self) -> type:
+        return type("IconPackagingProbe", (IconPackagingTest,), {})
+
+    def recorded_temporary_folders(self) -> list[str]:
+        created: list[str] = []
+        real = tempfile.mkdtemp
+
+        def recording(*args, **kwargs):
+            path = real(*args, **kwargs)
+            created.append(path)
+            return path
+
+        patcher = mock.patch.object(tempfile, "mkdtemp", recording)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return created
+
+    def test_unrelated_local_files_beside_the_icon_stay_out_of_the_fixtures(self) -> None:
+        fake = Path(tempfile.mkdtemp(prefix="gvidanto fake root "))
+        self.addCleanup(remove_tree, fake)
+        (fake / ".claude-plugin").mkdir()
+        (fake / ".claude-plugin" / "icon.png").write_bytes((ROOT / ".claude-plugin" / "icon.png").read_bytes())
+        for name in (".gvidanto/runs/private.json", ".venv/Lib/site.py", "notes/secret.txt", ".env"):
+            (fake / name).parent.mkdir(parents=True, exist_ok=True)
+            (fake / name).write_text("private\n", encoding="utf-8")
+        try:  # a broken link, where this system allows a link to be made
+            os.symlink(fake / "no such target", fake / ".venv" / "broken")
+        except OSError:
+            pass
+        probe = self.probe()
+        with mock.patch(f"{__name__}.ROOT", fake), mock.patch.object(shutil, "copytree", side_effect=AssertionError(
+                "the fixtures must not copy a tree")):
+            probe.setUpClass()
+        try:
+            expected = sorted([*PLUGIN, ".claude-plugin/icon.png"])
+            for folder in (probe.on_disk, probe.in_git):
+                found = sorted(path.relative_to(folder).as_posix() for path in folder.rglob("*")
+                               if path.is_file() and ".git" not in path.relative_to(folder).parts)
+                self.assertEqual(found, expected)
+            self.assertEqual(sorted(real_git(probe.in_git, "ls-files", "-z").split("\0")[:-1]), expected)
+        finally:
+            probe.doClassCleanups()
+        self.assertFalse(probe.tmp.exists())
+
+    def test_a_setup_that_succeeds_leaves_no_folder_behind(self) -> None:
+        created = self.recorded_temporary_folders()
+        probe = self.probe()
+        probe.setUpClass()
+        self.assertTrue((probe.in_git / ".git").is_dir())  # Git wrote its read-only object files
+        probe.doClassCleanups()
+        self.assertEqual(len(created), 1)
+        self.assertFalse(os.path.exists(created[0]))
+
+    def test_a_setup_that_fails_leaves_no_folder_behind(self) -> None:
+        created = self.recorded_temporary_folders()
+        probe = self.probe()
+        for label, target, error in (("Git fails", f"{__name__}.real_git", AssertionError("git failed")),
+                                     ("the icon cannot be read", f"{__name__}.write_icon_plugin",
+                                      OSError("disk full"))):
+            with self.subTest(label):
+                created.clear()
+                result = unittest.TestResult()
+                with mock.patch(target, side_effect=error):
+                    unittest.TestLoader().loadTestsFromTestCase(probe).run(result)
+                self.assertEqual(result.testsRun, 0)
+                self.assertEqual(len(result.errors), 1)
+                self.assertIn("setUpClass", str(result.errors[0][0]))
+                self.assertEqual(len(created), 1)
+                self.assertFalse(os.path.exists(created[0]), created[0])
 
 class UnpackedTest(unittest.TestCase):
     """The package of this plugin, unpacked into an awkward path, runs from there."""
