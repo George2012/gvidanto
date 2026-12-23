@@ -8,6 +8,7 @@ import shutil
 import sys
 import tempfile
 import unittest
+import warnings
 import zipfile
 from pathlib import Path
 
@@ -131,6 +132,75 @@ class BuildTest(unittest.TestCase):
         # A folder beside them is a target as before.
         built = package.build(copy / "dist", root=copy)
         self.assertEqual(built.path.parent, copy / "dist")
+
+
+#: Where the approved icon must sit in every package (D-088).
+ICON_ENTRY = "gvidanto/.claude-plugin/icon.png"
+
+
+class IconPackagingTest(unittest.TestCase):
+    """The approved icon is in the package, once and unchanged, by both ways of building (review of PR #6).
+
+    The expected bytes come from the source file itself, never from the packaging filters.
+    """
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.tmp = Path(tempfile.mkdtemp(prefix="gvidanto icon "))
+        cls.icon = (ROOT / ".claude-plugin" / "icon.png").read_bytes()
+        # A copy of this plugin's files, so that both paths build what is on disk now.
+        cls.on_disk = cls.tmp / "copy without git"
+        shutil.copytree(ROOT, cls.on_disk, ignore=shutil.ignore_patterns(".git", "__pycache__", "*.pyc"))
+        cls.in_git = cls.tmp / "copy in git"
+        shutil.copytree(cls.on_disk, cls.in_git)
+        real_git(cls.in_git, "init", "--quiet", "--initial-branch=main")
+        real_git(cls.in_git, "add", "--all")
+        real_git(cls.in_git, "commit", "--quiet", "-m", "plugin")
+        cls.head = real_git(cls.in_git, "rev-parse", "HEAD").strip()
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        shutil.rmtree(cls.tmp, True)
+
+    def assert_icon_packaged(self, archive_path: Path) -> None:
+        with zipfile.ZipFile(archive_path) as archive:
+            names = [info.filename for info in archive.infolist()]
+            self.assertEqual(names.count(ICON_ENTRY), 1, [name for name in names if "icon" in name])
+            self.assertEqual(archive.read(ICON_ENTRY), self.icon)
+
+    def test_the_icon_is_packaged_once_and_unchanged_from_git_head(self) -> None:
+        built = package.build(self.tmp / "from git", root=self.in_git)
+        self.assertEqual((built.source, built.commit), (f"commit {self.head}", self.head))
+        self.assertEqual(built.uncommitted, [])
+        self.assert_icon_packaged(built.path)
+
+    def test_the_icon_is_packaged_once_and_unchanged_from_files_on_disk(self) -> None:
+        built = package.build(self.tmp / "from disk", root=self.on_disk)
+        self.assertEqual(built.source, "files on disk (no Git checkout)")
+        self.assert_icon_packaged(built.path)
+
+    def test_a_missing_renamed_duplicated_or_changed_icon_is_caught(self) -> None:
+        built = package.build(self.tmp / "reference", root=self.on_disk)
+        with zipfile.ZipFile(built.path) as archive:
+            entries = [(info.filename, archive.read(info)) for info in archive.infolist()]
+        self.assert_icon_packaged(built.path)  # the reference passes, so each failure below is its fault
+        changed = self.icon[:100] + bytes([self.icon[100] ^ 1]) + self.icon[101:]
+        variants = {
+            "omitted": [(name, data) for name, data in entries if name != ICON_ENTRY],
+            "renamed": [(name.replace("icon.png", "logo.png"), data) for name, data in entries],
+            "duplicated": entries + [(ICON_ENTRY, self.icon)],
+            "changed": [(name, changed if name == ICON_ENTRY else data) for name, data in entries],
+        }
+        for label, contents in variants.items():
+            with self.subTest(label):
+                path = self.tmp / f"{label}.zip"
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore", UserWarning)  # zipfile warns about the duplicate name
+                    with zipfile.ZipFile(path, "w") as archive:
+                        for name, data in contents:
+                            archive.writestr(name, data)
+                with self.assertRaises(self.failureException):
+                    self.assert_icon_packaged(path)
 
 
 class UnpackedTest(unittest.TestCase):

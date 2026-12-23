@@ -11,6 +11,7 @@ import tempfile
 import token
 import tokenize
 import unittest
+import zlib
 from pathlib import Path
 
 import _support  # noqa: F401
@@ -20,6 +21,82 @@ import gvidanto
 from gvidanto import paths
 
 FRONTMATTER = re.compile(r"\A---\n(.*?)\n---\n", re.DOTALL)
+
+PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+#: Chunks that can carry text, a time, a camera or a named profile: never in the icon (D-088).
+PNG_METADATA = {b"tEXt", b"zTXt", b"iTXt", b"eXIf", b"tIME", b"iCCP"}
+#: Samples per pixel by PNG colour type.
+PNG_CHANNELS = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}
+
+
+def png_chunk(kind: bytes, payload: bytes) -> bytes:
+    """One PNG chunk with its length and CRC, for building test images in memory."""
+    return len(payload).to_bytes(4, "big") + kind + payload + zlib.crc32(kind + payload).to_bytes(4, "big")
+
+
+def png_image(width: int, height: int, *chunks: bytes) -> bytes:
+    """A valid black RGB PNG with optional extra chunks between IHDR and IDAT."""
+    header = width.to_bytes(4, "big") + height.to_bytes(4, "big") + bytes([8, 2, 0, 0, 0])
+    rows = (b"\x00" + bytes(3 * width)) * height
+    return (PNG_SIGNATURE + png_chunk(b"IHDR", header) + b"".join(chunks)
+            + png_chunk(b"IDAT", zlib.compress(rows)) + png_chunk(b"IEND", b""))
+
+
+def check_png(data: bytes) -> tuple[int, int]:
+    """Check the structure of a PNG and return its size; raise AssertionError on any fault.
+
+    Not a decoder: it checks the signature, every chunk's bounds and CRC, a valid IHDR first,
+    non-empty IDAT data that inflates as one complete zlib stream of the size IHDR implies,
+    an empty IEND last with nothing after it, and no metadata chunk.
+    """
+    if not data.startswith(PNG_SIGNATURE):
+        raise AssertionError("no PNG signature")
+    chunks, offset = [], len(PNG_SIGNATURE)
+    while offset < len(data):
+        if offset + 12 > len(data):
+            raise AssertionError(f"truncated chunk header at byte {offset}")
+        length = int.from_bytes(data[offset:offset + 4], "big")
+        kind = data[offset + 4:offset + 8]
+        end = offset + 12 + length
+        if end > len(data):
+            raise AssertionError(f"truncated: chunk {kind!r} at byte {offset} runs past the end of the file")
+        payload = data[offset + 8:end - 4]
+        if zlib.crc32(kind + payload).to_bytes(4, "big") != data[end - 4:end]:
+            raise AssertionError(f"chunk {kind!r} at byte {offset} has a wrong CRC")
+        chunks.append((kind, payload))
+        offset = end
+        if kind == b"IEND":
+            break
+    if offset != len(data):
+        raise AssertionError(f"{len(data) - offset} bytes after IEND")
+    kinds = [kind for kind, _ in chunks]
+    if not kinds or kinds[0] != b"IHDR" or len(chunks[0][1]) != 13:
+        raise AssertionError(f"IHDR is not a 13-byte first chunk: {kinds}")
+    if kinds[-1] != b"IEND" or chunks[-1][1]:
+        raise AssertionError(f"no empty IEND as the last chunk: {kinds}")
+    if kinds.count(b"IHDR") != 1 or kinds.count(b"IEND") != 1:
+        raise AssertionError(f"IHDR and IEND must appear once: {kinds}")
+    if PNG_METADATA & set(kinds):
+        raise AssertionError(f"metadata chunk in {kinds}")
+    header = chunks[0][1]
+    width, height = int.from_bytes(header[:4], "big"), int.from_bytes(header[4:8], "big")
+    depth, colour, compression, filtering, interlace = header[8:]
+    if not width or not height or colour not in PNG_CHANNELS or (compression, filtering, interlace) != (0, 0, 0):
+        raise AssertionError(f"unsupported IHDR {width}x{height} {tuple(header[8:])}")
+    stream = b"".join(payload for kind, payload in chunks if kind == b"IDAT")
+    if not stream:
+        raise AssertionError("no image data (IDAT)")
+    inflater = zlib.decompressobj()
+    try:
+        pixels = inflater.decompress(stream)
+    except zlib.error as error:
+        raise AssertionError(f"IDAT does not inflate: {error}") from None
+    if not inflater.eof or inflater.unused_data:
+        raise AssertionError("IDAT is not one complete zlib stream")
+    row = 1 + (width * PNG_CHANNELS[colour] * depth + 7) // 8
+    if len(pixels) != row * height:
+        raise AssertionError(f"IDAT inflates to {len(pixels)} bytes, IHDR implies {row * height}")
+    return width, height
 
 
 def python_sources() -> list[Path]:
@@ -127,22 +204,15 @@ class ManifestTest(unittest.TestCase):
         self.assertLessEqual(names, {"plugin.json", "marketplace.json", "icon.png"})
 
     def test_the_icon_is_a_square_png_the_validator_accepts(self) -> None:
-        """D-088: a square PNG of 512 to 2048 pixels under 2 MB, with no text or EXIF chunk."""
+        """D-088: the approved 1024 x 1024 PNG, under 2 MB, structurally sound, with no metadata chunk."""
         data = (ROOT / ".claude-plugin" / "icon.png").read_bytes()
         self.assertLess(len(data), 2 * 1024 * 1024)
-        self.assertEqual(data[:8], b"\x89PNG\r\n\x1a\n")
+        self.assertEqual(data[:8], PNG_SIGNATURE)
         self.assertEqual(data[12:16], b"IHDR")
-        width = int.from_bytes(data[16:20], "big")
-        height = int.from_bytes(data[20:24], "big")
+        width, height = check_png(data)
         self.assertEqual(width, height)
         self.assertTrue(512 <= width <= 2048, width)
-        chunks, offset = [], 8
-        while offset < len(data):
-            length = int.from_bytes(data[offset:offset + 4], "big")
-            chunks.append(data[offset + 4:offset + 8])
-            offset += 12 + length
-        self.assertEqual(chunks[-1], b"IEND")
-        self.assertFalse({b"tEXt", b"zTXt", b"iTXt", b"eXIf"} & set(chunks), chunks)
+        self.assertEqual((width, height), (1024, 1024))
 
     def test_read_manifest_helper(self) -> None:
         self.assertEqual(paths.read_manifest(ROOT)["name"], "gvidanto")
@@ -334,6 +404,46 @@ class DocumentsTest(unittest.TestCase):
         self.assertTrue(cells)
         self.assertLessEqual(set(cells), {"PASS", "FAIL", "NOT_RUN", "UNSUPPORTED"})
 
+
+class PngCheckTest(unittest.TestCase):
+    """The icon check refuses broken or incomplete PNG data (review of PR #6). Built in memory only."""
+
+    def test_a_valid_image_passes_so_each_refusal_below_is_the_fault_it_names(self) -> None:
+        self.assertEqual(check_png(png_image(1024, 1024)), (1024, 1024))
+
+    def test_broken_or_incomplete_png_data_is_refused(self) -> None:
+        good = png_image(4, 4)
+        header = png_chunk(b"IHDR", (4).to_bytes(4, "big") * 2 + bytes([8, 2, 0, 0, 0]))
+        iend = png_chunk(b"IEND", b"")
+        rows = zlib.compress((b"\x00" + bytes(12)) * 4)
+        idat_at = len(PNG_SIGNATURE) + len(header)
+        cases = {
+            "signature, IHDR and IEND only (45 bytes)": (PNG_SIGNATURE + header + iend, "no image data"),
+            "IEND without its CRC": (good[:-4], "truncated"),
+            "file cut in the IDAT header": (good[:idat_at + 10], "truncated chunk header"),
+            "file cut inside IDAT data": (good[:idat_at + 20], "runs past the end"),
+            "trailing bytes after IEND": (good + b"extra", "bytes after IEND"),
+            "a wrong CRC in IDAT": (good[:idat_at + 8] + bytes([good[idat_at + 8] ^ 1]) + good[idat_at + 9:],
+                                    "wrong CRC"),
+            "an empty IDAT only": (PNG_SIGNATURE + header + png_chunk(b"IDAT", b"") + iend, "no image data"),
+            "IDAT that is not a complete zlib stream": (
+                PNG_SIGNATURE + header + png_chunk(b"IDAT", rows[:-6]) + iend, "not one complete zlib stream"),
+            "IDAT that does not inflate": (
+                PNG_SIGNATURE + header + png_chunk(b"IDAT", b"not zlib") + iend, "does not inflate"),
+            "IDAT with too few pixels": (
+                PNG_SIGNATURE + header + png_chunk(b"IDAT", zlib.compress(b"\x00" * 13)) + iend, "IHDR implies"),
+            "IHDR not first": (PNG_SIGNATURE + png_chunk(b"gAMA", bytes(4)) + good[8:], "first chunk"),
+            "IEND with data": (good[:-12] + png_chunk(b"IEND", b"x"), "no empty IEND"),
+            "no IEND": (good[:-12], "no empty IEND"),
+            "no signature": (good[8:], "no PNG signature"),
+            "a text chunk": (png_image(4, 4, png_chunk(b"tEXt", b"Author\x00someone")), "metadata chunk"),
+            "a time chunk": (png_image(4, 4, png_chunk(b"tIME", bytes(7))), "metadata chunk"),
+        }
+        self.assertEqual(len(cases["signature, IHDR and IEND only (45 bytes)"][0]), 45)
+        for name, (data, reason) in cases.items():
+            with self.subTest(name):
+                with self.assertRaisesRegex(AssertionError, reason):
+                    check_png(data)
 
 if __name__ == "__main__":
     unittest.main()
