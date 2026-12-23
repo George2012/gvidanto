@@ -124,7 +124,25 @@ class ManifestTest(unittest.TestCase):
 
     def test_manifest_is_alone_in_its_directory_apart_from_known_files(self) -> None:
         names = {p.name for p in (ROOT / ".claude-plugin").iterdir()}
-        self.assertLessEqual(names, {"plugin.json", "marketplace.json"})
+        self.assertLessEqual(names, {"plugin.json", "marketplace.json", "icon.png"})
+
+    def test_the_icon_is_a_square_png_the_validator_accepts(self) -> None:
+        """D-088: a square PNG of 512 to 2048 pixels under 2 MB, with no text or EXIF chunk."""
+        data = (ROOT / ".claude-plugin" / "icon.png").read_bytes()
+        self.assertLess(len(data), 2 * 1024 * 1024)
+        self.assertEqual(data[:8], b"\x89PNG\r\n\x1a\n")
+        self.assertEqual(data[12:16], b"IHDR")
+        width = int.from_bytes(data[16:20], "big")
+        height = int.from_bytes(data[20:24], "big")
+        self.assertEqual(width, height)
+        self.assertTrue(512 <= width <= 2048, width)
+        chunks, offset = [], 8
+        while offset < len(data):
+            length = int.from_bytes(data[offset:offset + 4], "big")
+            chunks.append(data[offset + 4:offset + 8])
+            offset += 12 + length
+        self.assertEqual(chunks[-1], b"IEND")
+        self.assertFalse({b"tEXt", b"zTXt", b"iTXt", b"eXIf"} & set(chunks), chunks)
 
     def test_read_manifest_helper(self) -> None:
         self.assertEqual(paths.read_manifest(ROOT)["name"], "gvidanto")
