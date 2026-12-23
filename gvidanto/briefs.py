@@ -589,13 +589,16 @@ def _loop_part(state: dict[str, Any], record: dict[str, Any]) -> list[str]:
             "Test the hypothesis first. When your fix does not follow the recommendation, say why in your summary.",
             "",
         ]
-    if loop["unsuccessful"]:
-        if loop["analyses"]:
-            allowed = limits["after_analysis"] + loops.owner_granted(loop, "after_analysis")
-            left = max(allowed - loop["since_analysis"], 0)
+    owners = loops.owner_round(loop)
+    if loop["unsuccessful"] or owners:
+        if owners:
+            # The owner granted exactly this round (review round 4 of P4, F1).
+            left, after = 1, "the run stops and the owner decides"
+        elif loop["analyses"]:
+            left = max(limits["after_analysis"] - loop["since_analysis"], 0)
             after = "the run stops and the owner decides"
         else:
-            left = max(limits["fix_rounds"] + loops.owner_granted(loop, "fix_rounds") - loop["unsuccessful"], 0)
+            left = max(limits["fix_rounds"] - loop["unsuccessful"], 0)
             after = "an independent expert analyses the failures"
         lines += [
             f"Unsuccessful fix rounds in this phase so far: {loop['unsuccessful']}. If {left} more fail, {after}.",

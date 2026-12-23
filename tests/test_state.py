@@ -128,8 +128,7 @@ def phase_record(stage: str = "READY") -> dict:
         "merge": None,
         "post_merge": None,
         "loop": {"unsuccessful": 0, "since_analysis": 0, "failures": [], "streaks": {}, "methods": [],
-                 "analysis": None, "analyses": [], "owner_rounds": 0,
-                 "owner_extends": {"fix_rounds": 0, "after_analysis": 0}},
+                 "analysis": None, "analyses": [], "owner_rounds": 0, "owner_since": None},
         "disputes": {"pending": None, "results": [], "contested": [], "count": 0},
     }
 
@@ -1105,7 +1104,7 @@ def before_schema_5(value: dict) -> dict:
     for item in phases.values():
         if isinstance(item.get("loop"), dict):
             item["loop"].pop("owner_rounds", None)
-            item["loop"].pop("owner_extends", None)
+            item["loop"].pop("owner_since", None)
     return value
 
 
@@ -1371,7 +1370,7 @@ class OperationsAndLeaseTest(unittest.TestCase):
         del old["answers"]
         for item in old["execution"]["phases"].values():
             del item["loop"]["owner_rounds"]
-            del item["loop"]["owner_extends"]
+            del item["loop"]["owner_since"]
         before = copy.deepcopy(old)
         new = state.upgrade(old)
         self.assertEqual(old, before)
@@ -1385,8 +1384,22 @@ class OperationsAndLeaseTest(unittest.TestCase):
         odd["execution"]["phases"]["P2"]["loop"]["owner_rounds"] = 0
         self.assertIs(state.upgrade(odd), odd)
         odd = copy.deepcopy(before)
+        odd["execution"]["phases"]["P2"]["loop"]["owner_since"] = None
+        self.assertIs(state.upgrade(odd), odd)
+        # Neither is the field an earlier development build of schema 5 wrote (review round 4 of P4, F1).
+        odd = copy.deepcopy(before)
         odd["execution"]["phases"]["P2"]["loop"]["owner_extends"] = {"fix_rounds": 0, "after_analysis": 0}
         self.assertIs(state.upgrade(odd), odd)
+        # A schema-5 state of that build is refused, not upgraded: schema 5 was never released.
+        development = copy.deepcopy(current)
+        for item in development["execution"]["phases"].values():
+            del item["loop"]["owner_since"]
+            item["loop"]["owner_extends"] = {"fix_rounds": 0, "after_analysis": 0}
+        self.assertIs(state.upgrade(development), development)
+        with self.assertRaises(ValidationError) as caught:
+            state.validate_state(development)
+        self.assertTrue(any("owner_since" in problem or "owner_extends" in problem
+                            for problem in caught.exception.problems), caught.exception.problems)
 
     def test_answers_of_the_owner_are_checked(self):
         """P4-AC9: an answer is a numbered record of a phase, a stop, a choice and the owner's words."""
@@ -1423,20 +1436,23 @@ class OperationsAndLeaseTest(unittest.TestCase):
         wrong["execution"]["phases"]["P1"]["loop"]["owner_rounds"] = -1
         with self.assertRaises(ValidationError):
             state.validate_state(wrong)
-        # Review round 1 of P4, F5: which limit each granted round extends, and they add up to the rounds.
+        # Review round 4 of P4, F1: the unsuccessful rounds at the owner's last "fix", exactly when one was granted.
         granted = copy.deepcopy(value)
-        granted["execution"]["phases"]["P1"]["loop"].update(
-            owner_rounds=2, owner_extends={"fix_rounds": 1, "after_analysis": 1})
+        granted["execution"]["phases"]["P1"]["loop"].update(unsuccessful=3, owner_rounds=2, owner_since=2)
         state.validate_state(granted)
-        for extends in ({"fix_rounds": 1, "after_analysis": 0}, {"fix_rounds": 2}, {"fix_rounds": 2, "after_analysis": -0.5},
-                        {"fix_rounds": 1, "after_analysis": 1, "merge": 0}, [1, 1], None):
-            with self.subTest(extends=extends):
+        for since, rounds in ((None, 2), (0, 0), (4, 2), (-1, 2), (True, 2), (1.0, 2), ("2", 2)):
+            with self.subTest(since=since, rounds=rounds):
                 wrong = copy.deepcopy(granted)
-                wrong["execution"]["phases"]["P1"]["loop"]["owner_extends"] = extends
+                wrong["execution"]["phases"]["P1"]["loop"].update(owner_since=since, owner_rounds=rounds)
                 with self.assertRaises(ValidationError) as caught:
                     state.validate_state(wrong)
-                self.assertTrue(any("owner_extends" in problem for problem in caught.exception.problems),
+                self.assertTrue(any("owner_since" in problem for problem in caught.exception.problems),
                                 caught.exception.problems)
+        # The field of an earlier development build is not a field of schema 5.
+        wrong = copy.deepcopy(granted)
+        wrong["execution"]["phases"]["P1"]["loop"]["owner_extends"] = {"fix_rounds": 2, "after_analysis": 0}
+        with self.assertRaises(ValidationError):
+            state.validate_state(wrong)
 
     def test_loop_records_issued_actions_and_limits_are_checked(self):
         """P3 part B: the records of loop protection, disputes and wait states are validated."""

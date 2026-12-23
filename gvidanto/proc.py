@@ -63,8 +63,12 @@ _GIT_VALUE_OPTIONS = frozenset({"-C", "-c", "--git-dir", "--work-tree", "--names
 REMOTE_ADDRESS = re.compile(r"^(?:[a-z][a-z0-9+.-]*://|[A-Za-z0-9._-]+@[^/:\\]+:)", re.IGNORECASE)
 #: Commands of Git that reach a remote they name, by its name or by an address (review round 1 of P4, F6).
 GIT_NAMED_REMOTE_COMMANDS = frozenset({"fetch", "pull", "push", "ls-remote"})
-#: What may be the name of a remote; anything else is a path, an address or a refspec.
-_REMOTE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*\Z")
+#: What may be the name of a remote; anything else is a path, an address or a refspec. Git allows ``/``
+#: in a name (``up/stream``, review round 4 of P4, F3); a relative path that is no remote is looked up and
+#: found to be none, which is harmless.
+_REMOTE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]*\Z")
+#: Options of ``git remote add`` that take a value as the next argument.
+_REMOTE_ADD_VALUE_OPTIONS = frozenset({"-t", "-m", "--track", "--master"})
 #: Seconds allowed for reading the address of a named remote while the guard is on.
 _REMOTE_LOOKUP_TIMEOUT = 15.0
 _PROGRAM_SUFFIXES = (".exe", ".cmd", ".bat", ".com")
@@ -79,7 +83,8 @@ def network_attempt(argv: Sequence[str]) -> str | None:
     """What in ``argv`` would reach a network, or ``None``.
 
     The GitHub CLI may only say its version. A command of Git that talks to
-    a remote may name only a local path. A remote that is named (``origin``)
+    a remote may name only a local path, and so may ``git remote add -f``,
+    which fetches from the address it adds. A remote that is named (``origin``)
     is looked up by :func:`named_remote_attempt` while the guard is on, and
     Git is limited to local paths besides (``GIT_ALLOW_PROTOCOL=file``).
     """
@@ -101,7 +106,50 @@ def network_attempt(argv: Sequence[str]) -> str | None:
             value = part.partition("=")[2] if part.startswith("--") else part
             if REMOTE_ADDRESS.match(value) and not value.lower().startswith("file://"):
                 return f"git {command} with the remote address {redact(value)}"
+    if command == "remote":
+        url = _remote_add_fetch(rest)
+        if url is not None and REMOTE_ADDRESS.match(url) and not url.lower().startswith("file://"):
+            return f"git remote add --fetch with the remote address {redact(url)}"
     return None
+
+
+def _remote_add_fetch(rest: Sequence[str]) -> str | None:
+    """The address ``git remote add -f <name> <url>`` fetches from at once, or ``None`` (review round 4 of P4,
+    F3). Options before the subcommand are skipped; ``-f`` may stand in a cluster of short options
+    (``-ft main``), ``--no-fetch`` after it takes it back, and ``-t``/``-m`` take the next argument.
+    """
+    index = 0
+    while index < len(rest) and rest[index].startswith("-"):
+        index += 1
+    if index >= len(rest) or rest[index] != "add":
+        return None
+    fetch = False
+    positional: list[str] = []
+    args = list(rest[index + 1:])
+    position = 0
+    while position < len(args):
+        part = args[position]
+        position += 1
+        if part == "--":
+            positional += args[position:]
+            break
+        if part in ("--fetch", "--no-fetch"):
+            fetch = part == "--fetch"
+        elif part in _REMOTE_ADD_VALUE_OPTIONS:
+            position += 1
+        elif part.startswith("--"):
+            continue
+        elif part.startswith("-") and len(part) > 1:
+            for letter_index, letter in enumerate(part[1:], start=1):
+                if letter == "f":
+                    fetch = True
+                elif letter in "tm":
+                    if letter_index == len(part) - 1:
+                        position += 1  # the value is the next argument
+                    break
+        else:
+            positional.append(part)
+    return positional[1] if fetch and len(positional) >= 2 else None
 
 
 def _git_split(parts: Sequence[str]) -> tuple[list[str], str, list[str]]:
@@ -164,6 +212,21 @@ def _remote_subcommand(rest: Sequence[str]) -> tuple[bool, list[str]]:
     return False, []
 
 
+def _archive_remotes(rest: Sequence[str]) -> list[str]:
+    """The remotes ``git archive --remote=<name>`` (or ``--remote <name>``) reads from (review round 4 of P4)."""
+    names: list[str] = []
+    for index, part in enumerate(rest):
+        if part.startswith("--remote="):
+            value = part.partition("=")[2]
+        elif part == "--remote" and index + 1 < len(rest):
+            value = rest[index + 1]
+        else:
+            continue
+        if _REMOTE_NAME.match(value):
+            names.append(value)
+    return names
+
+
 def _every_remote(git: str, prefix: Sequence[str], cwd: str | None, env: Mapping[str, str]) -> list[str]:
     """The names of all remotes of the repository; empty where Git cannot read them (it then fails as well)."""
     done = subprocess.run(
@@ -189,9 +252,11 @@ def named_remote_attempt(argv: Sequence[str], *, cwd: str | None = None,
     reaches ``origin``; ``remote update`` (also after ``-v``), ``fetch --all``
     and ``pull --all`` are checked against every remote of the repository;
     ``remote show``, ``remote prune`` and ``remote set-head --auto`` against
-    the remotes they name. A group named on the command line, a path that
-    ``insteadOf`` rewrites into an address and a ``host:path`` address
-    without a user are left to ``GIT_ALLOW_PROTOCOL=file`` (D-079).
+    the remotes they name, ``archive --remote`` against the remote it
+    names. A name may hold ``/`` (``up/stream``). A group named on the
+    command line, a path that ``insteadOf`` rewrites into an address, a
+    ``host:path`` address without a user and the other forms D-079 lists are
+    left to ``GIT_ALLOW_PROTOCOL=file``.
     """
     parts = [str(part) for part in argv]
     if not parts:
@@ -207,6 +272,11 @@ def named_remote_attempt(argv: Sequence[str], *, cwd: str | None = None,
     if command == "remote":
         update, remote_names = _remote_subcommand(rest)
         if not update and not remote_names:
+            return None
+    elif command == "archive":
+        # ``archive --remote=<name>`` reads from a remote; without ``--remote`` it is local.
+        remote_names = _archive_remotes(rest)
+        if not remote_names:
             return None
     elif command not in GIT_NAMED_REMOTE_COMMANDS or (command == "ls-remote" and "--get-url" in rest):
         return None

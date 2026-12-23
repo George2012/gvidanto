@@ -14,12 +14,12 @@ limits of the run (``state["loop_limits"]``) decide what follows:
   are used up the run goes to the owner.
 
 When the owner answers a stop with "fix" (P4-AC9), ``owner_rounds`` counts
-the round granted and ``owner_extends`` records which limit it extends: the
-one that applied when the owner answered (``fix_rounds`` before an analysis,
-``after_analysis`` after one). It is added to that limit only, so that the
-same stop comes back when that round fails as well, and a round granted
-before an analysis does not raise the limit after it (review round 1 of P4,
-F5).
+the round granted and ``owner_since`` keeps the number of unsuccessful rounds
+at that answer. The next fix round is the owner's: when it is unsuccessful
+as well (the count grows past ``owner_since``), the run stops for the owner
+again, whatever the limits say, also when the answered stop was not a limit
+(an unsettled dispute can stop at no unsuccessful round). The limits are not
+changed by an answer (review round 4 of P4, F1).
 
 A fix round is unsuccessful when the commit it made fails again (checks or
 review), when an expert upholds a finding the Implementer disputed, or when
@@ -159,21 +159,28 @@ def record_failure(
 def outcome(loop: dict[str, Any], limits: Mapping[str, int]) -> str:
     """What follows a failure: another fix, an independent analysis, or the owner.
 
-    A fix round the owner granted adds one to the limit it extends
-    (``owner_extends``); it never ends a stop by itself.
+    An unsuccessful round after the owner's "fix" always goes back to the
+    owner (``owner_failed``): the owner granted exactly one round.
     """
+    if owner_failed(loop):
+        return OUTCOME_STOP
     if loop["analyses"]:
-        granted = owner_granted(loop, "after_analysis")
-        return OUTCOME_STOP if loop["since_analysis"] >= limits["after_analysis"] + granted else OUTCOME_FIX
-    if loop["unsuccessful"] >= limits["fix_rounds"] + owner_granted(loop, "fix_rounds"):
+        return OUTCOME_STOP if loop["since_analysis"] >= limits["after_analysis"] else OUTCOME_FIX
+    if loop["unsuccessful"] >= limits["fix_rounds"]:
         return OUTCOME_ANALYZE
     return OUTCOME_FIX
 
 
-def owner_granted(loop: Mapping[str, Any], limit: str) -> int:
-    """The fix rounds the owner's answers added to ``limit`` (``fix_rounds`` or ``after_analysis``)."""
-    extends = loop.get("owner_extends")
-    return int(extends.get(limit, 0)) if isinstance(extends, Mapping) else 0
+def owner_round(loop: Mapping[str, Any]) -> bool:
+    """Whether the next fix round is the one the owner's last "fix" granted, and it has not failed."""
+    since = loop.get("owner_since")
+    return isinstance(since, int) and loop["unsuccessful"] <= since
+
+
+def owner_failed(loop: Mapping[str, Any]) -> bool:
+    """Whether a round was unsuccessful after the owner's last "fix": the round the owner granted failed."""
+    since = loop.get("owner_since")
+    return isinstance(since, int) and loop["unsuccessful"] > since
 
 
 def history_lines(loop: dict[str, Any], *, limit: int = 12, label: Callable[[str], str] = str) -> list[str]:
@@ -203,6 +210,7 @@ __all__ = [
     "history_lines",
     "next_method",
     "outcome",
-    "owner_granted",
+    "owner_failed",
+    "owner_round",
     "record_failure",
 ]

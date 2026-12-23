@@ -103,12 +103,15 @@ _NOISE = (
     (re.compile(r"(?m)^=+ \d+ [a-z]+(?:, \d+ [a-z]+)* in [^\n=]*=+[ \t]*$"), "<result>"),
     (re.compile(r"(?m)^[.FEsxu]+[ \t]*$"), "<progress>"),
     (re.compile(r"(?m)^(\S+\.py) [.FEsxX]+(?:[ \t]+\[ *\d+%\])?[ \t]*$"), r"\1 <progress>"),
+    # Directories before the hashes and times: a temporary name such as ``verify-a1b2c3d4`` would
+    # otherwise become ``verify-<sha>`` and split the path (found in the verification of review
+    # round 4 of P4).
+    (re.compile(r"(?:\b[A-Za-z]:)?(?:[\\/][^\\/\s\"'<>|*?]+)+[\\/]"), "<dir>/"),
     (re.compile(r"\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?"), "<time>"),
     (re.compile(r"\b\d{1,2}:\d{2}:\d{2}(?:\.\d+)?\b"), "<time>"),
     (re.compile(r"\b0x[0-9A-Fa-f]+\b"), "<address>"),
     (re.compile(r"\b(?=[0-9a-fA-F]*\d)[0-9a-fA-F]{7,64}\b"), "<sha>"),
     (re.compile(r"\b\d+(?:\.\d+)?\s?(?:ms|s|sec|secs|seconds)\b"), "<duration>"),
-    (re.compile(r"(?:\b[A-Za-z]:)?(?:[\\/][^\\/\s\"'<>|*?]+)+[\\/]"), "<dir>/"),
     (re.compile(r"\bline \d+"), "line <n>"),
 )
 

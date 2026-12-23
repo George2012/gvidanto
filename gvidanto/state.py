@@ -161,10 +161,8 @@ _PHASE_EXEC_KEYS = {
 #: What loop protection keeps per phase (``gvidanto.loop``).
 _LOOP_KEYS = {
     "unsuccessful", "since_analysis", "failures", "streaks", "methods", "analysis", "analyses", "owner_rounds",
-    "owner_extends",
+    "owner_since",
 }
-#: The limits a fix round of the owner can extend (``gvidanto.loop``).
-OWNER_LIMITS = ("fix_rounds", "after_analysis")
 #: The owner's answers to stops that need the owner (P4-AC9).
 #: An answer is recorded and applied in one save: it is never kept for later.
 _OWNER_ANSWER_KEYS = {"n", "phase", "stop", "choice", "quote", "observation", "revision", "at"}
@@ -248,9 +246,10 @@ def new_loop() -> dict[str, Any]:
         "methods": [],
         "analysis": None,
         "analyses": [],
-        # Fix rounds the owner granted after a stop (P4-AC9), and which limit each one extended.
+        # Fix rounds the owner granted after a stop (P4-AC9), and the unsuccessful rounds at the last
+        # one: a round that fails after it goes back to the owner (review round 4 of P4, F1).
         "owner_rounds": 0,
-        "owner_extends": {limit: 0 for limit in OWNER_LIMITS},
+        "owner_since": None,
     }
 
 
@@ -646,15 +645,13 @@ def _check_loop(problems: list[str], where: str, loop: Any) -> None:
     for key in ("unsuccessful", "since_analysis", "owner_rounds"):
         if not _is(loop[key], int) or loop[key] < 0:
             problems.append(f"{where}.{key}: expected a number from 0")
-    extends = loop["owner_extends"]
-    if (
-        not isinstance(extends, dict)
-        or set(extends) != set(OWNER_LIMITS)
-        or not all(_is(extends[limit], int) and extends[limit] >= 0 for limit in OWNER_LIMITS)
-    ):
-        problems.append(f"{where}.owner_extends: expected a number from 0 for each of {', '.join(OWNER_LIMITS)}")
-    elif _is(loop["owner_rounds"], int) and sum(extends.values()) != loop["owner_rounds"]:
-        problems.append(f"{where}.owner_extends: the rounds it records are not the owner_rounds")
+    since, rounds, unsuccessful = loop["owner_since"], loop["owner_rounds"], loop["unsuccessful"]
+    if since is not None and (not _is(since, int) or since < 0):
+        problems.append(f"{where}.owner_since: expected null or a number from 0")
+    elif _is(rounds, int) and (since is None) != (rounds == 0):
+        problems.append(f"{where}.owner_since: expected a number exactly when the owner granted a round")
+    elif since is not None and _is(unsuccessful, int) and since > unsuccessful:
+        problems.append(f"{where}.owner_since: more than the unsuccessful rounds")
     for key in ("failures", "methods", "analyses"):
         if not isinstance(loop[key], list) or not all(isinstance(entry, dict) for entry in loop[key]):
             problems.append(f"{where}.{key}: expected a list of objects")
@@ -800,7 +797,7 @@ EARLIER_MERGE_NEXT = (
 
 
 def _loop_of_schema_4() -> dict[str, Any]:
-    return {key: item for key, item in new_loop().items() if key not in ("owner_rounds", "owner_extends")}
+    return {key: item for key, item in new_loop().items() if key not in ("owner_rounds", "owner_since")}
 
 
 def upgrade(value: Any) -> Any:
@@ -908,6 +905,7 @@ def upgrade(value: Any) -> Any:
             isinstance(item, dict)
             and isinstance(item.get("loop"), dict)
             and "owner_rounds" not in item["loop"]
+            and "owner_since" not in item["loop"]
             and "owner_extends" not in item["loop"]
             for item in phases.values()
         ):
@@ -917,8 +915,7 @@ def upgrade(value: Any) -> Any:
             value["execution"] = {
                 **execution,
                 "phases": {
-                    key: {**item, "loop": {"owner_rounds": 0, "owner_extends": new_loop()["owner_extends"],
-                                           **item["loop"]}}
+                    key: {**item, "loop": {"owner_rounds": 0, "owner_since": None, **item["loop"]}}
                     for key, item in phases.items()
                 },
             }

@@ -4702,9 +4702,10 @@ class OwnerAnswerTest(Scenario):
         record = self.record()
         self.assertEqual((record["stage"], record["loop"]["owner_rounds"], record["pending_fix"]["owner"]),
                          ("FIX", 1, 1))
-        # The stop came after the analysis: the round extends the rounds after it, and only those (F5).
-        self.assertEqual(record["loop"]["owner_extends"], {"fix_rounds": 0, "after_analysis": 1})
-        self.assertEqual(self.events("fix_round_granted")[0]["extends"], "after_analysis")
+        # Exactly one round, counted from the unsuccessful rounds at the answer; no limit is changed (F1 of
+        # review round 4).
+        self.assertEqual((record["loop"]["owner_since"], record["loop"]["unsuccessful"]), (1, 1))
+        self.assertEqual(self.events("fix_round_granted")[0]["since"], 1)
         answer = self.state()["answers"][0]
         self.assertEqual((answer["n"], answer["choice"], answer["stop"], answer["quote"]),
                          (1, "fix", "loop", "Give it one more try, then stop."))
@@ -4807,9 +4808,10 @@ class OwnerAnswerTest(Scenario):
         self.assertEqual(record["pending_fix"]["findings"], ["R2"])
         self.assertEqual([item["id"] for item in record["open_findings"]], ["R1", "R2"])  # nothing is dropped
         self.assertIn("The expert found evidence against R1", brief(result))
-        # No analysis had been made: the round extends the rounds before one (F5).
-        self.assertEqual(record["loop"]["owner_extends"], {"fix_rounds": 1, "after_analysis": 0})
-        self.assertEqual(self.events("fix_round_granted")[0]["extends"], "fix_rounds")
+        # No analysis had been made and no round failed: the owner's round is counted from none (F1 of
+        # review round 4).
+        self.assertEqual((record["loop"]["owner_since"], record["loop"]["owner_rounds"]), (0, 1))
+        self.assertEqual(self.events("fix_round_granted")[0]["since"], 0)
 
     def test_a_fix_after_an_unsettled_dispute_keeps_a_finding_an_expert_of_that_dispute_upheld(self) -> None:
         """Review round 1 of P4, F4: an upheld finding is fixed as upheld, with the expert's explanation."""
@@ -4876,6 +4878,93 @@ class OwnerAnswerTest(Scenario):
         self.assertEqual((record["pending_fix"]["findings"], record["pending_fix"]["upheld"]), (["R1", "R2"], ["R1"]))
         self.assertEqual(record["disputes"]["contested"], [])
         self.assertIn("An independent expert upheld R1", brief(result))
+
+    # -- review round 4 of P4, F1: the owner's "fix" buys exactly one round, whatever stopped the run ----------
+
+    R1: dict[str, Any] = {"summary": "R1 fixed", "findings": [{"id": "R1", "resolution": "fixed"}]}
+
+    def to_dispute_stop(self) -> Any:
+        """An unsettled dispute with the default limits: the run stops before any unsuccessful round."""
+        result = self.to_review()
+        self.disputed_head = result.action["inputs"]["head_sha"]
+        result = self.submit(result, report(result.action["inputs"], "CHANGES_REQUESTED", findings=[FINDING]))
+        result = self.submit(result, disputed())
+        result = self.submit(result, expert_report(result.action["inputs"], "inconclusive"))
+        stopped = self.submit(result, expert_report(result.action["inputs"], "inconclusive"))
+        self.assertEqual((stopped.action["action"], stopped.state["wait"]), ("ESCALATE", "NEEDS_OWNER"))
+        self.assertTrue(stopped.action["reason"].startswith(BLOCKS["dispute_unsettled"].reason))
+        self.assertEqual(self.state()["loop_limits"]["fix_rounds"], 3)
+        self.assertEqual(self.record()["loop"]["unsuccessful"], 0)
+        return stopped
+
+    def assert_owner_stop(self, result: Any) -> None:
+        """The run stops for the owner again, with a stop that takes ``fix`` or ``stop-phase``."""
+        self.assertEqual((result.action["action"], result.state["wait"]), ("ESCALATE", "NEEDS_OWNER"),
+                         result.action)
+        self.assertTrue(result.action["reason"].startswith(BLOCKS["loop"].reason), result.action["reason"])
+        self.assertIn("the fix round the owner granted failed as well", result.action["reason"])
+        self.assertEqual(set(result.action["inputs"]["answer_args"]), {"fix", "stop-phase"})
+        self.assertEqual(engine_module.answerable(self.state()), ("loop", "P1"))
+
+    def test_a_failing_round_after_a_fix_for_an_unsettled_dispute_stops_for_the_owner_again(self) -> None:
+        """The reviewer's scenario: the dispute stops at no unsuccessful round, the owner's round fails."""
+        stopped = self.to_dispute_stop()
+        result = self.answer_with(stopped, "fix", "Fix R1 as the Reviewer says.")
+        self.assertEqual((result.action["action"], result.action["inputs"]["kind"]), ("IMPLEMENT", "fix"))
+        self.assertIn("If 1 more fail, the run stops and the owner decides.", brief(result))
+        result = self.implement(result, {"tests/test_bye.py": BYE_TEST, "tests/test_broken.py": BROKEN_TEST}, self.R1)
+        self.assert_owner_stop(result)
+        record = self.record()
+        self.assertEqual((record["stage"], record["pending_fix"]["source"]), ("FIX", "verify"))
+        self.assertEqual((record["loop"]["unsuccessful"], record["loop"]["owner_rounds"]), (1, 1))
+        self.assertNotIn("ANALYZE", self.seen)
+        for call in (self.engine().step, self.engine().resume):
+            again = self.note(call())
+            self.assertEqual((again.action["action"], again.state["wait"]), ("ESCALATE", "NEEDS_OWNER"))
+
+        # A second fix works the same: one round, and its failure stops for the owner again.
+        result = self.answer_with(again, "fix", "One more try.")
+        self.assertEqual((result.action["action"], result.action["inputs"]["kind"]), ("IMPLEMENT", "fix"))
+        self.assertEqual(self.record()["pending_fix"]["owner"], 2)
+        self.assertIn("If 1 more fail, the run stops and the owner decides.", brief(result))
+        result = self.implement(result, {"README.md": "# Still broken\n"})
+        self.assert_owner_stop(result)
+        record = self.record()
+        self.assertEqual((record["loop"]["unsuccessful"], record["loop"]["owner_rounds"], record["loop"]["owner_since"]),
+                         (2, 2, 1))
+        self.assertEqual([item["choice"] for item in self.state()["answers"]], ["fix", "fix"])
+        self.assertEqual([item["since"] for item in self.events("fix_round_granted")], [0, 1])
+        self.assertNotIn("ANALYZE", self.seen)
+        self.assertNotIn("MERGE_CHECK", self.seen)
+
+        result = self.answer_with(result, "stop-phase", "Leave it.")
+        self.assertEqual(result.action["reason"], f"{BLOCKS['phase_stopped'].reason}: P1: pull request #1 stays open")
+
+    def test_a_review_that_still_requests_changes_after_the_owners_round_stops_for_the_owner_again(self) -> None:
+        stopped = self.to_dispute_stop()
+        result = self.answer_with(stopped, "fix", "Fix R1 as the Reviewer says.")
+        result = self.implement(result, {"tests/test_bye.py": BYE_TEST}, self.R1)
+        self.assertEqual(result.action["action"], "REVIEW")
+        self.assertNotEqual(result.action["inputs"]["head_sha"], self.disputed_head)
+        still = dict(FINDING, impact="the test of bye checks only one name")
+        result = self.submit(result, report(result.action["inputs"], "CHANGES_REQUESTED", findings=[still]))
+        self.assert_owner_stop(result)
+        self.assertEqual(self.record()["loop"]["unsuccessful"], 1)
+        self.assertNotIn("ANALYZE", self.seen)
+
+    def test_a_successful_round_after_a_fix_for_an_unsettled_dispute_continues(self) -> None:
+        stopped = self.to_dispute_stop()
+        result = self.answer_with(stopped, "fix", "Fix R1 as the Reviewer says.")
+        result = self.implement(result, {"tests/test_bye.py": BYE_TEST}, self.R1)
+        self.assertEqual((result.action["action"], result.state["wait"]), ("REVIEW", None))
+        result = self.submit(result, report(result.action["inputs"], "PASS"))
+        # The phase goes on to the merge gate as any phase does (this run never decided the right to merge).
+        self.assertNotEqual(result.state["wait"], "NEEDS_OWNER")
+        self.assertIsNone(engine_module.answerable(self.state()))
+        record = self.record()
+        self.assertEqual(record["stage"], "MERGE_CHECK")
+        self.assertEqual((record["loop"]["unsuccessful"], record["loop"]["owner_rounds"]), (0, 1))
+        self.assertEqual(record["open_findings"], [])
 
 
 class ContinueTest(Scenario):

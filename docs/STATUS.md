@@ -17,7 +17,7 @@ listed separately in the [verification report](VERIFICATION.md).
 | P1 Working minimum | Merged | Engine, three roles, both input modes, survey and planning, one phase with verification and review, generated documents, pause and resume, offline demo |
 | P2 GitHub and storage | Merged | GitHub interface with REST and simulator implementations, merge gate, CI waiting, rights with scope and expiry, journal of external writes, lease, store on a service branch, `observe` |
 | P3 Full cycle | Merged | Merge through the GitHub interface, check after the merge, the next phase from the updated target, pause before every write, foreign pull requests, two-phase demo; loop protection, disputes settled by a fresh expert, the wait states of an idle or limited run |
-| P4 Cloud and local release | In progress (parts A and B committed; review rounds 1 and 2 answered, awaiting review round 3) | Part A: the owner's answer to a stop, continuation in a fresh checkout with a new session, the wake-up template and the continuation handler, the reproducible package, the offline acceptance command; the last review of P3 answered. Part B: the repository as a marketplace, the fallback into a project's `.claude/`, a clean installation and removal checked with an isolated configuration, the MIT licence, `start`, `pause` and `resume` for the owner only, the English README and user guide, the verification report |
+| P4 Cloud and local release | In progress (parts A and B committed; review rounds 1 to 4 answered, awaiting review round 5) | Part A: the owner's answer to a stop, continuation in a fresh checkout with a new session, the wake-up template and the continuation handler, the reproducible package, the offline acceptance command; the last review of P3 answered. Part B: the repository as a marketplace, the fallback into a project's `.claude/`, a clean installation and removal checked with an isolated configuration, the MIT licence, `start`, `pause` and `resume` for the owner only, the English README and user guide, the verification report |
 
 ## P0 criteria
 
@@ -94,7 +94,7 @@ listed separately in the [verification report](VERIFICATION.md).
 | P4-AC6 | Done | `gvidanto/package.py`, the command `package`; `tests/test_packaging.py` (two builds byte for byte the same, only the plugin's files, fixed time and modes, uncommitted changes named and left out, the same package from Git and from disk, an incomplete plugin builds nothing) |
 | P4-AC7 | Done | `gvidanto/acceptance.py`, the command `acceptance`, the network guard in `gvidanto/proc.py`; `tests/test_acceptance.py` (each scenario reported, a recorded network attempt fails a scenario that claims success, a broken scenario does not stop the others, exit codes), `tests/test_proc.py` (`NetworkGuardTest`: named remotes, `ls-remote` without a name, `remote update`, `fetch --all`, `pull --all`, `push --all`) |
 | P4-AC8 | Done | `docs/VERIFICATION.md`: live checks, simulations (R-ACC-1 to R-ACC-8 with the test names) and the scenarios not run with their exact steps, in three separate tables, with the environment; linked from `README.md` and from this file |
-| P4-AC9 | Done | The command `answer`; `tests/test_engine.py` (`OwnerAnswerTest`: `fix` grants one round and the same stop comes back, `stop-phase` ends the phase and leaves the pull request open, an answer whose save dies changes nothing and the next one is taken once, an unsettled dispute answered with `fix` goes back to the owner on a new dispute; a `fix` keeps what an expert of the unfinished dispute decided, also in the report that ended it undecided (a rejected finding is not fixed, an upheld one is fixed as upheld), and extends only the limit that stopped; `NextActionTest`: only such a stop takes an answer), `tests/test_loop.py` (the granted round adds one, to the limit it was granted for), `tests/test_guide.py` (each command is named only for a real message of the user), `tests/test_cli.py` (refusals and usage), `tests/test_state.py` (schema 5 and its upgrade) |
+| P4-AC9 | Done | The command `answer`; `tests/test_engine.py` (`OwnerAnswerTest`: `fix` grants one round and the same stop comes back, `stop-phase` ends the phase and leaves the pull request open, an answer whose save dies changes nothing and the next one is taken once, an unsettled dispute answered with `fix` goes back to the owner on a new dispute; a `fix` keeps what an expert of the unfinished dispute decided, also in the report that ended it undecided (a rejected finding is not fixed, an upheld one is fixed as upheld); the owner's round is exactly one round whatever stopped the run: after an unsettled dispute (default limits, no unsuccessful round yet) a failing round or a review that still requests changes stops for the owner again, a second `fix` works the same, a successful round goes on to the merge gate; `NextActionTest`: only such a stop takes an answer), `tests/test_loop.py` (the owner's round is one round and its failure stops, whatever the limits say), `tests/test_guide.py` (each command is named only for a real message of the user), `tests/test_cli.py` (refusals and usage), `tests/test_state.py` (schema 5 and its upgrade) |
 
 ## Known gaps
 
@@ -270,14 +270,22 @@ listed separately in the [verification report](VERIFICATION.md).
   what it tracks there, the directory is refused the same way; the owner
   repairs the repository.
 - The network guard of `acceptance` reads the address of every remote a Git
-  command may reach: the remotes it names, `origin` when it names none, and
-  every remote for `remote update` (also `remote -v update`), `fetch --all`
-  and `pull --all`; the remotes that `remote show`, `remote prune` and
-  `remote set-head --auto` name. Left to `GIT_ALLOW_PROTOCOL=file`, which
-  refuses the transport without a record: a group named to `fetch --multiple`,
-  a path that `insteadOf` rewrites into an address, an address `host:path`
-  without a user, `git submodule update`, and a branch's own remote other than
-  `origin` (D-079).
+  command may reach: the remotes it names (a name may hold `/`, as in
+  `up/stream`), `origin` when it names none, and every remote for
+  `remote update` (also `remote -v update`), `fetch --all` and `pull --all`;
+  the remotes that `remote show`, `remote prune`, `remote set-head --auto`
+  and `archive --remote` name. `remote add -f` is refused with a network
+  address. Left to `GIT_ALLOW_PROTOCOL=file`, which refuses every transport
+  but a local path without a record: a group named to `fetch --multiple`, a
+  path (also the address of `remote add -f`) that `insteadOf` rewrites into
+  an address, an address `host:path` without a user, a remote other than
+  `origin` that Git takes from `branch.<name>.remote`,
+  `branch.<name>.pushRemote` or `remote.pushDefault`, a `git submodule`
+  command that reaches the addresses of `.gitmodules` or one relative to a
+  remote, and every Git command the guard does not look at (such as
+  `fetch-pack`, `send-pack`, `request-pull`, `maintenance run
+  --task=prefetch`). `send-email` and `imap-send` are covered by neither
+  (D-079).
 - A wake-up opened on the head of a pull request may also load that head's own
   project configuration (`.claude/settings.json` with its hooks, `.claude/`
   skills, `CLAUDE.md`), as Claude Code does for any session; Gvidanto takes its
@@ -286,6 +294,6 @@ listed separately in the [verification report](VERIFICATION.md).
 
 ## Next step
 
-Review round 4 of P4 (the answer to review round 3). The scenarios marked
+Review round 5 of P4 (the answer to review round 4). The scenarios marked
 `NOT_RUN` in `docs/VERIFICATION.md` stay open until an environment for them
 exists; installation from GitHub can be checked after the merge.

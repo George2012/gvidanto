@@ -65,7 +65,7 @@ def record(stage="READY", **changes):
             "fix_rounds": 0, "pending_fix": None, "merge": None, "post_merge": None,
             "loop": {"unsuccessful": 0, "since_analysis": 0, "failures": [], "streaks": {}, "methods": [],
                      "analysis": None, "analyses": [], "owner_rounds": 0,
-                     "owner_extends": {"fix_rounds": 0, "after_analysis": 0}},
+                     "owner_since": None},
             "disputes": {"pending": None, "results": [], "contested": [], "count": 0}}
     if stage == "DISPUTE" and "disputes" not in changes:
         # A phase in DISPUTE always holds the open dispute.
@@ -80,7 +80,7 @@ def record(stage="READY", **changes):
         # A phase in ANALYZE always holds the analysis it asked for.
         item["loop"] = {"unsuccessful": 3, "since_analysis": 0, "failures": [], "streaks": {}, "methods": [],
                         "analysis": {"n": 1, "agent": "expert-0002", "sha": SHA_TWO, "at": T0}, "analyses": [],
-                        "owner_rounds": 0, "owner_extends": {"fix_rounds": 0, "after_analysis": 0}}
+                        "owner_rounds": 0, "owner_since": None}
     if stage in ("MERGING", "POST_MERGE") and "merge" not in changes:
         # The state of a phase that is being merged always holds what the gate allowed.
         item["merge"] = {"head": SHA_TWO, "base": SHA_BASE, "method": None, "merge_sha": None, "merged_at": None,

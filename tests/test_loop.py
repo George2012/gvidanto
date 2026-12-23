@@ -48,6 +48,15 @@ class NormalizeTest(unittest.TestCase):
         self.assertNotIn("1a2b3c4d5e6f", normalize_output(first))
         self.assertNotIn("verify-ab12", normalize_output(first))
 
+    def test_a_temporary_name_that_looks_like_a_hash_or_a_time_is_still_a_directory(self):
+        """Found in the verification of review round 4 of P4: ``tempfile`` can name the copy ``verify-a1b2c3d4``
+        (all hexadecimal); the path was then split at ``<sha>`` and the same error got another fingerprint."""
+        line = 'File "C:\\Temp\\box é 7tov_a0b\\run\\verify\\{name}\\checkout\\tests\\test_b.py", line 6'
+        names = ("verify-qlv6o74t", "verify-a1b2c3d4", "verify-12345678", "2030-01-01T08:00:00Z", "0x7ffde4")
+        normalized = {normalize_output(line.format(name=name)) for name in names}
+        self.assertEqual(len(normalized), 1, normalized)
+        self.assertIn('<dir>/test_b.py", line <n>', normalized.pop())
+
     def test_a_different_message_stays_different(self):
         self.assertNotEqual(normalize_output("AssertionError: 1 != 2"), normalize_output("AssertionError: 1 != 3"))
         self.assertNotEqual(normalize_output("KeyError: 'name'"), normalize_output("KeyError: 'mail'"))
@@ -206,47 +215,61 @@ class LoopTest(unittest.TestCase):
         self.assertEqual(loops.outcome(loop, LIMITS), loops.OUTCOME_STOP)
         self.assertEqual(loops.outcome(loop, dict(LIMITS, after_analysis=2)), loops.OUTCOME_FIX)
 
-    def test_a_round_the_owner_granted_adds_one_and_the_stop_comes_back(self):
-        """P4-AC9: the owner's answer "fix" moves the limit by one round, not the counters."""
+    def grant(self, loop):
+        """What the owner's answer "fix" records (``Engine.answer``)."""
+        loop["owner_rounds"] += 1
+        loop["owner_since"] = loop["unsuccessful"]
+
+    def test_a_round_the_owner_granted_is_one_round_and_the_stop_comes_back(self):
+        """P4-AC9: the owner's answer "fix" grants one round; when it fails, the run stops again."""
         loop = fresh()
         loop["analyses"].append({"analysis": 1})
         self.failure(loop, SHA_A, fix=False)
         self.failure(loop, SHA_B)
         self.assertEqual(loops.outcome(loop, LIMITS), loops.OUTCOME_STOP)
-        loop["owner_rounds"] = 1
-        loop["owner_extends"]["after_analysis"] = 1
-        self.assertEqual(loops.outcome(loop, LIMITS), loops.OUTCOME_FIX)
+        self.grant(loop)
+        self.assertTrue(loops.owner_round(loop))
+        self.assertFalse(loops.owner_failed(loop))
         self.failure(loop, SHA_C)
         self.assertEqual(loops.outcome(loop, LIMITS), loops.OUTCOME_STOP)
+        self.assertEqual(loops.outcome(loop, dict(LIMITS, after_analysis=9)), loops.OUTCOME_STOP)
         self.assertEqual((loop["unsuccessful"], loop["since_analysis"]), (2, 2))
-        before = fresh()
-        for sha in (SHA_A, SHA_B, SHA_C):
-            self.failure(before, sha)
-        self.assertEqual(loops.outcome(before, LIMITS), loops.OUTCOME_ANALYZE)
-        before["owner_rounds"] = 1
-        before["owner_extends"]["fix_rounds"] = 1
-        self.assertEqual(loops.outcome(before, LIMITS), loops.OUTCOME_FIX)
-
-    def test_a_round_the_owner_granted_extends_only_the_limit_it_was_granted_for(self):
-        """Review round 1 of P4, F5: a round granted before the analysis does not raise the limit after it."""
-        loop = fresh()
-        for sha in (SHA_A, SHA_B, SHA_C):
-            self.failure(loop, sha)
-        self.assertEqual(loops.outcome(loop, LIMITS), loops.OUTCOME_ANALYZE)
-        loop["owner_rounds"] = 1
-        loop["owner_extends"]["fix_rounds"] = 1  # the owner's fix after a dispute stop, before any analysis
-        self.assertEqual(loops.outcome(loop, LIMITS), loops.OUTCOME_FIX)
-        self.failure(loop, "d" * 40)
-        self.assertEqual(loops.outcome(loop, LIMITS), loops.OUTCOME_ANALYZE)
-        loop["analyses"].append({"analysis": 1})
-        loop["since_analysis"] = 0
-        for number in range(LIMITS["after_analysis"]):
-            self.assertEqual(loops.outcome(loop, LIMITS), loops.OUTCOME_FIX)
-            self.failure(loop, f"{number + 5:040x}")
-        # The round before the analysis is not added to the rounds after it.
+        self.assertTrue(loops.owner_failed(loop))
+        self.assertFalse(loops.owner_round(loop))
+        # A second answer grants one more round, counted from the failures at that answer.
+        self.grant(loop)
+        self.assertTrue(loops.owner_round(loop))
+        self.failure(loop, SHA_D)
         self.assertEqual(loops.outcome(loop, LIMITS), loops.OUTCOME_STOP)
-        self.assertEqual((loops.owner_granted(loop, "fix_rounds"), loops.owner_granted(loop, "after_analysis")),
-                         (1, 0))
+
+    def test_a_round_the_owner_granted_stops_whatever_the_limits_say(self):
+        """Review round 4 of P4, F1: an unsettled dispute stops before any limit is reached; the owner's round
+        is still exactly one round: neither another fix nor an analysis follows its failure."""
+        loop = fresh()
+        self.failure(loop, SHA_A, fix=False)  # the first implementation, not a fix round
+        self.assertEqual(loop["unsuccessful"], 0)
+        self.grant(loop)  # the owner's fix after a dispute stop, before any analysis
+        self.failure(loop, SHA_B)
+        self.assertEqual(loop["unsuccessful"], 1)
+        self.assertEqual(loops.outcome(loop, LIMITS), loops.OUTCOME_STOP)
+        # Without the owner's answer the same failure leaves rounds before an analysis.
+        plain = fresh()
+        self.failure(plain, SHA_A, fix=False)
+        self.failure(plain, SHA_B)
+        self.assertEqual(loops.outcome(plain, LIMITS), loops.OUTCOME_FIX)
+        # Near the limit, the owner's failed round stops instead of asking for an analysis.
+        near = fresh()
+        for sha in (SHA_A, SHA_B):
+            self.failure(near, sha)
+        self.grant(near)
+        self.failure(near, SHA_C)
+        self.assertEqual(loops.outcome(near, LIMITS), loops.OUTCOME_STOP)
+        # A failure that is not a new round (the same head reviewed again) is not the round failing.
+        again = fresh()
+        self.failure(again, SHA_A, fix=False)
+        self.grant(again)
+        self.failure(again, SHA_A, source="review")
+        self.assertFalse(loops.owner_failed(again))
 
     def test_more_failures_never_lead_away_from_a_stop(self):
         """Review of P3, F7: whatever the limits and the failures, the loop ends with the owner, never a pass.

@@ -396,6 +396,9 @@ pushes nothing, so such a run stops at the merge gate of its first phase.
   (D-075). A run in the local store lives in its checkout and cannot move.
   `/gvidanto:status` and `/gvidanto:pause` find such a run in a fresh clone
   too; `status` only reads the branch and writes nothing into the clone.
+  The other commands of a run (`step`, `submit`, `answer`, `limit`, `order`,
+  `archive`) do not look for it: in a new checkout run `/gvidanto:resume`
+  (by hand, `resume`) first; until then they answer that there is no run.
   `python scripts/gvidanto.py demo --handover` shows a handover offline: the
   first checkout is deleted, and a fresh clone with a new session finishes the
   run without repeating a push, a pull request or a merge.
@@ -500,7 +503,7 @@ records your words and runs `answer`:
 
 | Choice | What happens |
 | --- | --- |
-| `fix` | One more fix round for the open findings, as the Reviewer described them. The findings stay open until a review passes; the same stop comes back if the error stays. |
+| `fix` | Exactly one more fix round for the open findings or the failed checks, as the Reviewer described them; the Implementer may not dispute in it. The findings stay open until a review passes. If that round fails as well (a check fails, the review still requests changes, or the Implementer disputes), the run stops for you again, whatever the limits say, and you answer again. |
 | `stop-phase` | The phase stops; nothing of it is merged, and its pull request stays open. Archive the run and start a new one when you want to go on. |
 
 By hand: `python "<plugin>/scripts/gvidanto.py" answer fix --repo "<project>"
@@ -537,7 +540,10 @@ the plugin takes the same commands by hand; every command of a run takes
 | `scripts/gvidanto.py install-fallback` | Install the fallback into a project (`--project`) |
 | `scripts/gvidanto.py uninstall-fallback` | Remove the fallback from a project (`--project`) |
 
-`python scripts/gvidanto.py <command> --help` describes each one.
+`python scripts/gvidanto.py <command> --help` describes each one. In a new
+checkout of a run kept on a service branch, run `resume` before `step`,
+`submit`, `answer`, `limit`, `order` or `archive`: only `status`, `pause`,
+`resume` and `continue` find such a run by themselves.
 
 ## Known limitations
 

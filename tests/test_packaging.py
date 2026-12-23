@@ -110,6 +110,28 @@ class BuildTest(unittest.TestCase):
             package.build(ROOT / "gvidanto" / "dist", root=ROOT)
         self.assertFalse((ROOT / "gvidanto" / "dist").exists())
 
+    def test_no_packaged_folder_and_nothing_inside_one_is_a_target(self) -> None:
+        """Review round 4 of P4, F2: every folder the package holds is refused, also without Git."""
+        copy = self.tmp / "unpacked"
+        shutil.copytree(self.plugin, copy, ignore=shutil.ignore_patterns(".git"))
+        self.assertEqual(sorted(package.INCLUDED_DIRECTORIES),
+                         [".claude-plugin", "agents", "gvidanto", "scripts", "skills", "templates"])
+        for root in (self.plugin, copy):
+            for name in package.INCLUDED_DIRECTORIES:
+                for target in (root / name, root / name / "dist", root / name / "a" / "b"):
+                    with self.subTest(root=root.name, target=target.relative_to(root).as_posix()):
+                        before = sorted(path.relative_to(root).as_posix() for path in root.rglob("*")
+                                        if ".git" not in path.relative_to(root).parts)
+                        with self.assertRaises(errors.UsageError) as caught:
+                            package.build(target, root=root)
+                        self.assertIn(f"({name}/)", str(caught.exception))
+                        after = sorted(path.relative_to(root).as_posix() for path in root.rglob("*")
+                                       if ".git" not in path.relative_to(root).parts)
+                        self.assertEqual(after, before)  # nothing was written or created
+        # A folder beside them is a target as before.
+        built = package.build(copy / "dist", root=copy)
+        self.assertEqual(built.path.parent, copy / "dist")
+
 
 class UnpackedTest(unittest.TestCase):
     """The package of this plugin, unpacked into an awkward path, runs from there."""

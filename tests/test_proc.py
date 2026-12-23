@@ -265,6 +265,67 @@ class NetworkGuardTest(unittest.TestCase):
         self.assertEqual(len(lines), len(refused))
         self.assertNotIn("secret", self.log.read_text(encoding="utf-8"))
 
+    def test_a_remote_whose_name_has_a_slash_and_remote_add_fetch_are_checked(self) -> None:
+        """Review round 4 of P4, F3: Git allows ``up/stream``; ``remote add -f`` fetches from its address at once."""
+        repo = self.tmp / "repo"
+        local = self.tmp / "local origin.git"
+        with self.guarded():
+            proc.run(["git", "init", "--quiet", str(repo)])
+            proc.run(["git", "init", "--quiet", "--bare", str(local)])
+            proc.run(["git", "-C", str(repo), "remote", "add", "up/stream",
+                      "https://user:secret@example.invalid/r.git"])
+            proc.run(["git", "-C", str(repo), "remote", "add", "near/by", str(local)])
+            named = [
+                ["git", "-C", str(repo), "fetch", "up/stream"],
+                ["git", "-C", str(repo), "pull", "up/stream", "main"],
+                ["git", "-C", str(repo), "push", "up/stream", "HEAD:refs/heads/main"],
+                ["git", "-C", str(repo), "push", "--repo=up/stream"],
+                ["git", "-C", str(repo), "ls-remote", "--heads", "up/stream"],
+                ["git", "-C", str(repo), "remote", "show", "up/stream"],
+                ["git", "-C", str(repo), "remote", "prune", "up/stream"],
+                ["git", "-C", str(repo), "remote", "set-head", "up/stream", "--auto"],
+                ["git", "-C", str(repo), "archive", "--remote=up/stream", "HEAD"],
+                ["git", "-C", str(repo), "archive", "--remote", "up/stream", "HEAD"],
+            ]
+            for argv in named:
+                with self.subTest(argv=argv[3:]):
+                    with self.assertRaises(errors.NetworkOff) as caught:
+                        proc.run(argv, timeout=30)
+                    self.assertIn("through the remote up/stream", caught.exception.message)
+            added = [
+                ["git", "-C", str(repo), "remote", "add", "-f", "x", "https://example.invalid/x.git"],
+                ["git", "-C", str(repo), "remote", "add", "--fetch", "x", "ssh://example.invalid/x.git"],
+                ["git", "-C", str(repo), "remote", "add", "-t", "main", "-f", "x", "git@example.invalid:x.git"],
+                ["git", "-C", str(repo), "remote", "add", "-ft", "main", "x", "https://example.invalid/x.git"],
+                ["git", "-C", str(repo), "remote", "-v", "add", "-m", "main", "--fetch", "x",
+                 "https://user:secret@example.invalid/x.git"],
+                ["git", "-C", str(repo), "remote", "add", "-f", "--", "x", "https://example.invalid/x.git"],
+            ]
+            for argv in added:
+                with self.subTest(argv=argv[3:]):
+                    with self.assertRaises(errors.NetworkOff) as caught:
+                        proc.run(argv, timeout=30)
+                    self.assertIn("git remote add --fetch with the remote address", caught.exception.message)
+            self.assertNotIn("x", proc.run(["git", "-C", str(repo), "remote"]).stdout.split())  # never started
+            # Not refused: a local name with a slash, adding without a fetch, a fetch from a local path,
+            # ``--no-fetch`` after ``-f``, and ``-t f`` (a branch named f, not the option).
+            for argv in (["git", "-C", str(repo), "fetch", "near/by"],
+                         ["git", "-C", str(repo), "remote", "show", "near/by"],
+                         ["git", "-C", str(repo), "remote", "add", "plain", "https://example.invalid/p.git"],
+                         ["git", "-C", str(repo), "remote", "add", "-f", "close", str(local)],
+                         ["git", "-C", str(repo), "remote", "add", "-f", "--no-fetch", "late",
+                          "https://example.invalid/l.git"],
+                         ["git", "-C", str(repo), "remote", "add", "-t", "f", "branchy",
+                          "https://example.invalid/b.git"],
+                         ["git", "-C", str(repo), "remote", "show", "-n", "up/stream"],
+                         ["git", "-C", str(repo), "archive", "--remote=near/by", "HEAD"],
+                         ["git", "-C", str(repo), "archive", "HEAD"]):
+                with self.subTest(argv=argv[3:]):
+                    proc.run(argv, timeout=30)
+        lines = self.log.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(len(lines), len(named) + len(added))
+        self.assertNotIn("secret", self.log.read_text(encoding="utf-8"))
+
     def test_a_child_keeps_the_log_its_caller_named_and_otherwise_gets_this_one(self) -> None:
         """An acceptance run inside the tests records its children's attempts in its own log."""
         script = "import os; print(os.environ.get('GVIDANTO_NETWORK_LOG'))"

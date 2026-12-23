@@ -109,7 +109,8 @@ ANSWER_RESULT_NAME = "answer"
 #: allows a merge, drops a finding or changes a right.
 ANSWER_TEXT: Mapping[str, str] = {
     "fix": "The Implementer gets one more fix round for the open findings or the failed checks, which stay open. "
-    "It may not dispute a finding in that round. If the round fails again, the run stops here again.",
+    "It may not dispute a finding in that round. If that round fails as well (a check fails, the review still "
+    "requests changes, or the Implementer disputes), the run stops again and waits for the owner's answer.",
     "stop-phase": "The phase ends without a merge. The run stops; the pull request of the phase stays open and its "
     "branch and work tree stay where they are. The module never closes the pull request.",
 }
@@ -313,9 +314,9 @@ BLOCKS: Mapping[str, Block] = {
     ),
     "loop": Block(
         "loop protection",
-        "The phase did not pass within the allowed fix rounds, also after an independent analysis. A limit never "
-        "approves a change: nothing was merged. The failures, their commits and fingerprints, and the expert's "
-        "recommendation are listed.",
+        "The phase did not pass within the allowed fix rounds, also after an independent analysis, or the fix "
+        "round the owner granted failed as well. A limit never approves a change: nothing was merged. The "
+        "failures, their commits and fingerprints, and the expert's recommendation, if there is one, are listed.",
         "Do you want to fix the remaining failure yourself, or stop this phase?",
         wait_state="NEEDS_OWNER",
     ),
@@ -1959,16 +1960,16 @@ class Engine:
                 contested = {item["finding"] for item in record["disputes"]["contested"]}
                 fix["findings"] = [item["id"] for item in record["open_findings"] if item["id"] not in contested]
             fix["owner"] = number
-            # The round extends the limit that applies now, and only that one (F5): before an analysis the
-            # rounds before it, after an analysis the rounds after it.
+            # Exactly one round, whatever stopped the run (review round 4 of P4, F1): when it is unsuccessful
+            # as well, the count of unsuccessful rounds passes ``owner_since`` and the run stops for the owner
+            # again. The limits are not changed.
             loop = record["loop"]
-            extended = "after_analysis" if loop["analyses"] else "fix_rounds"
             loop["owner_rounds"] += 1
-            loop["owner_extends"][extended] += 1
+            loop["owner_since"] = loop["unsuccessful"]
             new["wait"] = None
             new["counters"].pop("recheck", None)
             events.append({"event": "fix_round_granted", "phase": phase_id, "answer": number,
-                           "owner_rounds": loop["owner_rounds"], "extends": extended})
+                           "owner_rounds": loop["owner_rounds"], "since": loop["owner_since"]})
         else:
             record["stage"] = "STOPPED"
             record["pending_fix"] = None
@@ -3326,9 +3327,10 @@ class Engine:
         last = loop["failures"][-1] if loop["failures"] else None
         # A label can repeat what the Reviewer wrote: it is shown as data (review round 3 of P3, F4).
         named = "; ".join(f"{_data(item['label'])} [{item['fingerprint']}]" for item in (last or {}).get("errors", []))
+        owner = "the fix round the owner granted failed as well; " if loops.owner_failed(loop) else ""
         detail = (
-            f"{phase_id}: {loop['unsuccessful']} unsuccessful fix rounds, {len(loop['analyses'])} analysis by an "
-            f"expert; last failure on {record['head_sha']}" + (f": {named}" if named else "")
+            f"{phase_id}: {owner}{loop['unsuccessful']} unsuccessful fix rounds, {len(loop['analyses'])} analysis "
+            f"by an expert; last failure on {record['head_sha']}" + (f": {named}" if named else "")
         )
         advice = ""
         if loop["analyses"]:

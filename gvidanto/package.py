@@ -139,6 +139,12 @@ def build(out: os.PathLike[str] | str | None = None, *, root: Path | None = None
     source_root = Path(root) if root is not None else paths.plugin_root()
     manifest = paths.read_manifest(source_root)
     version = str(manifest.get("version") or __version__)
+    target = Path(os.path.abspath(str(out))) if out is not None else Path.cwd() / "dist"
+    # Every packaged folder, not only the module and the skills (review round 4 of P4, F2): a zip
+    # written there would be packaged by the next build.
+    inside = [name for name in INCLUDED_DIRECTORIES if paths.is_inside(target, source_root / name)]
+    if inside:
+        raise UsageError(f"the package is not written into a packaged directory ({inside[0]}/); nothing was built")
     found = _from_git(source_root, runner)
     if found is not None:
         files, commit, changed = found
@@ -149,9 +155,6 @@ def build(out: os.PathLike[str] | str | None = None, *, root: Path | None = None
     for needed in (paths.MANIFEST_RELATIVE.as_posix(), "scripts/gvidanto.py", "gvidanto/cli.py"):
         if needed not in files:
             raise ProjectError(f"the plugin is incomplete: {needed} is missing; nothing was built")
-    target = Path(os.path.abspath(str(out))) if out is not None else Path.cwd() / "dist"
-    if paths.is_inside(target, source_root / "gvidanto") or paths.is_inside(target, source_root / "skills"):
-        raise UsageError("the package is not written into a packaged directory")
     target.mkdir(parents=True, exist_ok=True)
     data = archive_bytes(files)
     path = target / f"gvidanto-{version}.zip"
