@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
@@ -147,7 +148,10 @@ def remove_tree(path: Path) -> None:
         return
     for folder, folders, files in os.walk(path):
         for name in folders + files:
-            os.chmod(os.path.join(folder, name), stat.S_IREAD | stat.S_IWRITE | stat.S_IEXEC)
+            entry = os.path.join(folder, name)
+            if os.path.islink(entry):  # chmod follows a link: never change, or fail on, what it points to (F3)
+                continue
+            os.chmod(entry, stat.S_IREAD | stat.S_IWRITE | stat.S_IEXEC)
     shutil.rmtree(path)
 
 
@@ -300,6 +304,144 @@ class IconFixtureIsolationTest(unittest.TestCase):
                 self.assertIn("setUpClass", str(result.errors[0][0]))
                 self.assertEqual(len(created), 1)
                 self.assertFalse(os.path.exists(created[0]), created[0])
+
+
+#: Errors that mean this system cannot make a symbolic link at all, rather than that something went wrong.
+NO_LINKS_WINERROR = 1314  # Windows: the account lacks the privilege to create symbolic links
+NO_LINKS_ERRNO = {errno.EPERM, errno.ENOSYS, errno.EOPNOTSUPP, getattr(errno, "ENOTSUP", errno.EOPNOTSUPP)}
+
+
+class RemoveTreeTest(unittest.TestCase):
+    """Review of PR #7, F3: remove_tree removes links without following them, and still removes read-only files.
+
+    Links are never followed: a broken link must not fail the cleanup, and a working link must not change
+    the permissions of what it points to outside the tree. Only the tests that need a real symbolic link
+    skip, and only where this system cannot make one.
+    """
+
+    def folder(self, prefix: str) -> Path:
+        path = Path(tempfile.mkdtemp(prefix=prefix))
+        self.addCleanup(remove_tree, path)
+        return path
+
+    def link(self, target: Path, link: Path, *, directory: bool = False) -> None:
+        try:
+            os.symlink(target, link, target_is_directory=directory)
+        except NotImplementedError as error:
+            self.skipTest(f"this system cannot make a symbolic link: {error}")
+        except OSError as error:
+            if getattr(error, "winerror", None) == NO_LINKS_WINERROR or error.errno in NO_LINKS_ERRNO:
+                self.skipTest(f"this system cannot make a symbolic link: {error.strerror}")
+            raise
+        self.assertTrue(os.path.islink(link), link)
+
+    def outside_target(self) -> tuple[Path, Path, Path]:
+        """A read-only file in a read-only folder, outside the tree that is removed: (root, folder, file)."""
+        root = self.folder("gvidanto outside ")
+        folder = root / "kept folder"
+        folder.mkdir()
+        file = folder / "kept.txt"
+        file.write_text("keep me\n", encoding="utf-8")
+        os.chmod(file, stat.S_IREAD)
+        os.chmod(folder, stat.S_IREAD | stat.S_IEXEC)
+        return root, folder, file
+
+    def assert_untouched(self, folder: Path, file: Path, modes: tuple[int, int]) -> None:
+        self.assertTrue(folder.is_dir())
+        self.assertEqual(file.read_text(encoding="utf-8"), "keep me\n")
+        self.assertEqual((os.stat(folder).st_mode, os.stat(file).st_mode), modes)
+
+    def assert_removed(self, tree: Path) -> None:
+        self.assertFalse(os.path.lexists(tree), tree)
+
+    def test_a_broken_file_link_is_removed(self) -> None:
+        tree = self.folder("gvidanto tree ")
+        (tree / "file.txt").write_text("x\n", encoding="utf-8")
+        self.link(tree / "no such target", tree / "broken")
+        remove_tree(tree)
+        self.assert_removed(tree)
+
+    def test_a_file_link_is_removed_and_its_outside_target_is_kept_unchanged(self) -> None:
+        _, folder, file = self.outside_target()
+        modes = (os.stat(folder).st_mode, os.stat(file).st_mode)
+        tree = self.folder("gvidanto tree ")
+        (tree / "sub").mkdir()
+        self.link(file, tree / "sub" / "to file")
+        remove_tree(tree)
+        self.assert_removed(tree)
+        self.assert_untouched(folder, file, modes)
+
+    def test_a_folder_link_is_removed_and_its_outside_target_is_kept_unchanged(self) -> None:
+        _, folder, file = self.outside_target()
+        modes = (os.stat(folder).st_mode, os.stat(file).st_mode)
+        tree = self.folder("gvidanto tree ")
+        self.link(folder, tree / "to folder", directory=True)
+        remove_tree(tree)
+        self.assert_removed(tree)
+        self.assert_untouched(folder, file, modes)
+
+    def test_broken_file_and_folder_links_beside_read_only_git_objects_are_removed(self) -> None:
+        _, folder, file = self.outside_target()
+        modes = (os.stat(folder).st_mode, os.stat(file).st_mode)
+        tree = self.folder("gvidanto tree ")
+        write_icon_plugin(tree, b"icon")
+        real_git(tree, "init", "--quiet", "--initial-branch=main")
+        real_git(tree, "add", "--force", ".")
+        real_git(tree, "commit", "--quiet", "-m", "plugin")
+        self.link(tree / "no such target", tree / "broken")
+        self.link(file, tree / "agents" / "to file")
+        self.link(folder, tree / "skills" / "to folder", directory=True)
+        remove_tree(tree)
+        self.assert_removed(tree)
+        self.assert_untouched(folder, file, modes)
+
+    def test_read_only_git_objects_files_and_folders_are_still_removed(self) -> None:
+        tree = self.folder("gvidanto tree ")
+        write_icon_plugin(tree, b"icon")
+        real_git(tree, "init", "--quiet", "--initial-branch=main")
+        real_git(tree, "add", "--force", ".")
+        real_git(tree, "commit", "--quiet", "-m", "plugin")
+        objects = [path for path in (tree / ".git" / "objects").rglob("*") if path.is_file()]
+        self.assertTrue(objects)
+        self.assertTrue(any(not os.stat(path).st_mode & stat.S_IWRITE for path in objects),
+                        "Git wrote no read-only object file, so this test would prove nothing")
+        locked = tree / "locked"
+        locked.mkdir()
+        (locked / "read-only.txt").write_text("x\n", encoding="utf-8")
+        os.chmod(locked / "read-only.txt", stat.S_IREAD)
+        os.chmod(locked, stat.S_IREAD | stat.S_IEXEC)
+        remove_tree(tree)
+        self.assert_removed(tree)
+
+    def test_an_entry_seen_as_a_link_is_never_chmodded(self) -> None:
+        """Runs everywhere, links or not; a check of the rule itself, not a substitute for a real link."""
+        tree = self.folder("gvidanto tree ")
+        (tree / "plain.txt").write_text("x\n", encoding="utf-8")
+        (tree / "seen as link").mkdir()
+        (tree / "seen as link" / "inner.txt").write_text("x\n", encoding="utf-8")
+        seen_as_link = os.path.join(tree, "seen as link")
+        real_chmod, real_islink = os.chmod, os.path.islink
+        changed: list[str] = []
+
+        def recording_chmod(entry, mode, *args, **kwargs):
+            changed.append(os.fspath(entry))
+            return real_chmod(entry, mode, *args, **kwargs)
+
+        with mock.patch.object(os, "chmod", recording_chmod), \
+                mock.patch.object(os.path, "islink", lambda entry: entry == seen_as_link or real_islink(entry)):
+            remove_tree(tree)
+        self.assertNotIn(seen_as_link, changed)
+        self.assertIn(os.path.join(tree, "plain.txt"), changed)
+        self.assert_removed(tree)
+
+    def test_a_cleanup_failure_is_raised_not_hidden(self) -> None:
+        tree = self.folder("gvidanto tree ")
+        (tree / "file.txt").write_text("x\n", encoding="utf-8")
+        with mock.patch.object(shutil, "rmtree", side_effect=OSError("cannot remove")):
+            with self.assertRaisesRegex(OSError, "cannot remove"):
+                remove_tree(tree)
+        self.assertTrue(tree.exists())  # the folder's own cleanup removes it afterwards
+
 
 class UnpackedTest(unittest.TestCase):
     """The package of this plugin, unpacked into an awkward path, runs from there."""
