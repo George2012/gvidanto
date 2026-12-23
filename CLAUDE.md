@@ -64,8 +64,8 @@ python scripts/gvidanto.py package --out <dir>
 ```
 
 `claude plugin validate .` checks the manifest and the marketplace file and
-passes with two expected warnings: this file sits at the plugin root and is not
-loaded as plugin context, which is intended, and no icon is set. Run `claude
+passes with one expected warning: this file sits at the plugin root and is not
+loaded as plugin context, which is intended. Run `claude
 plugin ...` commands only with `CLAUDE_CONFIG_DIR` pointing at a temporary
 directory, so that your own configuration is never changed.
 
