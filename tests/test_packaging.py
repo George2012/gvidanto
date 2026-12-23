@@ -181,7 +181,8 @@ class IconPackagingTest(unittest.TestCase):
         write_icon_plugin(cls.in_git, cls.icon)
         real_git(cls.in_git, "init", "--quiet", "--initial-branch=main")
         real_git(cls.in_git, "add", "--force", ".")
-        real_git(cls.in_git, "commit", "--quiet", "-m", "plugin")
+        # No automatic maintenance: a detached `git maintenance run --auto` races the cleanup on maintenance.lock (F4).
+        real_git(cls.in_git, "-c", "maintenance.auto=false", "commit", "--quiet", "-m", "plugin")
         cls.head = real_git(cls.in_git, "rev-parse", "HEAD").strip()
 
     def assert_icon_packaged(self, archive_path: Path) -> None:
@@ -387,7 +388,8 @@ class RemoveTreeTest(unittest.TestCase):
         write_icon_plugin(tree, b"icon")
         real_git(tree, "init", "--quiet", "--initial-branch=main")
         real_git(tree, "add", "--force", ".")
-        real_git(tree, "commit", "--quiet", "-m", "plugin")
+        # No automatic maintenance: a detached `git maintenance run --auto` races the cleanup on maintenance.lock (F4).
+        real_git(tree, "-c", "maintenance.auto=false", "commit", "--quiet", "-m", "plugin")
         self.link(tree / "no such target", tree / "broken")
         self.link(file, tree / "agents" / "to file")
         self.link(folder, tree / "skills" / "to folder", directory=True)
@@ -400,7 +402,8 @@ class RemoveTreeTest(unittest.TestCase):
         write_icon_plugin(tree, b"icon")
         real_git(tree, "init", "--quiet", "--initial-branch=main")
         real_git(tree, "add", "--force", ".")
-        real_git(tree, "commit", "--quiet", "-m", "plugin")
+        # No automatic maintenance: a detached `git maintenance run --auto` races the cleanup on maintenance.lock (F4).
+        real_git(tree, "-c", "maintenance.auto=false", "commit", "--quiet", "-m", "plugin")
         objects = [path for path in (tree / ".git" / "objects").rglob("*") if path.is_file()]
         self.assertTrue(objects)
         self.assertTrue(any(not os.stat(path).st_mode & stat.S_IWRITE for path in objects),
