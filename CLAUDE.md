@@ -8,6 +8,7 @@ A Claude Code plugin. The repository root is the plugin root.
 | --- | --- |
 | `.claude-plugin/plugin.json` | Plugin manifest. Its version equals `gvidanto.__version__`. |
 | `.claude-plugin/marketplace.json` | The repository as a marketplace named `gvidanto` with the one plugin (D-081). |
+| `.claude-plugin/icon.png` | Plugin icon, found by the validator without a manifest entry (D-088). |
 | `skills/<name>/SKILL.md` | User commands, invoked as `/gvidanto:<name>`. |
 | `agents/<name>.md` | Role definitions, launched as `gvidanto:<name>`: `planner`, `implementer`, `reviewer`, and `expert` for disputes and analyses. |
 | `gvidanto/` | Control module: Python 3.11+, standard library only. |

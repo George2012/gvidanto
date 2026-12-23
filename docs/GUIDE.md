@@ -60,8 +60,9 @@ claude plugin install gvidanto@gvidanto
 installing anything.
 
 The package is a reproducible zip of the plugin, built from the commit the
-clone has checked out (D-078): the manifests, the skills, the agents, the
-module, the launcher, the wake-up template, the README and the licence. Two
+clone has checked out (D-078): the manifests, the icon, the skills, the
+agents, the module, the launcher, the wake-up template, the README and the
+licence. Two
 builds of one commit are byte for byte the same; the command prints the
 SHA-256. Unpacked, its `gvidanto` folder is a marketplace like the clone:
 
