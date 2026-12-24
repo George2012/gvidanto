@@ -80,7 +80,7 @@ def _lock_fields(data: bytes) -> dict[str, Any]:
     """What a lock file says about its holder; empty when it cannot be read."""
     try:
         value = json.loads(data.decode("utf-8"))
-    except ValueError:
+    except (ValueError, RecursionError):
         return {}
     return value if isinstance(value, dict) else {}
 
@@ -215,7 +215,7 @@ class LocalStore:
             return {"schema": INDEX_SCHEMA, "target": None, "active": None, "archived": []}
         try:
             value = json.loads(data.decode("utf-8"))
-        except ValueError as error:
+        except (ValueError, RecursionError) as error:
             raise ValidationError(f"{INDEX_NAME} is damaged", problems=[str(error)]) from None
         problems: list[str] = []
         if not isinstance(value, dict) or set(value) != _INDEX_KEYS:
@@ -251,7 +251,7 @@ class LocalStore:
             raise NoActiveRun(f"there is no stored run {project_id!r}")
         try:
             value = json.loads(data.decode("utf-8"))
-        except ValueError as error:
+        except (ValueError, RecursionError) as error:
             raise ValidationError(f"{STATE_NAME} of {project_id!r} is damaged", problems=[str(error)]) from None
         state = validate_state(upgrade(value))
         if state["project_id"] != project_id:
@@ -289,15 +289,17 @@ class LocalStore:
                 if not isinstance(entry, dict):
                     raise ValueError(f"line {number} is not an object")
                 entries.append(entry)
-        except ValueError as error:
+        except (ValueError, RecursionError) as error:
             raise ValidationError(f"{EVENTS_NAME} of {project_id!r} is damaged", problems=[str(error)]) from None
         return entries
 
     def read_only_run(self, project_id: str) -> dict[str, Any]:
         """Every record of one run, read without the lock: nothing is created or changed.
 
-        The state, the journal, the review reports and the verification
-        records, by their path below the run's directory. A writer may store
+        The state and the journal by their name, and the names of the stored
+        review reports and verification records (``records``), by their path
+        below the run's directory: the report counts those, so their content
+        is not read. A writer may store
         a change while they are read: it writes the state first and the
         journal last, all inside the lock of the store. So the snapshot is
         ``consistent`` only when no lock was held before or after the read
@@ -309,6 +311,7 @@ class LocalStore:
         lock = self.root / LOCK_NAME
         consistent = False
         files: dict[str, bytes] = {}
+        records: list[str] = []
         for _ in range(3):
             unlocked = not os.path.lexists(lock)
             before = _read_bytes(directory / STATE_NAME)
@@ -318,18 +321,14 @@ class LocalStore:
             journal = _read_bytes(directory / EVENTS_NAME)
             if journal is not None:
                 files[EVENTS_NAME] = journal
+            records = []
             for folder in RECORD_FOLDERS:
                 top = directory / folder
                 if not top.is_dir():
                     continue
                 for place, _, names in os.walk(top):
-                    for name in names:
-                        if not name.endswith(".json"):
-                            continue
-                        path = Path(place) / name
-                        data = _read_bytes(path)
-                        if data is not None:
-                            files[path.relative_to(directory).as_posix()] = data
+                    records += [(Path(place) / name).relative_to(directory).as_posix()
+                                for name in names if name.endswith(".json")]
             if (
                 unlocked
                 and _read_bytes(directory / STATE_NAME) == before
@@ -338,7 +337,7 @@ class LocalStore:
             ):
                 consistent = True
                 break
-        return {"files": files, "source": {"store": "local"}, "consistent": consistent}
+        return {"files": files, "records": sorted(records), "source": {"store": "local"}, "consistent": consistent}
 
     # -- writing --------------------------------------------------------------
 

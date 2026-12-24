@@ -569,7 +569,11 @@ updates `FETCH_HEAD` and the remote-tracking reference of that branch, as
 uploaded or added to a pull request. Every journal entry carries its number
 (`seq`) and the revision of the state stored with it, so gaps, duplicates
 and a cut-off last line are found and reported; a journal written before this
-version has no numbers, and the report says what it cannot tell from it.
+version has no numbers, and the report says what it cannot tell from it. The
+stored review and verification records are counted, not read. A run started
+by an older version and resumed by this one counts its repeated findings and
+disputes only from the version that recorded them, so those two numbers are
+the least that happened.
 
 ## Command reference
 

@@ -87,7 +87,7 @@ OBSERVATIONS = {
     "duplicate_merges": "{n} pull request(s) show more than one merge record.",
     "journal_partial": "The journal is incomplete or damaged; the counts that need it may be low.",
     "journal_unnumbered": "The journal predates numbered entries: gaps and duplicates cannot be detected.",
-    "journal_partly_numbered": "Part of the journal predates numbered entries: gaps and duplicates are detected "
+    "journal_partly_numbered": "Part of the journal has no numbered entries: gaps and duplicates are detected "
     "only in the numbered part, and the agent actions issued are not counted.",
     "waits_unrecorded": "The journal records no wait changes: the time cannot be divided into waits.",
     "snapshot_moving": "The run was being written while it was read, or a writer left its lock behind; run the "
@@ -174,9 +174,11 @@ def journal(data: bytes | None) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     numbers: list[int] = []
     repeated: list[int] = []
     blank: list[int] = []
+    unnumbered: list[int] = []
     for number, line in enumerate(lines, start=1):
         if not line.strip():
-            blank.append(number)
+            if number < len(lines):  # the text after the last line break is no line
+                blank.append(number)
             continue
         try:
             entry = json.loads(line)
@@ -189,8 +191,8 @@ def journal(data: bytes | None) -> tuple[list[dict[str, Any]], dict[str, Any]]:
                 coverage["invalid_lines"].append(number)
             continue
         seq = _int(entry.get("seq"))
-        if seq is not None and not 1 <= seq <= len(lines):
-            # The store numbers an entry by the lines before it: a number outside the file is damage.
+        if seq is not None and seq < 1:
+            # The store numbers an entry by the lines before it, from 1: a number below is damage.
             coverage["invalid_lines"].append(number)
             continue
         # Only a number shows that an entry is repeated: two unnumbered entries alike may both have happened.
@@ -201,17 +203,23 @@ def journal(data: bytes | None) -> tuple[list[dict[str, Any]], dict[str, Any]]:
         if seq is not None:
             seen_seq.add(seq)
             numbers.append(seq)
+        else:
+            unnumbered.append(number)
         entries.append(entry)
     coverage["entries"] = len(entries)
     coverage["numbered"] = len(numbers)
-    coverage["from_start"] = bool(numbers) and min(numbers) == 1
+    # Numbered from its first line and in every entry: only such a journal holds every change of the store.
+    coverage["from_start"] = bool(numbers) and min(numbers) == 1 and len(numbers) == len(entries)
     if numbers:
         # Lines that are damaged keep their number: they are not missing, only unreadable.
         # A line repeated in the file holds its own number too: the next entry counts it. So does an empty
         # line, as the store numbers entries by the lines before them.
-        known = set(numbers) | set(coverage["invalid_lines"]) | set(repeated) | set(blank)
-        low, high = min(numbers), max(numbers)
-        coverage["gaps"] = (high - low + 1) - sum(1 for n in known if low <= n <= high)
+        # An entry without a number (an older version wrote it) holds its line, too. Numbers count from the
+        # first line of the file, so lines lost at its start are gaps as well. The count is arithmetic: a
+        # number somebody wrote very high gives many gaps, never a long loop.
+        known = set(numbers) | set(coverage["invalid_lines"]) | set(repeated) | set(blank) | set(unnumbered)
+        high = max(numbers)
+        coverage["gaps"] = high - sum(1 for n in known if 1 <= n <= high)
     previous = None
     for entry in entries:
         at = entry.get("at")
@@ -503,14 +511,16 @@ def analyse(snapshot: dict[str, Any], *, now: str) -> dict[str, Any]:
         return {**base, "readable": False, "class": None, "outcome": "unknown",
                 "reason": reason or type(error).__name__}
     try:
-        return _analyse(base, state, files, now=now, loops_recorded=loops_recorded)
+        return _analyse(base, state, files, now=now, loops_recorded=loops_recorded,
+                        record_names=[name for name in snapshot.get("records") or [] if isinstance(name, str)])
     except (TypeError, ValueError, KeyError, AttributeError, RecursionError):
         # A record of a type no check expected (a service branch can be written by others): unknown, not a crash.
         return {**base, "readable": False, "class": None, "outcome": "unknown", "reason": "malformed_records"}
 
 
 def _analyse(
-    base: dict[str, Any], state: dict[str, Any], files: dict[str, bytes], *, now: str, loops_recorded: bool = True
+    base: dict[str, Any], state: dict[str, Any], files: dict[str, bytes], *, now: str, loops_recorded: bool = True,
+    record_names: list[str] = (),
 ) -> dict[str, Any]:
     entries, coverage = journal(files.get("events.jsonl"))
     plan = state["plan"] if isinstance(state["plan"], dict) else {}
@@ -521,6 +531,7 @@ def _analyse(
     if not loops_recorded:
         for phase in phases:
             phase["repeat_findings"] = None  # not recorded, so unknown
+            phase["disputes"] = None
     status = base["status"] if base["status"] in ("active", "archived") else "archived"
     run_class = _class(state)
     outcome = _outcome(state, phases, status, run_class)
@@ -555,9 +566,9 @@ def _analyse(
             "repeat_findings": sum(phase["repeat_findings"] for phase in phases) if loops_recorded else None,
             "fix_rounds": sum(phase["fix_rounds"] for phase in phases),
             "fixes": sum(phase["fixes"] for phase in phases),
-            "disputes": sum(phase["disputes"] for phase in phases),
-            "stored_reports": sum(1 for name in files if name.startswith("reviews/")),
-            "stored_verifications": sum(1 for name in files if name.startswith("verifications/")),
+            "disputes": sum(phase["disputes"] for phase in phases) if loops_recorded else None,
+            "stored_reports": sum(1 for name in record_names if name.startswith("reviews/")),
+            "stored_verifications": sum(1 for name in record_names if name.startswith("verifications/")),
         },
         "autonomy": {
             "expected_approvals": len(_events_of(entries, "answers_recorded", "execution_ordered")),

@@ -1468,6 +1468,9 @@ class Engine:
                 except GvidantoError as error:
                     snapshot = {"files": {}, "source": None, "consistent": False,
                                 "error": {"code": error.code, "message": error.message}}
+                except OSError as error:  # a file that cannot be read makes this run unknown, not the report
+                    snapshot = {"files": {}, "source": None, "consistent": False,
+                                "error": {"code": "UNREADABLE", "message": type(error).__name__}}
                 found.append({**snapshot, "project_id": project_id, "status": status})
             # A run closed while it was read would carry the wrong label: the snapshot is then not consistent.
             if self.store.read_only_index() != index:

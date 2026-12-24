@@ -927,8 +927,8 @@ class EventTest(StoreCase):
         found = self.store.read_only_run(PROJECT)
         self.assertEqual(snapshot(self.base), before)
         self.assertEqual((found["source"], found["consistent"]), ({"store": "local"}, True))
-        self.assertEqual(sorted(found["files"]), ["events.jsonl", f"reviews/P1/{'a' * 40}/1.json", "state.json",
-                                                  f"verifications/P1/{'a' * 40}-1.json"])
+        self.assertEqual(sorted(found["files"]), ["events.jsonl", "state.json"])
+        self.assertEqual(found["records"], [f"reviews/P1/{'a' * 40}/1.json", f"verifications/P1/{'a' * 40}-1.json"])
         with self.assertRaises(NoActiveRun):
             self.store.read_only_run("another-run")
 

@@ -305,7 +305,7 @@ class BranchStore(LocalStore):
             return None
         try:
             value = json.loads(data.decode("utf-8"))
-        except ValueError as error:
+        except (ValueError, RecursionError) as error:
             raise ValidationError(f"{MARKER_NAME} is damaged", problems=[str(error)]) from None
         commit = value.get("commit") if isinstance(value, dict) else ""
         if (
@@ -496,19 +496,22 @@ class BranchStore(LocalStore):
             raise NoActiveRun(f"there is no stored run {project_id!r}")
         listing = self._git.read_bytes(["ls-tree", "-r", "-z", "--name-only", head, "--", prefix])
         files: dict[str, bytes] = {}
+        records: list[str] = []
         for raw in listing.split(b"\0"):
             name = raw.decode("utf-8", "replace")
             if not name.startswith(prefix):
                 continue
             relative = name[len(prefix):]
-            wanted = relative in (STATE_NAME, EVENTS_NAME) or (
-                relative.split("/", 1)[0] in RECORD_FOLDERS and relative.endswith(".json")
-            )
-            if wanted and _safe_name(name):
+            if not _safe_name(name):
+                continue
+            if relative in (STATE_NAME, EVENTS_NAME):
                 files[relative] = self._git.read_bytes(["cat-file", "blob", f"{head}:{name}"])
+            elif relative.split("/", 1)[0] in RECORD_FOLDERS and relative.endswith(".json"):
+                records.append(relative)  # counted by the report, not read
         if STATE_NAME not in files:
             raise NoActiveRun(f"there is no stored run {project_id!r}")
-        return {"files": files, "source": {"store": "branch", "branch": self.branch, "commit": head},
+        return {"files": files, "records": sorted(records),
+                "source": {"store": "branch", "branch": self.branch, "commit": head},
                 "consistent": True}
 
     def read_only_load(self, project_id: str) -> dict[str, Any]:
@@ -520,7 +523,7 @@ class BranchStore(LocalStore):
             raise NoActiveRun(f"there is no stored run {project_id!r}")
         try:
             value = json.loads(data.decode("utf-8"))
-        except ValueError as error:
+        except (ValueError, RecursionError) as error:
             raise ValidationError(f"{STATE_NAME} of {project_id!r} is damaged", problems=[str(error)]) from None
         state = validate_state(upgrade(value))
         if state["project_id"] != project_id:

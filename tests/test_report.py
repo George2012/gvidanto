@@ -540,14 +540,18 @@ class ReviewRoundThreeTest(RecordsCase):
     def test_a_number_outside_the_journal_is_damage_and_takes_no_time(self) -> None:
         import time
 
-        for seq in (10 ** 30, 0, -5):
+        for seq in (0, -5):
             with self.subTest(seq=seq):
                 lines = [json.dumps({"event": "verified", "seq": n, "at": NOW}) for n in (1, 2)]
                 lines.append(json.dumps({"event": "verified", "seq": seq, "at": NOW}))
-                started = time.monotonic()
                 entries, coverage = report.journal(("\n".join(lines) + "\n").encode())
-                self.assertLess(time.monotonic() - started, 1.0)
                 self.assertEqual((len(entries), coverage["gaps"], coverage["invalid_lines"]), (2, 0, [3]))
+        # A very high number says that many entries are missing: counted, never walked.
+        lines = [json.dumps({"event": "verified", "seq": n, "at": NOW}) for n in (1, 2, 10 ** 30)]
+        started = time.monotonic()
+        _, coverage = report.journal(("\n".join(lines) + "\n").encode())
+        self.assertLess(time.monotonic() - started, 1.0)
+        self.assertEqual(coverage["gaps"], 10 ** 30 - 3)
 
     def test_an_open_run_is_measured_only_to_the_given_time(self) -> None:
         state = {"created_at": "2030-01-01T00:00:00Z"}
@@ -630,6 +634,77 @@ class ReviewRoundFourTest(RecordsCase):
         self.assertEqual({phase["repeat_findings"] for phase in run["phases"]}, {None})
         report.share(report.build([snapshot], now=NOW, version="0.1.0"))
         self.assertEqual(self.run_of(self.snapshot())["review"]["repeat_findings"], 0)
+
+
+class ReviewRoundFiveTest(RecordsCase):
+    """The fifth review: lost first lines, entries without numbers later on, unreadable files, old disputes."""
+
+    def test_lines_lost_at_the_start_of_the_journal_are_gaps(self) -> None:
+        snapshot = self.snapshot()
+        lines = self.lines(snapshot)
+        for lost in (1, 3):
+            with self.subTest(lost=lost):
+                snapshot["files"]["events.jsonl"] = b"\n".join(lines[lost:]) + b"\n"
+                run = self.run_of(snapshot)
+                self.assertEqual((run["journal"]["gaps"], run["journal"]["invalid_lines"]), (lost, []))
+                self.assertEqual(run["journal"]["entries"], len(lines) - lost)
+                self.assertIn("journal_partial", [item["code"] for item in run["observations"]])
+                self.assertIsNone(run["recovery"]["actions_issued"])
+
+    def test_an_entry_without_a_number_after_numbered_ones(self) -> None:
+        snapshot = self.snapshot()
+        snapshot["files"]["events.jsonl"] += json.dumps({"event": "pause_requested", "at": NOW}).encode() + b"\n"
+        run = self.run_of(snapshot)
+        self.assertEqual(run["journal"]["fields"], "partial")
+        self.assertFalse(run["journal"]["from_start"])
+        self.assertIsNone(run["recovery"]["actions_issued"])
+        self.assertEqual(run["journal"]["gaps"], 0)
+
+    def test_disputes_before_the_loop_records_are_unknown(self) -> None:
+        snapshot = self.snapshot()
+        state = json.loads(snapshot["files"]["state.json"])
+        state["schema"] = 3
+        for key in ("loop_limits", "issued", "limit", "answers"):
+            state.pop(key, None)
+        for record in state["execution"]["phases"].values():
+            record.pop("loop")
+            record.pop("disputes")
+        snapshot["files"]["state.json"] = json.dumps(state).encode()
+        run = self.run_of(snapshot)
+        self.assertIsNone(run["review"]["disputes"])
+        self.assertEqual({phase["disputes"] for phase in run["phases"]}, {None})
+        self.assertIsNone(report.share(report.build([snapshot], now=NOW, version="0.1.0"))["runs"][0]["review"]["disputes"])
+
+    def test_the_stored_records_are_counted_not_read(self) -> None:
+        found = self.records(self.demo_project)[0]
+        self.assertEqual(sorted(found["files"]), ["events.jsonl", "state.json"])
+        self.assertTrue(any(name.startswith("reviews/") for name in found["records"]))
+        run = self.run_of(found)
+        self.assertEqual(run["review"]["stored_reports"], sum(1 for name in found["records"] if name.startswith("reviews/")))
+        self.assertGreater(run["review"]["stored_reports"], 0)
+
+    def test_a_run_that_cannot_be_read_is_unknown_and_the_others_are_kept(self) -> None:
+        real = LocalStore.read_only_run
+        calls = []
+
+        def failing(store: LocalStore, project_id: str) -> dict:
+            calls.append(project_id)
+            if len(calls) == 1:
+                raise PermissionError("denied")
+            return real(store, project_id)
+
+        with unittest.mock.patch.object(LocalStore, "read_only_run", failing):
+            found = self.records(self.demo_project, last=3)
+        self.assertEqual(found[0]["error"]["code"], "UNREADABLE")
+        runs = report.build(found, now=NOW, version="0.1.0")["runs"]
+        self.assertEqual(runs[0]["outcome"], "unknown")
+        self.assertTrue(all(run["readable"] for run in runs[1:]))
+
+    def test_an_index_nested_too_deep_is_a_damaged_index(self) -> None:
+        from gvidanto.errors import ValidationError
+
+        with self.assertRaises(ValidationError):
+            LocalStore._parse_index(b"[" * 200_000 + b"]" * 200_000)
 
 class SnapshotTest(unittest.TestCase):
     """A local snapshot is consistent only when no writer was at work while it was read."""
