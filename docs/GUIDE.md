@@ -30,8 +30,11 @@ Contents:
 
 Gvidanto is a Claude Code plugin named `gvidanto`. Its repository is also a
 plugin marketplace named `gvidanto`, so the plugin's full name is
-`gvidanto@gvidanto`. It is not in any catalogue and has no release; it is
-installed straight from the repository (D-081).
+`gvidanto@gvidanto`. It has no tag and no GitHub release; it is installed
+straight from the repository (D-081). The owner has authorised a listing in
+the official Claude plugin directory (D-090); the directory, not this guide,
+shows whether it is listed, and installation from the repository works either
+way.
 
 Whatever the route, install **one copy** per project: the plugin, or the
 fallback, never both (R-COMPAT-2).

@@ -9,9 +9,10 @@ implementation, verification, a pull request, an independent review in a fresh
 context, fixes in the same pull request, a guarded merge and a check after the
 merge. You do not relay messages between agents.
 
-> **Status: version 0.1.0, not released.** There is no tag, no GitHub release
-> and no submission to a plugin catalogue; you install it straight from this
-> repository. What was verified for real, what was simulated and what was not
+> **Status: version 0.1.0.** There is no tag and no GitHub release; you can
+> always install it straight from this repository. A listing in the official
+> Claude plugin directory is authorised by the owner (D-090); whether it is
+> listed is shown by the directory itself, not by this file. What was verified for real, what was simulated and what was not
 > run is listed in
 > [docs/VERIFICATION.md](https://github.com/George2012/gvidanto/blob/main/docs/VERIFICATION.md);
 > the state of every criterion is in
@@ -245,8 +246,9 @@ request, no spending.
 
 ## What is not done
 
-- No release: no tag, no GitHub release, no package upload and no submission
-  to a plugin catalogue.
+- No tag, no GitHub release and no public package. A listing in the official
+  Claude plugin directory is authorised (D-090); its state is the directory's,
+  and every later version is published only by an explicit owner decision.
 - Not yet run for real: a merge by the module on GitHub, a real Claude usage
   limit, a real scheduled wake-up, a cloud session, macOS, Linux, Python 3.11
   itself, and an installation from the GitHub repository. The verification

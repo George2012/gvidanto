@@ -110,6 +110,7 @@ listed separately in the [verification report](VERIFICATION.md).
 | P5-AC3 | Pending | Installation from the GitHub repository in a fresh profile with a new session; see `docs/VERIFICATION.md`, section P5 |
 | P5-AC4 | Done (Windows, live) | `docs/VERIFICATION.md`, section P5: the fallback installed and removed from PowerShell; `/gvidanto-status` and `/gvidanto-continue` run in live sessions from the copy (the second refuses); a repeated installation writes nothing; a changed file stops the removal and is kept; the user's own files stay; with the plugin enabled the fallback is refused |
 | P5-AC5 | Pending | Full suite on every installed Python on the merged default branch and on the head; see `docs/VERIFICATION.md`, section P5 |
+| P5-AC6 | Done | D-090 in `docs/DECISIONS.md` (D-013 and D-080 kept as they were; D-081 and MIT unchanged); `README.md`, `docs/GUIDE.md` and `CLAUDE.md` name the authorised listing and the route from GitHub; `tests/test_docs.py` (`test_distribution_is_described_truthfully`) replaces the assertion that required "no submission to a plugin catalogue" |
 
 ## Known gaps
 
@@ -248,8 +249,8 @@ listed separately in the [verification report](VERIFICATION.md).
 - The scripted roles know one fictional project. They show the module, not
   an agent.
 - The icon is `.claude-plugin/icon.png` (D-088). The licence is MIT (D-080).
-  No tag, no GitHub release and no catalogue submission is made or planned in
-  this phase.
+  No tag and no GitHub release is made. A listing in the official Claude
+  plugin directory is authorised by the owner (D-090) and comes in P9.
 - Installation from the GitHub repository and the cloud route were not run;
   the steps are in `docs/VERIFICATION.md`. The local installation was
   checked with an isolated configuration on Windows only.

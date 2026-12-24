@@ -108,8 +108,10 @@ suite before a pull request.
 - Code, identifiers, commit messages and pull requests are in English.
 - One phase, one branch, one pull request. Fixes go into the same pull request.
   Every review round uses a new context. A new head needs a new review.
-- No workflow files, tags or releases are added, and nothing is submitted to a
-  catalogue. The licence is MIT (`LICENSE`, D-080).
+- No workflow files, tags or GitHub releases are added. Submission to the
+  official Claude plugin directory and publication of a version happen only
+  by an owner decision (D-090), never automatically; no document claims a
+  listing. The licence is MIT (`LICENSE`, D-080).
 - Nothing private goes into the repository: no tokens, local paths, personal
   addresses or material from other projects. Examples are synthetic.
 - The action list in `gvidanto/actions.py` and the table in `docs/SPEC.md`

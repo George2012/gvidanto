@@ -153,8 +153,26 @@ class PublicDocumentsTest(unittest.TestCase):
         self.assertIn("](LICENSE)", readme)
         self.assertIn("## License", readme)
         flat = " ".join(readme.split())
-        self.assertIn("no tag, no GitHub release", flat)
-        self.assertIn("no submission to a plugin catalogue", flat)
+        self.assertIn("no tag and no GitHub release", flat)
+
+    def test_distribution_is_described_truthfully(self) -> None:
+        """D-090: the directory listing is authorised, the repository route always works, nothing is claimed early."""
+        for name in ("README.md", "docs/GUIDE.md", "CLAUDE.md"):
+            flat = " ".join(text_of(name).split())
+            with self.subTest(document=name):
+                self.assertIn("D-090", flat)
+                self.assertIn("official Claude plugin directory", flat)
+                for claim in ("is listed in the", "has been published", "was approved", "is published in",
+                              "available in the official", "now in the official"):
+                    self.assertNotIn(claim, flat)
+        for name in ("README.md", "docs/GUIDE.md"):
+            with self.subTest(document=name):
+                flat = " ".join(text_of(name).split())
+                self.assertIn("claude plugin marketplace add George2012/gvidanto", flat)
+                self.assertIn("gvidanto@gvidanto", flat)
+        decisions = (ROOT / "docs/DECISIONS.md").read_text(encoding="utf-8")
+        for decision in ("| D-013 |", "| D-080 |", "| D-081 |", "| D-090 |"):
+            self.assertIn(decision, decisions)
 
     def test_every_link_of_the_readme_works_in_the_package_too(self) -> None:
         """Review round 2 of P4, N3: the packaged README links only files the package holds, else the repository."""
