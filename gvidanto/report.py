@@ -27,7 +27,7 @@ import sys
 from typing import Any, Iterable
 
 from gvidanto.clock import is_time, seconds_between
-from gvidanto.state import upgrade, validate_state
+from gvidanto.state import MAX_SEQ, upgrade, validate_state
 
 REPORT_SCHEMA = 1
 SHARE_SCHEMA = 1
@@ -187,8 +187,8 @@ def journal(data: bytes | None) -> tuple[list[dict[str, Any]], dict[str, Any]]:
                 coverage["invalid_lines"].append(number)
             continue
         seq = _int(entry.get("seq"))
-        if seq is not None and seq < 1:
-            # The store numbers an entry by the lines before it, from 1: a number below is damage.
+        if seq is not None and not 1 <= seq <= MAX_SEQ:
+            # The store numbers entries from 1 and never beyond MAX_SEQ: any other number is damage.
             coverage["invalid_lines"].append(number)
             continue
         # Only a number shows that an entry is repeated: two unnumbered entries alike may both have happened.

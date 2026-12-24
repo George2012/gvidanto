@@ -767,6 +767,15 @@ class ReviewRoundSevenTest(unittest.TestCase):
         self.assertFalse(coverage["from_start"])
         self.assertIn("may be wrong", report.OBSERVATIONS["journal_partial"])
 
+    def test_a_number_too_large_for_the_store_is_damage_and_writes_go_on(self) -> None:
+        huge = json.dumps({"event": "verified", "seq": int("9" * 4300), "at": NOW})
+        self.journal.write_bytes(self.journal.read_bytes() + huge.encode() + b"\n")
+        self.store.save(self.store.load("one-run"), expected_revision=0, events=[{"event": "pause_requested"}])
+        seqs = [json.loads(line).get("seq") for line in self.journal.read_bytes().splitlines()]
+        self.assertEqual(seqs[-1], len(seqs))
+        coverage = self.coverage()
+        self.assertEqual((coverage["gaps"], len(coverage["invalid_lines"])), (0, 1))
+
 class SnapshotTest(unittest.TestCase):
     """A local snapshot is consistent only when no writer was at work while it was read."""
 

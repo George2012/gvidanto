@@ -24,7 +24,7 @@ from typing import Any, Iterable, Iterator
 from gvidanto import render
 from gvidanto.clock import Clock, compact, is_time, seconds_between, utc_now
 from gvidanto.errors import NoActiveRun, StoreConflict, ValidationError
-from gvidanto.state import VIEW_NAMES, is_phase_id, is_project_id, upgrade, validate_state
+from gvidanto.state import MAX_SEQ, VIEW_NAMES, is_phase_id, is_project_id, upgrade, validate_state
 from gvidanto.textutil import dump_json, redact, sha256_bytes, sha256_text, write_text_atomic
 
 INDEX_NAME = "gvidanto.json"
@@ -52,14 +52,17 @@ _BINARY = getattr(os, "O_BINARY", 0)  # without it Windows rewrites every "\n"
 
 
 def _last_seq(journal: bytes | None) -> int:
-    """The number of the last numbered entry of a journal; 0 when it has none."""
+    """The number of the last numbered entry of a journal; 0 when it has none.
+
+    A number outside ``1..MAX_SEQ`` is not taken as one: somebody else wrote it.
+    """
     for line in reversed((journal or b"").split(b"\n")):
         try:
             entry = json.loads(line.decode("utf-8"))
         except (ValueError, RecursionError):
             continue
         seq = entry.get("seq") if isinstance(entry, dict) else None
-        if isinstance(seq, int) and not isinstance(seq, bool) and seq >= 1:
+        if isinstance(seq, int) and not isinstance(seq, bool) and 1 <= seq <= MAX_SEQ:
             return seq
     return 0
 
@@ -599,9 +602,9 @@ class LocalStore:
 
         A last line without its line break was cut off by a writer that
         stopped: it is closed first, so that it cannot swallow the next
-        entry, and it keeps its number. A number is never given twice: when
-        lines were lost, the next number follows the highest one in the file,
-        so that the loss stays visible as a gap.
+        entry, and it keeps its number. When lines were lost, the next number
+        follows the number of the last numbered entry rather than the line
+        count, so that the loss stays visible as a gap.
         """
         if not records:
             return

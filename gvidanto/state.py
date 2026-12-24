@@ -14,6 +14,8 @@ from gvidanto.clock import compact, is_time, parse_time
 from gvidanto.errors import StateError, ValidationError
 
 SCHEMA = 5
+#: The highest number the store gives a journal entry (``seq``); a larger one was not written by the store.
+MAX_SEQ = 2**53
 
 #: Rights the owner decides one by one. Nothing here is implied by another.
 PERMISSION_KINDS = (
