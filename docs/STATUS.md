@@ -287,8 +287,10 @@ listed separately in the [verification report](VERIFICATION.md).
   what it tracks there, the directory is refused the same way; the owner
   repairs the repository.
 - The network guard of `acceptance` reads the address of every remote a Git
-  command may reach: the remotes it names (a name may hold `/`, as in
-  `up/stream`), `origin` when it names none, and every remote for
+  command may reach: the remotes it names (any name that `git remote` lists,
+  a key `remote.<name>.url` or `remote.<name>.pushurl` of the configuration
+  gives, also outside a repository, or a file `remotes/<name>` or
+  `branches/<name>` of the Git directory defines), `origin` when it names none, and every remote for
   `remote update` (also `remote -v update`), `fetch --all` and `pull --all`;
   the remotes that `remote show`, `remote prune`, `remote set-head --auto`
   and `archive --remote` name. `remote add -f` is refused with a network
@@ -301,8 +303,14 @@ listed separately in the [verification report](VERIFICATION.md).
   command that reaches the addresses of `.gitmodules` or one relative to a
   remote, and every Git command the guard does not look at (such as
   `fetch-pack`, `send-pack`, `request-pull`, `maintenance run
-  --task=prefetch`). `send-email` and `imap-send` are covered by neither
-  (D-079).
+  --task=prefetch`); since P5 also a `pushInsteadOf` rewrite for a remote
+  outside the repository's own configuration, the old files with Git before
+  2.31, and the implicit `origin` of a command that gives an option its
+  value as a separate argument (`fetch --depth 1`). These are the known
+  cases; any remote Git reaches in a way the guard does not read is left to
+  `GIT_ALLOW_PROTOCOL=file` too. A refspec named like a remote with a
+  network address is refused as that remote. `send-email` and `imap-send`
+  are covered by neither (D-079).
 - A wake-up opened on the head of a pull request may also load that head's own
   project configuration (`.claude/settings.json` with its hooks, `.claude/`
   skills, `CLAUDE.md`), as Claude Code does for any session; Gvidanto takes its

@@ -173,6 +173,9 @@ def _named_remotes(command: str, rest: Sequence[str]) -> list[str]:
 
     These are candidates only: :func:`named_remote_attempt` looks up those
     that Git knows as remotes, so a refspec or a branch is never looked up.
+    The value of an option given as a separate argument (``--depth 1``) is
+    taken for a name too, and then ``origin`` is not added; D-079 lists this
+    among the forms left to ``GIT_ALLOW_PROTOCOL=file``.
     """
     names: list[str] = []
     positional = 0
@@ -309,7 +312,10 @@ def named_remote_attempt(argv: Sequence[str], *, cwd: str | None = None,
             return None
         if done.returncode != 0:
             return []
-        return [line.rstrip("\r") for line in done.stdout.decode("utf-8", errors="replace").splitlines() if line.strip()]
+        # Split on line feeds only: ``splitlines`` would also split a name at U+2028 or U+0085, which Git
+        # accepts in a name (review round 4 of P5, note 3).
+        text = done.stdout.decode("utf-8", errors="replace")
+        return [line.rstrip("\r") for line in text.split("\n") if line.strip()]
 
     if remote_names:
         names = list(remote_names)
@@ -362,7 +368,9 @@ def named_remote_attempt(argv: Sequence[str], *, cwd: str | None = None,
             urls = []
         for value in raw:
             # ``ls-remote --get-url`` applies ``insteadOf`` to an address as Git would.
-            resolved = lookup("ls-remote", "--get-url", value)
+            # ``--`` keeps a value that starts with ``-`` from being read as an option (review round 4 of P5,
+            # note 5).
+            resolved = lookup("ls-remote", "--get-url", "--", value)
             if resolved is None:
                 return unread
             urls += resolved or [value]

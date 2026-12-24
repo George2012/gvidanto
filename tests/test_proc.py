@@ -73,9 +73,14 @@ class NetworkGuardTest(unittest.TestCase):
         an empty user file and no system file."""
         empty = self.tmp / "empty.gitconfig"
         empty.write_text("", encoding="utf-8")
+        home = self.tmp / "home"
+        home.mkdir(exist_ok=True)
+        # ``GIT_CONFIG_GLOBAL`` needs Git 2.32; an empty home and XDG folder cover older ones (review
+        # round 4 of P5, note 6).
         return unittest.mock.patch.dict(
             os.environ, {proc.OFFLINE_VARIABLE: "1", proc.NETWORK_LOG_VARIABLE: str(self.log),
-                         "GIT_CONFIG_GLOBAL": str(empty), "GIT_CONFIG_NOSYSTEM": "1"}
+                         "GIT_CONFIG_GLOBAL": str(empty), "GIT_CONFIG_NOSYSTEM": "1", "HOME": str(home),
+                         "XDG_CONFIG_HOME": str(home / ".config")}
         )
 
     def test_what_would_reach_a_network_is_named(self) -> None:
@@ -406,6 +411,9 @@ class NetworkGuardTest(unittest.TestCase):
                 ["git", "-C", str(repo), *two, "push", "tw", "HEAD:refs/heads/main"],
                 ["git", "-C", str(repo), *two, "fetch", "tw"],
                 ["git", "-C", str(repo), *alias, "push", "pa", "HEAD:refs/heads/main"],
+                # Review round 4 of P5, note 3: a name with a character ``splitlines`` would split at.
+                ["git", "-C", str(repo), "-c", "remote.a\u2028b.url=https://user:secret8@example.invalid/s.git",
+                 "fetch", "a\u2028b"],
             ]
             if legacy != "br":
                 refused += [
@@ -425,6 +433,9 @@ class NetworkGuardTest(unittest.TestCase):
             # Not refused: the fetch address of the push-only remote is local, and a refspec, a path or
             # ``.`` is no remote and is not looked up.
             for argv in (["git", "-C", str(repo), *push_only, "fetch", "pv"],
+                         # Review round 4 of P5, note 5: an address that starts with ``-`` is no option.
+                         ["git", "-C", str(repo), "-c", "remote.dash.url=--upload-pack=x", "-c",
+                          "remote.origin.url=https://user:secret9@example.invalid/o.git", "fetch", "dash"],
                          ["git", "-C", str(repo), "fetch", ".", "HEAD:main"],
                          ["git", "-C", str(repo), *alias, "fetch", ".", "zz:x"]):
                 with self.subTest(argv=argv[3:]):
