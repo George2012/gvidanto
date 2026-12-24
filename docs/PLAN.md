@@ -35,6 +35,7 @@ decisions are in [DECISIONS.md](DECISIONS.md).
 | P3 Full cycle | Permitted merge with SHA check, post-merge check, next phase, pause, loop protection | Two phases in a row without a manual "continue" and without duplicates, also when interrupted |
 | P4 Cloud and local release | Installation in both environments, continuation between sessions, wake-up template, documentation, limitations | A reproducible demo, a table of live and simulated tests, instructions to disable and remove |
 | P5 Live installation and records | Records that agree with what was merged, the open review notes of P4 closed, installation from GitHub and the fallback exercised live | A fresh profile installs the plugin from GitHub and a new session runs `/gvidanto:doctor`; the fallback is exercised in a native terminal |
+| P5A Run report | A read-only report of what a run did, from the records it already keeps, and journal entries that can be told apart | The two offline scenarios measured as expected; older, damaged and interrupted records reported without guessing; nothing changed or sent |
 | P6 Supervised pilot on GitHub | Two phases of a small synthetic project run by the installed plugin in a private sandbox repository | Two real merges by the module with the reviewed SHA, the second phase from the first merge, no unauthorised or duplicate action |
 | P7 Scheduled recovery in the cloud | A run kept on a service branch, continued by a scheduled cloud session in a fresh checkout | A real scheduled session does exactly the next action once; the negative cases refuse |
 | P8 Hardening | Distinct check and review waits, recorded wake-up consent, CI on the merge commit, the guard of the branch store, recovery cases | Regressions and the affected live checks pass; fixture-based CI evidence is labelled; nothing tied to a particular product, language or platform |
@@ -164,12 +165,30 @@ local loading only and does not meet P5-AC3.
 | P5-AC5 | The full suite passes on every installed supported Python on the merged default branch before the phase and on the head of the phase, with the 3.11 grammar check, `claude plugin validate .`, `doctor --allow-self` and `demo`. | R-ENV-2 |
 | P5-AC6 | The owner's publication decision is recorded (D-090) without rewriting the history of D-013 and D-080; MIT and D-081 stay; `CLAUDE.md`, the README, the guide and the tests describe distribution truthfully and claim no listing in advance. | R-GOAL-2 |
 
+### P5A Run report
+
+Scope: one read-only command and skill that say whether the requested work
+finished, which checks and reviews caught problems, and what took time or
+needed the owner, before the first live pilot uses it. The numbers come from
+the records the run already keeps; no database, account, analytics service
+or webhook is added, and no model is asked.
+
+| ID | Criterion | Spec |
+| --- | --- | --- |
+| P5A-AC1 | `/gvidanto:report` (and the `report` command) reports the active run, a run stopped in the middle, or the most recent archived run; `--last N` compares up to ten runs with live runs, simulations, plan-only and unfinished runs apart and their numbers shown; `--share` prints a summary built from an allowlist (counts, fixed codes, version, class of the environment, duration buckets) and sends nothing. Text and JSON come from one result. | R-GOAL-2, R-STORE-8 |
+| P5A-AC2 | It reads one consistent snapshot (a local store reads the state before and after the rest; a service-branch store reads one commit), names its source and revision, takes no lease and changes no state, right, file or commit; the same records and reference time give the same output. | R-STORE-1, R-SCOPE-1 |
+| P5A-AC3 | Completion counts a merge only when the module merged it and the checks after the merge passed; outside merges, stops and unknown results stay apart. Reviews, fix rounds, findings caught after passing checks, repeated findings, owner interventions (apart from expected approvals), waits by reason and recovery (actions issued and reissued under one identifier, restored work trees, retried and unconfirmed writes, duplicate merges) are counted; time without a wait is never reported as agent working time. | R-WAIT-2, R-ACC-4 |
+| P5A-AC4 | Every journal entry carries a version, its number and the revision stored with it; a change of the wait and of the action that is out is journalled in the same change set; a cut-off last line is closed before the next entry. Older journals are read as they are, and gaps, duplicates and damaged lines are reported without guessing. | R-STORE-3 |
+| P5A-AC5 | Tests: the demo and the handover scenario measured as expected; an older journal; a stop in the middle; duplicates, a gap, a damaged line and a cut-off tail; a missing journal; unreadable records; a secret and an instruction in the records absent from every output; no file changed and no network used. A finished run's status names its outcome and the command for details. | section 12 |
+
 ### P6 Supervised pilot on GitHub
 
 Scope: a private sandbox repository with a synthetic baseline, a two-phase
 plan in it, and a run of the plugin as installed, started by the owner. The
 plan, its expected outputs and the evidence stay in the sandbox; this
-repository gets the sanitised results.
+repository gets the sanitised results. The run report of P5A is compared
+with the real pull requests, reviewed heads and merge SHAs: each merge is
+counted once across recovery.
 
 | ID | Criterion | Spec |
 | --- | --- | --- |

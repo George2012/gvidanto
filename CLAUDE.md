@@ -27,7 +27,7 @@ A Claude Code plugin. The repository root is the plugin root.
 
 | Module | Role |
 | --- | --- |
-| `cli.py` | Commands: `doctor`, `actions`, `start`, `step`, `submit`, `status`, `pause`, `limit`, `resume`, `continue`, `answer`, `order`, `archive`, `demo`, `observe`, `package`, `acceptance`, `install-fallback`, `uninstall-fallback`. `start` takes `--merge-method` and `--store-public` among its options; `limit` takes `--until`; `demo --handover` runs the handover scenario. |
+| `cli.py` | Commands: `doctor`, `actions`, `start`, `step`, `submit`, `status`, `pause`, `limit`, `resume`, `continue`, `answer`, `order`, `archive`, `report`, `demo`, `observe`, `package`, `acceptance`, `install-fallback`, `uninstall-fallback`. `start` takes `--merge-method` and `--store-public` among its options; `limit` takes `--until`; `demo --handover` runs the handover scenario. |
 | `engine.py` | The pure rule `next_action`, the handlers of submissions, the module's own actions (push, pull request, merge gate, merge, check after the merge), the lease, pause, the usage limit, the identifiers of issued actions and recovery. |
 | `loop.py`, `expert.py` | Loop protection: failures with their fingerprints, diagnostic methods, the counters and what follows them; validation of the expert's dispute and analysis reports. |
 | `actions.py` | The closed list of actions and who performs each. |
@@ -40,6 +40,7 @@ A Claude Code plugin. The repository root is the plugin root.
 | `gitio.py`, `proc.py`, `paths.py` | Read-only Git, starting programs, locating the plugin and the project. |
 | `scripted.py`, `demo.py`, `handover.py` | Scripted stand-ins for the roles, the offline demo of two merged phases, and the handover of a run to a fresh clone and a new session. |
 | `package.py`, `acceptance.py` | The reproducible zip of the plugin; the offline acceptance scenarios with the network guard of `proc.py` on. |
+| `report.py` | The read-only run report (`report`, `/gvidanto:report`) and its shareable summary, built from an allowlist (D-091). |
 | `fallback.py` | The fallback installation into a project's `.claude/` (`install-fallback`, `uninstall-fallback`) and the check that the plugin is not enabled as well. |
 | `doctor.py`, `clock.py`, `textutil.py`, `errors.py` | Diagnostics and small shared helpers. |
 

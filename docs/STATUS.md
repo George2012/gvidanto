@@ -19,6 +19,7 @@ listed separately in the [verification report](VERIFICATION.md).
 | P3 Full cycle | Merged | Merge through the GitHub interface, check after the merge, the next phase from the updated target, pause before every write, foreign pull requests, two-phase demo; loop protection, disputes settled by a fresh expert, the wait states of an idle or limited run |
 | P4 Cloud and local release | Merged (review round 5 passed; follow-ups: the icon, D-088, and the icon and packaging tests) | Part A: the owner's answer to a stop, continuation in a fresh checkout with a new session, the wake-up template and the continuation handler, the reproducible package, the offline acceptance command; the last review of P3 answered. Part B: the repository as a marketplace, the fallback into a project's `.claude/`, a clean installation and removal checked with an isolated configuration, the MIT licence, `start`, `pause` and `resume` for the owner only, the English README and user guide, the verification report |
 | P5 Live installation and records | In progress | Records brought in line with the merged history, the notes of the last P4 review closed, rules a private repository's plan does not offer (D-089), installation from GitHub and the fallback exercised live |
+| P5A Run report | In progress | The read-only run report (`/gvidanto:report`) and numbered journal entries (D-091); merged after P5 |
 | P6 Supervised pilot on GitHub | Not started | |
 | P7 Scheduled recovery in the cloud | Not started | |
 | P8 Hardening | Not started | |
@@ -111,6 +112,16 @@ listed separately in the [verification report](VERIFICATION.md).
 | P5-AC4 | Done (Windows, live) | `docs/VERIFICATION.md`, section 4: the fallback installed and removed from PowerShell; `/gvidanto-status` and `/gvidanto-continue` run in live sessions from the copy (the second refuses); a repeated installation writes nothing; a changed file stops the removal and is kept; the user's own files stay; with the plugin enabled the fallback is refused |
 | P5-AC5 | Done | `docs/VERIFICATION.md`, section 4: the full suite on the default branch before the phase (`ae42d38`) on Python 3.12, 3.13, 3.14 and 3.15rc2, and on Linux at `b4f48c3` on 3.11, 3.12 and 3.13; the results on the head of the phase (the suite on every installed Python, the 3.11 grammar check, `claude plugin validate .`, `doctor --allow-self`, `demo`) are recorded in the Local Test Evidence of the pull request of P5 for the commit that is merged, before it is merged; recording them here would change that commit |
 | P5-AC6 | Done | D-090 in `docs/DECISIONS.md` (D-013 and D-080 kept as they were; D-081 and MIT unchanged); `README.md`, `docs/GUIDE.md` and `CLAUDE.md` name the authorised listing and the route from GitHub; `tests/test_docs.py` (`test_distribution_is_described_truthfully`) replaces the assertion that required "no submission to a plugin catalogue" |
+
+## P5A criteria
+
+| ID | State | Evidence |
+| --- | --- | --- |
+| P5A-AC1 | Done | `gvidanto/report.py`, `report` in `gvidanto/cli.py`, `skills/report/SKILL.md`; `tests/test_report.py` (`SeveralRunsTest`: newest first, classes apart; `RecordsTest`: the shareable summary holds only counts, codes and buckets), `tests/test_definitions.py` |
+| P5A-AC2 | Done | `LocalStore.read_only_run`, `BranchStore.read_only_run`, `Engine.run_records`; `tests/test_report.py` (`ReadOnlyTest`: no file of the run directory changes, no branch or tag moves, the same records and time give the same output, no network), `tests/test_store.py`, `tests/test_branchstore.py` (`ReadOnlyRunTest`) |
+| P5A-AC3 | Done | `tests/test_report.py` (`TheTwoScenariosTest`: the demo 2/2 merged and checked, first review passed in 1 of 2 phases, 3 review rounds, 1 fix round, 1 commit with passing checks where the review requested changes; the handover 1 work tree restored and 1 action reissued under its identifier, 2 pull requests merged once each; `RecordsTest`: a stop in the middle, an unconfirmed write, a pull request merged twice) |
+| P5A-AC4 | Done | `gvidanto/store.py` (`EVENT_KEYS`, `transitions`, `_append`); `tests/test_store.py` (`EventTest`: numbers and revisions, keys only the store sets, a cut-off last line, the wait and the action that is out journalled with the change); `tests/test_report.py` (`RecordsTest`: an older journal, duplicates, a gap, a damaged line, a cut-off tail, a missing journal, unreadable records) |
+| P5A-AC5 | Done | `tests/test_report.py` (`test_no_recorded_text_reaches_the_report_or_the_summary`), `gvidanto/render.py` and `tests/test_render.py` (the outcome line of a finished run) |
 
 ## Known gaps
 
@@ -319,5 +330,5 @@ listed separately in the [verification report](VERIFICATION.md).
 
 ## Next step
 
-Review and merge P5. P6 runs the plugin in a private sandbox; see
-`docs/PLAN.md` for P6 to P9.
+Review and merge P5A, the run report, as its own pull request. P6 runs the
+plugin in a private sandbox; see `docs/PLAN.md` for P6 to P9.
