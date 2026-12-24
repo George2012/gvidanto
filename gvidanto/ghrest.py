@@ -42,6 +42,8 @@ MAX_BODY = 60000
 _RULES_IGNORED = frozenset({"non_fast_forward", "deletion", "creation"})
 #: Message GitHub gives for a branch without classic protection.
 _NOT_PROTECTED = "branch not protected"
+
+
 def plan_unavailable(error: GitHubError) -> bool:
     """Whether a refusal says that the plan offers the feature for no private repository (D-089)."""
     return isinstance(error, Forbidden) and PLAN_UNAVAILABLE in " ".join(error.message.lower().split())

@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import stat
 import sys
+import subprocess
 import tempfile
 import time
 import unittest
@@ -366,43 +367,87 @@ class NetworkGuardTest(unittest.TestCase):
         self.assertEqual(len(text.splitlines()), len(refused))
         self.assertNotIn("secret", text)
 
+    def isolated_config(self) -> "unittest.mock._patch[Any]":
+        """No configuration of the developer's own: an empty user file and no system file."""
+        empty = self.tmp / "empty.gitconfig"
+        empty.write_text("", encoding="utf-8")
+        return unittest.mock.patch.dict(os.environ, {"GIT_CONFIG_GLOBAL": str(empty), "GIT_CONFIG_NOSYSTEM": "1"})
+
     def test_a_remote_git_lists_nowhere_or_cannot_name_is_checked(self) -> None:
-        """Review round 1 of P5, F1: remotes in ``.git/branches`` or ``.git/remotes``, or set only by ``-c``."""
+        """Review rounds 1 and 2 of P5, F1 and F2: remotes of the old files, of ``-c`` and of the user's
+        configuration, with several addresses or with an ``insteadOf`` alias as their push address."""
         repo = self.tmp / "repo"
-        with self.guarded():
+        user = self.tmp / "user.gitconfig"
+        user.write_text(
+            "[remote \"gl\"]\n\turl = .\n\turl = https://user:secret5@example.invalid/g.git\n", encoding="utf-8")
+        with self.guarded(), self.isolated_config():
             proc.run(["git", "init", "--quiet", str(repo)])
             (repo / ".git" / "branches").mkdir(exist_ok=True)
             (repo / ".git" / "branches" / "br").write_text(
-                "https://user:secret1@example.invalid/b.git\n", encoding="utf-8")
+                "https://user:secret1@example.invalid/b.git#main\n", encoding="utf-8")
             (repo / ".git" / "remotes").mkdir(exist_ok=True)
             (repo / ".git" / "remotes" / "rm").write_text(
-                "URL: https://user:secret2@example.invalid/r.git\nPull: refs/heads/main:refs/heads/main\n",
+                "URL: .\nURL: https://user:secret2@example.invalid/r.git\nPull: refs/heads/main:refs/heads/main\n",
                 encoding="utf-8")
+            legacy = subprocess.run(["git", "-C", str(repo), "ls-remote", "--get-url", "br"],
+                                    capture_output=True, text=True, check=False).stdout.strip()
             config = ["-c", "remote.ev.url=https://user:secret3@example.invalid/e.git"]
             push_only = ["-c", "remote.pv.url=.", "-c", "remote.pv.pushurl=https://user:secret4@example.invalid/p.git"]
+            two = ["-c", "remote.tw.url=.", "-c", "remote.tw.url=https://user:secret6@example.invalid/t.git"]
+            alias = ["-c", "url.https://user:secret7@example.invalid/.insteadOf=zz:", "-c", "remote.pa.url=.",
+                     "-c", "remote.pa.pushurl=zz:p.git"]
             refused = [
-                ["git", "-C", str(repo), "fetch", "br"],
-                ["git", "-C", str(repo), "pull", "br", "main"],
-                ["git", "-C", str(repo), "push", "br", "HEAD:refs/heads/main"],
-                ["git", "-C", str(repo), "fetch", "rm"],
-                ["git", "-C", str(repo), "ls-remote", "rm"],
                 ["git", "-C", str(repo), *config, "fetch", "ev"],
                 ["git", "-C", str(repo), *config, "push", "ev", "HEAD:refs/heads/main"],
                 ["git", "-C", str(repo), *push_only, "push", "pv", "HEAD:refs/heads/main"],
+                ["git", "-C", str(repo), *two, "push", "tw", "HEAD:refs/heads/main"],
+                ["git", "-C", str(repo), *two, "fetch", "tw"],
+                ["git", "-C", str(repo), *alias, "push", "pa", "HEAD:refs/heads/main"],
             ]
-            for argv in refused:
-                with self.subTest(argv=argv[3:]):
-                    with self.assertRaises(errors.NetworkOff) as caught:
-                        proc.run(argv, timeout=30)
-                    self.assertIn("through the remote ", caught.exception.message)
-            # Not refused: the fetch address of the push-only remote is local, and a refspec is no remote.
+            if legacy != "br":
+                refused += [
+                    ["git", "-C", str(repo), "fetch", "br"],
+                    ["git", "-C", str(repo), "pull", "br", "main"],
+                    ["git", "-C", str(repo), "push", "br", "HEAD:refs/heads/main"],
+                    ["git", "-C", str(repo), "fetch", "rm"],
+                    ["git", "-C", str(repo), "ls-remote", "rm"],
+                ]
+            with unittest.mock.patch.dict(os.environ, {"GIT_CONFIG_GLOBAL": str(user)}):
+                refused += [["git", "-C", str(repo), "fetch", "gl"], ["git", "-C", str(repo), "push", "gl", "HEAD:x"]]
+                for argv in refused:
+                    with self.subTest(argv=argv[3:]):
+                        with self.assertRaises(errors.NetworkOff) as caught:
+                            proc.run(argv, timeout=30)
+                        self.assertIn("through the remote ", caught.exception.message)
+            # Not refused: the fetch address of the push-only remote is local, and a refspec, a path or
+            # ``.`` is no remote and is not looked up.
             for argv in (["git", "-C", str(repo), *push_only, "fetch", "pv"],
-                         ["git", "-C", str(repo), "fetch", ".", "HEAD:main"]):
+                         ["git", "-C", str(repo), "fetch", ".", "HEAD:main"],
+                         ["git", "-C", str(repo), *alias, "fetch", ".", "zz:x"]):
                 with self.subTest(argv=argv[3:]):
                     proc.run(argv, timeout=30)
         text = self.log.read_text(encoding="utf-8")
         self.assertEqual(len(text.splitlines()), len(refused))
         self.assertNotIn("secret", text)
+        if legacy == "br":
+            self.skipTest("this Git no longer reads remotes from .git/branches and .git/remotes")
+
+    @unittest.skipUnless(os.name == "nt", "batch files exist on Windows only")
+    def test_a_git_batch_file_gets_no_lookup_with_an_argument_it_would_parse(self) -> None:
+        """Review round 2 of P5, F1: the lookups run before ``run`` refuses such an argument."""
+        tools = self.tmp / "tools"
+        tools.mkdir()
+        (tools / "git.cmd").write_text("@echo decoy\r\n", encoding="utf-8")
+        work = self.tmp / "work"
+        work.mkdir()
+        with self.guarded(), unittest.mock.patch.dict(os.environ, {"PATH": str(tools) + os.pathsep + os.environ["PATH"]}):
+            for argv in (["git", "fetch", "origin", "HEAD:refs/heads/a&type;nul>marker.txt"],
+                         ["git", "-c", "x.y=a&type;nul>marker.txt", "fetch", "origin"]):
+                with self.subTest(argv=argv[1:]):
+                    with self.assertRaises(errors.ToolMissing):
+                        proc.run(argv, cwd=str(work))
+        self.assertEqual(sorted(path.name for path in work.iterdir()), [])
+        self.assertFalse(self.log.exists() and self.log.read_text(encoding="utf-8").strip())
 
     def test_a_child_keeps_the_log_its_caller_named_and_otherwise_gets_this_one(self) -> None:
         """An acceptance run inside the tests records its children's attempts in its own log."""
