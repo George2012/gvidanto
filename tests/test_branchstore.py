@@ -125,6 +125,22 @@ class ReadOnlyRunTest(Remote):
             self.store(self.two).read_only_run("another-run")
 
 
+    def test_one_head_for_every_read_and_no_write_while_it_is_pinned(self) -> None:
+        store = self.store(self.one)
+        current = store.create(new_state())
+        first = self.head()
+        reader = self.store(self.two)
+        with reader.read_only_pinned():
+            current["prep"] = "PLAN"
+            store.save(current, expected_revision=0, events=[{"event": "planned"}])
+            self.assertNotEqual(self.head(), first)
+            self.assertEqual(reader.read_only_run(PROJECT)["source"]["commit"], first)
+            self.assertEqual(reader.read_only_load(PROJECT)["revision"], 0)
+            with self.assertRaises(StateError):
+                reader.append_event(PROJECT, {"event": "noted"})
+        self.assertEqual(reader.read_only_run(PROJECT)["source"]["commit"], self.head())
+
+
 class ChangeSetTest(Remote):
     def test_a_new_run_is_one_commit_without_a_parent(self) -> None:
         self.assertIsNone(self.head())

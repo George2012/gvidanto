@@ -261,6 +261,11 @@ class LocalStore:
             )
         return state
 
+    @contextlib.contextmanager
+    def read_only_pinned(self) -> Iterator[None]:
+        """Read-only calls inside see one version of the store. Locally that is what reading gives."""
+        yield
+
     def read_only_load(self, project_id: str) -> dict[str, Any]:
         """The same as :meth:`load`, under the name read-only commands use.
 
@@ -293,14 +298,19 @@ class LocalStore:
 
         The state, the journal, the review reports and the verification
         records, by their path below the run's directory. A writer may store
-        a change while they are read, so the state is read before and after
-        the rest: ``consistent`` says whether it stayed the same (up to three
-        tries). The generated views are left out: they are made from the state.
+        a change while they are read: it writes the state first and the
+        journal last, all inside the lock of the store. So the snapshot is
+        ``consistent`` only when no lock was held before or after the read
+        and the state and the journal were the same before and after it (up
+        to three tries). Looking at the lock does not take it. The generated
+        views are left out: they are made from the state.
         """
         directory = self.project_dir(project_id)
+        lock = self.root / LOCK_NAME
         consistent = False
         files: dict[str, bytes] = {}
         for _ in range(3):
+            unlocked = not os.path.lexists(lock)
             before = _read_bytes(directory / STATE_NAME)
             if before is None:
                 raise NoActiveRun(f"there is no stored run {project_id!r}")
@@ -320,7 +330,12 @@ class LocalStore:
                         data = _read_bytes(path)
                         if data is not None:
                             files[path.relative_to(directory).as_posix()] = data
-            if _read_bytes(directory / STATE_NAME) == before:
+            if (
+                unlocked
+                and _read_bytes(directory / STATE_NAME) == before
+                and _read_bytes(directory / EVENTS_NAME) == journal
+                and not os.path.lexists(lock)
+            ):
                 consistent = True
                 break
         return {"files": files, "source": {"store": "local"}, "consistent": consistent}

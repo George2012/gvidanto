@@ -1456,17 +1456,19 @@ class Engine:
         No lease is taken and no file is created or changed.
         """
         self._discover_store(read_only=True)
-        index = self.store.read_only_index()
-        order = [*index["archived"], *([index["active"]] if index["active"] is not None else [])]
         found: list[dict[str, Any]] = []
-        for project_id in list(reversed(order))[: max(1, last)]:
-            status = "active" if project_id == index["active"] else "archived"
-            try:
-                snapshot = self.store.read_only_run(project_id)
-            except GvidantoError as error:
-                snapshot = {"files": {}, "source": None, "consistent": False,
-                            "error": {"code": error.code, "message": error.message}}
-            found.append({**snapshot, "project_id": project_id, "status": status})
+        # The index and every run are read from one version of the store (one commit of a service branch).
+        with self.store.read_only_pinned():
+            index = self.store.read_only_index()
+            order = [*index["archived"], *([index["active"]] if index["active"] is not None else [])]
+            for project_id in list(reversed(order))[: max(1, last)]:
+                status = "active" if project_id == index["active"] else "archived"
+                try:
+                    snapshot = self.store.read_only_run(project_id)
+                except GvidantoError as error:
+                    snapshot = {"files": {}, "source": None, "consistent": False,
+                                "error": {"code": error.code, "message": error.message}}
+                found.append({**snapshot, "project_id": project_id, "status": status})
         return found
 
     def status(self) -> Result:

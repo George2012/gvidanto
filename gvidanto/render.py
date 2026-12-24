@@ -540,7 +540,9 @@ def status_text(state: dict[str, Any], now: str | None = None) -> str:
     lines.append(f"Next: {step.rstrip('.')}. Acts next: {actor}.")
     if _finished(state):
         lines.append("The run is finished. Nothing is running in the background.")
-        lines.append(summary_line(state))
+        outcome = summary_line(state)
+        if outcome is not None:
+            lines.append(outcome)
         lines.append(FINISHED_WAKEUPS)
     elif wait is not None and is_time(wait["wake"]):
         lines.append(f"Next check: {_when(wait['wake'])}.")

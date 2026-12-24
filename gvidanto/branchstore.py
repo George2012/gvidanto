@@ -112,6 +112,8 @@ class BranchStore(LocalStore):
         self._writer = GitWrite(self.project, runner, env=no_hook_env())
         self._staged: dict[str, bytes] | None = None
         self._base: str | None = None
+        #: The head every read-only call uses inside :meth:`read_only_pinned`.
+        self._pinned: str | None = None
 
     # -- the three ways a file is written: all of them wait for the push -------
 
@@ -149,6 +151,8 @@ class BranchStore(LocalStore):
 
     @contextlib.contextmanager
     def _locked(self) -> Iterator[str]:
+        if self._pinned is not None:
+            raise StateError("the service-branch store does not write while its head is pinned for reading")
         with super()._locked() as now:
             self._base = self._sync()
             self._staged = {}
@@ -327,6 +331,8 @@ class BranchStore(LocalStore):
 
     def _remote_head(self) -> str | None:
         """The commit the remote branch points at now, present in this repository."""
+        if self._pinned is not None:
+            return self._pinned
         head = self._git.remote_branch_sha(self.branch, self.remote)
         if head is None:
             return None
@@ -458,11 +464,28 @@ class BranchStore(LocalStore):
         """The list of runs as the branch holds it now. No file of the store is created or changed."""
         return self._parse_index(self._blob_at_head(INDEX_NAME))
 
+    @contextlib.contextmanager
+    def read_only_pinned(self) -> Iterator[None]:
+        """Read-only calls inside read the head the branch had when it began: one commit for all of them.
+
+        No change set may start inside: the pinned head is for reading only.
+        """
+        if self._pinned is not None:
+            yield
+            return
+        self._pinned = self._remote_head()
+        try:
+            yield
+        finally:
+            self._pinned = None
+
     def read_only_run(self, project_id: str) -> dict[str, Any]:
         """Every record of one run as one commit of the branch holds it: one consistent snapshot.
 
         The head is read once and every file comes from that commit. No file
-        of the store and no reference is created or changed.
+        of the store, no branch and no tag is created or changed; Git may
+        fetch that commit, which updates ``FETCH_HEAD`` and the
+        remote-tracking reference of the service branch, as ``status`` does.
         """
         if not is_project_id(project_id):
             raise ValidationError(f"not a project identifier: {project_id!r}")

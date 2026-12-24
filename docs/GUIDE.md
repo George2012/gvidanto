@@ -558,8 +558,10 @@ What it counts:
 How it reads: from the records the run already keeps (`state.json`,
 `events.jsonl`, the stored reviews and verification results), as one
 snapshot, with no lease, no network call to an analytics service, and no
-model. A run on a service branch is read from one commit of that branch; Git
-may fetch the branch for that, as `status` does. Nothing is written,
+model. A run on a service branch is read from one commit of that branch:
+Git asks the origin for its head (`ls-remote`) and may fetch it, which
+updates `FETCH_HEAD` and the remote-tracking reference of that branch, as
+`status` does; no branch or tag of yours changes. Nothing is written,
 uploaded or added to a pull request. Every journal entry carries its number
 (`seq`) and the revision of the state stored with it, so gaps, duplicates
 and a cut-off last line are found and reported; a journal written before this

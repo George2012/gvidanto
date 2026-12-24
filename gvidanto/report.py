@@ -13,7 +13,8 @@ without ``wait_changed`` entries cannot divide its time into waits. Every
 text the records hold is data; the report shows identifiers, numbers and
 fixed codes, and the shareable summary (:func:`share`) shows only counts,
 fixed codes, the version, the class of the environment and duration
-buckets.
+buckets. A run on a service branch is read through Git from one commit of
+the branch, as ``status`` reads it.
 """
 
 from __future__ import annotations
@@ -75,8 +76,8 @@ LONGEST_BUCKET = "over 7 d"
 
 #: Observations the report can make; each needs the data it names.
 OBSERVATIONS = {
-    "review_caught_after_checks": "Independent review requested changes on {n} reviewed commit(s) whose checks "
-    "had passed.",
+    "review_caught_after_checks": "Independent review requested changes on {n} commit(s) whose checks had "
+    "passed.",
     "repeat_findings": "{n} finding(s) came back after a fix.",
     "unplanned_interventions": "The owner stepped in {n} time(s) after the intake.",
     "open_writes": "{n} write(s) to GitHub have no confirmed result: the run looks them up before anything is "
@@ -85,14 +86,30 @@ OBSERVATIONS = {
     "journal_partial": "The journal is incomplete or damaged; the counts that need it may be low.",
     "journal_unnumbered": "The journal predates numbered entries: gaps and duplicates cannot be detected.",
     "waits_unrecorded": "The journal records no wait changes: the time cannot be divided into waits.",
-    "snapshot_moving": "The run changed while it was read; run the report again.",
+    "snapshot_moving": "The run was being written while it was read, or a writer left its lock behind; run the "
+    "report again.",
 }
+
+#: Every journal entry the module writes. A name outside this list is shown as ``other``: the
+#: journal is data, and a name somebody wrote into it is never repeated.
+EVENT_NAMES = frozenset({
+    "action_issued", "action_reissued", "action_resolved", "analysis_recorded", "analysis_requested",
+    "answers_recorded", "archived", "block_rechecked", "blocked", "continued", "diagnostic_method_assigned",
+    "dispute_decided", "dispute_opened", "dispute_retried", "execution_ordered", "failure_recorded",
+    "fix_round_granted", "gate_checked", "implemented", "language_changed", "lease_taken", "limit_cleared",
+    "limit_recorded", "manual_edit_preserved", "merge_found", "merge_not_sent", "merged", "owner_answered",
+    "pause_requested", "phase_done", "phase_prepared", "plan_recorded", "plan_shown", "post_merge_checked",
+    "pr_opened", "pr_updated", "questions_asked", "result_repaired", "resumed", "review_recorded",
+    "review_requested_again", "run_started", "survey_recorded", "verified", "wait_changed", "work_not_restored",
+    "work_restored", "write_intended",
+})
+#: The results of the agreed checks (``gvidanto.verify``): ``ABSENT`` when no check was agreed.
+CHECK_STATUSES = ("PASS", "FAIL", "ABSENT")
 
 _SHA = re.compile(r"^[0-9a-f]{40}(?:[0-9a-f]{24})?\Z")
 _PROJECT = re.compile(r"^[a-z0-9][a-z0-9-]{0,47}\Z")
 _PHASE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,31}\Z")
 _CODE = re.compile(r"^[a-z][a-z0-9_]{0,63}\Z")
-_STOPS = ("BLOCKED", "NEEDS_OWNER")
 
 
 # -- reading the records -------------------------------------------------------------
@@ -128,6 +145,7 @@ def journal(data: bytes | None) -> tuple[list[dict[str, Any]], dict[str, Any]]:
         "gaps": 0,
         "out_of_order": 0,
         "last_revision": None,
+        "from_start": False,
     }
     entries: list[dict[str, Any]] = []
     if not data:
@@ -138,6 +156,7 @@ def journal(data: bytes | None) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     seen_lines: set[str] = set()
     seen_seq: set[int] = set()
     numbers: list[int] = []
+    repeated: list[int] = []
     for number, line in enumerate(lines, start=1):
         if not line.strip():
             continue
@@ -154,6 +173,7 @@ def journal(data: bytes | None) -> tuple[list[dict[str, Any]], dict[str, Any]]:
         seq = _int(entry.get("seq"))
         if line in seen_lines or (seq is not None and seq in seen_seq):
             coverage["duplicates"] += 1
+            repeated.append(number)
             continue
         seen_lines.add(line)
         if seq is not None:
@@ -162,9 +182,11 @@ def journal(data: bytes | None) -> tuple[list[dict[str, Any]], dict[str, Any]]:
         entries.append(entry)
     coverage["entries"] = len(entries)
     coverage["numbered"] = len(numbers)
+    coverage["from_start"] = bool(numbers) and min(numbers) == 1
     if numbers:
         # Lines that are damaged keep their number: they are not missing, only unreadable.
-        known = set(numbers) | set(coverage["invalid_lines"])
+        # A line repeated in the file holds its own number too: the next entry counts it.
+        known = set(numbers) | set(coverage["invalid_lines"]) | set(repeated)
         coverage["gaps"] = sum(1 for n in range(min(numbers), max(numbers) + 1) if n not in known)
     previous = None
     for entry in entries:
@@ -208,17 +230,13 @@ def _events_of(entries: Iterable[dict[str, Any]], *names: str) -> list[dict[str,
     return [entry for entry in entries if entry.get("event") in names]
 
 
-def _block_code(entries: list[dict[str, Any]]) -> str | None:
-    found = _events_of(entries, "blocked")
-    return _text(found[-1].get("code"), _CODE) if found else None
-
-
 def _phase(phase_id: str, record: dict[str, Any] | None, entries: list[dict[str, Any]]) -> dict[str, Any]:
     """What one phase did, from its record in the state and its journal entries."""
     mine = [entry for entry in entries if entry.get("phase") == phase_id]
     last = mine[-1] if mine else None
     checkpoint = (
-        {"event": _text(last.get("event"), _CODE), "at": last.get("at") if is_time(last.get("at")) else None,
+        {"event": last.get("event") if last.get("event") in EVENT_NAMES else "other",
+         "at": last.get("at") if is_time(last.get("at")) else None,
          "seq": _int(last.get("seq"))}
         if last is not None else None
     )
@@ -232,7 +250,7 @@ def _phase(phase_id: str, record: dict[str, Any] | None, entries: list[dict[str,
     verifications = [item for item in record.get("verifications") or [] if isinstance(item, dict)]
     passed = {item.get("sha") for item in verifications if item.get("status") == "PASS"}
     reviews = []
-    caught = 0
+    caught: set[str] = set()
     for item in record.get("reviews") or []:
         if not isinstance(item, dict):
             continue
@@ -242,7 +260,7 @@ def _phase(phase_id: str, record: dict[str, Any] | None, entries: list[dict[str,
         reviews.append({"round": _int(item.get("round")), "head": _short(item.get("head_sha")), "verdict": verdict,
                         "blocking_findings": blocking})
         if verdict != "PASS" and item.get("head_sha") in passed:
-            caught += 1
+            caught.add(str(item.get("head_sha")))
     fixes = {
         fix.get("id")
         for commit in record.get("commits") or []
@@ -258,7 +276,7 @@ def _phase(phase_id: str, record: dict[str, Any] | None, entries: list[dict[str,
     if merge is not None:
         merge_view = {"sha": _short(merge.get("merge_sha")), "external": bool(merge.get("external")),
                       "method": merge.get("method") if merge.get("method") in ("merge", "squash", "rebase") else None}
-    post_status = post.get("status") if post is not None and post.get("status") in ("PASS", "FAIL", "NOT_RUN") else None
+    post_status = post.get("status") if post is not None and post.get("status") in CHECK_STATUSES else None
     verified = bool(
         record.get("stage") == "DONE"
         and merge is not None
@@ -275,12 +293,12 @@ def _phase(phase_id: str, record: dict[str, Any] | None, entries: list[dict[str,
         "head": _short(record.get("head_sha")),
         "merge": merge_view,
         "post_merge": post_status,
-        "first_check": first if first in ("PASS", "FAIL", "NOT_RUN") else None,
+        "first_check": first if first in CHECK_STATUSES else None,
         "checks": {"runs": len(verifications),
-                   "failed": sum(1 for item in verifications if item.get("status") not in ("PASS",))},
+                   "failed": sum(1 for item in verifications if item.get("status") == "FAIL")},
         "reviews": reviews,
         "first_review_pass": (reviews[0]["verdict"] == "PASS") if reviews else None,
-        "caught_after_checks": caught,
+        "caught_after_checks": len(caught),
         "fix_rounds": _int(record.get("fix_rounds")) or 0,
         "fixes": len({fix for fix in fixes if isinstance(fix, str)}),
         "repeat_findings": sum(1 for item in streaks.values() if isinstance(item, dict)
@@ -320,12 +338,17 @@ def _outcome(state: dict[str, Any], phases: list[dict[str, Any]], status: str, r
     }.get(reason or "", "paused" if state["pause_requested"] else "in_progress")
 
 
-def _time(state: dict[str, Any], entries: list[dict[str, Any]], *, final: bool, now: str) -> dict[str, Any]:
+def _time(
+    state: dict[str, Any], entries: list[dict[str, Any]], *, final: bool, now: str, from_start: bool
+) -> dict[str, Any]:
     """Elapsed time and the measured waits.
 
     A wait is the time from one ``wait_changed`` entry to the next; a wait
-    that was resumed and came back is one interval each time. The time
-    before the first such entry, or with no times at all, is unclassified.
+    that was resumed and came back is one interval each time. A journal
+    numbered from its first entry starts with no wait at the creation of the
+    run, as the store records every change after it; in an older journal the
+    time before the first such entry, or with no times at all, is
+    unclassified.
     """
     times = [entry["at"] for entry in entries if is_time(entry.get("at"))]
     started = state["created_at"] if is_time(state.get("created_at")) else (times[0] if times else None)
@@ -333,9 +356,9 @@ def _time(state: dict[str, Any], entries: list[dict[str, Any]], *, final: bool, 
     elapsed = max(0.0, seconds_between(started, ended)) if started and ended else None
     changes = [entry for entry in entries if entry.get("event") == "wait_changed" and is_time(entry.get("at"))]
     waits: dict[str, float] = {}
-    current = None
-    since = None
-    measured_from = changes[0]["at"] if changes else None
+    current = "no_wait" if from_start and started else None
+    since = started if from_start and started else None
+    measured_from = since if since is not None else (changes[0]["at"] if changes else None)
     for entry in changes:
         if current is not None and since is not None:
             waits[current] = waits.get(current, 0.0) + max(0.0, seconds_between(since, entry["at"]))
@@ -383,7 +406,7 @@ def _recovery(state: dict[str, Any], entries: list[dict[str, Any]]) -> dict[str,
         "open_writes": sum(1 for item in operations if item.get("status") == "intended"),
         "unknown_writes": sum(1 for item in operations if item.get("status") == "unknown"),
         "failed_writes": sum(1 for item in operations if item.get("status") == "failed"),
-        "merges_found_by_lookup": len(_events_of(entries, "merge_found")),
+        "external_merges_found": len(_events_of(entries, "merge_found")),
         "pull_requests_merged": len(merged),
         "duplicate_merges": sum(1 for shas in merged.values() if len(shas) > 1),
     }
@@ -400,14 +423,17 @@ def _next(state: dict[str, Any], status: str) -> dict[str, Any] | None:
             "phase": _text(pending.phase_id, _PHASE)}
 
 
-def _block(state: dict[str, Any], entries: list[dict[str, Any]], status: str) -> dict[str, Any] | None:
+def _block(state: dict[str, Any], status: str) -> dict[str, Any] | None:
+    """The stop the run stands at now: its code is read from the stored wait, as the engine reads it."""
     wait = state["wait"]
-    if status != "active" or not isinstance(wait, dict) or wait.get("state") not in _STOPS:
-        return None
-    from gvidanto.engine import BLOCKS
+    from gvidanto.engine import BLOCKS, is_stop
 
-    code = _block_code(entries)
-    known = BLOCKS.get(code) if code else None
+    if status != "active" or not is_stop(wait):
+        return None
+    observation = wait["observation"]
+    matches = sorted((len(block.reason), code) for code, block in BLOCKS.items() if observation.startswith(block.reason))
+    code = matches[-1][1] if matches else None
+    known = BLOCKS[code] if code is not None else None
     return {
         "code": code,
         "wait": wait["state"],
@@ -484,10 +510,10 @@ def analyse(snapshot: dict[str, Any], *, now: str) -> dict[str, Any]:
             "completed_without_rescue": sum(1 for phase in completed if not phase["owner_answers"]),
             "completed": len(completed),
         },
-        "time": _time(state, entries, final=final, now=now),
+        "time": _time(state, entries, final=final, now=now, from_start=coverage["from_start"]),
         "recovery": _recovery(state, entries),
         "journal": {**coverage, "fields": _fields(coverage)},
-        "block": _block(state, entries, status),
+        "block": _block(state, status),
         "next": _next(state, status),
     }
     report["observations"] = _observations(report)
@@ -511,7 +537,7 @@ def _observations(report: dict[str, Any]) -> list[dict[str, Any]]:
         found.append(("journal_partial", 0))
     if journal_view["entries"] and journal_view["fields"] != "full":
         found.append(("journal_unnumbered", 0))
-    if journal_view["entries"] and not report["time"]["waits"]:
+    if journal_view["entries"] and journal_view["fields"] != "full" and not report["time"]["waits"]:
         found.append(("waits_unrecorded", 0))
     if not report["consistent"]:
         found.append(("snapshot_moving", 0))
@@ -666,8 +692,13 @@ def render(report: dict[str, Any]) -> str:
     return "\n".join(lines) + "\n"
 
 
-def summary_line(state: dict[str, Any]) -> str:
-    """One line on the outcome of a finished run, from its state alone, with the command for details."""
+def summary_line(state: dict[str, Any]) -> str | None:
+    """One line on the outcome of a finished run, from its state alone, with the command for details.
+
+    ``None`` for a plan that waits for its order: nothing was meant to be carried out yet.
+    """
+    if _class(state) == "plan_only":
+        return None
     records = state["execution"]["phases"]
     plan = state["plan"] if isinstance(state["plan"], dict) else {}
     order = [item.get("id") for item in plan.get("phases") or [] if isinstance(item, dict)]
