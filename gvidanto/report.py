@@ -1,0 +1,771 @@
+"""The report of a run: what finished, what the checks and reviews found, and what took time or the owner.
+
+Reads only. The numbers come from the records the store keeps: the state
+(``state.json``), the journal (``events.jsonl``) and the stored review and
+verification records. They are read as one snapshot: a local store reads
+the state before and after the rest, and a service-branch store reads every
+file from one commit. Making a report takes no lease, changes no state,
+right or commit, and sends nothing anywhere. No model is asked.
+
+What is not recorded is reported as unknown, never guessed: a journal from
+before the store numbered its entries (``seq``) cannot show gaps, and one
+without ``wait_changed`` entries cannot divide its time into waits. Every
+text the records hold is data; the report shows identifiers, numbers and
+fixed codes, and the shareable summary (:func:`share`) shows only counts,
+fixed codes, the version, the class of the environment and duration
+buckets.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import sys
+from typing import Any, Iterable
+
+from gvidanto.clock import is_time, seconds_between
+from gvidanto.state import upgrade, validate_state
+
+REPORT_SCHEMA = 1
+SHARE_SCHEMA = 1
+#: The most runs one report compares.
+MAX_RUNS = 10
+REPORT_COMMAND = "/gvidanto:report"
+
+#: How a run is classified. A plan-only run that was never ordered implements nothing.
+CLASSES = ("live", "simulation", "local", "plan_only")
+#: How a run ended or where it stands; ``unknown`` when its records cannot be read.
+OUTCOMES = (
+    "successful",
+    "externally_merged",
+    "unverified",
+    "stopped",
+    "blocked",
+    "needs_owner",
+    "waiting",
+    "paused",
+    "limited",
+    "in_progress",
+    "planned",
+    "abandoned",
+    "unknown",
+)
+#: The wait states of the engine, and ``no_wait`` while no wait is recorded: the run works, or
+#: nobody runs it (between sessions). That time is not agent working time.
+WAIT_REASONS = (
+    "no_wait",
+    "NEEDS_OWNER",
+    "WAIT_PERMISSION",
+    "WAIT_CHECKS",
+    "WAIT_EXTERNAL_REVIEW",
+    "WAIT_LIMIT",
+    "PAUSED",
+    "BLOCKED",
+)
+#: Duration buckets of the shareable summary, by their upper bound in seconds.
+BUCKETS = (
+    (60, "under 1 min"),
+    (600, "1-10 min"),
+    (3600, "10-60 min"),
+    (6 * 3600, "1-6 h"),
+    (24 * 3600, "6-24 h"),
+    (7 * 24 * 3600, "1-7 d"),
+)
+LONGEST_BUCKET = "over 7 d"
+
+#: Observations the report can make; each needs the data it names.
+OBSERVATIONS = {
+    "review_caught_after_checks": "Independent review requested changes on {n} reviewed commit(s) whose checks "
+    "had passed.",
+    "repeat_findings": "{n} finding(s) came back after a fix.",
+    "unplanned_interventions": "The owner stepped in {n} time(s) after the intake.",
+    "open_writes": "{n} write(s) to GitHub have no confirmed result: the run looks them up before anything is "
+    "sent again.",
+    "duplicate_merges": "{n} pull request(s) show more than one merge record.",
+    "journal_partial": "The journal is incomplete or damaged; the counts that need it may be low.",
+    "journal_unnumbered": "The journal predates numbered entries: gaps and duplicates cannot be detected.",
+    "waits_unrecorded": "The journal records no wait changes: the time cannot be divided into waits.",
+    "snapshot_moving": "The run changed while it was read; run the report again.",
+}
+
+_SHA = re.compile(r"^[0-9a-f]{40}(?:[0-9a-f]{24})?\Z")
+_PROJECT = re.compile(r"^[a-z0-9][a-z0-9-]{0,47}\Z")
+_PHASE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,31}\Z")
+_CODE = re.compile(r"^[a-z][a-z0-9_]{0,63}\Z")
+_STOPS = ("BLOCKED", "NEEDS_OWNER")
+
+
+# -- reading the records -------------------------------------------------------------
+
+
+def _int(value: Any) -> int | None:
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def _text(value: Any, pattern: re.Pattern[str]) -> str | None:
+    """``value`` when it is an identifier of the expected form; anything else is not shown."""
+    return value if isinstance(value, str) and pattern.match(value) else None
+
+
+def _short(sha: Any) -> str | None:
+    return sha[:12] if isinstance(sha, str) and _SHA.match(sha) else None
+
+
+def journal(data: bytes | None) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """The entries of a journal and what is known about its completeness.
+
+    Damaged lines are counted and skipped, never repaired. A last line
+    without its line break was cut off. An entry repeated byte for byte, or
+    a number (``seq``) seen twice, is counted once.
+    """
+    coverage: dict[str, Any] = {
+        "present": data is not None,
+        "entries": 0,
+        "numbered": 0,
+        "invalid_lines": [],
+        "torn_tail": False,
+        "duplicates": 0,
+        "gaps": 0,
+        "out_of_order": 0,
+        "last_revision": None,
+    }
+    entries: list[dict[str, Any]] = []
+    if not data:
+        return entries, coverage
+    text = data.decode("utf-8", "replace")
+    lines = text.split("\n")
+    torn = not text.endswith("\n")
+    seen_lines: set[str] = set()
+    seen_seq: set[int] = set()
+    numbers: list[int] = []
+    for number, line in enumerate(lines, start=1):
+        if not line.strip():
+            continue
+        try:
+            entry = json.loads(line)
+        except ValueError:
+            entry = None
+        if not isinstance(entry, dict) or not isinstance(entry.get("event"), str):
+            if torn and number == len(lines):
+                coverage["torn_tail"] = True
+            else:
+                coverage["invalid_lines"].append(number)
+            continue
+        seq = _int(entry.get("seq"))
+        if line in seen_lines or (seq is not None and seq in seen_seq):
+            coverage["duplicates"] += 1
+            continue
+        seen_lines.add(line)
+        if seq is not None:
+            seen_seq.add(seq)
+            numbers.append(seq)
+        entries.append(entry)
+    coverage["entries"] = len(entries)
+    coverage["numbered"] = len(numbers)
+    if numbers:
+        # Lines that are damaged keep their number: they are not missing, only unreadable.
+        known = set(numbers) | set(coverage["invalid_lines"])
+        coverage["gaps"] = sum(1 for n in range(min(numbers), max(numbers) + 1) if n not in known)
+    previous = None
+    for entry in entries:
+        at = entry.get("at")
+        if not is_time(at):
+            continue
+        if previous is not None and seconds_between(previous, at) < 0:
+            coverage["out_of_order"] += 1
+        previous = at
+    revisions = [value for value in (_int(entry.get("revision")) for entry in entries) if value is not None]
+    coverage["last_revision"] = max(revisions) if revisions else None
+    return entries, coverage
+
+
+def _fields(coverage: dict[str, Any]) -> str:
+    if not coverage["entries"] or not coverage["numbered"]:
+        return "none"
+    return "full" if coverage["numbered"] == coverage["entries"] else "partial"
+
+
+def _partial(coverage: dict[str, Any]) -> bool:
+    return bool(
+        not coverage["present"]
+        or coverage["invalid_lines"]
+        or coverage["torn_tail"]
+        or coverage["duplicates"]
+        or coverage["gaps"]
+    )
+
+
+# -- one run -------------------------------------------------------------------------
+
+
+def _class(state: dict[str, Any]) -> str:
+    if state["request"].get("plan_only") and state["prep"] not in ("EXEC", "DONE"):
+        return "plan_only"
+    return {"rest": "live", "sim": "simulation"}.get(state["repo"]["backend"], "local")
+
+
+def _events_of(entries: Iterable[dict[str, Any]], *names: str) -> list[dict[str, Any]]:
+    return [entry for entry in entries if entry.get("event") in names]
+
+
+def _block_code(entries: list[dict[str, Any]]) -> str | None:
+    found = _events_of(entries, "blocked")
+    return _text(found[-1].get("code"), _CODE) if found else None
+
+
+def _phase(phase_id: str, record: dict[str, Any] | None, entries: list[dict[str, Any]]) -> dict[str, Any]:
+    """What one phase did, from its record in the state and its journal entries."""
+    mine = [entry for entry in entries if entry.get("phase") == phase_id]
+    last = mine[-1] if mine else None
+    checkpoint = (
+        {"event": _text(last.get("event"), _CODE), "at": last.get("at") if is_time(last.get("at")) else None,
+         "seq": _int(last.get("seq"))}
+        if last is not None else None
+    )
+    if record is None:
+        return {
+            "id": phase_id, "stage": "NOT_STARTED", "pr": None, "head": None, "merge": None, "post_merge": None,
+            "first_check": None, "checks": {"runs": 0, "failed": 0}, "reviews": [], "first_review_pass": None,
+            "caught_after_checks": 0, "fix_rounds": 0, "fixes": 0, "repeat_findings": 0, "disputes": 0,
+            "owner_answers": 0, "verified_merge": False, "checkpoint": checkpoint,
+        }
+    verifications = [item for item in record.get("verifications") or [] if isinstance(item, dict)]
+    passed = {item.get("sha") for item in verifications if item.get("status") == "PASS"}
+    reviews = []
+    caught = 0
+    for item in record.get("reviews") or []:
+        if not isinstance(item, dict):
+            continue
+        verdict = item.get("verdict") if item.get("verdict") in ("PASS", "CHANGES_REQUESTED") else "OTHER"
+        blocking = sum(1 for finding in item.get("findings") or [] if isinstance(finding, dict)
+                       and finding.get("blocking"))
+        reviews.append({"round": _int(item.get("round")), "head": _short(item.get("head_sha")), "verdict": verdict,
+                        "blocking_findings": blocking})
+        if verdict != "PASS" and item.get("head_sha") in passed:
+            caught += 1
+    fixes = {
+        fix.get("id")
+        for commit in record.get("commits") or []
+        if isinstance(commit, dict) and commit.get("kind") == "fix"
+        for fix in commit.get("fixes") or []
+        if isinstance(fix, dict)
+    }
+    loop = record.get("loop") if isinstance(record.get("loop"), dict) else {}
+    streaks = loop.get("streaks") if isinstance(loop.get("streaks"), dict) else {}
+    merge = record.get("merge") if isinstance(record.get("merge"), dict) else None
+    post = record.get("post_merge") if isinstance(record.get("post_merge"), dict) else None
+    merge_view = None
+    if merge is not None:
+        merge_view = {"sha": _short(merge.get("merge_sha")), "external": bool(merge.get("external")),
+                      "method": merge.get("method") if merge.get("method") in ("merge", "squash", "rebase") else None}
+    post_status = post.get("status") if post is not None and post.get("status") in ("PASS", "FAIL", "NOT_RUN") else None
+    verified = bool(
+        record.get("stage") == "DONE"
+        and merge is not None
+        and not merge.get("external")
+        and _SHA.match(str(merge.get("merge_sha")))
+        and post_status == "PASS"
+    )
+    disputes = record.get("disputes") if isinstance(record.get("disputes"), dict) else {}
+    first = verifications[0].get("status") if verifications else None
+    return {
+        "id": phase_id,
+        "stage": record.get("stage") if isinstance(record.get("stage"), str) else "UNKNOWN",
+        "pr": _int(record.get("pr")),
+        "head": _short(record.get("head_sha")),
+        "merge": merge_view,
+        "post_merge": post_status,
+        "first_check": first if first in ("PASS", "FAIL", "NOT_RUN") else None,
+        "checks": {"runs": len(verifications),
+                   "failed": sum(1 for item in verifications if item.get("status") not in ("PASS",))},
+        "reviews": reviews,
+        "first_review_pass": (reviews[0]["verdict"] == "PASS") if reviews else None,
+        "caught_after_checks": caught,
+        "fix_rounds": _int(record.get("fix_rounds")) or 0,
+        "fixes": len({fix for fix in fixes if isinstance(fix, str)}),
+        "repeat_findings": sum(1 for item in streaks.values() if isinstance(item, dict)
+                               and (_int(item.get("count")) or 0) >= 2),
+        "disputes": _int(disputes.get("count")) or 0,
+        "owner_answers": len(_events_of(mine, "owner_answered")),
+        "verified_merge": verified,
+        "checkpoint": checkpoint,
+    }
+
+
+def _outcome(state: dict[str, Any], phases: list[dict[str, Any]], status: str, run_class: str) -> str:
+    wait = state["wait"]
+    reason = wait["state"] if isinstance(wait, dict) else None
+    if run_class == "plan_only":
+        return "planned" if status == "active" else "abandoned"
+    if reason == "DONE" or state["prep"] == "DONE":
+        if any(phase["stage"] == "STOPPED" for phase in phases):
+            return "stopped"
+        if phases and all(phase["verified_merge"] for phase in phases):
+            return "successful"
+        if phases and all(phase["stage"] == "DONE" for phase in phases) and any(
+            phase["merge"] and phase["merge"]["external"] for phase in phases
+        ):
+            return "externally_merged"
+        return "unverified"
+    if status == "archived":
+        return "abandoned"
+    return {
+        "BLOCKED": "blocked",
+        "NEEDS_OWNER": "needs_owner",
+        "WAIT_PERMISSION": "needs_owner",
+        "WAIT_CHECKS": "waiting",
+        "WAIT_EXTERNAL_REVIEW": "waiting",
+        "PAUSED": "paused",
+        "WAIT_LIMIT": "limited",
+    }.get(reason or "", "paused" if state["pause_requested"] else "in_progress")
+
+
+def _time(state: dict[str, Any], entries: list[dict[str, Any]], *, final: bool, now: str) -> dict[str, Any]:
+    """Elapsed time and the measured waits.
+
+    A wait is the time from one ``wait_changed`` entry to the next; a wait
+    that was resumed and came back is one interval each time. The time
+    before the first such entry, or with no times at all, is unclassified.
+    """
+    times = [entry["at"] for entry in entries if is_time(entry.get("at"))]
+    started = state["created_at"] if is_time(state.get("created_at")) else (times[0] if times else None)
+    ended = (times[-1] if times else None) if final else now
+    elapsed = max(0.0, seconds_between(started, ended)) if started and ended else None
+    changes = [entry for entry in entries if entry.get("event") == "wait_changed" and is_time(entry.get("at"))]
+    waits: dict[str, float] = {}
+    current = None
+    since = None
+    measured_from = changes[0]["at"] if changes else None
+    for entry in changes:
+        if current is not None and since is not None:
+            waits[current] = waits.get(current, 0.0) + max(0.0, seconds_between(since, entry["at"]))
+        target = entry.get("to")
+        current = "no_wait" if target is None else (target if target in WAIT_REASONS else None)
+        since = entry["at"]
+        if target == "DONE":
+            current = None
+    if current is not None and since is not None and ended is not None:
+        waits[current] = waits.get(current, 0.0) + max(0.0, seconds_between(since, ended))
+    silence = 0.0
+    for earlier, later in zip(times, times[1:]):
+        silence = max(silence, seconds_between(earlier, later))
+    unclassified = None
+    if elapsed is not None:
+        measured = sum(waits.values())
+        unclassified = max(0.0, elapsed - measured)
+    return {
+        "started_at": started,
+        "ended_at": ended,
+        "open": not final,
+        "elapsed_seconds": round(elapsed) if elapsed is not None else None,
+        "measured_from": measured_from,
+        "waits": {key: round(value) for key, value in sorted(waits.items(), key=lambda item: WAIT_REASONS.index(item[0]))},
+        "unclassified_seconds": round(unclassified) if unclassified is not None else None,
+        "open_wait": current if not final else None,
+        "longest_silence_seconds": round(silence) if len(times) > 1 else None,
+    }
+
+
+def _recovery(state: dict[str, Any], entries: list[dict[str, Any]]) -> dict[str, Any]:
+    operations = [item for item in state["operations"] if isinstance(item, dict)]
+    merged: dict[int, set[str]] = {}
+    for entry in _events_of(entries, "merged"):
+        pr = _int(entry.get("pr"))
+        if pr is not None and isinstance(entry.get("merge_sha"), str):
+            merged.setdefault(pr, set()).add(entry["merge_sha"])
+    issued = {entry.get("id") for entry in _events_of(entries, "action_issued", "action_reissued")}
+    return {
+        "actions_issued": len({item for item in issued if isinstance(item, str)}),
+        "reissued": len(_events_of(entries, "action_reissued")),
+        "restored": len(_events_of(entries, "work_restored")),
+        "not_restored": len(_events_of(entries, "work_not_restored")),
+        "write_retries": sum(max(0, (_int(item.get("attempts")) or 1) - 1) for item in operations),
+        "open_writes": sum(1 for item in operations if item.get("status") == "intended"),
+        "unknown_writes": sum(1 for item in operations if item.get("status") == "unknown"),
+        "failed_writes": sum(1 for item in operations if item.get("status") == "failed"),
+        "merges_found_by_lookup": len(_events_of(entries, "merge_found")),
+        "pull_requests_merged": len(merged),
+        "duplicate_merges": sum(1 for shas in merged.values() if len(shas) > 1),
+    }
+
+
+def _next(state: dict[str, Any], status: str) -> dict[str, Any] | None:
+    if status != "active":
+        return None
+    from gvidanto import actions
+    from gvidanto.engine import next_action
+
+    pending = next_action(state)
+    return {"action": pending.name, "actor": actions.spec_for(pending.name).actor,
+            "phase": _text(pending.phase_id, _PHASE)}
+
+
+def _block(state: dict[str, Any], entries: list[dict[str, Any]], status: str) -> dict[str, Any] | None:
+    wait = state["wait"]
+    if status != "active" or not isinstance(wait, dict) or wait.get("state") not in _STOPS:
+        return None
+    from gvidanto.engine import BLOCKS
+
+    code = _block_code(entries)
+    known = BLOCKS.get(code) if code else None
+    return {
+        "code": code,
+        "wait": wait["state"],
+        "since": wait.get("since") if is_time(wait.get("since")) else None,
+        "next_actor": "owner",
+        # The advice of a known stop is the module's own text; the stored observation may quote others.
+        "next_step": known.recommendation if known is not None else None,
+    }
+
+
+def analyse(snapshot: dict[str, Any], *, now: str) -> dict[str, Any]:
+    """The report of one run from its snapshot (:meth:`LocalStore.read_only_run`)."""
+    project_id = snapshot.get("project_id")
+    base = {
+        "project_id": project_id if isinstance(project_id, str) and _PROJECT.match(project_id) else None,
+        "status": snapshot.get("status"),
+        "source": snapshot.get("source"),
+        "consistent": bool(snapshot.get("consistent")),
+    }
+    files = snapshot.get("files") or {}
+    try:
+        state = validate_state(upgrade(json.loads(files["state.json"].decode("utf-8"))))
+    except Exception as error:  # noqa: BLE001 - an unreadable run is reported, never guessed
+        reason = snapshot.get("error", {}).get("code") if isinstance(snapshot.get("error"), dict) else None
+        return {**base, "readable": False, "class": None, "outcome": "unknown",
+                "reason": reason or type(error).__name__}
+    entries, coverage = journal(files.get("events.jsonl"))
+    plan = state["plan"] if isinstance(state["plan"], dict) else {}
+    order = [item.get("id") for item in plan.get("phases") or [] if isinstance(item, dict)]
+    records = state["execution"]["phases"]
+    order += [phase_id for phase_id in records if phase_id not in order]
+    phases = [_phase(phase_id, records.get(phase_id), entries) for phase_id in order if isinstance(phase_id, str)]
+    status = base["status"] if base["status"] in ("active", "archived") else "archived"
+    run_class = _class(state)
+    outcome = _outcome(state, phases, status, run_class)
+    final = outcome not in ("blocked", "needs_owner", "waiting", "paused", "limited", "in_progress", "planned")
+    completed = [phase for phase in phases if phase["stage"] == "DONE"]
+    reviewed = [phase for phase in phases if phase["reviews"]]
+    owner_answers = len(_events_of(entries, "owner_answered"))
+    interventions = owner_answers + len(_events_of(entries, "pause_requested")) + len(_events_of(entries, "resumed"))
+    report = {
+        **base,
+        "readable": True,
+        "class": run_class,
+        "outcome": outcome,
+        "revision": state["revision"],
+        "updated_at": state["updated_at"],
+        "phases": phases,
+        "completion": {
+            "planned": len(phases),
+            "done": len(completed),
+            "verified_merges": sum(1 for phase in phases if phase["verified_merge"]),
+            "external_merges": sum(1 for phase in phases if phase["merge"] and phase["merge"]["external"]),
+            "stopped": sum(1 for phase in phases if phase["stage"] == "STOPPED"),
+            "open": sum(1 for phase in phases if phase["stage"] not in ("DONE", "STOPPED")),
+        },
+        "review": {
+            "rounds": sum(len(phase["reviews"]) for phase in phases),
+            "reviewed_commits": len({(phase["id"], item["head"]) for phase in phases for item in phase["reviews"]}),
+            "first_review_pass": sum(1 for phase in reviewed if phase["first_review_pass"]),
+            "phases_reviewed": len(reviewed),
+            "caught_after_checks": sum(phase["caught_after_checks"] for phase in phases),
+            "repeat_findings": sum(phase["repeat_findings"] for phase in phases),
+            "fix_rounds": sum(phase["fix_rounds"] for phase in phases),
+            "fixes": sum(phase["fixes"] for phase in phases),
+            "disputes": sum(phase["disputes"] for phase in phases),
+            "stored_reports": sum(1 for name in files if name.startswith("reviews/")),
+            "stored_verifications": sum(1 for name in files if name.startswith("verifications/")),
+        },
+        "autonomy": {
+            "expected_approvals": len(_events_of(entries, "answers_recorded", "execution_ordered")),
+            "unplanned_interventions": interventions,
+            "owner_answers": owner_answers,
+            "completed_without_rescue": sum(1 for phase in completed if not phase["owner_answers"]),
+            "completed": len(completed),
+        },
+        "time": _time(state, entries, final=final, now=now),
+        "recovery": _recovery(state, entries),
+        "journal": {**coverage, "fields": _fields(coverage)},
+        "block": _block(state, entries, status),
+        "next": _next(state, status),
+    }
+    report["observations"] = _observations(report)
+    return report
+
+
+def _observations(report: dict[str, Any]) -> list[dict[str, Any]]:
+    found: list[tuple[str, int]] = []
+    review, recovery, journal_view = report["review"], report["recovery"], report["journal"]
+    if review["caught_after_checks"]:
+        found.append(("review_caught_after_checks", review["caught_after_checks"]))
+    if review["repeat_findings"]:
+        found.append(("repeat_findings", review["repeat_findings"]))
+    if report["autonomy"]["unplanned_interventions"]:
+        found.append(("unplanned_interventions", report["autonomy"]["unplanned_interventions"]))
+    if recovery["open_writes"] + recovery["unknown_writes"]:
+        found.append(("open_writes", recovery["open_writes"] + recovery["unknown_writes"]))
+    if recovery["duplicate_merges"]:
+        found.append(("duplicate_merges", recovery["duplicate_merges"]))
+    if _partial(journal_view):
+        found.append(("journal_partial", 0))
+    if journal_view["entries"] and journal_view["fields"] != "full":
+        found.append(("journal_unnumbered", 0))
+    if journal_view["entries"] and not report["time"]["waits"]:
+        found.append(("waits_unrecorded", 0))
+    if not report["consistent"]:
+        found.append(("snapshot_moving", 0))
+    return [{"code": code, "count": n, "text": OBSERVATIONS[code].format(n=n)} for code, n in found]
+
+
+# -- several runs ----------------------------------------------------------------------
+
+
+def build(snapshots: list[dict[str, Any]], *, now: str, version: str) -> dict[str, Any]:
+    """The report of up to :data:`MAX_RUNS` runs, newest first."""
+    runs = [analyse(snapshot, now=now) for snapshot in snapshots[:MAX_RUNS]]
+    samples: dict[str, int] = {}
+    for run in runs:
+        key = run["class"] or "unreadable"
+        samples[key] = samples.get(key, 0) + 1
+    unfinished = sum(1 for run in runs if run["readable"] and run["time"]["open"])
+    return {
+        "schema": REPORT_SCHEMA,
+        "gvidanto": version,
+        "generated_at": now,
+        "runs": runs,
+        "sample": {"runs": len(runs), "by_class": dict(sorted(samples.items())), "unfinished": unfinished},
+    }
+
+
+# -- text --------------------------------------------------------------------------
+
+
+def _duration(seconds: int | None) -> str:
+    if seconds is None:
+        return "unknown"
+    minutes, rest = divmod(int(seconds), 60)
+    hours, minutes = divmod(minutes, 60)
+    days, hours = divmod(hours, 24)
+    if days:
+        return f"{days} d {hours} h"
+    if hours:
+        return f"{hours} h {minutes} min"
+    if minutes:
+        return f"{minutes} min {rest} s"
+    return f"{rest} s"
+
+
+def _ratio(part: int, whole: int) -> str:
+    return f"{part}/{whole}" if whole else "none"
+
+
+def _source(run: dict[str, Any]) -> str:
+    source = run.get("source") or {}
+    if source.get("store") == "branch":
+        return f"service branch {source.get('branch')} at {_short(source.get('commit')) or '?'}"
+    return "this checkout (.gvidanto)"
+
+
+def render_run(run: dict[str, Any]) -> list[str]:
+    title = run["project_id"] or "(unnamed run)"
+    lines = [f"## Run {title} ({run['status']})", ""]
+    if not run["readable"]:
+        lines.append(f"The records of this run cannot be read ({run['reason']}); its outcome is unknown.")
+        return lines
+    completion, review, autonomy, recovery = run["completion"], run["review"], run["autonomy"], run["recovery"]
+    timing = run["time"]
+    lines += [
+        f"- Class: {run['class']}. Outcome: {run['outcome']}.",
+        f"- Read from {_source(run)}, state revision {run['revision']} of {run['updated_at']}"
+        + ("." if run["consistent"] else "; the run changed while it was read."),
+        f"- Phases: {completion['done']} of {completion['planned']} done, {completion['verified_merges']} merged by "
+        f"the module and checked after the merge, {completion['external_merges']} merged outside, "
+        f"{completion['stopped']} stopped, {completion['open']} open.",
+        f"- Reviews: {review['rounds']} round(s) on {review['reviewed_commits']} commit(s); first review passed in "
+        f"{_ratio(review['first_review_pass'], review['phases_reviewed'])} phases; {review['fix_rounds']} fix "
+        f"round(s) with {review['fixes']} distinct fix(es); {review['caught_after_checks']} commit(s) with passing "
+        f"checks where the review requested changes.",
+        f"- Owner: {autonomy['expected_approvals']} expected approval(s) at intake or order, "
+        f"{autonomy['unplanned_interventions']} unplanned intervention(s); completed without rescue: "
+        f"{_ratio(autonomy['completed_without_rescue'], autonomy['completed'])}.",
+        f"- Recovery: {recovery['actions_issued']} agent action(s) issued, {recovery['reissued']} reissued, "
+        f"{recovery['restored']} work tree(s) restored ({recovery['not_restored']} not), {recovery['write_retries']} "
+        f"write retr(ies), {recovery['open_writes'] + recovery['unknown_writes']} write(s) without a confirmed "
+        f"result, {recovery['pull_requests_merged']} pull request(s) merged, {recovery['duplicate_merges']} with "
+        f"more than one merge record.",
+        f"- Time: {_duration(timing['elapsed_seconds'])} elapsed"
+        + (" so far" if timing["open"] else "")
+        + ". Waits: "
+        + (", ".join(f"{key} {_duration(value)}" for key, value in timing["waits"].items()) or "not recorded")
+        + f"; unclassified {_duration(timing['unclassified_seconds'])}; longest time without a record "
+        f"{_duration(timing['longest_silence_seconds'])}. None of this is agent working time.",
+        "",
+        "| Phase | Stage | PR | First check | Reviews | Fix rounds | Merge | After merge |",
+        "| --- | --- | --- | --- | --- | --- | --- | --- |",
+    ]
+    for phase in run["phases"]:
+        verdicts = ", ".join(f"{item['verdict']} on {item['head'] or '?'}" for item in phase["reviews"]) or "-"
+        merge = phase["merge"]
+        merged = "-" if merge is None else f"{merge['sha'] or '?'}" + (" (outside)" if merge["external"] else "")
+        lines.append(
+            f"| {phase['id']} | {phase['stage']} | {phase['pr'] if phase['pr'] is not None else '-'} | "
+            f"{phase['first_check'] or '-'} | {verdicts} | {phase['fix_rounds']} | {merged} | "
+            f"{phase['post_merge'] or '-'} |"
+        )
+    if run["block"] is not None:
+        block = run["block"]
+        lines += ["", f"Stopped ({block['wait']}, code {block['code'] or 'unknown'}). Next: the owner."]
+        if block["next_step"]:
+            lines.append(block["next_step"])
+    if run["next"] is not None and run["time"]["open"]:
+        nxt = run["next"]
+        lines += ["", f"Next action: {nxt['action']} ({nxt['actor']})."]
+    journal_view = run["journal"]
+    lines += [
+        "",
+        f"Journal: {journal_view['entries']} entries ({journal_view['fields']} numbering), "
+        f"{len(journal_view['invalid_lines'])} damaged line(s), {journal_view['duplicates']} duplicate(s), "
+        f"{journal_view['gaps']} gap(s)" + (", the last line cut off" if journal_view["torn_tail"] else "") + ".",
+    ]
+    if run["observations"]:
+        lines += ["", "Observed:"] + [f"- {item['text']}" for item in run["observations"]]
+    return lines
+
+
+def render(report: dict[str, Any]) -> str:
+    """The report as Markdown, for the owner."""
+    runs = report["runs"]
+    lines = ["# Gvidanto run report", "", f"Generated {report['generated_at']} by Gvidanto {report['gvidanto']}. "
+             "Read only: nothing was changed or sent."]
+    if not runs:
+        return "\n".join(lines + ["", "There is no Gvidanto run in this project yet."]) + "\n"
+    if len(runs) > 1:
+        sample = report["sample"]
+        lines += [
+            "",
+            f"{sample['runs']} run(s): "
+            + ", ".join(f"{count} {name}" for name, count in sample["by_class"].items())
+            + f"; {sample['unfinished']} unfinished. Runs of different classes are not added together.",
+            "",
+            "| Run | Class | Outcome | Phases done | Review rounds | First review passed | Interventions | Elapsed |",
+            "| --- | --- | --- | --- | --- | --- | --- | --- |",
+        ]
+        for run in runs:
+            if not run["readable"]:
+                lines.append(f"| {run['project_id'] or '?'} | - | unknown | - | - | - | - | - |")
+                continue
+            lines.append(
+                f"| {run['project_id']} | {run['class']} | {run['outcome']} | "
+                f"{run['completion']['done']}/{run['completion']['planned']} | {run['review']['rounds']} | "
+                f"{_ratio(run['review']['first_review_pass'], run['review']['phases_reviewed'])} | "
+                f"{run['autonomy']['unplanned_interventions']} | {_duration(run['time']['elapsed_seconds'])} |"
+            )
+    for run in runs:
+        lines += [""] + render_run(run)
+    return "\n".join(lines) + "\n"
+
+
+def summary_line(state: dict[str, Any]) -> str:
+    """One line on the outcome of a finished run, from its state alone, with the command for details."""
+    records = state["execution"]["phases"]
+    plan = state["plan"] if isinstance(state["plan"], dict) else {}
+    order = [item.get("id") for item in plan.get("phases") or [] if isinstance(item, dict)]
+    phases = [_phase(phase_id, records.get(phase_id), []) for phase_id in order if isinstance(phase_id, str)]
+    if not phases:
+        return f"Outcome: no phase was carried out. Details: {REPORT_COMMAND}"
+    verified = sum(1 for phase in phases if phase["verified_merge"])
+    rounds = sum(len(phase["reviews"]) for phase in phases)
+    return (
+        f"Outcome: {verified} of {len(phases)} phases merged and checked after the merge, after {rounds} review "
+        f"round(s). Details: {REPORT_COMMAND}"
+    )
+
+
+# -- the shareable summary ---------------------------------------------------------------
+
+
+def bucket(seconds: int | None) -> str | None:
+    if seconds is None:
+        return None
+    for bound, name in BUCKETS:
+        if seconds < bound:
+            return name
+    return LONGEST_BUCKET
+
+
+def environment() -> dict[str, str]:
+    """The class of this environment: the kind of system and the Python version, nothing more."""
+    system = {"win32": "windows", "darwin": "macos"}.get(sys.platform, "linux" if sys.platform.startswith("linux")
+                                                          else "other")
+    return {"os": system, "python": f"{sys.version_info[0]}.{sys.version_info[1]}"}
+
+
+def share(report: dict[str, Any], *, env: dict[str, str] | None = None) -> dict[str, Any]:
+    """A summary that can be shared for troubleshooting: counts, fixed codes, version, buckets.
+
+    Built from an allowlist: no identifier of a project, phase, commit,
+    pull request, branch or person, no time, path, URL or text of any
+    record. Nothing is sent: the owner decides whether to share it.
+    """
+    runs = []
+    for run in report["runs"]:
+        if not run["readable"]:
+            runs.append({"readable": False, "outcome": "unknown"})
+            continue
+        block = run["block"]
+        runs.append({
+            "readable": True,
+            "status": run["status"],
+            "class": run["class"],
+            "outcome": run["outcome"],
+            "completion": dict(run["completion"]),
+            "review": {key: run["review"][key] for key in (
+                "rounds", "reviewed_commits", "first_review_pass", "phases_reviewed", "caught_after_checks",
+                "repeat_findings", "fix_rounds", "fixes", "disputes")},
+            "autonomy": {key: run["autonomy"][key] for key in (
+                "expected_approvals", "unplanned_interventions", "completed_without_rescue", "completed")},
+            "recovery": {key: value for key, value in run["recovery"].items()},
+            "time": {"elapsed": bucket(run["time"]["elapsed_seconds"]), "open": run["time"]["open"],
+                     "longest_silence": bucket(run["time"]["longest_silence_seconds"]),
+                     "waits": {key: bucket(value) for key, value in run["time"]["waits"].items()}},
+            "block": None if block is None else {"wait": block["wait"], "code": block["code"]},
+            "journal": {"fields": run["journal"]["fields"], "damaged_lines": len(run["journal"]["invalid_lines"]),
+                        "torn_tail": run["journal"]["torn_tail"], "duplicates": run["journal"]["duplicates"],
+                        "gaps": run["journal"]["gaps"]},
+            "observations": [item["code"] for item in run["observations"]],
+        })
+    summary = {"schema": SHARE_SCHEMA, "gvidanto": report["gvidanto"], "environment": env or environment(),
+               "runs": runs}
+    check_shareable(summary)
+    return summary
+
+
+_SHARE_WORDS = frozenset(
+    {*CLASSES, *OUTCOMES, *WAIT_REASONS, *(name for _, name in BUCKETS), LONGEST_BUCKET, *OBSERVATIONS,
+     "active", "archived", "full", "partial", "none", "windows", "macos", "linux", "other"}
+)
+_VERSION = re.compile(r"^[0-9]+(?:\.[0-9]+){1,2}(?:[a-z0-9.+-]*)\Z")
+
+
+def check_shareable(value: Any, *, path: str = "summary") -> None:
+    """Refuse any text in the summary that is not a fixed word, a block code, or a version.
+
+    The summary is assembled from an allowlist; this check makes sure that
+    stays true when the report grows.
+    """
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if not isinstance(key, str) or not _CODE.match(key.lower()):
+                raise ValueError(f"{path}: a key that is not a field name")
+            check_shareable(item, path=f"{path}.{key}")
+    elif isinstance(value, list):
+        for item in value:
+            check_shareable(item, path=path)
+    elif isinstance(value, str):
+        from gvidanto.engine import BLOCKS
+
+        if value not in _SHARE_WORDS and value not in BLOCKS and not _VERSION.match(value):
+            raise ValueError(f"{path}: text that is not a fixed word")
+    elif value is not None and not isinstance(value, (bool, int)):
+        raise ValueError(f"{path}: a value that is not a count")

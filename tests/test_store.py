@@ -242,7 +242,8 @@ class CreateTest(StoreCase):
         self.store.create(value, events=[{"event": "run_started", "mode": "GOAL"}, {"event": "second", "at": T2}])
         self.assertEqual(
             self.store.events(PROJECT),
-            [{"event": "run_started", "mode": "GOAL", "at": T0}, {"event": "second", "at": T2}],
+            [{"event": "run_started", "mode": "GOAL", "at": T0, "v": 1, "seq": 1, "revision": 0},
+             {"event": "second", "at": T2, "v": 1, "seq": 2, "revision": 0}],
         )
 
     def test_a_second_run_never_replaces_the_active_one(self):
@@ -332,7 +333,7 @@ class SaveTest(StoreCase):
         self.assertEqual(self.read_json("projects/reports-export/state.json"), expected)
         self.assertEqual(returned, expected)
         self.assertEqual(store.LocalStore(self.root, FakeClock(T2)).load(PROJECT), expected)
-        self.assertEqual(self.store.events(PROJECT), [{"event": "language_set", "language": "ru", "at": T1}])
+        self.assertEqual(self.store.events(PROJECT), [{"event": "language_set", "language": "ru", "at": T1, "v": 1, "seq": 1, "revision": 1}])
         self.assertEqual(self.read_json("gvidanto.json")["active"], PROJECT)
         self.assertNotIn("store.lock", snapshot(self.root))
 
@@ -693,8 +694,8 @@ class ManualEditTest(StoreCase):
             self.store.events(PROJECT),
             [
                 {"event": "manual_edit_preserved", "file": "PLAN.md", "copy": copy_name, "sha256": sha256(edited),
-                 "at": T1},
-                {"event": "after", "at": T1},
+                 "at": T1, "v": 1, "seq": 1, "revision": 1},
+                {"event": "after", "at": T1, "v": 1, "seq": 2, "revision": 1},
             ],
         )
         self.assertEqual(
@@ -792,9 +793,10 @@ class EventTest(StoreCase):
         self.assertEqual(
             self.store.events(PROJECT),
             [
-                {"event": "first", "at": T1},
-                {"event": "second", "at": "2029-12-31T23:59:59Z"},
-                {"event": "third", "detail": {"n": 1, "ok": True, "none": None}, "at": "2030-01-01T00:00:03Z"},
+                {"event": "first", "at": T1, "v": 1, "seq": 1, "revision": 0},
+                {"event": "second", "at": "2029-12-31T23:59:59Z", "v": 1, "seq": 2, "revision": 0},
+                {"event": "third", "detail": {"n": 1, "ok": True, "none": None}, "at": "2030-01-01T00:00:03Z",
+                 "v": 1, "seq": 3, "revision": 0},
             ],
         )
 
@@ -828,6 +830,9 @@ class EventTest(StoreCase):
                                "lines": ["ok", "Authorization: Bearer [redacted]", ["[redacted]"]]},
                     "count": 2,
                     "at": T1,
+                    "v": 1,
+                    "seq": 1,
+                    "revision": 0,
                 }
             ],
         )
@@ -840,7 +845,8 @@ class EventTest(StoreCase):
         self.store.save(value, expected_revision=0, events=[{"event": "b", "note": ["x", TOKEN]}])
         self.assertEqual(
             self.store.events(PROJECT),
-            [{"event": "a", "note": "[redacted]", "at": T0}, {"event": "b", "note": ["x", "[redacted]"], "at": T1}],
+            [{"event": "a", "note": "[redacted]", "at": T0, "v": 1, "seq": 1, "revision": 0},
+             {"event": "b", "note": ["x", "[redacted]"], "at": T1, "v": 1, "seq": 2, "revision": 1}],
         )
         self.assertNotIn(TOKEN.encode("utf-8"), (self.project / "events.jsonl").read_bytes())
 
@@ -855,10 +861,76 @@ class EventTest(StoreCase):
         lines = data.decode("utf-8").split("\n")
         self.assertEqual(len(lines), 3)
         self.assertEqual(lines[2], "")
-        self.assertEqual(json.loads(lines[0]), {"event": "text", "text": text, "at": T1})
+        self.assertEqual(json.loads(lines[0]), {"event": "text", "text": text, "at": T1, "v": 1, "seq": 1, "revision": 0})
         self.assertIn("строка", lines[0])
         self.assertEqual(self.store.events(PROJECT)[0]["text"], text)
-        self.assertEqual(self.store.events(PROJECT)[1], {"event": "next", "at": T2})
+        self.assertEqual(self.store.events(PROJECT)[1], {"event": "next", "at": T2, "v": 1, "seq": 2, "revision": 0})
+
+    def test_every_entry_has_its_number_and_the_revision_stored_with_it(self):
+        """P5A: an entry can be told apart from every other, and tied to the state it was stored with."""
+        value = self.store.create(new_state(), events=[{"event": "a"}])
+        self.store.save(value, expected_revision=0, events=[{"event": "b"}, {"event": "c"}])
+        self.store.append_event(PROJECT, {"event": "d"})
+        self.assertEqual([(entry["seq"], entry["revision"], entry["v"]) for entry in self.store.events(PROJECT)],
+                         [(1, 0, 1), (2, 1, 1), (3, 1, 1), (4, 1, 1)])
+
+    def test_only_the_store_sets_the_number_and_the_revision(self):
+        self.created()
+        before = snapshot(self.base)
+        for key in store.EVENT_KEYS:
+            with self.subTest(key=key):
+                with self.assertRaises(ValidationError):
+                    self.store.append_event(PROJECT, {"event": "forged", key: 7})
+        self.assertEqual(snapshot(self.base), before)
+
+    def test_a_cut_off_last_line_cannot_swallow_the_next_entry(self):
+        self.created()
+        self.store.append_event(PROJECT, {"event": "one"})
+        path = self.project / "events.jsonl"
+        path.write_bytes(path.read_bytes() + b'{"event": "half')
+        self.store.append_event(PROJECT, {"event": "two"})
+        lines = path.read_bytes().split(b"\n")
+        self.assertEqual(lines[1], b'{"event": "half')
+        self.assertEqual(json.loads(lines[2])["seq"], 3)
+        self.assertEqual(lines[3], b"")
+
+    def test_a_change_of_the_wait_and_of_the_action_out_is_journalled_with_it(self):
+        value = self.created()
+        value["wait"] = {"state": "NEEDS_OWNER", "since": T1, "observation": "a question", "next_step": "answer",
+                         "wake": "manual"}
+        value = self.store.save(value, expected_revision=0, events=[{"event": "asked"}])
+        value["wait"] = None
+        value["issued"] = {"id": "P1-implement-1", "action": "IMPLEMENT", "phase_id": "P1", "at": T2,
+                           "last_at": T2, "deadline": T2, "count": 1}
+        value = self.store.save(value, expected_revision=1)
+        value["issued"]["count"] = 2
+        value = self.store.save(value, expected_revision=2)
+        value["issued"] = None
+        self.store.save(value, expected_revision=3)
+        found = [{key: entry[key] for key in entry if key not in ("at", "v", "seq")}
+                 for entry in self.store.events(PROJECT)]
+        self.assertEqual(found, [
+            {"event": "asked", "revision": 1},
+            {"event": "wait_changed", "from": None, "to": "NEEDS_OWNER", "revision": 1},
+            {"event": "wait_changed", "from": "NEEDS_OWNER", "to": None, "revision": 2},
+            {"event": "action_issued", "id": "P1-implement-1", "action": "IMPLEMENT", "phase": "P1", "revision": 2},
+            {"event": "action_resolved", "id": "P1-implement-1", "action": "IMPLEMENT", "phase": "P1", "count": 2,
+             "revision": 4},
+        ])
+
+    def test_the_records_of_a_run_are_read_without_creating_anything(self):
+        value = self.created()
+        self.store.write_review(PROJECT, "P1", "a" * 40, 1, {"verdict": "PASS"})
+        self.store.write_verification(PROJECT, "P1", "a" * 40, {"status": "PASS"})
+        self.store.save(value, expected_revision=0, events=[{"event": "b"}])
+        before = snapshot(self.base)
+        found = self.store.read_only_run(PROJECT)
+        self.assertEqual(snapshot(self.base), before)
+        self.assertEqual((found["source"], found["consistent"]), ({"store": "local"}, True))
+        self.assertEqual(sorted(found["files"]), ["events.jsonl", f"reviews/P1/{'a' * 40}/1.json", "state.json",
+                                                  f"verifications/P1/{'a' * 40}-1.json"])
+        with self.assertRaises(NoActiveRun):
+            self.store.read_only_run("another-run")
 
     def test_the_journal_only_grows(self):
         value = self.created()

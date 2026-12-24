@@ -230,6 +230,24 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     cmd = commands.add_parser(
+        "report",
+        help="report what the runs of this project did; changes nothing",
+        description="Read the records of the active run, or of the most recent archived one, and report what "
+        "finished, what the checks and the reviews found, and what took time or the owner. Reads only: no lease "
+        "is taken, nothing is created, changed or sent, and no model is asked.",
+    )
+    cmd.add_argument("--repo", metavar="PATH", required=True, help="project directory")
+    cmd.add_argument("--last", metavar="N", type=_runs, default=1,
+                     help="compare the newest N runs of this project, up to 10 (default: 1)")
+    cmd.add_argument("--share", action="store_true",
+                     help="print only the summary that can be shared: counts, fixed codes, version, duration "
+                     "buckets; nothing is sent")
+    cmd.add_argument("--at", metavar="TIME",
+                     help="the time to measure open runs to, as a UTC time such as 2030-01-31T18:00:00Z "
+                     "(default: now); the same records and time give the same report")
+    cmd.add_argument("--json", action="store_true", help="print JSON instead of text")
+
+    cmd = commands.add_parser(
         "demo",
         help="run two phases offline with scripted roles",
         description="Build a fictional project in a sandbox with a local origin and carry two phases from a "
@@ -299,6 +317,15 @@ def _revision(value: str) -> int:
     if not value.isascii() or not value.isdigit():
         raise argparse.ArgumentTypeError("expected a whole number from 0")
     return int(value)
+
+
+def _runs(value: str) -> int:
+    from gvidanto.report import MAX_RUNS
+
+    number = _revision(value)
+    if not 1 <= number <= MAX_RUNS:
+        raise argparse.ArgumentTypeError(f"expected a number from 1 to {MAX_RUNS}")
+    return number
 
 
 def _run_parser(commands: Any, name: str, summary: str, description: str) -> argparse.ArgumentParser:
@@ -528,6 +555,33 @@ def _cmd_run(call: Callable[[argparse.Namespace, Path], Any]) -> Callable[[argpa
     return command
 
 
+def _cmd_report(args: argparse.Namespace) -> int:
+    from gvidanto import report
+    from gvidanto.clock import is_time, utc_now
+
+    if args.at is not None and not is_time(args.at):
+        raise UsageError("--at: expected a UTC time such as 2030-01-31T18:00:00Z")
+    project = _project(args)
+    try:
+        records = _engine(project, args).run_records(args.last)
+    except GvidantoError as exc:
+        if args.json:
+            _write(_dump(_error(exc)))
+        else:
+            sys.stderr.write(f"gvidanto: {exc.code}: {exc.message}\n")
+        return EXIT_BLOCKED
+    found = report.build(records, now=args.at or utc_now(), version=__version__)
+    if args.share:
+        summary = report.share(found)
+        if args.json:
+            _write(_dump(summary))
+        else:
+            _write("Shareable summary (nothing was sent; share it only if you choose to):\n" + _dump(summary))
+        return EXIT_OK
+    _write(_dump({"ok": True, "report": found, "text": report.render(found)}) if args.json else report.render(found))
+    return EXIT_OK
+
+
 def _cmd_demo(args: argparse.Namespace) -> int:
     # Imported here: the demo pulls in the whole engine, which no other command of this table needs at import.
     from gvidanto import demo
@@ -627,6 +681,7 @@ _COMMANDS: dict[str, Callable[[argparse.Namespace], int]] = {
     "answer": _cmd_run(_run_answer),
     "order": _cmd_run(_run_order),
     "archive": _cmd_run(_run_archive),
+    "report": _cmd_report,
     "demo": _cmd_demo,
     "package": _cmd_package,
     "acceptance": _cmd_acceptance,

@@ -22,9 +22,10 @@ Contents:
 8. [Isolation between tasks](#isolation-between-tasks)
 9. [Waiting states and wake-ups](#waiting-states-and-wake-ups)
 10. [Loop protection, disputes and the owner's answer](#loop-protection-disputes-and-the-owners-answer)
-11. [Command reference](#command-reference)
-12. [Known limitations](#known-limitations)
-13. [Disabling and removal](#disabling-and-removal)
+11. [Run reports](#run-reports)
+12. [Command reference](#command-reference)
+13. [Known limitations](#known-limitations)
+14. [Disabling and removal](#disabling-and-removal)
 
 ## Installation
 
@@ -110,7 +111,7 @@ python "<path to a clone>/scripts/gvidanto.py" install-fallback --project "<path
 | --- | --- |
 | `.claude/gvidanto/` | The module and the files of the package: the explicit module location |
 | `.claude/gvidanto/fallback.json` | The record of the installation: every file with its SHA-256 |
-| `.claude/skills/gvidanto-<name>/SKILL.md` | The skills; the commands are `/gvidanto-doctor`, `/gvidanto-start`, `/gvidanto-status`, `/gvidanto-pause`, `/gvidanto-resume`, `/gvidanto-continue` |
+| `.claude/skills/gvidanto-<name>/SKILL.md` | The skills; the commands are `/gvidanto-doctor`, `/gvidanto-start`, `/gvidanto-status`, `/gvidanto-pause`, `/gvidanto-resume`, `/gvidanto-continue`, `/gvidanto-report` |
 | `.claude/agents/gvidanto-<role>.md` | The roles: `gvidanto-planner`, `gvidanto-implementer`, `gvidanto-reviewer`, `gvidanto-expert` |
 
 From a Git clone of the plugin the installation takes the files of the commit
@@ -518,6 +519,52 @@ By hand: `python "<plugin>/scripts/gvidanto.py" answer fix --repo "<project>"
 that does not fit the stop is refused and changes nothing (P4-AC9, D-072,
 D-073).
 
+## Run reports
+
+`/gvidanto:report` (`/gvidanto-report` in the fallback) says what a run did:
+which phases were merged and checked after the merge, what the first checks
+and the independent reviews found, how many fix rounds there were, how long
+the run waited and for what, when you stepped in, and what was recovered
+after a restart. It works on the active run, on a run that stopped in the
+middle, and on the most recent archived run.
+
+- `--last N` (1 to 10) compares the newest N runs of the project. Live runs,
+  simulations, plan-only runs and unfinished runs are shown apart, with their
+  number, and are never added together.
+- `--share` prints a summary for troubleshooting that holds only counts,
+  fixed codes, the version, the kind of system and duration buckets: no
+  project, phase, branch, commit, pull request, path, time, text of a
+  review, quote or log. It is printed, never sent; sharing it is your choice.
+- `--json` gives the same report as data; `--at TIME` measures an open run to
+  a given time, so that the same records give the same report.
+
+What it counts:
+
+- A phase counts as merged only when the module merged it and the checks
+  after the merge passed on the merge commit. A merge somebody made outside
+  the run is counted apart; a result that is not recorded stays unknown.
+- A review that requested changes on a commit whose checks had passed is
+  counted: that is the review doing its work.
+- Your interventions after the intake (answers to a stop, pauses, resumes)
+  are counted apart from the approvals the intake and an order expect.
+- Time is elapsed time between records, divided by the wait state the run
+  was in. A time with no wait is not agent working time: nobody may have run
+  the plugin then. The longest time without a record is shown; the report
+  never claims tokens, cost or agent effort.
+- Recovery: actions issued and reissued under the same identifier, work
+  trees restored, retried writes, and writes whose result was never
+  confirmed. The report never retries anything.
+
+How it reads: from the records the run already keeps (`state.json`,
+`events.jsonl`, the stored reviews and verification results), as one
+snapshot, with no lease, no network call to an analytics service, and no
+model. A run on a service branch is read from one commit of that branch; Git
+may fetch the branch for that, as `status` does. Nothing is written,
+uploaded or added to a pull request. Every journal entry carries its number
+(`seq`) and the revision of the state stored with it, so gaps, duplicates
+and a cut-off last line are found and reported; a journal written before this
+version has no numbers, and the report says what it cannot tell from it.
+
 ## Command reference
 
 The skills are the normal way to work. The launcher `scripts/gvidanto.py` of
@@ -541,6 +588,7 @@ the plugin takes the same commands by hand; every command of a run takes
 | `scripts/gvidanto.py answer` | Your answer to a stop that needs you: `fix` or `stop-phase` (`--revision`, `--result-file` or `--note`) |
 | `scripts/gvidanto.py order` | Your order to carry out a plan that was made for a plan only (`--execute`, `--result-file`) |
 | `scripts/gvidanto.py archive` | Close the active run on your word (`--result-file`); deletes nothing |
+| `scripts/gvidanto.py report` | What the runs did; changes nothing (`--last N`, `--share`, `--at`) |
 | `scripts/gvidanto.py demo` | The offline demo of two phases (`--keep`, `--answers A or B`, `--handover`) |
 | `scripts/gvidanto.py package` | Build the reproducible zip (`--out`) |
 | `scripts/gvidanto.py acceptance` | Run the offline acceptance suite with the network switched off (`--only`, `--fast`) |

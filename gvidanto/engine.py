@@ -1446,6 +1446,29 @@ class Engine:
         self._ensure_records(new)
         return self._step({})
 
+    def run_records(self, last: int = 1) -> list[dict[str, Any]]:
+        """The records of the newest ``last`` runs of this project, newest first; reads only.
+
+        The active run comes first, then the archived ones from the most
+        recently closed. Each is one snapshot of the store
+        (:meth:`LocalStore.read_only_run`); a run whose records cannot be
+        read is returned with the error, so that it is reported as unknown.
+        No lease is taken and no file is created or changed.
+        """
+        self._discover_store(read_only=True)
+        index = self.store.read_only_index()
+        order = [*index["archived"], *([index["active"]] if index["active"] is not None else [])]
+        found: list[dict[str, Any]] = []
+        for project_id in list(reversed(order))[: max(1, last)]:
+            status = "active" if project_id == index["active"] else "archived"
+            try:
+                snapshot = self.store.read_only_run(project_id)
+            except GvidantoError as error:
+                snapshot = {"files": {}, "source": None, "consistent": False,
+                            "error": {"code": error.code, "message": error.message}}
+            found.append({**snapshot, "project_id": project_id, "status": status})
+        return found
+
     def status(self) -> Result:
         """Where the run stands. Reads only: no file or directory is created.
 

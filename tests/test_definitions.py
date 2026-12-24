@@ -17,7 +17,7 @@ from gvidanto import cli, engine
 
 ROOT = Path(__file__).resolve().parent.parent
 
-SKILLS = ("doctor", "start", "status", "pause", "resume", "continue")
+SKILLS = ("doctor", "start", "status", "pause", "resume", "continue", "report")
 
 #: Skills that run only on the owner's explicit command: Claude never invokes them on its own (R-WAIT-7, D-082).
 EXPLICIT_ONLY = ("start", "pause", "resume")
@@ -117,7 +117,7 @@ class SkillDefinitionsTest(unittest.TestCase):
                 self.assertNotIn("user-invocable", fields)
 
     def test_read_only_skills_approve_only_their_own_subcommand(self) -> None:
-        for name in ("doctor", "status", "pause"):
+        for name in ("doctor", "status", "pause", "report"):
             fields, _ = definition(ROOT / "skills" / name / "SKILL.md")
             for launcher, rule in zip(LAUNCHERS, fields["allowed-tools"]):
                 with self.subTest(skill=name, launcher=launcher):

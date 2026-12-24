@@ -700,12 +700,12 @@ class RunCommandTest(unittest.TestCase):
         text = cli.build_parser().format_help()
         for name in ("start", "step", "submit", "status", "pause", "limit", "resume", "order", "doctor", "actions",
                      "version", "demo", "archive", "answer", "continue", "package", "acceptance", "install-fallback",
-                     "uninstall-fallback"):
+                     "uninstall-fallback", "report"):
             self.assertIn(name, text)
         self.assertEqual(sorted(cli._COMMANDS), sorted(
             ["acceptance", "actions", "answer", "archive", "continue", "demo", "doctor", "limit", "observe", "order",
-             "package", "pause", "resume", "start", "status", "step", "submit", "version", "install-fallback",
-             "uninstall-fallback"]
+             "package", "pause", "report", "resume", "start", "status", "step", "submit", "version",
+             "install-fallback", "uninstall-fallback"]
         ))
 
     def test_the_launcher_answers_in_utf8_from_another_directory(self) -> None:

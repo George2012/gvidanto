@@ -34,6 +34,15 @@ EVENTS_NAME = "events.jsonl"
 LOCK_NAME = "store.lock"
 LOCK_GUARD_NAME = "store.lock.break"
 
+#: The version of the fields the store adds to every journal entry: ``v``,
+#: ``seq`` (its line in the journal, from 1) and ``revision`` (the revision of
+#: the state stored with it). Entries written before them have none.
+EVENT_SCHEMA = 1
+#: The folders of a run that hold records: review reports and verification results.
+RECORD_FOLDERS = ("reviews", "verifications")
+#: Keys of a journal entry that only the store sets.
+EVENT_KEYS = ("v", "seq", "revision")
+
 #: A lock older than this was left behind by a writer that died.
 LOCK_STALE_SECONDS = 60
 
@@ -94,6 +103,39 @@ def _json_text(value: Any, what: str) -> str:
         return dump_json(value)
     except (TypeError, ValueError, RecursionError) as error:
         raise ValidationError(f"{what} cannot be stored as JSON", problems=[str(error)]) from None
+
+
+def _wait_state(state: dict[str, Any] | None) -> str | None:
+    wait = state.get("wait") if state is not None else None
+    return wait.get("state") if isinstance(wait, dict) else None
+
+
+def _out(state: dict[str, Any] | None) -> dict[str, Any] | None:
+    issued = state.get("issued") if state is not None else None
+    return issued if isinstance(issued, dict) else None
+
+
+def transitions(previous: dict[str, Any] | None, fresh: dict[str, Any]) -> list[dict[str, Any]]:
+    """The journal entries that one change of the state implies, derived from the state alone.
+
+    ``wait_changed`` when the wait state changes (``None`` while the run
+    works), ``action_issued`` when an agent action goes out and
+    ``action_resolved`` when it is no longer out. The identifier of an
+    action stays the same across attempts, so an action issued again is
+    one action (``action_reissued``, journalled by the engine).
+    """
+    found: list[dict[str, Any]] = []
+    before, after = _wait_state(previous), _wait_state(fresh)
+    if before != after:
+        found.append({"event": "wait_changed", "from": before, "to": after})
+    was, now = _out(previous), _out(fresh)
+    if was is not None and (now is None or now.get("id") != was.get("id")):
+        found.append({"event": "action_resolved", "id": was.get("id"), "action": was.get("action"),
+                      "phase": was.get("phase_id"), "count": was.get("count")})
+    if now is not None and (was is None or was.get("id") != now.get("id")):
+        found.append({"event": "action_issued", "id": now.get("id"), "action": now.get("action"),
+                      "phase": now.get("phase_id")})
+    return found
 
 
 def _is_revision(value: object) -> bool:
@@ -246,6 +288,43 @@ class LocalStore:
             raise ValidationError(f"{EVENTS_NAME} of {project_id!r} is damaged", problems=[str(error)]) from None
         return entries
 
+    def read_only_run(self, project_id: str) -> dict[str, Any]:
+        """Every record of one run, read without the lock: nothing is created or changed.
+
+        The state, the journal, the review reports and the verification
+        records, by their path below the run's directory. A writer may store
+        a change while they are read, so the state is read before and after
+        the rest: ``consistent`` says whether it stayed the same (up to three
+        tries). The generated views are left out: they are made from the state.
+        """
+        directory = self.project_dir(project_id)
+        consistent = False
+        files: dict[str, bytes] = {}
+        for _ in range(3):
+            before = _read_bytes(directory / STATE_NAME)
+            if before is None:
+                raise NoActiveRun(f"there is no stored run {project_id!r}")
+            files = {STATE_NAME: before}
+            journal = _read_bytes(directory / EVENTS_NAME)
+            if journal is not None:
+                files[EVENTS_NAME] = journal
+            for folder in RECORD_FOLDERS:
+                top = directory / folder
+                if not top.is_dir():
+                    continue
+                for place, _, names in os.walk(top):
+                    for name in names:
+                        if not name.endswith(".json"):
+                            continue
+                        path = Path(place) / name
+                        data = _read_bytes(path)
+                        if data is not None:
+                            files[path.relative_to(directory).as_posix()] = data
+            if _read_bytes(directory / STATE_NAME) == before:
+                consistent = True
+                break
+        return {"files": files, "source": {"store": "local"}, "consistent": consistent}
+
     # -- writing --------------------------------------------------------------
 
     def create(self, state: dict[str, Any], *, events: Iterable[dict[str, Any]] = ()) -> dict[str, Any]:
@@ -266,7 +345,7 @@ class LocalStore:
                 raise StoreConflict(f"another run is active: {index['active']!r}")
             if project_id in index["archived"] or os.path.lexists(directory):
                 raise StoreConflict(f"the project identifier {project_id!r} is already used")
-            self._commit(fresh, {}, now, records)
+            self._commit(fresh, {}, now, records, previous=None)
             index = {
                 "schema": INDEX_SCHEMA,
                 "target": fresh["repo"]["target"],
@@ -316,7 +395,7 @@ class LocalStore:
             fresh = copy.deepcopy(state)
             fresh["revision"] = expected_revision + 1
             fresh["updated_at"] = now
-            self._commit(fresh, stored["views"], now, records)
+            self._commit(fresh, stored["views"], now, records, previous=stored)
         for key in ("revision", "updated_at", "views"):
             state[key] = fresh[key]
         return state
@@ -339,7 +418,7 @@ class LocalStore:
         self._require(project_id)
         records = self._event_records([event])
         with self._locked() as now:
-            self._append(project_id, records, now)
+            self._append(project_id, records, now, self.load(project_id)["revision"])
 
     def write_review(
         self,
@@ -415,11 +494,21 @@ class LocalStore:
 
     # -- one change set -------------------------------------------------------
 
-    def _commit(self, fresh: dict[str, Any], known_views: dict[str, Any], now: str, records: list[dict[str, Any]]) -> None:
+    def _commit(
+        self,
+        fresh: dict[str, Any],
+        known_views: dict[str, Any],
+        now: str,
+        records: list[dict[str, Any]],
+        *,
+        previous: dict[str, Any] | None,
+    ) -> None:
         """Write the state, the views and the journal entries of one change.
 
         Everything that can fail on bad input happens before the first
         write. ``fresh["views"]`` receives the hashes of the new views.
+        ``previous`` is the stored state this change replaces: what changed
+        in its wait and in the action that is out is journalled with it.
         """
         fresh["views"] = {}  # the hashes are the store's to set, never the caller's
         validate_state(fresh)
@@ -443,7 +532,7 @@ class LocalStore:
         self._put(directory / STATE_NAME, state_text)
         for name in VIEW_NAMES:
             self._put(directory / name, texts[name])
-        self._append(fresh["project_id"], preserved + records, now)
+        self._append(fresh["project_id"], preserved + records + transitions(previous, fresh), now, fresh["revision"])
 
     def _keep_copy(self, directory: Path, name: str, data: bytes, now: str) -> str:
         stem, _, suffix = name.rpartition(".")
@@ -464,6 +553,9 @@ class LocalStore:
         for event in events:
             if not isinstance(event, dict) or not all(isinstance(key, str) for key in event):
                 raise ValidationError("an event is an object with text keys")
+            reserved = [key for key in EVENT_KEYS if key in event]
+            if reserved:
+                raise ValidationError("an event carries keys only the store sets", problems=reserved)
             record = _redacted(event)
             if "at" in record and not is_time(record["at"]):
                 raise ValidationError("an event carries a UTC time in 'at'", problems=[f"at: {record['at']!r}"])
@@ -471,15 +563,31 @@ class LocalStore:
             records.append(record)
         return records
 
-    def _append(self, project_id: str, records: list[dict[str, Any]], now: str) -> None:
+    def _current(self, path: Path) -> bytes:
+        """What a file of the store holds now, inside the lock; empty when it does not exist."""
+        return _read_bytes(path) or b""
+
+    def _append(self, project_id: str, records: list[dict[str, Any]], now: str, revision: int) -> None:
+        """Add ``records`` to the journal, each with its line number and the revision of the state.
+
+        A last line without its line break was cut off by a writer that
+        stopped: it is closed first, so that it cannot swallow the next
+        entry, and it keeps its number.
+        """
         if not records:
             return
-        lines = []
+        path = self.project_dir(project_id) / EVENTS_NAME
+        current = self._current(path)
+        torn = bool(current) and not current.endswith(b"\n")
+        seq = current.count(b"\n") + (1 if torn else 0)
+        lines = ["\n"] if torn else []
         for record in records:
             entry = dict(record)
             entry.setdefault("at", now)
+            seq += 1
+            entry.update(v=EVENT_SCHEMA, seq=seq, revision=revision)
             lines.append(json.dumps(entry, ensure_ascii=False, sort_keys=True, allow_nan=False) + "\n")
-        self._add(self.project_dir(project_id) / EVENTS_NAME, "".join(lines).encode("utf-8"))
+        self._add(path, "".join(lines).encode("utf-8"))
 
     # -- lock -----------------------------------------------------------------
 

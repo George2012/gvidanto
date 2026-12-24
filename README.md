@@ -198,9 +198,10 @@ is started, so it shows the module, not an agent.
 | `/gvidanto:pause` | Pause before the next external action; closes and deletes nothing |
 | `/gvidanto:resume` | Continue from the stored state, also in a new session or a fresh clone |
 | `/gvidanto:continue` | The continuation handler for wake-ups: continues only a run you already started and permitted |
+| `/gvidanto:report` | Read-only: what a run did - phases merged and checked, review rounds and findings, fix rounds, waits, owner interventions, recovery. `--last N` compares up to 10 runs; `--share` prints a summary of counts and codes that you may share |
 
 `start`, `pause` and `resume` run only when you type them; Claude never
-invokes them on its own. The other three may also be asked for in words, such
+invokes them on its own. The other four may also be asked for in words, such
 as "run the Gvidanto doctor".
 
 Options of `/gvidanto:start`: `--plan FILE`, `--target BRANCH`, `--plan-only`,

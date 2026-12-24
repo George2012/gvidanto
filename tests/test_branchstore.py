@@ -95,6 +95,36 @@ class Remote(unittest.TestCase):
         return real_git(self.remote, "rev-list", "--first-parent", REF).split()
 
 
+class ReadOnlyRunTest(Remote):
+    def test_every_record_comes_from_one_commit_and_nothing_changes(self) -> None:
+        """The report reads a run as one commit of the branch holds it (P5A)."""
+        store = self.store(self.one)
+        current = store.create(new_state(), events=[{"event": "started"}])
+        current["prep"] = "PLAN"
+        store.save(current, expected_revision=0, events=[{"event": "planned"}])
+        head = self.head()
+        # Git may fetch the commit, as status does: its object store and the remote-tracking reference of the
+        # service branch may change. No file outside .git, no branch and no tag changes.
+        def outside_git() -> dict:
+            return {name: data for name, data in snapshot(self.two).items() if not name.startswith(".git/")}
+
+        refs = real_git(self.two, "for-each-ref", "--format=%(refname) %(objectname)", "refs/heads", "refs/tags")
+        before = outside_git()
+        found = self.store(self.two).read_only_run(PROJECT)
+        self.assertEqual(found["source"], {"store": "branch", "branch": BRANCH, "commit": head})
+        self.assertTrue(found["consistent"])
+        self.assertEqual(sorted(found["files"]), ["events.jsonl", "state.json"])
+        self.assertEqual(found["files"]["state.json"], self.blob(f"projects/{PROJECT}/state.json", head))
+        self.assertEqual([json.loads(line)["seq"] for line in found["files"]["events.jsonl"].splitlines()], [1, 2])
+        self.assertEqual(outside_git(), before)
+        self.assertEqual(
+            real_git(self.two, "for-each-ref", "--format=%(refname) %(objectname)", "refs/heads", "refs/tags"), refs
+        )
+        self.assertEqual(self.head(), head)
+        with self.assertRaises(NoActiveRun):
+            self.store(self.two).read_only_run("another-run")
+
+
 class ChangeSetTest(Remote):
     def test_a_new_run_is_one_commit_without_a_parent(self) -> None:
         self.assertIsNone(self.head())

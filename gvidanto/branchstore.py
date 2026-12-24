@@ -41,7 +41,7 @@ from gvidanto.errors import (
 )
 from gvidanto.gitio import Git
 from gvidanto.state import is_project_id, upgrade, validate_state
-from gvidanto.store import INDEX_NAME, STATE_NAME, LocalStore, _read_bytes, _remove
+from gvidanto.store import EVENTS_NAME, INDEX_NAME, RECORD_FOLDERS, STATE_NAME, LocalStore, _read_bytes, _remove
 from gvidanto.textutil import dump_json, replace_file, write_text_atomic
 from gvidanto.workspace import REMOTE_TIMEOUT, GitWrite, is_commit_sha, no_hook_env, store_branch
 
@@ -139,6 +139,11 @@ class BranchStore(LocalStore):
         name = self._name(path)
         before = staged[name] if name in staged else (_read_bytes(Path(path)) or b"")
         staged[name] = before + data
+
+    def _current(self, path: Path) -> bytes:
+        staged = self._open()
+        name = self._name(path)
+        return staged[name] if name in staged else (_read_bytes(Path(path)) or b"")
 
     # -- one change set is one commit ----------------------------------------
 
@@ -452,6 +457,35 @@ class BranchStore(LocalStore):
     def read_only_index(self) -> dict[str, Any]:
         """The list of runs as the branch holds it now. No file of the store is created or changed."""
         return self._parse_index(self._blob_at_head(INDEX_NAME))
+
+    def read_only_run(self, project_id: str) -> dict[str, Any]:
+        """Every record of one run as one commit of the branch holds it: one consistent snapshot.
+
+        The head is read once and every file comes from that commit. No file
+        of the store and no reference is created or changed.
+        """
+        if not is_project_id(project_id):
+            raise ValidationError(f"not a project identifier: {project_id!r}")
+        head = self._remote_head()
+        prefix = f"{PROJECTS}/{project_id}/"
+        if head is None:
+            raise NoActiveRun(f"there is no stored run {project_id!r}")
+        listing = self._git.read_bytes(["ls-tree", "-r", "-z", "--name-only", head, "--", prefix])
+        files: dict[str, bytes] = {}
+        for raw in listing.split(b"\0"):
+            name = raw.decode("utf-8", "replace")
+            if not name.startswith(prefix):
+                continue
+            relative = name[len(prefix):]
+            wanted = relative in (STATE_NAME, EVENTS_NAME) or (
+                relative.split("/", 1)[0] in RECORD_FOLDERS and relative.endswith(".json")
+            )
+            if wanted and _safe_name(name):
+                files[relative] = self._git.read_bytes(["cat-file", "blob", f"{head}:{name}"])
+        if STATE_NAME not in files:
+            raise NoActiveRun(f"there is no stored run {project_id!r}")
+        return {"files": files, "source": {"store": "branch", "branch": self.branch, "commit": head},
+                "consistent": True}
 
     def read_only_load(self, project_id: str) -> dict[str, Any]:
         """The state as the branch holds it now. No file of the store is created or changed."""

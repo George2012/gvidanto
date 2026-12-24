@@ -17,6 +17,7 @@ import shlex
 from typing import Any
 
 from gvidanto.clock import is_time, parse_time
+from gvidanto.report import summary_line
 from gvidanto.state import PERMISSION_KINDS, VIEW_NAMES
 from gvidanto.textutil import squeeze
 
@@ -539,6 +540,7 @@ def status_text(state: dict[str, Any], now: str | None = None) -> str:
     lines.append(f"Next: {step.rstrip('.')}. Acts next: {actor}.")
     if _finished(state):
         lines.append("The run is finished. Nothing is running in the background.")
+        lines.append(summary_line(state))
         lines.append(FINISHED_WAKEUPS)
     elif wait is not None and is_time(wait["wake"]):
         lines.append(f"Next check: {_when(wait['wake'])}.")
