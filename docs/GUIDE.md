@@ -541,12 +541,16 @@ middle, and on the most recent archived run.
 What it counts:
 
 - A phase counts as merged only when the module merged it and the checks
-  after the merge passed on the merge commit. A merge somebody made outside
+  after the merge passed on the target branch fetched after the merge,
+  which holds the merge commit. A merge somebody made outside
   the run is counted apart; a result that is not recorded stays unknown.
 - A review that requested changes on a commit whose checks had passed is
   counted: that is the review doing its work.
-- Your interventions after the intake (answers to a stop, pauses, resumes)
-  are counted apart from the approvals the intake and an order expect.
+- A finding the reviews raised on more than one commit is counted as a
+  finding that came back after a fix.
+- Your interventions after the intake (answers to a stop, and pauses: a
+  pause and its resume count once) are counted apart from the approvals the
+  intake and an order expect.
 - Time is elapsed time between records, divided by the wait state the run
   was in. A time with no wait is not agent working time: nobody may have run
   the plugin then. The longest time without a record is shown; the report

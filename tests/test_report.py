@@ -167,7 +167,7 @@ class ReadOnlyTest(Scenarios):
         with unittest.mock.patch("socket.socket", side_effect=AssertionError("a network call")):
             code, out = self.cli("--repo", str(self.demo_project), "--at", NOW)
         self.assertEqual(code, cli.EXIT_OK)
-        self.assertIn("Read only: nothing was changed or sent.", out)
+        self.assertIn("Read only: no record was changed and nothing was sent.", out)
 
 
 class RecordsCase(Scenarios):
@@ -408,6 +408,130 @@ class ReviewFindingsTest(RecordsCase):
         state["prep"] = "DONE"
         self.assertIn("/gvidanto:report", report.summary_line(state))
 
+
+
+class ReviewRoundTwoTest(RecordsCase):
+    """The second review of the report: counts that follow the records, and records of a type nobody checks."""
+
+    def state_of(self, snapshot: dict) -> dict:
+        return json.loads(snapshot["files"]["state.json"])
+
+    def with_state(self, snapshot: dict, state: dict) -> dict:
+        snapshot["files"]["state.json"] = json.dumps(state).encode()
+        return snapshot
+
+    def test_a_finding_that_comes_back_after_another_failure_is_counted(self) -> None:
+        from gvidanto import loop as loop_module
+
+        snapshot = self.snapshot()
+        state = self.state_of(snapshot)
+        record = state["execution"]["phases"]["P1"]
+        record["loop"]["failures"] = []
+        record["loop"]["streaks"] = {}
+        finding_a = {"fingerprint": "fa", "label": "A"}
+        finding_b = {"fingerprint": "fb", "label": "B"}
+        for n, errors in ((1, [finding_a]), (2, [finding_a]), (3, [finding_b])):
+            loop_module.record_failure(record["loop"], source="review", sha=f"{n}" * 40, errors=errors,
+                                       fix=n > 1, same_error=3, now=NOW, round=n)
+        self.assertEqual(set(record["loop"]["streaks"]), {"fb"})  # the streaks alone forget A
+        phase = self.run_of(self.with_state(snapshot, state))["phases"][0]
+        self.assertEqual(phase["repeat_findings"], 1)
+
+    def test_a_failed_check_is_not_a_repeated_finding(self) -> None:
+        from gvidanto import loop as loop_module
+
+        snapshot = self.snapshot()
+        state = self.state_of(snapshot)
+        record = state["execution"]["phases"]["P1"]
+        record["loop"]["failures"] = []
+        for n in (1, 2):
+            loop_module.record_failure(record["loop"], source="verify", sha=f"{n}" * 40,
+                                       errors=[{"fingerprint": "check", "label": "tests"}], fix=n > 1,
+                                       same_error=3, now=NOW)
+        self.assertEqual(self.run_of(self.with_state(snapshot, state))["phases"][0]["repeat_findings"], 0)
+
+    def test_a_blocked_review_did_not_request_changes(self) -> None:
+        snapshot = self.snapshot()
+        state = self.state_of(snapshot)
+        reviews = state["execution"]["phases"]["P2"]["reviews"]
+        reviews.append({**reviews[-1], "round": len(reviews) + 1, "verdict": "BLOCKED"})
+        run = self.run_of(self.with_state(snapshot, state))
+        self.assertEqual(run["review"]["caught_after_checks"], 1)
+        self.assertEqual(run["phases"][1]["reviews"][-1]["verdict"], "BLOCKED")
+
+    def test_the_same_finding_id_in_two_fix_rounds_is_two_fixes(self) -> None:
+        snapshot = self.snapshot()
+        state = self.state_of(snapshot)
+        commits = state["execution"]["phases"]["P1"]["commits"]
+        fix = next(commit for commit in commits if commit["kind"] == "fix")
+        before = self.run_of(copy.deepcopy(self.with_state(snapshot, state)))["phases"][0]["fixes"]
+        commits.append({**fix, "sha": "9" * 40, "fixes": [{**item} for item in fix["fixes"]]})
+        after = self.run_of(self.with_state(snapshot, state))["phases"][0]["fixes"]
+        self.assertEqual(after, before + len(fix["fixes"]))
+
+    def test_records_of_an_unexpected_type_never_break_the_report_or_the_status(self) -> None:
+        from gvidanto import render
+
+        snapshot = self.snapshot()
+        state = self.state_of(snapshot)
+        record = state["execution"]["phases"]["P1"]
+        record["commits"][0]["fixes"] = 5
+        record["verifications"][0]["sha"] = ["not", "a", "sha"]
+        record["reviews"][0]["findings"] = 7
+        record["reviews"][0]["head_sha"] = {"a": 1}
+        record["loop"]["failures"] = [{"source": "review", "sha": ["x"], "errors": 3},
+                                      {"source": "review", "sha": "a" * 40, "errors": [{"fingerprint": ["y"]}]}]
+        self.with_state(snapshot, state)
+        snapshot["files"]["events.jsonl"] += b'{"event": "action_issued", "id": ["x"]}\n'
+        found = report.build([snapshot], now=NOW, version="0.1.0")
+        self.assertTrue(found["runs"][0]["readable"])
+        report.render(found)
+        report.share(found)
+        self.assertIn("/gvidanto:report", report.summary_line(state))
+        self.assertIn("/gvidanto:report", render.status_text(state, NOW))
+
+    def test_a_failure_while_reading_the_records_is_unknown_not_a_crash(self) -> None:
+        snapshot = self.snapshot()
+        state = self.state_of(snapshot)
+        with unittest.mock.patch.object(report, "_phase", side_effect=TypeError("unexpected")):
+            run = self.run_of(snapshot)
+            self.assertIsNone(report.summary_line(state))
+        self.assertEqual((run["readable"], run["outcome"], run["reason"]), (False, "unknown", "malformed_records"))
+        report.share(report.build([snapshot], now=NOW, version="0.1.0"))
+
+    def test_an_empty_line_keeps_its_number(self) -> None:
+        lines = [json.dumps({"event": "verified", "seq": n, "at": NOW}) for n in (1, 2)]
+        lines += ["", json.dumps({"event": "verified", "seq": 4, "at": NOW})]
+        _, coverage = report.journal(("\n".join(lines) + "\n").encode())
+        self.assertEqual((coverage["gaps"], coverage["duplicates"]), (0, 0))
+
+    def test_two_unnumbered_entries_alike_are_both_kept(self) -> None:
+        line = json.dumps({"event": "pause_requested", "at": NOW})
+        entries, coverage = report.journal(f"{line}\n{line}\n".encode())
+        self.assertEqual((len(entries), coverage["duplicates"]), (2, 0))
+
+    def test_a_pause_and_its_resume_are_one_intervention(self) -> None:
+        snapshot = self.snapshot()
+        before = self.run_of(copy.deepcopy(snapshot))["autonomy"]["unplanned_interventions"]
+        snapshot["files"]["events.jsonl"] += (
+            json.dumps({"event": "pause_requested", "at": NOW}) + "\n"
+            + json.dumps({"event": "resumed", "at": NOW}) + "\n").encode()
+        self.assertEqual(self.run_of(snapshot)["autonomy"]["unplanned_interventions"], before + 1)
+
+    def test_a_run_closed_while_the_records_are_read_is_not_consistent(self) -> None:
+        real = LocalStore.read_only_index
+        calls = []
+
+        def moving(store: LocalStore) -> dict:
+            index = real(store)
+            calls.append(1)
+            return index if len(calls) == 1 else {**index, "active": None, "archived": [*index["archived"], "x"]}
+
+        self.assertTrue(all(item["consistent"] for item in self.records(self.demo_project)))
+        with unittest.mock.patch.object(LocalStore, "read_only_index", moving):
+            found = self.records(self.demo_project)
+        self.assertTrue(found)
+        self.assertFalse(any(item["consistent"] for item in found))
 
 class SnapshotTest(unittest.TestCase):
     """A local snapshot is consistent only when no writer was at work while it was read."""

@@ -1469,6 +1469,10 @@ class Engine:
                     snapshot = {"files": {}, "source": None, "consistent": False,
                                 "error": {"code": error.code, "message": error.message}}
                 found.append({**snapshot, "project_id": project_id, "status": status})
+            # A run closed while it was read would carry the wrong label: the snapshot is then not consistent.
+            if self.store.read_only_index() != index:
+                for item in found:
+                    item["consistent"] = False
         return found
 
     def status(self) -> Result:

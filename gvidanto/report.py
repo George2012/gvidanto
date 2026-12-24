@@ -4,8 +4,10 @@ Reads only. The numbers come from the records the store keeps: the state
 (``state.json``), the journal (``events.jsonl``) and the stored review and
 verification records. They are read as one snapshot: a local store reads
 the state before and after the rest, and a service-branch store reads every
-file from one commit. Making a report takes no lease, changes no state,
-right or commit, and sends nothing anywhere. No model is asked.
+file from one commit. Making a report takes no lease and changes no state,
+right or commit. A service branch is read through Git, as ``status`` reads
+it: Git may fetch from the origin and update ``FETCH_HEAD`` and the
+remote-tracking branch. Nothing else is sent. No model is asked.
 
 What is not recorded is reported as unknown, never guessed: a journal from
 before the store numbered its entries (``seq``) cannot show gaps, and one
@@ -105,6 +107,7 @@ EVENT_NAMES = frozenset({
 })
 #: The results of the agreed checks (``gvidanto.verify``): ``ABSENT`` when no check was agreed.
 CHECK_STATUSES = ("PASS", "FAIL", "ABSENT")
+VERDICTS = ("PASS", "CHANGES_REQUESTED", "BLOCKED")
 
 _SHA = re.compile(r"^[0-9a-f]{40}(?:[0-9a-f]{24})?\Z")
 _PROJECT = re.compile(r"^[a-z0-9][a-z0-9-]{0,47}\Z")
@@ -128,12 +131,24 @@ def _short(sha: Any) -> str | None:
     return sha[:12] if isinstance(sha, str) and _SHA.match(sha) else None
 
 
+def _key(value: Any) -> str | int | None:
+    """``value`` when it can stand for something in a set (a string or a whole number); else ``None``."""
+    return value if isinstance(value, str) or _int(value) is not None else None
+
+
+def _dicts(value: Any) -> list[dict[str, Any]]:
+    """The mappings in a list; a value of any other type holds none."""
+    return [item for item in value if isinstance(item, dict)] if isinstance(value, list) else []
+
+
 def journal(data: bytes | None) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """The entries of a journal and what is known about its completeness.
 
     Damaged lines are counted and skipped, never repaired. A last line
-    without its line break was cut off. An entry repeated byte for byte, or
-    a number (``seq``) seen twice, is counted once.
+    without its line break was cut off. An entry whose number (``seq``) was
+    seen before is a duplicate and counted once; entries without numbers are
+    all kept, as two alike may both have happened. An empty line keeps its
+    number, as a damaged one does.
     """
     coverage: dict[str, Any] = {
         "present": data is not None,
@@ -153,12 +168,13 @@ def journal(data: bytes | None) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     text = data.decode("utf-8", "replace")
     lines = text.split("\n")
     torn = not text.endswith("\n")
-    seen_lines: set[str] = set()
     seen_seq: set[int] = set()
     numbers: list[int] = []
     repeated: list[int] = []
+    blank: list[int] = []
     for number, line in enumerate(lines, start=1):
         if not line.strip():
+            blank.append(number)
             continue
         try:
             entry = json.loads(line)
@@ -171,11 +187,11 @@ def journal(data: bytes | None) -> tuple[list[dict[str, Any]], dict[str, Any]]:
                 coverage["invalid_lines"].append(number)
             continue
         seq = _int(entry.get("seq"))
-        if line in seen_lines or (seq is not None and seq in seen_seq):
+        # Only a number shows that an entry is repeated: two unnumbered entries alike may both have happened.
+        if seq is not None and seq in seen_seq:
             coverage["duplicates"] += 1
             repeated.append(number)
             continue
-        seen_lines.add(line)
         if seq is not None:
             seen_seq.add(seq)
             numbers.append(seq)
@@ -185,8 +201,9 @@ def journal(data: bytes | None) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     coverage["from_start"] = bool(numbers) and min(numbers) == 1
     if numbers:
         # Lines that are damaged keep their number: they are not missing, only unreadable.
-        # A line repeated in the file holds its own number too: the next entry counts it.
-        known = set(numbers) | set(coverage["invalid_lines"]) | set(repeated)
+        # A line repeated in the file holds its own number too: the next entry counts it. So does an empty
+        # line, as the store numbers entries by the lines before them.
+        known = set(numbers) | set(coverage["invalid_lines"]) | set(repeated) | set(blank)
         coverage["gaps"] = sum(1 for n in range(min(numbers), max(numbers) + 1) if n not in known)
     previous = None
     for entry in entries:
@@ -247,29 +264,39 @@ def _phase(phase_id: str, record: dict[str, Any] | None, entries: list[dict[str,
             "caught_after_checks": 0, "fix_rounds": 0, "fixes": 0, "repeat_findings": 0, "disputes": 0,
             "owner_answers": 0, "verified_merge": False, "checkpoint": checkpoint,
         }
-    verifications = [item for item in record.get("verifications") or [] if isinstance(item, dict)]
-    passed = {item.get("sha") for item in verifications if item.get("status") == "PASS"}
+    verifications = _dicts(record.get("verifications"))
+    passed = {_key(item.get("sha")) for item in verifications if item.get("status") == "PASS"} - {None}
     reviews = []
-    caught: set[str] = set()
-    for item in record.get("reviews") or []:
-        if not isinstance(item, dict):
-            continue
-        verdict = item.get("verdict") if item.get("verdict") in ("PASS", "CHANGES_REQUESTED") else "OTHER"
-        blocking = sum(1 for finding in item.get("findings") or [] if isinstance(finding, dict)
-                       and finding.get("blocking"))
+    caught: set[str | int] = set()
+    for item in _dicts(record.get("reviews")):
+        verdict = item.get("verdict") if item.get("verdict") in VERDICTS else "OTHER"
+        blocking = sum(1 for finding in _dicts(item.get("findings")) if finding.get("blocking"))
         reviews.append({"round": _int(item.get("round")), "head": _short(item.get("head_sha")), "verdict": verdict,
                         "blocking_findings": blocking})
-        if verdict != "PASS" and item.get("head_sha") in passed:
-            caught.add(str(item.get("head_sha")))
+        # A review that stopped the run (BLOCKED) asked for no fix: only requested changes are counted.
+        head = _key(item.get("head_sha"))
+        if verdict == "CHANGES_REQUESTED" and head is not None and head in passed:
+            caught.add(head)
+    # A finding's id (R1, R2...) is unique only within one review, so a fix is the commit and the id together.
     fixes = {
-        fix.get("id")
-        for commit in record.get("commits") or []
-        if isinstance(commit, dict) and commit.get("kind") == "fix"
-        for fix in commit.get("fixes") or []
-        if isinstance(fix, dict)
+        (_key(commit.get("sha")), _key(fix.get("id")))
+        for commit in _dicts(record.get("commits"))
+        if commit.get("kind") == "fix"
+        for fix in _dicts(commit.get("fixes"))
+        if _key(fix.get("id")) is not None
     }
     loop = record.get("loop") if isinstance(record.get("loop"), dict) else {}
-    streaks = loop.get("streaks") if isinstance(loop.get("streaks"), dict) else {}
+    # A finding repeats when the reviews found it on more than one commit, across the whole history of the
+    # phase; the streaks the loop keeps start again with each failure, so they cannot show it.
+    found_on: dict[str | int, set[str | int]] = {}
+    for failure in _dicts(loop.get("failures")):
+        sha = _key(failure.get("sha"))
+        if failure.get("source") != "review" or sha is None:
+            continue
+        for error in _dicts(failure.get("errors")):
+            fingerprint = _key(error.get("fingerprint"))
+            if fingerprint is not None:
+                found_on.setdefault(fingerprint, set()).add(sha)
     merge = record.get("merge") if isinstance(record.get("merge"), dict) else None
     post = record.get("post_merge") if isinstance(record.get("post_merge"), dict) else None
     merge_view = None
@@ -300,9 +327,8 @@ def _phase(phase_id: str, record: dict[str, Any] | None, entries: list[dict[str,
         "first_review_pass": (reviews[0]["verdict"] == "PASS") if reviews else None,
         "caught_after_checks": len(caught),
         "fix_rounds": _int(record.get("fix_rounds")) or 0,
-        "fixes": len({fix for fix in fixes if isinstance(fix, str)}),
-        "repeat_findings": sum(1 for item in streaks.values() if isinstance(item, dict)
-                               and (_int(item.get("count")) or 0) >= 2),
+        "fixes": len(fixes),
+        "repeat_findings": sum(1 for shas in found_on.values() if len(shas) > 1),
         "disputes": _int(disputes.get("count")) or 0,
         "owner_answers": len(_events_of(mine, "owner_answered")),
         "verified_merge": verified,
@@ -396,7 +422,7 @@ def _recovery(state: dict[str, Any], entries: list[dict[str, Any]]) -> dict[str,
         pr = _int(entry.get("pr"))
         if pr is not None and isinstance(entry.get("merge_sha"), str):
             merged.setdefault(pr, set()).add(entry["merge_sha"])
-    issued = {entry.get("id") for entry in _events_of(entries, "action_issued", "action_reissued")}
+    issued = {_key(entry.get("id")) for entry in _events_of(entries, "action_issued", "action_reissued")}
     return {
         "actions_issued": len({item for item in issued if isinstance(item, str)}),
         "reissued": len(_events_of(entries, "action_reissued")),
@@ -460,6 +486,14 @@ def analyse(snapshot: dict[str, Any], *, now: str) -> dict[str, Any]:
         reason = snapshot.get("error", {}).get("code") if isinstance(snapshot.get("error"), dict) else None
         return {**base, "readable": False, "class": None, "outcome": "unknown",
                 "reason": reason or type(error).__name__}
+    try:
+        return _analyse(base, state, files, now=now)
+    except (TypeError, ValueError, KeyError, AttributeError):
+        # A record of a type no check expected (a service branch can be written by others): unknown, not a crash.
+        return {**base, "readable": False, "class": None, "outcome": "unknown", "reason": "malformed_records"}
+
+
+def _analyse(base: dict[str, Any], state: dict[str, Any], files: dict[str, bytes], *, now: str) -> dict[str, Any]:
     entries, coverage = journal(files.get("events.jsonl"))
     plan = state["plan"] if isinstance(state["plan"], dict) else {}
     order = [item.get("id") for item in plan.get("phases") or [] if isinstance(item, dict)]
@@ -473,7 +507,8 @@ def analyse(snapshot: dict[str, Any], *, now: str) -> dict[str, Any]:
     completed = [phase for phase in phases if phase["stage"] == "DONE"]
     reviewed = [phase for phase in phases if phase["reviews"]]
     owner_answers = len(_events_of(entries, "owner_answered"))
-    interventions = owner_answers + len(_events_of(entries, "pause_requested")) + len(_events_of(entries, "resumed"))
+    # A resume is written only after a pause: the two are one intervention.
+    interventions = owner_answers + len(_events_of(entries, "pause_requested"))
     report = {
         **base,
         "readable": True,
@@ -662,8 +697,11 @@ def render_run(run: dict[str, Any]) -> list[str]:
 def render(report: dict[str, Any]) -> str:
     """The report as Markdown, for the owner."""
     runs = report["runs"]
+    fetched = any(isinstance(run.get("source"), dict) and run["source"].get("store") == "branch" for run in runs)
     lines = ["# Gvidanto run report", "", f"Generated {report['generated_at']} by Gvidanto {report['gvidanto']}. "
-             "Read only: nothing was changed or sent."]
+             "Read only: no record was changed" + (
+                 "; the service branch was read with a Git fetch, as status reads it, and nothing else was sent."
+                 if fetched else " and nothing was sent.")]
     if not runs:
         return "\n".join(lines + ["", "There is no Gvidanto run in this project yet."]) + "\n"
     if len(runs) > 1:
@@ -697,6 +735,13 @@ def summary_line(state: dict[str, Any]) -> str | None:
 
     ``None`` for a plan that waits for its order: nothing was meant to be carried out yet.
     """
+    try:
+        return _summary_line(state)
+    except (TypeError, ValueError, KeyError, AttributeError):
+        return None  # the status of a run never fails because of its summary
+
+
+def _summary_line(state: dict[str, Any]) -> str | None:
     if _class(state) == "plan_only":
         return None
     records = state["execution"]["phases"]

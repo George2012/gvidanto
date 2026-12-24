@@ -451,8 +451,9 @@ class BranchStore(LocalStore):
     def _blob_at_head(self, name: str) -> bytes | None:
         """A file as the head of the remote branch holds it, or ``None``.
 
-        Git may fetch the commit into its object store; no file of the store
-        and no reference is created or changed.
+        Git may fetch the commit into its object store, which updates
+        ``FETCH_HEAD`` and the remote-tracking branch; no file of the store
+        and no branch or tag is created or changed.
         """
         head = self._remote_head()
         place = f"{head}:{name}"
