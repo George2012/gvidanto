@@ -127,10 +127,10 @@ listed separately in the [verification report](VERIFICATION.md).
 
 | ID | State | Evidence |
 | --- | --- | --- |
-| P6-AC1 | Done | `docs/VERIFICATION.md`, section 5: the sandbox checked as private with no workflow, deployment, environment, webhook or pull request before any write; a synthetic baseline; the plan's two phases with their expected outputs written down before the run |
+| P6-AC1 | Done | `docs/VERIFICATION.md`, section 5: the sandbox, created for this pilot alone and disposable, checked as private with no workflow, deployment, environment, webhook or pull request before any write; a synthetic baseline; the plan's two phases with their expected outputs written down before the run |
 | P6-AC2 | Done | Section 5, run 1: only the owner started the run and answered; the installed plugin drove it; both phases merged by the module through REST with the reviewed `sha` (squash); phase 2 started from the merge commit of phase 1 |
 | P6-AC3 | Done | Section 5: a clean clone of the sandbox; the command gives the plan's exact output, error lines and exit codes |
-| P6-AC4 | Done (one case live, three as labelled regressions) | Section 5: the refused right live (the gate refused, nothing merged), followed by a merge outside the run that the module recorded and checked without sending anything; a head changed after the review, failing checks and a lost answer after a successful write are covered by the controlled regressions named there, because none can be caused live without forcing the run's branch or breaking a request on purpose. The pilot's one defect (the outcome line did not name a merge outside the run) is fixed with a regression test (`tests/test_render.py`) |
+| P6-AC4 | Done (one case live, three as labelled regressions) | Section 5: the refused right live (the gate refused, nothing merged), followed by a merge outside the run that the module recorded and checked without sending anything; a head changed after the review, failing checks and a lost answer after a successful write were not exercised live in this pilot and are covered by the controlled regressions named there. The pilot's one defect (the outcome line did not name a merge outside the run) is fixed with a regression test (`tests/test_render.py`) |
 | P6-AC5 | Done | Section 5: two merges by the module, `67ed10e` (head `7fab744`, base `d1c9e8c`) and `ffeb5cd` (head `671ace3`, base `67ed10e`); every write journalled once and confirmed once, none repeated; the run report agrees. The third merge, `a745e76`, is the owner's and is labelled assisted |
 
 ## Known gaps
@@ -142,13 +142,16 @@ listed separately in the [verification report](VERIFICATION.md).
 - A run against GitHub pushes its phase branch with Git from the user's
   checkout (D-044) and opens its pull request through the REST
   implementation. The end-to-end path of a whole run was
-  exercised with the simulator behind the same interface; the live writes of
-  this development are listed in `docs/CAPABILITIES.md`.
-- The merge through GitHub (`PUT …/pulls/{n}/merge`) is tested against
-  recorded answers and the simulator only; no live merge was made in this
-  development (`docs/CAPABILITIES.md`). The simulator's merge is a real Git
-  merge, squash or rebase, but it does not apply GitHub's own rules (merge
-  queues, required linear history, signed merge commits).
+  exercised with the simulator behind the same interface, and live in a
+  private sandbox repository in P6 (`docs/VERIFICATION.md`, section 5); the
+  live writes of this development are listed in `docs/CAPABILITIES.md`.
+- The merge through GitHub (`PUT …/pulls/{n}/merge`) ran live in P6: the
+  module squashed two pull requests of a private sandbox repository on the
+  free plan, which has no branch rules (`docs/VERIFICATION.md`, section 5).
+  GitHub's own rules (merge queues, required linear history, signed merge
+  commits) were not met live; against them the merge is tested with
+  recorded answers and the simulator only, whose merge is a real Git merge,
+  squash or rebase but does not apply those rules.
 - The check after a merge runs the agreed checks of the phase on the target
   as fetched; it does not wait for remote CI of the merge commit. The items
   a plan names for after the merge are not run by the module: when no agreed

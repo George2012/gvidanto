@@ -785,8 +785,20 @@ class PreparationStatusTest(Base):
         }
         self.assertIn(
             "Outcome: 0 of 2 phases merged by the module and checked after the merge; 1 merged outside the run and "
-            "checked after the merge; 1 merged outside the run and not checked after the merge, after 0 review "
-            "round(s). Details: /gvidanto:report",
+            "checked after the merge; 1 merged outside the run without a passing check after the merge, after 0 "
+            "review round(s). Details: /gvidanto:report",
+            self.lines(value),
+        )
+        # A merge of the module beside one outside the run: both are counted, each in its own words.
+        own = {"head": SHA_TWO, "base": SHA_BASE, "method": "squash", "merge_sha": SHA_ONE, "merged_at": T0,
+               "external": False}
+        value["execution"]["phases"] = {
+            "P1": record("DONE", merge=own, post_merge=dict(checked)),
+            "P2": record("DONE", merge=dict(outside), post_merge=dict(checked)),
+        }
+        self.assertIn(
+            "Outcome: 1 of 2 phases merged by the module and checked after the merge; 1 merged outside the run and "
+            "checked after the merge, after 0 review round(s). Details: /gvidanto:report",
             self.lines(value),
         )
 

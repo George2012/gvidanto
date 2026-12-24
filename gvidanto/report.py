@@ -821,7 +821,7 @@ def _summary_line(state: dict[str, Any]) -> str | None:
     if checked:
         parts.append(f"{checked} merged outside the run and checked after the merge")
     if len(outside) - checked:
-        parts.append(f"{len(outside) - checked} merged outside the run and not checked after the merge")
+        parts.append(f"{len(outside) - checked} merged outside the run without a passing check after the merge")
     return f"Outcome: {'; '.join(parts)}, after {rounds} review round(s). Details: {REPORT_COMMAND}"
 
 
