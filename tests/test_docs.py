@@ -224,9 +224,6 @@ class PublicDocumentsTest(unittest.TestCase):
                 self.assertEqual(re.findall(r"[\w.+-]+@[\w-]+\.[\w.]+", text), [])
 
 
-if __name__ == "__main__":
-    unittest.main()
-
 
 class CapabilityStatusTest(unittest.TestCase):
     """Review round 5 of P4, F2: a row backed by an offline simulation does not read as a live result."""
@@ -285,3 +282,6 @@ class RetiredWordingTest(unittest.TestCase):
         self.assertNotIn("limit extended", doc)
         self.assertEqual((ROOT / "gvidanto/state.py").read_text(encoding="utf-8").count("owner_extends"), 1)
 
+
+if __name__ == "__main__":
+    unittest.main()
