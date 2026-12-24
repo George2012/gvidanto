@@ -758,6 +758,25 @@ class RebasedReviewTest(RecordsCase):
             self.assertEqual(run["autonomy"]["owner_answers"], 1)
             self.assertLess(run["autonomy"]["completed_without_rescue"], run["autonomy"]["completed"])
 
+    def test_the_shareable_summary_does_not_claim_that_nothing_was_sent(self) -> None:
+        """Round 2, F1: Git may still ask the origin for its branches; only the summary is never sent."""
+        code, out = self.cli("--repo", str(self.demo_project), "--share", "--at", NOW)
+        self.assertEqual(code, cli.EXIT_OK)
+        self.assertIn("printed here and sent nowhere", out)
+        self.assertNotIn("nothing was sent", out)
+
+    def test_an_answer_counts_for_the_phase_the_state_names(self) -> None:
+        """Round 2, note 2: a journal line that names another phase for the same answer does not count it
+        for two phases."""
+        snapshot = self.with_answer(self.snapshot())
+        lines = self.lines(snapshot)
+        last = json.loads(lines[-1])
+        entry = json.dumps({"event": "owner_answered", "n": 1, "phase": "P2", "at": last["at"], "v": 1,
+                            "seq": last["seq"] + 1, "revision": last["revision"]}).encode()
+        snapshot["files"]["events.jsonl"] = b"\n".join(lines + [entry]) + b"\n"
+        phases = {phase["id"]: phase["owner_answers"] for phase in self.run_of(snapshot)["phases"]}
+        self.assertEqual(phases, {"P1": 1, "P2": 0})
+
     def test_a_wait_is_not_measured_across_a_lost_change(self) -> None:
         """Note 3: when the change that ended a wait is lost, the time up to the next change, which names
         another wait as its start, is unclassified, not given to the earlier wait."""

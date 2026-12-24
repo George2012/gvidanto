@@ -243,7 +243,7 @@ def build_parser() -> argparse.ArgumentParser:
                      help="compare the newest N runs of this project, up to 10 (default: 1)")
     cmd.add_argument("--share", action="store_true",
                      help="print only the summary that can be shared: counts, fixed codes, version, duration "
-                     "buckets; nothing is sent")
+                     "buckets; the summary is printed, never sent")
     cmd.add_argument("--at", metavar="TIME",
                      help="the time to measure open runs to, as a UTC time such as 2030-01-31T18:00:00Z "
                      "(default: now); the same records and time give the same report")
@@ -577,7 +577,7 @@ def _cmd_report(args: argparse.Namespace) -> int:
         if args.json:
             _write(_dump(summary))
         else:
-            _write("Shareable summary (nothing was sent; share it only if you choose to):\n" + _dump(summary))
+            _write("Shareable summary (printed here and sent nowhere; share it only if you choose to):\n" + _dump(summary))
         return EXIT_OK
     _write(_dump({"ok": True, "report": found, "text": report.render(found)}) if args.json else report.render(found))
     return EXIT_OK

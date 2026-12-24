@@ -262,14 +262,16 @@ def _events_of(entries: Iterable[dict[str, Any]], *names: str) -> list[dict[str,
 def _owner_answers(state: dict[str, Any], entries: list[dict[str, Any]]) -> dict[Any, set[Any]]:
     """The owner's answers by phase, from the state and from the journal together (review of the rebased
     P5A, F1): the state keeps every answer with its phase and number, so a lost or damaged journal line does
-    not hide one. An entry without a number counts once on its own."""
+    not hide one. An entry without a number counts once on its own. Where the state holds a number, its
+    phase is the one counted."""
     found: dict[Any, set[Any]] = {}
-    for source, items in (("state", _dicts(state.get("answers"))), ("journal", _events_of(entries, "owner_answered"))):
+    kept = _dicts(state.get("answers"))
+    phase_of = {number: _key(item.get("phase")) for item in kept if (number := _int(item.get("n"))) is not None}
+    for source, items in (("state", kept), ("journal", _events_of(entries, "owner_answered"))):
         for index, item in enumerate(items):
             number = _int(item.get("n"))
-            found.setdefault(_key(item.get("phase")), set()).add(
-                ("n", number) if number is not None else (source, index)
-            )
+            phase = phase_of.get(number, _key(item.get("phase"))) if number is not None else _key(item.get("phase"))
+            found.setdefault(phase, set()).add(("n", number) if number is not None else (source, index))
     return found
 
 
