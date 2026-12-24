@@ -41,8 +41,8 @@ this in detail.
 ## Requirements
 
 - Claude Code with plugin support (verified with 2.1.351)
-- Python 3.11 or newer, standard library only (the suite runs on 3.12 to 3.15;
-  3.11 itself was not available, see the verification report)
+- Python 3.11 or newer, standard library only (the suite runs on 3.11 to 3.13
+  on Linux and on 3.12 to 3.15 on Windows, see the verification report)
 - Git
 - GitHub CLI (`gh`), signed in for the host of your repository, for runs
   against GitHub (the demo, a simulated run and the fallback do not need it)
@@ -250,9 +250,8 @@ request, no spending.
   Claude plugin directory is authorised (D-090); its state is the directory's,
   and every later version is published only by an explicit owner decision.
 - Not yet run for real: a merge by the module on GitHub, a real Claude usage
-  limit, a real scheduled wake-up, a cloud session, macOS, Linux, Python 3.11
-  itself, and an installation from the GitHub repository. The verification
-  report gives the exact steps for each.
+  limit, a real scheduled wake-up, the plugin in a cloud session, and macOS.
+  The verification report gives the exact steps for each.
 - The usage limit is not noticed by the module; you record it with `limit`.
 
 The known limitations are listed in the

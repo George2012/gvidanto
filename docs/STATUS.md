@@ -114,8 +114,10 @@ listed separately in the [verification report](VERIFICATION.md).
 
 ## Known gaps
 
-- Python 3.11 itself, macOS, Linux and a cloud session were not available;
-  the corresponding rows in `docs/CAPABILITIES.md` are `NOT_RUN`.
+- macOS was not available. Linux and Python 3.11 ran in one cloud session
+  of P5 (the suite, the demo and `doctor --offline`); the plugin was not
+  installed in a cloud session, so the cloud rows of `docs/CAPABILITIES.md`
+  for GitHub and the plugin stay `NOT_RUN`.
 - A run against GitHub pushes its phase branch with Git from the user's
   checkout (D-044) and opens its pull request through the REST
   implementation. The end-to-end path of a whole run was
