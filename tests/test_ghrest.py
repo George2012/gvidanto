@@ -519,6 +519,65 @@ class RulesTest(unittest.TestCase):
             self.rules([{"type": "pull_request", "parameters": {}}])
 
 
+class PlanUnavailableTest(unittest.TestCase):
+    """D-089: a private repository whose owner's plan offers no branch rules has none to obey."""
+
+    PLAN = {"message": "Upgrade to GitHub Pro or make this repository public to enable this feature.",
+            "documentation_url": "https://docs.github.com/rest/repos/rules#get-rules-for-a-branch", "status": "403"}
+
+    def server(self, *, private: Any = True, rules: Any = None, protected: bool = False,
+               protection: Any = None) -> Server:
+        server = Server()
+        server.add("GET", "rules/branches/main", rules if rules is not None else gh_reply(403, self.PLAN))
+        server.add("GET", "branches/main", gh_reply(200, branch_json(protected)))
+        if protection is not None:
+            server.add("GET", "branches/main/protection", protection)
+        repo = {"full_name": "o/r", "default_branch": "main", "private": private, "archived": False,
+                "permissions": {"pull": True, "push": True}}
+        server.add("GET", "", gh_reply(200, repo) if private is not None else gh_reply(500, {"message": "boom"}))
+        return server
+
+    def test_rulesets_the_plan_does_not_offer_leave_the_rules_complete_and_are_named(self) -> None:
+        server = self.server()
+        rules = server.github.branch_rules("main")
+        self.assertTrue(rules.complete)
+        self.assertEqual(rules.unreadable, ())
+        self.assertEqual(len(rules.unavailable), 1)
+        self.assertIn("rulesets", rules.unavailable[0])
+        self.assertEqual((rules.required_checks, rules.required_approvals), ((), 0))
+        self.assertEqual({method for method, _ in server.requests()}, {"GET"})
+
+    def test_classic_protection_the_plan_does_not_offer_is_named_not_unreadable(self) -> None:
+        server = self.server(rules=gh_reply(200, []), protected=True, protection=gh_reply(403, self.PLAN))
+        rules = server.github.branch_rules("main")
+        self.assertTrue(rules.complete)
+        self.assertEqual(len(rules.unavailable), 1)
+        self.assertIn("classic branch protection", rules.unavailable[0])
+
+    def test_the_same_answer_for_a_public_repository_or_unknown_visibility_is_not_taken_as_no_rules(self) -> None:
+        for private in (False, None):
+            with self.subTest(private=private):
+                with self.assertRaises(errors.Forbidden):
+                    self.server(private=private).github.branch_rules("main")
+                rules = self.server(private=private, rules=gh_reply(200, []), protected=True,
+                                    protection=gh_reply(403, self.PLAN)).github.branch_rules("main")
+                self.assertFalse(rules.complete)
+                self.assertEqual(rules.unavailable, ())
+
+    def test_any_other_refusal_still_refuses(self) -> None:
+        other = gh_reply(403, {"message": "Resource not accessible by integration"})
+        with self.assertRaises(errors.Forbidden):
+            self.server(rules=other).github.branch_rules("main")
+        rules = self.server(rules=gh_reply(200, []), protected=True, protection=other).github.branch_rules("main")
+        self.assertFalse(rules.complete)
+        self.assertEqual(rules.unavailable, ())
+
+    def test_only_the_exact_wording_counts(self) -> None:
+        near = gh_reply(403, {"message": "Upgrade to GitHub Pro to enable this feature."})
+        with self.assertRaises(errors.Forbidden):
+            self.server(rules=near).github.branch_rules("main")
+
+
 class FactsTest(unittest.TestCase):
     def test_the_repository_and_a_branch(self) -> None:
         server = Server()

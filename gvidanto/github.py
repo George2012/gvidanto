@@ -133,7 +133,10 @@ class BranchRules:
     ``unreadable`` names every source of rules that did not answer (classic
     protection needs a right the caller may not have). ``unknown`` names
     rule types this module does not understand. Either one means that a
-    mandatory condition may exist that nobody verified.
+    mandatory condition may exist that nobody verified. ``unavailable``
+    names every source GitHub does not offer for this private repository on
+    its owner's plan (D-089): GitHub enforces no rule from such a source, so
+    it does not make the rules incomplete; it is kept to be shown.
     """
 
     branch: str
@@ -152,6 +155,7 @@ class BranchRules:
     restricted_updates: bool = False
     unknown: tuple[str, ...] = ()
     unreadable: tuple[str, ...] = ()
+    unavailable: tuple[str, ...] = ()
 
     @property
     def complete(self) -> bool:

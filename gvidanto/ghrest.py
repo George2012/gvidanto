@@ -14,7 +14,7 @@ import re
 from typing import Any, Mapping
 
 from gvidanto.errors import Conflict, Forbidden, GitHubError, MalformedResponse, NotFound, Unprocessable, UsageError
-from gvidanto.ghapi import GhTransport, GitHubReader, Listing, RepoRef, Response
+from gvidanto.ghapi import PLAN_UNAVAILABLE, GhTransport, GitHubReader, Listing, RepoRef, Response
 from gvidanto.github import (
     MERGE_METHODS,
     REVIEW_STATES,
@@ -42,6 +42,9 @@ MAX_BODY = 60000
 _RULES_IGNORED = frozenset({"non_fast_forward", "deletion", "creation"})
 #: Message GitHub gives for a branch without classic protection.
 _NOT_PROTECTED = "branch not protected"
+def plan_unavailable(error: GitHubError) -> bool:
+    """Whether a refusal says that the plan offers the feature for no private repository (D-089)."""
+    return isinstance(error, Forbidden) and PLAN_UNAVAILABLE in " ".join(error.message.lower().split())
 
 
 def _text(value: Any) -> str | None:
@@ -234,9 +237,17 @@ class RestGitHub:
             "restricted": False,
             "unknown": [],
             "unreadable": [],
+            "unavailable": [],
         }
         path = self.repo.api("rules", "branches", branch)
-        for rule in _full(self._reader.list_branch_rules(branch), path):
+        try:
+            listed = _full(self._reader.list_branch_rules(branch), path)
+        except Forbidden as exc:
+            if not (plan_unavailable(exc) and self._private()):
+                raise
+            facts["unavailable"].append("rulesets: not offered for this private repository on its owner's plan")
+            listed = []
+        for rule in listed:
             self._apply_rule(facts, rule, path)
 
         try:
@@ -266,7 +277,15 @@ class RestGitHub:
             restricted_updates=facts["restricted"],
             unknown=tuple(sorted(set(facts["unknown"]))),
             unreadable=tuple(facts["unreadable"]),
+            unavailable=tuple(facts["unavailable"]),
         )
+
+    def _private(self) -> bool:
+        """Whether the repository is private, as GitHub says now; a plan refusal counts only there (D-089)."""
+        try:
+            return self.repo_facts().private is True
+        except GitHubError:
+            return False
 
     @staticmethod
     def _add_check(facts: dict[str, Any], context: Any, app: Any) -> None:
@@ -319,8 +338,13 @@ class RestGitHub:
                 return  # protected by rulesets only
             facts["unreadable"].append("classic branch protection: GitHub answered 404, which may hide it")
             return
-        except Forbidden:
-            facts["unreadable"].append("classic branch protection: the right to read it is missing")
+        except Forbidden as exc:
+            if plan_unavailable(exc) and self._private():
+                facts["unavailable"].append(
+                    "classic branch protection: not offered for this private repository on its owner's plan"
+                )
+            else:
+                facts["unreadable"].append("classic branch protection: the right to read it is missing")
             return
 
         def enabled(key: str) -> bool:

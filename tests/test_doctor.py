@@ -292,6 +292,20 @@ class RightsAreNeverAssumedTest(unittest.TestCase):
                 self.assertEqual(item.status, doctor.NOT_RUN)
                 self.assertTrue(item.unverified)
 
+    def test_rules_a_private_repositorys_plan_does_not_offer_are_explained(self) -> None:
+        """D-089: GitHub's plan refusal is named as such and stays unverified in diagnostics."""
+        plan = gh_reply(403, {"message": "Upgrade to GitHub Pro or make this repository public to enable this feature."})
+        scenario = Scenario(self)
+        scenario.routes["repos/octo/demo/branches/main/protection"] = plan
+        scenario.routes["repos/octo/demo/rules/branches/main"] = plan
+        report = scenario.run()
+        for name in ("github.protection", "github.rules"):
+            item = cap(report, name)
+            with self.subTest(name=name):
+                self.assertEqual(item.status, doctor.NOT_RUN)
+                self.assertTrue(item.unverified)
+                self.assertIn("not offered for a private repository on its owner's plan", item.detail)
+
     def test_absent_protection_is_a_verified_fact(self) -> None:
         item = cap(Scenario(self).run(), "github.protection")
         self.assertEqual(item.status, doctor.PASS)

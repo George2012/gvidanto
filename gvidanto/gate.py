@@ -328,6 +328,8 @@ def decide(expected: Expected, observed: Observed) -> Decision:
             refuse(UNKNOWN_RULE, f"the branch has a rule this version does not understand: {kind}")
         for line in rules.unreadable:
             refuse(RULES_UNREADABLE, line)
+        for line in rules.unavailable:
+            notes.append(f"{line}; GitHub enforces none (D-089)")
         if rules.merge_queue:
             refuse(MERGE_QUEUE, "the branch uses a merge queue, which this version does not support")
         if rules.restricted_updates:

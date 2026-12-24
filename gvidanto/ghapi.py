@@ -388,6 +388,11 @@ def _error_texts(errors: list[Any], limit: int = 10) -> list[str]:
     return texts
 
 
+#: GitHub's answer (HTTP 403) when the owner's plan offers no branch rules for a private repository (D-089),
+#: in lower case with single spaces.
+PLAN_UNAVAILABLE = "upgrade to github pro or make this repository public to enable this feature"
+
+
 def _error_for(status: int, message: str, headers: Mapping[str, str], path: str) -> GitHubError:
     retry_after = _int_header(headers, "retry-after")
     remaining = _int_header(headers, "x-ratelimit-remaining")

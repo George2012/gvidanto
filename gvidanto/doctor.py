@@ -39,7 +39,15 @@ from gvidanto.errors import (
     Unauthorized,
     UsageError,
 )
-from gvidanto.ghapi import DEFAULT_HOST, GhTransport, GitHubReader, RepoRef, is_ssh_remote, redact_url
+from gvidanto.ghapi import (
+    DEFAULT_HOST,
+    PLAN_UNAVAILABLE,
+    GhTransport,
+    GitHubReader,
+    RepoRef,
+    is_ssh_remote,
+    redact_url,
+)
 from gvidanto.gitio import Git, is_branch_name
 
 PASS = "PASS"
@@ -137,6 +145,9 @@ def _github_problem(exc: GitHubError) -> str:
     if isinstance(exc, Unauthorized):
         return "not authenticated (HTTP 401)"
     if isinstance(exc, Forbidden):
+        if PLAN_UNAVAILABLE in " ".join(exc.message.lower().split()):
+            # D-089: the merge gate reads this as no rule from that source for a private repository.
+            return "not offered for a private repository on its owner's plan (HTTP 403); GitHub enforces none there"
         return "access denied (HTTP 403)"
     if isinstance(exc, NotFound):
         return "not found, or hidden from this account (HTTP 404)"

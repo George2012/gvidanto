@@ -216,6 +216,17 @@ class DecideTest(unittest.TestCase):
         self.assertTrue(decision.allowed)
         self.assertIn("linear history", " ".join(decision.notes))
 
+    def test_rules_the_plan_does_not_offer_allow_the_merge_and_are_named(self) -> None:
+        """D-089: GitHub enforces no rule a private repository's plan does not offer."""
+        seen = observed(rules=BranchRules(branch="main", unavailable=(
+            "rulesets: not offered for this private repository on its owner's plan",)))
+        decision = gate.decide(expected(), seen)
+        self.assertTrue(decision.allowed, decision.codes())
+        self.assertIn("GitHub enforces none (D-089)", " ".join(decision.notes))
+        both = observed(rules=BranchRules(branch="main", unavailable=("rulesets: not offered",),
+                                          unreadable=("classic branch protection: the right to read it is missing",)))
+        self.assertEqual(self.codes(seen=both), [gate.RULES_UNREADABLE])
+
     def test_a_mandatory_approval_on_github_stops_the_merge_until_it_is_there(self) -> None:
         needs_one = BranchRules(branch="main", required_approvals=1)
 
