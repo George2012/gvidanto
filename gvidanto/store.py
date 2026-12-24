@@ -61,7 +61,8 @@ def _last_seq(journal: bytes | None) -> int:
             entry = json.loads(line.decode("utf-8", "replace"))  # read as the report reads it
         except (ValueError, RecursionError):
             continue
-        seq = entry.get("seq") if isinstance(entry, dict) else None
+        # Only an entry the report counts as one (an object with an event name) gives the number.
+        seq = entry.get("seq") if isinstance(entry, dict) and isinstance(entry.get("event"), str) else None
         if isinstance(seq, int) and not isinstance(seq, bool) and 1 <= seq <= MAX_SEQ:
             return seq
     return 0
@@ -548,6 +549,10 @@ class LocalStore:
         validate_state(fresh)
         state_text = _json_text(fresh, "the state")
 
+        derived = records + transitions(previous, fresh)
+        # The entries are made once before the copies of edited views are written: an entry that cannot be
+        # written stops the change here, with nothing written. The copies only add entries of fixed form.
+        self._journal_bytes(fresh["project_id"], derived, now, fresh["revision"])
         preserved: list[dict[str, Any]] = []
         for name in VIEW_NAMES:
             found = _read_bytes(directory / name)
@@ -561,9 +566,7 @@ class LocalStore:
 
         # The journal entries are made before the first write, so a text they cannot hold stops the change
         # before the state is replaced.
-        journal = self._journal_bytes(
-            fresh["project_id"], preserved + records + transitions(previous, fresh), now, fresh["revision"]
-        )
+        journal = self._journal_bytes(fresh["project_id"], preserved + derived, now, fresh["revision"])
         self._put(directory / STATE_NAME, state_text)
         for name in VIEW_NAMES:
             self._put(directory / name, texts[name])

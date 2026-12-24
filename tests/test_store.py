@@ -1003,6 +1003,30 @@ class JournalBoundsTest(StoreCase):
         self.assertEqual(numbers[-2:], [lines - 1, lines])
         self.assertTrue(all(n <= MAX_SEQ for n in numbers))
 
+    def test_a_change_that_cannot_be_journalled_keeps_no_copy_of_an_edited_view(self) -> None:
+        self.created()
+        (self.project / "STATUS.md").write_text("edited by hand\n", encoding="utf-8")
+        state_file = self.project / "state.json"
+        raw = json.loads(state_file.read_text(encoding="utf-8"))
+        raw["issued"] = {"id": "X", "action": "IMPLEMENT", "phase_id": "P1", "at": T2, "last_at": T2,
+                         "deadline": T2, "count": 1}
+        state_file.write_text(json.dumps(raw).replace('"id": "X"', '"id": "\\ud800"'), encoding="utf-8")
+        value = self.store.load(PROJECT)
+        value["issued"] = None
+        before = snapshot(self.base)
+        with self.assertRaises(UnicodeEncodeError):
+            self.store.save(value, expected_revision=0)
+        self.assertEqual(snapshot(self.base), before)
+
+    def test_only_an_entry_with_an_event_name_gives_the_next_number(self) -> None:
+        self.created()
+        journal = self.project / "events.jsonl"
+        with open(journal, "ab") as handle:
+            handle.write(b'{"seq": 50}\n')
+        self.store.append_event(PROJECT, {"event": "a"})
+        numbers = [json.loads(line)["seq"] for line in journal.read_bytes().splitlines()]
+        self.assertEqual(numbers[-1], len(numbers))
+
 class ReviewTest(StoreCase):
     REPORT = {
         "phase_id": "P1",
