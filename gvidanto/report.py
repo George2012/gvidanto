@@ -4,8 +4,8 @@ Reads only. The numbers come from the records the store keeps: the state
 (``state.json``) and the journal (``events.jsonl``), read as one snapshot,
 and the names of the stored review and verification records, which are
 counted, not read. A local store reads the state before and after the
-rest, and a service-branch store reads every file from one commit. Making a report takes no lease and changes no state,
-right or commit. A service branch is read through Git, as ``status`` reads
+rest, and a service-branch store reads every file from one commit. Making
+a report takes no lease and changes no state, right or commit. A service branch is read through Git, as ``status`` reads
 it: Git may fetch from the origin and update ``FETCH_HEAD`` and the
 remote-tracking branch. Nothing else is sent. No model is asked.
 
@@ -85,7 +85,7 @@ OBSERVATIONS = {
     "open_writes": "{n} write(s) to GitHub have no confirmed result: the run looks them up before anything is "
     "sent again.",
     "duplicate_merges": "{n} pull request(s) show more than one merge record.",
-    "journal_partial": "The journal is incomplete or damaged; the counts that need it may be low.",
+    "journal_partial": "The journal is incomplete or damaged; the counts and times that need it may be wrong.",
     "journal_unnumbered": "The journal predates numbered entries: gaps and duplicates cannot be detected.",
     "journal_partly_numbered": "Part of the journal has no numbered entries: duplicates are detected only "
     "among numbered ones, and the agent actions issued are not counted.",
@@ -211,6 +211,10 @@ def journal(data: bytes | None) -> tuple[list[dict[str, Any]], dict[str, Any]]:
         # walked: a number somebody wrote very high gives many gaps, not a long loop.
         high = max(numbers)
         coverage["gaps"] = max(0, high - line_of[high])
+    # A journal that lost or damaged entries no longer holds every change: its waits and actions are not
+    # measured from the start, as an older journal's are not.
+    if coverage["gaps"] or coverage["invalid_lines"] or coverage["torn_tail"]:
+        coverage["from_start"] = False
     previous = None
     for entry in entries:
         at = entry.get("at")

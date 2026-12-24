@@ -721,6 +721,52 @@ class ReviewRoundSixTest(RecordsCase):
                 journal_view = self.run_of(snapshot)["journal"]
                 self.assertEqual((journal_view["gaps"], len(journal_view["invalid_lines"])), (lost, 1))
 
+
+class ReviewRoundSevenTest(unittest.TestCase):
+    """The seventh review: the store never gives a number twice, and a damaged journal is not measured as whole."""
+
+    def setUp(self) -> None:
+        temporary = tempfile.TemporaryDirectory(prefix="gvidanto journal é ")
+        self.addCleanup(temporary.cleanup)
+        self.store = LocalStore(Path(temporary.name) / ".gvidanto")
+        detection = {"mode": "GOAL", "stages": [], "evidence": [], "ambiguous_order": False}
+        self.store.create(state_module.new_state(
+            project_id="one-run", request_text="Export the report", mode="GOAL", detection=detection,
+            target="main", now="2030-01-01T00:00:00Z"), events=[{"event": "run_started"}])
+        for n in range(5):
+            self.store.append_event("one-run", {"event": "verified", "n": n})
+        self.journal = self.store.project_dir("one-run") / "events.jsonl"
+
+    def coverage(self) -> dict:
+        return report.journal(self.journal.read_bytes())[1]
+
+    def test_entries_added_after_lost_lines_keep_the_gap(self) -> None:
+        lines = self.journal.read_bytes().split(b"\n")
+        self.journal.write_bytes(b"\n".join(lines[2:]))
+        lost = self.coverage()["gaps"]
+        self.assertEqual(lost, 2)
+        for n in range(3):
+            self.store.append_event("one-run", {"event": "pause_requested", "n": n})
+        coverage = self.coverage()
+        self.assertEqual((coverage["gaps"], coverage["duplicates"]), (lost, 0))
+        seqs = [json.loads(line)["seq"] for line in self.journal.read_bytes().splitlines()]
+        self.assertEqual(len(seqs), len(set(seqs)))
+
+    def test_a_middle_line_lost_then_more_entries(self) -> None:
+        lines = self.journal.read_bytes().split(b"\n")
+        self.journal.write_bytes(b"\n".join(lines[:2] + lines[3:]))
+        for n in range(2):
+            self.store.append_event("one-run", {"event": "pause_requested", "n": n})
+        coverage = self.coverage()
+        self.assertEqual((coverage["gaps"], coverage["duplicates"]), (1, 0))
+
+    def test_a_journal_with_a_gap_is_not_measured_from_its_start(self) -> None:
+        lines = self.journal.read_bytes().split(b"\n")
+        self.journal.write_bytes(b"\n".join(lines[:2] + lines[3:]))
+        coverage = self.coverage()
+        self.assertFalse(coverage["from_start"])
+        self.assertIn("may be wrong", report.OBSERVATIONS["journal_partial"])
+
 class SnapshotTest(unittest.TestCase):
     """A local snapshot is consistent only when no writer was at work while it was read."""
 

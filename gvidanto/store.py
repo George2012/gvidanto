@@ -51,6 +51,19 @@ _SHA = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})\Z")
 _BINARY = getattr(os, "O_BINARY", 0)  # without it Windows rewrites every "\n"
 
 
+def _last_seq(journal: bytes | None) -> int:
+    """The number of the last numbered entry of a journal; 0 when it has none."""
+    for line in reversed((journal or b"").split(b"\n")):
+        try:
+            entry = json.loads(line.decode("utf-8"))
+        except (ValueError, RecursionError):
+            continue
+        seq = entry.get("seq") if isinstance(entry, dict) else None
+        if isinstance(seq, int) and not isinstance(seq, bool) and seq >= 1:
+            return seq
+    return 0
+
+
 def _read_bytes(path: Path) -> bytes | None:
     try:
         return path.read_bytes()
@@ -586,14 +599,16 @@ class LocalStore:
 
         A last line without its line break was cut off by a writer that
         stopped: it is closed first, so that it cannot swallow the next
-        entry, and it keeps its number.
+        entry, and it keeps its number. A number is never given twice: when
+        lines were lost, the next number follows the highest one in the file,
+        so that the loss stays visible as a gap.
         """
         if not records:
             return
         path = self.project_dir(project_id) / EVENTS_NAME
         current = self._current(path)
         torn = bool(current) and not current.endswith(b"\n")
-        seq = current.count(b"\n") + (1 if torn else 0)
+        seq = max(current.count(b"\n") + (1 if torn else 0), _last_seq(current))
         lines = ["\n"] if torn else []
         for record in records:
             entry = dict(record)
