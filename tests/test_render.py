@@ -771,6 +771,25 @@ class PreparationStatusTest(Base):
             ],
         )
 
+    def test_a_merge_outside_the_run_is_named_in_the_outcome(self):
+        # Seen in the P6 pilot: the owner merged the reviewed head, the module found the merge and checked the
+        # target after it, and the outcome line still read "0 of 1 phases merged and checked after the merge".
+        value = planned("DONE")
+        outside = {"head": SHA_TWO, "base": SHA_BASE, "method": None, "merge_sha": SHA_ONE, "merged_at": T0,
+                   "external": True}
+        checked = {"at": T0, "target_sha": SHA_ONE, "status": "PASS", "checks": [], "reason": None,
+                   "file": f"verifications/P1/{SHA_ONE}-1.json"}
+        value["execution"]["phases"] = {
+            "P1": record("DONE", merge=outside, post_merge=checked),
+            "P2": record("DONE", merge=dict(outside), post_merge=None),
+        }
+        self.assertIn(
+            "Outcome: 0 of 2 phases merged by the module and checked after the merge; 1 merged outside the run and "
+            "checked after the merge; 1 merged outside the run and not checked after the merge, after 0 review "
+            "round(s). Details: /gvidanto:report",
+            self.lines(value),
+        )
+
     def test_a_finished_run_names_no_continuation_command(self):
         value = planned("DONE")
         value["execution"]["phases"] = {"P1": record("DONE"), "P2": record("DONE")}

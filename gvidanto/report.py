@@ -809,10 +809,20 @@ def _summary_line(state: dict[str, Any]) -> str | None:
         return f"Outcome: no phase was carried out. Details: {REPORT_COMMAND}"
     verified = sum(1 for phase in phases if phase["verified_merge"])
     rounds = sum(len(phase["reviews"]) for phase in phases)
-    return (
-        f"Outcome: {verified} of {len(phases)} phases merged and checked after the merge, after {rounds} review "
-        f"round(s). Details: {REPORT_COMMAND}"
-    )
+    outside = [phase for phase in phases if phase["merge"] and phase["merge"]["external"]]
+    if not outside:
+        return (
+            f"Outcome: {verified} of {len(phases)} phases merged and checked after the merge, after {rounds} review "
+            f"round(s). Details: {REPORT_COMMAND}"
+        )
+    # A merge outside the run is named, so that "0 of 1" is never read as "nothing was merged".
+    checked = sum(1 for phase in outside if phase["stage"] == "DONE" and phase["post_merge"] == "PASS")
+    parts = [f"{verified} of {len(phases)} phases merged by the module and checked after the merge"]
+    if checked:
+        parts.append(f"{checked} merged outside the run and checked after the merge")
+    if len(outside) - checked:
+        parts.append(f"{len(outside) - checked} merged outside the run and not checked after the merge")
+    return f"Outcome: {'; '.join(parts)}, after {rounds} review round(s). Details: {REPORT_COMMAND}"
 
 
 # -- the shareable summary ---------------------------------------------------------------

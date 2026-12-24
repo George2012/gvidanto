@@ -18,9 +18,9 @@ listed separately in the [verification report](VERIFICATION.md).
 | P2 GitHub and storage | Merged | GitHub interface with REST and simulator implementations, merge gate, CI waiting, rights with scope and expiry, journal of external writes, lease, store on a service branch, `observe` |
 | P3 Full cycle | Merged | Merge through the GitHub interface, check after the merge, the next phase from the updated target, pause before every write, foreign pull requests, two-phase demo; loop protection, disputes settled by a fresh expert, the wait states of an idle or limited run |
 | P4 Cloud and local release | Merged (review round 5 passed; follow-ups: the icon, D-088, and the icon and packaging tests) | Part A: the owner's answer to a stop, continuation in a fresh checkout with a new session, the wake-up template and the continuation handler, the reproducible package, the offline acceptance command; the last review of P3 answered. Part B: the repository as a marketplace, the fallback into a project's `.claude/`, a clean installation and removal checked with an isolated configuration, the MIT licence, `start`, `pause` and `resume` for the owner only, the English README and user guide, the verification report |
-| P5 Live installation and records | In progress | Records brought in line with the merged history, the notes of the last P4 review closed, rules a private repository's plan does not offer (D-089), installation from GitHub and the fallback exercised live |
-| P5A Run report | In progress | The read-only run report (`/gvidanto:report`) and numbered journal entries (D-091); merged after P5 |
-| P6 Supervised pilot on GitHub | Not started | |
+| P5 Live installation and records | Merged | Records brought in line with the merged history, the notes of the last P4 review closed, rules a private repository's plan does not offer (D-089), installation from GitHub and the fallback exercised live |
+| P5A Run report | Merged | The read-only run report (`/gvidanto:report`) and numbered journal entries (D-091); merged after P5 |
+| P6 Supervised pilot on GitHub | In progress | The installed plugin ran a synthetic two-phase project in a private sandbox repository and merged both phases itself; a refused right and a merge outside the run, live; the outcome line names merges outside the run |
 | P7 Scheduled recovery in the cloud | Not started | |
 | P8 Hardening | Not started | |
 | P9 Release and directory submission | Not started | |
@@ -122,6 +122,16 @@ listed separately in the [verification report](VERIFICATION.md).
 | P5A-AC3 | Done | `tests/test_report.py` (`TheTwoScenariosTest`: the demo 2/2 merged and checked, first review passed in 1 of 2 phases, 3 review rounds, 1 fix round, 1 commit with passing checks where the review requested changes; the handover 1 work tree restored and 1 action reissued under its identifier, 2 pull requests merged once each; `RecordsTest`: a stop in the middle, an unconfirmed write, a pull request merged twice) |
 | P5A-AC4 | Done | `gvidanto/store.py` (`EVENT_KEYS`, `transitions`, `_append`); `tests/test_store.py` (`EventTest`: numbers and revisions, keys only the store sets, a cut-off last line, the wait and the action that is out journalled with the change); `tests/test_report.py` (`RecordsTest`: an older journal, duplicates, a gap, a damaged line, a cut-off tail, a missing journal, unreadable records) |
 | P5A-AC5 | Done | `tests/test_report.py` (`test_no_recorded_text_reaches_the_report_or_the_summary`), `gvidanto/render.py` and `tests/test_render.py` (the outcome line of a finished run) |
+
+## P6 criteria
+
+| ID | State | Evidence |
+| --- | --- | --- |
+| P6-AC1 | Done | `docs/VERIFICATION.md`, section 5: the sandbox checked as private with no workflow, deployment, environment, webhook or pull request before any write; a synthetic baseline; the plan's two phases with their expected outputs written down before the run |
+| P6-AC2 | Done | Section 5, run 1: only the owner started the run and answered; the installed plugin drove it; both phases merged by the module through REST with the reviewed `sha` (squash); phase 2 started from the merge commit of phase 1 |
+| P6-AC3 | Done | Section 5: a clean clone of the sandbox; the command gives the plan's exact output, error lines and exit codes |
+| P6-AC4 | Done (one case live, three as labelled regressions) | Section 5: the refused right live (the gate refused, nothing merged), followed by a merge outside the run that the module recorded and checked without sending anything; a head changed after the review, failing checks and a lost answer after a successful write are covered by the controlled regressions named there, because none can be caused live without forcing the run's branch or breaking a request on purpose. The pilot's one defect (the outcome line did not name a merge outside the run) is fixed with a regression test (`tests/test_render.py`) |
+| P6-AC5 | Done | Section 5: two merges by the module, `67ed10e` (head `7fab744`, base `d1c9e8c`) and `ffeb5cd` (head `671ace3`, base `67ed10e`); every write journalled once and confirmed once, none repeated; the run report agrees. The third merge, `a745e76`, is the owner's and is labelled assisted |
 
 ## Known gaps
 
@@ -330,5 +340,6 @@ listed separately in the [verification report](VERIFICATION.md).
 
 ## Next step
 
-Review and merge P5A, the run report, as its own pull request. P6 runs the
-plugin in a private sandbox; see `docs/PLAN.md` for P6 to P9.
+Review and merge P6. P7 runs the plugin with its memory on a service branch
+and continues it from a scheduled cloud session; see `docs/PLAN.md` for P7 to
+P9.
