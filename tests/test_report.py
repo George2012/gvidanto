@@ -533,6 +533,43 @@ class ReviewRoundTwoTest(RecordsCase):
         self.assertTrue(found)
         self.assertFalse(any(item["consistent"] for item in found))
 
+
+class ReviewRoundThreeTest(RecordsCase):
+    """The third review: numbers outside the journal, a time before the records, a missing project."""
+
+    def test_a_number_outside_the_journal_is_damage_and_takes_no_time(self) -> None:
+        import time
+
+        for seq in (10 ** 30, 0, -5):
+            with self.subTest(seq=seq):
+                lines = [json.dumps({"event": "verified", "seq": n, "at": NOW}) for n in (1, 2)]
+                lines.append(json.dumps({"event": "verified", "seq": seq, "at": NOW}))
+                started = time.monotonic()
+                entries, coverage = report.journal(("\n".join(lines) + "\n").encode())
+                self.assertLess(time.monotonic() - started, 1.0)
+                self.assertEqual((len(entries), coverage["gaps"], coverage["invalid_lines"]), (2, 0, [3]))
+
+    def test_an_open_run_is_measured_only_to_the_given_time(self) -> None:
+        state = {"created_at": "2030-01-01T00:00:00Z"}
+        entries = [
+            {"event": "wait_changed", "to": "WAIT_CHECKS", "at": "2030-01-01T01:00:00Z"},
+            {"event": "wait_changed", "to": None, "at": "2030-01-01T03:00:00Z"},
+            {"event": "wait_changed", "to": "NEEDS_OWNER", "at": "2030-01-01T04:00:00Z"},
+        ]
+        found = report._time(state, entries, final=False, now="2030-01-01T02:00:00Z", from_start=True)
+        self.assertEqual(found["elapsed_seconds"], 7200)
+        self.assertEqual(found["waits"], {"no_wait": 3600, "WAIT_CHECKS": 3600})
+        self.assertEqual(found["open_wait"], "WAIT_CHECKS")
+        self.assertEqual(found["unclassified_seconds"], 0)
+
+    def test_a_missing_project_is_an_error_in_json(self) -> None:
+        with tempfile.TemporaryDirectory() as base:
+            code, out = self.cli("--repo", str(Path(base) / "missing"), "--json")
+        self.assertEqual(code, cli.EXIT_BLOCKED)
+        answer = json.loads(out)
+        self.assertFalse(answer["ok"])
+        self.assertIn("message", answer["error"])
+
 class SnapshotTest(unittest.TestCase):
     """A local snapshot is consistent only when no writer was at work while it was read."""
 

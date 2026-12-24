@@ -562,9 +562,8 @@ def _cmd_report(args: argparse.Namespace) -> int:
 
     if args.at is not None and not is_time(args.at):
         raise UsageError("--at: expected a UTC time such as 2030-01-31T18:00:00Z")
-    project = _project(args)
     try:
-        records = _engine(project, args).run_records(args.last)
+        records = _engine(_project(args), args).run_records(args.last)
     except GvidantoError as exc:
         if args.json:
             _write(_dump(_error(exc)))

@@ -187,6 +187,10 @@ def journal(data: bytes | None) -> tuple[list[dict[str, Any]], dict[str, Any]]:
                 coverage["invalid_lines"].append(number)
             continue
         seq = _int(entry.get("seq"))
+        if seq is not None and not 1 <= seq <= len(lines):
+            # The store numbers an entry by the lines before it: a number outside the file is damage.
+            coverage["invalid_lines"].append(number)
+            continue
         # Only a number shows that an entry is repeated: two unnumbered entries alike may both have happened.
         if seq is not None and seq in seen_seq:
             coverage["duplicates"] += 1
@@ -204,7 +208,8 @@ def journal(data: bytes | None) -> tuple[list[dict[str, Any]], dict[str, Any]]:
         # A line repeated in the file holds its own number too: the next entry counts it. So does an empty
         # line, as the store numbers entries by the lines before them.
         known = set(numbers) | set(coverage["invalid_lines"]) | set(repeated) | set(blank)
-        coverage["gaps"] = sum(1 for n in range(min(numbers), max(numbers) + 1) if n not in known)
+        low, high = min(numbers), max(numbers)
+        coverage["gaps"] = (high - low + 1) - sum(1 for n in known if low <= n <= high)
     previous = None
     for entry in entries:
         at = entry.get("at")
@@ -374,8 +379,12 @@ def _time(
     numbered from its first entry starts with no wait at the creation of the
     run, as the store records every change after it; in an older journal the
     time before the first such entry, or with no times at all, is
-    unclassified.
+    unclassified. An open run is measured to ``now``: records after it are
+    left out.
     """
+    if not final:
+        entries = [entry for entry in entries
+                   if not is_time(entry.get("at")) or seconds_between(entry["at"], now) >= 0]
     times = [entry["at"] for entry in entries if is_time(entry.get("at"))]
     started = state["created_at"] if is_time(state.get("created_at")) else (times[0] if times else None)
     ended = (times[-1] if times else None) if final else now
