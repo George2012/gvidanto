@@ -248,8 +248,10 @@ def named_remote_attempt(argv: Sequence[str], *, cwd: str | None = None,
     and ``pull --all`` are checked against every remote of the repository;
     ``remote show``, ``remote prune`` and ``remote set-head --auto`` against
     the remotes they name, ``archive --remote`` against the remote it
-    names. An argument is a name when ``git remote`` lists it, whatever its
-    spelling (``up/stream``, ``_up``, ``my@remote``, ``üp``) and whichever
+    names. An argument is a name when ``git remote`` lists it or a key
+    ``remote.<name>.url`` or ``remote.<name>.pushurl`` of the configuration
+    names it (also outside a repository), whatever its spelling
+    (``up/stream``, ``_up``, ``my@remote``, ``üp``) and whichever
     configuration defines it (the repository's, the user's, the system's or
     ``-c``), or when a file of the old forms (``remotes/<name>``,
     ``branches/<name>`` in the Git directory) defines it. A remote that
@@ -295,7 +297,7 @@ def named_remote_attempt(argv: Sequence[str], *, cwd: str | None = None,
 
     def lookup(*args: str) -> list[str] | None:
         """The lines Git prints for a lookup, ``[]`` when it answers with an error, ``None`` when it
-        cannot be asked."""
+        cannot be asked. A line keeps its spaces: Git accepts a remote name that starts with one."""
         if _is_batch_file(git) and not all(_BATCH_SAFE.match(arg) for arg in args):
             return None
         try:
@@ -307,7 +309,7 @@ def named_remote_attempt(argv: Sequence[str], *, cwd: str | None = None,
             return None
         if done.returncode != 0:
             return []
-        return [line.strip() for line in done.stdout.decode("utf-8", errors="replace").splitlines() if line.strip()]
+        return [line.rstrip("\r") for line in done.stdout.decode("utf-8", errors="replace").splitlines() if line.strip()]
 
     if remote_names:
         names = list(remote_names)
@@ -316,9 +318,15 @@ def named_remote_attempt(argv: Sequence[str], *, cwd: str | None = None,
     # Every remote Git knows from any configuration, the repository's, the user's, the system's and
     # ``-c``. Only an argument named here, or by a file of the old forms, is looked up (review round 2
     # of P5, note 4): a refspec, a branch or a path costs no lookup and is never rewritten into a remote.
-    existing = lookup("remote")
-    if existing is None:
+    listed = lookup("remote")
+    # ``git remote`` needs a repository, but ``ls-remote`` and ``archive --remote`` run outside one with
+    # the remotes of ``-c`` and of the user's and the system's configuration (review round 3 of P5, F1):
+    # the names of the configuration are read as well, from its keys ``remote.<name>.url`` and
+    # ``remote.<name>.pushurl`` (a name may hold dots).
+    keys = lookup("config", "--name-only", "--list")
+    if listed is None or keys is None:
         return f"git {command} through remotes whose names could not be read"
+    existing = list(dict.fromkeys([*listed, *_configured_remotes(keys)]))
     if update or (command in ("fetch", "pull") and "--all" in rest):
         # ``remote update`` and ``--all`` reach remotes by group or by configuration (review round 2 of
         # P4, N1): every remote of the repository is checked, which covers whatever they select.
@@ -346,8 +354,10 @@ def named_remote_attempt(argv: Sequence[str], *, cwd: str | None = None,
             # Remotes of the old forms, the files ``remotes/<name>`` and ``branches/<name>`` in the Git
             # directory (review round 1 of P5, F1), which ``git remote`` does not list.
             if not common_dir:
+                # Git before 2.31 prints the unknown option back instead of a path (review round 3 of
+                # P5, note 3); only an absolute path is taken.
                 found = lookup("rev-parse", "--path-format=absolute", "--git-common-dir")
-                common_dir.append(Path(found[0]) if found else Path())
+                common_dir.append(Path(found[0]) if found and Path(found[0]).is_absolute() else Path())
             raw = _legacy_remote_urls(common_dir[0], name) if common_dir[0].parts else []
             urls = []
         for value in raw:
@@ -356,10 +366,21 @@ def named_remote_attempt(argv: Sequence[str], *, cwd: str | None = None,
             if resolved is None:
                 return unread
             urls += resolved or [value]
-        for url in urls:
+        for url in (url.strip() for url in urls):
             if REMOTE_ADDRESS.match(url) and not url.lower().startswith("file://"):
                 return f"git {command} through the remote {redact(name)} at {redact(url)}"
     return None
+
+
+def _configured_remotes(keys: Sequence[str]) -> list[str]:
+    """The remote names that keys of ``git config --name-only --list`` give an address to."""
+    names: list[str] = []
+    for key in keys:
+        section, _, rest = key.partition(".")
+        name, _, variable = rest.rpartition(".")
+        if section.lower() == "remote" and name and variable.lower() in ("url", "pushurl"):
+            names.append(name)
+    return names
 
 
 def _legacy_remote_urls(common_dir: Path, name: str) -> list[str]:

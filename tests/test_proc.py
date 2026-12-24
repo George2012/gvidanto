@@ -69,8 +69,13 @@ class NetworkGuardTest(unittest.TestCase):
         self.log = self.tmp / "network.log"
 
     def guarded(self) -> "unittest.mock._patch[Any]":
+        """The guard on, with no Git configuration of the developer's own (review round 3 of P5, note 4):
+        an empty user file and no system file."""
+        empty = self.tmp / "empty.gitconfig"
+        empty.write_text("", encoding="utf-8")
         return unittest.mock.patch.dict(
-            os.environ, {proc.OFFLINE_VARIABLE: "1", proc.NETWORK_LOG_VARIABLE: str(self.log)}
+            os.environ, {proc.OFFLINE_VARIABLE: "1", proc.NETWORK_LOG_VARIABLE: str(self.log),
+                         "GIT_CONFIG_GLOBAL": str(empty), "GIT_CONFIG_NOSYSTEM": "1"}
         )
 
     def test_what_would_reach_a_network_is_named(self) -> None:
@@ -367,12 +372,6 @@ class NetworkGuardTest(unittest.TestCase):
         self.assertEqual(len(text.splitlines()), len(refused))
         self.assertNotIn("secret", text)
 
-    def isolated_config(self) -> "unittest.mock._patch[Any]":
-        """No configuration of the developer's own: an empty user file and no system file."""
-        empty = self.tmp / "empty.gitconfig"
-        empty.write_text("", encoding="utf-8")
-        return unittest.mock.patch.dict(os.environ, {"GIT_CONFIG_GLOBAL": str(empty), "GIT_CONFIG_NOSYSTEM": "1"})
-
     def test_a_remote_git_lists_nowhere_or_cannot_name_is_checked(self) -> None:
         """Review rounds 1 and 2 of P5, F1 and F2: remotes of the old files, of ``-c`` and of the user's
         configuration, with several addresses or with an ``insteadOf`` alias as their push address."""
@@ -380,7 +379,7 @@ class NetworkGuardTest(unittest.TestCase):
         user = self.tmp / "user.gitconfig"
         user.write_text(
             "[remote \"gl\"]\n\turl = .\n\turl = https://user:secret5@example.invalid/g.git\n", encoding="utf-8")
-        with self.guarded(), self.isolated_config():
+        with self.guarded():
             proc.run(["git", "init", "--quiet", str(repo)])
             (repo / ".git" / "branches").mkdir(exist_ok=True)
             (repo / ".git" / "branches" / "br").write_text(
@@ -391,6 +390,10 @@ class NetworkGuardTest(unittest.TestCase):
                 encoding="utf-8")
             legacy = subprocess.run(["git", "-C", str(repo), "ls-remote", "--get-url", "br"],
                                     capture_output=True, text=True, check=False).stdout.strip()
+            common = subprocess.run(["git", "-C", str(repo), "rev-parse", "--path-format=absolute", "--git-common-dir"],
+                                    capture_output=True, text=True, check=False).stdout.strip()
+            if not os.path.isabs(common):
+                legacy = "br"  # Git before 2.31: the guard leaves the old files to GIT_ALLOW_PROTOCOL
             config = ["-c", "remote.ev.url=https://user:secret3@example.invalid/e.git"]
             push_only = ["-c", "remote.pv.url=.", "-c", "remote.pv.pushurl=https://user:secret4@example.invalid/p.git"]
             two = ["-c", "remote.tw.url=.", "-c", "remote.tw.url=https://user:secret6@example.invalid/t.git"]
@@ -430,7 +433,33 @@ class NetworkGuardTest(unittest.TestCase):
         self.assertEqual(len(text.splitlines()), len(refused))
         self.assertNotIn("secret", text)
         if legacy == "br":
-            self.skipTest("this Git no longer reads remotes from .git/branches and .git/remotes")
+            self.skipTest("this Git does not read remotes from .git/branches and .git/remotes, or the guard "
+                          "cannot find them")
+
+    def test_a_configured_remote_is_checked_outside_a_repository(self) -> None:
+        """Review round 3 of P5, F1: ``ls-remote`` and ``archive --remote`` need no repository and read the
+        remotes of ``-c`` and of the user's configuration; ``git remote`` cannot list them there."""
+        outside = self.tmp / "outside"
+        outside.mkdir()
+        user = self.tmp / "user.gitconfig"
+        user.write_text("[remote \"gl\"]\n\turl = ssh://git@example.invalid/g.git\n", encoding="utf-8")
+        config = ["-c", "remote.x.url=ssh://git@example.invalid/s.git"]
+        refused = [
+            ["git", *config, "ls-remote", "x"],
+            ["git", *config, "archive", "--remote=x", "HEAD"],
+            ["git", *config, "archive", "--remote", "x", "HEAD"],
+            ["git", "ls-remote", "gl"],
+            ["git", "archive", "--remote=gl", "HEAD"],
+        ]
+        with self.guarded(), unittest.mock.patch.dict(
+            os.environ, {"GIT_CEILING_DIRECTORIES": str(self.tmp), "GIT_CONFIG_GLOBAL": str(user)}
+        ):
+            for argv in refused:
+                with self.subTest(argv=argv[1:]):
+                    with self.assertRaises(errors.NetworkOff) as caught:
+                        proc.run(argv, cwd=str(outside), timeout=30)
+                    self.assertIn("through the remote ", caught.exception.message)
+        self.assertEqual(len(self.log.read_text(encoding="utf-8").splitlines()), len(refused))
 
     @unittest.skipUnless(os.name == "nt", "batch files exist on Windows only")
     def test_a_git_batch_file_gets_no_lookup_with_an_argument_it_would_parse(self) -> None:
