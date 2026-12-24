@@ -540,18 +540,19 @@ class ReviewRoundThreeTest(RecordsCase):
     def test_a_number_outside_the_journal_is_damage_and_takes_no_time(self) -> None:
         import time
 
-        for seq in (0, -5):
+        for seq in (0, -5, 10 ** 30):
             with self.subTest(seq=seq):
                 lines = [json.dumps({"event": "verified", "seq": n, "at": NOW}) for n in (1, 2)]
                 lines.append(json.dumps({"event": "verified", "seq": seq, "at": NOW}))
                 entries, coverage = report.journal(("\n".join(lines) + "\n").encode())
                 self.assertEqual((len(entries), coverage["gaps"], coverage["invalid_lines"]), (2, 0, [3]))
-        # A very high number says that many entries are missing: counted, never walked.
-        lines = [json.dumps({"event": "verified", "seq": n, "at": NOW}) for n in (1, 2, 10 ** 30)]
+        # A very high number the store could have written says that many entries are missing: counted, never
+        # walked. A number beyond what the store writes is damage (above).
+        lines = [json.dumps({"event": "verified", "seq": n, "at": NOW}) for n in (1, 2, 2 ** 53)]
         started = time.monotonic()
         _, coverage = report.journal(("\n".join(lines) + "\n").encode())
         self.assertLess(time.monotonic() - started, 1.0)
-        self.assertEqual(coverage["gaps"], 10 ** 30 - 3)
+        self.assertEqual(coverage["gaps"], 2 ** 53 - 3)
 
     def test_an_open_run_is_measured_only_to_the_given_time(self) -> None:
         state = {"created_at": "2030-01-01T00:00:00Z"}
