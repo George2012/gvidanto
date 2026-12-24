@@ -234,8 +234,9 @@ def build_parser() -> argparse.ArgumentParser:
         help="report what the runs of this project did; changes nothing",
         description="Read the records of the active run, or of the most recent archived one, and report what "
         "finished, what the checks and the reviews found, and what took time or the owner. Reads only: no lease "
-        "is taken, no record is created or changed, and no model is asked. A run kept on a service branch is "
-        "read with a Git fetch, as status reads it; nothing else is sent.",
+        "is taken, no record is created or changed, nothing is uploaded and no model is asked. As status does, "
+        "Git may ask the origin which branches it has, and a run kept on a service branch is read with a Git "
+        "fetch.",
     )
     cmd.add_argument("--repo", metavar="PATH", required=True, help="project directory")
     cmd.add_argument("--last", metavar="N", type=_runs, default=1,

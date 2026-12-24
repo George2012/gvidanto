@@ -5,9 +5,11 @@ Reads only. The numbers come from the records the store keeps: the state
 and the names of the stored review and verification records, which are
 counted, not read. A local store reads the state before and after the
 rest, and a service-branch store reads every file from one commit. Making
-a report takes no lease and changes no state, right or commit. A service branch is read through Git, as ``status`` reads
-it: Git may fetch from the origin and update ``FETCH_HEAD`` and the
-remote-tracking branch. Nothing else is sent. No model is asked.
+a report takes no lease and changes no state, right or commit, and uploads
+nothing. As for ``status``, Git may ask the origin which branches it has
+when the store is looked for, and a service branch is read through Git:
+Git may fetch from the origin and update ``FETCH_HEAD`` and the
+remote-tracking branch. No model is asked.
 
 What is not recorded is reported as unknown, never guessed: a journal from
 before the store numbered its entries (``seq``) cannot show gaps, and one
@@ -257,6 +259,20 @@ def _events_of(entries: Iterable[dict[str, Any]], *names: str) -> list[dict[str,
     return [entry for entry in entries if entry.get("event") in names]
 
 
+def _owner_answers(state: dict[str, Any], entries: list[dict[str, Any]]) -> dict[Any, set[Any]]:
+    """The owner's answers by phase, from the state and from the journal together (review of the rebased
+    P5A, F1): the state keeps every answer with its phase and number, so a lost or damaged journal line does
+    not hide one. An entry without a number counts once on its own."""
+    found: dict[Any, set[Any]] = {}
+    for source, items in (("state", _dicts(state.get("answers"))), ("journal", _events_of(entries, "owner_answered"))):
+        for index, item in enumerate(items):
+            number = _int(item.get("n"))
+            found.setdefault(_key(item.get("phase")), set()).add(
+                ("n", number) if number is not None else (source, index)
+            )
+    return found
+
+
 def _phase(phase_id: str, record: dict[str, Any] | None, entries: list[dict[str, Any]]) -> dict[str, Any]:
     """What one phase did, from its record in the state and its journal entries."""
     mine = [entry for entry in entries if entry.get("phase") == phase_id]
@@ -400,6 +416,10 @@ def _time(
     since = started if from_start and started else None
     measured_from = since if since is not None else (changes[0]["at"] if changes else None)
     for entry in changes:
+        if "from" in entry and current is not None and ("no_wait" if entry["from"] is None else entry["from"]) != current:
+            # Entries were lost in between (review of the rebased P5A, note 3): the time since the last
+            # known change cannot be given to a wait, so it stays unclassified.
+            current = None
         if current is not None and since is not None:
             waits[current] = waits.get(current, 0.0) + max(0.0, seconds_between(since, entry["at"]))
         target = entry.get("to")
@@ -523,6 +543,9 @@ def _analyse(
     records = state["execution"]["phases"]
     order += [phase_id for phase_id in records if phase_id not in order]
     phases = [_phase(phase_id, records.get(phase_id), entries) for phase_id in order if isinstance(phase_id, str)]
+    answers = _owner_answers(state, entries)
+    for phase in phases:
+        phase["owner_answers"] = len(answers.get(phase["id"], set()))
     if not loops_recorded:
         for phase in phases:
             phase["repeat_findings"] = None  # not recorded, so unknown
@@ -533,7 +556,7 @@ def _analyse(
     final = outcome not in ("blocked", "needs_owner", "waiting", "paused", "limited", "in_progress", "planned")
     completed = [phase for phase in phases if phase["stage"] == "DONE"]
     reviewed = [phase for phase in phases if phase["reviews"]]
-    owner_answers = len(_events_of(entries, "owner_answered"))
+    owner_answers = len(set().union(*answers.values())) if answers else 0
     # A resume is written only after a pause: the two are one intervention.
     interventions = owner_answers + len(_events_of(entries, "pause_requested"))
     report = {
@@ -732,9 +755,8 @@ def render(report: dict[str, Any]) -> str:
     runs = report["runs"]
     fetched = any(isinstance(run.get("source"), dict) and run["source"].get("store") == "branch" for run in runs)
     lines = ["# Gvidanto run report", "", f"Generated {report['generated_at']} by Gvidanto {report['gvidanto']}. "
-             "Read only: no record was changed" + (
-                 "; the service branch was read with a Git fetch, as status reads it, and nothing else was sent."
-                 if fetched else " and nothing was sent.")]
+             "Read only: no record was changed and nothing was uploaded. Git may ask the origin which branches "
+             "it has, as status does" + ("; the service branch was read with a Git fetch." if fetched else ".")]
     if not runs:
         return "\n".join(lines + ["", "There is no Gvidanto run in this project yet."]) + "\n"
     if len(runs) > 1:

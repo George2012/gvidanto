@@ -26,6 +26,7 @@ import _support  # noqa: F401
 from gvidanto import cli, demo, handover, report
 from gvidanto import state as state_module
 from gvidanto.engine import BLOCKS, Engine
+from gvidanto.state import ANSWER_CHOICES, ANSWER_STOPS
 from gvidanto.store import LocalStore
 
 NOW = "2030-01-01T12:00:00Z"
@@ -167,7 +168,8 @@ class ReadOnlyTest(Scenarios):
         with unittest.mock.patch("socket.socket", side_effect=AssertionError("a network call")):
             code, out = self.cli("--repo", str(self.demo_project), "--at", NOW)
         self.assertEqual(code, cli.EXIT_OK)
-        self.assertIn("Read only: no record was changed and nothing was sent.", out)
+        self.assertIn("Read only: no record was changed and nothing was uploaded. Git may ask the origin which "
+                      "branches it has, as status does.", out)
 
 
 class RecordsCase(Scenarios):
@@ -721,6 +723,58 @@ class ReviewRoundSixTest(RecordsCase):
                 snapshot["files"]["events.jsonl"] = b"\n".join(kept) + b"\n"
                 journal_view = self.run_of(snapshot)["journal"]
                 self.assertEqual((journal_view["gaps"], len(journal_view["invalid_lines"])), (lost, 1))
+
+
+class RebasedReviewTest(RecordsCase):
+    """The review of P5A after its rebase onto P5."""
+
+    def with_answer(self, snapshot: dict) -> dict:
+        state = json.loads(snapshot["files"]["state.json"])
+        state["answers"] = [{"n": 1, "phase": "P1", "stop": ANSWER_STOPS[0], "choice": ANSWER_CHOICES[0],
+                             "quote": "q", "observation": "o", "revision": 3, "at": "2030-01-01T09:00:00Z"}]
+        snapshot["files"]["state.json"] = json.dumps(state).encode()
+        return snapshot
+
+    def test_an_answer_the_state_keeps_counts_without_its_journal_line(self) -> None:
+        """F1: the state keeps every answer of the owner with its phase, so a lost or damaged journal line
+        does not make a rescued phase look completed without rescue."""
+        stored = self.with_answer(self.snapshot())
+        lines = self.lines(stored)
+        last = json.loads(lines[-1])
+        entry = json.dumps({"event": "owner_answered", "n": 1, "phase": "P1", "at": last["at"], "v": 1,
+                            "seq": last["seq"] + 1, "revision": last["revision"]}).encode()
+        variants = {"journal line kept": lines + [entry], "journal line damaged": lines + [entry[:25]]}
+        for name, kept in variants.items():
+            snapshot = copy.deepcopy(stored)
+            snapshot["files"]["events.jsonl"] = b"\n".join(kept) + b"\n"
+            with self.subTest(name):
+                autonomy = self.run_of(snapshot)["autonomy"]
+                self.assertEqual((autonomy["owner_answers"], autonomy["completed_without_rescue"]), (1, 1))
+                self.assertGreaterEqual(autonomy["unplanned_interventions"], 1)
+        missing = copy.deepcopy(stored)
+        del missing["files"]["events.jsonl"]
+        with self.subTest("journal missing"):
+            run = self.run_of(missing)
+            self.assertEqual(run["autonomy"]["owner_answers"], 1)
+            self.assertLess(run["autonomy"]["completed_without_rescue"], run["autonomy"]["completed"])
+
+    def test_a_wait_is_not_measured_across_a_lost_change(self) -> None:
+        """Note 3: when the change that ended a wait is lost, the time up to the next change, which names
+        another wait as its start, is unclassified, not given to the earlier wait."""
+        snapshot = self.snapshot()
+        kept = []
+        for line in self.lines(snapshot):
+            entry = json.loads(line)
+            if entry.get("event") == "wait_changed" and entry.get("from") == "NEEDS_OWNER":
+                continue  # the end of the wait is lost
+            if entry.get("event") == "wait_changed" and entry.get("to") == "DONE":
+                entry["at"] = "2030-01-31T00:00:00Z"
+                line = json.dumps(entry).encode()
+            kept.append(line)
+        snapshot["files"]["events.jsonl"] = b"\n".join(kept) + b"\n"
+        time_view = self.run_of(snapshot)["time"]
+        self.assertEqual(time_view["waits"].get("NEEDS_OWNER", 0), 0)
+        self.assertGreater(time_view["unclassified_seconds"], 86400)
 
 
 class ReviewRoundSevenTest(unittest.TestCase):
