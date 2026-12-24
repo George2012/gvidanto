@@ -37,8 +37,8 @@ decisions are in [DECISIONS.md](DECISIONS.md).
 | P5 Live installation and records | Records that agree with what was merged, the open review notes of P4 closed, installation from GitHub and the fallback exercised live | A fresh profile installs the plugin from GitHub and a new session runs `/gvidanto:doctor`; the fallback is exercised in a native terminal |
 | P6 Supervised pilot on GitHub | Two phases of a small synthetic project run by the installed plugin in a private sandbox repository | Two real merges by the module with the reviewed SHA, the second phase from the first merge, no unauthorised or duplicate action |
 | P7 Scheduled recovery in the cloud | A run kept on a service branch, continued by a scheduled cloud session in a fresh checkout | A real scheduled session does exactly the next action once; the negative cases refuse |
-| P8 Hardening and Android | Distinct check and review waits, recorded wake-up consent, CI on the merge commit, a synthetic Android project and an eight-phase plan | Local Android, cloud recovery, Android CI and their combination reported separately |
-| P9 Release candidate | All criteria reconciled, a private release candidate with checksums, verdicts per mode of use | Reproducible package installed from the archive and from GitHub; GO/NO-GO per mode; no tag, release or submission |
+| P8 Hardening | Distinct check and review waits, recorded wake-up consent, CI on the merge commit, the guard of the branch store, longer plans run in owner-approved segments | Each change covered by tests and, where the pilot allows, by a live run; nothing tied to a particular product, language or platform |
+| P9 Release and directory submission | All criteria reconciled, version 0.1.0 released, the plugin submitted to the official Claude plugin directory and its first approved version published | The listing installs in a clean profile; GO/NO-GO per mode of use; later versions are published only by an explicit owner decision |
 
 ### P0 Environment check
 
@@ -194,12 +194,11 @@ removes a schedule (D-077).
 | P7-AC4 | Whether recovery from a service branch can be made safe in a repository with active CI workflows is investigated; the result and the default (refusal, D-047) are documented. | R-WAIT-5 |
 | P7-AC5 | Linux results (including real symbolic links) from the cloud session are recorded separately from the Windows results. | R-ENV-2 |
 
-### P8 Hardening and Android
+### P8 Hardening
 
-Scope: the engine changes that the pilots need, and a synthetic Android
-project. Local Android, cloud recovery, Android CI and their combination are
-reported separately; two independent successes are not reported as a
-combined one.
+Scope: the engine changes the pilots call for. Gvidanto stays general: no
+part of it depends on a particular product, application, language or
+development platform.
 
 | ID | Criterion | Spec |
 | --- | --- | --- |
@@ -207,23 +206,27 @@ combined one.
 | P8-AC2 | The wake-ups the owner agrees to are recorded at intake and reported at completion. | R-WAIT-8 |
 | P8-AC3 | After a merge the run waits for the target's CI on the actual merge commit and handles success, failure, pending, no CI, a timeout and an unreadable result. | R-WAIT-2, R-ACC-4 |
 | P8-AC4 | The guard of the branch store is reviewed; refusal stays the default. | R-WAIT-5 |
-| P8-AC5 | A synthetic Android project (Kotlin DSL, a pinned official Gradle wrapper, a JVM module and a minimal app) with `python3 tools/verify.py unit|lint|debug`, and an emulator smoke test where an emulator is available. | R-ACC-2 |
-| P8-AC6 | Gated progression with a real pull request and the target's CI, within the owner's budget and with no extra spending; when billing or rights cannot be verified, hosted CI is `NOT_RUN`. | R-ENV-5, R-ZERO-2 |
-| P8-AC7 | An eight-phase plan split into runs A (phases 1–2), B (3–4), C (5–7) and D (8), with an owner decision at each boundary. | R-ACC-2 |
+| P8-AC5 | A plan longer than one run is carried out in segments the owner approves at each boundary, with the state and the decisions of each segment kept. | R-ACC-2, R-GOAL-4 |
+| P8-AC6 | Every change is covered by tests; where the sandbox allows it, by a live run as well, reported separately from the tests. | R-GOAL-2 |
 
-### P9 Release candidate
+### P9 Release and directory submission
 
-Scope: reconciliation of all criteria, a private release candidate and
-verdicts per mode of use. No tag, GitHub release, upload or catalogue
-submission.
+Scope: reconciliation of all criteria, the release of version 0.1.0, the
+submission to the official Claude plugin directory and the publication of
+its first approved version (owner decision of 2026-12-24, which replaces the
+earlier rule "no release or catalogue submission"). Every later version is
+published only by an explicit decision of the owner; nothing publishes
+automatically.
 
 | ID | Criterion | Spec |
 | --- | --- | --- |
-| P9-AC1 | Every criterion of P0 to P8 has a status with evidence; manifest, marketplace file, module and documents name the same version, and that version is not yet used by a tag or release. | R-GOAL-2 |
+| P9-AC1 | Every criterion of P0 to P8 has a status with evidence; manifest, marketplace file, module and documents name the same version, and that version is not used by an earlier tag or release. | R-GOAL-2 |
 | P9-AC2 | The packaging tests, `demo --handover`, `acceptance` (all four scenarios, not `--fast`) and `package` twice into different fresh folders outside the checkout pass; the archives are identical byte for byte, with SHA-256 and inspected contents. | section 12, section 13 |
 | P9-AC3 | The plugin installed from the unpacked archive in a clean profile matches a fresh installation from GitHub. | R-COMPAT-2 |
-| P9-AC4 | Release notes, installation and rollback instructions are in the pull request; the archive is not committed. | section 13 |
-| P9-AC5 | Separate GO/NO-GO verdicts with reasons for supervised local use, unattended merges on GitHub, scheduled recovery in the cloud, Android with CI, and release readiness. | R-GOAL-2, R-ACC-7 |
+| P9-AC4 | Release notes, installation, rollback and removal instructions, and the documents the directory requires, are in the repository; the archive is not committed. | section 13 |
+| P9-AC5 | The submission meets the directory's documented requirements; its findings are fixed and the plugin resubmitted until it is accepted; the owner performs the personal steps (account, legal acknowledgements). | R-COMPAT-3 |
+| P9-AC6 | The public listing is verified and the listed version installs and runs `/gvidanto:doctor` in a clean profile. | R-COMPAT-2, R-ACC-7 |
+| P9-AC7 | Separate GO/NO-GO verdicts with reasons for supervised local use, unattended merges on GitHub, scheduled recovery in the cloud, and the published release. | R-GOAL-2, R-ACC-7 |
 
 ## Continuing in a new session
 

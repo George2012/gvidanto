@@ -21,8 +21,8 @@ listed separately in the [verification report](VERIFICATION.md).
 | P5 Live installation and records | In progress | Records brought in line with the merged history, the notes of the last P4 review closed, rules a private repository's plan does not offer (D-089), installation from GitHub and the fallback exercised live |
 | P6 Supervised pilot on GitHub | Not started | |
 | P7 Scheduled recovery in the cloud | Not started | |
-| P8 Hardening and Android | Not started | |
-| P9 Release candidate | Not started | |
+| P8 Hardening | Not started | |
+| P9 Release and directory submission | Not started | |
 
 ## P0 criteria
 
