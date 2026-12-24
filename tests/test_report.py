@@ -706,6 +706,21 @@ class ReviewRoundFiveTest(RecordsCase):
         with self.assertRaises(ValidationError):
             LocalStore._parse_index(b"[" * 200_000 + b"]" * 200_000)
 
+
+class ReviewRoundSixTest(RecordsCase):
+    """The sixth review: lines lost at the start together with damage further on."""
+
+    def test_lost_first_lines_and_a_damaged_line_later(self) -> None:
+        snapshot = self.snapshot()
+        lines = self.lines(snapshot)
+        for lost in (1, 2, 3):
+            with self.subTest(lost=lost):
+                kept = list(lines[lost:])
+                kept[5] = kept[5][:20]  # a line cut off and closed by the store keeps its number
+                snapshot["files"]["events.jsonl"] = b"\n".join(kept) + b"\n"
+                journal_view = self.run_of(snapshot)["journal"]
+                self.assertEqual((journal_view["gaps"], len(journal_view["invalid_lines"])), (lost, 1))
+
 class SnapshotTest(unittest.TestCase):
     """A local snapshot is consistent only when no writer was at work while it was read."""
 

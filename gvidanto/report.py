@@ -1,10 +1,10 @@
 """The report of a run: what finished, what the checks and reviews found, and what took time or the owner.
 
 Reads only. The numbers come from the records the store keeps: the state
-(``state.json``), the journal (``events.jsonl``) and the stored review and
-verification records. They are read as one snapshot: a local store reads
-the state before and after the rest, and a service-branch store reads every
-file from one commit. Making a report takes no lease and changes no state,
+(``state.json``) and the journal (``events.jsonl``), read as one snapshot,
+and the names of the stored review and verification records, which are
+counted, not read. A local store reads the state before and after the
+rest, and a service-branch store reads every file from one commit. Making a report takes no lease and changes no state,
 right or commit. A service branch is read through Git, as ``status`` reads
 it: Git may fetch from the origin and update ``FETCH_HEAD`` and the
 remote-tracking branch. Nothing else is sent. No model is asked.
@@ -87,8 +87,8 @@ OBSERVATIONS = {
     "duplicate_merges": "{n} pull request(s) show more than one merge record.",
     "journal_partial": "The journal is incomplete or damaged; the counts that need it may be low.",
     "journal_unnumbered": "The journal predates numbered entries: gaps and duplicates cannot be detected.",
-    "journal_partly_numbered": "Part of the journal has no numbered entries: gaps and duplicates are detected "
-    "only in the numbered part, and the agent actions issued are not counted.",
+    "journal_partly_numbered": "Part of the journal has no numbered entries: duplicates are detected only "
+    "among numbered ones, and the agent actions issued are not counted.",
     "waits_unrecorded": "The journal records no wait changes: the time cannot be divided into waits.",
     "snapshot_moving": "The run was being written while it was read, or a writer left its lock behind; run the "
     "report again.",
@@ -172,13 +172,9 @@ def journal(data: bytes | None) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     torn = not text.endswith("\n")
     seen_seq: set[int] = set()
     numbers: list[int] = []
-    repeated: list[int] = []
-    blank: list[int] = []
-    unnumbered: list[int] = []
+    line_of: dict[int, int] = {}
     for number, line in enumerate(lines, start=1):
         if not line.strip():
-            if number < len(lines):  # the text after the last line break is no line
-                blank.append(number)
             continue
         try:
             entry = json.loads(line)
@@ -198,28 +194,23 @@ def journal(data: bytes | None) -> tuple[list[dict[str, Any]], dict[str, Any]]:
         # Only a number shows that an entry is repeated: two unnumbered entries alike may both have happened.
         if seq is not None and seq in seen_seq:
             coverage["duplicates"] += 1
-            repeated.append(number)
             continue
         if seq is not None:
             seen_seq.add(seq)
             numbers.append(seq)
-        else:
-            unnumbered.append(number)
+            line_of[seq] = number
         entries.append(entry)
     coverage["entries"] = len(entries)
     coverage["numbered"] = len(numbers)
     # Numbered from its first line and in every entry: only such a journal holds every change of the store.
     coverage["from_start"] = bool(numbers) and min(numbers) == 1 and len(numbers) == len(entries)
     if numbers:
-        # Lines that are damaged keep their number: they are not missing, only unreadable.
-        # A line repeated in the file holds its own number too: the next entry counts it. So does an empty
-        # line, as the store numbers entries by the lines before them.
-        # An entry without a number (an older version wrote it) holds its line, too. Numbers count from the
-        # first line of the file, so lines lost at its start are gaps as well. The count is arithmetic: a
-        # number somebody wrote very high gives many gaps, never a long loop.
-        known = set(numbers) | set(coverage["invalid_lines"]) | set(repeated) | set(blank) | set(unnumbered)
+        # The store numbers an entry by the lines before it, so every line of the file holds one number:
+        # damaged, empty, repeated and unnumbered lines too. The entry with the highest number therefore
+        # stands on that line unless lines before it were lost; the difference is the gaps. Counted, never
+        # walked: a number somebody wrote very high gives many gaps, not a long loop.
         high = max(numbers)
-        coverage["gaps"] = high - sum(1 for n in known if 1 <= n <= high)
+        coverage["gaps"] = max(0, high - line_of[high])
     previous = None
     for entry in entries:
         at = entry.get("at")
