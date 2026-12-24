@@ -570,6 +570,67 @@ class ReviewRoundThreeTest(RecordsCase):
         self.assertFalse(answer["ok"])
         self.assertIn("message", answer["error"])
 
+
+class ReviewRoundFourTest(RecordsCase):
+    """The fourth review: a line nested too deep, and counts that older records cannot give."""
+
+    def test_a_line_nested_too_deep_is_damage(self) -> None:
+        snapshot = self.snapshot()
+        deep = b'{"event": "x", "a": ' + b"[" * 200_000 + b"]" * 200_000 + b"}\n"
+        snapshot["files"]["events.jsonl"] += deep
+        found = report.build([snapshot, self.snapshot()], now=NOW, version="0.1.0")
+        self.assertEqual([run["readable"] for run in found["runs"]], [True, True])
+        self.assertEqual(len(found["runs"][0]["journal"]["invalid_lines"]), 1)
+
+    def test_an_older_journal_does_not_count_the_actions_issued(self) -> None:
+        snapshot = self.snapshot()
+        old = []
+        for line in self.lines(snapshot):
+            entry = json.loads(line)
+            if entry["event"] in ("wait_changed", "action_issued", "action_resolved"):
+                continue
+            for key in ("v", "seq", "revision"):
+                entry.pop(key)
+            old.append(json.dumps(entry).encode())
+        snapshot["files"]["events.jsonl"] = b"\n".join(old) + b"\n"
+        found = report.build([snapshot], now=NOW, version="0.1.0")
+        self.assertIsNone(found["runs"][0]["recovery"]["actions_issued"])
+        self.assertIn("unknown agent action(s) issued", report.render(found))
+        self.assertIsNone(report.share(found)["runs"][0]["recovery"]["actions_issued"])
+        self.assertEqual(self.records(self.demo_project)[0]["files"]["events.jsonl"][:1], b"{")
+        self.assertGreater(self.run_of(self.snapshot())["recovery"]["actions_issued"], 0)
+
+    def test_a_journal_numbered_only_in_part_says_so(self) -> None:
+        snapshot = self.snapshot()
+        lines = self.lines(snapshot)
+        first = json.loads(lines[0])
+        for key in ("v", "seq", "revision"):
+            first.pop(key)
+        snapshot["files"]["events.jsonl"] = b"\n".join([json.dumps(first).encode(), *lines[1:]]) + b"\n"
+        run = self.run_of(snapshot)
+        codes = [item["code"] for item in run["observations"]]
+        self.assertEqual(run["journal"]["fields"], "partial")
+        self.assertIn("journal_partly_numbered", codes)
+        self.assertNotIn("journal_unnumbered", codes)
+        self.assertIsNone(run["recovery"]["actions_issued"])
+
+    def test_a_run_from_before_the_loop_records_has_unknown_repeat_findings(self) -> None:
+        snapshot = self.snapshot()
+        state = json.loads(snapshot["files"]["state.json"])
+        state["schema"] = 3
+        for key in ("loop_limits", "issued", "limit", "answers"):
+            state.pop(key, None)
+        for record in state["execution"]["phases"].values():
+            record.pop("loop")
+            record.pop("disputes")
+        snapshot["files"]["state.json"] = json.dumps(state).encode()
+        run = self.run_of(snapshot)
+        self.assertTrue(run["readable"])
+        self.assertIsNone(run["review"]["repeat_findings"])
+        self.assertEqual({phase["repeat_findings"] for phase in run["phases"]}, {None})
+        report.share(report.build([snapshot], now=NOW, version="0.1.0"))
+        self.assertEqual(self.run_of(self.snapshot())["review"]["repeat_findings"], 0)
+
 class SnapshotTest(unittest.TestCase):
     """A local snapshot is consistent only when no writer was at work while it was read."""
 

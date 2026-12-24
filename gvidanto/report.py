@@ -87,6 +87,8 @@ OBSERVATIONS = {
     "duplicate_merges": "{n} pull request(s) show more than one merge record.",
     "journal_partial": "The journal is incomplete or damaged; the counts that need it may be low.",
     "journal_unnumbered": "The journal predates numbered entries: gaps and duplicates cannot be detected.",
+    "journal_partly_numbered": "Part of the journal predates numbered entries: gaps and duplicates are detected "
+    "only in the numbered part, and the agent actions issued are not counted.",
     "waits_unrecorded": "The journal records no wait changes: the time cannot be divided into waits.",
     "snapshot_moving": "The run was being written while it was read, or a writer left its lock behind; run the "
     "report again.",
@@ -178,7 +180,7 @@ def journal(data: bytes | None) -> tuple[list[dict[str, Any]], dict[str, Any]]:
             continue
         try:
             entry = json.loads(line)
-        except ValueError:
+        except (ValueError, RecursionError):  # a line nested too deep is damage too
             entry = None
         if not isinstance(entry, dict) or not isinstance(entry.get("event"), str):
             if torn and number == len(lines):
@@ -424,7 +426,9 @@ def _time(
     }
 
 
-def _recovery(state: dict[str, Any], entries: list[dict[str, Any]]) -> dict[str, Any]:
+def _recovery(state: dict[str, Any], entries: list[dict[str, Any]], *, from_start: bool) -> dict[str, Any]:
+    """What recovery the records show. Issued actions are journalled only by a store that numbers its
+    entries: in a journal that does not start numbered, their count is unknown (``None``)."""
     operations = [item for item in state["operations"] if isinstance(item, dict)]
     merged: dict[int, set[str]] = {}
     for entry in _events_of(entries, "merged"):
@@ -433,7 +437,7 @@ def _recovery(state: dict[str, Any], entries: list[dict[str, Any]]) -> dict[str,
             merged.setdefault(pr, set()).add(entry["merge_sha"])
     issued = {_key(entry.get("id")) for entry in _events_of(entries, "action_issued", "action_reissued")}
     return {
-        "actions_issued": len({item for item in issued if isinstance(item, str)}),
+        "actions_issued": len({item for item in issued if isinstance(item, str)}) if from_start else None,
         "reissued": len(_events_of(entries, "action_reissued")),
         "restored": len(_events_of(entries, "work_restored")),
         "not_restored": len(_events_of(entries, "work_not_restored")),
@@ -490,25 +494,33 @@ def analyse(snapshot: dict[str, Any], *, now: str) -> dict[str, Any]:
     }
     files = snapshot.get("files") or {}
     try:
-        state = validate_state(upgrade(json.loads(files["state.json"].decode("utf-8"))))
+        raw = json.loads(files["state.json"].decode("utf-8"))
+        # Failures of the review loop are recorded from schema 4 on; an older run has none to count.
+        loops_recorded = isinstance(raw, dict) and _int(raw.get("schema")) is not None and raw["schema"] >= 4
+        state = validate_state(upgrade(raw))
     except Exception as error:  # noqa: BLE001 - an unreadable run is reported, never guessed
         reason = snapshot.get("error", {}).get("code") if isinstance(snapshot.get("error"), dict) else None
         return {**base, "readable": False, "class": None, "outcome": "unknown",
                 "reason": reason or type(error).__name__}
     try:
-        return _analyse(base, state, files, now=now)
-    except (TypeError, ValueError, KeyError, AttributeError):
+        return _analyse(base, state, files, now=now, loops_recorded=loops_recorded)
+    except (TypeError, ValueError, KeyError, AttributeError, RecursionError):
         # A record of a type no check expected (a service branch can be written by others): unknown, not a crash.
         return {**base, "readable": False, "class": None, "outcome": "unknown", "reason": "malformed_records"}
 
 
-def _analyse(base: dict[str, Any], state: dict[str, Any], files: dict[str, bytes], *, now: str) -> dict[str, Any]:
+def _analyse(
+    base: dict[str, Any], state: dict[str, Any], files: dict[str, bytes], *, now: str, loops_recorded: bool = True
+) -> dict[str, Any]:
     entries, coverage = journal(files.get("events.jsonl"))
     plan = state["plan"] if isinstance(state["plan"], dict) else {}
     order = [item.get("id") for item in plan.get("phases") or [] if isinstance(item, dict)]
     records = state["execution"]["phases"]
     order += [phase_id for phase_id in records if phase_id not in order]
     phases = [_phase(phase_id, records.get(phase_id), entries) for phase_id in order if isinstance(phase_id, str)]
+    if not loops_recorded:
+        for phase in phases:
+            phase["repeat_findings"] = None  # not recorded, so unknown
     status = base["status"] if base["status"] in ("active", "archived") else "archived"
     run_class = _class(state)
     outcome = _outcome(state, phases, status, run_class)
@@ -540,7 +552,7 @@ def _analyse(base: dict[str, Any], state: dict[str, Any], files: dict[str, bytes
             "first_review_pass": sum(1 for phase in reviewed if phase["first_review_pass"]),
             "phases_reviewed": len(reviewed),
             "caught_after_checks": sum(phase["caught_after_checks"] for phase in phases),
-            "repeat_findings": sum(phase["repeat_findings"] for phase in phases),
+            "repeat_findings": sum(phase["repeat_findings"] for phase in phases) if loops_recorded else None,
             "fix_rounds": sum(phase["fix_rounds"] for phase in phases),
             "fixes": sum(phase["fixes"] for phase in phases),
             "disputes": sum(phase["disputes"] for phase in phases),
@@ -555,7 +567,7 @@ def _analyse(base: dict[str, Any], state: dict[str, Any], files: dict[str, bytes
             "completed": len(completed),
         },
         "time": _time(state, entries, final=final, now=now, from_start=coverage["from_start"]),
-        "recovery": _recovery(state, entries),
+        "recovery": _recovery(state, entries, from_start=coverage["from_start"]),
         "journal": {**coverage, "fields": _fields(coverage)},
         "block": _block(state, status),
         "next": _next(state, status),
@@ -579,8 +591,10 @@ def _observations(report: dict[str, Any]) -> list[dict[str, Any]]:
         found.append(("duplicate_merges", recovery["duplicate_merges"]))
     if _partial(journal_view):
         found.append(("journal_partial", 0))
-    if journal_view["entries"] and journal_view["fields"] != "full":
+    if journal_view["entries"] and journal_view["fields"] == "none":
         found.append(("journal_unnumbered", 0))
+    elif journal_view["fields"] == "partial":
+        found.append(("journal_partly_numbered", 0))
     if journal_view["entries"] and journal_view["fields"] != "full" and not report["time"]["waits"]:
         found.append(("waits_unrecorded", 0))
     if not report["consistent"]:
@@ -637,6 +651,10 @@ def _source(run: dict[str, Any]) -> str:
     return "this checkout (.gvidanto)"
 
 
+def _count(value: int | None) -> str:
+    return "unknown" if value is None else str(value)
+
+
 def render_run(run: dict[str, Any]) -> list[str]:
     title = run["project_id"] or "(unnamed run)"
     lines = [f"## Run {title} ({run['status']})", ""]
@@ -659,7 +677,7 @@ def render_run(run: dict[str, Any]) -> list[str]:
         f"- Owner: {autonomy['expected_approvals']} expected approval(s) at intake or order, "
         f"{autonomy['unplanned_interventions']} unplanned intervention(s); completed without rescue: "
         f"{_ratio(autonomy['completed_without_rescue'], autonomy['completed'])}.",
-        f"- Recovery: {recovery['actions_issued']} agent action(s) issued, {recovery['reissued']} reissued, "
+        f"- Recovery: {_count(recovery['actions_issued'])} agent action(s) issued, {recovery['reissued']} reissued, "
         f"{recovery['restored']} work tree(s) restored ({recovery['not_restored']} not), {recovery['write_retries']} "
         f"write retr(ies), {recovery['open_writes'] + recovery['unknown_writes']} write(s) without a confirmed "
         f"result, {recovery['pull_requests_merged']} pull request(s) merged, {recovery['duplicate_merges']} with "
@@ -746,7 +764,7 @@ def summary_line(state: dict[str, Any]) -> str | None:
     """
     try:
         return _summary_line(state)
-    except (TypeError, ValueError, KeyError, AttributeError):
+    except (TypeError, ValueError, KeyError, AttributeError, RecursionError):
         return None  # the status of a run never fails because of its summary
 
 
