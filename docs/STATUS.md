@@ -17,7 +17,12 @@ listed separately in the [verification report](VERIFICATION.md).
 | P1 Working minimum | Merged | Engine, three roles, both input modes, survey and planning, one phase with verification and review, generated documents, pause and resume, offline demo |
 | P2 GitHub and storage | Merged | GitHub interface with REST and simulator implementations, merge gate, CI waiting, rights with scope and expiry, journal of external writes, lease, store on a service branch, `observe` |
 | P3 Full cycle | Merged | Merge through the GitHub interface, check after the merge, the next phase from the updated target, pause before every write, foreign pull requests, two-phase demo; loop protection, disputes settled by a fresh expert, the wait states of an idle or limited run |
-| P4 Cloud and local release | In progress (parts A and B committed; review rounds 1 to 4 answered, awaiting review round 5) | Part A: the owner's answer to a stop, continuation in a fresh checkout with a new session, the wake-up template and the continuation handler, the reproducible package, the offline acceptance command; the last review of P3 answered. Part B: the repository as a marketplace, the fallback into a project's `.claude/`, a clean installation and removal checked with an isolated configuration, the MIT licence, `start`, `pause` and `resume` for the owner only, the English README and user guide, the verification report |
+| P4 Cloud and local release | Merged (review round 5 passed; follow-ups: the icon, D-088, and the icon and packaging tests) | Part A: the owner's answer to a stop, continuation in a fresh checkout with a new session, the wake-up template and the continuation handler, the reproducible package, the offline acceptance command; the last review of P3 answered. Part B: the repository as a marketplace, the fallback into a project's `.claude/`, a clean installation and removal checked with an isolated configuration, the MIT licence, `start`, `pause` and `resume` for the owner only, the English README and user guide, the verification report |
+| P5 Live installation and records | In progress | Records brought in line with the merged history, the notes of the last P4 review closed, rules a private repository's plan does not offer (D-089), installation from GitHub and the fallback exercised live |
+| P6 Supervised pilot on GitHub | Not started | |
+| P7 Scheduled recovery in the cloud | Not started | |
+| P8 Hardening and Android | Not started | |
+| P9 Release candidate | Not started | |
 
 ## P0 criteria
 
@@ -95,6 +100,16 @@ listed separately in the [verification report](VERIFICATION.md).
 | P4-AC7 | Done | `gvidanto/acceptance.py`, the command `acceptance`, the network guard in `gvidanto/proc.py`; `tests/test_acceptance.py` (each scenario reported, a recorded network attempt fails a scenario that claims success, a broken scenario does not stop the others, exit codes), `tests/test_proc.py` (`NetworkGuardTest`: named remotes, also with `/` in the name, `ls-remote` without a name, `remote update`, `fetch --all`, `pull --all`, `push --all`, `remote show`, `prune` and `set-head --auto`, `archive --remote`, `remote add -f`) |
 | P4-AC8 | Done | `docs/VERIFICATION.md`: live checks, simulations (R-ACC-1 to R-ACC-8 with the test names) and the scenarios not run with their exact steps, in three separate tables, with the environment; linked from `README.md` and from this file |
 | P4-AC9 | Done | The command `answer`; `tests/test_engine.py` (`OwnerAnswerTest`: `fix` grants exactly one round, and when that round fails the run stops for the owner again with `loop` (D-073, `owner_since`), `stop-phase` ends the phase and leaves the pull request open, an answer whose save dies changes nothing and the next one is taken once, an unsettled dispute answered with `fix` goes back to the owner on a new dispute; a `fix` keeps what an expert of the unfinished dispute decided, also in the report that ended it undecided (a rejected finding is not fixed, an upheld one is fixed as upheld); the owner's round is exactly one round whatever stopped the run: after an unsettled dispute (default limits, no unsuccessful round yet) a failing round or a review that still requests changes stops for the owner again, a second `fix` works the same, a successful round goes on to the merge gate; `NextActionTest`: only such a stop takes an answer), `tests/test_loop.py` (the owner's round is one round and its failure stops, whatever the limits say), `tests/test_guide.py` (each command is named only for a real message of the user), `tests/test_cli.py` (refusals and usage), `tests/test_state.py` (schema 5 and its upgrade) |
+
+## P5 criteria
+
+| ID | State | Evidence |
+| --- | --- | --- |
+| P5-AC1 | Done | This file, `docs/CAPABILITIES.md`, `docs/VERIFICATION.md`, `docs/GUIDE.md` and `README.md`; the results of P4 are kept in their own section of `docs/VERIFICATION.md` with the commit they ran on, the results of P5 in a section of their own |
+| P5-AC2 | Done | F1: `gvidanto/proc.py` recognises a remote by the list `git remote` gives (`tests/test_proc.py`, `test_a_remote_whose_name_no_pattern_lists_is_checked`, which fails with the previous code for every form it names); D-079 amended. F2: `docs/CAPABILITIES.md` marks four rows `PASS (offline simulation)` and defines that status (`tests/test_docs.py`, `CapabilityStatusTest`). F3: the docstring of `state.upgrade` and P4-AC9 above describe `owner_since` (`tests/test_docs.py`, `RetiredWordingTest`) |
+| P5-AC3 | Pending | Installation from the GitHub repository in a fresh profile with a new session; see `docs/VERIFICATION.md`, section P5 |
+| P5-AC4 | Done (Windows, live) | `docs/VERIFICATION.md`, section P5: the fallback installed and removed from PowerShell; `/gvidanto-status` and `/gvidanto-continue` run in live sessions from the copy (the second refuses); a repeated installation writes nothing; a changed file stops the removal and is kept; the user's own files stay; with the plugin enabled the fallback is refused |
+| P5-AC5 | Pending | Full suite on every installed Python on the merged default branch and on the head; see `docs/VERIFICATION.md`, section P5 |
 
 ## Known gaps
 
@@ -293,6 +308,6 @@ listed separately in the [verification report](VERIFICATION.md).
 
 ## Next step
 
-Review round 5 of P4 (the answer to review round 4). The scenarios marked
-`NOT_RUN` in `docs/VERIFICATION.md` stay open until an environment for them
-exists; installation from GitHub can be checked after the merge.
+Finish P5 (installation from GitHub with a new session, the full suite on
+the head), then its review. P6 runs the plugin in a private sandbox; see
+`docs/PLAN.md` for P6 to P9.

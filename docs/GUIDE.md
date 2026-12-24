@@ -45,6 +45,9 @@ fallback, never both (R-COMPAT-2).
 
 The same from a terminal: `claude plugin marketplace add George2012/gvidanto`,
 then `claude plugin install gvidanto@gvidanto`. Start a new session afterwards.
+On Windows, type the commands and the slash commands of a headless session
+(`claude -p "/gvidanto-status"`) in PowerShell or `cmd`: Git Bash rewrites an
+argument that starts with `/` into a path unless `MSYS_NO_PATHCONV=1` is set.
 
 ### Local, from a clone or from the package
 
@@ -561,6 +564,11 @@ likely to meet:
 - The service branch is offered only where no workflow is active, no
   deployment exists and its rules can be read; everybody who can push to the
   repository can also push to it.
+- On GitHub's free plan a private repository has no rulesets and no branch
+  protection: GitHub refuses to show them ("Upgrade to GitHub Pro or make
+  this repository public …") and enforces none. Gvidanto reads that answer as
+  "no such rules" for a private repository only, notes it at the merge gate,
+  and `doctor` names it (D-089). Every other refused read still stops a merge.
 - The Implementer is kept to its work tree by instruction, and the checks of
   your project run without credentials but not in a sandbox.
 - The merge request names the head SHA, which guards the head only: the base
