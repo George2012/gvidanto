@@ -366,6 +366,44 @@ class NetworkGuardTest(unittest.TestCase):
         self.assertEqual(len(text.splitlines()), len(refused))
         self.assertNotIn("secret", text)
 
+    def test_a_remote_git_lists_nowhere_or_cannot_name_is_checked(self) -> None:
+        """Review round 1 of P5, F1: remotes in ``.git/branches`` or ``.git/remotes``, or set only by ``-c``."""
+        repo = self.tmp / "repo"
+        with self.guarded():
+            proc.run(["git", "init", "--quiet", str(repo)])
+            (repo / ".git" / "branches").mkdir(exist_ok=True)
+            (repo / ".git" / "branches" / "br").write_text(
+                "https://user:secret1@example.invalid/b.git\n", encoding="utf-8")
+            (repo / ".git" / "remotes").mkdir(exist_ok=True)
+            (repo / ".git" / "remotes" / "rm").write_text(
+                "URL: https://user:secret2@example.invalid/r.git\nPull: refs/heads/main:refs/heads/main\n",
+                encoding="utf-8")
+            config = ["-c", "remote.ev.url=https://user:secret3@example.invalid/e.git"]
+            push_only = ["-c", "remote.pv.url=.", "-c", "remote.pv.pushurl=https://user:secret4@example.invalid/p.git"]
+            refused = [
+                ["git", "-C", str(repo), "fetch", "br"],
+                ["git", "-C", str(repo), "pull", "br", "main"],
+                ["git", "-C", str(repo), "push", "br", "HEAD:refs/heads/main"],
+                ["git", "-C", str(repo), "fetch", "rm"],
+                ["git", "-C", str(repo), "ls-remote", "rm"],
+                ["git", "-C", str(repo), *config, "fetch", "ev"],
+                ["git", "-C", str(repo), *config, "push", "ev", "HEAD:refs/heads/main"],
+                ["git", "-C", str(repo), *push_only, "push", "pv", "HEAD:refs/heads/main"],
+            ]
+            for argv in refused:
+                with self.subTest(argv=argv[3:]):
+                    with self.assertRaises(errors.NetworkOff) as caught:
+                        proc.run(argv, timeout=30)
+                    self.assertIn("through the remote ", caught.exception.message)
+            # Not refused: the fetch address of the push-only remote is local, and a refspec is no remote.
+            for argv in (["git", "-C", str(repo), *push_only, "fetch", "pv"],
+                         ["git", "-C", str(repo), "fetch", ".", "HEAD:main"]):
+                with self.subTest(argv=argv[3:]):
+                    proc.run(argv, timeout=30)
+        text = self.log.read_text(encoding="utf-8")
+        self.assertEqual(len(text.splitlines()), len(refused))
+        self.assertNotIn("secret", text)
+
     def test_a_child_keeps_the_log_its_caller_named_and_otherwise_gets_this_one(self) -> None:
         """An acceptance run inside the tests records its children's attempts in its own log."""
         script = "import os; print(os.environ.get('GVIDANTO_NETWORK_LOG'))"

@@ -73,8 +73,8 @@ _PROGRAM_SUFFIXES = (".exe", ".cmd", ".bat", ".com")
 def _could_name_remote(part: str) -> bool:
     """Whether an argument could be the name of a remote. Git accepts far more than a pattern could
     list (``up/stream``, ``_up``, ``my@remote``, ``up+stream``, ``üp``; review round 5 of P4, F1), so
-    every argument that is not an option is a candidate; :func:`named_remote_attempt` keeps only the
-    candidates that ``git remote`` lists for the repository.
+    every argument that is not an option is a candidate, and :func:`named_remote_attempt` asks Git for
+    the addresses of each one.
     """
     return bool(part) and not part.startswith("-")
 
@@ -170,8 +170,8 @@ def _git_split(parts: Sequence[str]) -> tuple[list[str], str, list[str]]:
 def _named_remotes(command: str, rest: Sequence[str]) -> list[str]:
     """The names of remotes a Git command may reach: its positional names, ``--repo=``, else ``origin``.
 
-    These are candidates only: :func:`named_remote_attempt` keeps those that
-    ``git remote`` lists, so a refspec or a branch is never looked up.
+    These are candidates only: :func:`named_remote_attempt` asks Git for the
+    addresses of each, and Git gives a refspec or a branch back unchanged.
     """
     names: list[str] = []
     positional = 0
@@ -258,9 +258,11 @@ def named_remote_attempt(argv: Sequence[str], *, cwd: str | None = None,
     and ``pull --all`` are checked against every remote of the repository;
     ``remote show``, ``remote prune`` and ``remote set-head --auto`` against
     the remotes they name, ``archive --remote`` against the remote it
-    names. Every argument that ``git remote`` lists for the repository is a
-    name, whatever its spelling (``up/stream``, ``_up``, ``my@remote``,
-    ``üp``); other arguments are not looked up. A group named on the
+    names. Every argument that is not an option is read as a possible name,
+    whatever its spelling (``up/stream``, ``_up``, ``my@remote``, ``üp``),
+    with ``ls-remote --get-url`` as well, so a remote defined only by ``-c``
+    or in ``.git/branches`` or ``.git/remotes`` is found too; an argument
+    that names no remote comes back unchanged and is not counted. A group named on the
     command line, a path that ``insteadOf`` rewrites into an address, a
     ``host:path`` address without a user and the other forms D-079 lists are
     left to ``GIT_ALLOW_PROTOCOL=file``.
@@ -295,33 +297,40 @@ def named_remote_attempt(argv: Sequence[str], *, cwd: str | None = None,
         names = list(remote_names)
     else:
         names = [] if update else _named_remotes(command, rest)
-    try:
-        existing = _every_remote(git, prefix, cwd, lookup_env)
-    except (OSError, subprocess.SubprocessError):
-        return f"git {command} through remotes whose names could not be read"
     if update or (command in ("fetch", "pull") and "--all" in rest):
         # ``remote update`` and ``--all`` reach remotes by group or by configuration (review round 2 of
         # P4, N1): every remote of the repository is checked, which covers whatever they select.
-        names += existing
+        try:
+            names += _every_remote(git, prefix, cwd, lookup_env)
+        except (OSError, subprocess.SubprocessError):
+            return f"git {command} through remotes whose names could not be read"
         if update:
             command = "remote update"
-    else:
-        # Only an argument that names a remote of the repository can reach one (review round 5 of P4,
-        # F1): a refspec, a branch or a path is not looked up, and no name is missed for its spelling.
-        names = [name for name in names if name in existing]
     for name in dict.fromkeys(names):
+        # Each candidate is read three ways (review round 1 of P5, F1): ``remote get-url`` gives every
+        # address of a configured remote; ``ls-remote --get-url`` also resolves a remote defined only by
+        # ``-c`` or in the old files ``.git/branches`` and ``.git/remotes``, and gives an argument that
+        # names no remote back unchanged, which is not an address it reaches; for ``push``, the push
+        # addresses set only by ``-c`` are read from the configuration.
+        lookups: list[list[str]] = [
+            ["remote", "get-url", "--all", *(["--push"] if command == "push" else []), name],
+            ["ls-remote", "--get-url", name],
+        ]
+        if command == "push":
+            lookups.append(["config", "--get-all", f"remote.{name}.pushurl"])
         urls: list[str] = []
-        for mode in (["--push"],) if command == "push" else ([],):
+        for lookup in lookups:
             try:
                 done = subprocess.run(
-                    [git, *prefix[1:], "remote", "get-url", "--all", *mode, name],
+                    [git, *prefix[1:], *lookup],
                     cwd=cwd, env=lookup_env, stdin=subprocess.DEVNULL, capture_output=True,
                     timeout=_REMOTE_LOOKUP_TIMEOUT, check=False,
                 )
             except (OSError, subprocess.SubprocessError):
                 return f"git {command} through the remote {name}, whose address could not be read"
             if done.returncode == 0:
-                urls += done.stdout.decode("utf-8", errors="replace").splitlines()
+                found = [line.strip() for line in done.stdout.decode("utf-8", errors="replace").splitlines()]
+                urls += [url for url in found if url and url != name]
         for url in urls:
             url = url.strip()
             if REMOTE_ADDRESS.match(url) and not url.lower().startswith("file://"):

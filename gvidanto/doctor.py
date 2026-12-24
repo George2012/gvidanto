@@ -147,7 +147,10 @@ def _github_problem(exc: GitHubError) -> str:
     if isinstance(exc, Forbidden):
         if PLAN_UNAVAILABLE in " ".join(exc.message.lower().split()):
             # D-089: the merge gate reads this as no rule from that source for a private repository.
-            return "not offered for a private repository on its owner's plan (HTTP 403); GitHub enforces none there"
+            # The visibility is not checked here, so the text does not claim that GitHub enforces none
+            # (review round 1 of P5, note 7); the item stays unverified either way.
+            return ("not offered for a private repository on its owner's plan (HTTP 403); "
+                    "if this repository is private, GitHub enforces none there")
         return "access denied (HTTP 403)"
     if isinstance(exc, NotFound):
         return "not found, or hidden from this account (HTTP 404)"

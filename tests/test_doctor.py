@@ -305,6 +305,7 @@ class RightsAreNeverAssumedTest(unittest.TestCase):
                 self.assertEqual(item.status, doctor.NOT_RUN)
                 self.assertTrue(item.unverified)
                 self.assertIn("not offered for a private repository on its owner's plan", item.detail)
+                self.assertIn("if this repository is private, GitHub enforces none there", item.detail)
 
     def test_absent_protection_is_a_verified_fact(self) -> None:
         item = cap(Scenario(self).run(), "github.protection")
