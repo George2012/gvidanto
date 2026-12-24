@@ -109,7 +109,7 @@ listed separately in the [verification report](VERIFICATION.md).
 | P5-AC2 | Done | F1: `gvidanto/proc.py` recognises a remote by the list `git remote` gives (`tests/test_proc.py`, `test_a_remote_whose_name_no_pattern_lists_is_checked`, which fails with the previous code for every form it names); D-079 amended. F2: `docs/CAPABILITIES.md` marks four rows `PASS (offline simulation)` and defines that status (`tests/test_docs.py`, `CapabilityStatusTest`). F3: the docstring of `state.upgrade` and P4-AC9 above describe `owner_since` (`tests/test_docs.py`, `RetiredWordingTest`) |
 | P5-AC3 | Done (Windows, live) | `docs/VERIFICATION.md`, section 4: installed from the GitHub repository (commit `ae42d38`, version 0.1.0) in a fresh configuration directory, `/gvidanto:doctor` in a new session in a synthetic project, the four roles and the skills offered, removal complete; `settings.json` and the plugin files of the user's configuration unchanged, `.claude.json` not attributable (other sessions write it) |
 | P5-AC4 | Done (Windows, live) | `docs/VERIFICATION.md`, section 4: the fallback installed and removed from PowerShell; `/gvidanto-status` and `/gvidanto-continue` run in live sessions from the copy (the second refuses); a repeated installation writes nothing; a changed file stops the removal and is kept; the user's own files stay; with the plugin enabled the fallback is refused |
-| P5-AC5 | Pending | Full suite on every installed Python on the merged default branch and on the head; see `docs/VERIFICATION.md`, section 4 |
+| P5-AC5 | Done | `docs/VERIFICATION.md`, section 4: the full suite on the default branch before the phase (`ae42d38`) on Python 3.12, 3.13, 3.14 and 3.15rc2, and on Linux at `b4f48c3` on 3.11, 3.12 and 3.13; the results on the head of the phase (the suite on every installed Python, the 3.11 grammar check, `claude plugin validate .`, `doctor --allow-self`, `demo`) are in the pull request of P5 |
 | P5-AC6 | Done | D-090 in `docs/DECISIONS.md` (D-013 and D-080 kept as they were; D-081 and MIT unchanged); `README.md`, `docs/GUIDE.md` and `CLAUDE.md` name the authorised listing and the route from GitHub; `tests/test_docs.py` (`test_distribution_is_described_truthfully`) replaces the assertion that required "no submission to a plugin catalogue" |
 
 ## Known gaps
@@ -311,6 +311,5 @@ listed separately in the [verification report](VERIFICATION.md).
 
 ## Next step
 
-Finish P5 (installation from GitHub with a new session, the full suite on
-the head), then its review. P6 runs the plugin in a private sandbox; see
+Review and merge P5. P6 runs the plugin in a private sandbox; see
 `docs/PLAN.md` for P6 to P9.
