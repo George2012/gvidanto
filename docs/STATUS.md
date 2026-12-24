@@ -107,9 +107,9 @@ listed separately in the [verification report](VERIFICATION.md).
 | --- | --- | --- |
 | P5-AC1 | Done | This file, `docs/CAPABILITIES.md`, `docs/VERIFICATION.md`, `docs/GUIDE.md` and `README.md`; the results of P4 are kept in their own section of `docs/VERIFICATION.md` with the commit they ran on, the results of P5 in a section of their own |
 | P5-AC2 | Done | F1: `gvidanto/proc.py` recognises a remote by the list `git remote` gives (`tests/test_proc.py`, `test_a_remote_whose_name_no_pattern_lists_is_checked`, which fails with the previous code for every form it names); D-079 amended. F2: `docs/CAPABILITIES.md` marks four rows `PASS (offline simulation)` and defines that status (`tests/test_docs.py`, `CapabilityStatusTest`). F3: the docstring of `state.upgrade` and P4-AC9 above describe `owner_since` (`tests/test_docs.py`, `RetiredWordingTest`) |
-| P5-AC3 | Pending | Installation from the GitHub repository in a fresh profile with a new session; see `docs/VERIFICATION.md`, section P5 |
-| P5-AC4 | Done (Windows, live) | `docs/VERIFICATION.md`, section P5: the fallback installed and removed from PowerShell; `/gvidanto-status` and `/gvidanto-continue` run in live sessions from the copy (the second refuses); a repeated installation writes nothing; a changed file stops the removal and is kept; the user's own files stay; with the plugin enabled the fallback is refused |
-| P5-AC5 | Pending | Full suite on every installed Python on the merged default branch and on the head; see `docs/VERIFICATION.md`, section P5 |
+| P5-AC3 | Done (Windows, live) | `docs/VERIFICATION.md`, section 4: installed from the GitHub repository (commit `ae42d38`, version 0.1.0) in a fresh configuration directory, `/gvidanto:doctor` in a new session in a synthetic project, the four roles and the skills offered, removal complete; `settings.json` and the plugin files of the user's configuration unchanged, `.claude.json` not attributable (other sessions write it) |
+| P5-AC4 | Done (Windows, live) | `docs/VERIFICATION.md`, section 4: the fallback installed and removed from PowerShell; `/gvidanto-status` and `/gvidanto-continue` run in live sessions from the copy (the second refuses); a repeated installation writes nothing; a changed file stops the removal and is kept; the user's own files stay; with the plugin enabled the fallback is refused |
+| P5-AC5 | Pending | Full suite on every installed Python on the merged default branch and on the head; see `docs/VERIFICATION.md`, section 4 |
 | P5-AC6 | Done | D-090 in `docs/DECISIONS.md` (D-013 and D-080 kept as they were; D-081 and MIT unchanged); `README.md`, `docs/GUIDE.md` and `CLAUDE.md` name the authorised listing and the route from GitHub; `tests/test_docs.py` (`test_distribution_is_described_truthfully`) replaces the assertion that required "no submission to a plugin catalogue" |
 
 ## Known gaps
@@ -251,9 +251,9 @@ listed separately in the [verification report](VERIFICATION.md).
 - The icon is `.claude-plugin/icon.png` (D-088). The licence is MIT (D-080).
   No tag and no GitHub release is made. A listing in the official Claude
   plugin directory is authorised by the owner (D-090) and comes in P9.
-- Installation from the GitHub repository and the cloud route were not run;
-  the steps are in `docs/VERIFICATION.md`. The local installation was
-  checked with an isolated configuration on Windows only.
+- The installation from the GitHub repository was checked in P5 on
+  Windows, in a fresh configuration directory with a new session; the cloud
+  route was not run. The steps are in `docs/VERIFICATION.md`.
 - After `claude plugin uninstall`, Claude Code keeps the cached copy of the
   plugin, marked as orphaned for its own clean-up, and records the plugin in
   `declinedPlugins` of `.claude.json`. Neither is written by Gvidanto.

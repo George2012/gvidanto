@@ -558,9 +558,9 @@ The full list is in [STATUS.md](STATUS.md#known-gaps); the ones you are most
 likely to meet:
 
 - Not run for real yet: a merge by the module on GitHub, a real usage limit, a
-  real scheduled wake-up, a cloud session, macOS, Linux, Python 3.11 itself,
-  and the installation from the GitHub repository
-  ([VERIFICATION.md](VERIFICATION.md)).
+  real scheduled wake-up, a cloud session, macOS and Python 3.11 itself
+  ([VERIFICATION.md](VERIFICATION.md)). The installation from the GitHub
+  repository was checked on Windows only.
 - The usage limit is not noticed by the module; record it with `limit`.
 - A run in the local store cannot be handed over to a fresh clone; use
   `--store-branch` when you expect to move.
