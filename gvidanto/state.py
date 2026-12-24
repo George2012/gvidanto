@@ -816,7 +816,8 @@ def upgrade(value: Any) -> Any:
     the revision of the action it waits for as ``paused_from``; it becomes
     ``held_from`` and ``held_at``. Schema 4 had no answers of the owner:
     the run gets an empty list, and every loop record no rounds granted by
-    the owner and no limit extended by one. Anything else is returned as it is, for
+    the owner (``owner_rounds`` 0) and no count recorded at the owner's last
+    ``fix`` (``owner_since`` ``None``). Anything else is returned as it is, for
     :func:`validate_state` to judge.
     """
     if isinstance(value, dict) and value.get("schema") == 1 and "operations" not in value and "lease" not in value:

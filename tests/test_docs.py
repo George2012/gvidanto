@@ -208,3 +208,62 @@ class PublicDocumentsTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class CapabilityStatusTest(unittest.TestCase):
+    """Review round 5 of P4, F2: a row backed by an offline simulation does not read as a live result."""
+
+    SIMULATED = (
+        "Two phases offline with scripted roles",
+        "Continuation handler refuses without authority",
+        "Continuation in a fresh clone with a new session",
+        "The owner answers a stop",
+    )
+    _ROW = re.compile(r"^\| ([^|]+?) \| ([^|]+?) \| ([^|]+?) \| (.*) \|$", re.MULTILINE)
+
+    def rows(self) -> dict[str, tuple[str, str, str]]:
+        text = (ROOT / "docs/CAPABILITIES.md").read_text(encoding="utf-8").replace("\r\n", "\n")
+        table = text.split("## Table", 1)[1].split("\n## ", 1)[0]
+        return {match[1]: (match[2], match[3], match[4]) for match in self._ROW.finditer(table)}
+
+    def test_the_legend_defines_the_offline_simulation_status(self) -> None:
+        text = (ROOT / "docs/CAPABILITIES.md").read_text(encoding="utf-8")
+        self.assertIn("- `PASS (offline simulation)`", text)
+
+    def test_simulated_rows_are_marked(self) -> None:
+        rows = self.rows()
+        for name in self.SIMULATED:
+            matches = [key for key in rows if key.startswith(name)]
+            with self.subTest(row=name):
+                self.assertEqual(len(matches), 1, matches)
+                self.assertEqual(rows[matches[0]][0], "PASS (offline simulation)")
+
+    def test_no_plain_pass_rests_on_a_simulation_alone(self) -> None:
+        for name, (local, cloud, note) in self.rows().items():
+            for column in (local, cloud):
+                with self.subTest(row=name):
+                    if column == "PASS":
+                        self.assertNotRegex(note, r"^(?:Simulated|Offline only)|\bOffline only\b")
+
+
+class RetiredWordingTest(unittest.TestCase):
+    """Review round 5 of P4, F3: ``owner_extends`` is named only where old states are refused and in history."""
+
+    def test_owner_extends_appears_only_in_the_decision_history_and_the_refusal(self) -> None:
+        allowed = {"docs/DECISIONS.md", "gvidanto/state.py", "tests/test_state.py", "tests/test_docs.py"}
+        for path in sorted([*ROOT.glob("*.md"), *ROOT.glob("docs/*.md"), *ROOT.glob("gvidanto/*.py"),
+                            *ROOT.glob("skills/*/SKILL.md"), *ROOT.glob("agents/*.md"), *ROOT.glob("tests/*.py")]):
+            name = path.relative_to(ROOT).as_posix()
+            with self.subTest(path=name):
+                text = path.read_text(encoding="utf-8")
+                if name not in allowed:
+                    self.assertFalse("owner_extends" in text, name)
+
+    def test_the_upgrade_describes_owner_since(self) -> None:
+        from gvidanto import state
+
+        doc = state.upgrade.__doc__ or ""
+        self.assertIn("owner_since", doc)
+        self.assertNotIn("limit extended", doc)
+        self.assertEqual((ROOT / "gvidanto/state.py").read_text(encoding="utf-8").count("owner_extends"), 1)
+

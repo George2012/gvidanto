@@ -326,6 +326,46 @@ class NetworkGuardTest(unittest.TestCase):
         self.assertEqual(len(lines), len(named) + len(added))
         self.assertNotIn("secret", self.log.read_text(encoding="utf-8"))
 
+    def test_a_remote_whose_name_no_pattern_lists_is_checked(self) -> None:
+        """Review round 5 of P4, F1: every name Git accepts is looked up, not only the ones a pattern lists."""
+        repo = self.tmp / "repo"
+        local = self.tmp / "local origin.git"
+        names = ("_up", "my@remote", "up+stream", "üp")
+        with self.guarded():
+            proc.run(["git", "init", "--quiet", str(repo)])
+            proc.run(["git", "init", "--quiet", "--bare", str(local)])
+            for index, name in enumerate(names):
+                added = proc.run(["git", "-C", str(repo), "remote", "add", name,
+                                  f"https://user:secret{index}@example.invalid/r{index}.git"])
+                self.assertEqual(added.returncode, 0, (name, added.stderr))
+            proc.run(["git", "-C", str(repo), "remote", "add", "_near", str(local)])
+            listed = proc.run(["git", "-C", str(repo), "remote"]).stdout.split()
+            self.assertEqual(sorted(listed), sorted([*names, "_near"]))
+            refused = []
+            for name in names:
+                refused += [
+                    ["git", "-C", str(repo), "fetch", name],
+                    ["git", "-C", str(repo), "push", name, "HEAD:refs/heads/main"],
+                    ["git", "-C", str(repo), "push", f"--repo={name}"],
+                    ["git", "-C", str(repo), "ls-remote", name],
+                    ["git", "-C", str(repo), "remote", "show", name],
+                    ["git", "-C", str(repo), "archive", f"--remote={name}", "HEAD"],
+                ]
+            for argv in refused:
+                with self.subTest(argv=argv[3:]):
+                    with self.assertRaises(errors.NetworkOff) as caught:
+                        proc.run(argv, timeout=30)
+                    self.assertIn("through the remote ", caught.exception.message)
+            # Not refused: a local remote with an unusual name, and arguments that name no remote.
+            for argv in (["git", "-C", str(repo), "fetch", "_near"],
+                         ["git", "-C", str(repo), "fetch", str(local), "main:refs/heads/copy"],
+                         ["git", "-C", str(repo), "remote", "show", "-n", "üp"]):
+                with self.subTest(argv=argv[3:]):
+                    proc.run(argv, timeout=30)
+        text = self.log.read_text(encoding="utf-8")
+        self.assertEqual(len(text.splitlines()), len(refused))
+        self.assertNotIn("secret", text)
+
     def test_a_child_keeps_the_log_its_caller_named_and_otherwise_gets_this_one(self) -> None:
         """An acceptance run inside the tests records its children's attempts in its own log."""
         script = "import os; print(os.environ.get('GVIDANTO_NETWORK_LOG'))"

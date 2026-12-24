@@ -34,6 +34,11 @@ decisions are in [DECISIONS.md](DECISIONS.md).
 | P2 GitHub and storage | REST adapter, service branch, lock, recovery, stored reports, CI wait, merge gate | A restart after a crash finds the existing pull request; an old review does not permit a new head |
 | P3 Full cycle | Permitted merge with SHA check, post-merge check, next phase, pause, loop protection | Two phases in a row without a manual "continue" and without duplicates, also when interrupted |
 | P4 Cloud and local release | Installation in both environments, continuation between sessions, wake-up template, documentation, limitations | A reproducible demo, a table of live and simulated tests, instructions to disable and remove |
+| P5 Live installation and records | Records that agree with what was merged, the open review notes of P4 closed, installation from GitHub and the fallback exercised live | A fresh profile installs the plugin from GitHub and a new session runs `/gvidanto:doctor`; the fallback is exercised in a native terminal |
+| P6 Supervised pilot on GitHub | Two phases of a small synthetic project run by the installed plugin in a private sandbox repository | Two real merges by the module with the reviewed SHA, the second phase from the first merge, no unauthorised or duplicate action |
+| P7 Scheduled recovery in the cloud | A run kept on a service branch, continued by a scheduled cloud session in a fresh checkout | A real scheduled session does exactly the next action once; the negative cases refuse |
+| P8 Hardening and Android | Distinct check and review waits, recorded wake-up consent, CI on the merge commit, a synthetic Android project and an eight-phase plan | Local Android, cloud recovery, Android CI and their combination reported separately |
+| P9 Release candidate | All criteria reconciled, a private release candidate with checksums, verdicts per mode of use | Reproducible package installed from the archive and from GitHub; GO/NO-GO per mode; no tag, release or submission |
 
 ### P0 Environment check
 
@@ -141,6 +146,84 @@ verification report, the installable package.
 | P4-AC7 | One documented command runs the whole offline acceptance suite: no network, no key, no real pull request, no spending. | section 12 |
 | P4-AC8 | A verification report lists live checks, simulations and scenarios that were not run, separately. | section 13 |
 | P4-AC9 | The owner can answer a stop that needs the owner (`NEEDS_OWNER`: `loop`, `dispute_unsettled`). A command records the answer with the owner's own words, offering at least "fix as the Reviewer describes" (the Implementer gets another fix round for the findings, which stay open) and "stop this phase" (nothing of the phase is merged); `resume` continues the run from the recorded answer. No answer approves a change or drops a finding; an answer that does not fit the stop is refused and changes nothing. | R-WAIT-9, R-REVIEW-3, R-ACC-6 |
+
+### P5 Live installation and records
+
+Scope: the records of P0 to P4 and of the follow-up changes (icon,
+packaging tests) brought in line with the default branch; the open notes of
+the last review of P4; installation from the GitHub repository and the
+repository-level fallback exercised live. A local `--plugin-dir` run proves
+local loading only and does not meet P5-AC3.
+
+| ID | Criterion | Spec |
+| --- | --- | --- |
+| P5-AC1 | `docs/STATUS.md`, `docs/CAPABILITIES.md`, `docs/VERIFICATION.md`, `docs/GUIDE.md` and `README.md` agree with the merged history; results from earlier phases are kept apart from results of this phase, each with its commit and date. | R-GOAL-4, section 13 |
+| P5-AC2 | The three notes of the last review of P4 are resolved: every remote name Git accepts is checked by the network guard (with a regression test); offline simulations are not shown as plain `PASS`; no text outside the decision history describes the retired loop extension of D-073 (with a regression test). | R-GOAL-2, section 12 |
+| P5-AC3 | In a fresh, isolated Claude Code profile the plugin is installed from the GitHub repository as a marketplace; source, version and installed files match the default branch; a new session in an unrelated synthetic project runs `/gvidanto:doctor` and offers the skills `doctor`, `start`, `status`, `pause`, `resume`, `continue` and the roles Planner, Implementer, Reviewer and Expert; removal leaves no plugin or marketplace and the user's own configuration unchanged. | R-COMPAT-2, R-ACC-7 |
+| P5-AC4 | In another disposable project, from a native terminal: `install-fallback --project` and `uninstall-fallback --project`; a session runs `/gvidanto-status` from the copy; a second copy is refused; a file the user changed is kept; the continuation handler of the copy refuses. | R-COMPAT-2 |
+| P5-AC5 | The full suite passes on every installed supported Python on the merged default branch before the phase and on the head of the phase, with the 3.11 grammar check, `claude plugin validate .`, `doctor --allow-self` and `demo`. | R-ENV-2 |
+
+### P6 Supervised pilot on GitHub
+
+Scope: a private sandbox repository with a synthetic baseline, a two-phase
+plan in it, and a run of the plugin as installed, started by the owner. The
+plan, its expected outputs and the evidence stay in the sandbox; this
+repository gets the sanitised results.
+
+| ID | Criterion | Spec |
+| --- | --- | --- |
+| P6-AC1 | The sandbox is verified as private and disposable before any write; its baseline is synthetic; its plan has phase A (a standard-library CSV parser that sums integer amounts per category, with tests for quoted fields, invalid rows and empty input) and phase B (a command-line tool with deterministic sorted output, errors, exit codes, documentation and end-to-end tests), with expected outputs agreed before the run. | R-ACC-2 |
+| P6-AC2 | Only the owner starts the run (`/gvidanto:start --plan docs/PILOT.md --target main`) and answers its questions (D-082); the installed plugin drives the run; each phase is merged by the module through REST with the exact reviewed SHA (D-057); phase B starts from the merge of phase A. | R-ACC-2, R-ACC-4 |
+| P6-AC3 | The final tool works in a clean clone of the sandbox as the plan expects. | R-ACC-2, R-GOAL-2 |
+| P6-AC4 | A changed head after review, failing tests, a missing right and a lost answer after a successful write each end in the documented state, with no unauthorised, repeated or invented action and no invented finding. | R-ACC-3, R-ACC-4 |
+| P6-AC5 | Two real merges by the module are recorded with their SHAs; no action was taken twice. | R-ACC-2 |
+
+### P7 Scheduled recovery in the cloud
+
+Scope: a separate run in the sandbox, started by the owner in Claude Code on
+the web with `--store-branch`, a temporary schedule the owner creates from
+`templates/scheduled-task.md` with the fixed prompt `/gvidanto:continue`, and
+the negative cases of a wake-up. The plugin never creates, changes or
+removes a schedule (D-077).
+
+| ID | Criterion | Spec |
+| --- | --- | --- |
+| P7-AC1 | The run keeps its state on `gvidanto/_state/<target>`; after session A is stopped, a real scheduled session B in a fresh checkout does exactly the next action, once. | R-WAIT-5, R-ACC-7 |
+| P7-AC2 | Duplicate wake-ups, a held lease, an interruption, stale state, a wrong repository, an altered event text, untrusted pull-request content, a pause, a missing right, a completed run and `limit --until <UTC>` each refuse or wait as documented, with no duplicate work, merge or pull request. | R-WAIT-7, R-ACC-6 |
+| P7-AC3 | The owner disables the schedule; the record says when and that nothing of the plugin remains scheduled. Where scheduling is not available the phase stays open with the reason recorded. | R-WAIT-8 |
+| P7-AC4 | Whether recovery from a service branch can be made safe in a repository with active CI workflows is investigated; the result and the default (refusal, D-047) are documented. | R-WAIT-5 |
+| P7-AC5 | Linux results (including real symbolic links) from the cloud session are recorded separately from the Windows results. | R-ENV-2 |
+
+### P8 Hardening and Android
+
+Scope: the engine changes that the pilots need, and a synthetic Android
+project. Local Android, cloud recovery, Android CI and their combination are
+reported separately; two independent successes are not reported as a
+combined one.
+
+| ID | Criterion | Spec |
+| --- | --- | --- |
+| P8-AC1 | `WAIT_CHECKS` and `WAIT_EXTERNAL_REVIEW` are distinct stages with their observation, next step and wake-up; an older state is migrated. | R-WAIT-2 |
+| P8-AC2 | The wake-ups the owner agrees to are recorded at intake and reported at completion. | R-WAIT-8 |
+| P8-AC3 | After a merge the run waits for the target's CI on the actual merge commit and handles success, failure, pending, no CI, a timeout and an unreadable result. | R-WAIT-2, R-ACC-4 |
+| P8-AC4 | The guard of the branch store is reviewed; refusal stays the default. | R-WAIT-5 |
+| P8-AC5 | A synthetic Android project (Kotlin DSL, a pinned official Gradle wrapper, a JVM module and a minimal app) with `python3 tools/verify.py unit|lint|debug`, and an emulator smoke test where an emulator is available. | R-ACC-2 |
+| P8-AC6 | Gated progression with a real pull request and the target's CI, within the owner's budget and with no extra spending; when billing or rights cannot be verified, hosted CI is `NOT_RUN`. | R-ENV-5, R-ZERO-2 |
+| P8-AC7 | An eight-phase plan split into runs A (phases 1–2), B (3–4), C (5–7) and D (8), with an owner decision at each boundary. | R-ACC-2 |
+
+### P9 Release candidate
+
+Scope: reconciliation of all criteria, a private release candidate and
+verdicts per mode of use. No tag, GitHub release, upload or catalogue
+submission.
+
+| ID | Criterion | Spec |
+| --- | --- | --- |
+| P9-AC1 | Every criterion of P0 to P8 has a status with evidence; manifest, marketplace file, module and documents name the same version, and that version is not yet used by a tag or release. | R-GOAL-2 |
+| P9-AC2 | The packaging tests, `demo --handover`, `acceptance` (all four scenarios, not `--fast`) and `package` twice into different fresh folders outside the checkout pass; the archives are identical byte for byte, with SHA-256 and inspected contents. | section 12, section 13 |
+| P9-AC3 | The plugin installed from the unpacked archive in a clean profile matches a fresh installation from GitHub. | R-COMPAT-2 |
+| P9-AC4 | Release notes, installation and rollback instructions are in the pull request; the archive is not committed. | section 13 |
+| P9-AC5 | Separate GO/NO-GO verdicts with reasons for supervised local use, unattended merges on GitHub, scheduled recovery in the cloud, Android with CI, and release readiness. | R-GOAL-2, R-ACC-7 |
 
 ## Continuing in a new session
 

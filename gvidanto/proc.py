@@ -63,15 +63,20 @@ _GIT_VALUE_OPTIONS = frozenset({"-C", "-c", "--git-dir", "--work-tree", "--names
 REMOTE_ADDRESS = re.compile(r"^(?:[a-z][a-z0-9+.-]*://|[A-Za-z0-9._-]+@[^/:\\]+:)", re.IGNORECASE)
 #: Commands of Git that reach a remote they name, by its name or by an address (review round 1 of P4, F6).
 GIT_NAMED_REMOTE_COMMANDS = frozenset({"fetch", "pull", "push", "ls-remote"})
-#: What may be the name of a remote; anything else is a path, an address or a refspec. Git allows ``/``
-#: in a name (``up/stream``, review round 4 of P4, F3); a relative path that is no remote is looked up and
-#: found to be none, which is harmless.
-_REMOTE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]*\Z")
 #: Options of ``git remote add`` that take a value as the next argument.
 _REMOTE_ADD_VALUE_OPTIONS = frozenset({"-t", "-m", "--track", "--master"})
 #: Seconds allowed for reading the address of a named remote while the guard is on.
 _REMOTE_LOOKUP_TIMEOUT = 15.0
 _PROGRAM_SUFFIXES = (".exe", ".cmd", ".bat", ".com")
+
+
+def _could_name_remote(part: str) -> bool:
+    """Whether an argument could be the name of a remote. Git accepts far more than a pattern could
+    list (``up/stream``, ``_up``, ``my@remote``, ``up+stream``, ``üp``; review round 5 of P4, F1), so
+    every argument that is not an option is a candidate; :func:`named_remote_attempt` keeps only the
+    candidates that ``git remote`` lists for the repository.
+    """
+    return bool(part) and not part.startswith("-")
 
 
 def offline() -> bool:
@@ -165,21 +170,21 @@ def _git_split(parts: Sequence[str]) -> tuple[list[str], str, list[str]]:
 def _named_remotes(command: str, rest: Sequence[str]) -> list[str]:
     """The names of remotes a Git command may reach: its positional names, ``--repo=``, else ``origin``.
 
-    A positional argument that is not a remote of the repository (a refspec,
-    a branch) is looked up and found to be none, which is harmless.
+    These are candidates only: :func:`named_remote_attempt` keeps those that
+    ``git remote`` lists, so a refspec or a branch is never looked up.
     """
     names: list[str] = []
     positional = 0
     for part in rest:
         if part.startswith("--repo="):
             value = part.partition("=")[2]
-            if _REMOTE_NAME.match(value):
+            if _could_name_remote(value):
                 names.append(value)
             continue
         if part.startswith("-"):
             continue
         positional += 1
-        if _REMOTE_NAME.match(part):
+        if _could_name_remote(part):
             names.append(part)
     # What Git reaches without a name, unless the branch names another remote. ``push --all`` pushes
     # every branch, not to every remote; ``fetch --all`` and ``pull --all`` are read as every remote.
@@ -202,7 +207,7 @@ def _remote_subcommand(rest: Sequence[str]) -> tuple[bool, list[str]]:
     sub, args = rest[index], list(rest[index + 1:])
     if sub == "update":
         return True, []
-    positional = [part for part in args if not part.startswith("-") and _REMOTE_NAME.match(part)]
+    positional = [part for part in args if not part.startswith("-") and _could_name_remote(part)]
     if sub == "show" and "-n" not in args:
         return False, positional
     if sub == "prune" and "-n" not in args and "--dry-run" not in args:
@@ -222,7 +227,7 @@ def _archive_remotes(rest: Sequence[str]) -> list[str]:
             value = rest[index + 1]
         else:
             continue
-        if _REMOTE_NAME.match(value):
+        if _could_name_remote(value):
             names.append(value)
     return names
 
@@ -253,7 +258,9 @@ def named_remote_attempt(argv: Sequence[str], *, cwd: str | None = None,
     and ``pull --all`` are checked against every remote of the repository;
     ``remote show``, ``remote prune`` and ``remote set-head --auto`` against
     the remotes they name, ``archive --remote`` against the remote it
-    names. A name may hold ``/`` (``up/stream``). A group named on the
+    names. Every argument that ``git remote`` lists for the repository is a
+    name, whatever its spelling (``up/stream``, ``_up``, ``my@remote``,
+    ``üp``); other arguments are not looked up. A group named on the
     command line, a path that ``insteadOf`` rewrites into an address, a
     ``host:path`` address without a user and the other forms D-079 lists are
     left to ``GIT_ALLOW_PROTOCOL=file``.
@@ -288,15 +295,20 @@ def named_remote_attempt(argv: Sequence[str], *, cwd: str | None = None,
         names = list(remote_names)
     else:
         names = [] if update else _named_remotes(command, rest)
+    try:
+        existing = _every_remote(git, prefix, cwd, lookup_env)
+    except (OSError, subprocess.SubprocessError):
+        return f"git {command} through remotes whose names could not be read"
     if update or (command in ("fetch", "pull") and "--all" in rest):
         # ``remote update`` and ``--all`` reach remotes by group or by configuration (review round 2 of
         # P4, N1): every remote of the repository is checked, which covers whatever they select.
-        try:
-            names += _every_remote(git, prefix, cwd, lookup_env)
-        except (OSError, subprocess.SubprocessError):
-            return f"git {command} through remotes whose names could not be read"
+        names += existing
         if update:
             command = "remote update"
+    else:
+        # Only an argument that names a remote of the repository can reach one (review round 5 of P4,
+        # F1): a refspec, a branch or a path is not looked up, and no name is missed for its spelling.
+        names = [name for name in names if name in existing]
     for name in dict.fromkeys(names):
         urls: list[str] = []
         for mode in (["--push"],) if command == "push" else ([],):
