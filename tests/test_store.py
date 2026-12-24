@@ -971,6 +971,38 @@ class EventTest(StoreCase):
                 self.assert_unchanged(before, ValidationError, self.store.events, PROJECT)
 
 
+
+class JournalBoundsTest(StoreCase):
+    """Records somebody else wrote never leave a state without its journal entries (P5A, review round 9)."""
+
+    def test_an_entry_that_cannot_be_written_stops_the_change_before_the_state_is_replaced(self) -> None:
+        self.created()
+        state_file = self.project / "state.json"
+        raw = json.loads(state_file.read_text(encoding="utf-8"))
+        raw["issued"] = {"id": "X", "action": "IMPLEMENT", "phase_id": "P1", "at": T2, "last_at": T2,
+                         "deadline": T2, "count": 1}
+        state_file.write_text(json.dumps(raw).replace('"id": "X"', '"id": "\\ud800"'), encoding="utf-8")
+        value = self.store.load(PROJECT)
+        value["issued"] = None
+        before = snapshot(self.base)
+        with self.assertRaises(UnicodeEncodeError):
+            self.store.save(value, expected_revision=0)
+        self.assertEqual(snapshot(self.base), before)
+
+    def test_a_number_at_the_bound_leaves_the_store_its_own_numbers(self) -> None:
+        from gvidanto.state import MAX_SEQ
+
+        self.created()
+        journal = self.project / "events.jsonl"
+        with open(journal, "ab") as handle:
+            handle.write(json.dumps({"event": "hand", "seq": MAX_SEQ}).encode() + b"\n")
+        for name in ("a", "b"):
+            self.store.append_event(PROJECT, {"event": name})
+        numbers = [json.loads(line)["seq"] for line in journal.read_bytes().splitlines()]
+        lines = len(numbers)
+        self.assertEqual(numbers[-2:], [lines - 1, lines])
+        self.assertTrue(all(n <= MAX_SEQ for n in numbers))
+
 class ReviewTest(StoreCase):
     REPORT = {
         "phase_id": "P1",

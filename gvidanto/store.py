@@ -58,7 +58,7 @@ def _last_seq(journal: bytes | None) -> int:
     """
     for line in reversed((journal or b"").split(b"\n")):
         try:
-            entry = json.loads(line.decode("utf-8"))
+            entry = json.loads(line.decode("utf-8", "replace"))  # read as the report reads it
         except (ValueError, RecursionError):
             continue
         seq = entry.get("seq") if isinstance(entry, dict) else None
@@ -559,10 +559,16 @@ class LocalStore:
                 {"event": "manual_edit_preserved", "file": name, "copy": kept, "sha256": sha256_bytes(found)}
             )
 
+        # The journal entries are made before the first write, so a text they cannot hold stops the change
+        # before the state is replaced.
+        journal = self._journal_bytes(
+            fresh["project_id"], preserved + records + transitions(previous, fresh), now, fresh["revision"]
+        )
         self._put(directory / STATE_NAME, state_text)
         for name in VIEW_NAMES:
             self._put(directory / name, texts[name])
-        self._append(fresh["project_id"], preserved + records + transitions(previous, fresh), now, fresh["revision"])
+        if journal is not None:
+            self._add(journal[0], journal[1])
 
     def _keep_copy(self, directory: Path, name: str, data: bytes, now: str) -> str:
         stem, _, suffix = name.rpartition(".")
@@ -606,12 +612,26 @@ class LocalStore:
         follows the number of the last numbered entry rather than the line
         count, so that the loss stays visible as a gap.
         """
+        journal = self._journal_bytes(project_id, records, now, revision)
+        if journal is not None:
+            self._add(journal[0], journal[1])
+
+    def _journal_bytes(
+        self, project_id: str, records: list[dict[str, Any]], now: str, revision: int
+    ) -> tuple[Path, bytes] | None:
+        """The journal and the bytes :meth:`_append` adds to it; ``None`` when there is nothing to add.
+
+        Writes nothing, so a record that cannot be written fails before any change.
+        """
         if not records:
-            return
+            return None
         path = self.project_dir(project_id) / EVENTS_NAME
         current = self._current(path)
         torn = bool(current) and not current.endswith(b"\n")
-        seq = max(current.count(b"\n") + (1 if torn else 0), _last_seq(current))
+        last = _last_seq(current)
+        if last + len(records) > MAX_SEQ:
+            last = 0  # a number at the bound was not written by the store, and would leave no room
+        seq = max(current.count(b"\n") + (1 if torn else 0), last)
         lines = ["\n"] if torn else []
         for record in records:
             entry = dict(record)
@@ -619,7 +639,7 @@ class LocalStore:
             seq += 1
             entry.update(v=EVENT_SCHEMA, seq=seq, revision=revision)
             lines.append(json.dumps(entry, ensure_ascii=False, sort_keys=True, allow_nan=False) + "\n")
-        self._add(path, "".join(lines).encode("utf-8"))
+        return path, "".join(lines).encode("utf-8")
 
     # -- lock -----------------------------------------------------------------
 
