@@ -76,8 +76,14 @@ Run the suite on every installed Python from 3.11 up (for example
 run as passed. The suite needs Git on `PATH` and nothing else: no network, no
 GitHub CLI, no account. It builds real temporary repositories and takes a few
 minutes; while working on one module run its own tests
-(`python -m unittest discover -s tests -p "test_engine.py"`) and the whole
-suite before a pull request.
+(`python -m unittest discover -s tests -p "test_gate.py"`) and the whole
+suite before a pull request. The tests of the engine are split by behaviour
+into `tests/test_engine_prepare.py`, `test_engine_execute.py`,
+`test_engine_merge.py`, `test_engine_store.py` and `test_engine_loop.py`
+(`-p "test_engine_*.py"` runs all five); their scenarios and doubles are in
+`tests/_engine_support.py`. A new engine test goes into the module of its
+behaviour, and no source file reaches 256 KiB: the plugin directory flags
+such a file for review, and a test keeps the limit.
 
 ## Rules of this repository
 

@@ -268,6 +268,20 @@ class LayoutTest(unittest.TestCase):
     def test_line_endings_are_normalised(self) -> None:
         self.assertIn("eol=lf", (ROOT / ".gitattributes").read_text(encoding="utf-8"))
 
+    def test_no_file_reaches_256_kib(self) -> None:
+        # The plugin directory flags a file of 256 KiB or more for review, images and fonts apart.
+        # A source that grows that far is split by behaviour, as the tests of the engine were (P9-AC1).
+        limit = 256 * 1024
+        tops = (".claude-plugin", "agents", "docs", "gvidanto", "scripts", "skills", "templates", "tests")
+        found = [path for top in tops for path in (ROOT / top).rglob("*")] + list(ROOT.iterdir())
+        large = {
+            path.relative_to(ROOT).as_posix(): path.stat().st_size
+            for path in found
+            if path.is_file() and "__pycache__" not in path.parts and path.suffix != ".png"
+            and path.stat().st_size >= limit
+        }
+        self.assertEqual(large, {})
+
 
 class SourceRulesTest(unittest.TestCase):
     def test_sources_parse_with_the_python_3_11_grammar(self) -> None:
@@ -306,7 +320,7 @@ class SourceRulesTest(unittest.TestCase):
         allowed = set(sys.stdlib_module_names) | {"gvidanto"}
         for path in python_sources():
             if path.parts[-2] == "tests":
-                allowed_here = allowed | {"_support"}
+                allowed_here = allowed | {"_support", "_engine_support"}
             else:
                 allowed_here = allowed
             tree = ast.parse(path.read_text(encoding="utf-8"))
