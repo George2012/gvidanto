@@ -405,11 +405,19 @@ def _time(
     run, as the store records every change after it; in an older journal the
     time before the first such entry, or with no times at all, is
     unclassified. An open run is measured to ``now``: records after it are
-    left out.
+    left out. A run that was done ended when it was done: what was recorded
+    later (the owner closed it, or a session looked at it) is no time of the
+    run.
     """
     if not final:
         entries = [entry for entry in entries
                    if not is_time(entry.get("at")) or seconds_between(entry["at"], now) >= 0]
+    else:
+        done = [entry["at"] for entry in entries
+                if entry.get("event") == "wait_changed" and entry.get("to") == "DONE" and is_time(entry.get("at"))]
+        if done:
+            entries = [entry for entry in entries
+                       if not is_time(entry.get("at")) or seconds_between(entry["at"], done[-1]) >= 0]
     times = [entry["at"] for entry in entries if is_time(entry.get("at"))]
     started = state["created_at"] if is_time(state.get("created_at")) else (times[0] if times else None)
     ended = (times[-1] if times else None) if final else now
@@ -598,7 +606,12 @@ def _analyse(
             "expected_approvals": len(_events_of(entries, "answers_recorded", "execution_ordered")),
             "unplanned_interventions": interventions,
             "owner_answers": owner_answers,
-            "completed_without_rescue": sum(1 for phase in completed if not phase["owner_answers"]),
+            # A merge made outside the run may have been the owner's plan or the owner's rescue: the records
+            # cannot tell, so such a phase is never counted as completed without the owner.
+            "completed_without_rescue": sum(
+                1 for phase in completed
+                if not phase["owner_answers"] and not (phase["merge"] and phase["merge"]["external"])
+            ),
             "completed": len(completed),
         },
         "time": _time(state, entries, final=final, now=now, from_start=coverage["from_start"]),

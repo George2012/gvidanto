@@ -758,9 +758,13 @@ What it counts:
   finding that came back after a fix.
 - Your interventions after the intake (answers to a stop, and pauses: a
   pause and its resume count once) are counted apart from the approvals the
-  intake and an order expect.
+  intake and an order expect. A phase counts as "completed without rescue"
+  only when you answered no stop of it and the module itself merged it: a
+  merge you made outside the run may have been your plan or your rescue, and
+  the records cannot tell which.
 - Time is elapsed time between records, divided by the wait state the run
-  was in. A time with no wait is not agent working time: nobody may have run
+  was in. A finished run ends when it was done: closing it later, or looking
+  at it, adds no time. A time with no wait is not agent working time: nobody may have run
   the plugin then. The longest time without a record is shown; the report
   never claims tokens, cost or agent effort.
 - Recovery: actions issued and reissued under the same identifier, work

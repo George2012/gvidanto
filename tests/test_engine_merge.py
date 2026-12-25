@@ -1600,5 +1600,69 @@ class TargetChecksTest(MergeScenario):
         self.assertFalse((self.root / "projects").exists())
 
 
+class NewRunTest(MergeScenario):
+    """P8-AC5: nothing of an earlier run reaches the next one: no right, no agreement, no wait, no count."""
+
+    WAKE = "wake-up-session"
+
+    def refused_wake(self, *parts: str) -> None:
+        self.assert_refused(NotContinued, lambda: self.engine(session=self.WAKE).continue_run(), *parts)
+
+    def test_the_next_run_has_none_of_the_agreement_the_waits_and_the_wake_ups_of_the_one_before(self) -> None:
+        self.to_gate(hold=lambda sim, head: sim.set_check_runs(head, PENDING), target_checks="required")
+        self.clock.advance(leases_module.DEFAULT_SECONDS + 1)
+        self.note(self.engine(session=self.WAKE).continue_run())
+        first = self.state()
+        granted = {item["kind"] for item in first["grants"] if item["decision"] == "granted"}
+        self.assertLessEqual({"background", "merge", "push"}, granted)
+        self.assertEqual((first["wakeups"]["observed"], first["request"]["target_checks"]), (1, "required"))
+        self.assertEqual((first["wait"]["state"], self.record()["waiting"]["kind"]), ("WAIT_CHECKS", "checks"))
+        # The owner closes the run between two runs: a checkpoint. A wake-up then has nothing to continue.
+        self.clock.advance(leases_module.DEFAULT_SECONDS + 1)
+        self.assertEqual(self.engine().archive({"quote": "Close it, I start something else."}), first["project_id"])
+        self.refused_wake("there is no active Gvidanto run", "(the last one was archived)")
+
+        second = self.start("Rename greet to hello")
+        state = self.state()
+        self.assertNotEqual(state["project_id"], first["project_id"])
+        self.assertEqual((state["questions"], state["grants"], state["agreed_checks"]), ([], [], []))
+        self.assertEqual(state["wakeups"], {"observed": 0, "last_at": None, "complete": True})
+        self.assertEqual(state["request"]["target_checks"], "auto")
+        self.assertEqual((state["execution"]["phases"], state["limit"], state["pause_requested"]), ({}, None, False))
+        self.assertNotIn("WAIT_CHECKS", json.dumps(state))
+        # The agreement of the run before does not let a wake-up into this one, and it is asked again.
+        self.clock.advance(leases_module.AGENT_SECONDS + 1)
+        self.refused_wake("still being prepared with the owner", "/gvidanto:resume")
+        asked = self.submit(self.note(self.engine().resume()), survey_payload(permissions=self.rights))
+        self.assertLessEqual({"G-background", "G-merge", "G-push"},
+                             {item["id"] for item in asked.action["inputs"]["questions"]})
+        self.assertEqual(self.state()["grants"], [])
+        # What the first run left on "GitHub" is as it was: its pull request is open and nothing was merged.
+        self.assertEqual([(item["number"], item["merged"]) for item in self.pulls()], [(1, False)])
+        self.assertEqual(self.first_parents(), [])
+        # The record of the first run is kept as it stood, apart from the journal of its closing.
+        kept = self.store().load(first["project_id"])
+        self.assertEqual((kept["grants"], kept["wakeups"]), (first["grants"], first["wakeups"]))
+
+    def test_a_right_that_ran_out_and_a_withdrawn_agreement_stop_their_action_and_nothing_else(self) -> None:
+        """A grant with an end, and the owner's pause, are the two ways a permission is withdrawn inside a run."""
+        self.to_gate(hold=lambda sim, head: sim.set_check_runs(head, PENDING))
+        store, state = self.store(), self.state()
+        for grant in state["grants"]:
+            if grant["kind"] == "background":
+                grant["expires_at"] = "2000-01-01T00:00:00Z"
+        store.save(state, expected_revision=state["revision"])
+        self.clock.advance(leases_module.DEFAULT_SECONDS + 1)
+        before = self.state()
+        self.refused_wake("the agreement to wake-ups", "ended", "/gvidanto:resume")
+        self.assertEqual(self.state(), before)  # nothing was read again, nothing counted
+        # The owner still continues the run: the other rights are as they were.
+        self.sim().set_check_runs(self.inputs["head_sha"], [{"name": "tests"}])
+        resumed = self.note(self.engine().resume())
+        self.assertEqual(resumed.action["action"], "NONE")
+        self.assertTrue(self.pulls()[0]["merged"])
+        self.assertEqual(self.state()["wakeups"]["observed"], 0)
+
+
 if __name__ == "__main__":
     unittest.main()

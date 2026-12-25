@@ -25,6 +25,7 @@ from pathlib import Path
 import _support  # noqa: F401
 from gvidanto import cli, demo, handover, report
 from gvidanto import state as state_module
+from gvidanto.clock import seconds_between, shifted
 from gvidanto.engine import BLOCKS, Engine
 from gvidanto.state import ANSWER_CHOICES, ANSWER_STOPS
 from gvidanto.store import LocalStore
@@ -941,6 +942,39 @@ class SummaryLineTest(unittest.TestCase):
     def test_buckets(self) -> None:
         self.assertEqual([report.bucket(value) for value in (None, 0, 59, 60, 3599, 3600, 7 * 86400)],
                          [None, "under 1 min", "under 1 min", "1-10 min", "10-60 min", "1-6 h", "over 7 d"])
+
+
+class AfterTheEndTest(RecordsCase):
+    """Notes of the review of P6, settled in P8: what happens after a run ended is no time of the run,
+    and a merge the owner made is not counted as done without the owner."""
+
+    def test_a_finished_run_is_not_measured_past_the_moment_it_was_done(self) -> None:
+        snapshot = self.snapshot()
+        before = self.run_of(snapshot)
+        self.assertEqual((before["outcome"], before["time"]["open"]), ("successful", False))
+        lines = self.lines(snapshot)
+        last = json.loads(lines[-1])
+        # Three days later the owner closes the finished run.
+        closed = shifted(last["at"], 3 * 24 * 3600)
+        entry = {"event": "archived", "at": closed, "v": last["v"], "seq": last["seq"] + 1, "revision": last["revision"]}
+        snapshot["files"]["events.jsonl"] = b"\n".join(lines + [json.dumps(entry).encode()]) + b"\n"
+        after = self.run_of(snapshot)
+        self.assertEqual(after["time"]["elapsed_seconds"], before["time"]["elapsed_seconds"])
+        self.assertEqual(after["time"]["ended_at"], before["time"]["ended_at"])
+        self.assertEqual(after["time"]["waits"], before["time"]["waits"])
+        self.assertEqual(after["time"]["longest_silence_seconds"], before["time"]["longest_silence_seconds"])
+        self.assertGreaterEqual(seconds_between(after["time"]["ended_at"], closed), 3 * 24 * 3600)
+
+    def test_a_phase_the_owner_merged_outside_the_run_is_not_completed_without_rescue(self) -> None:
+        snapshot = self.snapshot()
+        before = self.run_of(snapshot)["autonomy"]
+        self.assertEqual((before["completed_without_rescue"], before["completed"]), (2, 2))
+        state = json.loads(snapshot["files"]["state.json"])
+        state["execution"]["phases"]["P1"]["merge"]["external"] = True
+        snapshot["files"]["state.json"] = json.dumps(state).encode()
+        run = self.run_of(snapshot)
+        self.assertEqual(run["completion"]["external_merges"], 1)
+        self.assertEqual((run["autonomy"]["completed_without_rescue"], run["autonomy"]["completed"]), (1, 2))
 
 
 if __name__ == "__main__":
