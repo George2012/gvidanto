@@ -615,9 +615,15 @@ checkout of a run kept on a service branch, run `resume` before `step`,
 The full list is in [STATUS.md](STATUS.md#known-gaps); the ones you are most
 likely to meet:
 
-- Not run for real yet: a merge by the module on GitHub, a real usage limit, a
-  real scheduled wake-up, the plugin in a cloud session, and macOS
-  ([VERIFICATION.md](VERIFICATION.md)). The installation from the GitHub
+- Before you start a run, check out the target branch and update it
+  (`git pull --ff-only`). The Planner reads the files of your checkout as
+  they are: on another branch, or behind the target after an earlier
+  merge, it plans from files that are not the target's.
+- Not run for real yet: a real usage limit, a real scheduled wake-up, the
+  plugin in a cloud session, and macOS
+  ([VERIFICATION.md](VERIFICATION.md)). The module's merge on GitHub ran for
+  real only in a private repository without branch rules: merge queues, a
+  required linear history and signed merge commits were not met live. The installation from the GitHub
   repository was checked on Windows only; Linux and Python 3.11 ran the
   suite in a cloud session.
 - The usage limit is not noticed by the module; record it with `limit`.

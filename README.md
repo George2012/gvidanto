@@ -250,9 +250,12 @@ request, no spending.
 - No tag, no GitHub release and no public package. A listing in the official
   Claude plugin directory is authorised (D-090); its state is the directory's,
   and every later version is published only by an explicit owner decision.
-- Not yet run for real: a merge by the module on GitHub, a real Claude usage
-  limit, a real scheduled wake-up, the plugin in a cloud session, and macOS.
-  The verification report gives the exact steps for each.
+- Not yet run for real: a real Claude usage limit, a real scheduled
+  wake-up, the plugin in a cloud session, and macOS. The verification
+  report gives the exact steps for each. The module's merge on GitHub ran
+  for real only in a private repository without branch rules: merge
+  queues, a required linear history and signed merge commits were not met
+  live.
 - The usage limit is not noticed by the module; you record it with `limit`.
 
 The known limitations are listed in the
