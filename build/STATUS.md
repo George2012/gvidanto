@@ -5,7 +5,7 @@ product and this branch is never merged into `main`. GitHub is the source of
 truth for branches, pull requests and merges; these notes say where to look
 and what the next step is.
 
-Updated: 2026-12-24 (UTC)
+Updated: 2026-12-25 (UTC)
 
 ## Scope of authority (anonymised)
 
@@ -34,22 +34,28 @@ Updated: 2026-12-24 (UTC)
 | P4 Cloud and local release | `phase-4/release` (deleted after merge) | [#5](https://github.com/George2012/gvidanto/pull/5) | `8b3cd71` | 5 rounds; PASS on `8b3cd71` with follow-ups F1-F3 (closed in P5) | whole suite 1565/1565 | merged 2026-12-23 as a fast-forward of the reviewed head (D-019) | 1565 passed on 3.12, 3.13, 3.14; 3.15rc2 after a rerun; acceptance 4/4; doctor 25/0/3; GitHub install in an isolated profile (no session) |
 | Icon (D-088) | `phase-4/icon` (deleted after merge) | [#6](https://github.com/George2012/gvidanto/pull/6) | `3f51f0c` | 2 rounds; PASS on `3f51f0c` | suite passed | merged 2026-12-23 on the owner's "merge" (D-019) | - |
 | Icon and packaging tests | `fix/icon-regression-tests` (deleted after merge) | [#7](https://github.com/George2012/gvidanto/pull/7) | `ae42d38` | reviewed by the owner's independent reviewer (findings F1-F4 answered in the pull request) | suite passed at `ae42d38` | merged 2026-12-23 on the owner's "merge" (D-019) | doctor 25/0/3, validator, demo, package on fresh `main` |
-| P5 Live installation and records | `phase-5/live-install-and-reconcile` | not opened yet | - | - | baseline on `ae42d38`: 1586 tests OK on 3.13 (4 skipped); other interpreters running | - | - |
+| P5 Live installation and records | `phase-5/live-install-and-reconcile` (kept) | [#8](https://github.com/George2012/gvidanto/pull/8) | `4f5c2c7` | 5 rounds; PASS on `4f5c2c7` | whole suite 1603 passed (4 skipped) on Python 3.12, 3.13, 3.14, 3.15rc2; the owner's installation check; a Linux run in a cloud session | merged 2026-12-24 as a fast-forward of the reviewed head (D-019) | the merged commit is the tested commit: 1603 passed, doctor 25/0/3, demo OK, validator passed with the one known warning |
+| P5A Run report | `phase-5a/run-report` (kept) | [#9](https://github.com/George2012/gvidanto/pull/9) | `8ab8367` | 3 final rounds after a rebase; PASS on `8ab8367` | whole suite 1678 passed (4 skipped) on the four interpreters | merged 2026-12-24 as a fast-forward of the reviewed head (D-019) | the merged commit is the tested commit |
+| P6 Supervised pilot | `phase-6/pilot` (kept) | [#10](https://github.com/George2012/gvidanto/pull/10) | `d984739` | 6 rounds; PASS on `b3ac15f` (not merged: one test failed) and on `d984739` | whole suite 1679 passed (4 skipped) on the four interpreters | merged 2026-12-25 as a fast-forward of the reviewed head (D-019) | the merged commit is the tested commit |
+| P7A Cloud session fixes | `phase-7a/cloud-session-fixes` (kept) | [#11](https://github.com/George2012/gvidanto/pull/11) | `f22d3cf` | 3 rounds, PASS each time: `7ff098c` (10 minor, answered), `72a2777` (5 minor, 2 notes, answered; this head failed engine tests, found before any merge), `f22d3cf` (4 minor, 3 notes, follow in P7) | whole suite 1693 passed (4 skipped) on Python 3.12.10, 3.13.12, 3.14.3, 3.15.0rc2; validator, doctor 25/0/3, demo OK, 3.11 grammar | merged 2026-12-25 as a fast-forward of the reviewed head (D-019); version 0.1.1 (D-093) | the merged commit is the tested commit |
+| P7 Cloud recovery | not opened yet | - | - | - | - | - | - |
 
 ## Open points
 
-- P4 round-5 follow-ups F1-F3 are closed on the P5 branch with regression
-  tests.
-- Found while preparing the pilot sandbox: on GitHub's free plan a private
-  repository refuses every read of its rules; D-089 (P5) reads that exact
-  answer as "no such rules" for a private repository only.
+- Follow-ups of the last P7A review (F1 to F7, `build/reviews/P7A/round-3-f22d3cf.md`) are the first commit of the
+  P7 branch.
+- P7 so far: the plugin loads in interactive and scheduled cloud sessions once it is installed on the account; a
+  scheduled task created in the owner's browser at the owner's instruction started sessions on its hour mark, and
+  with no active run they changed nothing. A run has not been started in the cloud yet: the first start there was
+  refused, which P7A answers.
+- Gaps recorded for P8: the Planner reads the checkout, not the target; an Implementer cannot say that a failure is
+  outside the plan; the module does not record which wake-ups were agreed at the start.
 
 ## Next step
 
-Finish P5: the owner's installation check from GitHub in a fresh profile,
-the full suite on the head, a Linux run in a cloud session, then an
-independent review and the merge. P6 then runs the installed plugin in the
-private sandbox.
+P7: the owner updates the installed plugin to 0.1.1 and starts a run in a cloud session on the private sandbox with
+the service branch; the session is stopped while work is left, and a scheduled session is observed to continue it.
+Then the negative cases, the manual recovery in a fresh clone, the records, an independent review and the merge.
 
 ## Continuing in a new session
 
