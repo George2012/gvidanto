@@ -66,8 +66,9 @@ def _checked_path(path: str) -> str:
     target = str(path).lstrip("/")
     if not target or target.startswith("-") or "://" in target or _UNSAFE_PATH.search(target):
         raise UsageError(f"invalid REST path: {path!r}")
-    # One trailing slash is meaningful for prefix endpoints (matching-refs).
-    segments = (target[:-1] if target.endswith("/") else target).split("/")
+    # No path ends in a slash: a proxy in front of GitHub may refuse it (D-092), and an empty
+    # segment anywhere is refused with it.
+    segments = target.split("/")
     if any(unquote(segment) in ("", ".", "..") for segment in segments):
         raise UsageError(f"invalid REST path: {path!r}")
     if segments[0].lower() == "graphql":

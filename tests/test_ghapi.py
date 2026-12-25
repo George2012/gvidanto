@@ -351,6 +351,12 @@ class ReaderTest(unittest.TestCase):
         self.assertEqual(listing.items, found)
         with self.assertRaises(errors.UsageError):
             reader.list_matching_refs("heads/../../x/")
+        # No request may end in a slash, whoever builds the path.
+        before = len(runner.calls)
+        for path in ("repos/octo/demo/git/matching-refs/heads/x/", "repos/octo/demo/pulls/"):
+            with self.subTest(path=path), self.assertRaises(errors.UsageError):
+                reader.request("GET", path)
+        self.assertEqual(len(runner.calls), before)
 
     def test_branch_reads_cannot_be_pointed_at_another_repository(self) -> None:
         runner = FakeRunner().on(is_gh_api, gh_reply(200, {"name": "main", "commit": {"sha": "a" * 40}}))

@@ -1005,6 +1005,7 @@ class Doctor:
     def _check_deployment(self, report: Report, reader: GitHubReader, info: Mapping[str, Any]) -> None:
         signals: list[str] = []
         unknown: list[str] = []
+        refused = False
         if info.get("has_pages"):
             signals.append("GitHub Pages is enabled")
         try:
@@ -1012,6 +1013,7 @@ class Doctor:
                 signals.append("deployment records exist")
         except GitHubError as exc:
             unknown.append("deployments: " + _github_problem(exc))
+            refused = refused or isinstance(exc, Forbidden)
         try:
             environments = reader.list_environments()
             names = [str(item.get("name")) for item in environments.items if isinstance(item, dict)]
@@ -1019,9 +1021,11 @@ class Doctor:
                 signals.append("environments: " + ", ".join(names))
         except GitHubError as exc:
             unknown.append("environments: " + _github_problem(exc))
+            refused = refused or isinstance(exc, Forbidden)
         note = "webhooks and external apps are not visible by reading"
-        if unknown and not signals:
-            # What cannot be read may exist (D-092): the owner is told before the first phase.
+        if refused and not signals:
+            # A refused read (HTTP 403) is what a run treats as "may exist" (D-092): the owner is told
+            # before the first phase. Any other failure stays a failure for a run and is not advised on.
             report.limit(
                 "deploy.unknown",
                 "Environments or deployments could not be read here, so a push or a merge may publish something "

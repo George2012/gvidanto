@@ -21,7 +21,7 @@ listed separately in the [verification report](VERIFICATION.md).
 | P5 Live installation and records | Merged | Records brought in line with the merged history, the notes of the last P4 review closed, rules a private repository's plan does not offer (D-089), installation from GitHub and the fallback exercised live |
 | P5A Run report | Merged | The read-only run report (`/gvidanto:report`) and numbered journal entries (D-091); merged after P5 |
 | P6 Supervised pilot on GitHub | Merged | The installed plugin ran a synthetic two-phase project in a private sandbox repository and merged both phases itself; a refused right, a merge outside the run, a head changed after the review and a failing check, live; the outcome line names merges outside the run; two gaps found and listed |
-| P7A Cloud session fixes | In review | What the first start in a cloud session found (D-092): the default target of a clone without `origin/HEAD`, environments and deployments that cannot be read there, a request the cloud proxy refuses |
+| P7A Cloud session fixes | In review | What the first start in a cloud session found (D-092): the default target of a clone without `origin/HEAD`, environments and deployments that cannot be read there, a request the cloud proxy refuses; version 0.1.1 (D-093) |
 | P7 Scheduled recovery in the cloud | Started; waits for P7A | The plugin loads in interactive and scheduled cloud sessions; the first start there was refused and wrote nothing (`docs/VERIFICATION.md`, section 6) |
 | P8 Hardening | Not started | |
 | P9 Release and directory submission | Not started | |
@@ -138,10 +138,10 @@ listed separately in the [verification report](VERIFICATION.md).
 
 | ID | State | Evidence |
 | --- | --- | --- |
-| P7A-AC1 | Done (regressions; live re-check in P7) | `gvidanto/gitio.py` (`remote_default_branch`), `gvidanto/engine.py` (`_target`); `tests/test_gitio.py` (`test_remote_default_branch_reads_the_head_of_the_remote`, and against a real repository), `tests/test_engine.py` (`test_the_target_branch`: no `origin/HEAD`, a recorded one, a named target, no remote) |
+| P7A-AC1 | Done (regressions; live re-check in P7) | `gvidanto/gitio.py` (`remote_default_branch`), `gvidanto/engine.py` (`_target`); `tests/test_gitio.py` (`test_remote_default_branch_reads_the_head_of_the_remote`, and against a real repository), `tests/test_engine.py` (`test_the_target_branch`: no `origin/HEAD`, a recorded one, a named target, a remote that does not answer, no remote; `test_a_default_branch_that_was_not_fetched_is_named_not_replaced`) |
 | P7A-AC2 | Done (regressions; live re-check in P7) | `gvidanto/github.py` (`Automation.unreadable`, `may_deploy`), `gvidanto/ghrest.py` (`automation`), `gvidanto/gate.py`, `gvidanto/engine.py`; `tests/test_ghrest.py` (`test_environments_and_deployments_that_may_not_be_read_are_a_fact`, `test_only_a_refusal_makes_a_sign_unreadable`), `tests/test_gate.py` (`test_a_deployment_and_paid_ci_need_their_own_right`), `tests/test_engine.py` (`test_nothing_is_published_where_the_signs_of_a_deployment_cannot_be_read`) |
 | P7A-AC3 | Done (regressions; live re-check in P7) | `gvidanto/engine.py` (`_use_branch_store`), `gvidanto/cli.py`, `skills/start/SKILL.md`; `tests/test_engine.py` (`BranchStoreTest`: `test_signs_that_cannot_be_read_need_the_owner_to_accept_the_unknown`, `test_accepting_the_unknown_never_sets_aside_a_sign_that_was_read`, `test_store_deploy_unknown_is_a_yes_or_no`), `tests/test_definitions.py`, `tests/test_cli.py` |
-| P7A-AC4 | Done (regressions; live re-check in P7) | `gvidanto/ghapi.py` (`list_matching_refs`); `tests/test_ghapi.py` (`test_matching_refs_never_asks_with_a_trailing_slash`), `tests/test_doctor.py` |
+| P7A-AC4 | Done (regressions; live re-check in P7) | `gvidanto/ghapi.py` (`list_matching_refs`, `_checked_path`); `tests/test_ghapi.py` (`test_matching_refs_never_asks_with_a_trailing_slash`: also a path with a slash at its end is refused before it is sent), `tests/test_doctor.py` |
 
 ## Known gaps
 

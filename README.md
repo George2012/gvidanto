@@ -9,7 +9,7 @@ implementation, verification, a pull request, an independent review in a fresh
 context, fixes in the same pull request, a guarded merge and a check after the
 merge. You do not relay messages between agents.
 
-> **Status: version 0.1.0.** There is no tag and no GitHub release; you can
+> **Status: version 0.1.1.** There is no tag and no GitHub release; you can
 > always install it straight from this repository. A listing in the official
 > Claude plugin directory is authorised by the owner (D-090); whether it is
 > listed is shown by the directory itself, not by this file. What was verified for real, what was simulated and what was not
@@ -255,7 +255,7 @@ request, no spending.
   Claude plugin directory is authorised (D-090); its state is the directory's,
   and every later version is published only by an explicit owner decision.
 - Not yet run for real: a real Claude usage limit, a real scheduled
-  wake-up, the plugin in a cloud session, and macOS. The verification
+  wake-up, a complete run in a cloud session, and macOS. The verification
   report gives the exact steps for each. The module's merge on GitHub ran
   for real only in a private repository without branch rules: merge
   queues, a required linear history and signed merge commits were not met

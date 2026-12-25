@@ -346,8 +346,8 @@ BLOCKS: Mapping[str, Block] = {
     ),
     "deploy_push": Block(
         "publishing the phase may start a deployment, and the right to deploy is not granted",
-        "The repository has environments or recorded deployments, which a pushed branch may start. Nothing was "
-        "pushed. Remove the deployment hook for this project, or start a new run and grant the right to deploy, "
+        "The repository has environments or recorded deployments, or they could not be read and may exist; a "
+        "pushed branch may start a deployment. Nothing was pushed. Remove the deployment hook for this project, or start a new run and grant the right to deploy, "
         "then resume.",
         "Do you want to grant the right to deploy in a new run?",
     ),
@@ -2173,9 +2173,15 @@ class Engine:
                 target = name[len("origin/"):]
         if target is None and git.remote_url("origin") is not None:
             # A clone does not always record ``origin/HEAD`` (a cloud session's does not): the remote
-            # is asked which branch is its default. The branch that happens to be checked out is the
-            # session's own work, not the target.
+            # is asked which branch is its default. The branch that happens to be checked out may be
+            # the session's own work, so it is never taken for the target of a repository that has a
+            # remote: when the remote does not say, the owner names the branch (D-092).
             target = git.remote_default_branch("origin")
+            if target is None:
+                raise ProjectError(
+                    "the default branch of origin could not be read (the remote did not answer or names none); "
+                    "name the target branch with --target"
+                )
         if target is None:
             target = git.current_branch()
         if target is None or not is_branch_name(target):
@@ -2184,7 +2190,10 @@ class Engine:
             found = git.read_raw(["rev-parse", "--verify", "--quiet", ref + "^{commit}"])
             if found.ok and found.stdout.strip():
                 return target
-        raise ProjectError(f"the target branch {target!r} has no commit in this repository")
+        raise ProjectError(
+            f"the target branch {target!r} has no commit in this repository; fetch it (git fetch origin "
+            f"{target}) or name another branch with --target"
+        )
 
     def _use_branch_store(
         self, target: str, backend: str, push: bool, host: str | None, slug: str | None, *, public: bool = False,
@@ -2229,9 +2238,15 @@ class Engine:
             )
         try:
             rules = hub.branch_rules(branch)
-            automation = hub.automation()
         except GvidantoError as error:
             raise ProjectError(f"the rules of {branch} could not be read ({error})" + alternative) from None
+        try:
+            automation = hub.automation()
+        except GvidantoError as error:
+            raise ProjectError(
+                f"the workflows and deployments of the repository could not be read ({error}), so a pushed branch "
+                "could start automation nobody here can see" + alternative
+            ) from None
         problems = []
         if not rules.complete:
             problems += [f"rules: {name} could not be read" for name in rules.unreadable]

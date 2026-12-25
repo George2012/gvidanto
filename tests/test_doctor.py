@@ -418,6 +418,14 @@ class LimitsTest(unittest.TestCase):
         self.assertEqual(len(item.data["unknown"]), 1)
         self.assertIn("deploy.unknown", limit_ids(report))
         self.assertNotIn("deploy.unknown", limit_ids(Scenario(self).run()))
+        # Only a refusal is what a run reads as "may exist"; another failure gets no such advice.
+        for reply in (gh_reply(502, {"message": "Bad gateway"}), gh_reply(404, {"message": "Not Found"})):
+            broken = Scenario(self)
+            broken.routes["repos/octo/demo/deployments"] = reply
+            broken.routes["repos/octo/demo/environments"] = reply
+            report = broken.run()
+            self.assertEqual(cap(report, "github.deploy").status, doctor.NOT_RUN)
+            self.assertNotIn("deploy.unknown", limit_ids(report))
 
     def test_deployment_signals_must_be_agreed(self) -> None:
         scenario = Scenario(self)

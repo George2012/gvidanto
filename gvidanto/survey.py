@@ -83,9 +83,11 @@ _RIGHTS: dict[str, tuple[str, str, str]] = {
         "No comment is written; the review stays in the local records.",
     ),
     "deploy": (
-        "A merge into {branch} of {repo} may publish automatically. Allow merges that start this deployment?",
-        "A merged phase may be published from {branch} of {repo}.",
-        "The pull requests are prepared, and the run stops before any merge that would publish.",
+        "A push to {repo} or a merge into {branch} may start a deployment: the repository has environments or "
+        "recorded deployments, the plan names one, or they could not be read here and may exist. Allow pushes and "
+        "merges that may deploy?",
+        "A pushed or merged phase may be published from {repo}.",
+        "The run stops before any push or merge that may deploy.",
     ),
     "paid": (
         "Allow actions for {repo} that may cost money, such as paid builds started by a push or a pull "

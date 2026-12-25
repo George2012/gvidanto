@@ -121,7 +121,8 @@ cannot.
 
 **The target branch.** A cloud session works on a branch of its own. Without
 `--target` the module takes the repository's default branch, as the remote
-names it, never the session's branch.
+names it, never the session's branch. When the remote does not answer, the
+start is refused and asks you to name the branch with `--target`.
 
 ### Fallback installation
 
@@ -655,8 +656,8 @@ likely to meet:
   already fails there is outside the plan: the module refuses a result
   that changes nothing. When that happens, close the run
   and start again with a corrected task.
-- Not run for real yet: a real usage limit, a real scheduled wake-up, the
-  plugin in a cloud session, and macOS
+- Not run for real yet: a real usage limit, a real scheduled wake-up, a
+  complete run in a cloud session, and macOS
   ([VERIFICATION.md](VERIFICATION.md)). The module's merge on GitHub ran for
   real only in a private repository without branch rules: merge queues, a
   required linear history and signed merge commits were not met live. The

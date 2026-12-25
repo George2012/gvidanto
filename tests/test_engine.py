@@ -3797,6 +3797,19 @@ class BranchStoreTest(Scenario):
                 self.assertNotIn("store_deploy_unknown", str(caught.exception))
                 self.assertEqual(self.branches(self.origin), ["main"])
 
+    def test_a_failed_read_of_the_automation_is_named_as_such(self) -> None:
+        """Review of P7A, F8: the refusal said "the rules of ..." for a read of workflows and deployments."""
+        engine = self.engine()
+        engine.github.fail("automation", errors_module.ServerError("GitHub did not answer", status=502))
+        with self.assertRaises(ProjectError) as caught:
+            engine.start({"text": REQUEST, "simulate": True, "store": "branch", "store_deploy_unknown": True},
+                         local_remote_push=True)
+        text = str(caught.exception)
+        self.assertIn("the workflows and deployments of the repository could not be read", text)
+        self.assertNotIn("the rules of", text)
+        self.assertIn("without store=branch", text)
+        self.assertEqual(self.branches(self.origin), ["main"])
+
     def test_store_deploy_unknown_is_a_yes_or_no(self) -> None:
         with self.assertRaises(ValidationError) as caught:
             self.start(store="branch", store_deploy_unknown="yes")
@@ -4165,14 +4178,38 @@ class StartTest(Scenario):
         self.start("Third request", target="release/1.x")
         self.assertEqual(self.state()["repo"]["target"], "release/1.x")
         self.engine().archive()
-        with self.assertRaises(ProjectError):
+        with self.assertRaises(ProjectError) as caught:
             self.engine().start({"text": "Fourth request", "simulate": True, "target": "absent"})
+        self.assertIn("git fetch origin absent", str(caught.exception))
+        self.assertIn("--target", str(caught.exception))
         self.assertIsNone(self.store().active_project())
-        # Without any remote there is nobody to ask: the branch that is checked out is the target.
+        # A remote that does not answer is not guessed for: the checked-out branch is never taken instead.
         real_git(self.project, "symbolic-ref", "--delete", "refs/remotes/origin/HEAD")
-        real_git(self.project, "remote", "remove", "origin")
-        self.start("Fifth request")
+        real_git(self.project, "remote", "set-url", "origin", str(self.base / "no such origin.git"))
+        with self.assertRaises(ProjectError) as caught:
+            self.engine().start({"text": "Fifth request", "simulate": True})
+        self.assertIn("default branch of origin could not be read", str(caught.exception))
+        self.assertIn("--target", str(caught.exception))
+        self.assertIsNone(self.store().active_project())
+        self.start("Fifth request", target="feature")
         self.assertEqual(self.state()["repo"]["target"], "feature")
+        self.engine().archive()
+        # Without any remote there is nobody to ask: the branch that is checked out is the target.
+        real_git(self.project, "remote", "remove", "origin")
+        self.start("Sixth request")
+        self.assertEqual(self.state()["repo"]["target"], "feature")
+
+    def test_a_default_branch_that_was_not_fetched_is_named_not_replaced(self) -> None:
+        """P7 (D-092): the remote's default is the target even when this clone has no commit of it."""
+        real_git(self.project, "checkout", "--quiet", "-b", "feature")
+        real_git(self.project, "branch", "--quiet", "-D", "main")
+        real_git(self.project, "update-ref", "-d", "refs/remotes/origin/main")
+        with self.assertRaises(ProjectError) as caught:
+            self.engine().start({"text": REQUEST, "simulate": True})
+        text = str(caught.exception)
+        self.assertIn("the target branch 'main' has no commit in this repository", text)
+        self.assertIn("git fetch origin main", text)
+        self.assertIsNone(self.store().active_project())
 
     def test_refusals_create_nothing(self) -> None:
         self.remember()

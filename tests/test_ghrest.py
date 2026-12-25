@@ -672,6 +672,12 @@ class FactsTest(unittest.TestCase):
             ({"actions/workflows": workflows, "environments": gh_reply(502, {"message": "Bad gateway"})},
              errors.ServerError),
             ({"actions/workflows": workflows, "environments": gh_reply(404, {"message": "Not Found"})}, errors.NotFound),
+            ({"actions/workflows": workflows,
+              "environments": gh_reply(403, {"message": "API rate limit exceeded"}, {"X-RateLimit-Remaining": "0"})},
+             errors.RateLimited),
+            ({"actions/workflows": workflows, "environments": gh_reply(200, {"total_count": 0, "environments": []}),
+              "deployments": gh_reply(403, {"message": "You have exceeded a secondary rate limit"},
+                                      {"Retry-After": "60"})}, errors.RateLimited),
             ({"actions/workflows": workflows, "environments": gh_reply(200, {"total_count": 0, "environments": []}),
               "deployments": gh_reply(404, {"message": "Not Found"})}, errors.NotFound),
         )

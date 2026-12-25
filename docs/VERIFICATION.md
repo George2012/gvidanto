@@ -1,8 +1,9 @@
 # Verification report
 
 What was checked for phase P4 (P4-AC8), in three separate tables, for
-phase P5 in its own section (section 4) and for the pilot of phase P6 in
-section 5. The P4 tables are checks that
+phase P5 in its own section (section 4), for the pilot of phase P6 in
+section 5 and for the first cloud sessions of phase P7 in section 6. The P4
+tables are checks that
 ran for real, checks that ran against simulations, and scenarios that were not
 run, with the exact steps to run them. A simulation is never counted as a live
 check, and a scenario that was not run is `NOT_RUN`, never `PASS`. The
@@ -88,7 +89,7 @@ of phase P6.
 
 | Scenario | Why not run | Exact steps |
 | --- | --- | --- |
-| Cloud session (Claude Code on the web) | Not available to this development | 1. On claude.ai/customize/plugins add the marketplace `George2012/gvidanto` and turn on `gvidanto`. 2. Start a new cloud session on a repository of yours. 3. Run `/gvidanto:doctor`: expected session kind `cloud`, `env.graphql` `UNSUPPORTED`, `github.repo` and `github.target` `PASS`. 4. For the fallback route instead: commit the result of `install-fallback` to the repository, start a new cloud session, and `/gvidanto-doctor` should be listed and run |
+| Cloud session (Claude Code on the web) | Not available to this development when P4 was built. Since run in part: section 6 has the plugin loaded in cloud sessions and `doctor` there; a complete run has not been made | 1. On claude.ai/customize/plugins add the marketplace `George2012/gvidanto`, then install `gvidanto` from that marketplace's list. 2. Start a new cloud session on a repository of yours. 3. Run `/gvidanto:doctor`: expected session kind `cloud`, `env.graphql` `UNSUPPORTED`, `github.repo` and `github.target` `PASS`. 4. For the fallback route instead: commit the result of `install-fallback` to the repository, start a new cloud session, and `/gvidanto-doctor` should be listed and run |
 | Live merge by the module | No run of the module reached the merge on GitHub; the development merges follow D-019 | 1. A throw-away repository on GitHub without workflows, deployments or required approvals. 2. `/gvidanto:start <a small goal>` with the rights to push, open a pull request and merge granted in the answers. 3. Expected: one pull request, one `PUT …/pulls/{n}/merge` with the reviewed head SHA, the merge commit on the target, the check after the merge on it, and the journal `.gvidanto/projects/<run>/events.jsonl` showing each external write once |
 | A real Claude usage limit | No session of this development reached one | 1. During a run in a session close to its limit, let the limit stop it. 2. `python <plugin>/scripts/gvidanto.py limit --until <the reset time>`. 3. `/gvidanto:status` shows the limit and its time; after the reset `/gvidanto:resume` takes the result issued before the limit once |
 | A real wake-up by a scheduled task | No scheduled task was created (D-077). Also a named gap, not a scenario: the module does not record which wake-ups the owner agreed at the start (R-WAIT-8); the template and the guide ask the owner to keep that note, see `STATUS.md` | 1. Create a scheduled task from `templates/scheduled-task.md` for a repository with a run waiting on CI. 2. At its next run the task calls `/gvidanto:continue`. 3. Expected: a run held by no session continues; a paused, limited or archived run is answered `NOT_CONTINUED` and nothing changes |
@@ -154,14 +155,15 @@ answered the plugin's questions (D-082); the session ran on Opus. Dates are
 The first part of P7, on 2026-12-25 (UTC), in Claude Code on the web under
 the owner's account, against the private sandbox repository of P6 (no
 workflow, no hosted check). The plugin was version 0.1.0 as merged after P6
-(commit `d984739`). Everything in a cloud session was typed by the owner;
-the scheduled task was created in the owner's browser at the owner's
-instruction, with the fixed prompt of `templates/scheduled-task.md`, hourly,
-for that repository alone and with no connector. The three runs of the task
+(commit `d984739`). Everything in the interactive cloud session was typed by
+the owner; the scheduled sessions ran the fixed prompt alone. The scheduled
+task was created in the owner's browser at the owner's instruction, with the
+fixed prompt of `templates/scheduled-task.md`, hourly, for that repository
+alone and with no connector. The three runs of the task
 below were started with its "Run now" button: they are manual triggers, not
 wake-ups by the schedule. No run of Gvidanto existed in the repository at
-that time. The fixes are in this phase (P7A, D-092); none of them has run in
-the cloud yet.
+that time. The fixes are in this phase (P7A, D-092), which raises the version
+to 0.1.1 (D-093); none of them has run in the cloud yet.
 
 | Check | What ran | Result |
 | --- | --- | --- |

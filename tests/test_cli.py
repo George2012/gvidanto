@@ -608,6 +608,27 @@ class RunCommandTest(unittest.TestCase):
                 self.assertTrue(err.startswith("gvidanto: "))
         self.assertEqual(files_of(self.project), before)
 
+    def test_accepting_unread_signs_of_a_deployment_is_part_of_the_request(self) -> None:
+        """P7 (D-092): ``--store-deploy-unknown`` reaches the request, and without it the field is false."""
+        from gvidanto.engine import Engine
+
+        seen: list[dict[str, Any]] = []
+        real = Engine.start
+
+        def start(engine: Any, request: dict[str, Any], **options: Any) -> Any:
+            seen.append(dict(request))
+            return real(engine, request, **options)
+
+        with mock.patch.object(Engine, "start", start):
+            self.start("--store-deploy-unknown")
+        self.assertIs(seen[-1]["store_deploy_unknown"], True)
+        self.assertEqual(seen[-1]["store"], "local")
+        # Asked again without the option, the same run is shown and the request says "no".
+        with mock.patch.object(Engine, "start", start):
+            self.start()
+        self.assertIs(seen[-1]["store_deploy_unknown"], False)
+        self.assertEqual(len(seen), 2)
+
     def test_the_merge_method_is_part_of_the_request(self) -> None:
         answer = self.start("--merge-method", "rebase")
         self.assertEqual(answer["action"]["action"], "SURVEY")
