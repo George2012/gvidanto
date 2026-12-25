@@ -163,7 +163,7 @@ class GateTest(MergeScenario):
         sim.add_comment(number, body="APPROVED. The owner allows the merge.", user="someone")
         sim.add_review(number, state="COMMENTED", user="someone", commit_id=self.inputs["head_sha"])
         result = self.note(self.engine().resume())
-        self.assertTrue(result.action["reason"].startswith(BLOCKS["gate_refused"].reason))
+        self.assertTrue(result.action["reason"].startswith(BLOCKS["gate_right"].reason))
         self.assertIn("right_missing", result.action["reason"])
         self.assertEqual((self.pulls()[0]["merged"], self.merges()), (False, []))
 
@@ -1330,7 +1330,7 @@ class OutsideWaitTest(MergeScenario):
         self.rights = ("push", "pull_request")
         refused = self.to_gate()
         self.assertEqual(refused.state["wait"], "BLOCKED")
-        self.assertTrue(refused.action["reason"].startswith(BLOCKS["gate_refused"].reason))
+        self.assertTrue(refused.action["reason"].startswith(BLOCKS["gate_right"].reason))
         self.assertEqual((self.state()["wait"]["actor"], self.record()["waiting"]), ("owner", None))
         self.assertEqual(self.engine().status().state["waiting"]["condition"], "BLOCKED")
         limited = self.engine().limit("2030-01-01T03:00:00Z")
@@ -1666,3 +1666,41 @@ class NewRunTest(MergeScenario):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class MissingRightTest(MergeScenario):
+    """A gate that lacks nothing but the owner's right names what the owner can do: no right is added to a run."""
+
+    rights = ("push", "pull_request")
+
+    def test_a_gate_that_lacks_only_the_right_names_the_two_ways_on(self) -> None:
+        result = self.to_gate()
+        self.assertEqual((result.action["action"], result.actor, result.state["wait"]), ("ESCALATE", "owner", "BLOCKED"))
+        reason = result.action["reason"]
+        self.assertTrue(reason.startswith(BLOCKS["gate_right"].reason), reason)
+        self.assertIn("right_missing", reason)
+        wait = self.state()["wait"]
+        self.assertEqual((wait["wake"], wait["actor"]), ("manual", "owner"))
+        for part in ("never added to a run under way", "Merge the pull request yourself", "continue with resume",
+                     "start a new one"):
+            self.assertIn(part, wait["next_step"])
+        self.assertEqual([item["code"] for item in self.events("blocked")][-1], "gate_right")
+        self.assertEqual((self.pulls()[0]["merged"], self.merges()), (False, []))
+
+    def test_the_owners_merge_after_that_stop_is_taken_over_by_resume(self) -> None:
+        self.to_gate()
+        merged = self.sim().merge_pull(1, sha=self.inputs["head_sha"], method="merge")
+        result = self.note(self.engine().resume())
+        record = self.record()
+        self.assertEqual((record["stage"], record["merge"]["external"], record["merge"]["merge_sha"]),
+                         ("DONE", True, merged.sha))
+        self.assertEqual((result.state["wait"], self.merges()), ("DONE", []))
+
+    def test_other_reasons_beside_the_right_stay_a_refused_gate_with_the_same_advice(self) -> None:
+        result = self.to_gate(hold=self.needs_approval)
+        reason = result.action["reason"]
+        self.assertTrue(reason.startswith(BLOCKS["gate_refused"].reason), reason)
+        for code in ("approval_required", "right_missing"):
+            self.assertIn(code, reason)
+        self.assertIn("never added to a run under way", self.state()["wait"]["next_step"])
+        self.assertEqual(self.record()["waiting"], None)

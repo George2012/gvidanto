@@ -397,6 +397,15 @@ shell, and GitHub is read and written only through REST with `gh api`.
   written by anybody (R-SURVEY-3, P2-AC8).
 - **Rights are checked again right before each write**, not only when they
   were given. A right that ended stops the run.
+- **A right is never added to a run under way.** You give rights when a run
+  starts, in answer to its questions; a later "yes, merge it" in the session
+  is not recorded as a right. When a pull request passed its review and every
+  check, and the only thing missing is the right to merge (you refused it, or
+  it ended), the run stops and says so: merge the pull request yourself on
+  GitHub at the reviewed commit and type `/gvidanto:resume`, and the run
+  takes the merge over, reads the checks of the merge commit and goes on; or
+  close the run and start a new one with the right. A pull request merged
+  with a commit nobody reviewed is not taken over: the run stops.
 - **Signs of cost or publication are asked about.** Before the first push the
   module reads the repository's visibility, workflows and deployments: a push
   that may start paid workflows needs the right `paid`, one that may deploy
@@ -503,6 +512,19 @@ pushes nothing, so such a run stops at the merge gate of its first phase.
   `python scripts/gvidanto.py demo --handover` shows a handover offline: the
   first checkout is deleted, and a fresh clone with a new session finishes the
   run without repeating a push, a pull request or a merge.
+- **A commit that was not pushed stays in its checkout.** The module pushes a
+  phase commit only after the agreed checks passed on it. A session that ends
+  between the commit and the push leaves the commit in its own checkout, and
+  a cloud session takes its checkout with it. The next session in a fresh
+  clone finds the run, cannot find the commit, recreates nothing and stops:
+  "the recorded work of the phase is missing ... the recorded commit is
+  neither in this checkout nor on the remote". When the first checkout still
+  exists, continue there with `/gvidanto:resume`. When it is gone, the commit
+  cannot be brought back: close the run (`archive`) and start a new one with
+  the same task. Nothing was published in between, so nothing is left to
+  clean up on GitHub. Work an Implementer had not finished is no such case:
+  nothing was recorded for it, and the next session asks for the same
+  implementation again.
 
 **When the service branch is refused.** `--store-branch` is refused, before
 anything is written or pushed, when a push to the branch could do more than

@@ -204,9 +204,10 @@ listed separately in the [verification report](VERIFICATION.md).
   creation is adopted when its head is the verified commit; its author is
   recorded from GitHub's answer and is not compared with the authenticated
   account (D-061).
-- The wait states `WAIT_CHECKS` and `WAIT_EXTERNAL_REVIEW` are not set yet: a
-  wait for remote CI is a `BLOCKED` stop with the reason `gate_wait`, a
-  missing approval one with `gate_refused` (D-070).
+- `WAIT_CHECKS` and `WAIT_EXTERNAL_REVIEW` are set since P8 (D-099, D-100):
+  checks that still run and a review somebody owes on GitHub are waits with a
+  deadline, not refusals. The evidence is fixture-based: no live repository
+  with hosted checks or required approvals was used.
 - A merge the owner made by hand at the reviewed head is taken over; a
   pull request that somebody re-opened after the run's merge is not looked at
   again.
@@ -282,7 +283,10 @@ listed separately in the [verification report](VERIFICATION.md).
 - A phase commit lives in the checkout of the session that made it until the
   module pushes it, after the agreed checks. A cloud session that ends in
   between takes the commit with it: the next session stops with
-  `missing_work`, and the owner closes the run and starts a new one. Run A of
+  `missing_work`, says that the commit is neither in the checkout nor on the
+  remote, and names the two ways on (continue in the first checkout when it
+  still exists, or close the run and start a new one; P8). The lost phase is
+  not implemented again inside the same run. Run A of
   P7 was stopped before its first commit, so nothing was lost there. A run
   started on a workstation without the question about `deploy` and continued
   in a cloud session stops there for that right.

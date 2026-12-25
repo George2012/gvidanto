@@ -16,6 +16,7 @@ from unittest import mock
 from _support import ROOT, real_git, run_launcher
 from _engine_support import (  # noqa: F401  (setUpModule is called by unittest)
     APP,
+    BROKEN_TEST,
     BYE,
     BYE_TEST,
     FINDING,
@@ -323,6 +324,42 @@ class BranchStoreTest(Scenario):
         self.assertEqual([item["attempt"] for item in intents], [1, 1])
         self.assertEqual(len({item["key"] for item in intents}), 2)
         self.assertEqual(sorted(item["key"].split(":")[0] for item in intents), ["pull_request", "push"])
+
+    def test_a_commit_that_never_left_its_session_is_named_as_lost_with_the_ways_on(self) -> None:
+        """Seen in P7: a session that ends between a commit and its push takes the commit with it.
+
+        The first checkout stands for a session that is gone: its commit failed the agreed check and was
+        never pushed. A fresh checkout cannot restore it, says so, and names what the owner can do.
+        """
+        result = self.start(store="branch")
+        result = self.submit(self.answer(self.submit(result, survey_payload())), plan_payload())
+        result = self.submit(result, {})
+        result = self.implement(result, {"app.py": APP + BYE, "tests/test_broken.py": BROKEN_TEST})
+        self.assertEqual(result.action["action"], "IMPLEMENT")  # the fix of the failed check
+        project_id = result.state["project_id"]
+        record = self.engine().store.load(project_id)["execution"]["phases"]["P1"]
+        lost = record["head_sha"]
+        self.assertEqual((record["stage"], record["pr"]), ("FIX", None))
+        store_branch = "gvidanto/_state/main"
+        self.assertEqual(self.branches(self.origin), sorted([store_branch, "main"]))  # nothing of the phase left
+        clone = self.clone()
+        self.clock.advance(leases_module.AGENT_SECONDS + 1)
+        woken = self.note(self.clone_engine(clone, session="wake-up").continue_run())
+        self.assertEqual(woken.action["action"], "ESCALATE", woken.action)
+        reason = woken.action["reason"]
+        self.assertTrue(reason.startswith(BLOCKS["missing_work"].reason), reason)
+        for part in (lost[:12], "neither in this checkout nor on the remote"):
+            self.assertIn(part, reason)
+        wait = self.clone_engine(clone).store.load(project_id)["wait"]
+        for part in ("stays in the checkout that made it", "close this run and start a new one"):
+            self.assertIn(part, wait["next_step"])
+        # Nothing was recreated and nothing was published.
+        self.assertEqual(self.branches(self.origin), sorted([store_branch, "main"]))
+        self.assertFalse((clone / record["worktree"]).exists())
+        # The owner's resume in the fresh checkout finds the same and says the same.
+        self.clock.advance(leases_module.AGENT_SECONDS + 1)
+        again = self.note(self.clone_engine(clone).resume())
+        self.assertEqual((again.action["action"], again.action["reason"]), ("ESCALATE", reason))
 
     def test_a_run_on_the_branch_is_read_as_the_branch_holds_it(self) -> None:
         """Review round 1 of P4, F1: what was written into the copy by hand is not what a command reads."""

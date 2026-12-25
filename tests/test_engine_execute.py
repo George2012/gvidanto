@@ -117,8 +117,8 @@ class ExecutionTest(Scenario):
         )
         result = self.submit(result, report(second, "PASS"))
         self.assertEqual((result.action["action"], result.actor, result.action["phase_id"]), ("ESCALATE", "owner", "P1"))
-        # The gate read the facts and refuses: nobody gave the right to merge.
-        self.assertTrue(result.action["reason"].startswith(BLOCKS["gate_refused"].reason), result.action["reason"])
+        # The gate read the facts and lacks one thing: nobody gave the right to merge.
+        self.assertTrue(result.action["reason"].startswith(BLOCKS["gate_right"].reason), result.action["reason"])
         self.assertIn("right_missing", result.action["reason"])
         self.assertEqual(result.state["wait"], "BLOCKED")
         evidence = "\n".join(result.action["inputs"]["evidence"])

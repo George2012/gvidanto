@@ -302,6 +302,14 @@ BLOCKS: Mapping[str, Block] = {
         "the gate reads every fact again.",
         "Do you want to fix the reasons and check again?",
     ),
+    "gate_right": Block(
+        "the pull request is ready to merge, and this run has no right to merge it",
+        "Everything else the merge gate reads is in order. A right is given when a run starts and is never added "
+        "to a run under way. Merge the pull request yourself on GitHub, at the reviewed commit, then continue with "
+        "resume: the run takes the merge over and checks the target. Or close this run and start a new one with "
+        "the right to merge.",
+        "Do you want to merge the pull request yourself?",
+    ),
     "gate_wait": Block(
         "the merge gate cannot decide yet",
         "GitHub did not answer, or has not computed the mergeability yet. "
@@ -1077,6 +1085,20 @@ def _block(
     else:
         state["counters"].pop("recheck", None)
     return {"event": "blocked", "code": code, "observation": observation}
+
+
+#: Added to the stop for missing work whose commit is in no place this checkout reaches.
+_LOST_COMMIT_ADVICE = (
+    "A commit that was not pushed stays in the checkout that made it: continue the run there when that checkout "
+    "still exists. When it is gone (a cloud session that ended, a deleted clone), the commit cannot be brought "
+    "back: close this run and start a new one."
+)
+
+#: Added to a refused gate that names the right to merge among other reasons.
+_RIGHT_ADVICE = (
+    "The right to merge is never added to a run under way: once the other reasons are gone, merge the pull request "
+    "yourself, or start a new run with the right."
+)
 
 
 def _wait_kind(codes: set[str]) -> str | None:
@@ -1882,7 +1904,7 @@ class Engine:
         missing = self._missing_work(new)
         blocked = is_stop(new["wait"])
         if missing and not blocked:
-            events.append(_block(new, "missing_work", now=now, detail="; ".join(missing), recheck=True))
+            events.append(self._missing_block(new, missing, now))
         elif not blocked:
             moved = self._moved_head(new)
             if moved is not None:
@@ -2024,7 +2046,7 @@ class Engine:
         if not is_stop(new["wait"]):
             missing = self._missing_work(new)
             if missing:
-                events.append(_block(new, "missing_work", now=now, detail="; ".join(missing), recheck=True))
+                events.append(self._missing_block(new, missing, now))
             else:
                 moved = self._moved_head(new)
                 if moved is not None:
@@ -3145,14 +3167,19 @@ class Engine:
             }
             record["stage"] = "MERGING"
             return [event]
-        kind = _wait_kind({item.code for item in decision.refusals})
+        codes = {item.code for item in decision.refusals}
+        kind = _wait_kind(codes)
         if kind is not None:
             return [event, _outside_wait(state, record, kind, waited, now=now, detail=reasons)]
         if decision.retry:
             # GitHub did not answer: a wait for checks or for a review is neither over nor started anew.
             record["waiting"] = waited
-        code = "gate_wait" if decision.retry else "gate_refused"
-        return [event, _block(state, code, now=now, detail=reasons, recheck=True)]
+            return [event, _block(state, "gate_wait", now=now, detail=reasons, recheck=True)]
+        if codes and codes <= gate.RIGHTS:
+            # Nothing is left to fix: the owner merges, or starts a run that may.
+            return [event, _block(state, "gate_right", now=now, detail=reasons, recheck=True)]
+        advice = _RIGHT_ADVICE if codes & gate.RIGHTS else ""
+        return [event, _block(state, "gate_refused", now=now, detail=reasons, recheck=True, advice=advice)]
 
     def _target_results(self, hub: Any, merge_sha: str) -> ciwait.Results:
         """The remote results of one commit of the target, read with the bounds of every wait for results.
@@ -4090,6 +4117,24 @@ class Engine:
         if not self._worktree(record).is_dir():
             missing.append(f"work tree {record['worktree']}")
         return missing
+
+    def _missing_block(self, state: dict[str, Any], missing: list[str], now: str) -> dict[str, Any]:
+        """Stop for recorded work that is gone, and say so when its commit cannot come back.
+
+        This is asked after the attempt to restore the work from the remote.
+        A commit that is in no object store this checkout reaches was made by
+        another session and not pushed: restoring is not something the owner
+        can do here, so the stop names what can be done.
+        """
+        current = state["execution"]["current"]
+        record = state["execution"]["phases"][current]
+        sha = record["head_sha"] or record["base_sha"]
+        detail, advice = "; ".join(missing), ""
+        git = Git(str(self.project), runner=self.runner)
+        if not git.read_raw(["cat-file", "-e", f"{sha}^{{commit}}"]).ok:
+            detail += f"; the recorded commit {_short(sha)} is neither in this checkout nor on the remote"
+            advice = _LOST_COMMIT_ADVICE
+        return _block(state, "missing_work", now=now, detail=detail, recheck=True, advice=advice)
 
     # -- files around the state -----------------------------------------------------------
 

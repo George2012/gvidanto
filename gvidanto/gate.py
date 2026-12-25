@@ -69,6 +69,8 @@ RIGHT_OUT_OF_SCOPE = "right_out_of_scope"
 TRANSIENT = frozenset({ENDPOINT_UNAVAILABLE, MERGEABILITY_UNKNOWN, CI_PENDING})
 #: Refusals that end when somebody outside the run acts on GitHub.
 EXTERNAL = frozenset({APPROVAL_REQUIRED, CHANGES_REQUESTED, CI_REQUIRED_MISSING})
+#: Refusals about the owner's right to merge: not given, ended, or given for something else.
+RIGHTS = frozenset({RIGHT_MISSING, RIGHT_EXPIRED, RIGHT_OUT_OF_SCOPE})
 
 
 @dataclass(frozen=True)
