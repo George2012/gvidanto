@@ -100,7 +100,14 @@ A copy installed on your computer is not available in a cloud session
 This route ran in P7 (2026-12-25): with the marketplace added but the plugin
 not installed, a cloud session answered "Unknown skill"; after the
 installation the plugin loaded in an interactive and in a scheduled cloud
-session ([VERIFICATION.md](VERIFICATION.md), section 6).
+session ([VERIFICATION.md](VERIFICATION.md), section 6), and a run was
+started, continued by a scheduled session and finished there (section 7).
+
+A cloud session loads the plugin when it starts. A session started after a
+new version was merged ran that version; no control to update the plugin was
+found at claude.ai, and none was needed. A session that is already running
+keeps the version it started with. `/gvidanto:doctor` names the version it
+runs (`plugin.manifest`).
 
 **What a cloud session cannot read.** GitHub is reached through a proxy
 there. It lets the module read the repository, its branches, pull requests,
@@ -492,6 +499,14 @@ hits the limit, record it, optionally with the reset time in UTC:
 python "<plugin>/scripts/gvidanto.py" limit --repo "<project>" --until 2030-01-31T18:00:00Z
 ```
 
+Typed by hand, the command records the limit but does not end the lease of
+the session that was stopped: the module cannot know that session from a
+terminal. After the reset, type `/gvidanto:resume` in that same session. A
+new session can take the run over only when the lease of the old one has run
+out, at most two hours after its last agent action; an earlier `resume` is
+refused and names the time. A wake-up leaves a run at a usage limit alone,
+before and after the reset time: only `resume` continues it.
+
 Gvidanto never switches to a paid API and does not count on one last model
 call; a sudden stop is continued from the last save. Whether paid overage is
 turned on for your account is a setting of your Claude account that the plugin
@@ -529,7 +544,9 @@ lost either way: the state is saved after every step (R-WAIT-5).
 already started and permitted in this repository: active, of this repository,
 in execution, not paused, not at a usage limit, not held by another session,
 and with the module of the installed plugin. Otherwise it changes nothing and
-says why. It never starts a run, never changes a right, answers no question,
+says why; the command then ends with an error code, so a session may show it
+as failed although the refusal is the correct result. It never starts a run,
+never changes a right, answers no question,
 and never takes the text of the event that woke it (D-076). `/gvidanto:start`,
 `/gvidanto:pause` and `/gvidanto:resume` run only when you type them, so a
 wake-up cannot start, pause or resume a run (D-082).
@@ -667,8 +684,8 @@ likely to meet:
   already fails there is outside the plan: the module refuses a result
   that changes nothing. When that happens, close the run
   and start again with a corrected task.
-- Not run for real yet: a real usage limit, a real scheduled wake-up, a
-  complete run in a cloud session, and macOS
+- Not run for real yet: a real usage limit, wake-ups by pull-request
+  events, a local scheduled task, and macOS
   ([VERIFICATION.md](VERIFICATION.md)). The module's merge on GitHub ran for
   real only in a private repository without branch rules: merge queues, a
   required linear history and signed merge commits were not met live. The

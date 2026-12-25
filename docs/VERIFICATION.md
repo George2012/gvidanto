@@ -2,7 +2,8 @@
 
 What was checked for phase P4 (P4-AC8), in three separate tables, for
 phase P5 in its own section (section 4), for the pilot of phase P6 in
-section 5 and for the first cloud sessions of phase P7 in section 6. The P4
+section 5, for the first cloud sessions of phase P7 in section 6 and for
+the scheduled recovery of phase P7 in section 7. The P4
 tables are checks that
 ran for real, checks that ran against simulations, and scenarios that were not
 run, with the exact steps to run them. A simulation is never counted as a live
@@ -85,7 +86,8 @@ do. The steps are the ones to run. This table is the record of P4 and is kept
 as it was; section 4 has what phase P5 ran of it: Linux with Python 3.11, 3.12
 and 3.13 in a cloud session, and the fallback commands typed in live sessions
 from PowerShell. macOS was still not available. Section 5 has the live merges
-of phase P6.
+of phase P6. Section 7 has the wake-ups by a real schedule, a complete run in
+cloud sessions and `continue` invoked by the model of a scheduled session.
 
 | Scenario | Why not run | Exact steps |
 | --- | --- | --- |
@@ -173,6 +175,62 @@ to 0.1.1 (D-093); none of them has run in the cloud yet.
 | `/gvidanto:start --store-branch` in that session | The owner started a run from a high-level goal | Refused by the module, correctly, before anything was written: "the rules of gvidanto/_state/<the session's own branch> could not be read (Access to this GitHub API path is not permitted through this proxy.); start without store=branch to keep the run in this checkout; the request file was removed". Two defects: the target was the session's working branch, because the clone has no `origin/HEAD`; and the refused request was the list of environments, which the same read would refuse for every target. With this version a cloud session could not have pushed either: the same read comes before the first push. |
 | What the cloud proxy lets through | In the same session, read-only requests, and four write requests aimed at a pull request and a branch that do not exist | `git/matching-refs/<prefix>/` HTTP 400, the same without the slash 200; rulesets of four branch names 403 with the plan's message; a branch that does not exist 404, one that exists 200; `environments` 403 from the proxy ("not permitted through this proxy"); `deployments` 403 from GitHub ("Resource not accessible by integration"); a pull request, its reviews, its comments and a comparison 200. A merge, a comment and an edit of pull request 999999 each got GitHub's 404, and a pull request from a branch that does not exist got GitHub's 422: write requests reach GitHub, which says nothing yet about the right to make them. `git symbolic-ref refs/remotes/origin/HEAD` failed; `git ls-remote --symref origin HEAD` named `main`. |
 
-Not run yet in the cloud: a start with the fixed version, any write of a run
-(service branch, phase branch, pull request, merge), a wake-up by the
-schedule itself, and every recovery case of P7.
+All of that ran after the fixes were merged: section 7.
+
+## 7. Phase P7: scheduled recovery in the cloud
+
+On 2026-12-25 (UTC), against the private sandbox repository of P6 (no
+workflow, no hosted check), with the plugin at version 0.1.1 (commit
+`f22d3cf`, the fixes of section 6). Every start, answer, pause and resume was
+typed by the owner; the scheduled sessions ran the fixed prompt of
+`templates/scheduled-task.md` alone. The hourly task of section 6 was the only
+schedule; its interval and its end were agreed with the owner in the build
+conversation, because the module asks no question about wake-ups at intake (a
+known gap, R-WAIT-8).
+
+Each wake-up below is labelled with what started it:
+
+- **scheduled**: the provider's schedule started the session, on the hour
+  mark of the task. Nobody pressed anything.
+- **manual**: the task's "Run now" button was pressed in the owner's browser.
+- **simulated**: a test of the suite, with a fake clock and local origins.
+
+An agreed schedule is not an observed wake-up: only the rows marked
+*scheduled* are wake-ups by the schedule itself.
+
+### Run A: started and stopped in the cloud, continued by the schedule
+
+| Check | Trigger | What ran | Result |
+| --- | --- | --- | --- |
+| The version in a new cloud session | The owner | `/gvidanto:doctor` in a new interactive cloud session, after the merge of P7A | Manifest 0.1.1: a session started after the merge downloads the current version, and no update control was needed. 22 `PASS`, 0 `FAIL`, 5 `NOT_RUN`, 1 `UNSUPPORTED` (GraphQL). `github.state_branch` is `PASS` (section 6: `NOT_RUN` with HTTP 400); the unreadable signs of a deployment are named as a limit to agree on. P7A-AC4 holds live. |
+| A wake-up with no run | scheduled, 09:55 and 10:55 | The fixed prompt | `NOT_CONTINUED`: "there is no active Gvidanto run in this repository; a wake-up never starts one. Disable the scheduled task if it is no longer needed". Nothing in the repository changed. These are the first two sessions the schedule itself started. |
+| The start | The owner, 11:45 | `/gvidanto:start --store-branch --store-deploy-unknown` with a goal in one sentence (a new command with a test and a README text) in an interactive cloud session | Accepted. The target was the default branch although the clone has no `origin/HEAD` and the session works on a branch of its own (P7A-AC1 live). The branch `gvidanto/_state/main` was created with a plain push through the cloud proxy (P7A-AC3 live). Among the nine questions was the right `deploy`, asked because "deployment signs could not be read here" (P7A-AC2 live). The owner answered three product questions and granted six rights; the plan had one phase. Six state commits, one per save, each on the one before. |
+| Session A stops | The owner, 11:49 | The owner stopped the session right after the Implementer of the phase was launched | Last save 11:49:21: stage `IMPLEMENT`, no commit of the phase, no phase branch on GitHub, no pull request. Lease generation 1, held for the agent until 13:49:21. The session did nothing after that. |
+| A wake-up while the lease is held | scheduled, 11:55 and 12:55 | The fixed prompt, each in a fresh checkout | `NOT_CONTINUED`: "another session holds the run … until 2026-12-25T13:49:21Z; this wake-up did nothing". The service branch stayed at the commit of 11:49:21 from the stop until 13:55:39, watched from the workstation. |
+| The takeover | scheduled, 13:55 | The fixed prompt, in a fresh checkout with no file of session A | **PASS.** At 13:55:39 the session found the run on the service branch, took the lease as generation 2, restored the work tree at the base commit and got the same action again (`IMPLEMENT`, the same identifier, count 2). Then, each exactly once: the commit of the phase (13:56:33), the agreed check (45 passed, Linux, Python 3.13.18), the push, the pull request (13:56:51), a fresh review of that head (`PASS`, no finding), the merge gate (allowed, with the notes of D-089 and D-092), the squash merge with the reviewed head (13:57:59), the check after the merge on the merge commit (`PASS`) and the end of the run (13:58). The journal holds one intent each for the push, the pull request and the merge, each with attempt 1 and a confirmed result. On GitHub: one new pull request, merged once; the two older open pull requests and the other branch untouched; the session's own working branch was never pushed. No question was asked and no right changed: the grants are the six of 11:48. Nobody typed anything between the stop and the end. |
+| The result | The workstation | A fresh clone of the sandbox after the merge | The agreed check passes (45 tests, Windows, Python 3.13); the new command prints the totals as one JSON object with sorted keys that `json.loads` reads back, the invalid rows on standard error and exit code 1, as the plan says; the old commands print what they printed; the README describes the command. |
+| The run report | The workstation | `python scripts/gvidanto.py report` on that fresh clone | Read from the service branch: 1 of 1 phases merged by the module and checked after the merge, 0 merged outside; 4 agent actions issued, 1 reissued, 1 work tree restored, 0 write retries, 0 writes without a confirmed result, 1 pull request merged, 0 with more than one merge record; completed without rescue 1/1; journal 33 entries, none damaged, duplicated or missing. It matches GitHub. The clone was unchanged afterwards. |
+| A wake-up after the end | manual, 14:02; scheduled, 14:55 | "Run now", then the next hour mark of the schedule | Both `NOT_CONTINUED`: "the run … is finished; nothing was continued. Disable the scheduled task: Gvidanto created none and does not remove one". Nothing changed. |
+| Two presses at once | manual, 14:05 | "Run now" twice, two seconds apart | The provider started one session, not two, and it answered as the row above. Two sessions of one task at the same moment were not obtained this way. |
+
+### Repositories with active CI workflows (P7-AC4)
+
+Investigated from GitHub's documentation, not live: the sandbox has no
+workflow by design, and no hosted minute was spent. The question was whether
+the refusal of the service branch in a repository with an active workflow
+(D-047) could be lifted safely.
+
+| Question | What the documentation says | Consequence |
+| --- | --- | --- |
+| Does a push to the service branch start a workflow of the default branch? | A `push` run belongs to the tip commit that was pushed, and `push` "includes workflows that are not merged into the default branch"; a `create` run belongs to the last commit of the created branch ([Events that trigger workflows](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows)). The page does not say in so many words that only the workflow files of that commit are used. | The service branch shares no history with the project and holds only the files of the store, so its commits have no workflow file. Read this way, its creation and its pushes start no run of GitHub Actions. This is a reading of the documentation, not an observation. |
+| Which events use the default branch's workflows instead? | `delete` runs on the last commit of the default branch, and only a workflow file that is on the default branch is started by it. | The module never deletes the service branch. An owner who deletes it later may start a workflow of the default branch that listens to `delete`. |
+| What reacts to a push without a workflow file? | Webhooks and installed applications: external CI services, deployment services that build every pushed branch, mirrors. Reading them needs administration rights the module does not ask for, and an application's own configuration is outside GitHub. | This is the part that cannot be read. A repository with an active workflow is more likely to have such listeners, and the module has no way to tell. |
+
+Result: the refusal stays the default (D-047), and no option to set it aside
+was added. What the documentation says about workflow files would have to be
+shown by a live trial in a repository with workflows, at the cost of hosted
+minutes, and the listeners outside GitHub Actions stay unreadable in any
+case. The supported way for such a repository is the local store: the run is
+continued by `/gvidanto:resume` in the checkout that holds it, or by a local
+scheduled task that opens a session there (guide, "Scheduled wake-ups"). A
+cloud wake-up cannot find such a run and says so.

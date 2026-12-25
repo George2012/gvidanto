@@ -101,8 +101,9 @@ marketplace's list (adding the marketplace alone installs nothing), start a
 [guide](https://github.com/George2012/gvidanto/blob/main/docs/GUIDE.md#claude-code-on-the-web)
 says how to check that the skills and agents were loaded and what a cloud
 session cannot read. The plugin loaded this way in an interactive and in a
-scheduled cloud session; a run in the cloud has not been completed yet (see
-the verification report).
+scheduled cloud session, and a run started there was continued and finished
+by a session an hourly schedule started (verification report, section 7). A
+session that starts after a new version was merged loads that version.
 
 ### Fallback: inside the project
 
@@ -254,9 +255,9 @@ request, no spending.
 - No tag, no GitHub release and no public package. A listing in the official
   Claude plugin directory is authorised (D-090); its state is the directory's,
   and every later version is published only by an explicit owner decision.
-- Not yet run for real: a real Claude usage limit, a real scheduled
-  wake-up, a complete run in a cloud session, and macOS. The verification
-  report gives the exact steps for each. The module's merge on GitHub ran
+- Not yet run for real: a real Claude usage limit, wake-ups by
+  pull-request events, a local scheduled task, and macOS. The verification
+  report says what ran and what did not. The module's merge on GitHub ran
   for real only in a private repository without branch rules: merge
   queues, a required linear history and signed merge commits were not met
   live.
