@@ -26,6 +26,8 @@ PROJECT = "/work/example reports"
 WORKTREE = "/work/example reports/.gvidanto/worktrees/demo-1/P1"
 SNAPSHOT = "/work/example reports/.gvidanto/run/demo-1/review/P1/111111111111/r1"
 BASE = "2" * 40
+#: What a Planner brief is given: the copy of the target branch it reads, and the commit of that copy.
+READ = {"project": PROJECT, "target_sha": BASE}
 HEAD = "1" * 40
 OLD_HEAD = "3" * 40
 
@@ -247,8 +249,8 @@ def data_block(text: str) -> str:
 def all_briefs(text: str = REQUEST) -> dict[str, str]:
     """Every brief once, for a request ``text``."""
     return {
-        "survey": briefs.survey(goal_state(text), {"project": PROJECT}),
-        "plan": briefs.plan(answered(surveyed(goal_state(text))), {"project": PROJECT, "source_plan": None}),
+        "survey": briefs.survey(goal_state(text), READ),
+        "plan": briefs.plan(answered(surveyed(goal_state(text))), {**READ, "source_plan": None}),
         "implement": briefs.implement(executing(text=text), "P1", {"worktree": WORKTREE}),
         "review": briefs.review(
             executing("REVIEW", text=text, head_sha=HEAD, pr=7, round=1, verifications=[verification()]),
@@ -303,8 +305,8 @@ class EveryBriefTest(unittest.TestCase):
 
     def test_the_same_state_gives_the_same_text_and_is_not_changed(self) -> None:
         builders = {
-            "survey": lambda state: briefs.survey(state, {"project": PROJECT}),
-            "plan": lambda state: briefs.plan(state, {"project": PROJECT, "source_plan": None}),
+            "survey": lambda state: briefs.survey(state, READ),
+            "plan": lambda state: briefs.plan(state, {**READ, "source_plan": None}),
             "implement": lambda state: briefs.implement(state, "P1", {"worktree": WORKTREE}),
             "review": lambda state: briefs.review(state, "P1", review_paths()),
             "pr_body": lambda state: briefs.pr_body(state, "P1"),
@@ -344,8 +346,8 @@ class EveryBriefTest(unittest.TestCase):
                 self.assertIn("[redacted]", data_block(text))
 
     def test_the_language_of_the_run(self) -> None:
-        self.assertIn("in the language of the request", briefs.survey(goal_state(), {"project": PROJECT}))
-        text = briefs.survey(goal_state(language="pt-BR"), {"project": PROJECT})
+        self.assertIn("in the language of the request", briefs.survey(goal_state(), READ))
+        text = briefs.survey(goal_state(language="pt-BR"), READ)
         self.assertIn("Write every text meant for the user in this language: pt-BR.", text)
         self.assertIn("Identifiers and JSON keys stay as they are.", text)
 
@@ -358,10 +360,13 @@ class EveryBriefTest(unittest.TestCase):
 
 class SurveyBriefTest(unittest.TestCase):
     def setUp(self) -> None:
-        self.text = briefs.survey(goal_state(), {"project": PROJECT})
+        self.text = briefs.survey(goal_state(), READ)
 
     def test_what_the_planner_is_told(self) -> None:
-        self.assertIn(f"- Project directory (read it; change nothing): {PROJECT}", self.text)
+        self.assertIn(f"- Files of the target branch (read them; change nothing): {PROJECT}", self.text)
+        self.assertIn(f"a copy of the branch `main` as fetched from the remote, at commit {BASE}", self.text)
+        self.assertIn("Read the project only there: the owner's checkout may hold another branch", self.text)
+        self.assertNotIn("Project directory", self.text)
         self.assertIn("- Repository: example/reports", self.text)
         self.assertIn("- Target branch: main", self.text)
         self.assertIn("- Input mode: GOAL", self.text)
@@ -376,9 +381,16 @@ class SurveyBriefTest(unittest.TestCase):
     def test_a_plan_only_request_and_a_repository_without_a_name(self) -> None:
         state = goal_state(plan_only=True)
         state["repo"]["slug"] = None
-        text = briefs.survey(state, {"project": PROJECT})
+        text = briefs.survey(state, READ)
         self.assertIn("- Only a plan was requested: yes", text)
         self.assertIn("- Repository: a local repository without a recognised remote", text)
+
+    def test_a_run_that_fetches_nothing_says_where_the_copy_comes_from(self) -> None:
+        state = goal_state()
+        state["repo"]["push"] = False
+        for text in (briefs.survey(state, READ), briefs.plan(answered(surveyed(state)), {**READ, "source_plan": None})):
+            self.assertIn(f"a copy of the branch `main` as this repository has it, at commit {BASE}", text)
+            self.assertNotIn("as fetched", text)
 
     def test_the_format_names_every_field_the_survey_accepts(self) -> None:
         form = section(self.text, "The JSON object to return")
@@ -399,7 +411,7 @@ class SurveyBriefTest(unittest.TestCase):
 class PlanBriefTest(unittest.TestCase):
     def setUp(self) -> None:
         self.state = answered(surveyed(goal_state()))
-        self.text = briefs.plan(self.state, {"project": PROJECT, "source_plan": None})
+        self.text = briefs.plan(self.state, {**READ, "source_plan": None})
 
     def test_the_answers_come_with_the_owners_words(self) -> None:
         decided = section(self.text, "What is decided")
@@ -413,7 +425,7 @@ class PlanBriefTest(unittest.TestCase):
     def test_an_answer_in_words(self) -> None:
         payload = copy.deepcopy(ANSWERS)
         payload["answers"][0] = {"id": "Q1", "quote": "write So long", "text": "So long, <name>"}
-        text = briefs.plan(answered(surveyed(goal_state()), payload), {"project": PROJECT, "source_plan": None})
+        text = briefs.plan(answered(surveyed(goal_state()), payload), {**READ, "source_plan": None})
         self.assertIn("  - answer: So long, <name>", text)
 
     def test_grants_refusals_and_agreed_commands(self) -> None:
@@ -434,7 +446,7 @@ class PlanBriefTest(unittest.TestCase):
         later = copy.deepcopy(next(item for item in state["grants"] if item["kind"] == "pull_request"))
         later.update({"decision": "granted", "question_id": "G-pull_request-2", "quote": "now open them"})
         state["grants"].append(later)
-        decided = section(briefs.plan(validate_state(state), {"project": PROJECT, "source_plan": None}), "What is decided")
+        decided = section(briefs.plan(validate_state(state), {**READ, "source_plan": None}), "What is decided")
         self.assertIn('- pull_request: granted; the owner\'s words: "now open them"', decided)
         self.assertNotIn("no pull requests yet", decided)
         self.assertEqual(decided.count("- pull_request:"), 1)
@@ -442,7 +454,7 @@ class PlanBriefTest(unittest.TestCase):
     def test_a_refused_check_right_agrees_to_no_command(self) -> None:
         payload = copy.deepcopy(ANSWERS)
         payload["answers"][4] = {"id": "G-run_checks", "quote": "run nothing", "choice": "refuse"}
-        text = briefs.plan(answered(surveyed(goal_state()), payload), {"project": PROJECT, "source_plan": None})
+        text = briefs.plan(answered(surveyed(goal_state()), payload), {**READ, "source_plan": None})
         decided = section(text, "What is decided")
         self.assertIn('- run_checks: refused; the owner\'s words: "run nothing"', decided)
         self.assertNotIn("Check commands the owner agreed to", decided)
@@ -494,7 +506,7 @@ class PlanBriefTest(unittest.TestCase):
             plan_source={"path": "docs/plan.md", "sha256": "0" * 64, "commit": None},
         )
         source = PROJECT + "/.gvidanto/projects/demo-1/source-plan.md"
-        text = briefs.plan(state, {"project": PROJECT, "source_plan": source})
+        text = briefs.plan(state, {**READ, "source_plan": source})
         self.assertIn(f"- The supplied plan, as it was when the run started (read it in full): {source}", text)
         self.assertIn("- Input mode: PLAN", text)
         stages = section(text, "The stages of the supplied plan (keep them)")

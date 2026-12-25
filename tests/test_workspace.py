@@ -1755,6 +1755,35 @@ class CleanCheckoutTest(RepositoryCase):
         self.assertFalse(self.dest.exists())
 
 
+class TargetCommitTest(RepositoryCase):
+    """The commit a Planner reads and a phase starts from: the target, never the checkout (P8-AC7)."""
+
+    def test_a_fetch_brings_the_commit_of_the_remote_and_leaves_the_checkout(self) -> None:
+        pushed = self.advance_remote()
+        real_git(self.project, "checkout", "--quiet", "-b", "scratch")
+        write(self.project / "README.md", "unsaved\n")
+        found = workspace.target_commit(self.project, "main", fetch=True, runner=self.runner)
+        self.assertEqual(found, pushed)
+        self.assertEqual(rev(self.project, "refs/remotes/origin/main"), pushed)
+        self.assertEqual((rev(self.project, "HEAD"), rev(self.project, "refs/heads/main")), (self.first, self.first))
+        self.assertEqual((self.project / "README.md").read_text(encoding="utf-8"), "unsaved\n")
+
+    def test_without_a_fetch_it_is_the_branch_as_the_repository_has_it(self) -> None:
+        self.advance_remote()
+        found = workspace.target_commit(self.project, "main", fetch=False, runner=self.runner)
+        self.assertEqual(found, self.first)
+        self.assertEqual(self.runner.writes(), [])
+        real_git(self.project, "remote", "remove", "origin")
+        self.assertEqual(workspace.target_commit(self.project, "main", fetch=True, runner=self.runner), self.first)
+
+    def test_a_target_that_cannot_be_read_is_an_error(self) -> None:
+        with self.assertRaises(errors.GitError):
+            workspace.target_commit(self.project, "absent", fetch=False, runner=self.runner)
+        self.origin.rename(self.base / "moved away.git")
+        with self.assertRaises(errors.GitError):
+            workspace.target_commit(self.project, "main", fetch=True, runner=self.runner)
+
+
 class ReadHelpersTest(RepositoryCase):
     def setUp(self) -> None:
         super().setUp()

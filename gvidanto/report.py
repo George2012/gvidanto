@@ -107,7 +107,8 @@ EVENT_NAMES = frozenset({
     "merge_found", "merge_not_sent", "merged", "owner_answered", "pause_requested", "phase_done",
     "phase_prepared", "plan_recorded", "plan_shown", "post_merge_checked", "pr_opened", "pr_updated",
     "questions_asked", "result_refused", "result_repaired", "resumed", "review_recorded",
-    "review_requested_again", "run_started", "survey_recorded", "verified", "wait_changed",
+    "review_requested_again", "run_started", "survey_recorded", "target_read", "verified",
+    "wait_changed",
     "work_not_restored", "work_restored", "write_intended",
 })
 #: The results of the agreed checks (``gvidanto.verify``): ``ABSENT`` when no check was agreed.

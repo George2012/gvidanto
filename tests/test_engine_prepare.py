@@ -31,6 +31,7 @@ from _engine_support import (  # noqa: F401  (setUpModule is called by unittest)
     Scenario,
     WORDING,
     blank_state,
+    brief,
     plan_payload,
     planned_state,
     planner,
@@ -1122,7 +1123,7 @@ class BackendTest(Scenario):
 
     def test_a_github_remote_without_simulation_works_against_github(self) -> None:
         """The run uses the REST implementation; it asks for the rights of a push and a pull request."""
-        real_git(self.project, "remote", "set-url", "origin", "https://github.com/example/reports.git")
+        self.github_origin()
         result = self.note(self.engine().start({"text": REQUEST}))
         repo = self.state()["repo"]
         self.assertEqual(
@@ -1142,7 +1143,7 @@ class BackendTest(Scenario):
 
     def test_a_private_repository_with_workflows_asks_for_paid_actions(self) -> None:
         """Review round 1, F2: workflows of a private repository use paid minutes."""
-        real_git(self.project, "remote", "set-url", "origin", "https://github.com/example/reports.git")
+        self.github_origin()
         cases = (
             (RepoFacts("example/reports", "main", private=True), Automation(workflows=("tests",)), True),
             (RepoFacts("example/reports", "main", private=True), Automation(), False),
@@ -1162,7 +1163,7 @@ class BackendTest(Scenario):
 
     def test_signs_of_deployments_ask_for_the_right_to_deploy(self) -> None:
         """Review round 2, F5."""
-        real_git(self.project, "remote", "set-url", "origin", "https://github.com/example/reports.git")
+        self.github_origin()
         facts = RepoFacts("example/reports", "main", private=False)
         with_pages = RepoFacts("example/reports", "main", private=False, pages=True)
         cases = ((facts, Automation(deployments=True), True), (facts, Automation(environments=("preview",)), True),
@@ -1476,6 +1477,126 @@ class CommandLineSafetyTest(Scenario):
             with self.subTest(args=bad), self.assertRaises(StateError):
                 Engine._safe(bad)
         self.assertEqual(Engine._safe(["submit", "--revision", "7", ".gvidanto/run/a-1/results/P1.x_y-r1.json"])[0], "submit")
+
+
+def read_directory(result: Any) -> Path:
+    """The directory a Planner brief names for the files of the project."""
+    for line in brief(result).splitlines():
+        if line.startswith("- Files of the target branch"):
+            return Path(line.split(": ", 1)[1])
+    raise AssertionError("the brief names no directory with the files of the target branch")
+
+
+class TargetReadTest(Scenario):
+    """The Planner reads the target branch as fetched, whatever the checkout holds (P8-AC7)."""
+
+    push = True
+
+    def target_events(self) -> list[tuple[str, str]]:
+        return [(item["action"], item["sha"]) for item in self.events("target_read")]
+
+    def test_a_checkout_behind_its_remote_is_not_what_the_planner_reads(self) -> None:
+        pushed = self.push_to_target({"NEWS.txt": "pushed after the clone\n"})
+        head, status = self.sha("HEAD"), real_git(self.project, "status", "--porcelain")
+        result = self.start()
+        self.assertEqual(result.action["action"], "SURVEY")
+        directory = read_directory(result)
+        self.assertNotEqual(directory.resolve(), self.project.resolve())
+        self.assertEqual((directory / "NEWS.txt").read_text(encoding="utf-8"), "pushed after the clone\n")
+        self.assertEqual((directory / "app.py").read_text(encoding="utf-8"), APP)
+        self.assertFalse((directory / ".git").exists())
+        self.assertIn(pushed, brief(result))
+        self.assertNotIn(str(self.project) + "\n", brief(result))
+        self.assertEqual(self.target_events(), [("survey-r1", pushed)])
+        # The checkout of the owner is as it was: only the tracking ref moved.
+        self.assertFalse((self.project / "NEWS.txt").exists())
+        self.assertEqual((self.sha("HEAD"), real_git(self.project, "status", "--porcelain")), (head, status))
+        self.assertEqual(self.sha("refs/remotes/origin/main"), pushed)
+
+    def test_a_checkout_on_another_branch_is_not_what_the_planner_reads(self) -> None:
+        real_git(self.project, "checkout", "--quiet", "-b", "scratch")
+        write(self.project / "scratch.txt", "work of the owner\n")
+        write(self.project / "app.py", "raise SystemExit('half done')\n")
+        real_git(self.project, "add", "-A")
+        real_git(self.project, "-c", "user.name=Owner", "-c", "user.email=owner@example.invalid",
+                 "commit", "--quiet", "-m", "scratch")
+        write(self.project / "untracked.txt", "a note\n")
+        result = self.start(target="main")
+        directory = read_directory(result)
+        self.assertEqual((directory / "app.py").read_text(encoding="utf-8"), APP)
+        self.assertFalse((directory / "scratch.txt").exists())
+        self.assertFalse((directory / "untracked.txt").exists())
+        self.assertEqual(self.target_events(), [("survey-r1", self.base_sha)])
+        self.assertEqual(real_git(self.project, "rev-parse", "--abbrev-ref", "HEAD").strip(), "scratch")
+
+    def test_the_same_action_reads_the_same_files_and_the_next_one_reads_again(self) -> None:
+        result = self.start()
+        first, text = read_directory(result), brief(result)
+        pushed = self.push_to_target({"NEWS.txt": "pushed during the survey\n"})
+        again = self.step()
+        self.assertEqual((read_directory(again), brief(again)), (first, text))
+        self.assertFalse((first / "NEWS.txt").exists())
+        self.assertEqual(self.target_events(), [("survey-r1", self.base_sha)])
+        result = self.answer(self.submit(again, survey_payload()))
+        self.assertEqual(result.action["action"], "PLAN")
+        second = read_directory(result)
+        self.assertNotEqual(second, first)
+        self.assertEqual((second / "NEWS.txt").read_text(encoding="utf-8"), "pushed during the survey\n")
+        self.assertEqual(self.target_events(), [("survey-r1", self.base_sha), ("plan-v1-r1", pushed)])
+        # What an earlier action read is not kept beside what this one reads.
+        self.assertFalse(first.exists())
+
+    def test_a_start_is_refused_when_the_target_cannot_be_fetched(self) -> None:
+        gone = self.base / "box" / "gone"
+        gone.mkdir()
+        real_git(self.project, "remote", "set-url", "origin", str(gone))
+        refs = real_git(self.project, "for-each-ref")
+        with self.assertRaises(ProjectError) as caught:
+            self.start()
+        self.assertIn("nothing was started", str(caught.exception))
+        self.assertIn("main", str(caught.exception))
+        self.assertIsNone(self.store().active_project())
+        self.assertFalse((self.root / "projects").exists())
+        self.assertFalse((self.root / "run").exists())
+        self.assertEqual(real_git(self.project, "for-each-ref"), refs)
+        self.assertEqual(real_git(self.project, "status", "--porcelain"), "")
+
+    def test_a_target_that_cannot_be_fetched_later_stops_the_run_until_it_can(self) -> None:
+        result = self.submit(self.start(), survey_payload())
+        away = self.base / "box" / "away.git"
+        self.origin.rename(away)
+        result = self.answer(result)
+        self.assertEqual(result.action["action"], "ESCALATE")
+        wait = self.state()["wait"]
+        self.assertEqual(wait["state"], "BLOCKED")
+        self.assertIn("the target branch could not be read as fetched", wait["observation"])
+        self.assertEqual([item["code"] for item in self.events("blocked")], ["target_unread"])
+        self.assertEqual(self.target_events(), [("survey-r1", self.base_sha)])
+        # The stop is shown again and again, and nothing is planned from other files.
+        self.assertEqual(self.step().action["action"], "ESCALATE")
+        away.rename(self.origin)
+        result = self.note(self.engine().resume())
+        self.assertEqual(result.action["action"], "PLAN")
+        self.assertEqual((read_directory(result) / "app.py").read_text(encoding="utf-8"), APP)
+        self.assertEqual(self.target_events(), [("survey-r1", self.base_sha), ("plan-v1-r1", self.base_sha)])
+        self.assertIsNone(self.state()["wait"])
+
+
+class LocalTargetReadTest(Scenario):
+    """Without a remote that is fetched, the Planner still reads the target branch and not the checkout."""
+
+    def test_a_local_target_is_read_from_its_commit(self) -> None:
+        real_git(self.project, "checkout", "--quiet", "-b", "scratch")
+        write(self.project / "app.py", "raise SystemExit('half done')\n")
+        real_git(self.project, "add", "-A")
+        real_git(self.project, "-c", "user.name=Owner", "-c", "user.email=owner@example.invalid",
+                 "commit", "--quiet", "-m", "scratch")
+        fetches = len(self.runner.git_calls("fetch"))
+        result = self.start(target="main")
+        directory = read_directory(result)
+        self.assertEqual((directory / "app.py").read_text(encoding="utf-8"), APP)
+        self.assertEqual([item["sha"] for item in self.events("target_read")], [self.base_sha])
+        self.assertEqual(len(self.runner.git_calls("fetch")), fetches)
 
 
 if __name__ == "__main__":

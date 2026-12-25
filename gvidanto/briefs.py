@@ -109,6 +109,18 @@ def _language(state: dict[str, Any]) -> str:
     )
 
 
+def _files(state: dict[str, Any], paths: Mapping[str, Any]) -> list[str]:
+    """Where a Planner reads the project: a copy of the target branch, never the owner's checkout."""
+    target = squeeze(state["repo"]["target"])
+    how = "as fetched from the remote" if state["repo"]["push"] else "as this repository has it"
+    return [
+        f"- Files of the target branch (read them; change nothing): {paths['project']}",
+        f"- They are a copy of the branch `{target}` {how}, at commit {paths['target_sha']}. Read the "
+        "project only there: the owner's checkout may hold another branch or unfinished work, and no "
+        "plan is made from it.",
+    ]
+
+
 def _repository(state: dict[str, Any]) -> list[str]:
     repo = state["repo"]
     name = squeeze(repo["slug"] or "") or "a local repository without a recognised remote"
@@ -214,7 +226,7 @@ def survey(state: dict[str, Any], paths: Mapping[str, Any]) -> str:
         *_request(state),
         "## The project",
         "",
-        f"- Project directory (read it; change nothing): {paths['project']}",
+        *_files(state, paths),
         *_repository(state),
         "",
         *_decisions(state),
@@ -293,7 +305,7 @@ def plan(state: dict[str, Any], paths: Mapping[str, Any]) -> str:
         *_request(state),
         "## The project",
         "",
-        f"- Project directory (read it; change nothing): {paths['project']}",
+        *_files(state, paths),
         *_repository(state),
     ]
     if paths.get("source_plan") is not None:

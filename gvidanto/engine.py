@@ -300,6 +300,14 @@ BLOCKS: Mapping[str, Block] = {
         "No phase starts while a right of the plan is undecided.",
         "Do you want to start the run again so that the right is asked?",
     ),
+    "target_unread": Block(
+        "the target branch could not be read as fetched",
+        "The Planner reads the files of the target branch as the remote has them, never the checkout, and "
+        "nothing is planned from other files. Check the connection and the remote, then resume: the branch "
+        "is fetched again.",
+        "Do you want to fetch the target branch again?",
+        wake="none",
+    ),
     "dependency": Block(
         "a phase this phase depends on is not done",
         "Phases run in the order of the plan; the earlier phase has to be finished first.",
@@ -619,6 +627,10 @@ def next_action(state: dict[str, Any], *, ignore_pause: bool = False) -> Pending
     if prep == "DONE":
         return Pending("NONE", None, DONE_REASON)
     return _phase_action(state)
+
+
+#: The agent actions whose agent reads the files of the target branch (P8-AC7).
+READS_TARGET = ("SURVEY", "PLAN")
 
 
 def action_key(state: dict[str, Any], pending: Pending) -> str | None:
@@ -1366,6 +1378,10 @@ class Engine:
                 )
         target = self._target(git, wanted["target"])
         host, slug, backend, push = self._backend(git, wanted["simulate"], local_remote_push)
+        try:
+            fetched = workspace.target_commit(self.project, target, fetch=push, runner=self.runner)
+        except GitError as error:
+            raise ProjectError(self._unread(target, error)) from error
         if wanted["store"] == "branch":
             self._use_branch_store(target, backend, push, host, slug, public=wanted["store_public"],
                                    deploy_unknown=wanted["store_deploy_unknown"])
@@ -1416,6 +1432,15 @@ class Engine:
         lease_events += self._hold_for_agent(state, now)
 
         workspace.ensure_excluded(self.project, runner=self.runner)
+        first = next_action(state)
+        if first.name in READS_TARGET:
+            # What the first Planner reads is made before the run exists: a target that
+            # cannot be read refuses the start, and nothing of the run is left behind.
+            try:
+                lease_events += self._target_events(state, first, self._ensure_target(state, first, fetched))
+            except (GitError, ProjectError) as error:
+                workspace.remove_tree(self.store.run_dir(project_id))
+                raise ProjectError(self._unread(target, error)) from error
         event = {
             "event": "run_started",
             "mode": detection.mode,
@@ -1425,7 +1450,11 @@ class Engine:
             "plan_only": wanted["plan_only"],
             "grants": [f"{item['kind']}={item['decision']}" for item in wanted["grants"]],
         }
-        self.store.create(state, events=[event, *lease_events])
+        try:
+            self.store.create(state, events=[event, *lease_events])
+        except BaseException:
+            workspace.remove_tree(self.store.run_dir(project_id))
+            raise
         if plan_text is not None:
             write_text_atomic(self.store.project_dir(project_id) / SOURCE_PLAN_NAME, plan_text)
         return self._step({})
@@ -2188,6 +2217,8 @@ class Engine:
             settle(settled, self.clock())
             if settled != state:
                 self.store.save(settled, expected_revision=state["revision"])
+                continue
+            if pending.name in READS_TARGET and not self._target_ready(state, pending):
                 continue
             return self._issue(state, pending, extra)
         raise StateError("the run does not reach an action for anybody; the stored state needs a look")
@@ -3932,21 +3963,121 @@ class Engine:
             write_text_atomic(temporary / "diff.patch", diff)
             write_text_atomic(temporary / "checks.json", dump_json(self._check_results(state, phase_id)))
             write_text_atomic(temporary / "snapshot.json", dump_json(marker))
-            workspace.remove_tree(final)
-            final.parent.mkdir(parents=True, exist_ok=True)
-            for attempt in range(20):
-                try:
-                    os.replace(temporary, final)
-                    break
-                except PermissionError:
-                    # A scanner may hold a new file for a moment.
-                    if attempt == 19:
-                        raise
-                    time.sleep(0.25)
+            self._put_in_place(temporary, final)
         except BaseException:
             workspace.remove_tree(temporary)
             raise
         return final
+
+    @staticmethod
+    def _put_in_place(temporary: Path, final: Path) -> None:
+        """Move a directory that was built whole to its place, instead of whatever is there."""
+        workspace.remove_tree(final)
+        final.parent.mkdir(parents=True, exist_ok=True)
+        for attempt in range(20):
+            try:
+                os.replace(temporary, final)
+                break
+            except PermissionError:
+                # A scanner may hold a new file for a moment.
+                if attempt == 19:
+                    raise
+                time.sleep(0.25)
+
+    # -- what a Planner reads ------------------------------------------------------
+
+    @staticmethod
+    def _unread(target: str, error: BaseException) -> str:
+        return (
+            f"the target branch {target!r} could not be read as fetched, so nothing was started: {error}. "
+            "The Planner reads the branch as the remote has it, never the checkout"
+        )
+
+    def _ensure_target(
+        self, state: dict[str, Any], pending: Pending, commit: str | None = None
+    ) -> tuple[Path, str, bool]:
+        """The files of the target branch for the Planner of ``pending``: directory, commit, made now.
+
+        The commit is the one a phase would start from: the branch as
+        fetched where the run pushes, the branch of this repository
+        otherwise. The checkout is not read, so another branch there, a
+        target behind its remote or unsaved work cannot reach a plan
+        (P8-AC7). The same action reads the same files however often it
+        is issued; the next action fetches again, and what an earlier
+        one read is removed. ``commit`` is a commit fetched just now.
+        """
+        target = state["repo"]["target"]
+        area = self.store.run_dir(state["project_id"]) / "target"
+        final = area / str(action_key(state, pending))
+        try:
+            found = read_json(final / "target.json")
+        except (OSError, ValueError):
+            found = None
+        if (
+            isinstance(found, dict)
+            and found.get("target") == target
+            and workspace.is_commit_sha(found.get("sha"))
+            and (final / "tree").is_dir()
+        ):
+            return final / "tree", found["sha"], False
+        if commit is None:
+            commit = workspace.target_commit(
+                self.project, target, fetch=state["repo"]["push"], runner=self.runner
+            )
+        area.mkdir(parents=True, exist_ok=True)
+        # Built next to its place and moved there when complete, like the snapshot of a review.
+        temporary = Path(tempfile.mkdtemp(prefix="reading-", dir=area))
+        try:
+            workspace.clean_checkout(self.project, commit, temporary / "tree", keep_git=False, runner=self.runner)
+            write_text_atomic(temporary / "target.json", dump_json({"target": target, "sha": commit}))
+            for other in sorted(area.iterdir()):
+                if other != temporary:
+                    workspace.remove_tree(other)
+            self._put_in_place(temporary, final)
+        except BaseException:
+            workspace.remove_tree(temporary)
+            raise
+        return final / "tree", commit, True
+
+    @staticmethod
+    def _target_events(
+        state: dict[str, Any], pending: Pending, read: tuple[Path, str, bool]
+    ) -> list[dict[str, Any]]:
+        if not read[2]:
+            return []
+        return [
+            {
+                "event": "target_read",
+                "action": action_key(state, pending),
+                "target": state["repo"]["target"],
+                "sha": read[1],
+                "fetched": bool(state["repo"]["push"]),
+            }
+        ]
+
+    def _target_ready(self, state: dict[str, Any], pending: Pending) -> bool:
+        """Make ready what the Planner of ``pending`` reads; ``False`` when the run was stopped instead.
+
+        A target that cannot be fetched is a recorded stop, not a plan made
+        from the files that happen to be at hand: ``resume`` fetches again.
+        """
+        try:
+            read = self._ensure_target(state, pending)
+        except (GitError, ProjectError) as error:
+            new = copy.deepcopy(state)
+            now = self.clock()
+            events = self._take_lease(new, now)
+            detail = f"{state['repo']['target']}: {error}"
+            events.append(_block(new, "target_unread", now=now, detail=detail, recheck=True))
+            settle(new, now)
+            try:
+                self.store.save(new, expected_revision=state["revision"], events=events)
+            except StoreConflict:
+                pass  # somebody changed the run: the loop reads it again
+            return False
+        for event in self._target_events(state, pending, read):
+            self.store.append_event(state["project_id"], event)
+        return True
 
     def _check_results(self, state: dict[str, Any], phase_id: str) -> dict[str, Any]:
         """The recorded verification of the head commit, for the Reviewer."""
@@ -4013,12 +4144,19 @@ class Engine:
 
         if name == "SURVEY":
             stem = action_key(state, pending)
-            brief_text = briefs.survey(state, {"project": str(self.project)})
+            files, commit, _ = self._ensure_target(state, pending)
+            brief_text = briefs.survey(state, {"project": str(files), "target_sha": commit})
         elif name == "PLAN":
             stem = action_key(state, pending)
             source = self._ensure_source_plan(state)
+            files, commit, _ = self._ensure_target(state, pending)
             brief_text = briefs.plan(
-                state, {"project": str(self.project), "source_plan": str(source) if source is not None else None}
+                state,
+                {
+                    "project": str(files),
+                    "target_sha": commit,
+                    "source_plan": str(source) if source is not None else None,
+                },
             )
             inputs["stages"] = copy.deepcopy(state["detection"].get("stages", [])) if state["mode"] == "PLAN" else []
             inputs["answers"] = [

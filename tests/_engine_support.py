@@ -36,7 +36,13 @@ from gvidanto.state import new_phase_exec, new_state, validate_state
 from gvidanto.store import LocalStore
 
 #: Git settings that keep the user's and the machine's configuration out of a test.
-ISOLATION = {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1", "GIT_TERMINAL_PROMPT": "0"}
+#: No test reaches a host: Git itself refuses every transport but a directory on this machine.
+ISOLATION = {
+    "GIT_CONFIG_GLOBAL": os.devnull,
+    "GIT_CONFIG_NOSYSTEM": "1",
+    "GIT_TERMINAL_PROMPT": "0",
+    "GIT_ALLOW_PROTOCOL": "file",
+}
 
 NETWORK_MARKERS = ("http://", "https://", "ssh://", "git@")
 SAFE_ARGUMENT = r"^[A-Za-z0-9._/-]+\Z"
@@ -464,6 +470,21 @@ class Scenario(unittest.TestCase):
         options.setdefault("sleep", lambda seconds: None)
         options.setdefault("plugin_root", ROOT)
         return Engine(self.project, clock=self.clock, ids=self.ids, **options)
+
+    def github_origin(self, url: str = "https://github.com/example/reports.git") -> None:
+        """``origin`` becomes an address on GitHub, and a fetch of the target answers from the tracking ref.
+
+        A start fetches the target branch (P8-AC7), and no test reaches a
+        host: what the clone knows of the remote stands for the remote.
+        """
+        real_git(self.project, "remote", "set-url", "origin", url)
+
+        def fetched(project: Any, target: str, remote: str = "origin", **options: Any) -> str:
+            return real_git(Path(project), "rev-parse", "--verify", f"refs/remotes/{remote}/{target}").strip()
+
+        patch = mock.patch.object(workspace, "fetch_target", fetched)
+        patch.start()
+        self.addCleanup(patch.stop)
 
     def store(self) -> LocalStore:
         return LocalStore(self.root, self.clock)

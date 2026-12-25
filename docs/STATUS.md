@@ -176,21 +176,6 @@ listed separately in the [verification report](VERIFICATION.md).
   commits) were not met live; against them the merge is tested with
   recorded answers and the simulator only, whose merge is a real Git merge,
   squash or rebase but does not apply those rules.
-- The Planner is given the checkout as it is, not the target branch as
-  GitHub has it. When the checkout is on another branch than the target,
-  or behind it, the plan is made from files that are not the target's. A
-  checkout behind its target is the usual state after a merge of an
-  earlier run: the module fetches the target and does not update the
-  checkout. In the P6 pilot this happened in runs 2, 3 and 4
-  (`docs/VERIFICATION.md`, section 5): twice the Planner read a work tree
-  of an earlier run, and its plan said that it had read the code there;
-  the files were in fact the same as the target's. Once it read a work
-  tree that differed, and its plan excluded the change a failing test of
-  the target needed. Until this is
-  fixed, check out the target branch and update it (`git pull --ff-only`)
-  before you start a run, and leave the checkout there until the plan is
-  shown: the Planner reads it for the survey and again for the plan. Fix
-  planned for P8.
 - The agreed checks are not run on the base before a phase starts, so a
   check that fails there already shows only after the first commit of the
   phase. The Implementer can then report that the failure is outside the

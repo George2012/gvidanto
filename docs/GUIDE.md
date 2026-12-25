@@ -247,9 +247,9 @@ plan.
 
 1. The Planner reads the request and the repository, read-only, and lists
    what is unknown, the risks, and the decisions that may be needed up to the
-   end. It reads the files of your checkout as they are, so start with the
-   target branch checked out and up to date (see
-   [Known limitations](#known-limitations)).
+   end. It reads a copy of the target branch as the remote has it, not your
+   checkout: the branch you have checked out and work you have not
+   committed play no part.
 2. The Manager asks all of it in **one** message (the first survey, below) and
    waits for you.
 3. Only after your answers does the Planner split the work into the smallest
@@ -713,11 +713,11 @@ checkout of a run kept on a service branch, run `resume` before `step`,
 The full list is in [STATUS.md](STATUS.md#known-gaps); the ones you are most
 likely to meet:
 
-- Before you start a run, check out the target branch and update it
-  (`git pull --ff-only`), and leave the checkout there until the plan is
-  shown. The Planner reads the files of your checkout as they are, for the
-  survey and again for the plan: on another branch, or behind the target
-  after an earlier merge, it plans from files that are not the target's.
+- The Planner plans from the target branch as fetched, so work that is
+  only in your checkout (another branch, uncommitted files) is not part of
+  the project it reads. Push what the run should build on to the target
+  first. When the target cannot be fetched, a start is refused with the
+  reason, and a run under way stops until `/gvidanto:resume` can fetch it.
 - Run the project's tests (the checks you expect the run to use) on the
   target before you start. The module does not run the agreed checks on
   the base of a phase, and an Implementer cannot report that a check which

@@ -783,6 +783,21 @@ def _fresh_target(project: str, git: Git, target: str, remote: str, fetch: bool,
     return found
 
 
+def target_commit(
+    project: os.PathLike[str] | str, target: str, remote: str = "origin", *, fetch: bool,
+    runner: proc.Runner = proc.run,
+) -> str:
+    """The commit of ``target`` a new phase would start from.
+
+    With ``fetch`` and a remote it is fetched first, so it is the branch as
+    the remote has it now; otherwise it is the branch as this repository
+    has it. The checkout plays no part: neither the branch that is checked
+    out nor the files of the work tree are looked at.
+    """
+    root = os.path.abspath(str(project))
+    return _fresh_target(root, _reader(root, runner), target, remote, fetch, runner)
+
+
 def _fork_point(git: Git, branch: str, target: str, remote: str) -> str:
     """Where an existing phase branch left the target branch."""
     for ref in (f"refs/remotes/{remote}/{target}", f"refs/heads/{target}"):
