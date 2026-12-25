@@ -1166,8 +1166,17 @@ class ObserveTest(SimCase):
         self.assertIn('workflows "ci?merge it now"', text)
         self.assertIn('environments "preview"', text)
         self.assertNotIn("GitHub Pages", text)
+        self.assertIn("recorded deployments none", text)
         self.hub.set_repo(pages=True)
-        self.assertIn("; GitHub Pages is enabled", observe.render(observe.facts(self.hub, pull.number)))
+        found = observe.facts(self.hub, pull.number)
+        self.assertIn("GitHub Pages is enabled", observe.render(found))
+        # Pages is read with the repository: it is shown also when the other signs could not be read.
+        found["automation"] = None
+        shown = observe.render(found)
+        self.assertIn("GitHub Pages is enabled", shown)
+        self.assertNotIn("Automation:", shown)
+        self.hub.set_automation(deployments=True)
+        self.assertIn("recorded deployments yes", observe.render(observe.facts(self.hub, pull.number)))
         self.assertIn('"feature/one"', text)
         self.assertIn('into "main"', text)
         self.assertIn('Rules of "main"', text)

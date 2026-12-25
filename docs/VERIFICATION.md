@@ -91,7 +91,7 @@ cloud sessions and `continue` invoked by the model of a scheduled session.
 
 | Scenario | Why not run | Exact steps |
 | --- | --- | --- |
-| Cloud session (Claude Code on the web) | Not available to this development when P4 was built. Since run in part: section 6 has the plugin loaded in cloud sessions and `doctor` there; a complete run has not been made | 1. On claude.ai/customize/plugins add the marketplace `George2012/gvidanto`, then install `gvidanto` from that marketplace's list. 2. Start a new cloud session on a repository of yours. 3. Run `/gvidanto:doctor`: expected session kind `cloud`, `env.graphql` `UNSUPPORTED`, `github.repo` and `github.target` `PASS`. 4. For the fallback route instead: commit the result of `install-fallback` to the repository, start a new cloud session, and `/gvidanto-doctor` should be listed and run |
+| Cloud session (Claude Code on the web) | Not available to this development when P4 was built. Since run in part: section 6 has the plugin loaded in cloud sessions and `doctor` there; a complete run had not been made at that time, and section 7 has one | 1. On claude.ai/customize/plugins add the marketplace `George2012/gvidanto`, then install `gvidanto` from that marketplace's list. 2. Start a new cloud session on a repository of yours. 3. Run `/gvidanto:doctor`: expected session kind `cloud`, `env.graphql` `UNSUPPORTED`, `github.repo` and `github.target` `PASS`. 4. For the fallback route instead: commit the result of `install-fallback` to the repository, start a new cloud session, and `/gvidanto-doctor` should be listed and run |
 | Live merge by the module | No run of the module reached the merge on GitHub; the development merges follow D-019 | 1. A throw-away repository on GitHub without workflows, deployments or required approvals. 2. `/gvidanto:start <a small goal>` with the rights to push, open a pull request and merge granted in the answers. 3. Expected: one pull request, one `PUT …/pulls/{n}/merge` with the reviewed head SHA, the merge commit on the target, the check after the merge on it, and the journal `.gvidanto/projects/<run>/events.jsonl` showing each external write once |
 | A real Claude usage limit | No session of this development reached one | 1. During a run in a session close to its limit, let the limit stop it. 2. `python <plugin>/scripts/gvidanto.py limit --until <the reset time>`. 3. `/gvidanto:status` shows the limit and its time; after the reset `/gvidanto:resume` takes the result issued before the limit once |
 | A real wake-up by a scheduled task | No scheduled task was created (D-077). Also a named gap, not a scenario: the module does not record which wake-ups the owner agreed at the start (R-WAIT-8); the template and the guide ask the owner to keep that note, see `STATUS.md` | 1. Create a scheduled task from `templates/scheduled-task.md` for a repository with a run waiting on CI. 2. At its next run the task calls `/gvidanto:continue`. 3. Expected: a run held by no session continues; a paused, limited or archived run is answered `NOT_CONTINUED` and nothing changes |
@@ -175,14 +175,17 @@ to 0.1.1 (D-093); none of them has run in the cloud yet.
 | `/gvidanto:start --store-branch` in that session | The owner started a run from a high-level goal | Refused by the module, correctly, before anything was written: "the rules of gvidanto/_state/<the session's own branch> could not be read (Access to this GitHub API path is not permitted through this proxy.); start without store=branch to keep the run in this checkout; the request file was removed". Two defects: the target was the session's working branch, because the clone has no `origin/HEAD`; and the refused request was the list of environments, which the same read would refuse for every target. With this version a cloud session could not have pushed either: the same read comes before the first push. |
 | What the cloud proxy lets through | In the same session, read-only requests, and four write requests aimed at a pull request and a branch that do not exist | `git/matching-refs/<prefix>/` HTTP 400, the same without the slash 200; rulesets of four branch names 403 with the plan's message; a branch that does not exist 404, one that exists 200; `environments` 403 from the proxy ("not permitted through this proxy"); `deployments` 403 from GitHub ("Resource not accessible by integration"); a pull request, its reviews, its comments and a comparison 200. A merge, a comment and an edit of pull request 999999 each got GitHub's 404, and a pull request from a branch that does not exist got GitHub's 422: write requests reach GitHub, which says nothing yet about the right to make them. `git symbolic-ref refs/remotes/origin/HEAD` failed; `git ls-remote --symref origin HEAD` named `main`. |
 
-All of that ran after the fixes were merged: section 7.
+What ran after these fixes were merged, and what of P7 is still open, is in
+section 7.
 
 ## 7. Phase P7: scheduled recovery in the cloud
 
 On 2026-12-25 (UTC), against the private sandbox repository of P6 (no
-workflow, no hosted check), with the plugin at version 0.1.1 (commit
-`f22d3cf`, the fixes of section 6). Every start, answer, pause and resume was
-typed by the owner; the scheduled sessions ran the fixed prompt of
+workflow, no hosted check). The plugin was at version 0.1.1 (commit
+`f22d3cf`, the fixes of section 6) from the row "The version in a new cloud
+session" on; the two scheduled sessions before it, at 09:55 and 10:55, ran
+version 0.1.0, because the fixes were merged at 10:57. Every start and answer
+was typed by the owner; the scheduled sessions ran the fixed prompt of
 `templates/scheduled-task.md` alone. The hourly task of section 6 was the only
 schedule; its interval and its end were agreed with the owner in the build
 conversation, because the module asks no question about wake-ups at intake (a
@@ -192,7 +195,8 @@ Each wake-up below is labelled with what started it:
 
 - **scheduled**: the provider's schedule started the session, on the hour
   mark of the task. Nobody pressed anything.
-- **manual**: the task's "Run now" button was pressed in the owner's browser.
+- **manual**: the task's "Run now" button was pressed, by the development
+  session, in the owner's browser.
 - **simulated**: a test of the suite, with a fake clock and local origins.
 
 An agreed schedule is not an observed wake-up: only the rows marked
@@ -202,8 +206,8 @@ An agreed schedule is not an observed wake-up: only the rows marked
 
 | Check | Trigger | What ran | Result |
 | --- | --- | --- | --- |
-| The version in a new cloud session | The owner | `/gvidanto:doctor` in a new interactive cloud session, after the merge of P7A | Manifest 0.1.1: a session started after the merge downloads the current version, and no update control was needed. 22 `PASS`, 0 `FAIL`, 5 `NOT_RUN`, 1 `UNSUPPORTED` (GraphQL). `github.state_branch` is `PASS` (section 6: `NOT_RUN` with HTTP 400); the unreadable signs of a deployment are named as a limit to agree on. P7A-AC4 holds live. |
-| A wake-up with no run | scheduled, 09:55 and 10:55 | The fixed prompt | `NOT_CONTINUED`: "there is no active Gvidanto run in this repository; a wake-up never starts one. Disable the scheduled task if it is no longer needed". Nothing in the repository changed. These are the first two sessions the schedule itself started. |
+| The version in a new cloud session | The owner | `/gvidanto:doctor` in a new interactive cloud session, after the merge of P7A. Before it the owner opened the plugin list at claude.ai, where the plugin was listed and no control to update it was visible | Manifest 0.1.1. Whether a new session gets a new version without the owner opening that list was not tested. 22 `PASS`, 0 `FAIL`, 5 `NOT_RUN`, 1 `UNSUPPORTED` (GraphQL). `github.state_branch` is `PASS` (section 6: `NOT_RUN` with HTTP 400); the unreadable signs of a deployment are named as a limit to agree on. P7A-AC4 holds live. |
+| A wake-up with no run | scheduled, 09:55 and 10:55 | The fixed prompt, with version 0.1.0 (both ran before the fixes of section 6 were merged) | `NOT_CONTINUED`: "there is no active Gvidanto run in this repository; a wake-up never starts one. Disable the scheduled task if it is no longer needed". Nothing in the repository changed. These are the first two sessions the schedule itself started. |
 | The start | The owner, 11:45 | `/gvidanto:start --store-branch --store-deploy-unknown` with a goal in one sentence (a new command with a test and a README text) in an interactive cloud session | Accepted. The target was the default branch although the clone has no `origin/HEAD` and the session works on a branch of its own (P7A-AC1 live). The branch `gvidanto/_state/main` was created with a plain push through the cloud proxy (P7A-AC3 live). Among the nine questions was the right `deploy`, asked because "deployment signs could not be read here" (P7A-AC2 live). The owner answered three product questions and granted six rights; the plan had one phase. Six state commits, one per save, each on the one before. |
 | Session A stops | The owner, 11:49 | The owner stopped the session right after the Implementer of the phase was launched | Last save 11:49:21: stage `IMPLEMENT`, no commit of the phase, no phase branch on GitHub, no pull request. Lease generation 1, held for the agent until 13:49:21. The session did nothing after that. |
 | A wake-up while the lease is held | scheduled, 11:55 and 12:55 | The fixed prompt, each in a fresh checkout | `NOT_CONTINUED`: "another session holds the run … until 2026-12-25T13:49:21Z; this wake-up did nothing". The service branch stayed at the commit of 11:49:21 from the stop until 13:55:39, watched from the workstation. |

@@ -68,7 +68,8 @@ names the version the session runs. A run that is under way stays as it is:
 the new version reads its state, and a run saved by an earlier version is
 migrated when it is loaded. A cloud session loads the version your account
 has when the session starts; a session that is already open keeps the
-version it started with.
+version it started with. How the account's copy is updated is described
+under "Claude Code on the web".
 
 ### Local, from a clone or from the package
 
@@ -120,11 +121,16 @@ installation the plugin loaded in an interactive and in a scheduled cloud
 session ([VERIFICATION.md](VERIFICATION.md), section 6), and a run was
 started, continued by a scheduled session and finished there (section 7).
 
-A cloud session loads the plugin when it starts. A session started after a
-new version was merged ran that version; no control to update the plugin was
-found at claude.ai, and none was needed. A session that is already running
-keeps the version it started with. `/gvidanto:doctor` names the version it
-runs (`plugin.manifest`).
+A cloud session loads the plugin when it starts, and a session that is
+already running keeps the version it started with. Do not assume that a new
+version has arrived: `/gvidanto:doctor` names the version the session runs
+(`plugin.manifest`). In P7, after a new version was merged, the owner opened
+the plugin list at claude.ai (the plugin was listed there, and no control to
+update it was visible), and the next new session ran the new version. Whether
+a new session gets a new version without that step was not tested. When
+`doctor` names an old version, open the list at claude.ai/customize/plugins,
+install the plugin from the marketplace's list again where the page offers
+it, and start a new session.
 
 **What a cloud session cannot read.** GitHub is reached through a proxy
 there. It lets the module read the repository, its branches, pull requests,

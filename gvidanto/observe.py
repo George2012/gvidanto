@@ -84,10 +84,13 @@ def render(found: dict[str, Any]) -> str:
     if automation is not None:
         lines.append(
             f"Automation: workflows {quoted_names(automation['workflows']) or 'none'}; "
-            f"environments {quoted_names(automation['environments']) or 'none'}"
+            f"environments {quoted_names(automation['environments']) or 'none'}; "
+            f"recorded deployments {'yes' if automation.get('deployments') else 'none'}"
             + (f"; not readable: {', '.join(automation['unreadable'])}" if automation.get("unreadable") else "")
-            + ("; GitHub Pages is enabled" if repo is not None and repo.get("pages") else "")
         )
+    if repo is not None and repo.get("pages"):
+        # Read with the repository, so it is shown also when the other signs could not be read.
+        lines.append("GitHub Pages is enabled: a push or a merge may publish a site")
     if found["reviews"] is not None:
         lines.append(f"Reviews on GitHub: {len(found['reviews'])}")
     results = found["results"]

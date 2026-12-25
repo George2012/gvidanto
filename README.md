@@ -102,8 +102,9 @@ marketplace's list (adding the marketplace alone installs nothing), start a
 says how to check that the skills and agents were loaded and what a cloud
 session cannot read. The plugin loaded this way in an interactive and in a
 scheduled cloud session, and a run started there was continued and finished
-by a session an hourly schedule started (verification report, section 7). A
-session that starts after a new version was merged loads that version.
+by a session an hourly schedule started (verification report, section 7).
+After an update, check the version a new session runs with
+`/gvidanto:doctor`; the guide says what to do when it is an old one.
 
 ### Fallback: inside the project
 

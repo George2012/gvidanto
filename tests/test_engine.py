@@ -3945,10 +3945,18 @@ class BranchStoreTest(Scenario):
         self.clock.advance(leases_module.AGENT_SECONDS + 1)
         woken = self.note(self.clone_engine(clone, session="wake-up").continue_run())
         self.assertEqual(woken.action["action"], "IMPLEMENT", woken.action)
-        stored = self.engine().store.load(result.state["project_id"])
+        # The same action, issued a second time: not a new one.
+        self.assertEqual(woken.action["inputs"]["action_id"], result.action["inputs"]["action_id"])
+        project_id = result.state["project_id"]
+        events = self.clone_engine(clone).store.events(project_id)
+        reissued = [item for item in events if item.get("event") == "action_reissued"]
+        self.assertEqual([(item["action"], item["count"]) for item in reissued], [("IMPLEMENT", 2)])
+        stored = self.engine().store.load(project_id)
         self.assertEqual((stored["lease"]["generation"], stored["lease"]["owner"]), (2, "wake-up"))
         worktree = Path(woken.action["inputs"]["worktree"])
         self.assertTrue(worktree.is_dir() and worktree.resolve().is_relative_to(clone.resolve()), worktree)
+        # The work starts from the target as the run recorded it, not from the branch the session is on.
+        self.assertEqual(real_git(worktree, "rev-parse", "HEAD").strip(), self.base_sha)
         write(worktree / "app.py", APP + BYE)
         after = self.note(self.clone_engine(clone, session="wake-up").submit(
             "IMPLEMENT", woken.action["expected_revision"], json.dumps({"summary": "bye was added"})))
@@ -3959,6 +3967,12 @@ class BranchStoreTest(Scenario):
         # test lives in each checkout, so the first checkout's copy is not the place to count).
         record = self.engine().store.load(result.state["project_id"])["execution"]["phases"]["P1"]
         self.assertEqual((record["stage"], record["pr"]), ("REVIEW", 1))
+        # Each write was intended once, on its first attempt: one push and one pull request.
+        events = self.clone_engine(clone).store.events(project_id)
+        intents = [item for item in events if item.get("event") == "write_intended"]
+        self.assertEqual([item["attempt"] for item in intents], [1, 1])
+        self.assertEqual(len({item["key"] for item in intents}), 2)
+        self.assertEqual(sorted(item["key"].split(":")[0] for item in intents), ["pull_request", "push"])
 
     def test_a_run_on_the_branch_is_read_as_the_branch_holds_it(self) -> None:
         """Review round 1 of P4, F1: what was written into the copy by hand is not what a command reads."""
