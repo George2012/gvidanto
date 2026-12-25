@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -73,6 +74,13 @@ class Scenario:
         test.addCleanup(tmp.cleanup)
         self.project = Path(tmp.name) / "my project"
         self.project.mkdir()
+        # The Claude configuration of whoever runs the suite is never read: a plugin enabled there
+        # would count as a second copy (found by the P6 pilot, which installed the plugin).
+        config = Path(tmp.name) / "claude config"
+        config.mkdir()
+        environment = mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(config)})
+        environment.start()
+        test.addCleanup(environment.stop)
         self.routes = default_routes()
         self.remote_url: str | None = "https://github.com/octo/demo.git"
         self.toplevel: str | None = str(self.project)

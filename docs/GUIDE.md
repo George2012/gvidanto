@@ -181,7 +181,9 @@ plan.
 
 1. The Planner reads the request and the repository, read-only, and lists
    what is unknown, the risks, and the decisions that may be needed up to the
-   end.
+   end. It reads the files of your checkout as they are, so start with the
+   target branch checked out and up to date (see
+   [Known limitations](#known-limitations)).
 2. The Manager asks all of it in **one** message (the first survey, below) and
    waits for you.
 3. Only after your answers does the Planner split the work into the smallest
@@ -616,16 +618,22 @@ The full list is in [STATUS.md](STATUS.md#known-gaps); the ones you are most
 likely to meet:
 
 - Before you start a run, check out the target branch and update it
-  (`git pull --ff-only`). The Planner reads the files of your checkout as
-  they are: on another branch, or behind the target after an earlier
-  merge, it plans from files that are not the target's.
+  (`git pull --ff-only`), and leave the checkout there until the plan is
+  shown. The Planner reads the files of your checkout as they are, for the
+  survey and again for the plan: on another branch, or behind the target
+  after an earlier merge, it plans from files that are not the target's.
+- Run the agreed checks on the target before you start. The module does
+  not run them on the base of a phase, and an Implementer cannot report
+  that a check which already fails there is outside the plan: the module
+  refuses a result that changes nothing. When that happens, close the run
+  and start again with a corrected task.
 - Not run for real yet: a real usage limit, a real scheduled wake-up, the
   plugin in a cloud session, and macOS
   ([VERIFICATION.md](VERIFICATION.md)). The module's merge on GitHub ran for
   real only in a private repository without branch rules: merge queues, a
-  required linear history and signed merge commits were not met live. The installation from the GitHub
-  repository was checked on Windows only; Linux and Python 3.11 ran the
-  suite in a cloud session.
+  required linear history and signed merge commits were not met live. The
+  installation from the GitHub repository was checked on Windows only;
+  Linux and Python 3.11 ran the suite in a cloud session.
 - The usage limit is not noticed by the module; record it with `limit`.
 - A run in the local store cannot be handed over to a fresh clone; use
   `--store-branch` when you expect to move.

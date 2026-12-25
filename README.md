@@ -239,7 +239,7 @@ request, no spending.
 | [docs/GUIDE.md](https://github.com/George2012/gvidanto/blob/main/docs/GUIDE.md) | The user guide: both input modes, the first survey, architecture, permissions, recovery, waits, limitations, removal |
 | [docs/VERIFICATION.md](https://github.com/George2012/gvidanto/blob/main/docs/VERIFICATION.md) | Live checks, simulations and scenarios that were not run, separately |
 | [docs/SPEC.md](https://github.com/George2012/gvidanto/blob/main/docs/SPEC.md) | What the plugin must do, with requirement IDs |
-| [docs/PLAN.md](https://github.com/George2012/gvidanto/blob/main/docs/PLAN.md) | The five development phases and their acceptance criteria |
+| [docs/PLAN.md](https://github.com/George2012/gvidanto/blob/main/docs/PLAN.md) | The development phases and their acceptance criteria |
 | [docs/STATUS.md](https://github.com/George2012/gvidanto/blob/main/docs/STATUS.md) | What is implemented and verified now |
 | [docs/DECISIONS.md](https://github.com/George2012/gvidanto/blob/main/docs/DECISIONS.md) | Technical decisions and their reasons |
 | [docs/CAPABILITIES.md](https://github.com/George2012/gvidanto/blob/main/docs/CAPABILITIES.md) | What was verified in local and cloud sessions |

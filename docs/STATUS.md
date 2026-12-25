@@ -130,7 +130,7 @@ listed separately in the [verification report](VERIFICATION.md).
 | P6-AC1 | Done | `docs/VERIFICATION.md`, section 5: the sandbox, created for this pilot alone and disposable, checked as private with no workflow, deployment, environment, webhook or pull request before any write; a synthetic baseline; the plan's two phases with their expected outputs written down before the run |
 | P6-AC2 | Done | Section 5, run 1: only the owner started the run and answered; the installed plugin drove it; both phases merged by the module through REST with the reviewed `sha` (squash); phase 2 started from the merge commit of phase 1 |
 | P6-AC3 | Done | Section 5: a clean clone of the sandbox; the command gives the plan's exact output, error lines and exit codes |
-| P6-AC4 | Done (three cases live; a fix round and a lost answer as labelled regressions) | Section 5: the refused right live (the gate refused, nothing merged), followed by a merge outside the run that the module recorded and checked without sending anything; a head changed after the review live (run 3: the gate refused with `head_moved` and `local_checks_stale`, the earlier review and checks no longer counted, nothing merged); a failing check live (run 4: the first commit of a phase failed the agreed check on a branch with a failing test of a real defect, the phase went back to the Implementer, nothing was pushed and no pull request was opened; the correction came through a new run with a changed task, run 5, which passed its check and a fresh review and stopped at the gate, not through a fix inside run 4). A fix round that produces a new head and a lost answer after a successful write were not attempted live; both are covered by the controlled regressions named there. The pilot's one defect (the outcome line did not name a merge outside the run) is fixed with a regression test (`tests/test_render.py`); its two gaps (the Planner reads the checkout as it is, not the target; an Implementer cannot say that a failure is outside the plan) are under Known gaps |
+| P6-AC4 | Done (three cases live; a fix round and a lost answer as labelled regressions) | Section 5: the refused right live (the gate refused, nothing merged), followed by a merge outside the run that the module recorded and checked without sending anything; a head changed after the review live (run 3: the gate refused with `head_moved` and `local_checks_stale`, the earlier review and checks no longer counted, nothing merged); a failing check live (run 4: the first commit of a phase failed the agreed check on a branch with a failing test of a real defect, the phase went back to the Implementer, nothing was pushed and no pull request was opened; the correction came through a new run with a changed task, run 5, which passed its check and a fresh review and stopped at the gate, not through a fix inside run 4). A fix round that produces a new head and a lost answer after a successful write were not attempted live; both are covered by the controlled regressions named there. The pilot's one defect (the outcome line did not name a merge outside the run) is fixed with a regression test (`tests/test_render.py`), and a test of `doctor` that read the configuration of whoever runs the suite is isolated (`tests/test_doctor.py`); its two gaps (the Planner reads the checkout as it is, not the target; an Implementer cannot say that a failure is outside the plan) are under Known gaps |
 | P6-AC5 | Done | Section 5: two merges by the module, `67ed10e` (head `7fab744`, base `d1c9e8c`) and `ffeb5cd` (head `671ace3`, base `67ed10e`); every write journalled once and confirmed once, none repeated; the run report agrees. The third merge, `a745e76`, is the owner's and is labelled assisted |
 
 ## Known gaps
@@ -158,21 +158,28 @@ listed separately in the [verification report](VERIFICATION.md).
   checkout behind its target is the usual state after a merge of an
   earlier run: the module fetches the target and does not update the
   checkout. In the P6 pilot this happened in runs 2, 3 and 4
-  (`docs/VERIFICATION.md`, section 5): twice the Planner read
-  near-identical code in a work tree an earlier run had left and said so
-  in its plan, and once its plan excluded the change a failing test of the
-  target needed. Until this is fixed, check out the target branch and
-  update it (`git pull --ff-only`) before you start a run. Fix planned for
-  P8.
+  (`docs/VERIFICATION.md`, section 5): twice the Planner read a work tree
+  of an earlier run whose files were the same as the target's, and said so
+  in its plan; once it read a work tree that differed, and its plan
+  excluded the change a failing test of the target needed. Until this is
+  fixed, check out the target branch and update it (`git pull --ff-only`)
+  before you start a run, and leave the checkout there until the plan is
+  shown: the Planner reads it for the survey and again for the plan. Fix
+  planned for P8.
 - An Implementer cannot report that a failing check is outside the plan,
   for example a test that already fails on the target. The module refuses
   its empty result without a journal entry: the count of unsuccessful
   rounds does not move, no expert analysis starts and no stop is recorded.
-  The agreed checks are also not run on the base before a phase starts, so
-  such a failure shows only after the first commit. In the P6 pilot the
-  Manager stopped and asked the owner, and the run was closed and started
-  again with a corrected task (section 5, runs 4 and 5). Fix planned for
-  P8.
+  The module's guide then tells the Manager to launch a new Implementer
+  with the same brief, and nothing counts these launches, so a Manager
+  that follows it could repeat them without a limit. The agreed checks are
+  also not run on the base before a phase starts, so such a failure shows
+  only after the first commit. In the P6 pilot the Manager stopped instead
+  and asked the owner, and the run was closed and started again with a
+  corrected task (section 5, runs 4 and 5). Until this is fixed, run the
+  agreed checks on the target before you start; when the module refuses an
+  Implementer for changing nothing, close the run and start again with a
+  corrected task. Fix planned for P8.
 - The check after a merge runs the agreed checks of the phase on the target
   as fetched; it does not wait for remote CI of the merge commit. The items
   a plan names for after the merge are not run by the module: when no agreed
