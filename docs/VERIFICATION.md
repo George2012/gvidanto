@@ -213,6 +213,24 @@ An agreed schedule is not an observed wake-up: only the rows marked
 | A wake-up after the end | manual, 14:02; scheduled, 14:55 | "Run now", then the next hour mark of the schedule | Both `NOT_CONTINUED`: "the run … is finished; nothing was continued. Disable the scheduled task: Gvidanto created none and does not remove one". Nothing changed. |
 | Two presses at once | manual, 14:05 | "Run now" twice, two seconds apart | The provider started one session, not two, and it answered as the row above. Two sessions of one task at the same moment were not obtained this way. |
 
+### Open in this phase
+
+Not run yet, and not counted as passed:
+
+- **Live refusals of a wake-up**: a paused run, a run at a stop that waits
+  for the owner, and a run at a usage limit recorded with
+  `limit --until <UTC>`. Each is covered by a regression
+  (`tests/test_engine.py`, `ContinueTest`, `LimitTest`) and none was observed
+  in a cloud session.
+- **Manual recovery in a fresh clone**: the owner's `/gvidanto:resume` in a
+  new clone on the workstation, for a run on the service branch. The offline
+  handover (`demo --handover`, `tests/test_handover.py`) is a simulation and
+  is recorded as one.
+- **The schedule**: still enabled, by agreement with the owner, until these
+  checks are made; agreed for at most 48 hours from 2026-12-25, 08:55 UTC.
+  Its shutdown by the owner is recorded when it happens (P7-AC3).
+- **Linux**: the suite on the final commit in a cloud session (P7-AC5).
+
 ### Repositories with active CI workflows (P7-AC4)
 
 Investigated from GitHub's documentation, not live: the sandbox has no

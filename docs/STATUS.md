@@ -22,7 +22,7 @@ listed separately in the [verification report](VERIFICATION.md).
 | P5A Run report | Merged | The read-only run report (`/gvidanto:report`) and numbered journal entries (D-091); merged after P5 |
 | P6 Supervised pilot on GitHub | Merged | The installed plugin ran a synthetic two-phase project in a private sandbox repository and merged both phases itself; a refused right, a merge outside the run, a head changed after the review and a failing check, live; the outcome line names merges outside the run; two gaps found and listed |
 | P7A Cloud session fixes | Merged | What the first start in a cloud session found (D-092): the default target of a clone without `origin/HEAD`, environments and deployments that cannot be read there, a request the cloud proxy refuses; version 0.1.1 (D-093) |
-| P7 Scheduled recovery in the cloud | Started; waits for P7A | The plugin loads in interactive and scheduled cloud sessions; the first start there was refused and wrote nothing (`docs/VERIFICATION.md`, section 6) |
+| P7 Scheduled recovery in the cloud | Recovery by a real schedule done (run A, version 0.1.1); open: the remaining live refusals, manual recovery in a fresh clone, the shutdown of the schedule, Linux on the final commit | A run started and stopped by the owner in a cloud session was taken over by a session the hourly schedule started, in a fresh checkout, and finished with every write made once (`docs/VERIFICATION.md`, section 7); what the cloud runs showed is fixed or listed; version 0.1.2 |
 | P8 Hardening | Not started | |
 | P9 Release and directory submission | Not started | |
 
@@ -142,6 +142,16 @@ listed separately in the [verification report](VERIFICATION.md).
 | P7A-AC2 | Done (regressions; live re-check in P7) | `gvidanto/github.py` (`Automation.unreadable`, `may_deploy`), `gvidanto/ghrest.py` (`automation`), `gvidanto/gate.py`, `gvidanto/engine.py`; `tests/test_ghrest.py` (`test_environments_and_deployments_that_may_not_be_read_are_a_fact`, `test_only_a_refusal_makes_a_sign_unreadable`), `tests/test_gate.py` (`test_a_deployment_and_paid_ci_need_their_own_right`), `tests/test_engine.py` (`test_nothing_is_published_where_the_signs_of_a_deployment_cannot_be_read`; `test_signs_of_a_deployment_that_cannot_be_read_are_asked_about_and_then_allow_the_run`: the right is asked with the others and the merge is then allowed with a note; `test_nothing_is_published_from_a_repository_with_github_pages_without_the_right`), `tests/test_ghrest.py` (`RepoFacts.pages` only for `has_pages: true`) |
 | P7A-AC3 | Done (regressions; live re-check in P7) | `gvidanto/engine.py` (`_use_branch_store`), `gvidanto/cli.py`, `skills/start/SKILL.md`; `tests/test_engine.py` (`BranchStoreTest`: `test_signs_that_cannot_be_read_need_the_owner_to_accept_the_unknown`, `test_accepting_the_unknown_never_sets_aside_a_sign_that_was_read`, `test_github_pages_is_a_sign_that_was_read`, `test_a_failed_read_of_the_automation_is_named_as_such`, `test_store_deploy_unknown_is_a_yes_or_no`), `tests/test_definitions.py`, `tests/test_cli.py` (`test_accepting_unread_signs_of_a_deployment_is_part_of_the_request`) |
 | P7A-AC4 | Done (regressions; live re-check in P7) | `gvidanto/ghapi.py` (`list_matching_refs`, `_checked_path`); `tests/test_ghapi.py` (`test_matching_refs_never_asks_with_a_trailing_slash`: also a path with a slash at its end is refused before it is sent), `tests/test_doctor.py` |
+
+## P7 criteria
+
+| ID | State | Evidence |
+| --- | --- | --- |
+| P7-AC1 | Done (live, a wake-up by the schedule itself) | `docs/VERIFICATION.md`, section 7, run A: the run kept its state on `gvidanto/_state/main` of the sandbox; the owner stopped session A after the Implementer was launched; while its lease was in force two scheduled sessions did nothing; the scheduled session of 13:55 UTC took the run over in a fresh checkout and did, each once, the commit, the check, the push, the pull request, the review, the merge and the check after the merge. Regression: `tests/test_engine.py` (`test_a_fresh_clone_takes_over_a_run_stopped_in_the_first_implementation`) |
+| P7-AC2 | Done in part. Live: no run, a held lease, a finished run, two presses at once. Regressions: the rest. Open live: a pause, a stop that waits for the owner, `limit --until`, the owner's resume in a fresh clone | Live, section 7: "there is no active run" (scheduled, twice), "another session holds the run" (scheduled, twice), "the run is finished" (manual and scheduled), one session for two presses. Regressions: `tests/test_engine.py` (`ContinueTest`: no run, an archived run, a run in preparation, a held, paused or limited run, a run that waits for the owner, a tracked run directory, another repository, a plugin inside the project, the text of the event; `LeaseTest`; `LimitTest`), `tests/test_handover.py` (nothing is done twice), `tests/test_branchstore.py` (two writers, a stale state), `tests/test_gate.py` (`FakeTextTest`: text of a pull request is no permission). No duplicate commit, push, pull request or merge was seen live or in a test |
+| P7-AC3 | Open | The hourly task the owner created is still enabled, by agreement with the owner, for the remaining live checks; it was agreed for at most 48 hours from its creation on 2026-12-25 at 08:55 UTC. The module created no schedule and removes none; its status of the finished run asks the owner to disable the task |
+| P7-AC4 | Done (investigated from GitHub's documentation, not live) | Section 7, "Repositories with active CI workflows": the refusal of the service branch stays the default (D-047), and the local store is the supported way |
+| P7-AC5 | Open | Cloud sessions on Linux ran the plugin, a complete run and its agreed check (section 7); the suite itself, with its tests of real symbolic links, last ran on Linux in P5 on an earlier commit. The run on the final commit is open |
 
 ## Known gaps
 
@@ -404,6 +414,7 @@ listed separately in the [verification report](VERIFICATION.md).
 
 ## Next step
 
-Review and merge P7A. Then P7 goes on in the cloud with the merged version:
-the owner starts the run with `--store-branch --store-deploy-unknown`, and a
-scheduled session continues it; see `docs/PLAN.md` for P7 to P9.
+Review and merge this part of P7, then P8 (`docs/PLAN.md`). The live checks
+that are open in P7 and the live re-check of P8 are then made in one
+supervised run with the merged version, and the owner disables the schedule
+at its end.
