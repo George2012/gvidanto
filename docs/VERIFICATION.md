@@ -2,8 +2,9 @@
 
 What was checked for phase P4 (P4-AC8), in three separate tables, for
 phase P5 in its own section (section 4), for the pilot of phase P6 in
-section 5, for the first cloud sessions of phase P7 in section 6 and for
-the scheduled recovery of phase P7 in section 7. The P4
+section 5, for the first cloud sessions of phase P7 in section 6, for
+the scheduled recovery of phase P7 in section 7 and for the hardening of
+phase P8 in section 8. The P4
 tables are checks that
 ran for real, checks that ran against simulations, and scenarios that were not
 run, with the exact steps to run them. A simulation is never counted as a live
@@ -256,3 +257,44 @@ case. The supported way for such a repository is the local store: the run is
 continued by `/gvidanto:resume` in the checkout that holds it, or by a local
 scheduled task that opens a session there (guide, "Scheduled wake-ups"). A
 cloud wake-up cannot find such a run and says so.
+
+## 8. Phase P8: hardening
+
+**Everything in this section is fixture-based.** The checks ran the real
+module against the simulator of GitHub (`gvidanto/sim.py`), bare repositories
+on this machine as origins, real Git and a fake clock, on Windows 11. They
+show what the module does with a given answer of GitHub. They do not show
+GitHub, a hosted CI system or a cloud session: no hosted check ran against a
+commit of a run, no live repository required a check or an approval, no usage
+limit was reached, and no scheduled task woke a run of this version. Where a
+live observation of an earlier phase is the reason for a change, the row says
+so; that observation is not evidence for the new behaviour.
+
+| Check | Kind | What ran | Result |
+| --- | --- | --- | --- |
+| A wait for checks and a wait for a review (P8-AC1) | simulated | `tests/test_engine_merge.py`, `OutsideWaitTest`: the simulator reports running checks, a required check that has not reported, a missing approval and requested changes | The run records `WAIT_CHECKS` or `WAIT_EXTERNAL_REVIEW` with the last observation, who acts next, the action, a deadline (24 hours, 7 days) and what reads the facts again. The start and the deadline stay the same through rechecks, a reload and a wake-up. Past the deadline the run stops for the owner, and `resume` starts a new wait. A refused gate, a pause and a usage limit stay what they were |
+| Runs saved by the earlier version (P8-AC1) | simulated | `tests/test_state.py` (upgrade 5 to 6), `tests/test_engine_store.py` (`EarlierSchemaTest`), `tests/test_engine_merge.py` (a run saved at "the merge gate cannot decide yet") | A run of schema 5 loads, names who acts on its wait, goes on with the same action, and its earlier stop for running checks becomes a wait for checks when it is read again |
+| The owner's decision about wake-ups (P8-AC2) | simulated | `tests/test_engine_store.py` (`ContinueTest`), `tests/test_render.py` (`WakeupsLineTest`), `tests/test_cli.py`, `tests/test_demo.py` | The question is asked with the other rights. A grant is recorded with its scope and its end (the named time, or 7 days); a refusal is manual operation. A wake-up continues nothing in manual operation or after the end, and says why. The status shows the decision and, apart from it, the wake-ups that really continued the run: an agreement is never counted as a wake-up |
+| Bounded polling and rate limits (P8-AC2) | simulated | `tests/test_ciwait.py` (`WaitTest`), `tests/test_engine_merge.py` (`GateTest`, `TargetChecksTest`) | A read waits at most the set bound with a growing interval and stops for a time GitHub names; the stop names that time |
+| The checks of the merge commit (P8-AC3) | simulated: **fixture-based CI evidence, no hosted CI** | `tests/test_engine_merge.py`, `TargetChecksTest`: the simulator reports check runs and statuses for the merge commit, for the head of the pull request and for a later commit of the target | Only the results of the merge commit count. Passed: the phase is done once. Running: a wait that a restart and a wake-up take up again. Failed or cancelled: a stop, and a re-run that passes advances exactly once. Not read or denied: a stop that names what was not read. A target that moved on does not change the commit that is read. Nothing reported: the phase goes on and the journal says so, unless the run was started with `--target-checks required` |
+| A project without CI | simulated, offline | `python scripts/gvidanto.py demo`, `acceptance`; `tests/test_demo.py`, `tests/test_acceptance.py` | Two phases are merged and checked as before; nothing waits for a result that no system reports |
+| The service branch stays refused where it is unsafe (P8-AC4) | simulated | `tests/test_engine_store.py`, `BranchStoreTest` | An active workflow, a sign of a deployment, a governed branch and rules that cannot be read each refuse the branch before anything is written, whatever the owner accepted |
+| Nothing leaks into a new run (P8-AC5) | simulated | `tests/test_engine_merge.py` (`NewRunTest`), `tests/test_engine_prepare.py` (`GoalOrderTest`, `PlanModeTest`), `tests/test_engine_store.py` (`ContinueTest`, `LeaseTest`) | A new run starts with no right, no reviewer decision, no wait and no count of wake-ups of the run before. A right that ran out and an ended agreement stop their own action and nothing else. Both input modes, the order between a plan and its execution, a head changed after the review, a repeated wake-up and a repeated resume behave as documented |
+| A gate that lacks only the right to merge | simulated; the stop it replaces was seen live in P6 and P7 | `tests/test_engine_merge.py`, `MissingRightTest` | The stop says that the pull request is ready, that a right is never added to a run under way, and names the two ways on. A merge the owner then makes at the reviewed commit is taken over by `resume` |
+| A commit that never left its session | simulated, with two real checkouts of one origin; the gap was found in P7 | `tests/test_engine_store.py`, `test_a_commit_that_never_left_its_session_is_named_as_lost_with_the_ways_on` | A fresh checkout finds the run on the service branch, cannot find the commit, recreates nothing, publishes nothing and stops: the commit is neither in the checkout nor on the remote, with the two ways on. The owner's `resume` there says the same |
+| The Planner reads the target as fetched (P8-AC7) | simulated, real Git | `tests/test_engine_prepare.py` (`TargetReadTest`, `LocalTargetReadTest`), `tests/test_workspace.py` (`TargetCommitTest`) | A checkout behind its remote or on another branch is not what the Planner is given: it reads a clean copy of the commit a phase would start from, and the journal names that commit |
+| Refused results and a blocked Implementer (P8-AC7) | simulated | `tests/test_engine_execute.py` (`RefusedResultTest`, `OutsidePlanTest`) | A refused result is journalled and leaves the state as it is; the third in a row stops the run. An Implementer's block commits nothing, and the failed checks are run on the base of the phase: the stop says which fail there as well |
+| A usage limit ends the lease (D-095) | simulated; the delay it removes was seen live in P7 | `tests/test_engine_store.py`, `LeaseTest` | After `limit`, recorded from another session or a terminal, no session holds the run; after the reset any session resumes, and a late write of the stopped session is refused |
+| The run report | simulated | `tests/test_report.py`, `AfterTheEndTest` | Closing a finished run later adds no time; a phase merged outside the run is not counted as completed without rescue |
+| Symbolic links | Windows: skipped; Linux: open | `tests/test_packaging.py`, `RemoveTreeTest` | On the Windows workstation the four tests of real symbolic links are skipped, because the account may not create links. They ran and passed on Linux in P5 (section 4) on an earlier commit; the run on the final commit is open |
+
+Not run in this phase, and open:
+
+- The live repetition of the affected scenarios of P6 and P7 with this
+  version: a start that asks about wake-ups, a scheduled wake-up that the
+  status then counts, the stop for a missing right to merge followed by the
+  owner's merge, a recorded usage limit followed by a resume in a new
+  session. It needs the merged version in the owner's sessions.
+- The suite on Linux on the final commit.
+- A repository with hosted checks or required approvals: a wait for checks
+  or for a review, and the checks of a merge commit, against GitHub itself.

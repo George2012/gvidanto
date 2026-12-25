@@ -9,7 +9,7 @@ implementation, verification, a pull request, an independent review in a fresh
 context, fixes in the same pull request, a guarded merge and a check after the
 merge. You do not relay messages between agents.
 
-> **Status: version 0.1.2.** There is no tag and no GitHub release; you can
+> **Status: version 0.1.3.** There is no tag and no GitHub release; you can
 > always install it straight from this repository. A listing in the official
 > Claude plugin directory is authorised by the owner (D-090); whether it is
 > listed is shown by the directory itself, not by this file. What was verified for real, what was simulated and what was not

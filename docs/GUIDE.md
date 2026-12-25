@@ -614,8 +614,9 @@ changed, starts a new wait. While GitHub does not answer, a running wait is
 neither ended nor started anew.
 
 These waits are not the other three ways a run stands still. A **refusal** of
-the gate (a failed check, a missing right, a moved branch) is a stop that
-names what to fix and waits for you. A **pause** is your own instruction and
+the gate (a failed check, a moved branch) is a stop that names what to fix
+and waits for you; a gate that lacks nothing but your right to merge is a
+stop of its own, with the two ways on ("The permission model"). A **pause** is your own instruction and
 ends only with `/gvidanto:resume`; a paused run keeps its wait and its
 deadline. A **usage limit** is recorded by you and is never continued by a
 wake-up. A run saved by an earlier version at "the merge gate cannot decide
