@@ -76,7 +76,8 @@ def _agent(action: Mapping[str, Any], launcher_hint: str, session: str | None = 
         "correct, shorten or complete it.",
         *_run(inputs.get("submit_args"), launcher_hint, session),
         "If the module refuses the result, show the reason and launch a new subagent with the same prompt; "
-        "do not repair the result yourself.",
+        "do not repair the result yourself. The module counts the refusals: when it answers that the run is "
+        "stopped for the owner, launch nothing more and show the stop.",
     ]
 
 

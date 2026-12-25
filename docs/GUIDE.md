@@ -585,6 +585,24 @@ wake-up cannot start, pause or resume a run (D-082).
   evidence; only an updated review can drop it (R-REVIEW-3). A dispute the
   Expert cannot settle goes to you.
 - No limit ever approves a change.
+- A result of an agent that the module refuses (not the JSON object the
+  brief asks for, an unknown field, an Implementer that changed nothing) is
+  written to the journal with its reason, and the Manager launches a new
+  agent with the same brief. The third refusal in a row for the same action
+  stops the run for you (`results_refused`) with the last reason.
+  `/gvidanto:resume` asks once more; when the task cannot be carried out as
+  written, close the run and start a new one with a corrected task.
+- An Implementer that cannot do the work inside its phase says so instead of
+  changing something: an agreed check fails for a reason the phase may not
+  touch, for example a test that already fails on the target branch, or the
+  plan names something that does not exist. Nothing is committed. Where the
+  fix was for failed checks, the module runs exactly those checks on the
+  commit the phase started from, and the stop (`outside_plan`) says which of
+  them fail there as well and which were broken by the phase, next to the
+  Implementer's own words, shown as data. The ways on: fix the target branch,
+  close the run (`archive`) and start a new one, because a phase keeps the
+  base it started from; or close the run and start again with a corrected
+  task; or `/gvidanto:resume` to ask a new Implementer once more.
 
 **The owner's answer.** Such a stop (`loop` or `dispute_unsettled`) takes your
 answer. The Manager shows the choices and, only after your real message,

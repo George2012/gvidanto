@@ -535,7 +535,9 @@ class ImplementBriefTest(unittest.TestCase):
         self.assertIn("You change files only inside the work tree named above.", limits)
         self.assertIn("You run no Git command: no commit, no branch, no push.", limits)
         self.assertIn("do not start the next one", limits)
-        self.assertIn("A result with no changed file is refused.", limits)
+        self.assertIn("A result with no changed file is refused, unless it reports a block.", limits)
+        self.assertIn("## When the work cannot be done inside this phase", text)
+        self.assertIn("do not weaken, skip or remove a check", text)
 
     def test_no_agreed_command_is_said_plainly(self) -> None:
         payload = copy.deepcopy(ANSWERS)

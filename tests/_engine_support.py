@@ -564,7 +564,18 @@ class Scenario(unittest.TestCase):
     # -- observations --------------------------------------------------------------
 
     def projects(self) -> dict[str, bytes]:
-        return tree(self.root / "projects")
+        """The stored files of every run, without the journal lines of refused results.
+
+        A refused result of an agent changes nothing but the journal, which
+        counts it (P8-AC7); everything else has to stay byte for byte.
+        """
+        found = tree(self.root / "projects")
+        for name, data in found.items():
+            if name.endswith("events.jsonl"):
+                found[name] = b"".join(
+                    line for line in data.splitlines(keepends=True) if b'"event": "result_refused"' not in line
+                )
+        return found
 
     def product(self) -> dict[str, bytes]:
         return tree(self.project, skip=(".git", ".gvidanto"))
@@ -596,7 +607,9 @@ class Scenario(unittest.TestCase):
     def assert_refused(self, error: type[BaseException], call: Callable[[], Any], *parts: str) -> BaseException:
         """``call`` raises ``error`` and no stored file of the run changes."""
         before, refs = self.projects(), real_git(self.project, "for-each-ref")
-        with self.assertRaises(error) as caught:
+        # A refused result of an agent is journalled and counted, and the third in a row stops the
+        # run (P8-AC7). Here the count is out of the way: what is shown is that nothing else changes.
+        with self.assertRaises(error) as caught, mock.patch.object(engine_module, "REFUSED_RESULTS", 10**6):
             call()
         self.assertIs(type(caught.exception), error)
         self.assertEqual(self.projects(), before, "a refused call changed a stored file")
@@ -619,6 +632,20 @@ class Scenario(unittest.TestCase):
 
     def remember(self) -> None:
         self.product_before, self.origin_before = self.product(), tree(self.origin)
+
+    def push_to_target(self, files: dict[str, str]) -> str:
+        """Somebody pushes a commit straight to ``main`` of the origin, from a clone of their own."""
+        other = self.base / "someone"
+        if not other.exists():
+            real_git(self.base, "clone", "--quiet", str(self.origin), str(other))
+        real_git(other, "pull", "--quiet", "--ff-only")
+        for name, text in files.items():
+            write(other / name, text)
+        real_git(other, "add", "-A")
+        real_git(other, "-c", "user.name=Someone", "-c", "user.email=someone@example.invalid",
+                 "commit", "--quiet", "-m", "direct")
+        real_git(other, "push", "--quiet", "origin", "HEAD:refs/heads/main")
+        return real_git(other, "rev-parse", "HEAD").strip()
 
 
 NOTES_TEXT = "# Example reports\n\nThe app can say bye: app.bye(name).\n"
@@ -692,20 +719,6 @@ class MergeScenario(Scenario):
         real_git(worktree, "commit", "--quiet", "-m", "late")
         real_git(worktree, "push", "--quiet", "origin", f"HEAD:refs/heads/{record['branch']}")
         return real_git(worktree, "rev-parse", "HEAD").strip()
-
-    def push_to_target(self, files: dict[str, str]) -> str:
-        """Somebody pushes a commit straight to ``main`` of the origin, from a clone of their own."""
-        other = self.base / "someone"
-        if not other.exists():
-            real_git(self.base, "clone", "--quiet", str(self.origin), str(other))
-        real_git(other, "pull", "--quiet", "--ff-only")
-        for name, text in files.items():
-            write(other / name, text)
-        real_git(other, "add", "-A")
-        real_git(other, "-c", "user.name=Someone", "-c", "user.email=someone@example.invalid",
-                 "commit", "--quiet", "-m", "direct")
-        real_git(other, "push", "--quiet", "origin", "HEAD:refs/heads/main")
-        return real_git(other, "rev-parse", "HEAD").strip()
 
     def move_the_base(self) -> str:
         """Somebody pushes to ``main``, and GitHub (the simulator reads the project's view of the origin) sees it."""

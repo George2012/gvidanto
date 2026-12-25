@@ -102,12 +102,13 @@ EVENT_NAMES = frozenset({
     "action_issued", "action_reissued", "action_resolved", "analysis_recorded", "analysis_requested",
     "answers_recorded", "archived", "block_rechecked", "blocked", "continued", "diagnostic_method_assigned",
     "dispute_decided", "dispute_opened", "dispute_retried", "execution_ordered", "failure_recorded",
-    "fix_round_granted", "gate_checked", "implemented", "language_changed", "lease_taken", "limit_cleared",
-    "limit_recorded", "manual_edit_preserved", "merge_found", "merge_not_sent", "merged", "owner_answered",
-    "pause_requested", "phase_done", "phase_prepared", "plan_recorded", "plan_shown", "post_merge_checked",
-    "pr_opened", "pr_updated", "questions_asked", "result_repaired", "resumed", "review_recorded",
-    "review_requested_again", "run_started", "survey_recorded", "verified", "wait_changed", "work_not_restored",
-    "work_restored", "write_intended",
+    "fix_round_granted", "gate_checked", "implemented", "implementer_blocked", "language_changed",
+    "lease_taken", "limit_cleared", "limit_recorded", "manual_edit_preserved", "merge_found",
+    "merge_not_sent", "merged", "owner_answered", "pause_requested", "phase_done", "phase_prepared",
+    "plan_recorded", "plan_shown", "post_merge_checked", "pr_opened", "pr_updated", "questions_asked",
+    "result_refused", "result_repaired", "resumed", "review_recorded", "review_requested_again",
+    "run_started", "survey_recorded", "verified", "wait_changed", "work_not_restored", "work_restored",
+    "write_intended",
 })
 #: The results of the agreed checks (``gvidanto.verify``): ``ABSENT`` when no check was agreed.
 CHECK_STATUSES = ("PASS", "FAIL", "ABSENT")
@@ -464,6 +465,8 @@ def _recovery(state: dict[str, Any], entries: list[dict[str, Any]], *, from_star
     return {
         "actions_issued": len({item for item in issued if isinstance(item, str)}) if from_start else None,
         "reissued": len(_events_of(entries, "action_reissued")),
+        "results_refused": len(_events_of(entries, "result_refused")),
+        "implementer_blocks": len(_events_of(entries, "implementer_blocked")),
         "restored": len(_events_of(entries, "work_restored")),
         "not_restored": len(_events_of(entries, "work_not_restored")),
         "write_retries": sum(max(0, (_int(item.get("attempts")) or 1) - 1) for item in operations),
@@ -709,6 +712,8 @@ def render_run(run: dict[str, Any]) -> list[str]:
         f"{autonomy['unplanned_interventions']} unplanned intervention(s); completed without rescue: "
         f"{_ratio(autonomy['completed_without_rescue'], autonomy['completed'])}.",
         f"- Recovery: {_count(recovery['actions_issued'])} agent action(s) issued, {recovery['reissued']} reissued, "
+        f"{recovery['results_refused']} result(s) of agents refused, {recovery['implementer_blocks']} report(s) of "
+        f"an Implementer that the work cannot be done inside the phase, "
         f"{recovery['restored']} work tree(s) restored ({recovery['not_restored']} not), {recovery['write_retries']} "
         f"write retr(ies), {recovery['open_writes'] + recovery['unknown_writes']} write(s) without a confirmed "
         f"result, {recovery['pull_requests_merged']} pull request(s) merged, {recovery['duplicate_merges']} with "

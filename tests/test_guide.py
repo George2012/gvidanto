@@ -118,6 +118,9 @@ class AgentActionTest(unittest.TestCase):
                 )
                 self.assertIn("launch a new subagent with the same prompt", lines[-1])
                 self.assertIn("do not repair the result yourself", lines[-1])
+                # The relaunch is bounded: the module counts refused results and stops the run (P8-AC7).
+                self.assertIn("when it answers that the run is stopped for the owner, launch nothing more",
+                              lines[-1])
 
     def test_the_guide_refers_to_the_inputs_and_copies_nothing_of_them(self) -> None:
         marker = "TEXT-OF-THE-PROMPT"

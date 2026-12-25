@@ -564,7 +564,16 @@ class RunCommandTest(unittest.TestCase):
         self.refused("STATE", "answer", "fix", "--revision", str(revision), "--note", "fix it")
         self.refused("STATE", "answer", "stop-phase", "--revision", str(revision), "--result-file", order)
         self.refused("INVALID", "answer", "fix", "--revision", str(revision), "--result-file", result)
-        self.assertEqual(files_of(self.project / ".gvidanto" / "projects"), before)
+        # Nothing changed but the journal, which counts the two refused results of the agent (P8-AC7).
+        after = files_of(self.project / ".gvidanto" / "projects")
+        refused = []
+        for name, data in after.items():
+            if name.endswith("events.jsonl"):
+                lines = data.splitlines(keepends=True)
+                refused += [line for line in lines if b'"event": "result_refused"' in line]
+                after[name] = b"".join(line for line in lines if b'"event": "result_refused"' not in line)
+        self.assertEqual(after, before)
+        self.assertEqual(len(refused), 2)
 
         # The run is still where it was, and the right result is accepted.
         self.assertEqual(self.call("step")["action"]["expected_revision"], revision)

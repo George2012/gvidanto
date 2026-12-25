@@ -37,6 +37,7 @@ from gvidanto.engine import BLOCKS, Engine
 from gvidanto.errors import ActionMismatch, StaleRevision
 from gvidanto.store import LocalStore
 
+
 class GateTest(MergeScenario):
     """P2-AC7, P2-AC9, P3-AC1: after a passing review the module reads the facts, decides, and merges."""
 

@@ -527,7 +527,11 @@ def implement(state: dict[str, Any], phase_id: str, paths: Mapping[str, Any]) ->
             '      "note": "..."              optional; required evidence when the finding is disputed\n'
             "    }\n"
             "  ],\n"
-            '  "proposed_checks": []          optional; commands worth adding, in the form of the plan\n'
+            '  "proposed_checks": [],         optional; commands worth adding, in the form of the plan\n'
+            '  "blocked": {                   optional; instead of a change, see the next section\n'
+            '    "reason": "...",             what stops the work inside this phase, with the evidence\n'
+            '    "needs": "..."               optional; what would have to change outside this phase\n'
+            "  }\n"
             "}",
             "",
         ),
@@ -535,13 +539,23 @@ def implement(state: dict[str, Any], phase_id: str, paths: Mapping[str, Any]) ->
         "The comments after the values explain the fields; they are not part of the JSON. Unknown fields are "
         "refused.",
         "",
+        "## When the work cannot be done inside this phase",
+        "",
+        "Sometimes what is asked cannot be done inside the boundaries of the phase: an agreed check fails for a "
+        "reason this phase may not touch, for example a test that fails without your change as well, or the plan "
+        "names something that does not exist. Then do not work around it, and do not weaken, skip or remove a "
+        "check. Leave the files as they are and return `summary` and `blocked`, with the evidence in `reason` (a "
+        "file and line, the output of a check). The module commits nothing, checks what it can on the base of the "
+        "phase itself, and stops the run for the owner. Report a block only for something outside the phase; "
+        "what the phase can fix, fix.",
+        "",
         "## Limits of your role",
         "",
         "- You change files only inside the work tree named above. Nothing outside it is yours.",
         "- You run no Git command: no commit, no branch, no push. You run no other command either.",
         "- You stay inside the boundaries of the phase and do not start the next one.",
         "- You do not grant, assume or widen a right, and you do not decide that a check may be skipped.",
-        "- A result with no changed file is refused.",
+        "- A result with no changed file is refused, unless it reports a block.",
         f"- {_ONLY_JSON}",
         "",
     ]

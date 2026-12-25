@@ -191,21 +191,12 @@ listed separately in the [verification report](VERIFICATION.md).
   before you start a run, and leave the checkout there until the plan is
   shown: the Planner reads it for the survey and again for the plan. Fix
   planned for P8.
-- An Implementer cannot report that a failing check is outside the plan,
-  for example a test that already fails on the target. The module refuses
-  its empty result without a journal entry: the count of unsuccessful
-  rounds does not move, no expert analysis starts and no stop is recorded.
-  The module's guide then tells the Manager to launch a new Implementer
-  with the same brief, and nothing counts these launches, so a Manager
-  that follows it could repeat them without a limit. The agreed checks are
-  also not run on the base before a phase starts, so such a failure shows
-  only after the first commit. In the P6 pilot the Manager stopped instead
-  and asked the owner, and the run was closed and started again with a
-  corrected task (section 5, runs 4 and 5). Until this is fixed, run the
-  project's tests (the checks you expect the run to use) on the target
-  before you start; when the module refuses an Implementer for changing
-  nothing, close the run and start again with a corrected task. Fix
-  planned for P8.
+- The agreed checks are not run on the base before a phase starts, so a
+  check that fails there already shows only after the first commit of the
+  phase. The Implementer can then report that the failure is outside the
+  phase, and the module runs the failed checks on the base and stops the
+  run with the result (D-094). Run the project's tests on the target before
+  you start a run.
 - The check after a merge runs the agreed checks of the phase on the target
   as fetched; it does not wait for remote CI of the merge commit. The items
   a plan names for after the merge are not run by the module: when no agreed

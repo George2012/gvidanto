@@ -54,6 +54,7 @@ from gvidanto.errors import (
 from gvidanto.branchstore import BranchStore
 from gvidanto.store import LocalStore
 
+
 class BranchStoreTest(Scenario):
     """P2-AC2: a run kept on its service branch, with the checks that come before the branch exists."""
 

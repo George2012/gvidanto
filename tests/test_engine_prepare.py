@@ -70,6 +70,7 @@ from gvidanto.errors import (
 from gvidanto.state import validate_state
 from gvidanto.store import LocalStore
 
+
 class NextActionTest(unittest.TestCase):
     """``next_action`` is a pure function of the state."""
 
@@ -1020,8 +1021,11 @@ class RejectionTest(Scenario):
             self.assert_refused(
                 ValidationError, lambda: engine.submit("SURVEY", result.action["expected_revision"], survey_payload())
             )
-        self.assertEqual(len(loaded), 1)
-        self.assertEqual(loaded[0][0], loaded[0][1], "the handler changed the state it was not given a copy of")
+        # The submission loads the state once; the journal entry of the refusal reads its revision once more.
+        self.assertEqual(len(loaded), 2)
+        for state, before in loaded:
+            self.assertEqual(state, before, "the handler changed the state it was not given a copy of")
+        self.assertEqual([item["action"] for item in self.events("result_refused")], ["SURVEY"])
 
     def test_a_module_action_works_on_a_copy_and_an_interruption_stores_nothing(self) -> None:
         def performer(self: Engine, state: dict[str, Any], pending: Any, now: str) -> list[dict[str, Any]]:

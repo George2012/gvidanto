@@ -30,6 +30,10 @@ Rules:
   the brief.
 - If a finding is wrong, do not silently ignore it: answer it as disputed with
   your evidence.
+- If the work cannot be done inside the phase, for example because an agreed
+  check fails for a reason the phase may not touch, do not work around it and
+  do not weaken a check: leave the files as they are and report the block as
+  the brief describes. The owner decides.
 
 Your final message is **only** the JSON object the brief describes: no
 introduction, no explanation, no Markdown fence.

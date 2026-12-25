@@ -120,6 +120,13 @@ AGENT_FALLBACK_PREFIX = "gvidanto-"
 
 PAUSED_REASON = "the run is paused; nothing new is issued until it is resumed"
 LIMIT_REASON = "the Claude usage limit was reached; nothing new is issued until the run is resumed"
+
+#: How many results of one agent action may be refused in a row. The last of
+#: them stops the run for the owner: the same action is not asked for without
+#: end (P8-AC7).
+REFUSED_RESULTS = 3
+#: The longest reason of a refused result that is kept in the journal, in characters.
+REFUSAL_TEXT = 600
 ORDER_REASON = "the plan is ready; execution was not ordered"
 DONE_REASON = "every phase is done"
 NO_RUN_REASON = "there is no Gvidanto run in this project"
@@ -136,7 +143,8 @@ MERGE_PREFERENCE = ("squash", "merge", "rebase")
 STORE_KINDS = ("local", "branch")
 _GRANT_KEYS = {"kind", "decision", "quote"}
 _RESULT_REQUIRED = {"summary"}
-_RESULT_OPTIONAL = {"criteria", "findings", "proposed_checks"}
+_RESULT_OPTIONAL = {"criteria", "findings", "proposed_checks", "blocked"}
+_BLOCKED_KEYS = {"reason", "needs"}
 _RESOLUTIONS = ("fixed", "disputed")
 
 _LANGUAGE = re.compile(r"^[A-Za-z]{2,8}(?:-[A-Za-z0-9]{1,8})*\Z")
@@ -380,6 +388,24 @@ BLOCKS: Mapping[str, Block] = {
         "the recorded work of the phase is missing",
         "Nothing is recreated silently. Restore what is named, then resume.",
         "Do you want to restore the branch and the work tree?",
+    ),
+    "results_refused": Block(
+        "the results of an agent were refused",
+        "Each refused result is in the journal with its reason. The module asked for the same action again "
+        f"each time and stops after {REFUSED_RESULTS} refusals in a row, so that the action is not repeated "
+        "without end. Read the last reason: when the task or the plan cannot be carried out as written, close "
+        "the run (archive) and start a new one with a corrected task. To ask a new agent once more with the "
+        "same brief, resume.",
+        "Do you want to ask a new agent once more?",
+    ),
+    "outside_plan": Block(
+        "the Implementer reports that the work cannot be done inside this phase",
+        "Nothing was committed, pushed or merged for this report. The ways on: when the cause lies in the target "
+        "branch, for example a check that fails there already, fix it there, then close the run (archive) and "
+        "start a new one, because a phase keeps the base it started from; when the task or the plan is wrong, "
+        "close the run and start a new one with a corrected task; to ask a new Implementer once more with the "
+        "same brief, resume.",
+        "Do you want to close the run and start again, or ask a new Implementer once more?",
     ),
     "not_supported": Block(
         "this stage is not part of this version",
@@ -763,7 +789,9 @@ def validate_implementation(
     """A normalised copy of the Implementer's result, or every problem at once.
 
     ``findings`` are the review findings this result has to answer; it is
-    empty for a first implementation and for a fix of failed checks.
+    empty for a first implementation and for a fix of failed checks. A
+    result may report a block instead of a change (``blocked``): what stops
+    the work inside the phase, and what would have to change outside it.
     """
     if not isinstance(obj, dict):
         raise ValidationError("the result is not a JSON object", problems=["result: expected an object"])
@@ -840,8 +868,28 @@ def validate_implementation(
                 "note": note.strip() if isinstance(note, str) and note.strip() else None,
             }
         )
+    blocked: dict[str, str | None] | None = None
+    raw_blocked = obj.get("blocked")
+    if raw_blocked is not None:
+        if not isinstance(raw_blocked, dict):
+            problems.append("result.blocked: expected an object with reason, optionally needs")
+        else:
+            extra = sorted(str(key) for key in set(raw_blocked) - _BLOCKED_KEYS)
+            if extra:
+                problems.append(f"result.blocked: unknown {', '.join(extra)}")
+            if not _is_text(raw_blocked.get("reason")):
+                problems.append("result.blocked.reason: say what stops the work, with the evidence")
+            needs = raw_blocked.get("needs")
+            if needs is not None and not isinstance(needs, str):
+                problems.append("result.blocked.needs: expected a text or null")
+            if not problems:
+                blocked = {
+                    "reason": raw_blocked["reason"].strip(),
+                    "needs": needs.strip() if isinstance(needs, str) and needs.strip() else None,
+                }
     for identifier, finding in known.items():
-        if finding.get("blocking") is True and identifier not in answered:
+        # A report of a block answers no finding: the owner decides first.
+        if finding.get("blocking") is True and identifier not in answered and raw_blocked is None:
             problems.append(f"result.findings: the blocking finding {identifier} is not answered")
     checks = survey.validate_checks(obj.get("proposed_checks", []), problems=problems, where="result.proposed_checks")
     if problems:
@@ -851,6 +899,7 @@ def validate_implementation(
         "criteria": criteria,
         "findings": answers,
         "proposed_checks": checks,
+        "blocked": blocked,
     }
 
 
@@ -1430,17 +1479,23 @@ class Engine:
         handler = self._handlers().get(action_name)
         if handler is None:
             raise ActionMismatch(f"nothing can be submitted for {action_name} in this version")
-        if isinstance(payload, str):
-            obj, notes = agentio.parse_result(payload)
-        elif isinstance(payload, dict):
-            obj, notes = copy.deepcopy(payload), []
-        else:
-            raise ValidationError("the result is not a JSON object", problems=["expected the text of a JSON object"])
-
         new = copy.deepcopy(state)
         now = self.clock()
-        lease_events = self._take_lease(new, now)
-        events = lease_events + handler(new, pending, obj, now)
+        try:
+            if isinstance(payload, str):
+                obj, notes = agentio.parse_result(payload)
+            elif isinstance(payload, dict):
+                obj, notes = copy.deepcopy(payload), []
+            else:
+                raise ValidationError(
+                    "the result is not a JSON object", problems=["expected the text of a JSON object"]
+                )
+            lease_events = self._take_lease(new, now)
+            events = lease_events + handler(new, pending, obj, now)
+        except ValidationError as error:
+            if actions.spec_for(action_name).actor == actions.ACTOR_AGENT:
+                self._result_refused(state, pending, error, now)
+            raise
         if notes:
             events.append({"event": "result_repaired", "action": action_name, "notes": notes})
         settle(new, now)
@@ -1448,6 +1503,49 @@ class Engine:
         self.store.save(new, expected_revision=state["revision"], events=events)
         self._ensure_records(new)
         return self._step({})
+
+    def _result_refused(self, state: dict[str, Any], pending: Pending, error: ValidationError, now: str) -> None:
+        """Record that the result of an agent was refused, and stop the run at the last one allowed in a row.
+
+        The refusal goes into the journal and leaves the state as it is, so
+        the command the guide named still takes the result of a new agent.
+        Refusals of the same action with nothing else recorded in between
+        form a row; the one that makes it ``REFUSED_RESULTS`` long stops the
+        run for the owner and is raised with that said (P8-AC7). A paused or
+        limited run is not stopped on top, and nothing is written while
+        another manager holds the run.
+        """
+        try:
+            self._lease_free(state, now)
+        except LeaseHeld:
+            return
+        project_id = state["project_id"]
+        key = action_key(state, pending) or pending.name
+        row = 1
+        for entry in reversed(self.store.events(project_id)):
+            if entry.get("event") != "result_refused" or entry.get("id") != key:
+                break
+            row += 1
+        reason = squeeze(redact("; ".join([error.message, *error.problems])))[:REFUSAL_TEXT]
+        event = {
+            "event": "result_refused", "action": pending.name, "id": key, "phase": pending.phase_id, "n": row,
+            "limit": REFUSED_RESULTS, "reason": reason,
+        }
+        if row < REFUSED_RESULTS or state["pause_requested"] or state["limit"] is not None:
+            self.store.append_event(project_id, event)
+            return
+        new = copy.deepcopy(state)
+        where = pending.name if pending.phase_id is None else f"{pending.name} of phase {pending.phase_id}"
+        detail = f"{where}: {row} results in a row were refused; the last reason {DATA_LABEL} {_quoted(reason)}"
+        events = [*self._take_lease(new, now), event, _block(new, "results_refused", now=now, detail=detail,
+                                                               recheck=True)]
+        settle(new, now)
+        self.store.save(new, expected_revision=state["revision"], events=events)
+        self._ensure_records(new)
+        raise ValidationError(
+            f"{error.message}; {row} results in a row were refused: the run is stopped for the owner",
+            problems=error.problems,
+        ) from None
 
     def run_records(self, last: int = 1) -> list[dict[str, Any]]:
         """The records of the newest ``last`` runs of this project, newest first; reads only.
@@ -3186,6 +3284,9 @@ class Engine:
                 obj, criteria_ids=[item["id"] for item in phase["criteria"]], findings=reviewed
             )
         )
+        if result["blocked"] is not None:
+            # Nothing is committed and nothing is judged here: the owner decides (P8-AC7).
+            return self._implementer_blocked(state, phase_id, kind, result, now)
         disputed = [answer for answer in result["findings"] if answer["resolution"] == "disputed"]
         if disputed:
             # Nothing is committed: a dispute is settled first, with evidence.
@@ -3244,6 +3345,69 @@ class Engine:
         record["pending_fix"] = None
         record["stage"] = "VERIFY"
         return [{"event": "implemented", "phase": phase_id, "kind": kind, "sha": head, "adopted": head == before}]
+
+    def _implementer_blocked(
+        self, state: dict[str, Any], phase_id: str, kind: str, result: dict[str, Any], now: str
+    ) -> list[dict[str, Any]]:
+        """Stop the run on the Implementer's report that the work cannot be done inside the phase.
+
+        The report is a statement of an agent, so the module adds what it can
+        find out itself: when the fix was for failed checks, exactly those
+        checks are run on the base of the phase, in a clean copy. A check
+        that fails there as well was not broken by the phase. Nothing is
+        committed; files the Implementer changed stay in the work tree and
+        are named.
+        """
+        record = state["execution"]["phases"][phase_id]
+        fix = record["pending_fix"] or {}
+        base = record["base_sha"]
+        base_checks: list[dict[str, Any]] = []
+        found: list[str] = []
+        failed = [item.get("id") for item in fix.get("failures", [])] if fix.get("source") == "verify" else []
+        if failed:
+            planned = phase_plan(state, phase_id)["checks"]
+            again = [check for check in planned if check["id"] in failed and check["argv"] in state["agreed_checks"]]
+            verification = verify.run_checks(
+                self.project,
+                base,
+                again,
+                agreed=state["agreed_checks"],
+                workdir=self.store.run_dir(state["project_id"]) / "verify",
+                runner=self.runner,
+                clock=self.clock,
+            )
+            for check in verification.checks:
+                base_checks.append({key: check[key] for key in ("id", "exit_code", "timed_out")})
+                if check["exit_code"] != 0:
+                    found.append(
+                        f"the agreed check {check['id']} fails on the base of the phase as well ({_short(base)}), "
+                        "before any change of this phase"
+                    )
+                else:
+                    found.append(
+                        f"the agreed check {check['id']} passes on the base of the phase ({_short(base)}): the "
+                        "failure came with the change of this phase"
+                    )
+        left = Git(str(self._worktree(record)), runner=self.runner).dirty_paths()
+        if left:
+            found.append(f"left uncommitted in the work tree: {_names(sorted(left))}")
+        blocked = result["blocked"]
+        said = f"the Implementer {DATA_LABEL} {_quoted(blocked['reason'])}"
+        if blocked["needs"] is not None:
+            said += f"; it names as needed {DATA_LABEL} {_quoted(blocked['needs'])}"
+        detail = "; ".join([f"phase {phase_id}", *found, said])
+        return [
+            {
+                "event": "implementer_blocked",
+                "phase": phase_id,
+                "kind": kind,
+                "base_sha": base,
+                "head_sha": record["head_sha"],
+                "base_checks": base_checks,
+                "reason": squeeze(redact(blocked["reason"]))[:REFUSAL_TEXT],
+            },
+            _block(state, "outside_plan", now=now, detail=detail, recheck=True),
+        ]
 
     def _on_review(self, state: dict[str, Any], pending: Pending, obj: dict[str, Any], now: str) -> list[dict[str, Any]]:
         phase_id = str(pending.phase_id)

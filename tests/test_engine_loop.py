@@ -41,6 +41,7 @@ from gvidanto import engine as engine_module
 from gvidanto.engine import BLOCKS
 from gvidanto.errors import ActionMismatch, StaleRevision, StateError, ValidationError
 
+
 class LoopProtectionTest(Scenario):
     """P3-AC6: the same error changes the method, too many rounds bring an analysis, the cap the owner."""
 
