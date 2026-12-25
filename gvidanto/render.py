@@ -76,6 +76,13 @@ NO_WAKEUP = (
     "No automatic wake-up is configured or possible here: nothing watches this run. To continue, run "
     + RESUME_COMMAND
 )
+#: The same wait in a run whose owner agreed to wake-ups: the module still watches nothing.
+WAKEUP_AGREED = (
+    "Gvidanto watches nothing by itself: a wake-up of the scheduled task you created reads the facts again, and "
+    "so does " + RESUME_COMMAND
+)
+#: Who acts next on a wait that is not the owner's (``state.WAIT_ACTORS``).
+_ACTOR_NAMES = {"checks": "the checks of the repository", "reviewer": "a reviewer on GitHub", "service": "GitHub"}
 #: The reset time of a usage limit that was recorded without one.
 LIMIT_UNKNOWN = f"unknown; run {RESUME_COMMAND} when the limit resets"
 
@@ -401,6 +408,8 @@ def _next(state: dict[str, Any]) -> tuple[str, str]:
         step = _line(wait["next_step"])
         if wait["state"] == "PAUSED":
             return "owner", step or f"the run is paused; continue with {RESUME_COMMAND}"
+        if wait.get("actor") in _ACTOR_NAMES:
+            return _ACTOR_NAMES[wait["actor"]], step or f"the module looks again on {RESUME_COMMAND}"
         if wait["state"] in _OWNER_WAITS:
             return "owner", step or "the owner decides how to continue"
         return "module", step or f"the module looks again on {RESUME_COMMAND}"
@@ -486,6 +495,18 @@ def _no_wakeup(wait: dict[str, Any] | None) -> bool:
     return wait is not None and (wait["state"] == "WAIT_LIMIT" or wait["wake"] == "none")
 
 
+def _wakeups_agreed(state: dict[str, Any]) -> bool:
+    """Whether the owner agreed to wake-ups for this run (D-098); its end is shown with the agreement."""
+    decided = [item["decision"] for item in state["grants"] if item["kind"] == "background"]
+    return bool(decided) and decided[-1] == "granted"
+
+
+def _read_again(state: dict[str, Any]) -> bool:
+    """A wait a wake-up reads again, in a run whose owner agreed to wake-ups; a usage limit is never one."""
+    wait = state["wait"]
+    return wait is not None and wait["state"] != "WAIT_LIMIT" and wait["wake"] == "none" and _wakeups_agreed(state)
+
+
 def _issued_line(issued: dict[str, Any]) -> str:
     again = issued.get("count", 1) - 1
     times = f", issued again {_plural(again, 'time')}" if again > 0 else ""
@@ -530,6 +551,8 @@ def waiting(state: dict[str, Any], now: str | None = None) -> dict[str, Any]:
         wake_up = "the result of the issued action, submitted by the Manager"
     elif condition == "IDLE":
         wake_up = f"none: run {RESUME_COMMAND}; it issues the same action again"
+    elif _read_again(state):
+        wake_up = f"none by Gvidanto: a wake-up of the owner's scheduled task, or {RESUME_COMMAND}, reads the facts again"
     elif _no_wakeup(wait):
         wake_up = f"none: nothing watches this run; run {RESUME_COMMAND}"
     else:
@@ -564,6 +587,8 @@ def status_text(state: dict[str, Any], now: str | None = None) -> str:
         text = f"Waiting ({wait['state']}) since {_when(wait['since'])}"
         observation = _line(wait["observation"])
         lines.append(f"{text}: {observation}" if observation else f"{text}.")
+        if is_time(wait.get("deadline")):
+            lines.append(f"The wait ends: {_when(wait['deadline'])}; after that the owner decides.")
     if wait is not None and wait["state"] == "WAIT_LIMIT":
         lines.append(f"The usage limit resets: {_limit_until(state)}.")
     if state["pause_requested"] and not (wait is not None and wait["state"] == "PAUSED"):
@@ -589,6 +614,8 @@ def status_text(state: dict[str, Any], now: str | None = None) -> str:
         lines.append(FINISHED_WAKEUPS)
     elif wait is not None and is_time(wait["wake"]):
         lines.append(f"Next check: {_when(wait['wake'])}.")
+    elif _read_again(state):
+        lines.append(WAKEUP_AGREED)
     elif _no_wakeup(wait):
         lines.append(NO_WAKEUP)
     else:
@@ -934,6 +961,11 @@ def status_md(state: dict[str, Any]) -> str:
     else:
         if is_time(wait["wake"]):
             wake = _when(wait["wake"])
+        elif _read_again(state):
+            wake = (
+                "none by Gvidanto: a wake-up of the scheduled task you created reads the facts again, and so does "
+                + RESUME_COMMAND
+            )
         elif _no_wakeup(wait):
             wake = (
                 "none: no automatic wake-up is configured or possible; nothing watches this run. Continue with "
@@ -948,6 +980,10 @@ def status_md(state: dict[str, Any]) -> str:
             f"- Next step: {_line(wait['next_step']) or '-'}",
             f"- Wake-up: {wake}",
         ]
+        if wait.get("actor") in _ACTOR_NAMES:
+            lines.append(f"- Acts next: {_ACTOR_NAMES[wait['actor']]}")
+        if is_time(wait.get("deadline")):
+            lines.append(f"- The wait ends: {_when(wait['deadline'])}; after that the owner decides")
         if wait["state"] == "WAIT_LIMIT":
             lines.append(f"- The usage limit resets: {_limit_until(state)}")
         lines += issued_lines + [""]

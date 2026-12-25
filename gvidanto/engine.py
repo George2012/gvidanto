@@ -181,7 +181,8 @@ class Block:
     of the owner is needed (R-WAIT-9, R-REVIEW-3). ``wake`` says what can
     continue the run: ``manual`` (the owner acts) or ``none`` (an outside
     fact, which nothing in this environment watches: only ``resume`` looks
-    again).
+    again, and a wake-up the owner agreed to). ``actor`` names who acts next
+    when that is not the one the wait state implies (``state.WAIT_ACTORS``).
     """
 
     reason: str
@@ -189,6 +190,23 @@ class Block:
     question: str
     wait_state: str = "BLOCKED"
     wake: str = "manual"
+    actor: str | None = None
+
+
+#: How long a phase waits for the checks of its pull request, and for a review
+#: on GitHub, before the wait becomes a stop for the owner (R-WAIT-2: a bounded
+#: wait has a deadline). Nothing runs in between: the facts are read again on
+#: ``resume`` and on a wake-up.
+CHECKS_WAIT_SECONDS = 24 * 3600
+REVIEW_WAIT_SECONDS = 7 * 24 * 3600
+_WAIT_SECONDS = {"checks": CHECKS_WAIT_SECONDS, "review": REVIEW_WAIT_SECONDS, "target_checks": CHECKS_WAIT_SECONDS}
+#: The stop a wait outside the run is recorded as, and what it waits for, in words.
+_WAIT_BLOCK = {"checks": "checks_wait", "review": "review_wait", "target_checks": "target_checks_wait"}
+_WAIT_NAMES = {
+    "checks": "the checks of the pull request",
+    "review": "a review on GitHub",
+    "target_checks": "the checks of the target branch",
+}
 
 
 #: Every way this version stops a run. The reason starts the stored
@@ -285,10 +303,35 @@ BLOCKS: Mapping[str, Block] = {
     ),
     "gate_wait": Block(
         "the merge gate cannot decide yet",
-        "Checks are still running, or GitHub did not answer, or has not computed the mergeability yet. "
+        "GitHub did not answer, or has not computed the mergeability yet. "
         "Continue with resume later: the gate reads every fact again.",
         "Do you want to check again later?",
         wake="none",
+        actor="service",
+    ),
+    "checks_wait": Block(
+        "the checks of the pull request have not finished",
+        "Nothing is to be decided now: checks of the repository are running, or a required check has not "
+        "reported. Nothing watches them: the gate reads every fact again on resume and on a wake-up you agreed "
+        "to, until the deadline of the wait.",
+        "Do you want to read the checks again now?",
+        wait_state="WAIT_CHECKS",
+        wake="none",
+    ),
+    "review_wait": Block(
+        "the pull request waits for a review on GitHub",
+        "A rule of the target branch asks for the approval of a person, or a reviewer requested changes. That "
+        "review is given on GitHub and never in this conversation. Nothing watches it: the gate reads every fact "
+        "again on resume and on a wake-up you agreed to, until the deadline of the wait.",
+        "Do you want to read the reviews again now?",
+        wait_state="WAIT_EXTERNAL_REVIEW",
+        wake="none",
+    ),
+    "wait_expired": Block(
+        "a wait outside the run reached its deadline",
+        "Nothing changed in time. Look at the pull request on GitHub: what the run waited for is named with what "
+        "was seen last. Resume reads every fact again and, when nothing changed, starts a new wait.",
+        "Do you want to read the facts again and wait once more?",
     ),
     "right_refused": Block(
         "a right that every phase needs was not granted",
@@ -440,13 +483,15 @@ def block_for(observation: str) -> Block:
 def is_stop(wait: dict[str, Any] | None) -> bool:
     """Whether ``wait`` is a stop that only the owner or ``resume`` ends.
 
-    Every ``BLOCKED`` wait is one; a ``NEEDS_OWNER`` wait is one when a
-    block put it there (loop protection, an unsettled dispute), and not when
-    it only waits for the answer to a product question.
+    Every ``BLOCKED`` wait is one, and so is a wait for checks or for a
+    review on GitHub (``WAIT_CHECKS``, ``WAIT_EXTERNAL_REVIEW``): nothing
+    goes on until the facts are read again. A ``NEEDS_OWNER`` wait is one
+    when a block put it there (loop protection, an unsettled dispute), and
+    not when it only waits for the answer to a product question.
     """
     if wait is None:
         return False
-    if wait["state"] == "BLOCKED":
+    if wait["state"] in ("BLOCKED", "WAIT_CHECKS", "WAIT_EXTERNAL_REVIEW"):
         return True
     if wait["state"] != "NEEDS_OWNER":
         return False
@@ -990,23 +1035,70 @@ def _unconfirmed_methods(entry: dict[str, Any]) -> list[str]:
 
 
 def _block(
-    state: dict[str, Any], code: str, *, now: str, detail: str = "", recheck: bool = False, advice: str = ""
+    state: dict[str, Any], code: str, *, now: str, detail: str = "", recheck: bool = False, advice: str = "",
+    since: str | None = None, deadline: str | None = None,
 ) -> dict[str, Any]:
     """Stop the run with a recorded reason; returns the event to store.
 
     ``advice`` is added to the recommendation of the block, for example the
-    recommendation of an expert.
+    recommendation of an expert. ``since`` and ``deadline`` are those of a
+    wait outside the run, which keeps both while it is read again.
     """
     block = BLOCKS[code]
     observation = block.reason if not detail else f"{block.reason}: {squeeze(redact(detail))}"
     next_step = block.recommendation if not advice else f"{block.recommendation} {squeeze(redact(advice))}"
-    set_wait(state, block.wait_state, now=now, observation=observation, next_step=next_step, wake=block.wake)
+    set_wait(state, block.wait_state, now=now, observation=observation, next_step=next_step, wake=block.wake,
+             actor=block.actor, deadline=deadline)
+    if since is not None:
+        state["wait"]["since"] = since
     if recheck:
         # The reason is a fact that can change: ``resume`` looks again.
         state["counters"]["recheck"] = 1
     else:
         state["counters"].pop("recheck", None)
     return {"event": "blocked", "code": code, "observation": observation}
+
+
+def _wait_kind(codes: set[str]) -> str | None:
+    """What a refused gate waits for outside the run: ``checks``, ``review``, or ``None``.
+
+    ``None`` when a reason needs a decision or a fix, and when only the
+    service did not answer. Checks come first when both are open: they end
+    sooner, and the gate names every reason either way.
+    """
+    if not codes or not codes <= (gate.TRANSIENT | gate.EXTERNAL):
+        return None
+    if codes & {gate.CI_PENDING, gate.CI_REQUIRED_MISSING}:
+        return "checks"
+    if codes & {gate.APPROVAL_REQUIRED, gate.CHANGES_REQUESTED}:
+        return "review"
+    return None
+
+
+def _outside_wait(
+    state: dict[str, Any], record: dict[str, Any], kind: str, waited: dict[str, Any] | None, *, now: str, detail: str
+) -> dict[str, Any]:
+    """Record that a phase waits for something outside the run, or that this wait ran out (R-WAIT-2).
+
+    ``waited`` is the wait the phase recorded before this look: the same
+    kind keeps its start and its deadline, however often the facts are read
+    again. Past the deadline the wait becomes a stop for the owner, and the
+    phase waits for nothing: the owner's ``resume`` starts a new wait.
+    """
+    if waited is not None and waited["kind"] == kind:
+        waiting = {**waited, "rechecks": waited["rechecks"] + 1}
+    else:
+        waiting = {"kind": kind, "since": now, "deadline": shifted(now, _WAIT_SECONDS[kind]), "rechecks": 0}
+    if seconds_between(waiting["deadline"], now) >= 0:
+        record["waiting"] = None
+        text = (
+            f"the wait for {_WAIT_NAMES[kind]}, begun at {waiting['since']}, ended at {waiting['deadline']}; "
+            f"seen last: {detail}"
+        )
+        return _block(state, "wait_expired", now=now, detail=text, recheck=True)
+    record["waiting"] = waiting
+    return _block(state, _WAIT_BLOCK[kind], now=now, detail=detail, recheck=True, since=waiting["since"],
+                  deadline=waiting["deadline"])
 
 
 def _to_answer(record: dict[str, Any]) -> list[dict[str, Any]]:
@@ -2957,6 +3049,8 @@ class Engine:
         """
         phase_id = str(pending.phase_id)
         record = state["execution"]["phases"][phase_id]
+        # A wait outside the run lasts only while the gate finds it again.
+        waited, record["waiting"] = record["waiting"], None
         hub = self._hub(state)
         slug = state["repo"]["slug"]
         name = self._repo_name(state, hub)
@@ -3030,6 +3124,12 @@ class Engine:
             }
             record["stage"] = "MERGING"
             return [event]
+        kind = _wait_kind({item.code for item in decision.refusals})
+        if kind is not None:
+            return [event, _outside_wait(state, record, kind, waited, now=now, detail=reasons)]
+        if decision.retry:
+            # GitHub did not answer: a wait for checks or for a review is neither over nor started anew.
+            record["waiting"] = waited
         code = "gate_wait" if decision.retry else "gate_refused"
         return [event, _block(state, code, now=now, detail=reasons, recheck=True)]
 

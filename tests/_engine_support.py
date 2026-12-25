@@ -454,6 +454,8 @@ class Scenario(unittest.TestCase):
 
     #: Whether the simulation pushes its phase branches to the local ``origin``.
     push = False
+    #: The owner's answer about wake-ups when the rights are granted: ``grant``, or ``refuse`` for manual operation.
+    wakeups = "grant"
 
     def setUp(self) -> None:
         self.base = Path(tempfile.mkdtemp(prefix="gvidanto тест é ")).resolve()
@@ -551,7 +553,8 @@ class Scenario(unittest.TestCase):
             if only is not None and question["id"] not in only:
                 continue
             if question["kind"] == "permission":
-                answers.append({"id": question["id"], "choice": rights, "quote": f"I {rights} {question['permission']}"})
+                choice = self.wakeups if question["permission"] == "background" and rights == "grant" else rights
+                answers.append({"id": question["id"], "choice": choice, "quote": f"I {choice} {question['permission']}"})
             else:
                 choice = (product or {}).get(question["id"], "short")
                 answer: dict[str, Any] = {"id": question["id"], "quote": f"Take {choice}"}

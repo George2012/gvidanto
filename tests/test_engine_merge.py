@@ -19,6 +19,7 @@ from _engine_support import (  # noqa: F401  (setUpModule is called by unittest)
     Interrupted,
     MergeScenario,
     NOTES_TEXT,
+    before_schema_6,
     plan_payload,
     report,
     setUpModule,
@@ -29,8 +30,9 @@ from _engine_support import (  # noqa: F401  (setUpModule is called by unittest)
 )
 
 from gvidanto import render
+from gvidanto.clock import seconds_between
 from gvidanto import lease as leases_module
-from gvidanto.errors import LeaseHeld
+from gvidanto.errors import LeaseHeld, NotContinued
 from gvidanto import errors as errors_module
 from gvidanto import engine as engine_module
 from gvidanto.engine import BLOCKS, Engine
@@ -117,7 +119,7 @@ class GateTest(MergeScenario):
         self.to_gate(hold=lambda sim, head: sim.set_check_runs(head, pending))
         sim, head = self.sim(), self.inputs["head_sha"]
         cases = [
-            (lambda: sim.set_check_runs(head, pending), "gate_wait", "ci_pending"),
+            (lambda: sim.set_check_runs(head, pending), "checks_wait", "ci_pending"),
             (lambda: sim.set_check_runs(head, [{"name": "tests", "conclusion": "failure"}]), "gate_refused", "ci_failure"),
         ]
         for change, block, code in cases:
@@ -514,7 +516,9 @@ class UnconfirmedMergeTest(MergeScenario):
 
     def assert_not_merged(self, result: engine_module.Result, sim: Any, code: str, *, sent: int) -> None:
         self.assertEqual(result.action["action"], "ESCALATE")
-        self.assertTrue(result.action["reason"].startswith(BLOCKS["gate_refused"].reason), result.action["reason"])
+        # A missing approval is a wait for a review on GitHub; every other refusal is a stop for the owner.
+        block = "review_wait" if code == "approval_required" else "gate_refused"
+        self.assertTrue(result.action["reason"].startswith(BLOCKS[block].reason), result.action["reason"])
         self.assertIn(code, result.action["reason"])
         self.assertFalse(self.pulls()[0]["merged"])
         self.assertEqual([call[0] for call in sim.calls].count("merge_pull"), sent)
@@ -785,7 +789,8 @@ class StaleGateDecisionTest(MergeScenario):
                     # A second decision, on the facts as they are now, refused the merge.
                     self.assertEqual([item["allowed"] for item in self.events("gate_checked")], [True, False])
                     self.assertEqual(result.action["action"], "ESCALATE")
-                    self.assertTrue(result.action["reason"].startswith(BLOCKS["gate_refused"].reason),
+                    block = "review_wait" if change == "approval_required" else "gate_refused"
+                    self.assertTrue(result.action["reason"].startswith(BLOCKS[block].reason),
                                     result.action["reason"])
                     self.assertIn(change, result.action["reason"])
                     self.assertEqual((self.record()["stage"], self.record()["merge"]), ("MERGE_CHECK", None))
@@ -1191,10 +1196,13 @@ class PauseMergeTest(MergeScenario):
 class NoWakeUpTest(MergeScenario):
     """P3-AC9: a wait that only an outside change ends says that nothing watches it."""
 
+    #: Manual operation: the owner agreed to no wake-up, so nothing at all reads the facts again (D-098).
+    wakeups = "refuse"
+
     def test_a_gate_that_cannot_decide_says_nothing_watches_it_and_resume_continues(self) -> None:
         pending = [{"name": "tests", "status": "in_progress", "conclusion": None}]
         result = self.to_gate(hold=lambda sim, head: sim.set_check_runs(head, pending))
-        self.assertEqual((result.action["action"], result.state["wait"]), ("ESCALATE", "BLOCKED"))
+        self.assertEqual((result.action["action"], result.state["wait"]), ("ESCALATE", "WAIT_CHECKS"))
         status = self.engine().status()
         self.assertEqual(status.state["waiting"]["condition"], "NO_WAKEUP")
         self.assertIn(render.NO_WAKEUP, status.text)
@@ -1208,6 +1216,182 @@ class NoWakeUpTest(MergeScenario):
         self.assertEqual(resumed.action["action"], "NONE")
         self.assertTrue(self.pulls()[0]["merged"])
         self.assertEqual((self.state()["grants"], self.state()["project_id"]), (grants, result.state["project_id"]))
+
+
+PENDING = [{"name": "tests", "status": "in_progress", "conclusion": None}]
+
+
+class OutsideWaitTest(MergeScenario):
+    """P8-AC1, R-WAIT-2: a wait for checks and a wait for a review on GitHub are waits of their own.
+
+    Fixture-based: the remote results and the reviews are those of the
+    simulator. Nothing here is a result of a hosted CI system.
+    """
+
+    WAKE = "wake-up-session"
+
+    def wake(self) -> Any:
+        self.clock.advance(leases_module.DEFAULT_SECONDS + 1)
+        return self.note(self.engine(session=self.WAKE).continue_run())
+
+    def hold_checks(self) -> engine_module.Result:
+        return self.to_gate(hold=lambda sim, head: sim.set_check_runs(head, PENDING))
+
+    def test_pending_checks_are_a_wait_for_checks_with_its_observation_actor_action_deadline_and_wake(self) -> None:
+        result = self.hold_checks()
+        self.assertEqual((result.action["action"], result.state["wait"]), ("ESCALATE", "WAIT_CHECKS"))
+        wait = self.state()["wait"]
+        self.assertTrue(wait["observation"].startswith(BLOCKS["checks_wait"].reason), wait["observation"])
+        self.assertIn("ci_pending", wait["observation"])  # the last observation
+        self.assertEqual((wait["actor"], wait["wake"]), ("checks", "none"))
+        for part in ("Nothing is to be decided now", "on resume and on a wake-up you agreed to", "deadline"):
+            self.assertIn(part, wait["next_step"])  # the action, and what reads the facts again
+        self.assertEqual(seconds_between(wait["since"], wait["deadline"]), engine_module.CHECKS_WAIT_SECONDS)
+        waiting = self.record()["waiting"]
+        self.assertEqual((waiting["kind"], waiting["rechecks"]), ("checks", 0))
+        self.assertEqual((waiting["since"], waiting["deadline"]), (wait["since"], wait["deadline"]))
+        self.assertEqual(self.events("blocked")[-1]["code"], "checks_wait")
+        status = self.engine().status()
+        for part in ("Waiting (WAIT_CHECKS)", "Acts next: the checks of the repository", "The wait ends",
+                     "Wake-ups: agreed until"):
+            self.assertIn(part, status.text)
+        self.assertEqual(self.merges(), [])
+
+    def test_a_missing_approval_and_requested_changes_are_a_wait_for_an_external_review(self) -> None:
+        result = self.to_gate(hold=self.needs_approval)
+        self.assertEqual((result.action["action"], result.state["wait"]), ("ESCALATE", "WAIT_EXTERNAL_REVIEW"))
+        wait = self.state()["wait"]
+        self.assertTrue(wait["observation"].startswith(BLOCKS["review_wait"].reason), wait["observation"])
+        self.assertIn("approval_required", wait["observation"])
+        self.assertEqual((wait["actor"], wait["wake"]), ("reviewer", "none"))
+        self.assertEqual(seconds_between(wait["since"], wait["deadline"]), engine_module.REVIEW_WAIT_SECONDS)
+        self.assertEqual(self.record()["waiting"]["kind"], "review")
+        self.assertIn("Acts next: a reviewer on GitHub", self.engine().status().text)
+        # Changes requested by a person are the same wait, with what was seen last.
+        self.sim().add_review(self.pulls()[0]["number"], state="CHANGES_REQUESTED", user="maria",
+                              commit_id=self.inputs["head_sha"])
+        result = self.note(self.engine().resume())
+        self.assertEqual(result.state["wait"], "WAIT_EXTERNAL_REVIEW")
+        self.assertIn("changes_requested", self.state()["wait"]["observation"])
+        self.assertEqual(self.record()["waiting"]["rechecks"], 1)
+        self.approve()
+        result = self.note(self.engine().resume())
+        self.assertEqual(result.action["action"], "NONE")
+        self.assertTrue(self.pulls()[0]["merged"])
+        self.assertIsNone(self.record()["waiting"])
+
+    def test_the_start_and_the_deadline_of_a_wait_survive_rechecks_reloads_and_wake_ups(self) -> None:
+        self.hold_checks()
+        first = dict(self.record()["waiting"])
+        self.clock.advance(3600)
+        result = self.note(self.engine().resume())
+        self.assertEqual(result.state["wait"], "WAIT_CHECKS")
+        woken = self.wake()
+        self.assertEqual(woken.state["wait"], "WAIT_CHECKS")
+        waiting = self.record()["waiting"]
+        self.assertEqual((waiting["since"], waiting["deadline"], waiting["rechecks"]),
+                         (first["since"], first["deadline"], 2))
+        wait = self.state()["wait"]
+        self.assertEqual((wait["since"], wait["deadline"]), (first["since"], first["deadline"]))
+        # The wake-up that read the checks again is an observed one; nothing was merged by it.
+        self.assertEqual(self.state()["wakeups"]["observed"], 1)
+        self.assertEqual(self.merges(), [])
+        # The checks pass: the next reader merges, once.
+        self.sim().set_check_runs(self.inputs["head_sha"], [{"name": "tests"}])
+        self.assertEqual(self.wake().action["action"], "NONE")
+        self.assertTrue(self.pulls()[0]["merged"])
+        self.assertEqual(len(self.merges()), 1)
+
+    def test_a_wait_that_reached_its_deadline_is_a_stop_for_the_owner_and_resume_starts_a_new_wait(self) -> None:
+        self.hold_checks()
+        deadline = self.record()["waiting"]["deadline"]
+        self.clock.advance(engine_module.CHECKS_WAIT_SECONDS + 1)
+        result = self.note(self.engine().resume())
+        self.assertEqual((result.action["action"], result.state["wait"]), ("ESCALATE", "BLOCKED"))
+        reason = result.action["reason"]
+        self.assertTrue(reason.startswith(BLOCKS["wait_expired"].reason), reason)
+        for part in ("the checks of the pull request", deadline, "ci_pending"):
+            self.assertIn(part, reason)
+        self.assertEqual(self.state()["wait"]["actor"], "owner")
+        self.assertIsNone(self.record()["waiting"])
+        # A wake-up leaves a stop for the owner alone.
+        self.clock.advance(leases_module.DEFAULT_SECONDS + 1)
+        self.assert_refused(NotContinued, lambda: self.engine(session=self.WAKE).continue_run(),
+                            "waits for the owner")
+        # The owner's resume reads again and, with the checks still running, starts a new wait.
+        result = self.note(self.engine().resume())
+        self.assertEqual(result.state["wait"], "WAIT_CHECKS")
+        waiting = self.record()["waiting"]
+        self.assertEqual(waiting["rechecks"], 0)
+        self.assertGreater(seconds_between(deadline, waiting["deadline"]), 0)
+        self.assertEqual(self.merges(), [])
+
+    def test_a_wait_a_refusal_a_pause_and_a_usage_limit_are_told_apart(self) -> None:
+        self.rights = ("push", "pull_request")
+        refused = self.to_gate()
+        self.assertEqual(refused.state["wait"], "BLOCKED")
+        self.assertTrue(refused.action["reason"].startswith(BLOCKS["gate_refused"].reason))
+        self.assertEqual((self.state()["wait"]["actor"], self.record()["waiting"]), ("owner", None))
+        self.assertEqual(self.engine().status().state["waiting"]["condition"], "BLOCKED")
+        limited = self.engine().limit("2030-01-01T03:00:00Z")
+        self.assertEqual(limited.state["wait"], "BLOCKED")  # a stop for the owner stays a stop
+
+    def test_a_pause_and_a_usage_limit_keep_a_wait_for_checks_and_a_wake_up_leaves_them_alone(self) -> None:
+        self.hold_checks()
+        first = dict(self.record()["waiting"])
+        paused = self.engine().pause()
+        self.assertEqual(paused.state["wait"], "WAIT_CHECKS")
+        self.assertTrue(self.state()["pause_requested"])
+        self.clock.advance(leases_module.DEFAULT_SECONDS + 1)
+        self.assert_refused(NotContinued, lambda: self.engine(session=self.WAKE).continue_run(), "is paused")
+        self.sim().set_check_runs(self.inputs["head_sha"], [{"name": "tests"}])
+        self.assertEqual(self.merges(), [])
+        resumed = self.note(self.engine().resume())
+        self.assertEqual(resumed.action["action"], "NONE")
+        self.assertTrue(self.pulls()[0]["merged"])
+        self.assertEqual(first["kind"], "checks")
+
+    def test_a_service_that_does_not_answer_is_no_wait_for_checks(self) -> None:
+        self.to_gate(hold=lambda sim, head: sim.set_check_runs(head, PENDING))
+        sim = self.sim()
+        down = errors_module.GitHubError("the service did not answer", status=503)
+        with mock.patch.object(type(sim), "list_check_runs", side_effect=down):
+            result = self.note(self.engine(github=sim).resume())
+        self.assertEqual(result.state["wait"], "BLOCKED")
+        self.assertTrue(result.action["reason"].startswith(BLOCKS["gate_wait"].reason), result.action["reason"])
+        wait = self.state()["wait"]
+        self.assertEqual((wait["actor"], wait["wake"]), ("service", "none"))
+        self.assertIn("Acts next: GitHub", self.engine().status().text)
+
+    def test_a_run_saved_at_the_earlier_stop_for_pending_checks_becomes_a_wait_for_checks(self) -> None:
+        """P8-AC1: a run of schema 5 stood at "the merge gate cannot decide yet"; reloaded, it waits for checks."""
+        self.hold_checks()
+        path = self.root / "projects" / self.state()["project_id"] / "state.json"
+        stored = before_schema_6(json.loads(path.read_text(encoding="utf-8")))
+        stored["schema"] = 5
+        observation = stored["wait"]["observation"]
+        earlier = BLOCKS["gate_wait"]
+        stored["wait"] = {**stored["wait"], "state": "BLOCKED", "next_step": earlier.recommendation,
+                          "observation": earlier.reason + observation[len(BLOCKS["checks_wait"].reason):]}
+        path.write_text(json.dumps(stored), encoding="utf-8")
+        loaded = self.state()
+        self.assertEqual((loaded["schema"], loaded["wait"]["state"], loaded["wait"]["actor"]), (6, "BLOCKED", "owner"))
+        self.assertIsNone(loaded["execution"]["phases"]["P1"]["waiting"])
+        # A wake-up reads the earlier stop again, as it always did, and records the wait in today's terms.
+        woken = self.wake()
+        self.assertEqual(woken.state["wait"], "WAIT_CHECKS")
+        self.assertEqual((self.state()["wait"]["actor"], self.record()["waiting"]["kind"]), ("checks", "checks"))
+        self.sim().set_check_runs(self.inputs["head_sha"], [{"name": "tests"}])
+        self.assertEqual(self.wake().action["action"], "NONE")
+        self.assertTrue(self.pulls()[0]["merged"])
+
+    def test_in_manual_operation_the_wait_says_that_only_resume_reads_again(self) -> None:
+        self.wakeups = "refuse"
+        self.hold_checks()
+        status = self.engine().status()
+        self.assertIn(render.NO_WAKEUP, status.text)
+        self.assertIn("Wake-ups: manual operation", status.text)
+        self.assertNotIn(render.WAKEUP_AGREED, status.text)
 
 
 if __name__ == "__main__":

@@ -507,13 +507,46 @@ what was observed last, what comes next, and whether anything will wake it up.
 | `IDLE` | The result of an issued agent action is overdue | `/gvidanto:resume` issues the same action again |
 | `NEEDS_OWNER` | A question, a plan to show, or a stop that needs your decision | Your answer in a real message |
 | `WAIT_LIMIT` | The Claude usage limit was recorded | `/gvidanto:resume` when the limit has reset |
-| `NO_WAKEUP` | A stop that waits for an outside fact: remote results, unknown costs, an unknown merge state | `/gvidanto:resume`, or a wake-up |
+| `WAIT_CHECKS` | Checks of the pull request have not finished, or a required check has not reported | `/gvidanto:resume`, or a wake-up you agreed to; after 24 hours you decide |
+| `WAIT_EXTERNAL_REVIEW` | A rule of the target branch asks for a person's approval on GitHub, or a reviewer requested changes there | `/gvidanto:resume`, or a wake-up you agreed to; after 7 days you decide |
+| `NO_WAKEUP` | A stop that waits for another outside fact: GitHub did not answer, unknown costs, an unknown merge state | `/gvidanto:resume`, or a wake-up you agreed to |
 | `PAUSED` | You paused the run | Only `/gvidanto:resume` |
 | `DONE` | The run is finished | Nothing; disable the wake-ups you created |
 
 A time is shown only when a process really runs or a time was recorded.
 Otherwise the status says plainly that nothing will wake the run, and gives
 the command to continue it (R-CMD-8).
+
+**Waits outside the run.** When the merge gate finds only checks that still
+run, or a review that only a person on GitHub can give, the run does not stop
+with a refusal: it waits (`WAIT_CHECKS`, `WAIT_EXTERNAL_REVIEW`). The status
+then shows, from the saved state alone:
+
+- the last observation, with the reason code of the gate (`ci_pending`,
+  `ci_required_missing`, `approval_required`, `changes_requested`);
+- who acts next: the checks of the repository, or a reviewer on GitHub. An
+  approval is given on GitHub, never in the conversation;
+- the action: nothing is to be decided, and the gate reads every fact again;
+- the deadline: 24 hours for checks and 7 days for a review, counted from the
+  first look and kept however often the facts are read again, in whatever
+  session;
+- what reads the facts again: `/gvidanto:resume`, and a wake-up when you
+  agreed to wake-ups. Gvidanto itself watches nothing. In manual operation the
+  status says that nothing watches the run.
+
+Past the deadline the wait becomes a stop for you ("a wait outside the run
+reached its deadline"), with what was seen last. A wake-up leaves that stop
+alone; your `/gvidanto:resume` reads the facts again and, when nothing
+changed, starts a new wait. While GitHub does not answer, a running wait is
+neither ended nor started anew.
+
+These waits are not the other three ways a run stands still. A **refusal** of
+the gate (a failed check, a missing right, a moved branch) is a stop that
+names what to fix and waits for you. A **pause** is your own instruction and
+ends only with `/gvidanto:resume`; a paused run keeps its wait and its
+deadline. A **usage limit** is recorded by you and is never continued by a
+wake-up. A run saved by an earlier version at "the merge gate cannot decide
+yet" is read again as before and then recorded as one of the waits above.
 
 **The usage limit.** The module cannot see your Claude usage. When a session
 hits the limit, record it, optionally with the reset time in UTC:

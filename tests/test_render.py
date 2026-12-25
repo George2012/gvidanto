@@ -1786,5 +1786,59 @@ class WakeupsLineTest(unittest.TestCase):
         self.assertIn("counted only since the plugin was updated", line)
 
 
+class OutsideWaitLineTest(Base):
+    """P8-AC1: a wait outside the run names who acts next, its deadline and what reads the facts again."""
+
+    def held(self, name="WAIT_CHECKS", actor="checks", agreed=None, **changes):
+        value = waiting(name, wake="none", actor=actor, deadline="2030-01-02T08:00:00Z", **changes)
+        if agreed is not None:
+            value["grants"].append(
+                {"kind": "background", "decision": agreed, "question_id": "G-background", "quote": "said so",
+                 "scope": {"project_id": value["project_id"], "repo": "example/reports", "branch": "main"},
+                 "at": "2030-01-01T07:00:00Z", "expires_at": "2030-01-08T07:00:00Z" if agreed == "granted" else None}
+            )
+        return value
+
+    def test_each_actor_outside_the_run_is_named(self):
+        for name, actor, shown in (
+            ("WAIT_CHECKS", "checks", "the checks of the repository"),
+            ("WAIT_EXTERNAL_REVIEW", "reviewer", "a reviewer on GitHub"),
+            ("BLOCKED", "service", "GitHub"),
+        ):
+            with self.subTest(actor=actor):
+                lines = self.lines(self.held(name, actor))
+                self.assertIn(f"Next: Look at the checks again. Acts next: {shown}.", lines)
+                self.assertIn(f"- Acts next: {shown}", render.status_md(self.held(name, actor)))
+
+    def test_the_deadline_of_a_bounded_wait_is_shown_and_an_unbounded_one_has_none(self):
+        lines = self.lines(self.held())
+        self.assertIn("The wait ends: 2030-01-02 08:00 UTC; after that the owner decides.", lines)
+        self.assertIn("- The wait ends: 2030-01-02 08:00 UTC; after that the owner decides",
+                      render.status_md(self.held()))
+        self.assertNotIn("The wait ends", render.status_text(waiting("WAIT_CHECKS", wake="none")))
+
+    def test_what_reads_the_facts_again_follows_the_owner_s_decision_about_wake_ups(self):
+        agreed, manual, unrecorded = self.held(agreed="granted"), self.held(agreed="refused"), self.held()
+        self.assertEqual(self.lines(agreed)[-1], render.WAKEUP_AGREED)
+        self.assertEqual(self.lines(manual)[-1], render.NO_WAKEUP)
+        self.assertEqual(self.lines(unrecorded)[-1], render.NO_WAKEUP)
+        self.assertIn("a wake-up of the owner's scheduled task", render.waiting(agreed)["wake_up"])
+        self.assertIn("nothing watches this run", render.waiting(manual)["wake_up"])
+        self.assertIn("- Wake-up: none by Gvidanto: a wake-up of the scheduled task you created reads the facts again",
+                      render.status_md(agreed))
+        self.assertIn("- Wake-up: none: no automatic wake-up is configured or possible", render.status_md(manual))
+        # Every one of them is the same condition for a program that reads the status.
+        for value in (agreed, manual, unrecorded):
+            self.assertEqual(render.waiting(value)["condition"], "NO_WAKEUP")
+
+    def test_a_usage_limit_is_never_read_again_by_a_wake_up(self):
+        value = self.held("WAIT_LIMIT", "owner", agreed="granted")
+        value["wait"]["deadline"] = None
+        value["limit"] = {"at": "2030-01-01T08:00:00Z", "until": None}
+        text = render.status_text(value)
+        self.assertIn(render.NO_WAKEUP, text)
+        self.assertNotIn(render.WAKEUP_AGREED, text)
+
+
 if __name__ == "__main__":
     unittest.main()
