@@ -280,10 +280,20 @@ class DecideTest(unittest.TestCase):
         self.assertTrue(allowed.allowed, allowed.codes())
         self.assertIn("environments and deployments could not be read; the owner allowed", " ".join(allowed.notes))
         self.assertNotIn("could not be read", " ".join(gate.decide(expected(), deploys).notes))
-        # GitHub Pages is a sign of its own, read with the repository.
+        # GitHub Pages is a sign of its own, read with the repository; the refusal and the record name it.
         pages = observed(repo=RepoFacts(REPO, "main", private=True, pages=True))
         self.assertEqual(self.codes(without, pages), [gate.DEPLOY_UNAPPROVED])
         self.assertEqual(self.codes(seen=pages), [])
+        self.assertIn("(GitHub Pages is enabled)", gate.decide(without, pages).refusals[0].text)
+        self.assertIs(gate.record(gate.decide(without, pages), pages)["pages"], True)
+        self.assertIn('environments: "production"', gate.decide(without, deploys).refusals[0].text)
+        self.assertIn("deployments were recorded", gate.decide(without, deployed_before).refusals[0].text)
+        # What could not be read is named beside a sign that was read, refused or allowed.
+        both = observed(automation=Automation(unreadable=("deployments",)),
+                        repo=RepoFacts(REPO, "main", private=True, pages=True))
+        self.assertIn("GitHub Pages is enabled; deployments could not be read, so they may exist",
+                      gate.decide(without, both).refusals[0].text)
+        self.assertIn("deployments could not be read; the owner allowed", " ".join(gate.decide(expected(), both).notes))
         # Workflows of a public repository cost nothing on standard runners; no right is asked for them.
         self.assertEqual(self.codes(without, public_ci), [])
         self.assertEqual(self.codes(without, observed()), [])
@@ -414,7 +424,9 @@ class ObserveTest(unittest.TestCase):
     def test_the_record_keeps_facts_and_no_text_of_the_pull_request(self) -> None:
         decision, seen = gate.check(Hub(get_pull=pull(body="SECRET PLAN", title="T")), expected())  # type: ignore[arg-type]
         data = gate.record(decision, seen)
-        self.assertEqual(sorted(data), ["automation", "decision", "errors", "pull", "results", "reviews", "rules"])
+        self.assertEqual(sorted(data),
+                         ["automation", "decision", "errors", "pages", "pull", "results", "reviews", "rules"])
+        self.assertIs(data["pages"], False)
         self.assertNotIn("body", data["pull"])
         self.assertNotIn("title", data["pull"])
         self.assertNotIn("SECRET PLAN", repr(data))

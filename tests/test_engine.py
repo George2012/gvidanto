@@ -4105,15 +4105,20 @@ class BackendTest(Scenario):
         """Review round 2, F5."""
         real_git(self.project, "remote", "set-url", "origin", "https://github.com/example/reports.git")
         facts = RepoFacts("example/reports", "main", private=False)
-        for automation in (Automation(deployments=True), Automation(environments=("preview",))):
-            with self.subTest(automation=automation):
+        with_pages = RepoFacts("example/reports", "main", private=False, pages=True)
+        cases = ((facts, Automation(deployments=True), True), (facts, Automation(environments=("preview",)), True),
+                 (facts, Automation(unreadable=("environments",)), True),
+                 # GitHub Pages alone is a sign (review of P7A, round 3); without any sign nothing is asked.
+                 (with_pages, Automation(), True), (facts, Automation(), False))
+        for seen, automation, wanted in cases:
+            with self.subTest(automation=automation, pages=seen.pages):
                 shutil.rmtree(self.root, ignore_errors=True)
                 result = self.note(self.engine().start({"text": REQUEST}))
-                with mock.patch.object(engine_module.ghrest.RestGitHub, "repo_facts", return_value=facts), \
+                with mock.patch.object(engine_module.ghrest.RestGitHub, "repo_facts", return_value=seen), \
                         mock.patch.object(engine_module.ghrest.RestGitHub, "automation", return_value=automation):
                     self.submit(result, survey_payload())
                 asked = [item["id"] for item in self.state()["questions"]]
-                self.assertIn("G-deploy", asked)
+                self.assertIs("G-deploy" in asked, wanted)
                 self.assertNotIn("G-paid", asked)
 
     def test_no_remote_without_simulation_stops_before_the_first_phase(self) -> None:
@@ -4229,6 +4234,7 @@ class StartTest(Scenario):
         """P7 (D-092): the remote's default is the target even when this clone has no commit of it."""
         real_git(self.project, "checkout", "--quiet", "-b", "feature")
         real_git(self.project, "branch", "--quiet", "-D", "main")
+        real_git(self.project, "symbolic-ref", "--delete", "refs/remotes/origin/HEAD")
         real_git(self.project, "update-ref", "-d", "refs/remotes/origin/main")
         with self.assertRaises(ProjectError) as caught:
             self.engine().start({"text": REQUEST, "simulate": True})
@@ -4242,6 +4248,7 @@ class StartTest(Scenario):
         real_git(self.project, "checkout", "--quiet", "-b", "feature")
         real_git(self.project, "branch", "--quiet", "-D", "main")
         real_git(self.project, "remote", "set-branches", "origin", "feature")
+        real_git(self.project, "symbolic-ref", "--delete", "refs/remotes/origin/HEAD")  # as git clone --single-branch
         real_git(self.project, "update-ref", "-d", "refs/remotes/origin/main")
         with self.assertRaises(ProjectError) as caught:
             self.engine().start({"text": REQUEST, "simulate": True})

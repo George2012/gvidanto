@@ -121,9 +121,10 @@ cannot.
 
 A run that will go on in a cloud session is best started in one. Started
 where the two lists could be read and were empty, a run was never asked
-about `deploy`; continued in the cloud it stops before its next push or
-merge, and the module does not add a right to a run that is under way: the
-stop asks for a new run with that right.
+about `deploy`. Continued in the cloud, it stops before its next push, and
+that stop asks for a new run with the right; at a merge the gate refuses and
+names the missing right. The module does not add a right to a run that is
+under way.
 
 **The target branch.** A cloud session works on a branch of its own. Without
 `--target` the module takes the repository's default branch, as the remote
@@ -369,8 +370,9 @@ shell, and GitHub is read and written only through REST with `gh api`.
 - **Signs of cost or publication are asked about.** Before the first push the
   module reads the repository's visibility, workflows and deployments: a push
   that may start paid workflows needs the right `paid`, one that may deploy
-  needs `deploy` (D-050, D-054). Environments and deployments that GitHub
-  refuses to show count as possibly present and need `deploy` too (D-092).
+  needs `deploy` (D-050, D-054). GitHub Pages counts as a sign of a
+  deployment, and environments and deployments that GitHub refuses to show
+  count as possibly present: both need `deploy` too (D-092).
 - **GitHub's own rules stay in force.** Required checks, approvals and branch
   rules are obeyed, never bypassed.
 - **No global setting is changed.** Permission prompts of Claude Code stay as

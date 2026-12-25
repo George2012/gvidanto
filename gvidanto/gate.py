@@ -359,15 +359,22 @@ def decide(expected: Expected, observed: Observed) -> Decision:
     _right(refusals, expected.permits, "merge", RIGHT_MISSING, "merging")
     automation, repo = observed.automation, observed.repo
     if automation is not None:
-        if automation.deployments or automation.environments or (repo is not None and repo.pages):
-            _right(refusals, expected.permits, "deploy", DEPLOY_UNAPPROVED, "a merge may start a deployment")
-        elif automation.unreadable:
-            what = " and ".join(automation.unreadable)
+        signs = []
+        if automation.environments:
+            signs.append("environments: " + quoted_names(automation.environments))
+        if automation.deployments:
+            signs.append("deployments were recorded")
+        if repo is not None and repo.pages:
+            signs.append("GitHub Pages is enabled")
+        unread = " and ".join(automation.unreadable)
+        if unread:
+            signs.append(f"{unread} could not be read, so they may exist")
+        if signs:
             before = len(refusals)
             _right(refusals, expected.permits, "deploy", DEPLOY_UNAPPROVED,
-                   f"a merge may start a deployment ({what} could not be read, so they may exist)")
-            if len(refusals) == before:
-                notes.append(f"{what} could not be read; the owner allowed merges that may start a deployment")
+                   f"a merge may start a deployment ({'; '.join(signs)})")
+            if unread and len(refusals) == before:
+                notes.append(f"{unread} could not be read; the owner allowed merges that may start a deployment")
         if automation.workflows and repo is not None and repo.private:
             _right(refusals, expected.permits, "paid", PAID_CI_UNAPPROVED, "a merge starts workflows of a private repository")
 
@@ -443,5 +450,7 @@ def record(decision: Decision, observed: Observed) -> dict[str, Any]:
         "results": observed.results.to_dict() if observed.results is not None else None,
         "reviews": [asdict(review) for review in observed.reviews] if observed.reviews is not None else None,
         "automation": observed.automation.to_dict() if observed.automation is not None else None,
+        # GitHub Pages is a sign of a deployment that is read with the repository, not with the lists.
+        "pages": observed.repo.pages if observed.repo is not None else None,
         "errors": list(observed.errors),
     }
