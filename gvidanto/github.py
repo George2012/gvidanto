@@ -73,6 +73,9 @@ class RepoFacts:
     #: Whether GitHub reported the merge settings at all. It leaves them out for callers
     #: who may not change the settings; then nothing is known about them (D-056).
     merge_settings_readable: bool = True
+    #: GitHub Pages is enabled: a push or a merge may publish a site, whatever the lists of
+    #: environments and deployments say or hide (D-092).
+    pages: bool = False
 
     def allowed_merge_methods(self) -> tuple[str, ...]:
         """The methods of :data:`MERGE_METHODS` the repository allows, in that order."""
@@ -227,7 +230,10 @@ class Automation:
 
     @property
     def may_deploy(self) -> bool:
-        """Whether a push or a merge may start a deployment, as far as reading can tell."""
+        """Whether a push or a merge may start a deployment, as far as these lists can tell.
+
+        :attr:`RepoFacts.pages` is one more sign, read with the repository itself.
+        """
         return bool(self.deployments or self.environments or self.unreadable)
 
     def to_dict(self) -> dict[str, Any]:

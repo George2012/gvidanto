@@ -280,6 +280,10 @@ class DecideTest(unittest.TestCase):
         self.assertTrue(allowed.allowed, allowed.codes())
         self.assertIn("environments and deployments could not be read; the owner allowed", " ".join(allowed.notes))
         self.assertNotIn("could not be read", " ".join(gate.decide(expected(), deploys).notes))
+        # GitHub Pages is a sign of its own, read with the repository.
+        pages = observed(repo=RepoFacts(REPO, "main", private=True, pages=True))
+        self.assertEqual(self.codes(without, pages), [gate.DEPLOY_UNAPPROVED])
+        self.assertEqual(self.codes(seen=pages), [])
         # Workflows of a public repository cost nothing on standard runners; no right is asked for them.
         self.assertEqual(self.codes(without, public_ci), [])
         self.assertEqual(self.codes(without, observed()), [])

@@ -196,6 +196,7 @@ class RestGitHub:
                 isinstance(data.get(key), bool)
                 for key in ("allow_merge_commit", "allow_squash_merge", "allow_rebase_merge")
             ),
+            pages=data.get("has_pages") is True,
         )
 
     def branch_sha(self, branch: str) -> str | None:

@@ -137,11 +137,14 @@ def copy_sandbox(base: Path) -> tuple[Path, Path, str]:
 
     Copying is several times faster than building, and the result is the
     same but for one setting: the project of the copy must point at the
-    ``origin`` of the copy.
+    ``origin`` of the copy. As in a clone, ``origin/HEAD`` names the default
+    branch: a test whose ``origin`` is an address on a real host must never
+    ask that host for it (D-092).
     """
     shutil.copytree(TEMPLATE["box"], base / "box")
     project, origin = base / "box" / "project", base / "box" / "origin.git"
     real_git(project, "remote", "set-url", "origin", str(origin))
+    real_git(project, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main")
     return project, origin, TEMPLATE["base_sha"]
 
 
@@ -2238,6 +2241,16 @@ class RecoveryTest(Scenario):
         self.assertIn("environments and deployments could not be read, so they may exist", result.action["reason"])
         self.assertEqual((self.pulls(), self.branches(self.origin)), ([], ["main"]))
 
+    def test_nothing_is_published_from_a_repository_with_github_pages_without_the_right(self) -> None:
+        """Review of P7A, round 2: Pages publishes whatever the lists of environments and deployments say."""
+        result = self.to_implement()
+        self.engine().github.set_repo(pages=True)
+        result = self.implement(result, {"app.py": APP + BYE})
+        self.assertEqual(result.action["action"], "ESCALATE")
+        self.assertTrue(result.action["reason"].startswith(BLOCKS["deploy_push"].reason), result.action["reason"])
+        self.assertIn("GitHub Pages is enabled", result.action["reason"])
+        self.assertEqual((self.pulls(), self.branches(self.origin)), ([], ["main"]))
+
     def test_a_pull_request_closed_right_after_its_creation_is_not_opened_again(self) -> None:
         """Review round 2, F2: the journal names the pull request of the round; it is not created twice."""
         result = self.to_implement()
@@ -3770,6 +3783,18 @@ class BranchStoreTest(Scenario):
                 self.assertIn("deployment", str(caught.exception))
                 self.assertEqual(self.branches(self.origin), ["main"])
 
+    def test_github_pages_is_a_sign_that_was_read(self) -> None:
+        """Review of P7A, round 2: Pages is read with the repository, so accepting the unknown never covers it."""
+        sim = self.engine().github
+        sim.set_repo(pages=True)
+        sim.set_automation(unreadable=["environments", "deployments"])
+        for options in ({}, {"store_deploy_unknown": True}):
+            with self.subTest(options=options), self.assertRaises(ProjectError) as caught:
+                self.start(store="branch", **options)
+            self.assertIn("deployments: a pushed branch could start a deployment", str(caught.exception))
+            self.assertNotIn("store_deploy_unknown: true", str(caught.exception))
+            self.assertEqual(self.branches(self.origin), ["main"])
+
     def test_signs_that_cannot_be_read_need_the_owner_to_accept_the_unknown(self) -> None:
         """P7, cloud session (D-092): environments and deployments GitHub refuses to show may exist."""
         for unreadable in (["environments", "deployments"], ["deployments"]):
@@ -4160,8 +4185,9 @@ class StartTest(Scenario):
     def test_the_target_branch(self) -> None:
         real_git(self.project, "branch", "release/1.x")
         real_git(self.project, "checkout", "--quiet", "-b", "feature")
-        # P7, cloud session: this clone records no origin/HEAD, so the remote is asked for its default
+        # P7, cloud session: a clone that records no origin/HEAD asks the remote for its default
         # branch. The branch that is checked out is somebody's work, not the target.
+        real_git(self.project, "symbolic-ref", "--delete", "refs/remotes/origin/HEAD")
         self.assertNotIn("refs/remotes/origin/HEAD", real_git(self.project, "for-each-ref", "--format=%(refname)"))
         self.assertEqual(self.start().action["action"], "SURVEY")
         self.assertEqual(self.state()["repo"]["target"], "main")
@@ -4210,6 +4236,28 @@ class StartTest(Scenario):
         self.assertIn("the target branch 'main' has no commit in this repository", text)
         self.assertIn("git fetch origin main", text)
         self.assertIsNone(self.store().active_project())
+
+    def test_the_advice_for_a_target_that_was_not_fetched_works_in_a_clone_of_one_branch(self) -> None:
+        """Review of P7A, round 2: a plain fetch writes no tracking ref where the clone follows one branch."""
+        real_git(self.project, "checkout", "--quiet", "-b", "feature")
+        real_git(self.project, "branch", "--quiet", "-D", "main")
+        real_git(self.project, "remote", "set-branches", "origin", "feature")
+        real_git(self.project, "update-ref", "-d", "refs/remotes/origin/main")
+        with self.assertRaises(ProjectError) as caught:
+            self.engine().start({"text": REQUEST, "simulate": True})
+        advice = "git remote set-branches --add origin main"
+        self.assertIn(advice, str(caught.exception))
+        # The plain fetch alone leaves the clone as it was, and the start says the same again.
+        real_git(self.project, "fetch", "--quiet", "origin", "main")
+        with self.assertRaises(ProjectError) as caught:
+            self.engine().start({"text": REQUEST, "simulate": True})
+        self.assertIn(advice, str(caught.exception))
+        self.assertIsNone(self.store().active_project())
+        # Followed as written, the advice makes the target known here.
+        real_git(self.project, "remote", "set-branches", "--add", "origin", "main")
+        real_git(self.project, "fetch", "--quiet", "origin", "main")
+        self.start(REQUEST)
+        self.assertEqual(self.state()["repo"]["target"], "main")
 
     def test_refusals_create_nothing(self) -> None:
         self.remember()

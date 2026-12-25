@@ -209,7 +209,7 @@ plugin from the default branch. The live re-check in the cloud is part of P7.
 | ID | Criterion | Spec |
 | --- | --- | --- |
 | P7A-AC1 | In a clone without `origin/HEAD` the target defaults to the branch the remote's `HEAD` names. When the remote does not say, the start is refused and asks for `--target`; the branch that is checked out is the default only without a remote. | R-ENV-1 |
-| P7A-AC2 | Environments and deployments GitHub refuses to show are recorded as unreadable and read as "may exist": a push and a merge need the right `deploy`, and the gate names what could not be read. Unreadable workflows and every other failure stay failures. | R-SURVEY-2, R-SURVEY-6 |
+| P7A-AC2 | Environments and deployments GitHub refuses to show are recorded as unreadable and read as "may exist": a push and a merge need the right `deploy`, and the gate names what could not be read. Unreadable workflows and every other failure stay failures. GitHub Pages is a sign read with the repository, which no option sets aside. | R-SURVEY-2, R-SURVEY-6 |
 | P7A-AC3 | A service branch is refused where those signs cannot be read, unless the request accepts it with `store_deploy_unknown`; the option never sets aside a sign that was read (D-047). | R-STORE-1 |
 | P7A-AC4 | No REST request ends in a slash; `doctor` finds the service branch through a prefix without it and names signs of a deployment that were refused to it as a limit to agree on. | R-ZERO-2 |
 

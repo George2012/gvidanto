@@ -346,9 +346,10 @@ BLOCKS: Mapping[str, Block] = {
     ),
     "deploy_push": Block(
         "publishing the phase may start a deployment, and the right to deploy is not granted",
-        "The repository has environments or recorded deployments, or they could not be read and may exist; a "
-        "pushed branch may start a deployment. Nothing was pushed. Remove the deployment hook for this project, or start a new run and grant the right to deploy, "
-        "then resume.",
+        "The repository has environments or recorded deployments, publishes GitHub Pages, or those signs could "
+        "not be read and may exist; a pushed branch may start a deployment. Nothing was pushed. Where a deployment "
+        "hook exists, remove it for this project and resume. Otherwise, and always where the signs cannot be "
+        "read, start a new run and grant the right to deploy.",
         "Do you want to grant the right to deploy in a new run?",
     ),
     "push_target": Block(
@@ -2191,8 +2192,9 @@ class Engine:
             if found.ok and found.stdout.strip():
                 return target
         raise ProjectError(
-            f"the target branch {target!r} has no commit in this repository; fetch it (git fetch origin "
-            f"{target}) or name another branch with --target"
+            f"the target branch {target!r} has no commit in this repository; fetch it (git fetch origin {target}; "
+            f"a clone that follows a single branch first needs git remote set-branches --add origin {target}) "
+            "or name another branch with --target"
         )
 
     def _use_branch_store(
@@ -2255,7 +2257,7 @@ class Engine:
             problems.append(f"rules: {branch} is governed by a rule of the repository")
         if automation is None or automation.workflows:
             problems.append("workflows: a push could start remote automation, which may cost money")
-        if automation is not None and (automation.deployments or automation.environments):
+        if facts.pages or (automation is not None and (automation.deployments or automation.environments)):
             problems.append("deployments: a pushed branch could start a deployment")
         elif automation is not None and automation.unreadable and not deploy_unknown:
             problems.append(
@@ -2332,7 +2334,7 @@ class Engine:
         wanted: set[str] = set()
         if automation.workflows and facts.private is not False:
             wanted.add("paid")
-        if automation.may_deploy:
+        if automation.may_deploy or facts.pages:
             wanted.add("deploy")
         return wanted
 
@@ -2677,12 +2679,14 @@ class Engine:
             if not answer.ok:
                 detail = f"{answer.text}; active workflows: {_names(automation.workflows)}"
                 return _block(state, "paid_push", now=now, detail=detail, recheck=True)
-        if automation.may_deploy:
+        if automation.may_deploy or facts.pages:
             answer = rights.permit(state, "deploy", repo=slug, branch=target, now=now)
             if not answer.ok:
                 signs = [f"environments: {_names(automation.environments)}"] if automation.environments else []
                 if automation.deployments:
                     signs.append("deployments were recorded")
+                if facts.pages:
+                    signs.append("GitHub Pages is enabled")
                 if automation.unreadable:
                     signs.append(f"{' and '.join(automation.unreadable)} could not be read, so they may exist")
                 return _block(state, "deploy_push", now=now, detail=f"{answer.text}; {'; '.join(signs)}", recheck=True)

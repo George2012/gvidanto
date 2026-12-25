@@ -114,15 +114,24 @@ possibly present (D-092):
 - `--store-branch` is refused unless you also give `--store-deploy-unknown`,
   which says that you accept a push to the service branch without that
   knowledge. Signs that were read (an active workflow, an environment, a
-  recorded deployment) are never set aside by it.
+  recorded deployment, GitHub Pages) are never set aside by it.
 
 Check the repository's settings yourself before you accept: the module
 cannot.
 
+A run that will go on in a cloud session is best started in one. Started
+where the two lists could be read and were empty, a run was never asked
+about `deploy`; continued in the cloud it stops before its next push or
+merge, and the module does not add a right to a run that is under way: the
+stop asks for a new run with that right.
+
 **The target branch.** A cloud session works on a branch of its own. Without
 `--target` the module takes the repository's default branch, as the remote
 names it, never the session's branch. When the remote does not answer, the
-start is refused and asks you to name the branch with `--target`.
+start is refused and asks you to name the branch with `--target`. A target
+that has no commit in the clone is refused with the commands that fetch it;
+a clone that follows a single branch needs
+`git remote set-branches --add origin <branch>` before the fetch.
 
 ### Fallback installation
 
@@ -666,14 +675,16 @@ likely to meet:
 - The usage limit is not noticed by the module; record it with `limit`.
 - A run in the local store cannot be handed over to a fresh clone; use
   `--store-branch` when you expect to move.
-- The service branch is offered only where no workflow is active, no
-  deployment exists and its rules can be read; everybody who can push to the
-  repository can also push to it.
+- The service branch is offered only where no workflow is active, no sign
+  of a deployment was read and its rules can be read; where the signs of a
+  deployment cannot be read, only with `--store-deploy-unknown` (D-092).
+  Everybody who can push to the repository can also push to it.
 - On GitHub's free plan a private repository has no rulesets and no branch
   protection: GitHub refuses to show them ("Upgrade to GitHub Pro or make
   this repository public …") and enforces none. Gvidanto reads that answer as
   "no such rules" for a private repository only, notes it at the merge gate,
-  and `doctor` names it (D-089). Every other refused read still stops a merge.
+  and `doctor` names it (D-089). Every other refused read of rules still
+  stops a merge.
 - The Implementer is kept to its work tree by instruction, and the checks of
   your project run without credentials but not in a sandbox.
 - The merge request names the head SHA, which guards the head only: the base

@@ -19,7 +19,7 @@ from dataclasses import dataclass
 from typing import Mapping, Sequence
 
 from gvidanto import proc
-from gvidanto.errors import GitError, ReadOnlyViolation, ToolMissing
+from gvidanto.errors import GitError, ReadOnlyViolation, ToolMissing, ToolTimeout
 
 
 @dataclass(frozen=True)
@@ -337,7 +337,10 @@ class Git:
         does not always record ``refs/remotes/origin/HEAD``; the remote itself
         still says which branch is its default.
         """
-        done = self.read_raw(["ls-remote", "--symref", remote, "HEAD"])
+        try:
+            done = self.read_raw(["ls-remote", "--symref", remote, "HEAD"])
+        except ToolTimeout:
+            return None  # a remote that hangs has not answered either
         if not done.ok:
             return None
         prefix = "ref: refs/heads/"

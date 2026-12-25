@@ -590,6 +590,12 @@ class FactsTest(unittest.TestCase):
                          ("octo/demo", "main", True, {"push": True, "admin": False}))
         self.assertEqual(server.github.branch_sha("main"), BASE_SHA)
         self.assertIsNone(server.github.branch_sha("gone"))
+        # GitHub Pages is a sign of a deployment only when GitHub says "true".
+        self.assertIs(facts.pages, False)
+        for value, expected in ((True, True), (False, False), ("yes", False)):
+            server = Server().add("GET", "", gh_reply(200, {"full_name": "octo/demo", "default_branch": "main",
+                                                            "private": True, "has_pages": value}))
+            self.assertIs(server.github.repo_facts().pages, expected)
 
     def test_the_merge_methods_are_allowed_only_when_github_says_so(self) -> None:
         server = Server()

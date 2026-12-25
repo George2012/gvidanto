@@ -765,7 +765,10 @@ def fetch_target(
     tracked = _commit_of(git, tracking)
     if fetched is None or tracked != fetched:
         # A narrowed fetch configuration leaves the tracking ref behind.
-        raise GitError(f"git fetch {remote} {target} did not bring {tracking} up to date")
+        raise GitError(
+            f"git fetch {remote} {target} did not bring {tracking} up to date; a clone that follows a single "
+            f"branch needs git remote set-branches --add {remote} {target}"
+        )
     return fetched
 
 

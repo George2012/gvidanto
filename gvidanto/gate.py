@@ -359,7 +359,7 @@ def decide(expected: Expected, observed: Observed) -> Decision:
     _right(refusals, expected.permits, "merge", RIGHT_MISSING, "merging")
     automation, repo = observed.automation, observed.repo
     if automation is not None:
-        if automation.deployments or automation.environments:
+        if automation.deployments or automation.environments or (repo is not None and repo.pages):
             _right(refusals, expected.permits, "deploy", DEPLOY_UNAPPROVED, "a merge may start a deployment")
         elif automation.unreadable:
             what = " and ".join(automation.unreadable)

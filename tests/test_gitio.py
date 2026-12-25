@@ -111,6 +111,9 @@ class GitCommandShapeTest(unittest.TestCase):
                 self.assertIsNone(Git("x", runner=runner).remote_default_branch())
         runner = FakeRunner().on(is_git, Reply(128, "", "fatal: could not read from remote repository\n"))
         self.assertIsNone(Git("x", runner=runner).remote_default_branch())
+        # A remote that hangs has not answered either: the caller asks for the branch by name.
+        runner = FakeRunner().on(is_git, errors.ToolTimeout("git did not finish within 60 seconds"))
+        self.assertIsNone(Git("x", runner=runner).remote_default_branch())
 
     def test_remote_branch_sha_missing_branch(self) -> None:
         runner = FakeRunner().on(is_git, Reply(0, "", ""))

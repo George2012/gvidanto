@@ -84,8 +84,8 @@ _RIGHTS: dict[str, tuple[str, str, str]] = {
     ),
     "deploy": (
         "A push to {repo} or a merge into {branch} may start a deployment: the repository has environments or "
-        "recorded deployments, the plan names one, or they could not be read here and may exist. Allow pushes and "
-        "merges that may deploy?",
+        "recorded deployments or publishes GitHub Pages, the plan names one, or those signs could not be read "
+        "here and may exist. Allow pushes and merges that may deploy?",
         "A pushed or merged phase may be published from {repo}.",
         "The run stops before any push or merge that may deploy.",
     ),
