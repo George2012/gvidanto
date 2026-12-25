@@ -3921,6 +3921,45 @@ class BranchStoreTest(Scenario):
         self.assertEqual(real_git(clone, "status", "--porcelain"), "")
         self.assertEqual(real_git(clone, "check-ignore", ".gvidanto/gvidanto.json").strip(), ".gvidanto/gvidanto.json")
 
+    def test_a_fresh_clone_takes_over_a_run_stopped_in_the_first_implementation(self) -> None:
+        """P7-AC1 as it happened live: the first session ends while the Implementer of P1 works.
+
+        Nothing of the phase was pushed, and the work tree of that session is
+        gone with it. A wake-up in a fresh clone, on a branch of its own as a
+        cloud session has one, waits while the lease is held and then does
+        the next action once: the same implementation, from the target.
+        """
+        result = self.start(store="branch")
+        result = self.submit(self.answer(self.submit(result, survey_payload())), plan_payload())
+        result = self.submit(result, {})
+        self.assertEqual(result.action["action"], "IMPLEMENT")
+        store_branch = "gvidanto/_state/main"
+        before = (self.branches(self.origin), self.sha(store_branch, self.origin))
+        clone = self.clone()
+        real_git(clone, "checkout", "--quiet", "-b", "claude/session-b")
+        real_git(clone, "symbolic-ref", "--delete", "refs/remotes/origin/HEAD")
+        with self.assertRaises(NotContinued) as caught:
+            self.clone_engine(clone, session="wake-up").continue_run()
+        self.assertIn("another session", str(caught.exception))
+        self.assertEqual((self.branches(self.origin), self.sha(store_branch, self.origin)), before)
+        self.clock.advance(leases_module.AGENT_SECONDS + 1)
+        woken = self.note(self.clone_engine(clone, session="wake-up").continue_run())
+        self.assertEqual(woken.action["action"], "IMPLEMENT", woken.action)
+        stored = self.engine().store.load(result.state["project_id"])
+        self.assertEqual((stored["lease"]["generation"], stored["lease"]["owner"]), (2, "wake-up"))
+        worktree = Path(woken.action["inputs"]["worktree"])
+        self.assertTrue(worktree.is_dir() and worktree.resolve().is_relative_to(clone.resolve()), worktree)
+        write(worktree / "app.py", APP + BYE)
+        after = self.note(self.clone_engine(clone, session="wake-up").submit(
+            "IMPLEMENT", woken.action["expected_revision"], json.dumps({"summary": "bye was added"})))
+        self.assertEqual(after.action["action"], "REVIEW", after.action)
+        phase_branch = stored["execution"]["phases"]["P1"]["branch"]
+        self.assertEqual(self.branches(self.origin), sorted([store_branch, "main", phase_branch]))
+        # One pull request, known to the run as the branch holds it (the simulated GitHub of this
+        # test lives in each checkout, so the first checkout's copy is not the place to count).
+        record = self.engine().store.load(result.state["project_id"])["execution"]["phases"]["P1"]
+        self.assertEqual((record["stage"], record["pr"]), ("REVIEW", 1))
+
     def test_a_run_on_the_branch_is_read_as_the_branch_holds_it(self) -> None:
         """Review round 1 of P4, F1: what was written into the copy by hand is not what a command reads."""
         result = self.start(store="branch")
