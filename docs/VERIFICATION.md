@@ -225,7 +225,8 @@ Not run yet, and not counted as passed:
 - **Live refusals of a wake-up**: a paused run, a run at a stop that waits
   for the owner, and a run at a usage limit recorded with
   `limit --until <UTC>`. Each is covered by a regression
-  (`tests/test_engine.py`, `ContinueTest`, `LimitTest`) and none was observed
+  (`tests/test_engine_store.py`, `ContinueTest`; `tests/test_engine_execute.py`,
+  `LimitTest`) and none was observed
   in a cloud session.
 - **Manual recovery in a fresh clone**: the owner's `/gvidanto:resume` in a
   new clone on the workstation, for a run on the service branch. The offline
