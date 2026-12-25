@@ -20,7 +20,7 @@ listed separately in the [verification report](VERIFICATION.md).
 | P4 Cloud and local release | Merged (review round 5 passed; follow-ups: the icon, D-088, and the icon and packaging tests) | Part A: the owner's answer to a stop, continuation in a fresh checkout with a new session, the wake-up template and the continuation handler, the reproducible package, the offline acceptance command; the last review of P3 answered. Part B: the repository as a marketplace, the fallback into a project's `.claude/`, a clean installation and removal checked with an isolated configuration, the MIT licence, `start`, `pause` and `resume` for the owner only, the English README and user guide, the verification report |
 | P5 Live installation and records | Merged | Records brought in line with the merged history, the notes of the last P4 review closed, rules a private repository's plan does not offer (D-089), installation from GitHub and the fallback exercised live |
 | P5A Run report | Merged | The read-only run report (`/gvidanto:report`) and numbered journal entries (D-091); merged after P5 |
-| P6 Supervised pilot on GitHub | In progress | The installed plugin ran a synthetic two-phase project in a private sandbox repository and merged both phases itself; a refused right, a merge outside the run, a head changed after the review and a failing check, live; the outcome line names merges outside the run; two gaps found and listed |
+| P6 Supervised pilot on GitHub | Merged | The installed plugin ran a synthetic two-phase project in a private sandbox repository and merged both phases itself; a refused right, a merge outside the run, a head changed after the review and a failing check, live; the outcome line names merges outside the run; two gaps found and listed |
 | P7 Scheduled recovery in the cloud | Not started | |
 | P8 Hardening | Not started | |
 | P9 Release and directory submission | Not started | |
@@ -159,9 +159,10 @@ listed separately in the [verification report](VERIFICATION.md).
   earlier run: the module fetches the target and does not update the
   checkout. In the P6 pilot this happened in runs 2, 3 and 4
   (`docs/VERIFICATION.md`, section 5): twice the Planner read a work tree
-  of an earlier run whose files were the same as the target's, and said so
-  in its plan; once it read a work tree that differed, and its plan
-  excluded the change a failing test of the target needed. Until this is
+  of an earlier run, and its plan said that it had read the code there;
+  the files were in fact the same as the target's. Once it read a work
+  tree that differed, and its plan excluded the change a failing test of
+  the target needed. Until this is
   fixed, check out the target branch and update it (`git pull --ff-only`)
   before you start a run, and leave the checkout there until the plan is
   shown: the Planner reads it for the survey and again for the plan. Fix
@@ -177,9 +178,10 @@ listed separately in the [verification report](VERIFICATION.md).
   only after the first commit. In the P6 pilot the Manager stopped instead
   and asked the owner, and the run was closed and started again with a
   corrected task (section 5, runs 4 and 5). Until this is fixed, run the
-  agreed checks on the target before you start; when the module refuses an
-  Implementer for changing nothing, close the run and start again with a
-  corrected task. Fix planned for P8.
+  project's tests (the checks you expect the run to use) on the target
+  before you start; when the module refuses an Implementer for changing
+  nothing, close the run and start again with a corrected task. Fix
+  planned for P8.
 - The check after a merge runs the agreed checks of the phase on the target
   as fetched; it does not wait for remote CI of the merge commit. The items
   a plan names for after the merge are not run by the module: when no agreed

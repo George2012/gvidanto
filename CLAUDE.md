@@ -17,11 +17,11 @@ A Claude Code plugin. The repository root is the plugin root.
 | `tests/` | `unittest` suite. `_support.py` holds the fakes. |
 | `README.md`, `docs/GUIDE.md` | The public documents, in English (D-084). `tests/test_docs.py` checks every command, option, skill and agent they name. |
 | `docs/SPEC.md` | Requirements with IDs (`R-…`). Read before changing behaviour. |
-| `docs/PLAN.md` | Phases P0–P4 and acceptance criteria (`P<n>-AC<m>`). |
+| `docs/PLAN.md` | The phases and their acceptance criteria (`P<n>-AC<m>`). |
 | `docs/STATUS.md` | What is implemented and verified. |
 | `docs/DECISIONS.md` | Decisions and their reasons. |
 | `docs/CAPABILITIES.md` | Verified capabilities, Local and Cloud. |
-| `docs/VERIFICATION.md` | The verification report of P4: live checks, simulations and scenarios not run, in separate tables. |
+| `docs/VERIFICATION.md` | The verification report: live checks, simulations and scenarios not run of P4 in separate tables, and a section for each later phase. |
 
 ## Modules of `gvidanto/`
 

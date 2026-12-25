@@ -622,10 +622,11 @@ likely to meet:
   shown. The Planner reads the files of your checkout as they are, for the
   survey and again for the plan: on another branch, or behind the target
   after an earlier merge, it plans from files that are not the target's.
-- Run the agreed checks on the target before you start. The module does
-  not run them on the base of a phase, and an Implementer cannot report
-  that a check which already fails there is outside the plan: the module
-  refuses a result that changes nothing. When that happens, close the run
+- Run the project's tests (the checks you expect the run to use) on the
+  target before you start. The module does not run the agreed checks on
+  the base of a phase, and an Implementer cannot report that a check which
+  already fails there is outside the plan: the module refuses a result
+  that changes nothing. When that happens, close the run
   and start again with a corrected task.
 - Not run for real yet: a real usage limit, a real scheduled wake-up, the
   plugin in a cloud session, and macOS
