@@ -20,7 +20,7 @@ listed separately in the [verification report](VERIFICATION.md).
 | P4 Cloud and local release | Merged (review round 5 passed; follow-ups: the icon, D-088, and the icon and packaging tests) | Part A: the owner's answer to a stop, continuation in a fresh checkout with a new session, the wake-up template and the continuation handler, the reproducible package, the offline acceptance command; the last review of P3 answered. Part B: the repository as a marketplace, the fallback into a project's `.claude/`, a clean installation and removal checked with an isolated configuration, the MIT licence, `start`, `pause` and `resume` for the owner only, the English README and user guide, the verification report |
 | P5 Live installation and records | Merged | Records brought in line with the merged history, the notes of the last P4 review closed, rules a private repository's plan does not offer (D-089), installation from GitHub and the fallback exercised live |
 | P5A Run report | Merged | The read-only run report (`/gvidanto:report`) and numbered journal entries (D-091); merged after P5 |
-| P6 Supervised pilot on GitHub | In progress | The installed plugin ran a synthetic two-phase project in a private sandbox repository and merged both phases itself; a refused right and a merge outside the run, live; the outcome line names merges outside the run |
+| P6 Supervised pilot on GitHub | In progress | The installed plugin ran a synthetic two-phase project in a private sandbox repository and merged both phases itself; a refused right, a merge outside the run and a head changed after the review, live; the outcome line names merges outside the run |
 | P7 Scheduled recovery in the cloud | Not started | |
 | P8 Hardening | Not started | |
 | P9 Release and directory submission | Not started | |
@@ -130,7 +130,7 @@ listed separately in the [verification report](VERIFICATION.md).
 | P6-AC1 | Done | `docs/VERIFICATION.md`, section 5: the sandbox, created for this pilot alone and disposable, checked as private with no workflow, deployment, environment, webhook or pull request before any write; a synthetic baseline; the plan's two phases with their expected outputs written down before the run |
 | P6-AC2 | Done | Section 5, run 1: only the owner started the run and answered; the installed plugin drove it; both phases merged by the module through REST with the reviewed `sha` (squash); phase 2 started from the merge commit of phase 1 |
 | P6-AC3 | Done | Section 5: a clean clone of the sandbox; the command gives the plan's exact output, error lines and exit codes |
-| P6-AC4 | Done (one case live, three as labelled regressions) | Section 5: the refused right live (the gate refused, nothing merged), followed by a merge outside the run that the module recorded and checked without sending anything; a head changed after the review, failing checks and a lost answer after a successful write were not exercised live in this pilot and are covered by the controlled regressions named there. The pilot's one defect (the outcome line did not name a merge outside the run) is fixed with a regression test (`tests/test_render.py`) |
+| P6-AC4 | Done (two cases live, two as labelled regressions) | Section 5: the refused right live (the gate refused, nothing merged), followed by a merge outside the run that the module recorded and checked without sending anything; a head changed after the review live (run 3: the gate refused with `head_moved` and `local_checks_stale`, the earlier review and checks no longer counted, nothing merged); failing checks and a lost answer after a successful write cannot be caused live without making an agent fail or breaking a request on purpose, and are covered by the controlled regressions named there. The pilot's one defect (the outcome line did not name a merge outside the run) is fixed with a regression test (`tests/test_render.py`) |
 | P6-AC5 | Done | Section 5: two merges by the module, `67ed10e` (head `7fab744`, base `d1c9e8c`) and `ffeb5cd` (head `671ace3`, base `67ed10e`); every write journalled once and confirmed once, none repeated; the run report agrees. The third merge, `a745e76`, is the owner's and is labelled assisted |
 
 ## Known gaps
@@ -203,8 +203,10 @@ listed separately in the [verification report](VERIFICATION.md).
   and similar keys. The push URL is checked against the run's repository
   (D-053); the rest relies on the Implementer keeping to its work tree, which
   is enforced by instruction only.
-- The skills pass `--session "${CLAUDE_SESSION_ID}"`. That Claude Code fills
-  it in was not seen in a live session; an empty value is refused, so two
+- The skills pass `--session "${CLAUDE_SESSION_ID}"`. In the P6 pilot the
+  installed plugin's skills passed each session's own identifier: the lease
+  of the runs went to one session, and after a restart to the new one
+  (`docs/VERIFICATION.md`, section 5). An empty value is refused, so two
   sessions are never merged silently.
 - The checks of a project, and the hooks that run on the module's commit and
   push, run without the session's credentials, but not in a sandbox: they can
