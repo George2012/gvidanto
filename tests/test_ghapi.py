@@ -335,13 +335,20 @@ class ReaderTest(unittest.TestCase):
             reader.request("GET", "repos/octo/demo/pulls", unknown=True)  # type: ignore[call-arg]
         self.assertEqual(len(runner.calls), 1)
 
-    def test_matching_refs_keeps_the_trailing_slash_of_a_prefix(self) -> None:
-        runner = FakeRunner().on(is_gh_api, gh_reply(200, []))
+    def test_matching_refs_never_asks_with_a_trailing_slash(self) -> None:
+        """P7, cloud session: a proxy in front of GitHub answers 400 to a path that ends in a slash."""
+        found = [{"ref": "refs/heads/gvidanto/_state/main"}, {"ref": "refs/heads/gvidanto/_stateful"},
+                 {"ref": "refs/heads/gvidanto/_state"}, "not an object"]
+        runner = FakeRunner().on(is_gh_api, gh_reply(200, found))
         reader = _reader(runner)
-        reader.list_matching_refs("heads/claude/gvidanto-state/")
-        self.assertEqual(gh_path(runner.calls[-1].argv), "repos/octo/demo/git/matching-refs/heads/claude/gvidanto-state/")
-        reader.list_matching_refs("heads/x")
-        self.assertEqual(gh_path(runner.calls[-1].argv), "repos/octo/demo/git/matching-refs/heads/x")
+        listing = reader.list_matching_refs("heads/gvidanto/_state/")
+        self.assertEqual(gh_path(runner.calls[-1].argv), "repos/octo/demo/git/matching-refs/heads/gvidanto/_state")
+        # GitHub matched the prefix without its slash; only names below the whole prefix are kept.
+        self.assertEqual(listing.items, [{"ref": "refs/heads/gvidanto/_state/main"}])
+        self.assertTrue(listing.complete)
+        listing = reader.list_matching_refs("heads/gvidanto/_state")
+        self.assertEqual(gh_path(runner.calls[-1].argv), "repos/octo/demo/git/matching-refs/heads/gvidanto/_state")
+        self.assertEqual(listing.items, found)
         with self.assertRaises(errors.UsageError):
             reader.list_matching_refs("heads/../../x/")
 
@@ -360,7 +367,7 @@ class ReaderTest(unittest.TestCase):
             "repos/octo/demo/branches/main": gh_reply(200, {"name": "main", "commit": {"sha": "a" * 40}}),
             "repos/octo/demo/branches/main/protection": gh_reply(200, {}),
             "repos/octo/demo/rules/branches/main": gh_reply(200, []),
-            "repos/octo/demo/git/matching-refs/heads/x/": gh_reply(200, []),
+            "repos/octo/demo/git/matching-refs/heads/x": gh_reply(200, []),
             "repos/octo/demo/pulls": gh_reply(200, []),
             "repos/octo/demo/pulls/3": gh_reply(200, {"number": 3, "state": "open", "head": {}, "base": {}}),
             "repos/octo/demo/commits/" + "a" * 40 + "/check-runs": gh_reply(200, {"total_count": 0, "check_runs": []}),

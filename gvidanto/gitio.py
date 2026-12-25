@@ -330,6 +330,24 @@ class Git:
                 index += 1  # a rename or copy is followed by its source path
         return found
 
+    def remote_default_branch(self, remote: str = "origin") -> str | None:
+        """The branch the remote's ``HEAD`` names, read with ``ls-remote --symref`` (no fetch).
+
+        ``None`` when the remote cannot be reached or names no branch. A clone
+        does not always record ``refs/remotes/origin/HEAD``; the remote itself
+        still says which branch is its default.
+        """
+        done = self.read_raw(["ls-remote", "--symref", remote, "HEAD"])
+        if not done.ok:
+            return None
+        prefix = "ref: refs/heads/"
+        for line in done.stdout.splitlines():
+            head, _, name = line.partition("\t")
+            if name.strip() == "HEAD" and head.startswith(prefix):
+                branch = head[len(prefix):].strip()
+                return branch if is_branch_name(branch) else None
+        return None
+
     def remote_branch_sha(self, branch: str, remote: str = "origin") -> str | None:
         """SHA of a branch on the remote, read with ``ls-remote`` (no fetch)."""
         if not is_branch_name(branch):

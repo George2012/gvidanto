@@ -98,6 +98,20 @@ class GitCommandShapeTest(unittest.TestCase):
         runner = FakeRunner().on(is_git, Reply(0, output, ""))
         self.assertEqual(Git("x", runner=runner).remote_branch_sha("main"), "2" * 40)
 
+    def test_remote_default_branch_reads_the_head_of_the_remote(self) -> None:
+        """P7, cloud session: a clone without origin/HEAD still learns the default branch from the remote."""
+        output = "ref: refs/heads/main\tHEAD\n" + "2" * 40 + "\tHEAD\n"
+        runner = FakeRunner().on(is_git, Reply(0, output, ""))
+        self.assertEqual(Git("x", runner=runner).remote_default_branch(), "main")
+        self.assertEqual(list(runner.calls[-1].argv[-4:]), ["ls-remote", "--symref", "origin", "HEAD"])
+        for text in ("", "2" * 40 + "\tHEAD\n", "ref: refs/tags/v1\tHEAD\n", "ref: refs/heads/main\trefs/heads/x\n",
+                     "ref: refs/heads/-x\tHEAD\n", "ref: refs/heads/a..b\tHEAD\n"):
+            with self.subTest(output=text):
+                runner = FakeRunner().on(is_git, Reply(0, text, ""))
+                self.assertIsNone(Git("x", runner=runner).remote_default_branch())
+        runner = FakeRunner().on(is_git, Reply(128, "", "fatal: could not read from remote repository\n"))
+        self.assertIsNone(Git("x", runner=runner).remote_default_branch())
+
     def test_remote_branch_sha_missing_branch(self) -> None:
         runner = FakeRunner().on(is_git, Reply(0, "", ""))
         self.assertIsNone(Git("x", runner=runner).remote_branch_sha("main"))
@@ -135,6 +149,8 @@ class RealRepositoryTest(unittest.TestCase):
         self.assertEqual(self.git.current_branch(), "main")
         self.assertEqual(self.git.remote_branch_sha("main"), head)
         self.assertIsNone(self.git.remote_branch_sha("missing"))
+        self.assertEqual(self.git.remote_default_branch(), "main")
+        self.assertIsNone(self.git.remote_default_branch("upstream"))
         self.assertTrue(Path(self.git.remote_url("origin")).samefile(self.remote))
         self.assertIsNone(self.git.remote_url("upstream"))
         self.assertEqual(self.git.dirty_paths(), [])

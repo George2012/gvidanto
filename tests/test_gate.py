@@ -271,6 +271,15 @@ class DecideTest(unittest.TestCase):
         self.assertEqual(self.codes(without, deploys), [gate.DEPLOY_UNAPPROVED])
         self.assertEqual(self.codes(without, deployed_before), [gate.DEPLOY_UNAPPROVED])
         self.assertEqual(self.codes(without, private_ci), [gate.PAID_CI_UNAPPROVED])
+        # P7 (D-092): what GitHub refused to show may exist, so it needs the same right, and the decision says so.
+        unread = observed(automation=Automation(unreadable=("environments", "deployments")))
+        self.assertEqual(self.codes(without, unread), [gate.DEPLOY_UNAPPROVED])
+        refusal = gate.decide(without, unread).refusals[0]
+        self.assertIn("environments and deployments could not be read", refusal.text)
+        allowed = gate.decide(expected(), unread)
+        self.assertTrue(allowed.allowed, allowed.codes())
+        self.assertIn("environments and deployments could not be read; the owner allowed", " ".join(allowed.notes))
+        self.assertNotIn("could not be read", " ".join(gate.decide(expected(), deploys).notes))
         # Workflows of a public repository cost nothing on standard runners; no right is asked for them.
         self.assertEqual(self.codes(without, public_ci), [])
         self.assertEqual(self.codes(without, observed()), [])
@@ -291,6 +300,9 @@ class DecideTest(unittest.TestCase):
         expired_deploy = expected(permits=all_granted(deploy=grants.EXPIRED))
         self.assertEqual(self.codes(expired_deploy), [])
         self.assertEqual(self.codes(expired_deploy, observed(automation=Automation(deployments=True))), [gate.RIGHT_EXPIRED])
+        unread = observed(automation=Automation(unreadable=("deployments",)))
+        self.assertEqual(self.codes(expired_deploy, unread), [gate.RIGHT_EXPIRED])
+        self.assertNotIn("the owner allowed", " ".join(gate.decide(expired_deploy, unread).notes))
 
     def test_every_reason_is_listed_and_not_only_the_first(self) -> None:
         want = expected(paused=True, review=None, permits=all_granted(merge=grants.REFUSED))

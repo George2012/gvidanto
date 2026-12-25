@@ -221,6 +221,14 @@ class Automation:
     environments: tuple[str, ...] = ()
     #: At least one deployment was recorded.
     deployments: bool = False
+    #: Which of ``environments`` and ``deployments`` GitHub refused to show (HTTP 403). What cannot
+    #: be read may exist: it is treated as a sign, never as an absence (D-092).
+    unreadable: tuple[str, ...] = ()
+
+    @property
+    def may_deploy(self) -> bool:
+        """Whether a push or a merge may start a deployment, as far as reading can tell."""
+        return bool(self.deployments or self.environments or self.unreadable)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

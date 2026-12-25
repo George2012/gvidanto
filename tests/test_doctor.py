@@ -29,7 +29,7 @@ from gvidanto.errors import UsageError
 from gvidanto.gitio import is_read_only
 
 SHA = "a" * 40
-STATE_REFS = "repos/octo/demo/git/matching-refs/heads/gvidanto/_state/"
+STATE_REFS = "repos/octo/demo/git/matching-refs/heads/gvidanto/_state"
 
 
 def repo_info(**changes: Any) -> dict[str, Any]:
@@ -399,16 +399,25 @@ class LimitsTest(unittest.TestCase):
         denied = gh_reply(403, {"message": "Resource not accessible"})
         scenario.routes["repos/octo/demo/deployments"] = denied
         scenario.routes["repos/octo/demo/environments"] = denied
-        item = cap(scenario.run(), "github.deploy")
+        report = scenario.run()
+        item = cap(report, "github.deploy")
         self.assertEqual(item.status, doctor.NOT_RUN)
         self.assertTrue(item.unverified)
+        # P7, cloud session (D-092): what cannot be read may exist, and the owner is told what follows.
+        self.assertIn("deploy.unknown", limit_ids(report))
+        (limit,) = [entry["text"] for entry in report.limits if entry["id"] == "deploy.unknown"]
+        self.assertIn("--store-deploy-unknown", limit)
+        self.assertEqual(report.blocking, [])
 
         partly = Scenario(self)
         partly.routes["repos/octo/demo/deployments"] = denied
-        item = cap(partly.run(), "github.deploy")
+        report = partly.run()
+        item = cap(report, "github.deploy")
         self.assertEqual(item.status, doctor.PASS)
         self.assertTrue(item.unverified)
         self.assertEqual(len(item.data["unknown"]), 1)
+        self.assertIn("deploy.unknown", limit_ids(report))
+        self.assertNotIn("deploy.unknown", limit_ids(Scenario(self).run()))
 
     def test_deployment_signals_must_be_agreed(self) -> None:
         scenario = Scenario(self)
@@ -420,6 +429,7 @@ class LimitsTest(unittest.TestCase):
         report = scenario.run()
         self.assertEqual(len(cap(report, "github.deploy").data["signals"]), 3)
         self.assertIn("deploy.possible", limit_ids(report))
+        self.assertNotIn("deploy.unknown", limit_ids(report))
 
     def test_auto_merge_on_an_open_pull_request_is_reported(self) -> None:
         scenario = Scenario(self)

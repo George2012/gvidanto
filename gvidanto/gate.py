@@ -361,6 +361,13 @@ def decide(expected: Expected, observed: Observed) -> Decision:
     if automation is not None:
         if automation.deployments or automation.environments:
             _right(refusals, expected.permits, "deploy", DEPLOY_UNAPPROVED, "a merge may start a deployment")
+        elif automation.unreadable:
+            what = " and ".join(automation.unreadable)
+            before = len(refusals)
+            _right(refusals, expected.permits, "deploy", DEPLOY_UNAPPROVED,
+                   f"a merge may start a deployment ({what} could not be read, so they may exist)")
+            if len(refusals) == before:
+                notes.append(f"{what} could not be read; the owner allowed merges that may start a deployment")
         if automation.workflows and repo is not None and repo.private:
             _right(refusals, expected.permits, "paid", PAID_CI_UNAPPROVED, "a merge starts workflows of a private repository")
 

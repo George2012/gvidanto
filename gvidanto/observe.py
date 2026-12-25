@@ -85,6 +85,7 @@ def render(found: dict[str, Any]) -> str:
         lines.append(
             f"Automation: workflows {quoted_names(automation['workflows']) or 'none'}; "
             f"environments {quoted_names(automation['environments']) or 'none'}"
+            + (f"; not readable: {', '.join(automation['unreadable'])}" if automation.get("unreadable") else "")
         )
     if found["reviews"] is not None:
         lines.append(f"Reviews on GitHub: {len(found['reviews'])}")

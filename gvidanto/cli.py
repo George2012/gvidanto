@@ -38,7 +38,8 @@ ACCEPTANCE_SCENARIOS = ("unit", "demo", "handover", "package")
 #: Options of ``start`` that describe the request. They belong to ``--text``;
 #: a request file carries them itself.
 _REQUEST_OPTIONS = (
-    "plan", "target", "project", "language", "plan_only", "simulate", "store", "store_public", "merge_method",
+    "plan", "target", "project", "language", "plan_only", "simulate", "store", "store_public", "store_deploy_unknown",
+    "merge_method",
 )
 
 
@@ -119,6 +120,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--store-public",
         action="store_true",
         help="accept a service branch in a public repository (the memory of the run becomes public)",
+    )
+    cmd.add_argument(
+        "--store-deploy-unknown",
+        action="store_true",
+        help="accept a service branch where environments and deployments cannot be read (a push to it may start "
+        "a deployment this session cannot see)",
     )
     cmd.add_argument(
         "--merge-method",
@@ -440,6 +447,7 @@ def _request(args: argparse.Namespace, project: Path) -> Any:
         "simulate": args.simulate,
         "store": args.store or "local",
         "store_public": args.store_public,
+        "store_deploy_unknown": args.store_deploy_unknown,
         "merge_method": args.merge_method,
     }
 

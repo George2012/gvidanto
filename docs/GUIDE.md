@@ -82,10 +82,12 @@ python gvidanto/scripts/gvidanto.py package --out dist
 A copy installed on your computer is not available in a cloud session
 (R-COMPAT-2). Add the plugin to your claude.ai account:
 
-1. Open [claude.ai/customize/plugins](https://claude.ai/customize/plugins),
-   add the marketplace `George2012/gvidanto` and turn on the plugin
-   `gvidanto`. On Team and Enterprise plans an owner of the organisation
-   decides whether you may add a marketplace.
+1. Open [claude.ai/customize/plugins](https://claude.ai/customize/plugins)
+   and add the marketplace `George2012/gvidanto`. Then install the plugin
+   `gvidanto` from the list of that marketplace: adding the marketplace alone
+   installs nothing, and the plugin must appear among your own plugins. On
+   Team and Enterprise plans an owner of the organisation decides whether you
+   may add a marketplace.
 2. Start a **new** cloud session on your repository; a running session does
    not pick the plugin up.
 3. Check that it loaded: run `/gvidanto:doctor`. Its report lists the skills
@@ -95,8 +97,31 @@ A copy installed on your computer is not available in a cloud session
    `UNSUPPORTED`, `github.repo` `PASS`, every agent available, and "Nothing
    was changed" at the end.
 
-This route was not run while this version was built: it is `NOT_RUN` in
-[VERIFICATION.md](VERIFICATION.md), with these steps as the scenario.
+This route ran in P7 (2026-12-25): with the marketplace added but the plugin
+not installed, a cloud session answered "Unknown skill"; after the
+installation the plugin loaded in an interactive and in a scheduled cloud
+session ([VERIFICATION.md](VERIFICATION.md), section 6).
+
+**What a cloud session cannot read.** GitHub is reached through a proxy
+there. It lets the module read the repository, its branches, pull requests,
+reviews, comments, checks and workflows, but not the environments, and the
+session's GitHub access may not list deployments. The module cannot tell
+then whether a push or a merge deploys something, so it treats the two as
+possibly present (D-092):
+
+- it asks for the right `deploy` together with the other rights, and pushes
+  and merges only with it;
+- `--store-branch` is refused unless you also give `--store-deploy-unknown`,
+  which says that you accept a push to the service branch without that
+  knowledge. Signs that were read (an active workflow, an environment, a
+  recorded deployment) are never set aside by it.
+
+Check the repository's settings yourself before you accept: the module
+cannot.
+
+**The target branch.** A cloud session works on a branch of its own. Without
+`--target` the module takes the repository's default branch, as the remote
+names it, never the session's branch.
 
 ### Fallback installation
 
@@ -334,7 +359,8 @@ shell, and GitHub is read and written only through REST with `gh api`.
 - **Signs of cost or publication are asked about.** Before the first push the
   module reads the repository's visibility, workflows and deployments: a push
   that may start paid workflows needs the right `paid`, one that may deploy
-  needs `deploy` (D-050, D-054).
+  needs `deploy` (D-050, D-054). Environments and deployments that GitHub
+  refuses to show count as possibly present and need `deploy` too (D-092).
 - **GitHub's own rules stay in force.** Required checks, approvals and branch
   rules are obeyed, never bypassed.
 - **No global setting is changed.** Permission prompts of Claude Code stay as
@@ -471,12 +497,13 @@ you agreed: keep that note yourself (a known gap, see STATUS.md).
 
 **Where a wake-up can find the run.** A scheduled task of Claude Code on the
 web starts in a fresh cloud checkout of the repository. It finds only a run
-kept on a service branch (`/gvidanto:start --store-branch`); a run in the
-local store lives in the `.gvidanto/` folder of your own checkout, which the
-cloud never sees, so such a wake-up only reports that there is no run.
-Continue a local-store run locally: `/gvidanto:resume` in a session on the
-machine that holds it, or a local scheduled task of Claude Code that opens a
-session in that same checkout, where your Claude Code offers one.
+kept on a service branch (`/gvidanto:start --store-branch`, in a cloud
+session with `--store-deploy-unknown`, see "Claude Code on the web"); a run
+in the local store lives in the `.gvidanto/` folder of your own checkout,
+which the cloud never sees, so such a wake-up only reports that there is no
+run. Continue a local-store run locally: `/gvidanto:resume` in a session on
+the machine that holds it, or a local scheduled task of Claude Code that
+opens a session in that same checkout, where your Claude Code offers one.
 
 **Waiting on your own machine.** A local wake-up runs only while the machine
 is awake and Claude Code can start: a sleeping or shut-down machine wakes
@@ -589,7 +616,7 @@ the plugin takes the same commands by hand; every command of a run takes
 | `scripts/gvidanto.py actions` | Print the closed list of actions and who performs each |
 | `scripts/gvidanto.py version` | Print the version |
 | `scripts/gvidanto.py observe` | A read-only look at one pull request as the merge gate sees it (`--pr N`) |
-| `scripts/gvidanto.py start` | Start a run (`--text` or `--request-json`, `--plan`, `--target`, `--plan-only`, `--simulate`, `--store`, `--store-public`, `--merge-method`) |
+| `scripts/gvidanto.py start` | Start a run (`--text` or `--request-json`, `--plan`, `--target`, `--plan-only`, `--simulate`, `--store`, `--store-public`, `--store-deploy-unknown`, `--merge-method`) |
 | `scripts/gvidanto.py step` | Perform the module's own actions and print the next one |
 | `scripts/gvidanto.py submit` | Hand in the result of the pending action (`--action`, `--revision`, `--result-file` or `--empty`) |
 | `scripts/gvidanto.py status` | Where the run stands; changes nothing |

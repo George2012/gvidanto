@@ -126,7 +126,7 @@ NO_RUN_REASON = "there is no Gvidanto run in this project"
 
 _REQUEST_KEYS = {
     "text", "plan_file", "target", "project", "language", "plan_only", "simulate", "grants", "store", "store_public",
-    "merge_method", "loop",
+    "store_deploy_unknown", "merge_method", "loop",
 }
 #: The order in which a merge method is chosen when the plan and the request name none
 #: the repository allows (D-056).
@@ -685,7 +685,7 @@ def validate_request(request: Any) -> dict[str, Any]:
         value = request.get(key)
         if value is not None and not _is_text(value):
             problems.append(f"request.{key}: expected a text or null")
-    for key in ("plan_only", "simulate", "store_public"):
+    for key in ("plan_only", "simulate", "store_public", "store_deploy_unknown"):
         if not isinstance(request.get(key, False), bool):
             problems.append(f"request.{key}: expected true or false")
     if request.get("store", "local") not in STORE_KINDS:
@@ -734,6 +734,7 @@ def validate_request(request: Any) -> dict[str, Any]:
         "grants": [dict(item) for item in grants],
         "store": request.get("store", "local"),
         "store_public": request.get("store_public", False),
+        "store_deploy_unknown": request.get("store_deploy_unknown", False),
         "merge_method": request.get("merge_method"),
         "loop": state_loop_limits(request.get("loop")),
     }
@@ -1316,7 +1317,8 @@ class Engine:
         target = self._target(git, wanted["target"])
         host, slug, backend, push = self._backend(git, wanted["simulate"], local_remote_push)
         if wanted["store"] == "branch":
-            self._use_branch_store(target, backend, push, host, slug, public=wanted["store_public"])
+            self._use_branch_store(target, backend, push, host, slug, public=wanted["store_public"],
+                                   deploy_unknown=wanted["store_deploy_unknown"])
             active = self.store.active_project()
             if active is not None:
                 # Another checkout started a run on this service branch: it is continued, not doubled.
@@ -2169,6 +2171,11 @@ class Engine:
             name = done.stdout.strip()
             if done.ok and name.startswith("origin/"):
                 target = name[len("origin/"):]
+        if target is None and git.remote_url("origin") is not None:
+            # A clone does not always record ``origin/HEAD`` (a cloud session's does not): the remote
+            # is asked which branch is its default. The branch that happens to be checked out is the
+            # session's own work, not the target.
+            target = git.remote_default_branch("origin")
         if target is None:
             target = git.current_branch()
         if target is None or not is_branch_name(target):
@@ -2180,7 +2187,8 @@ class Engine:
         raise ProjectError(f"the target branch {target!r} has no commit in this repository")
 
     def _use_branch_store(
-        self, target: str, backend: str, push: bool, host: str | None, slug: str | None, *, public: bool = False
+        self, target: str, backend: str, push: bool, host: str | None, slug: str | None, *, public: bool = False,
+        deploy_unknown: bool = False,
     ) -> None:
         """Keep the run on the service branch of ``target``, after checking that the repository allows it.
 
@@ -2190,7 +2198,10 @@ class Engine:
         memory of a run holds the request, the plan and the reviews, so a
         public repository is refused unless the request says
         ``store_public: true``; a visibility that cannot be read is refused
-        too (R-STORE-2, D-047).
+        too (R-STORE-2, D-047). Environments and deployments that GitHub
+        refuses to show may exist: the branch is refused then as well, unless
+        the request says ``store_deploy_unknown: true``. Signs that were read
+        are never set aside by that option (D-092).
         """
         if isinstance(self.store, BranchStore):
             return
@@ -2231,6 +2242,12 @@ class Engine:
             problems.append("workflows: a push could start remote automation, which may cost money")
         if automation is not None and (automation.deployments or automation.environments):
             problems.append("deployments: a pushed branch could start a deployment")
+        elif automation is not None and automation.unreadable and not deploy_unknown:
+            problems.append(
+                f"deployments: {' and '.join(automation.unreadable)} could not be read here, so a pushed branch "
+                "could start a deployment nobody in this session can see; start with store_deploy_unknown: true "
+                "to accept that"
+            )
         if problems:
             raise ProjectError(
                 "the repository does not allow a service branch safely: " + "; ".join(problems) + alternative,
@@ -2300,7 +2317,7 @@ class Engine:
         wanted: set[str] = set()
         if automation.workflows and facts.private is not False:
             wanted.add("paid")
-        if automation.deployments or automation.environments:
+        if automation.may_deploy:
             wanted.add("deploy")
         return wanted
 
@@ -2645,13 +2662,15 @@ class Engine:
             if not answer.ok:
                 detail = f"{answer.text}; active workflows: {_names(automation.workflows)}"
                 return _block(state, "paid_push", now=now, detail=detail, recheck=True)
-        if automation.deployments or automation.environments:
+        if automation.may_deploy:
             answer = rights.permit(state, "deploy", repo=slug, branch=target, now=now)
             if not answer.ok:
-                signs = f"environments: {_names(automation.environments)}" if automation.environments else ""
+                signs = [f"environments: {_names(automation.environments)}"] if automation.environments else []
                 if automation.deployments:
-                    signs = "; ".join(item for item in (signs, "deployments were recorded") if item)
-                return _block(state, "deploy_push", now=now, detail=f"{answer.text}; {signs}", recheck=True)
+                    signs.append("deployments were recorded")
+                if automation.unreadable:
+                    signs.append(f"{' and '.join(automation.unreadable)} could not be read, so they may exist")
+                return _block(state, "deploy_push", now=now, detail=f"{answer.text}; {'; '.join(signs)}", recheck=True)
         return None
 
     def _push_target_problem(self, state: dict[str, Any]) -> str | None:

@@ -621,7 +621,7 @@ class RunCommandTest(unittest.TestCase):
     def test_a_request_file_carries_its_own_options(self) -> None:
         name = self.write("request.json", {"text": REQUEST, "simulate": True})
         for option in (["--simulate"], ["--plan-only"], ["--target", "main"], ["--language", "en"], ["--plan", "p.md"],
-                       ["--store-public"], ["--merge-method", "rebase"]):
+                       ["--store-public"], ["--store-deploy-unknown"], ["--merge-method", "rebase"]):
             with self.subTest(option=option[0]):
                 code, out, err = self.run_cli(
                     "start", "--repo", str(self.project), "--request-json", name, *option, "--json"

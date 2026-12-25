@@ -1020,6 +1020,14 @@ class Doctor:
         except GitHubError as exc:
             unknown.append("environments: " + _github_problem(exc))
         note = "webhooks and external apps are not visible by reading"
+        if unknown and not signals:
+            # What cannot be read may exist (D-092): the owner is told before the first phase.
+            report.limit(
+                "deploy.unknown",
+                "Environments or deployments could not be read here, so a push or a merge may publish something "
+                "this session cannot see. The right to deploy is asked with the other rights before the first "
+                "phase, and a run kept on a service branch has to be started with --store-deploy-unknown.",
+            )
         if signals:
             report.add(
                 Capability(

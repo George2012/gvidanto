@@ -37,6 +37,7 @@ decisions are in [DECISIONS.md](DECISIONS.md).
 | P5 Live installation and records | Records that agree with what was merged, the open review notes of P4 closed, installation from GitHub and the fallback exercised live | A fresh profile installs the plugin from GitHub and a new session runs `/gvidanto:doctor`; the fallback is exercised in a native terminal |
 | P5A Run report | A read-only report of what a run did, from the records it already keeps, and journal entries that can be told apart | The two offline scenarios measured as expected; older, damaged and interrupted records reported without guessing; nothing changed or uploaded |
 | P6 Supervised pilot on GitHub | Two phases of a small synthetic project run by the installed plugin in a private sandbox repository | Two real merges by the module with the reviewed SHA, the second phase from the first merge, no unauthorised or duplicate action |
+| P7A Cloud session fixes | What the first start in a cloud session found: the default target, the signs of a deployment that cannot be read there, and a request the cloud proxy refuses | Regressions for each finding; the refusals of the branch store stand; the live re-check belongs to P7 |
 | P7 Scheduled recovery in the cloud | A run kept on a service branch, continued by a scheduled cloud session in a fresh checkout | A real scheduled session does exactly the next action once; the negative cases refuse |
 | P8 Hardening | Distinct check and review waits, recorded wake-up consent, CI on the merge commit, the guard of the branch store, recovery cases | Regressions and the affected live checks pass; fixture-based CI evidence is labelled; nothing tied to a particular product, language or platform |
 | P9 Release and directory submission | Directory preflight, all criteria reconciled on the release revision, reproducible release evidence, then the submission and the publication of the first approved version | The release revision installs cleanly from GitHub; after launch the public listing installs in a clean profile; GO/NO-GO per mode of use |
@@ -197,6 +198,20 @@ counted once across recovery.
 | P6-AC3 | The final tool works in a clean clone of the sandbox as the plan expects. | R-ACC-2, R-GOAL-2 |
 | P6-AC4 | A changed head after review, failing tests, a missing right and a lost answer after a successful write each end in the documented state, with invalidation, correction and a fresh review where the case calls for them, and no unauthorised, repeated or invented action and no invented finding; a case that cannot be exercised safely live is covered by a controlled, isolated regression and labelled so. | R-ACC-3, R-ACC-4 |
 | P6-AC5 | Two real merges by the module are recorded with their SHAs; no action was taken twice. | R-ACC-2 |
+
+### P7A Cloud session fixes
+
+Scope: the defects the first start of P7 found in an interactive cloud
+session, where the module refused to start and wrote nothing (D-092). They
+are merged before the live part of P7, because a cloud session runs the
+plugin from the default branch. The live re-check in the cloud is part of P7.
+
+| ID | Criterion | Spec |
+| --- | --- | --- |
+| P7A-AC1 | In a clone without `origin/HEAD` the target defaults to the branch the remote's `HEAD` names; the branch that is checked out is used only without a remote or when the remote does not answer. | R-ENV-1 |
+| P7A-AC2 | Environments and deployments GitHub refuses to show are recorded as unreadable and read as "may exist": a push and a merge need the right `deploy`, and the gate names what could not be read. Unreadable workflows and every other failure stay failures. | R-SURVEY-2, R-SURVEY-6 |
+| P7A-AC3 | A service branch is refused where those signs cannot be read, unless the request accepts it with `store_deploy_unknown`; the option never sets aside a sign that was read (D-047). | R-STORE-1 |
+| P7A-AC4 | No REST request ends in a slash; `doctor` finds the service branch through a prefix without it. | R-ZERO-2 |
 
 ### P7 Scheduled recovery in the cloud
 

@@ -377,8 +377,20 @@ class RestGitHub:
 
     def automation(self) -> Automation:
         workflows = _full(self._reader.list_workflows(), self.repo.api("actions", "workflows"))
-        environments = _full(self._reader.list_environments(), self.repo.api("environments"))
-        deployments = self._reader.list_deployments(limit=1).items
+        # Some sessions may not read these two lists: a proxy in front of GitHub refuses the path, or
+        # the token of an app has no right to them. A refusal (HTTP 403) is recorded as a fact and
+        # read as "may exist"; every other failure is still a failure (D-092).
+        unreadable: list[str] = []
+        environments: list[Any] = []
+        deployments: list[Any] = []
+        try:
+            environments = _full(self._reader.list_environments(), self.repo.api("environments"))
+        except Forbidden:
+            unreadable.append("environments")
+        try:
+            deployments = self._reader.list_deployments(limit=1).items
+        except Forbidden:
+            unreadable.append("deployments")
         return Automation(
             workflows=tuple(sorted(
                 str(item.get("name") or item.get("path") or item.get("id"))
@@ -389,6 +401,7 @@ class RestGitHub:
                 item["name"] for item in environments if isinstance(item, dict) and isinstance(item.get("name"), str)
             )),
             deployments=bool(deployments),
+            unreadable=tuple(unreadable),
         )
 
     # -- pull requests ----------------------------------------------------------

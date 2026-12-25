@@ -95,11 +95,14 @@ python gvidanto/scripts/gvidanto.py package --out dist
 A copy installed on your computer does not appear in a cloud session. Add the
 plugin to your claude.ai account instead: on
 [claude.ai/customize/plugins](https://claude.ai/customize/plugins) add the
-marketplace `George2012/gvidanto` and turn on `gvidanto`, then start a **new**
-cloud session on your repository and run `/gvidanto:doctor`. The
+marketplace `George2012/gvidanto`, then install `gvidanto` from that
+marketplace's list (adding the marketplace alone installs nothing), start a
+**new** cloud session on your repository and run `/gvidanto:doctor`. The
 [guide](https://github.com/George2012/gvidanto/blob/main/docs/GUIDE.md#claude-code-on-the-web)
-says how to check that the skills and agents were loaded. This route has not
-been run yet (`NOT_RUN` in the verification report).
+says how to check that the skills and agents were loaded and what a cloud
+session cannot read. The plugin loaded this way in an interactive and in a
+scheduled cloud session; a run in the cloud has not been completed yet (see
+the verification report).
 
 ### Fallback: inside the project
 
@@ -205,8 +208,9 @@ invokes them on its own. The other four may also be asked for in words, such
 as "run the Gvidanto doctor".
 
 Options of `/gvidanto:start`: `--plan FILE`, `--target BRANCH`, `--plan-only`,
-`--simulate` (no push; stops at the merge gate), `--store-branch` and
-`--store-public` (keep the run on a service branch), `--merge-method
+`--simulate` (no push; stops at the merge gate), `--store-branch`,
+`--store-public` and `--store-deploy-unknown` (keep the run on a service
+branch), `--merge-method
 merge|squash|rebase`, and the loop counters `--same-error N`, `--fix-rounds N`
 and `--after-analysis N`.
 

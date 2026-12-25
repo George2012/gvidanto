@@ -21,7 +21,8 @@ listed separately in the [verification report](VERIFICATION.md).
 | P5 Live installation and records | Merged | Records brought in line with the merged history, the notes of the last P4 review closed, rules a private repository's plan does not offer (D-089), installation from GitHub and the fallback exercised live |
 | P5A Run report | Merged | The read-only run report (`/gvidanto:report`) and numbered journal entries (D-091); merged after P5 |
 | P6 Supervised pilot on GitHub | Merged | The installed plugin ran a synthetic two-phase project in a private sandbox repository and merged both phases itself; a refused right, a merge outside the run, a head changed after the review and a failing check, live; the outcome line names merges outside the run; two gaps found and listed |
-| P7 Scheduled recovery in the cloud | Not started | |
+| P7A Cloud session fixes | In review | What the first start in a cloud session found (D-092): the default target of a clone without `origin/HEAD`, environments and deployments that cannot be read there, a request the cloud proxy refuses |
+| P7 Scheduled recovery in the cloud | Started; waits for P7A | The plugin loads in interactive and scheduled cloud sessions; the first start there was refused and wrote nothing (`docs/VERIFICATION.md`, section 6) |
 | P8 Hardening | Not started | |
 | P9 Release and directory submission | Not started | |
 
@@ -133,12 +134,26 @@ listed separately in the [verification report](VERIFICATION.md).
 | P6-AC4 | Done (three cases live; a fix round and a lost answer as labelled regressions) | Section 5: the refused right live (the gate refused, nothing merged), followed by a merge outside the run that the module recorded and checked without sending anything; a head changed after the review live (run 3: the gate refused with `head_moved` and `local_checks_stale`, the earlier review and checks no longer counted, nothing merged); a failing check live (run 4: the first commit of a phase failed the agreed check on a branch with a failing test of a real defect, the phase went back to the Implementer, nothing was pushed and no pull request was opened; the correction came through a new run with a changed task, run 5, which passed its check and a fresh review and stopped at the gate, not through a fix inside run 4). A fix round that produces a new head and a lost answer after a successful write were not attempted live; both are covered by the controlled regressions named there. The pilot's one defect (the outcome line did not name a merge outside the run) is fixed with a regression test (`tests/test_render.py`), and a test of `doctor` that read the configuration of whoever runs the suite is isolated (`tests/test_doctor.py`); its two gaps (the Planner reads the checkout as it is, not the target; an Implementer cannot say that a failure is outside the plan) are under Known gaps |
 | P6-AC5 | Done | Section 5: two merges by the module, `67ed10e` (head `7fab744`, base `d1c9e8c`) and `ffeb5cd` (head `671ace3`, base `67ed10e`); every write journalled once and confirmed once, none repeated; the run report agrees. The third merge, `a745e76`, is the owner's and is labelled assisted |
 
+## P7A criteria
+
+| ID | State | Evidence |
+| --- | --- | --- |
+| P7A-AC1 | Done (regressions; live re-check in P7) | `gvidanto/gitio.py` (`remote_default_branch`), `gvidanto/engine.py` (`_target`); `tests/test_gitio.py` (`test_remote_default_branch_reads_the_head_of_the_remote`, and against a real repository), `tests/test_engine.py` (`test_the_target_branch`: no `origin/HEAD`, a recorded one, a named target, no remote) |
+| P7A-AC2 | Done (regressions; live re-check in P7) | `gvidanto/github.py` (`Automation.unreadable`, `may_deploy`), `gvidanto/ghrest.py` (`automation`), `gvidanto/gate.py`, `gvidanto/engine.py`; `tests/test_ghrest.py` (`test_environments_and_deployments_that_may_not_be_read_are_a_fact`, `test_only_a_refusal_makes_a_sign_unreadable`), `tests/test_gate.py` (`test_a_deployment_and_paid_ci_need_their_own_right`), `tests/test_engine.py` (`test_nothing_is_published_where_the_signs_of_a_deployment_cannot_be_read`) |
+| P7A-AC3 | Done (regressions; live re-check in P7) | `gvidanto/engine.py` (`_use_branch_store`), `gvidanto/cli.py`, `skills/start/SKILL.md`; `tests/test_engine.py` (`BranchStoreTest`: `test_signs_that_cannot_be_read_need_the_owner_to_accept_the_unknown`, `test_accepting_the_unknown_never_sets_aside_a_sign_that_was_read`, `test_store_deploy_unknown_is_a_yes_or_no`), `tests/test_definitions.py`, `tests/test_cli.py` |
+| P7A-AC4 | Done (regressions; live re-check in P7) | `gvidanto/ghapi.py` (`list_matching_refs`); `tests/test_ghapi.py` (`test_matching_refs_never_asks_with_a_trailing_slash`), `tests/test_doctor.py` |
+
 ## Known gaps
 
 - macOS was not available. Linux and Python 3.11 ran in one cloud session
-  of P5 (the suite, the demo and `doctor --offline`); the plugin was not
-  installed in a cloud session, so the cloud rows of `docs/CAPABILITIES.md`
-  for GitHub and the plugin stay `NOT_RUN`.
+  of P5 (the suite, the demo and `doctor --offline`). In P7 the plugin was
+  installed through claude.ai and loaded in cloud sessions; no run has been
+  completed there yet, so the cloud rows of `docs/CAPABILITIES.md` for a
+  run's writes stay `NOT_RUN`.
+- In a cloud session the environments and deployments of a repository cannot
+  be read (D-092). The module asks for the right `deploy` and, for a service
+  branch, for `--store-deploy-unknown`; it cannot tell the owner whether a
+  deployment exists. The owner checks the repository's settings.
 - A run against GitHub pushes its phase branch with Git from the user's
   checkout (D-044) and opens its pull request through the REST
   implementation. The end-to-end path of a whole run was
@@ -310,8 +325,9 @@ listed separately in the [verification report](VERIFICATION.md).
   No tag and no GitHub release is made. A listing in the official Claude
   plugin directory is authorised by the owner (D-090) and comes in P9.
 - The installation from the GitHub repository was checked in P5 on
-  Windows, in a fresh configuration directory with a new session; the cloud
-  route was not run. The steps are in `docs/VERIFICATION.md`.
+  Windows, in a fresh configuration directory with a new session. The cloud
+  route ran in P7: the plugin was installed through claude.ai in the owner's
+  account, not in a fresh one (`docs/VERIFICATION.md`, section 6).
 - After `claude plugin uninstall`, Claude Code keeps the cached copy of the
   plugin, marked as orphaned for its own clean-up, and records the plugin in
   `declinedPlugins` of `.claude.json`. Neither is written by Gvidanto.
@@ -375,6 +391,6 @@ listed separately in the [verification report](VERIFICATION.md).
 
 ## Next step
 
-Review and merge P6. P7 runs the plugin with its memory on a service branch
-and continues it from a scheduled cloud session; see `docs/PLAN.md` for P7 to
-P9.
+Review and merge P7A. Then P7 goes on in the cloud with the merged version:
+the owner starts the run with `--store-branch --store-deploy-unknown`, and a
+scheduled session continues it; see `docs/PLAN.md` for P7 to P9.

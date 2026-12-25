@@ -640,6 +640,48 @@ class FactsTest(unittest.TestCase):
         server.add("GET", "deployments", gh_reply(200, []))
         found = server.github.automation()
         self.assertEqual((found.workflows, found.environments, found.deployments), ((), (), False))
+        self.assertEqual((found.unreadable, found.may_deploy), ((), False))
+
+    def test_environments_and_deployments_that_may_not_be_read_are_a_fact(self) -> None:
+        """P7, cloud session (D-092): a refused read is recorded and means "may exist"."""
+        proxy = gh_reply(403, {"message": "Access to this GitHub API path is not permitted through this proxy."})
+        app = gh_reply(403, {"message": "Resource not accessible by integration"})
+        empty = {"environments": gh_reply(200, {"total_count": 0, "environments": []}), "deployments": gh_reply(200, [])}
+        for refused, want in (
+            ({"environments": proxy, "deployments": app}, ("environments", "deployments")),
+            ({"environments": proxy}, ("environments",)),
+            ({"deployments": app}, ("deployments",)),
+        ):
+            with self.subTest(refused=sorted(refused)):
+                server = Server()
+                server.add("GET", "actions/workflows", gh_reply(200, {"total_count": 0, "workflows": []}))
+                for name in ("environments", "deployments"):
+                    server.add("GET", name, refused.get(name, empty[name]))
+                found = server.github.automation()
+                self.assertEqual((found.workflows, found.environments, found.deployments), ((), (), False))
+                self.assertEqual(found.unreadable, want)
+                self.assertTrue(found.may_deploy)
+                self.assertEqual(found.to_dict()["unreadable"], want)
+
+    def test_only_a_refusal_makes_a_sign_unreadable(self) -> None:
+        """Workflows that cannot be read, and every failure other than a refusal, stay failures."""
+        workflows = gh_reply(200, {"total_count": 0, "workflows": []})
+        refused = gh_reply(403, {"message": "Resource not accessible by integration"})
+        cases = (
+            ({"actions/workflows": refused}, errors.Forbidden),
+            ({"actions/workflows": workflows, "environments": gh_reply(502, {"message": "Bad gateway"})},
+             errors.ServerError),
+            ({"actions/workflows": workflows, "environments": gh_reply(404, {"message": "Not Found"})}, errors.NotFound),
+            ({"actions/workflows": workflows, "environments": gh_reply(200, {"total_count": 0, "environments": []}),
+              "deployments": gh_reply(404, {"message": "Not Found"})}, errors.NotFound),
+        )
+        for routes, error in cases:
+            with self.subTest(routes=sorted(routes), error=error.__name__):
+                server = Server()
+                for path, reply in routes.items():
+                    server.add("GET", path, reply)
+                with self.assertRaises(error):
+                    server.github.automation()
 
 
 if __name__ == "__main__":

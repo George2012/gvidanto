@@ -461,7 +461,7 @@ class SimGitHub:
     def automation(self) -> Automation:
         self._enter("automation", {})
         stored = dict(self._facts()["automation"])
-        for key in ("workflows", "environments"):
+        for key in ("workflows", "environments", "unreadable"):
             if isinstance(stored.get(key), list):
                 stored[key] = tuple(stored[key])
         return self._made(Automation, stored, "automation")
@@ -659,10 +659,12 @@ class SimGitHub:
         self._change("rules", branch, stored)
 
     def set_automation(self, *, workflows: list[str] | None = None, environments: list[str] | None = None,
-                       deployments: bool = False) -> None:
-        stored = {"workflows": list(workflows or []), "environments": list(environments or []), "deployments": deployments}
+                       deployments: bool = False, unreadable: list[str] | None = None) -> None:
+        stored = {"workflows": list(workflows or []), "environments": list(environments or []), "deployments": deployments,
+                  "unreadable": list(unreadable or [])}
         self._made(Automation, {**stored, "workflows": tuple(stored["workflows"]),
-                                "environments": tuple(stored["environments"])}, "automation")
+                                "environments": tuple(stored["environments"]),
+                                "unreadable": tuple(stored["unreadable"])}, "automation")
         self._change("automation", None, stored)
 
     def add_review(self, number: int, state: str, *, user: str | None = None, commit_id: str | None = None) -> Review:

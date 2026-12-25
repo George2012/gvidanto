@@ -2,7 +2,7 @@
 name: start
 description: Start a Gvidanto project in this repository, or show the next step of the one that is already running. Use when the user runs /gvidanto:start, or asks Gvidanto to build, add or change something through phases, pull requests and independent review, or hands over a plan to carry out.
 disable-model-invocation: true
-argument-hint: "<what to build> | --plan FILE [--target BRANCH] [--plan-only] [--simulate] [--store-branch] [--store-public] [--merge-method merge|squash|rebase] [--same-error N] [--fix-rounds N] [--after-analysis N]"
+argument-hint: "<what to build> | --plan FILE [--target BRANCH] [--plan-only] [--simulate] [--store-branch] [--store-public] [--store-deploy-unknown] [--merge-method merge|squash|rebase] [--same-error N] [--fix-rounds N] [--after-analysis N]"
 allowed-tools:
   - Bash(python3 "${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py" *)
   - Bash(python "${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py" *)
@@ -34,6 +34,7 @@ these fields:
   "simulate": false,
   "store": "local",
   "store_public": false,
+  "store_deploy_unknown": false,
   "merge_method": null,
   "loop": null,
   "language": "en"
@@ -42,9 +43,9 @@ these fields:
 
 - `text`: what the user asks for, in their own words, unchanged and
   untranslated. The options `--plan FILE`, `--target BRANCH`, `--plan-only`,
-  `--simulate`, `--store-branch`, `--store-public`, `--merge-method`,
-  `--same-error`, `--fix-rounds` and `--after-analysis` are not part of the
-  request: leave them out of `text` and set the fields below instead. With
+  `--simulate`, `--store-branch`, `--store-public`, `--store-deploy-unknown`,
+  `--merge-method`, `--same-error`, `--fix-rounds` and `--after-analysis` are
+  not part of the request: leave them out of `text` and set the fields below instead. With
   `--plan FILE` and no other text, use a short sentence such as "Carry out
   the plan in FILE".
 - `plan_file`: the path after `--plan`, relative to the project, else `null`.
@@ -58,6 +59,11 @@ these fields:
   branch of the repository (`--store-branch`), else `"local"`.
 - `store_public`: `true` only when the user gave `--store-public`: a service
   branch in a public repository publishes the memory of the run.
+- `store_deploy_unknown`: `true` only when the user gave
+  `--store-deploy-unknown`: where the environments and deployments of the
+  repository cannot be read, a push to the service branch may start a
+  deployment this session cannot see. Never set it because a start was
+  refused: show the refusal and let the user decide.
 - `merge_method`: the method after `--merge-method` (`"merge"`, `"squash"`
   or `"rebase"`), else `null`.
 - `loop`: `null`, or an object with only the counters the user gave:

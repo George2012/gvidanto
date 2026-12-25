@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import json
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Mapping, Sequence
 from urllib.parse import quote, unquote, urlencode, urlsplit
 
@@ -526,9 +526,19 @@ class GitHubReader:
         return self.paginate(self.repo.api("rules", "branches", branch))
 
     def list_matching_refs(self, prefix: str) -> Listing:
-        """Refs whose name starts with ``prefix`` (for example ``heads/x/``)."""
-        path = self.repo.api("git", "matching-refs", prefix.rstrip("/"))
-        return self.paginate(path + "/" if prefix.endswith("/") else path)
+        """Refs whose name starts with ``prefix`` (for example ``heads/x/``).
+
+        The request never ends in a slash: a proxy in front of GitHub may
+        refuse such a path (HTTP 400). GitHub is asked for the prefix without
+        it, and the names that do not start with the whole prefix are dropped
+        here.
+        """
+        listing = self.paginate(self.repo.api("git", "matching-refs", prefix.rstrip("/")))
+        if not prefix.endswith("/"):
+            return listing
+        whole = "refs/" + prefix
+        kept = [item for item in listing.items if isinstance(item, dict) and str(item.get("ref", "")).startswith(whole)]
+        return replace(listing, items=kept)
 
     # -- pull requests -----------------------------------------------------
 

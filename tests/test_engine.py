@@ -657,7 +657,7 @@ class ValidatorTest(unittest.TestCase):
             {
                 "text": "Do it", "plan_file": None, "target": None, "project": None, "language": None,
                 "plan_only": False, "simulate": False, "grants": [], "store": "local", "store_public": False,
-                "merge_method": None, "loop": {"same_error": 2, "fix_rounds": 3, "after_analysis": 1},
+                "store_deploy_unknown": False, "merge_method": None, "loop": {"same_error": 2, "fix_rounds": 3, "after_analysis": 1},
             },
         )
 
@@ -2228,6 +2228,16 @@ class RecoveryTest(Scenario):
         self.assertIn('"preview"', result.action["reason"])
         self.assertEqual((self.pulls(), self.branches(self.origin)), ([], ["main"]))
 
+    def test_nothing_is_published_where_the_signs_of_a_deployment_cannot_be_read(self) -> None:
+        """P7, cloud session (D-092): unread environments and deployments may exist; a push needs the right too."""
+        result = self.to_implement()
+        self.engine().github.set_automation(unreadable=["environments", "deployments"])
+        result = self.implement(result, {"app.py": APP + BYE})
+        self.assertEqual(result.action["action"], "ESCALATE")
+        self.assertTrue(result.action["reason"].startswith(BLOCKS["deploy_push"].reason), result.action["reason"])
+        self.assertIn("environments and deployments could not be read, so they may exist", result.action["reason"])
+        self.assertEqual((self.pulls(), self.branches(self.origin)), ([], ["main"]))
+
     def test_a_pull_request_closed_right_after_its_creation_is_not_opened_again(self) -> None:
         """Review round 2, F2: the journal names the pull request of the round; it is not created twice."""
         result = self.to_implement()
@@ -2508,6 +2518,21 @@ class GateTest(MergeScenario):
         self.assertEqual(self.engine().step().action["action"], "NONE")
         self.assertEqual(self.engine().resume().action["action"], "NONE")
         self.assertEqual(len(self.first_parents()), 1)
+
+    def test_signs_of_a_deployment_that_cannot_be_read_are_asked_about_and_then_allow_the_run(self) -> None:
+        """P7, cloud session (D-092): unread environments and deployments need the right to deploy, no more."""
+        self.sim().set_automation(unreadable=["environments", "deployments"])
+        result = self.to_gate()
+        self.assertEqual((result.action["action"], result.action["reason"]), ("NONE", engine_module.DONE_REASON))
+        # Nobody named the right in the plan: the module asked for it because the signs could not be read.
+        self.assertNotIn("deploy", self.rights)
+        granted = {grant["kind"] for grant in self.state()["grants"] if grant["decision"] == "granted"}
+        self.assertIn("deploy", granted)
+        checked = self.events("gate_checked")[-1]
+        self.assertEqual((checked["allowed"], checked["refusals"]), (True, []))
+        self.assertIn("environments and deployments could not be read; the owner allowed", " ".join(checked["notes"]))
+        pull = self.pulls()[0]
+        self.assertEqual((pull["state"], pull["merged"]), ("closed", True))
 
     def test_the_time_github_names_for_the_next_read_is_kept(self) -> None:
         """Review round 1, F14: a rate limit says when to come back; the stop says it too."""
@@ -3745,6 +3770,38 @@ class BranchStoreTest(Scenario):
                 self.assertIn("deployment", str(caught.exception))
                 self.assertEqual(self.branches(self.origin), ["main"])
 
+    def test_signs_that_cannot_be_read_need_the_owner_to_accept_the_unknown(self) -> None:
+        """P7, cloud session (D-092): environments and deployments GitHub refuses to show may exist."""
+        for unreadable in (["environments", "deployments"], ["deployments"]):
+            with self.subTest(unreadable=unreadable):
+                self.engine().github.set_automation(unreadable=unreadable)
+                with self.assertRaises(ProjectError) as caught:
+                    self.start(store="branch")
+                text = str(caught.exception)
+                self.assertIn(" and ".join(unreadable) + " could not be read", text)
+                self.assertIn("store_deploy_unknown", text)
+                self.assertIn("without store=branch", text)
+                self.assertEqual(self.branches(self.origin), ["main"])
+        result = self.start(store="branch", store_deploy_unknown=True)
+        self.assertEqual(result.action["action"], "SURVEY")
+        self.assertIn("gvidanto/_state/main", self.branches(self.origin))
+
+    def test_accepting_the_unknown_never_sets_aside_a_sign_that_was_read(self) -> None:
+        for signs in ({"deployments": True, "unreadable": ["environments"]},
+                      {"environments": ["preview"], "unreadable": ["deployments"]},
+                      {"workflows": ["tests"], "unreadable": ["environments", "deployments"]}):
+            with self.subTest(signs=signs):
+                self.engine().github.set_automation(**signs)
+                with self.assertRaises(ProjectError) as caught:
+                    self.start(store="branch", store_deploy_unknown=True)
+                self.assertNotIn("store_deploy_unknown", str(caught.exception))
+                self.assertEqual(self.branches(self.origin), ["main"])
+
+    def test_store_deploy_unknown_is_a_yes_or_no(self) -> None:
+        with self.assertRaises(ValidationError) as caught:
+            self.start(store="branch", store_deploy_unknown="yes")
+        self.assertIn("request.store_deploy_unknown", " ".join(caught.exception.problems))
+
     def test_the_branch_is_refused_where_a_rule_governs_it(self) -> None:
         self.engine().github.set_rules("gvidanto/_state/main", restricted_updates=True)
         with self.assertRaises(ProjectError):
@@ -4090,12 +4147,20 @@ class StartTest(Scenario):
     def test_the_target_branch(self) -> None:
         real_git(self.project, "branch", "release/1.x")
         real_git(self.project, "checkout", "--quiet", "-b", "feature")
+        # P7, cloud session: this clone records no origin/HEAD, so the remote is asked for its default
+        # branch. The branch that is checked out is somebody's work, not the target.
+        self.assertNotIn("refs/remotes/origin/HEAD", real_git(self.project, "for-each-ref", "--format=%(refname)"))
         self.assertEqual(self.start().action["action"], "SURVEY")
-        self.assertEqual(self.state()["repo"]["target"], "feature")
+        self.assertEqual(self.state()["repo"]["target"], "main")
         self.engine().archive()
         real_git(self.project, "remote", "set-head", "origin", "main")
         self.start("Second request")
         self.assertEqual(self.state()["repo"]["target"], "main")
+        self.engine().archive()
+        # The recorded origin/HEAD wins over the remote's answer.
+        real_git(self.project, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/release/1.x")
+        self.start("Recorded head")
+        self.assertEqual(self.state()["repo"]["target"], "release/1.x")
         self.engine().archive()
         self.start("Third request", target="release/1.x")
         self.assertEqual(self.state()["repo"]["target"], "release/1.x")
@@ -4103,6 +4168,11 @@ class StartTest(Scenario):
         with self.assertRaises(ProjectError):
             self.engine().start({"text": "Fourth request", "simulate": True, "target": "absent"})
         self.assertIsNone(self.store().active_project())
+        # Without any remote there is nobody to ask: the branch that is checked out is the target.
+        real_git(self.project, "symbolic-ref", "--delete", "refs/remotes/origin/HEAD")
+        real_git(self.project, "remote", "remove", "origin")
+        self.start("Fifth request")
+        self.assertEqual(self.state()["repo"]["target"], "feature")
 
     def test_refusals_create_nothing(self) -> None:
         self.remember()
