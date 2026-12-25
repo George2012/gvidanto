@@ -24,6 +24,7 @@ from _engine_support import (  # noqa: F401  (setUpModule is called by unittest)
     NOW,
     REQUEST,
     Scenario,
+    before_schema_6,
     disputed,
     expert_report,
     plan_payload,
@@ -303,6 +304,46 @@ class BranchStoreTest(Scenario):
         self.assertEqual(loaded["grants"], [])
         self.assertEqual(state_file.read_bytes(), kept)
         self.assertFalse(extra.exists())
+
+
+class EarlierSchemaTest(Scenario):
+    """A run stored by the version before this one is read, brought forward and continued (P8-AC1)."""
+
+    push = True
+
+    def as_schema_5(self) -> dict[str, Any]:
+        path = self.root / "projects" / self.state()["project_id"] / "state.json"
+        stored = before_schema_6(json.loads(path.read_text(encoding="utf-8")))
+        stored["schema"] = 5
+        path.write_text(json.dumps(stored), encoding="utf-8")
+        return stored
+
+    def test_a_run_of_schema_5_reloads_and_goes_on_with_the_same_action(self) -> None:
+        result = self.to_implement()
+        stored = self.as_schema_5()
+        again = self.step()
+        self.assertEqual((again.action["action"], again.action["expected_revision"]),
+                         ("IMPLEMENT", result.action["expected_revision"]))
+        result = self.implement(again, {"app.py": APP + BYE})
+        self.assertEqual(result.action["action"], "REVIEW")
+        state = self.state()
+        self.assertEqual(state["schema"], 6)
+        # Nothing is guessed about the time before: no wake-up counted, and the count marked as partial.
+        self.assertEqual(state["wakeups"], {"observed": 0, "last_at": None, "complete": False})
+        self.assertIsNone(state["execution"]["phases"]["P1"]["waiting"])
+        self.assertEqual(state["grants"], stored["grants"])
+
+    def test_a_stop_of_schema_5_names_who_acts_after_the_upgrade(self) -> None:
+        result = self.to_implement()
+        self.engine().pause()
+        stored = self.as_schema_5()
+        self.assertNotIn("actor", stored["wait"] or {})
+        status = self.engine().status()
+        self.assertEqual(status.action["action"], "NONE")
+        resumed = self.note(self.engine().resume())
+        self.assertEqual((resumed.action["action"], resumed.action["expected_revision"] > result.action["expected_revision"]),
+                         ("IMPLEMENT", True))
+        self.assertEqual(self.state()["schema"], 6)
 
 
 class LeaseTest(Scenario):

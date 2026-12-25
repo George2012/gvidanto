@@ -147,7 +147,7 @@ class NextActionTest(unittest.TestCase):
         state["questions"] = [stored_question("Q9")]
         state["wait"] = {
             "state": "BLOCKED", "since": NOW, "observation": "loop protection: 6 fix rounds", "next_step": "x",
-            "wake": "manual",
+            "wake": "manual", "actor": "owner", "deadline": None,
         }
         self.assertEqual(self.name(state), ("ESCALATE", "P1"))
         self.assertEqual(next_action(state).reason, "loop protection: 6 fix rounds")

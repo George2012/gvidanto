@@ -34,7 +34,7 @@ PROJECT = "reports-export"
 def new_state(project_id: str = PROJECT, target: str = "main") -> dict:
     """A valid state written out by hand; the request is not ASCII on purpose."""
     return {
-        "schema": 5,
+        "schema": 6,
         "project_id": project_id,
         "revision": 0,
         "created_at": T0,
@@ -64,6 +64,7 @@ def new_state(project_id: str = PROJECT, target: str = "main") -> dict:
         "issued": None,
         "limit": None,
         "answers": [],
+        "wakeups": {"observed": 0, "last_at": None, "complete": True},
     }
 
 
@@ -897,7 +898,7 @@ class EventTest(StoreCase):
     def test_a_change_of_the_wait_and_of_the_action_out_is_journalled_with_it(self):
         value = self.created()
         value["wait"] = {"state": "NEEDS_OWNER", "since": T1, "observation": "a question", "next_step": "answer",
-                         "wake": "manual"}
+                         "wake": "manual", "actor": "owner", "deadline": None}
         value = self.store.save(value, expected_revision=0, events=[{"event": "asked"}])
         value["wait"] = None
         value["issued"] = {"id": "P1-implement-1", "action": "IMPLEMENT", "phase_id": "P1", "at": T2,

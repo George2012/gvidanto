@@ -25,7 +25,7 @@ SHA_TWO = "3333333ccccccccccccccccccccccccccccccccc"
 
 def base():
     return {
-        "schema": 5, "project_id": "reports-export", "revision": 0, "created_at": T0, "updated_at": T0,
+        "schema": 6, "project_id": "reports-export", "revision": 0, "created_at": T0, "updated_at": T0,
         "language": None, "timezone": None,
         "repo": {"host": None, "slug": None, "target": "main", "backend": "none", "push": False},
         "request": {"text": "Add report export", "plan_source": None, "plan_only": False, "requester": None,
@@ -38,6 +38,7 @@ def base():
         "counters": {"survey_rounds": 0, "actions": 0}, "views": {},
         "loop_limits": {"same_error": 2, "fix_rounds": 3, "after_analysis": 1}, "issued": None, "limit": None,
         "answers": [],
+        "wakeups": {"observed": 0, "last_at": None, "complete": True},
     }
 
 
@@ -66,7 +67,7 @@ def record(stage="READY", **changes):
             "loop": {"unsuccessful": 0, "since_analysis": 0, "failures": [], "streaks": {}, "methods": [],
                      "analysis": None, "analyses": [], "owner_rounds": 0,
                      "owner_since": None},
-            "disputes": {"pending": None, "results": [], "contested": [], "count": 0}}
+            "disputes": {"pending": None, "results": [], "contested": [], "count": 0}, "waiting": None}
     if stage == "DISPUTE" and "disputes" not in changes:
         # A phase in DISPUTE always holds the open dispute.
         item["disputes"] = {
@@ -487,7 +488,7 @@ def at_stage(stage: str | None, **changes) -> dict:
 def waiting(wait_state: str, **changes) -> dict:
     value = planned()
     value["wait"] = {"state": wait_state, "since": "2030-01-01T08:00:00Z", "observation": "Two checks are pending",
-                     "next_step": "Look at the checks again", "wake": "manual"}
+                     "next_step": "Look at the checks again", "wake": "manual", "actor": "owner", "deadline": None}
     value["wait"].update(changes)
     return value
 
@@ -1003,7 +1004,7 @@ class WaitStatusTest(Base):
     def test_the_wait_wins_over_the_stage(self):
         value = at_stage("MERGE_CHECK")
         value["wait"] = {"state": "BLOCKED", "since": T0, "observation": "the merge gate is not part of this version",
-                         "next_step": "Merge the pull request yourself or wait for the next version", "wake": "manual"}
+                         "next_step": "Merge the pull request yourself or wait for the next version", "wake": "manual", "actor": "owner", "deadline": None}
         self.assertEqual(
             self.lines(value),
             [
@@ -1404,7 +1405,7 @@ class ToleranceTest(Base):
                     value = at_stage(stage)
                     if wait_state is not None:
                         value["wait"] = {"state": wait_state, "since": T0, "observation": "", "next_step": "",
-                                         "wake": "manual"}
+                                         "wake": "manual", "actor": "owner", "deadline": None}
                     text = self.render_all(value)
                     self.assertIn("Acts next: ", text)
 
@@ -1497,7 +1498,7 @@ class DistinctWaitTest(Base):
     def test_a_usage_limit_shows_a_reset_time_only_when_one_is_recorded(self):
         value = self.issued()
         value["wait"] = {"state": "WAIT_LIMIT", "since": T0, "observation": "the Claude usage limit was reached",
-                         "next_step": "run /gvidanto:resume when the limit resets", "wake": "none"}
+                         "next_step": "run /gvidanto:resume when the limit resets", "wake": "none", "actor": "owner", "deadline": None}
         value["limit"] = {"at": T0, "until": None, "revision": 4}
         lines = self.text(value)
         self.assertEqual(lines[2], "The usage limit resets: unknown; run /gvidanto:resume when the limit resets.")
@@ -1579,13 +1580,13 @@ class InjectionTest(Base):
         record_value["reviews"][0]["verdict"] = text
         record_value["verifications"][0]["reason"] = text
         value["wait"] = {"state": "BLOCKED", "since": T0, "observation": text, "next_step": text,
-                         "wake": text}
+                         "wake": text, "actor": "owner", "deadline": None}
         state.validate_state(value)
         return value
 
     def test_no_heading_is_added(self):
         clean, hostile = rich(), self.hostile_state()
-        clean["wait"] = {"state": "BLOCKED", "since": T0, "observation": "o", "next_step": "n", "wake": "manual"}
+        clean["wait"] = {"state": "BLOCKED", "since": T0, "observation": "o", "next_step": "n", "wake": "manual", "actor": "owner", "deadline": None}
         for name in ("PLAN.md", "DECISIONS.md", "STATUS.md"):
             with self.subTest(view=name):
                 def headings(text: str) -> list[str]:

@@ -13,7 +13,7 @@ from typing import Any
 from gvidanto.clock import compact, is_time, parse_time
 from gvidanto.errors import StateError, ValidationError
 
-SCHEMA = 5
+SCHEMA = 6
 #: The highest number the store gives a journal entry (``seq``); a larger one was not written by the store.
 MAX_SEQ = 2**53
 
@@ -63,6 +63,14 @@ WAIT_STATES = (
     "BLOCKED",
     "DONE",
 )
+#: Who has to act before a wait ends (P8-AC1): the owner, the checks of the
+#: repository, a reviewer on GitHub, the service itself (an answer it did not
+#: give), or nobody, when the run is finished.
+WAIT_ACTORS = ("owner", "checks", "reviewer", "service", "none")
+_WAIT_ACTOR = {"WAIT_CHECKS": "checks", "WAIT_EXTERNAL_REVIEW": "reviewer", "DONE": "none"}
+#: What a phase can wait for outside the run: the checks of its pull request,
+#: a review on GitHub, the checks of the target branch after its merge.
+PHASE_WAITS = ("checks", "review", "target_checks")
 
 QUESTION_KINDS = ("product", "permission")
 #: External writes that are journalled: the intent before, the result after.
@@ -116,6 +124,7 @@ _TOP_LEVEL = {
     "issued": (dict, type(None)),
     "limit": (dict, type(None)),
     "answers": list,
+    "wakeups": dict,
 }
 
 #: Loop protection (R-WAIT-9): the defaults and the bounds of each counter.
@@ -159,7 +168,17 @@ _PHASE_EXEC_KEYS = {
     "post_merge",
     "loop",
     "disputes",
+    "waiting",
 }
+#: Since when a phase waits for something outside the run, until when, and how
+#: often the fact was read again (P8-AC1). ``since`` and ``deadline`` stay while
+#: the same wait lasts, however often it is rechecked.
+_WAITING_KEYS = {"kind", "since", "deadline", "rechecks"}
+#: The wake-ups the run saw (P8-AC2): how many continued it and when the last
+#: one did. ``complete`` is false for a run of an earlier schema, whose earlier
+#: wake-ups were not counted. An agreement is not kept here: only an observed
+#: wake-up shows that a schedule exists.
+_WAKEUP_KEYS = {"observed", "last_at", "complete"}
 #: What loop protection keeps per phase (``gvidanto.loop``).
 _LOOP_KEYS = {
     "unsuccessful", "since_analysis", "failures", "streaks", "methods", "analysis", "analyses", "owner_rounds",
@@ -180,7 +199,7 @@ _LIMIT_KEYS = {"at", "until", "revision"}
 _MERGE_KEYS = {"head", "base", "method", "merge_sha", "merged_at", "external"}
 #: What a phase record keeps of the check after its merge.
 _POST_MERGE_KEYS = {"status", "target_sha", "file", "at", "checks", "reason"}
-_WAIT_KEYS = {"state", "since", "observation", "next_step", "wake"}
+_WAIT_KEYS = {"state", "since", "observation", "next_step", "wake", "actor", "deadline"}
 _OPERATION_KEYS = {
     "key", "kind", "phase_id", "intent", "status", "result", "error", "attempts", "intended_at", "finished_at",
 }
@@ -235,6 +254,7 @@ def new_phase_exec() -> dict[str, Any]:
         "post_merge": None,
         "loop": new_loop(),
         "disputes": new_disputes(),
+        "waiting": None,
     }
 
 
@@ -346,6 +366,7 @@ def new_state(
         "issued": None,
         "limit": None,
         "answers": [],
+        "wakeups": {"observed": 0, "last_at": None, "complete": True},
     }
     return validate_state(state)
 
@@ -448,14 +469,20 @@ def set_wait(
     observation: str,
     next_step: str,
     wake: str = "manual",
+    actor: str | None = None,
+    deadline: str | None = None,
 ) -> None:
-    """Record why nothing happens now and what continues the run.
+    """Record why nothing happens now, who acts next and what continues the run.
 
     ``since`` is kept while the same wait state lasts, so that the length
-    of a wait stays visible.
+    of a wait stays visible. ``actor`` follows the wait state unless it is
+    named; ``deadline`` is the end of a bounded wait.
     """
     if wait_state not in WAIT_STATES:
         raise StateError(f"unknown wait state: {wait_state!r}")
+    actor = _WAIT_ACTOR.get(wait_state, "owner") if actor is None else actor
+    if actor not in WAIT_ACTORS:
+        raise StateError(f"unknown actor of a wait: {actor!r}")
     previous = state.get("wait")
     since = previous["since"] if previous and previous["state"] == wait_state else now
     state["wait"] = {
@@ -464,6 +491,8 @@ def set_wait(
         "observation": observation,
         "next_step": next_step,
         "wake": wake,
+        "actor": actor,
+        "deadline": deadline,
     }
 
 
@@ -632,6 +661,17 @@ def _check_phase_exec(problems: list[str], where: str, item: Any) -> None:
         problems.append(f"{where}: a phase that is merged or being merged records its merge")
     _check_loop(problems, f"{where}.loop", item["loop"])
     _check_disputes(problems, f"{where}.disputes", item["disputes"])
+    waiting = item["waiting"]
+    if waiting is not None and not isinstance(waiting, dict):
+        problems.append(f"{where}.waiting: expected an object or null")
+    elif waiting is not None and _keys(problems, f"{where}.waiting", waiting, _WAITING_KEYS):
+        if waiting["kind"] not in PHASE_WAITS:
+            problems.append(f"{where}.waiting.kind: expected one of {', '.join(PHASE_WAITS)}")
+        for key in ("since", "deadline"):
+            if not is_time(waiting[key]):
+                problems.append(f"{where}.waiting.{key}: expected a time")
+        if not _is(waiting["rechecks"], int) or waiting["rechecks"] < 0:
+            problems.append(f"{where}.waiting.rechecks: expected a number from 0")
     if item["stage"] == "DISPUTE" and not (isinstance(item["disputes"], dict) and item["disputes"].get("pending")):
         problems.append(f"{where}: a phase in DISPUTE records the open dispute")
     if item["stage"] == "ANALYZE" and not (isinstance(item["loop"], dict) and item["loop"].get("analysis")):
@@ -819,8 +859,11 @@ def upgrade(value: Any) -> Any:
     ``held_from`` and ``held_at``. Schema 4 had no answers of the owner:
     the run gets an empty list, and every loop record no rounds granted by
     the owner (``owner_rounds`` 0) and no count recorded at the owner's last
-    ``fix`` (``owner_since`` ``None``). Anything else is returned as it is, for
-    :func:`validate_state` to judge.
+    ``fix`` (``owner_since`` ``None``). Schema 5 named neither who acts on a
+    wait nor a deadline, kept no wait of a phase and counted no wake-up: a
+    stored wait gets the actor of its state and no deadline, every phase no
+    wait, and the count of wake-ups starts at zero, marked as incomplete.
+    Anything else is returned as it is, for :func:`validate_state` to judge.
     """
     if isinstance(value, dict) and value.get("schema") == 1 and "operations" not in value and "lease" not in value:
         value = dict(value)
@@ -922,6 +965,22 @@ def upgrade(value: Any) -> Any:
                     for key, item in phases.items()
                 },
             }
+    if isinstance(value, dict) and value.get("schema") == 5:
+        execution, wait = value.get("execution"), value.get("wait")
+        phases = execution.get("phases") if isinstance(execution, dict) else None
+        if (
+            "wakeups" not in value
+            and isinstance(phases, dict)
+            and all(isinstance(item, dict) and "waiting" not in item for item in phases.values())
+            and (wait is None or (isinstance(wait, dict) and not {"actor", "deadline"} & set(wait)))
+        ):
+            value = dict(value)
+            value["schema"] = 6
+            # Nothing is guessed about the past: wake-ups before this version were not counted.
+            value["wakeups"] = {"observed": 0, "last_at": None, "complete": False}
+            value["execution"] = {**execution, "phases": {key: {**item, "waiting": None} for key, item in phases.items()}}
+            if wait is not None:
+                value["wait"] = {**wait, "actor": _WAIT_ACTOR.get(wait.get("state"), "owner"), "deadline": None}
     return value
 
 
@@ -1022,6 +1081,10 @@ def validate_state(value: Any) -> dict[str, Any]:
         for key in ("observation", "next_step", "wake"):
             if not isinstance(wait[key], str):
                 problems.append(f"wait.{key}: expected text")
+        if wait["actor"] not in WAIT_ACTORS:
+            problems.append(f"wait.actor: expected one of {', '.join(WAIT_ACTORS)}")
+        if wait["deadline"] is not None and not is_time(wait["deadline"]):
+            problems.append("wait.deadline: expected a time or null")
 
     problems.extend(loop_limit_problems(value["loop_limits"], "loop_limits", complete=True))
     issued = value["issued"]
@@ -1051,6 +1114,19 @@ def validate_state(value: Any) -> dict[str, Any]:
     _check_lease(problems, value["lease"])
     for index, item in enumerate(value["answers"]):
         _check_answer(problems, f"answers[{index}]", item, index + 1, value["execution"]["phases"])
+    wakeups = value["wakeups"]
+    if _keys(problems, "wakeups", wakeups, _WAKEUP_KEYS):
+        observed = wakeups["observed"]
+        counted = _is(observed, int) and observed >= 0
+        if not counted:
+            problems.append("wakeups.observed: expected a number from 0")
+        if not isinstance(wakeups["complete"], bool):
+            problems.append("wakeups.complete: expected true or false")
+        last = wakeups["last_at"]
+        if last is not None and not is_time(last):
+            problems.append("wakeups.last_at: expected a time or null")
+        elif counted and (last is None) != (observed == 0):
+            problems.append("wakeups.last_at: expected the time of the last observed wake-up, and null without one")
 
     for key, count in value["counters"].items():
         if not _is(count, int) or count < 0:

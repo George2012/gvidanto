@@ -234,6 +234,16 @@ class FlakyStore(LocalStore):
 # -- the doubles of the roles ------------------------------------------------------
 
 
+def before_schema_6(stored: dict[str, Any]) -> dict[str, Any]:
+    """A stored state without what schema 6 added, as schema 5 and every earlier one left it."""
+    stored.pop("wakeups", None)
+    for key in ("actor", "deadline"):
+        (stored["wait"] or {}).pop(key, None)
+    for item in stored["execution"]["phases"].values():
+        item.pop("waiting", None)
+    return stored
+
+
 def survey_payload(
     questions: Sequence[dict[str, Any]] = (WORDING,),
     permissions: Sequence[str] = ("push", "pull_request"),

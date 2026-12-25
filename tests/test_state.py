@@ -19,7 +19,7 @@ SHA_B = "2" * 40
 def minimal() -> dict:
     """A valid state written out by hand, so that it does not depend on ``new_state``."""
     return {
-        "schema": 5,
+        "schema": 6,
         "project_id": "reports-export",
         "revision": 0,
         "created_at": NOW,
@@ -49,6 +49,7 @@ def minimal() -> dict:
         "issued": None,
         "limit": None,
         "answers": [],
+        "wakeups": {"observed": 0, "last_at": None, "complete": True},
     }
 
 
@@ -130,6 +131,7 @@ def phase_record(stage: str = "READY") -> dict:
         "loop": {"unsuccessful": 0, "since_analysis": 0, "failures": [], "streaks": {}, "methods": [],
                  "analysis": None, "analyses": [], "owner_rounds": 0, "owner_since": None},
         "disputes": {"pending": None, "results": [], "contested": [], "count": 0},
+        "waiting": None,
     }
 
 
@@ -158,7 +160,8 @@ def rich() -> dict:
     record = phase_record("REVIEW")
     record.update({"branch": "gvidanto/reports-export/p1", "base_sha": SHA_A, "head_sha": SHA_B, "pr": 3, "round": 1})
     value["execution"] = {"current": "P1", "phases": {"P1": record}}
-    value["wait"] = {"state": "WAIT_CHECKS", "since": NOW, "observation": "o", "next_step": "n", "wake": "manual"}
+    value["wait"] = {"state": "WAIT_CHECKS", "since": NOW, "observation": "o", "next_step": "n", "wake": "manual",
+                     "actor": "checks", "deadline": LATER}
     value["views"] = {"PLAN.md": "0" * 64}
     return value
 
@@ -211,7 +214,7 @@ class ValidFormsTest(Base):
             state.validate_state(value)
 
     def test_the_constants_are_the_documented_lists(self):
-        self.assertEqual(state.SCHEMA, 5)
+        self.assertEqual(state.SCHEMA, 6)
         self.assertEqual(
             state.PERMISSION_KINDS,
             ("state_write", "push", "pull_request", "merge", "comment", "deploy", "paid", "background", "run_checks"),
@@ -227,6 +230,7 @@ class ValidFormsTest(Base):
             ("NEEDS_OWNER", "WAIT_PERMISSION", "WAIT_CHECKS", "WAIT_EXTERNAL_REVIEW", "WAIT_LIMIT", "PAUSED",
              "BLOCKED", "DONE"),
         )
+        self.assertEqual(state.WAIT_ACTORS, ("owner", "checks", "reviewer", "service", "none"))
         self.assertEqual(state.VIEW_NAMES, ("PLAN.md", "DECISIONS.md", "STATUS.md"))
 
 
@@ -288,6 +292,7 @@ class TopLevelTest(Base):
             "issued": "IMPLEMENT",
             "limit": True,
             "answers": {},
+            "wakeups": [],
         }
         self.assertEqual(set(wrong), set(minimal()))
         for key, bad in wrong.items():
@@ -328,7 +333,7 @@ class TopLevelTest(Base):
         self.assertEqual(len(found), 3)
 
     def test_another_schema_is_refused(self):
-        for schema in (0, 1, 2, 3, 4, 6):
+        for schema in (0, 1, 2, 3, 4, 5, 7):
             with self.subTest(schema=schema):
                 value = minimal()
                 value["schema"] = schema
@@ -712,7 +717,8 @@ class ExecutionTest(Base):
 class WaitTest(Base):
     def with_wait(self, **changes) -> dict:
         value = minimal()
-        value["wait"] = {"state": "NEEDS_OWNER", "since": NOW, "observation": "o", "next_step": "n", "wake": "manual"}
+        value["wait"] = {"state": "NEEDS_OWNER", "since": NOW, "observation": "o", "next_step": "n", "wake": "manual",
+                         "actor": "owner", "deadline": None}
         value["wait"].update(changes)
         return value
 
@@ -731,10 +737,93 @@ class WaitTest(Base):
             ("observation", None, "wait.observation:"),
             ("next_step", 5, "wait.next_step:"),
             ("wake", None, "wait.wake:"),
+            ("actor", "somebody", "wait.actor:"),
+            ("actor", None, "wait.actor:"),
+            ("deadline", "soon", "wait.deadline:"),
+            ("deadline", 5, "wait.deadline:"),
         )
         for key, bad, fragment in cases:
             with self.subTest(key=key, bad=bad):
                 self.assert_one_problem(self.with_wait(**{key: bad}), fragment)
+
+
+class WakeupsTest(Base):
+    """P8-AC2: what the run knows of wake-ups is what it saw, never what was agreed."""
+
+    def with_wakeups(self, **changes) -> dict:
+        value = minimal()
+        value["wakeups"].update(changes)
+        return value
+
+    def test_an_observed_wake_up_has_a_count_and_a_time(self):
+        state.validate_state(self.with_wakeups(observed=3, last_at=LATER))
+        state.validate_state(self.with_wakeups(observed=1, last_at=LATER, complete=False))
+
+    def test_the_fields_are_exact(self):
+        value = self.with_wakeups()
+        del value["wakeups"]["complete"]
+        self.assert_one_problem(value, "wakeups: missing complete")
+        self.assert_one_problem(self.with_wakeups(agreed=True), "wakeups: unknown agreed")
+        value = minimal()
+        value["wakeups"] = None
+        self.assert_one_problem(value, "wakeups:")
+
+    def test_the_values(self):
+        cases = (
+            ("observed", -1, "wakeups.observed:"),
+            ("observed", True, "wakeups.observed:"),
+            ("observed", "2", "wakeups.observed:"),
+            ("last_at", "yesterday", "wakeups.last_at:"),
+            ("complete", None, "wakeups.complete:"),
+            ("complete", 1, "wakeups.complete:"),
+        )
+        for key, bad, fragment in cases:
+            with self.subTest(key=key, bad=bad):
+                self.assert_one_problem(self.with_wakeups(**{key: bad}), fragment)
+        # A count without the time of the last one, or a time without a count, is not a record of what was seen.
+        self.assert_one_problem(self.with_wakeups(observed=2), "wakeups.last_at:")
+        self.assert_one_problem(self.with_wakeups(last_at=LATER), "wakeups.last_at:")
+
+
+class PhaseWaitTest(Base):
+    """P8-AC1: a phase keeps since when it waits for something outside, and until when."""
+
+    def with_waiting(self, waiting) -> dict:
+        value = minimal()
+        value["prep"] = "EXEC"
+        value["plan"] = two_phase_plan()
+        record = phase_record("MERGE_CHECK")
+        record["waiting"] = waiting
+        value["execution"] = {"current": "P1", "phases": {"P1": record, "P2": phase_record()}}
+        return value
+
+    def good(self, **changes) -> dict:
+        waiting = {"kind": "checks", "since": NOW, "deadline": LATER, "rechecks": 0}
+        waiting.update(changes)
+        return waiting
+
+    def test_the_kinds(self):
+        for kind in state.PHASE_WAITS:
+            state.validate_state(self.with_waiting(self.good(kind=kind)))
+        self.assertEqual(state.PHASE_WAITS, ("checks", "review", "target_checks"))
+
+    def test_the_fields_are_exact_and_checked(self):
+        missing = self.good()
+        del missing["deadline"]
+        self.assert_one_problem(self.with_waiting(missing), "waiting: missing deadline")
+        self.assert_one_problem(self.with_waiting(self.good(approved=True)), "waiting: unknown approved")
+        cases = (
+            ("kind", "lunch", ".waiting.kind:"),
+            ("since", None, ".waiting.since:"),
+            ("deadline", "soon", ".waiting.deadline:"),
+            ("deadline", None, ".waiting.deadline:"),
+            ("rechecks", -1, ".waiting.rechecks:"),
+            ("rechecks", True, ".waiting.rechecks:"),
+        )
+        for key, bad, fragment in cases:
+            with self.subTest(key=key, bad=bad):
+                self.assert_one_problem(self.with_waiting(self.good(**{key: bad})), fragment)
+        self.assert_one_problem(self.with_waiting("checks"), ".waiting:")
 
 
 class PlanTest(Base):
@@ -993,9 +1082,25 @@ class WaitHelpersTest(unittest.TestCase):
         self.assertEqual(
             value["wait"],
             {"state": "NEEDS_OWNER", "since": NOW, "observation": "Four questions are open",
-             "next_step": "Answer them", "wake": "manual"},
+             "next_step": "Answer them", "wake": "manual", "actor": "owner", "deadline": None},
         )
         state.validate_state(value)
+
+    def test_who_acts_next_follows_the_wait_unless_it_is_named(self):
+        """P8-AC1: every wait names its next actor; a bounded wait names its deadline."""
+        expected = {"WAIT_CHECKS": "checks", "WAIT_EXTERNAL_REVIEW": "reviewer", "DONE": "none"}
+        for name in state.WAIT_STATES:
+            value = minimal()
+            state.set_wait(value, name, now=NOW, observation="o", next_step="n")
+            self.assertEqual((value["wait"]["actor"], value["wait"]["deadline"]), (expected.get(name, "owner"), None))
+        value = minimal()
+        state.set_wait(value, "BLOCKED", now=NOW, observation="o", next_step="n", actor="service", deadline=LATER)
+        self.assertEqual((value["wait"]["actor"], value["wait"]["deadline"]), ("service", LATER))
+        state.validate_state(value)
+        before = copy.deepcopy(value)
+        with self.assertRaises(StateError):
+            state.set_wait(value, "BLOCKED", now=NOW, observation="o", next_step="n", actor="somebody")
+        self.assertEqual(value, before)
 
     def test_since_is_kept_while_the_same_wait_lasts(self):
         value = minimal()
@@ -1097,8 +1202,28 @@ class IdentifierTest(unittest.TestCase):
         self.assertNotEqual(first, second)
 
 
+def before_schema_6(value: dict) -> dict:
+    """``value`` without the fields schema 6 added: the wake-ups, who acts on a wait and by when, a phase's wait."""
+    value.pop("wakeups", None)
+    if isinstance(value.get("wait"), dict):
+        value["wait"].pop("actor", None)
+        value["wait"].pop("deadline", None)
+    phases = value.get("execution", {}).get("phases", {}) if isinstance(value.get("execution"), dict) else {}
+    for item in phases.values():
+        item.pop("waiting", None)
+    return value
+
+
+def migrated(value: dict) -> dict:
+    """``value`` as a run of an earlier schema arrives: its earlier wake-ups were not counted."""
+    value = copy.deepcopy(value)
+    value["wakeups"] = {"observed": 0, "last_at": None, "complete": False}
+    return value
+
+
 def before_schema_5(value: dict) -> dict:
-    """``value`` without the fields schema 5 added: the answers and the owner's rounds."""
+    """``value`` without the fields schemas 5 and 6 added: the answers and the owner's rounds, and those of 6."""
+    before_schema_6(value)
     value.pop("answers", None)
     phases = value.get("execution", {}).get("phases", {}) if isinstance(value.get("execution"), dict) else {}
     for item in phases.values():
@@ -1215,8 +1340,8 @@ class OperationsAndLeaseTest(unittest.TestCase):
         before = copy.deepcopy(old)
         new = state.upgrade(old)
         self.assertEqual(old, before)  # the value that was read is left as it is
-        self.assertEqual((new["schema"], new["operations"], new["lease"]), (5, [], None))
-        self.assertEqual(state.validate_state(new), minimal())
+        self.assertEqual((new["schema"], new["operations"], new["lease"]), (6, [], None))
+        self.assertEqual(state.validate_state(new), migrated(minimal()))
 
     def test_a_state_of_the_second_schema_gets_an_empty_merge_record(self):
         """P3: schema 2 had no merge; every phase record gets an empty one."""
@@ -1234,7 +1359,7 @@ class OperationsAndLeaseTest(unittest.TestCase):
         before = copy.deepcopy(old)
         new = state.upgrade(old)
         self.assertEqual(old, before)
-        self.assertEqual(state.validate_state(new), current)
+        self.assertEqual(state.validate_state(new), migrated(current))
         # A schema-2 state that already has a field of schema 3 is not guessed at.
         odd = copy.deepcopy(before)
         odd["execution"]["phases"]["P1"]["merge"] = None
@@ -1268,7 +1393,7 @@ class OperationsAndLeaseTest(unittest.TestCase):
         other["wait"]["observation"] = "loop protection: P1"
         kept = state.upgrade(other)
         self.assertNotIn("recheck", kept["counters"])
-        self.assertEqual(kept["wait"], other["wait"])
+        self.assertEqual(kept["wait"], {**other["wait"], "actor": "owner", "deadline": None})
 
     def test_a_run_stopped_at_the_merge_by_p2_says_that_resume_merges_now(self):
         """Review round 4 of P3, F5: P2's "merging is not part of this version" stop is rewritten on upgrade."""
@@ -1306,7 +1431,7 @@ class OperationsAndLeaseTest(unittest.TestCase):
         # Any other stop of P2 is kept as it was.
         other = copy.deepcopy(before)
         other["wait"]["observation"] = "the merge gate refuses the merge: ci_failure: tests"
-        self.assertEqual(state.upgrade(other)["wait"], other["wait"])
+        self.assertEqual(state.upgrade(other)["wait"], {**other["wait"], "actor": "owner", "deadline": None})
 
     def test_a_pause_of_an_earlier_version_keeps_the_result_it_waits_for(self):
         """Review round 3 of P3, F5: P2's ``paused_from`` becomes ``held_from`` and ``held_at``."""
@@ -1345,7 +1470,7 @@ class OperationsAndLeaseTest(unittest.TestCase):
         before = copy.deepcopy(old)
         new = state.upgrade(old)
         self.assertEqual(old, before)
-        self.assertEqual(state.validate_state(new), current)
+        self.assertEqual(state.validate_state(new), migrated(current))
         # The counters of loop protection start from nothing: earlier fix rounds are not guessed at.
         self.assertEqual(new["execution"]["phases"]["P1"]["loop"]["unsuccessful"], 0)
         self.assertEqual(new["loop_limits"], {"same_error": 2, "fix_rounds": 3, "after_analysis": 1})
@@ -1367,6 +1492,7 @@ class OperationsAndLeaseTest(unittest.TestCase):
         current["execution"]["phases"]["P1"]["loop"]["unsuccessful"] = 3
         old = copy.deepcopy(current)
         old["schema"] = 4
+        before_schema_6(old)
         del old["answers"]
         for item in old["execution"]["phases"].values():
             del item["loop"]["owner_rounds"]
@@ -1374,7 +1500,7 @@ class OperationsAndLeaseTest(unittest.TestCase):
         before = copy.deepcopy(old)
         new = state.upgrade(old)
         self.assertEqual(old, before)
-        self.assertEqual(state.validate_state(new), current)
+        self.assertEqual(state.validate_state(new), migrated(current))
         self.assertEqual(new["execution"]["phases"]["P1"]["loop"]["unsuccessful"], 3)
         # A schema-4 state that already carries a field of schema 5 is not guessed at.
         odd = copy.deepcopy(before)
@@ -1529,6 +1655,43 @@ class OperationsAndLeaseTest(unittest.TestCase):
         with self.assertRaises(ValidationError):
             state.validate_state(wrong)
 
+    def test_a_state_of_the_fifth_schema_gets_its_waits_named_and_no_counted_wake_up(self):
+        """P8-AC1, P8-AC2: schema 5 named neither who acts on a wait nor a deadline, and counted no wake-up."""
+        current = minimal()
+        current["prep"] = "EXEC"
+        current["plan"] = two_phase_plan()
+        current["execution"] = {"current": "P1", "phases": {"P1": phase_record("MERGE_CHECK"), "P2": phase_record()}}
+        for name, actor in (("BLOCKED", "owner"), ("WAIT_CHECKS", "checks"), ("WAIT_EXTERNAL_REVIEW", "reviewer"),
+                            ("WAIT_LIMIT", "owner"), ("PAUSED", "owner"), ("DONE", "none"), (None, None)):
+            with self.subTest(wait=name):
+                expected = copy.deepcopy(current)
+                if name is not None:
+                    expected["wait"] = {"state": name, "since": NOW, "observation": "o", "next_step": "n",
+                                        "wake": "none", "actor": actor, "deadline": None}
+                old = before_schema_6(copy.deepcopy(expected))
+                old["schema"] = 5
+                before = copy.deepcopy(old)
+                new = state.upgrade(old)
+                self.assertEqual(old, before)
+                self.assertEqual(state.validate_state(new), migrated(expected))
+                # Brought forward once more, or stored and read again, it stays as it is.
+                self.assertIs(state.upgrade(new), new)
+        # A schema-5 state that already carries a field of schema 6 is not guessed at.
+        plain = before_schema_6(copy.deepcopy(current))
+        plain["schema"] = 5
+        plain["wait"] = {"state": "BLOCKED", "since": NOW, "observation": "o", "next_step": "n", "wake": "none"}
+        for change in (
+            lambda odd: odd.update(wakeups={"observed": 0, "last_at": None, "complete": True}),
+            lambda odd: odd["wait"].update(actor="owner"),
+            lambda odd: odd["wait"].update(deadline=None),
+            lambda odd: odd["execution"]["phases"]["P2"].update(waiting=None),
+        ):
+            odd = copy.deepcopy(plain)
+            change(odd)
+            self.assertIs(state.upgrade(odd), odd)
+            with self.assertRaises(ValidationError):
+                state.validate_state(odd)
+
     def test_nothing_else_is_brought_forward(self):
         current = minimal()
         self.assertIs(state.upgrade(current), current)
@@ -1543,7 +1706,8 @@ class OperationsAndLeaseTest(unittest.TestCase):
         detection = {"mode": "GOAL", "stages": [], "evidence": [], "ambiguous_order": False}
         value = state.new_state(project_id="reports-export", request_text="Add report export", mode="GOAL",
                                 detection=detection, target="main", now=NOW)
-        self.assertEqual((value["schema"], value["operations"], value["lease"]), (5, [], None))
+        self.assertEqual((value["schema"], value["operations"], value["lease"]), (6, [], None))
+        self.assertEqual(value["wakeups"], {"observed": 0, "last_at": None, "complete": True})
         self.assertEqual(value["loop_limits"], state.LOOP_DEFAULTS)
         self.assertIsNone(value["issued"])
         self.assertIsNone(value["limit"])

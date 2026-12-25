@@ -23,6 +23,7 @@ from _engine_support import (  # noqa: F401  (setUpModule is called by unittest)
     Interrupted,
     Scenario,
     analysis,
+    before_schema_6,
     plan_payload,
     report,
     setUpModule,
@@ -846,6 +847,7 @@ class EarlierPauseTest(Scenario):
         stored = json.loads(path.read_text(encoding="utf-8"))
         self.assertEqual((stored["revision"], stored["pause_requested"]), (issued + 1, True))
         stored["schema"] = 2
+        before_schema_6(stored)
         del stored["request"]["merge_method"]
         for key in ("loop_limits", "issued", "limit", "answers"):
             del stored[key]
@@ -861,7 +863,7 @@ class EarlierPauseTest(Scenario):
         taken = self.implement(result, {"app.py": APP + BYE})
         self.assertEqual((taken.action["action"], taken.state["wait"]), ("NONE", "PAUSED"))
         state = self.state()
-        self.assertEqual(state["schema"], 5)
+        self.assertEqual(state["schema"], 6)
         self.assertNotIn("paused_from", state["counters"])
         self.assertEqual(len(state["execution"]["phases"]["P1"]["commits"]), 1)
         # Once only: the same result again, or another one, is refused.

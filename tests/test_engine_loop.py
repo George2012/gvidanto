@@ -23,6 +23,7 @@ from _engine_support import (  # noqa: F401  (setUpModule is called by unittest)
     Interrupted,
     Scenario,
     analysis,
+    before_schema_6,
     brief,
     disputed,
     expert_report,
@@ -791,6 +792,7 @@ class EarlierDisputeStopTest(Scenario):
         path = self.root / "projects" / project_id / "state.json"
         stored = json.loads(path.read_text(encoding="utf-8"))
         stored["schema"] = 2
+        before_schema_6(stored)
         del stored["request"]["merge_method"]
         for key in ("loop_limits", "issued", "limit", "answers"):
             del stored[key]
@@ -811,7 +813,7 @@ class EarlierDisputeStopTest(Scenario):
         resumed = self.note(self.engine().resume())
         self.assertEqual((resumed.action["action"], resumed.action["inputs"]["kind"]), ("IMPLEMENT", "fix"))
         self.assertEqual([item["id"] for item in resumed.action["inputs"]["findings"]], ["R1"])
-        self.assertEqual(self.state()["schema"], 5)
+        self.assertEqual(self.state()["schema"], 6)
         write(Path(resumed.action["inputs"]["worktree"]) / "tests" / "test_bye.py", BYE_TEST)
         disputing = self.submit(resumed, disputed())
         self.assertEqual((disputing.action["action"], disputing.role), ("DISPUTE", "expert"))
