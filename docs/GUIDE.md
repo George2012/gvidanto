@@ -53,6 +53,23 @@ On Windows, type the commands and the slash commands of a headless session
 (`claude -p "/gvidanto-status"`) in PowerShell or `cmd`: Git Bash rewrites an
 argument that starts with `/` into a path unless `MSYS_NO_PATHCONV=1` is set.
 
+### Updating
+
+A new version does not arrive by itself. Update the marketplace copy first,
+then the plugin, and start a new session:
+
+```
+claude plugin marketplace update gvidanto
+claude plugin update gvidanto@gvidanto
+```
+
+`claude plugin list` shows the installed version, and `/gvidanto:doctor`
+names the version the session runs. A run that is under way stays as it is:
+the new version reads its state, and a run saved by an earlier version is
+migrated when it is loaded. A cloud session loads the version your account
+has when the session starts; a session that is already open keeps the
+version it started with.
+
 ### Local, from a clone or from the package
 
 Add the folder of a clone as a marketplace and install from it:
