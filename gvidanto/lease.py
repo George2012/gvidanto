@@ -119,6 +119,27 @@ def release(state: dict[str, Any], owner: str, now: str) -> bool:
     return True
 
 
+def end(state: dict[str, Any], now: str) -> str | None:
+    """End the lease whoever holds it, and return the owner whose lease was in force (``None`` when free).
+
+    Only for a record that stops every manager, as a usage limit does: the
+    session it stopped cannot give the lease back itself. The generation
+    stays, so the next manager takes a higher one and a write of the stopped
+    one is refused by it (:func:`confirm`).
+    """
+    held = holder(state, now)
+    if held is None:
+        return None
+    state["lease"] = {
+        "owner": None,
+        "generation": state["lease"]["generation"],
+        "acquired_at": None,
+        "renewed_at": None,
+        "expires_at": None,
+    }
+    return held
+
+
 def confirm(state: dict[str, Any], owner: str, held_generation: int, now: str) -> None:
     """Raise :class:`LeaseHeld` unless ``owner`` still holds the lease it took.
 

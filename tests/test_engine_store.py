@@ -329,6 +329,52 @@ class LeaseTest(Scenario):
         self.assertEqual((lease["owner"], lease["generation"]), ("session-two", 2))
         self.assertEqual([item["owner"] for item in self.events("lease_taken")], ["session-one", "session-two"])
 
+    def test_a_limit_recorded_from_a_terminal_ends_the_lease_of_the_stopped_session(self) -> None:
+        """P7 found it live: the session a usage limit stopped cannot give its lease back itself."""
+        result = self.note(self.engine(session="session-one").start(
+            {"text": REQUEST, "simulate": True, "project": "demo-lease"}))
+        self.assertEqual(result.action["action"], "SURVEY")
+        held = self.state()["lease"]
+        self.assertEqual((held["owner"], held["generation"]), ("session-one", 1))
+        # The owner types the command in a terminal: no session, so the manager of the checkout.
+        limited = self.engine().limit("2030-01-01T05:00:00Z")
+        self.assertEqual(limited.state["wait"], "WAIT_LIMIT")
+        lease = self.state()["lease"]
+        self.assertEqual((lease["owner"], lease["expires_at"], lease["generation"]), (None, None, 1))
+        (released,) = self.events("lease_released")
+        self.assertEqual((released["owner"], released["generation"], released["reason"]), ("session-one", 1, "limit"))
+        # After the reset a NEW session continues at once: it does not wait for the old lease to run out.
+        self.clock.advance(60)
+        resumed = self.note(self.engine(session="session-two").resume())
+        self.assertEqual(resumed.action["action"], "SURVEY")
+        lease = self.state()["lease"]
+        self.assertEqual((lease["owner"], lease["generation"]), ("session-two", 2))
+        # Whatever the stopped session still hands in is refused: the run has another manager now.
+        with self.assertRaises(LeaseHeld):
+            self.engine(session="session-one").submit("SURVEY", resumed.action["expected_revision"], survey_payload())
+        after = self.note(self.engine(session="session-two").submit(
+            "SURVEY", resumed.action["expected_revision"], survey_payload()))
+        self.assertEqual(after.action["action"], "ASK_OWNER")
+
+    def test_a_limited_run_holds_no_lease_after_the_last_result_came_in(self) -> None:
+        result = self.note(self.engine(session="session-one").start(
+            {"text": REQUEST, "simulate": True, "project": "demo-lease"}))
+        self.engine().limit()
+        # The result of the action issued before the limit is still taken, once, and the run is given back.
+        taken = self.note(self.engine(session="session-one").submit(
+            "SURVEY", result.action["expected_revision"], survey_payload()))
+        self.assertEqual((taken.action["action"], taken.state["wait"]), ("NONE", "WAIT_LIMIT"))
+        self.assertIsNone(self.state()["lease"]["owner"])
+        self.assertEqual(self.note(self.engine(session="session-two").resume()).action["action"], "ASK_OWNER")
+
+    def test_a_pause_from_another_session_leaves_the_lease_where_it_is(self) -> None:
+        self.note(self.engine(session="session-one").start({"text": REQUEST, "simulate": True, "project": "demo-lease"}))
+        self.engine().pause()
+        self.assertEqual(self.state()["lease"]["owner"], "session-one")
+        self.assertEqual(self.events("lease_released"), [])
+        with self.assertRaises(LeaseHeld):
+            self.engine(session="session-two").resume()
+
     def test_the_lease_lasts_while_an_agent_works_on_the_action(self) -> None:
         """Review round 1, F3: a long agent action is not handed to a second manager."""
         result = self.note(self.engine(session="session-one").start(

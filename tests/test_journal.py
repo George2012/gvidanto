@@ -174,6 +174,21 @@ class LeaseTest(unittest.TestCase):
         self.assertFalse(lease.release(self.state, ONE, T1))
         self.assertEqual(lease.acquire(self.state, TWO, T1)["generation"], 2)
 
+    def test_ending_a_lease_names_whose_it_was_and_fences_its_holder_out(self) -> None:
+        self.assertIsNone(lease.end(self.state, T0))  # nobody holds it
+        lease.acquire(self.state, ONE, T0)
+        self.assertEqual(lease.end(self.state, T1), ONE)
+        self.assertEqual((lease.holder(self.state, T1), lease.generation(self.state)), (None, 1))
+        state.validate_state(self.state)
+        self.assertIsNone(lease.end(self.state, T1))
+        # The next manager gets a higher generation, and a write of the earlier holder is refused.
+        self.assertEqual(lease.acquire(self.state, TWO, T1)["generation"], 2)
+        with self.assertRaises(LeaseHeld):
+            lease.confirm(self.state, ONE, 1, T1)
+        # A lease that ran out by itself is not ended a second time.
+        self.assertIsNone(lease.end(self.state, "2030-01-01T02:00:00Z"))
+        self.assertEqual(self.state["lease"]["owner"], TWO)
+
     def test_confirm_checks_the_holder_the_generation_and_the_time(self) -> None:
         with self.assertRaises(LeaseHeld):
             lease.confirm(self.state, ONE, 1, T0)  # nobody holds it

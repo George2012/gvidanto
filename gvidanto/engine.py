@@ -1500,6 +1500,9 @@ class Engine:
             events.append({"event": "result_repaired", "action": action_name, "notes": notes})
         settle(new, now)
         events += self._hold_for_agent(new, now)
+        if new["limit"] is not None:
+            # The last result of a limited run is in: no manager moves it until the owner resumes.
+            events += self._give_back(new, now, "limit")
         self.store.save(new, expected_revision=state["revision"], events=events)
         self._ensure_records(new)
         return self._step({})
@@ -1661,13 +1664,24 @@ class Engine:
             "until": until,
             "revision": issued if isinstance(issued, int) else state["revision"],
         }
-        # The session that reached the limit gives the run back: after the
-        # reset any session may continue it.
-        leases.release(new, self.owner, now)
+        # The session that reached the limit cannot give the run back itself,
+        # and this command may be typed in a terminal: the lease ends whoever
+        # holds it, so that after the reset any session continues (P7, D-095).
+        released = self._give_back(new, now, "limit")
         settle(new, now)
         if new != state:
-            self.store.save(new, expected_revision=state["revision"], events=[{"event": "limit_recorded", "until": until}])
+            events = [{"event": "limit_recorded", "until": until}, *released]
+            self.store.save(new, expected_revision=state["revision"], events=events)
         return self.status()
+
+    @staticmethod
+    def _give_back(state: dict[str, Any], now: str, reason: str) -> list[dict[str, Any]]:
+        """End the lease of a run that no manager may move now; the event names whose lease it was."""
+        generation = leases.generation(state)
+        owner = leases.end(state, now)
+        if owner is None:
+            return []
+        return [{"event": "lease_released", "owner": owner, "generation": generation, "reason": reason}]
 
     def resume(self, payload: Any = None) -> Result:
         """Continue the run. Resuming carries no answer and grants nothing.

@@ -290,11 +290,6 @@ listed separately in the [verification report](VERIFICATION.md).
   on the web (`docs/VERIFICATION.md`, section 7). Which pull-request events a
   scheduled task offers depends on the owner's plan and was not checked, and
   a local scheduled task was not run (D-077).
-- A limit recorded by hand (`limit --until <UTC>` in a terminal) releases
-  only the lease of the session that types it. The lease of the session the
-  limit stopped stays in force until it runs out (up to two hours while an
-  agent works). After the reset the owner resumes in that same session, or in
-  a new one once the lease has run out (P7, to be changed in P8).
 - A phase commit lives in the checkout of the session that made it until the
   module pushes it, after the agreed checks. A cloud session that ends in
   between takes the commit with it: the next session stops with

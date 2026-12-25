@@ -103,12 +103,12 @@ EVENT_NAMES = frozenset({
     "answers_recorded", "archived", "block_rechecked", "blocked", "continued", "diagnostic_method_assigned",
     "dispute_decided", "dispute_opened", "dispute_retried", "execution_ordered", "failure_recorded",
     "fix_round_granted", "gate_checked", "implemented", "implementer_blocked", "language_changed",
-    "lease_taken", "limit_cleared", "limit_recorded", "manual_edit_preserved", "merge_found",
-    "merge_not_sent", "merged", "owner_answered", "pause_requested", "phase_done", "phase_prepared",
-    "plan_recorded", "plan_shown", "post_merge_checked", "pr_opened", "pr_updated", "questions_asked",
-    "result_refused", "result_repaired", "resumed", "review_recorded", "review_requested_again",
-    "run_started", "survey_recorded", "verified", "wait_changed", "work_not_restored", "work_restored",
-    "write_intended",
+    "lease_released", "lease_taken", "limit_cleared", "limit_recorded", "manual_edit_preserved",
+    "merge_found", "merge_not_sent", "merged", "owner_answered", "pause_requested", "phase_done",
+    "phase_prepared", "plan_recorded", "plan_shown", "post_merge_checked", "pr_opened", "pr_updated",
+    "questions_asked", "result_refused", "result_repaired", "resumed", "review_recorded",
+    "review_requested_again", "run_started", "survey_recorded", "verified", "wait_changed",
+    "work_not_restored", "work_restored", "write_intended",
 })
 #: The results of the agreed checks (``gvidanto.verify``): ``ABSENT`` when no check was agreed.
 CHECK_STATUSES = ("PASS", "FAIL", "ABSENT")

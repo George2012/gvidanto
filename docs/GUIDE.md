@@ -522,13 +522,12 @@ hits the limit, record it, optionally with the reset time in UTC:
 python "<plugin>/scripts/gvidanto.py" limit --repo "<project>" --until 2030-01-31T18:00:00Z
 ```
 
-Typed by hand, the command records the limit but does not end the lease of
-the session that was stopped: the module cannot know that session from a
-terminal. After the reset, type `/gvidanto:resume` in that same session. A
-new session can take the run over only when the lease of the old one has run
-out, at most two hours after its last agent action; an earlier `resume` is
-refused and names the time. A wake-up leaves a run at a usage limit alone,
-before and after the reset time: only `resume` continues it.
+The record also ends the lease of the session that was stopped, which
+cannot give it back itself. After the reset, type `/gvidanto:resume` in that
+session or in a new one: the action that was out is issued again. Once
+another session has taken the run over, whatever the stopped one still hands
+in is refused. A wake-up leaves a run at a usage limit alone, before and
+after the reset time: only `resume` continues it.
 
 Gvidanto never switches to a paid API and does not count on one last model
 call; a sudden stop is continued from the last save. Whether paid overage is
