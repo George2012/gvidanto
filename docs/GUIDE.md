@@ -126,8 +126,9 @@ already running keeps the version it started with. Do not assume that a new
 version has arrived: `/gvidanto:doctor` names the version the session runs
 (`plugin.manifest`). In P7, after a new version was merged, the owner opened
 the plugin list at claude.ai (the plugin was listed there, and no control to
-update it was visible), and the next new session ran the new version. Whether
-a new session gets a new version without that step was not tested. When
+update it was visible; whether it was installed again there was not
+recorded), and the next new session ran the new version. Whether a new
+session gets a new version without a step at that list was not tested. When
 `doctor` names an old version, open the list at claude.ai/customize/plugins,
 install the plugin from the marketplace's list again where the page offers
 it, and start a new session.

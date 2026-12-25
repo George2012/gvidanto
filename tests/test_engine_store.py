@@ -294,6 +294,11 @@ class BranchStoreTest(Scenario):
         self.assertIn("another session", str(caught.exception))
         self.assertEqual((self.branches(self.origin), self.sha(store_branch, self.origin)), before)
         self.clock.advance(leases_module.AGENT_SECONDS + 1)
+        # The session's branch is ahead of the target, so a work tree made from it would be seen.
+        (clone / "session-note.txt").write_text("made by the session\n", encoding="utf-8", newline="\n")
+        real_git(clone, "add", "session-note.txt")
+        real_git(clone, "commit", "--quiet", "-m", "A commit of the session")
+        self.assertNotEqual(real_git(clone, "rev-parse", "HEAD").strip(), self.base_sha)
         woken = self.note(self.clone_engine(clone, session="wake-up").continue_run())
         self.assertEqual(woken.action["action"], "IMPLEMENT", woken.action)
         # The same action, issued a second time: not a new one.

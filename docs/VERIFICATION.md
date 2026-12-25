@@ -166,7 +166,8 @@ alone and with no connector. The three runs of the task
 below were started with its "Run now" button: they are manual triggers, not
 wake-ups by the schedule. No run of Gvidanto existed in the repository at
 that time. The fixes are in this phase (P7A, D-092), which raises the version
-to 0.1.1 (D-093); none of them has run in the cloud yet.
+to 0.1.1 (D-093); none of them had run in the cloud at that time, and section 7
+has what ran there later.
 
 | Check | What ran | Result |
 | --- | --- | --- |
@@ -207,7 +208,7 @@ An agreed schedule is not an observed wake-up: only the rows marked
 
 | Check | Trigger | What ran | Result |
 | --- | --- | --- | --- |
-| The version in a new cloud session | The owner | `/gvidanto:doctor` in a new interactive cloud session, after the merge of P7A. Before it the owner opened the plugin list at claude.ai, where the plugin was listed and no control to update it was visible | Manifest 0.1.1. Whether a new session gets a new version without the owner opening that list was not tested. 22 `PASS`, 0 `FAIL`, 5 `NOT_RUN`, 1 `UNSUPPORTED` (GraphQL). `github.state_branch` is `PASS` (section 6: `NOT_RUN` with HTTP 400); the unreadable signs of a deployment are named as a limit to agree on. P7A-AC4 holds live. |
+| The version in a new cloud session | The owner | `/gvidanto:doctor` in a new interactive cloud session, after the merge of P7A. Before it the owner opened the plugin list at claude.ai, where the plugin was listed and no control to update it was visible; whether the owner installed the plugin again there was not recorded | Manifest 0.1.1. Whether a new session gets a new version without a step at that list was not tested. 22 `PASS`, 0 `FAIL`, 5 `NOT_RUN`, 1 `UNSUPPORTED` (GraphQL). `github.state_branch` is `PASS` (section 6: `NOT_RUN` with HTTP 400); the unreadable signs of a deployment are named as a limit to agree on. P7A-AC4 holds live. |
 | A wake-up with no run | scheduled, 09:55 and 10:55 | The fixed prompt, with version 0.1.0 (both ran before the fixes of section 6 were merged) | `NOT_CONTINUED`: "there is no active Gvidanto run in this repository; a wake-up never starts one. Disable the scheduled task if it is no longer needed". Nothing in the repository changed. These are the first two sessions the schedule itself started. |
 | The start | The owner, 11:45 | `/gvidanto:start --store-branch --store-deploy-unknown` with a goal in one sentence (a new command with a test and a README text) in an interactive cloud session | Accepted. The target was the default branch although the clone has no `origin/HEAD` and the session works on a branch of its own (P7A-AC1 live). The branch `gvidanto/_state/main` was created with a plain push through the cloud proxy (P7A-AC3 live). Among the nine questions was the right `deploy`, asked because "deployment signs could not be read here" (P7A-AC2 live). The owner answered three product questions and granted six rights; the plan had one phase. Six state commits, one per save, each on the one before. |
 | Session A stops | The owner, 11:49 | The owner stopped the session right after the Implementer of the phase was launched | Last save 11:49:21: stage `IMPLEMENT`, no commit of the phase, no phase branch on GitHub, no pull request. Lease generation 1, held for the agent until 13:49:21. The session did nothing after that. |

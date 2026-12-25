@@ -82,11 +82,14 @@ def render(found: dict[str, Any]) -> str:
         )
     automation = found["automation"]
     if automation is not None:
+        # A list GitHub refused to show is "not readable", never "none": what cannot be read may exist (D-092).
+        unread = set(automation.get("unreadable") or ())
+        environments = quoted_names(automation["environments"]) or "none"
+        deployments = "yes" if automation.get("deployments") else "none"
         lines.append(
             f"Automation: workflows {quoted_names(automation['workflows']) or 'none'}; "
-            f"environments {quoted_names(automation['environments']) or 'none'}; "
-            f"recorded deployments {'yes' if automation.get('deployments') else 'none'}"
-            + (f"; not readable: {', '.join(automation['unreadable'])}" if automation.get("unreadable") else "")
+            f"environments {'not readable' if 'environments' in unread else environments}; "
+            f"recorded deployments {'not readable' if 'deployments' in unread else deployments}"
         )
     if repo is not None and repo.get("pages"):
         # Read with the repository, so it is shown also when the other signs could not be read.
