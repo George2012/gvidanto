@@ -28,7 +28,7 @@ def minimal() -> dict:
         "timezone": None,
         "repo": {"host": None, "slug": None, "target": "main", "backend": "none", "push": False},
         "request": {"text": "Add report export", "plan_source": None, "plan_only": False, "requester": None,
-                    "merge_method": None},
+                    "merge_method": None, "target_checks": "auto"},
         "mode": "GOAL",
         "detection": {"mode": "GOAL", "stages": [], "evidence": [], "ambiguous_order": False},
         "prep": "SURVEY",
@@ -903,7 +903,7 @@ class NewStateTest(unittest.TestCase):
         expected["repo"] = {"host": "github.example", "slug": "example/reports", "target": "release/1.x",
                             "backend": "sim", "push": True}
         expected["request"] = {"text": "Phase 1: CSV", "plan_source": source, "plan_only": True, "requester": "demo",
-                               "merge_method": None}
+                               "merge_method": None, "target_checks": "auto"}
         self.assertEqual(value, expected)
 
     def test_a_new_run_inherits_nothing(self):
@@ -1205,6 +1205,8 @@ class IdentifierTest(unittest.TestCase):
 def before_schema_6(value: dict) -> dict:
     """``value`` without the fields schema 6 added: the wake-ups, who acts on a wait and by when, a phase's wait."""
     value.pop("wakeups", None)
+    if isinstance(value.get("request"), dict):
+        value["request"].pop("target_checks", None)
     if isinstance(value.get("wait"), dict):
         value["wait"].pop("actor", None)
         value["wait"].pop("deadline", None)
@@ -1654,6 +1656,15 @@ class OperationsAndLeaseTest(unittest.TestCase):
         wrong["request"]["merge_method"] = "octopus"
         with self.assertRaises(ValidationError):
             state.validate_state(wrong)
+        for odd in ("sometimes", None, True):
+            wrong = copy.deepcopy(value)
+            wrong["request"]["target_checks"] = odd
+            with self.assertRaises(ValidationError) as caught:
+                state.validate_state(wrong)
+            self.assertIn("request.target_checks: expected one of auto, required", caught.exception.problems)
+        asked = copy.deepcopy(value)
+        asked["request"]["target_checks"] = "required"
+        self.assertEqual(state.validate_state(asked)["request"]["target_checks"], "required")
 
     def test_a_state_of_the_fifth_schema_gets_its_waits_named_and_no_counted_wake_up(self):
         """P8-AC1, P8-AC2: schema 5 named neither who acts on a wait nor a deadline, and counted no wake-up."""
@@ -1674,6 +1685,9 @@ class OperationsAndLeaseTest(unittest.TestCase):
                 new = state.upgrade(old)
                 self.assertEqual(old, before)
                 self.assertEqual(state.validate_state(new), migrated(expected))
+                # P8-AC3: an earlier run never waited for the remote checks of a merge commit, and still does not.
+                self.assertEqual(new["request"]["target_checks"], "auto")
+                self.assertNotIn("target_checks", old["request"])
                 # Brought forward once more, or stored and read again, it stays as it is.
                 self.assertIs(state.upgrade(new), new)
         # A schema-5 state that already carries a field of schema 6 is not guessed at.
@@ -1685,6 +1699,7 @@ class OperationsAndLeaseTest(unittest.TestCase):
             lambda odd: odd["wait"].update(actor="owner"),
             lambda odd: odd["wait"].update(deadline=None),
             lambda odd: odd["execution"]["phases"]["P2"].update(waiting=None),
+            lambda odd: odd["request"].update(target_checks="auto"),
         ):
             odd = copy.deepcopy(plain)
             change(odd)

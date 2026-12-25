@@ -627,6 +627,7 @@ class ReviewRoundFourTest(RecordsCase):
         state["schema"] = 3
         for key in ("loop_limits", "issued", "limit", "answers", "wakeups"):
             state.pop(key, None)
+        state["request"].pop("target_checks", None)
         for key in ("actor", "deadline"):
             (state["wait"] or {}).pop(key, None)
         for record in state["execution"]["phases"].values():
@@ -672,6 +673,7 @@ class ReviewRoundFiveTest(RecordsCase):
         state["schema"] = 3
         for key in ("loop_limits", "issued", "limit", "answers", "wakeups"):
             state.pop(key, None)
+        state["request"].pop("target_checks", None)
         for key in ("actor", "deadline"):
             (state["wait"] or {}).pop(key, None)
         for record in state["execution"]["phases"].values():

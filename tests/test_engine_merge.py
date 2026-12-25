@@ -32,7 +32,7 @@ from _engine_support import (  # noqa: F401  (setUpModule is called by unittest)
 from gvidanto import render
 from gvidanto.clock import seconds_between
 from gvidanto import lease as leases_module
-from gvidanto.errors import LeaseHeld, NotContinued
+from gvidanto.errors import LeaseHeld, NotContinued, ValidationError
 from gvidanto import errors as errors_module
 from gvidanto import engine as engine_module
 from gvidanto.engine import BLOCKS, Engine
@@ -1392,6 +1392,212 @@ class OutsideWaitTest(MergeScenario):
         self.assertIn(render.NO_WAKEUP, status.text)
         self.assertIn("Wake-ups: manual operation", status.text)
         self.assertNotIn(render.WAKEUP_AGREED, status.text)
+
+
+class TargetChecksTest(MergeScenario):
+    """P8-AC3: the checks of the target branch are read on the merge commit itself, before the phase is done.
+
+    Fixture-based CI evidence: every result here is one the simulator was
+    told to report. No hosted CI system ran, and nothing below shows how a
+    hosted one behaves.
+    """
+
+    WAKE = "wake-up-session"
+    GREEN = [{"name": "tests"}]
+    RUNNING = [{"name": "tests", "status": "in_progress", "conclusion": None}]
+
+    def merged(self, after: Any, **request: Any) -> engine_module.Result:
+        """Phase P1 through its merge; right after it, ``after(sim, merge_sha)`` changes what "GitHub" reports."""
+        real = Engine._merge
+
+        def merge_then(engine: Engine, state: Any, pending: Any, now: str) -> Any:
+            events = real(engine, state, pending, now)
+            self.merge_sha = self.git(self.origin, "rev-parse", "refs/heads/main").strip()
+            after(self.sim(), self.merge_sha)
+            return events
+
+        with mock.patch.object(Engine, "_merge", merge_then):
+            return self.to_gate(**request)
+
+    def wake(self) -> Any:
+        self.clock.advance(leases_module.DEFAULT_SECONDS + 1)
+        return self.note(self.engine(session=self.WAKE).continue_run())
+
+    def checked(self) -> dict[str, Any]:
+        return self.events("post_merge_checked")[-1]["target_checks"]
+
+    def assert_done_once(self) -> None:
+        self.assertEqual(self.record()["stage"], "DONE")
+        self.assertEqual(len(self.events("phase_done")), 1)
+        self.assertEqual([entry["status"] for entry in self.merges()], ["done"])
+
+    def test_a_green_result_of_the_merge_commit_is_recorded_and_the_phase_is_done_once(self) -> None:
+        result = self.merged(lambda sim, sha: sim.set_check_runs(sha, self.GREEN))
+        self.assertEqual((result.action["action"], result.action["reason"]), ("NONE", engine_module.DONE_REASON))
+        self.assertEqual(self.record()["merge"]["merge_sha"], self.merge_sha)
+        self.assertEqual((self.checked()["outcome"], self.checked()["sha"]), ("success", self.merge_sha))
+        self.assert_done_once()
+        # Stepping, resuming and a wake-up change nothing about a finished phase.
+        self.engine().step()
+        self.engine().resume()
+        self.assert_done_once()
+
+    def test_green_checks_of_the_pull_request_do_not_count_for_the_merge_commit(self) -> None:
+        """Stale green: the head was green, the merge commit is another commit and fails."""
+        failed = [{"name": "tests", "conclusion": "failure"}]
+        result = self.merged(lambda sim, sha: sim.set_check_runs(sha, failed),
+                             plan=two_phase_plan())
+        head = self.inputs["head_sha"]
+        self.assertNotEqual(head, self.merge_sha)
+        self.sim().set_check_runs(head, self.GREEN)
+        reason = result.action["reason"]
+        self.assertTrue(reason.startswith(BLOCKS["target_checks_failed"].reason), reason)
+        for part in (self.merge_sha[:7], "tests"):
+            self.assertIn(part, reason)
+        self.assertEqual((result.state["wait"], self.record()["stage"]), ("BLOCKED", "POST_MERGE"))
+        self.assertNotIn("P2", self.state()["execution"]["phases"])  # the next phase does not start
+        again = self.note(self.engine().resume())
+        self.assertTrue(again.action["reason"].startswith(BLOCKS["target_checks_failed"].reason))
+        self.assertEqual(self.events("phase_done"), [])
+
+    def test_a_cancelled_check_stops_and_a_rerun_that_passes_advances_exactly_once(self) -> None:
+        cancelled = [{"name": "tests", "conclusion": "cancelled"}]
+        result = self.merged(lambda sim, sha: sim.set_check_runs(sha, cancelled))
+        self.assertTrue(result.action["reason"].startswith(BLOCKS["target_checks_failed"].reason), result.action["reason"])
+        # A wake-up leaves the stop to the owner.
+        self.clock.advance(leases_module.DEFAULT_SECONDS + 1)
+        self.assert_refused(NotContinued, lambda: self.engine(session=self.WAKE).continue_run(), "waits for the owner")
+        # The check is run again on GitHub and passes: the owner's resume reads the merge commit again.
+        self.sim().set_check_runs(self.merge_sha, self.GREEN)
+        result = self.note(self.engine().resume())
+        self.assertEqual((result.action["action"], result.action["reason"]), ("NONE", engine_module.DONE_REASON))
+        self.assert_done_once()
+        self.engine().resume()
+        self.assert_done_once()
+
+    def test_running_checks_are_a_wait_that_a_restart_and_a_wake_up_take_up_again(self) -> None:
+        result = self.merged(lambda sim, sha: sim.set_check_runs(sha, self.RUNNING))
+        self.assertEqual((result.action["action"], result.state["wait"]), ("ESCALATE", "WAIT_CHECKS"))
+        wait = self.state()["wait"]
+        self.assertTrue(wait["observation"].startswith(BLOCKS["target_checks_wait"].reason), wait["observation"])
+        self.assertIn(self.merge_sha[:7], wait["observation"])
+        self.assertEqual((wait["actor"], wait["wake"]), ("checks", "none"))
+        waiting = dict(self.record()["waiting"])
+        self.assertEqual(waiting["kind"], "target_checks")
+        self.assertEqual(seconds_between(waiting["since"], waiting["deadline"]), engine_module.CHECKS_WAIT_SECONDS)
+        self.assertEqual((self.record()["stage"], self.events("phase_done")), ("POST_MERGE", []))
+        # A new session, hours later, reads the same wait from the store.
+        self.clock.advance(3 * 3600)
+        again = self.note(self.engine(session="another-session").resume())
+        self.assertEqual(again.state["wait"], "WAIT_CHECKS")
+        self.assertEqual((self.record()["waiting"]["since"], self.record()["waiting"]["rechecks"]), (waiting["since"], 1))
+        self.assertEqual(self.wake().state["wait"], "WAIT_CHECKS")
+        self.sim().set_check_runs(self.merge_sha, self.GREEN)
+        woken = self.wake()
+        self.assertEqual((woken.action["action"], woken.action["reason"]), ("NONE", engine_module.DONE_REASON))
+        self.assert_done_once()
+        self.assertIsNone(self.record()["waiting"])
+        self.assertEqual(self.state()["wakeups"]["observed"], 2)
+
+    def test_a_wait_for_the_target_checks_that_ran_out_is_a_stop_for_the_owner(self) -> None:
+        self.merged(lambda sim, sha: sim.set_check_runs(sha, self.RUNNING))
+        deadline = self.record()["waiting"]["deadline"]
+        self.clock.advance(engine_module.CHECKS_WAIT_SECONDS + 1)
+        result = self.note(self.engine().resume())
+        self.assertEqual(result.state["wait"], "BLOCKED")
+        self.assertTrue(result.action["reason"].startswith(BLOCKS["wait_expired"].reason), result.action["reason"])
+        for part in ("the checks of the target branch", deadline):
+            self.assertIn(part, result.action["reason"])
+        self.assertEqual((self.record()["stage"], self.events("phase_done")), ("POST_MERGE", []))
+
+    def test_unreadable_results_stop_with_what_was_not_read(self) -> None:
+        cases = {
+            "the service did not answer": errors_module.GitHubError("the service did not answer", status=503),
+            "API rate limit exceeded": errors_module.RateLimited("API rate limit exceeded", status=403, retry_after=120),
+            "Resource not accessible": errors_module.Forbidden("Resource not accessible", status=403),
+        }
+        result = self.to_gate(hold=self.needs_approval)  # held at the gate: the merge comes with the next resume
+        self.approve()
+        sim = self.sim()
+        failure = next(iter(cases.values()))
+        real = type(sim).list_check_runs
+        head = self.inputs["head_sha"]
+
+        def unreadable(github: Any, sha: str) -> Any:
+            if sha == head:
+                return real(github, sha)
+            raise self.failure
+
+        self.failure = failure
+        with mock.patch.object(type(sim), "list_check_runs", unreadable):
+            result = self.note(self.engine(github=sim).resume())
+            self.assertTrue(result.action["reason"].startswith(BLOCKS["post_merge_unknown"].reason), result.action["reason"])
+            self.assertEqual((result.state["wait"], self.record()["stage"]), ("BLOCKED", "POST_MERGE"))
+            for text, error in cases.items():
+                with self.subTest(case=text):
+                    self.failure = error
+                    result = self.note(self.engine(github=sim).resume())
+                    reason = result.action["reason"]
+                    self.assertTrue(reason.startswith(BLOCKS["post_merge_unknown"].reason), reason)
+                    self.assertIn(text, reason)
+                    if isinstance(error, errors_module.RateLimited):
+                        self.assertIn("GitHub asks to wait 120 s", reason)
+                    self.assertEqual(self.events("phase_done"), [])
+        # Once the results can be read, and there are none in a repository without workflows, the phase is done.
+        result = self.note(self.engine().resume())
+        self.assertEqual((result.action["action"], result.action["reason"]), ("NONE", engine_module.DONE_REASON))
+        self.assertEqual(self.checked()["outcome"], "no_ci")
+        self.assert_done_once()
+
+    def test_a_target_that_moved_on_does_not_change_which_commit_is_read(self) -> None:
+        def move(sim: Any, sha: str) -> None:
+            sim.set_check_runs(sha, self.RUNNING)
+            self.tip = self.push_to_target({"notes.txt": "somebody else's commit\n"})
+            sim.set_check_runs(self.tip, self.GREEN)  # green on the tip, running on the merge commit
+
+        result = self.merged(move)
+        self.assertNotEqual(self.tip, self.merge_sha)
+        self.assertEqual(result.state["wait"], "WAIT_CHECKS")
+        self.assertIn(self.merge_sha[:7], self.state()["wait"]["observation"])
+        # Now the other way round: the tip fails, the merge commit is green.
+        self.sim().set_check_runs(self.tip, [{"name": "tests", "conclusion": "failure"}])
+        self.sim().set_check_runs(self.merge_sha, self.GREEN)
+        result = self.note(self.engine().resume())
+        self.assertEqual((result.action["action"], result.action["reason"]), ("NONE", engine_module.DONE_REASON))
+        self.assertEqual((self.checked()["outcome"], self.checked()["sha"]), ("success", self.merge_sha))
+        self.assert_done_once()
+
+    def test_nothing_reported_goes_on_by_default_and_says_so(self) -> None:
+        def workflows(sim: Any, head: str) -> None:
+            sim.set_automation(workflows=["ci.yml"])
+            sim.set_check_runs(head, self.GREEN)
+
+        # A merge into a branch with workflows may deploy and may cost build minutes: the owner allowed both.
+        self.rights = ("push", "pull_request", "merge", "deploy", "paid")
+        result = self.to_gate(hold=workflows)
+        self.assertEqual((result.action["action"], result.action["reason"]), ("NONE", engine_module.DONE_REASON))
+        self.assertEqual(self.state()["request"]["target_checks"], "auto")
+        self.assertEqual(self.checked()["outcome"], "not_reported")
+        self.assert_done_once()
+
+    def test_required_target_checks_wait_for_a_result_and_never_take_silence_for_one(self) -> None:
+        result = self.to_gate(target_checks="required")
+        self.assertEqual(self.state()["request"]["target_checks"], "required")
+        self.assertEqual((result.action["action"], result.state["wait"]), ("ESCALATE", "WAIT_CHECKS"))
+        wait = self.state()["wait"]
+        self.assertTrue(wait["observation"].startswith(BLOCKS["target_checks_wait"].reason), wait["observation"])
+        self.assertIn("no result was reported", wait["observation"])
+        self.assertEqual((self.record()["stage"], self.record()["waiting"]["kind"]), ("POST_MERGE", "target_checks"))
+        merge_sha = self.record()["merge"]["merge_sha"]
+        self.sim().set_check_runs(merge_sha, self.GREEN)
+        result = self.note(self.engine().resume())
+        self.assertEqual((result.action["action"], result.action["reason"]), ("NONE", engine_module.DONE_REASON))
+        self.assertEqual(self.checked()["outcome"], "success")
+        self.assert_done_once()
+
+    def test_an_unknown_value_of_the_option_is_refused_before_anything_is_started(self) -> None:
+        self.assert_refused(ValidationError, lambda: self.start(target_checks="sometimes"), "target_checks")
+        self.assertFalse((self.root / "projects").exists())
 
 
 if __name__ == "__main__":

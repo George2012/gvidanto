@@ -164,7 +164,7 @@ class SkillDefinitionsTest(unittest.TestCase):
         self.assertEqual(
             sorted(json.loads(request[0])),
             ["language", "loop", "merge_method", "plan_file", "plan_only", "simulate", "store", "store_deploy_unknown",
-             "store_public", "target", "text"],
+             "store_public", "target", "target_checks", "text"],
         )
 
     def test_start_can_pass_every_option_of_a_request(self) -> None:
@@ -176,8 +176,8 @@ class SkillDefinitionsTest(unittest.TestCase):
         self.assertEqual(set(engine._REQUEST_KEYS) - set(template), {"grants", "project"})
         flat = " ".join(body.split())
         hint = str(fields["argument-hint"])
-        for option in ("--store-public", "--store-deploy-unknown", "--merge-method", "--same-error", "--fix-rounds",
-                       "--after-analysis"):
+        for option in ("--store-public", "--store-deploy-unknown", "--merge-method", "--target-checks", "--same-error",
+                       "--fix-rounds", "--after-analysis"):
             with self.subTest(option=option):
                 self.assertIn(option, hint)
                 self.assertIn(f"`{option}", flat)
@@ -189,8 +189,10 @@ class SkillDefinitionsTest(unittest.TestCase):
                     self.assertIn(field, template)
         # Loop limits as the skill describes them are accepted.
         filled = dict(template, merge_method="rebase", store_public=True, store_deploy_unknown=True,
-                      loop={"same_error": 3, "fix_rounds": 5, "after_analysis": 2})
+                      target_checks="required", loop={"same_error": 3, "fix_rounds": 5, "after_analysis": 2})
         self.assertEqual(engine.validate_request(filled)["merge_method"], "rebase")
+        self.assertEqual(engine.validate_request(filled)["target_checks"], "required")
+        self.assertEqual(engine.validate_request(template)["target_checks"], "auto")
 
     def test_manager_rules_are_stated_where_the_loop_runs(self) -> None:
         for name in ("start", "resume"):

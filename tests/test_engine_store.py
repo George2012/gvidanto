@@ -159,6 +159,43 @@ class BranchStoreTest(Scenario):
             self.start(store="branch")
         self.assertEqual(self.branches(self.origin), ["main"])
 
+    def test_rules_that_cannot_be_read_prevent_the_write_whatever_was_accepted(self) -> None:
+        """P8-AC4, D-047: a rule that was not read is not "no rule". Nothing is pushed, and no option sets it aside."""
+        accepted = {"store_public": True, "store_deploy_unknown": True}
+        cases = {
+            "rules: rulesets could not be read": lambda sim: sim.set_rules("gvidanto/_state/main", unreadable=["rulesets"]),
+            "rules: merge_queue is not understood": lambda sim: sim.set_rules("gvidanto/_state/main", unknown=["merge_queue"]),
+        }
+        for expected, change in cases.items():
+            with self.subTest(case=expected):
+                change(self.engine().github)
+                for options in ({}, accepted):
+                    with self.assertRaises(ProjectError) as caught:
+                        self.start(store="branch", **options)
+                    text = str(caught.exception)
+                    self.assertIn(expected, text)
+                    self.assertIn("without store=branch", text)  # the supported way on: the local store
+                    self.assertEqual(self.branches(self.origin), ["main"])
+                    self.assertFalse((self.root / "projects").exists())
+        # The read itself fails: the same refusal, before anything exists.
+        sim = self.engine().github
+        sim.set_rules("gvidanto/_state/main")
+        down = errors_module.GitHubError("the service did not answer", status=503)
+        with mock.patch.object(type(sim), "branch_rules", side_effect=down):
+            for options in ({}, accepted):
+                with self.assertRaises(ProjectError) as caught:
+                    self.start(store="branch", **options)
+                self.assertIn("the rules of gvidanto/_state/main could not be read", str(caught.exception))
+                self.assertIn("without store=branch", str(caught.exception))
+                self.assertEqual(self.branches(self.origin), ["main"])
+                self.assertFalse((self.root / "projects").exists())
+        # The same request without the service branch starts, in this checkout: the run is kept and continued here.
+        result = self.start()
+        self.assertEqual(result.action["action"], "SURVEY")
+        self.assertEqual(self.branches(self.origin), ["main"])
+        self.assertTrue((self.root / "projects" / result.state["project_id"] / "state.json").is_file())
+        self.assertEqual(self.engine().resume().action["action"], "SURVEY")
+
     def test_a_public_repository_needs_the_owner_to_accept_a_public_memory(self) -> None:
         """Review of phase 2, finding 2 (R-STORE-2, D-047)."""
         self.engine().github.set_repo(private=False)

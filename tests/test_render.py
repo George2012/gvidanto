@@ -29,7 +29,7 @@ def base():
         "language": None, "timezone": None,
         "repo": {"host": None, "slug": None, "target": "main", "backend": "none", "push": False},
         "request": {"text": "Add report export", "plan_source": None, "plan_only": False, "requester": None,
-                    "merge_method": None},
+                    "merge_method": None, "target_checks": "auto"},
         "mode": "GOAL",
         "detection": {"mode": "GOAL", "stages": [], "evidence": [], "ambiguous_order": False},
         "prep": "SURVEY", "survey": None, "questions": [], "grants": [], "agreed_checks": [],

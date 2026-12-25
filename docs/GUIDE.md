@@ -444,9 +444,32 @@ shell, and GitHub is read and written only through REST with `gh api`.
    refuses on a new commit after the passing review, a base change, a failing
    or missing check, an unreadable rule or fake approval text.
 7. When the gate allows it and you gave the right to merge, the module merges
-   once, with the verified head SHA and a method the repository allows,
-   confirms the merge on the target, and runs the checks there.
-8. Only then does the next phase start, from the updated target.
+   once, with the verified head SHA and a method the repository allows, and
+   confirms the merge on the target.
+8. It reads the remote checks of the merge commit itself (see below), then
+   runs the agreed checks on the target as fetched.
+9. Only then does the next phase start, from the updated target.
+
+**The checks of the target branch after a merge.** A green pull request says
+nothing about the commit the merge made: it is another commit. So after a
+merge the module reads the check runs and statuses of exactly the merge commit
+GitHub names, never those of the pull request's head and never those of a
+later commit on the target:
+
+| What the merge commit shows | What happens |
+| --- | --- |
+| The checks passed | The agreed local checks run on the target; the phase is done, once |
+| Checks are running | The run waits (`WAIT_CHECKS`), up to 24 hours; `/gvidanto:resume` or an agreed wake-up reads them again, in any session |
+| A check failed or was cancelled | The run stops; the next phase does not start. Repair the target or run the check again on GitHub, then `/gvidanto:resume` |
+| The results could not be read (no answer, a rate limit, no access) | The run stops and names what was not read; unread results never count as passed |
+| Nothing was reported | By default the phase goes on and the journal says that no result was reported. With `--target-checks required` the run waits for a result and never takes silence for a pass |
+
+Use `/gvidanto:start --target-checks required ...` when your repository runs
+its checks on the target branch after a merge and you want every phase to
+wait for them. Leave it out when checks run only on pull requests: a merge
+commit then never gets a result, and a required one would wait until its
+deadline. A project without remote CI needs nothing: its agreed local checks
+decide, as before.
 
 `--simulate` keeps the pull requests in a simulator in your checkout and
 pushes nothing, so such a run stops at the merge gate of its first phase.
@@ -481,6 +504,34 @@ pushes nothing, so such a run stops at the merge gate of its first phase.
   first checkout is deleted, and a fresh clone with a new session finishes the
   run without repeating a push, a pull request or a merge.
 
+**When the service branch is refused.** `--store-branch` is refused, before
+anything is written or pushed, when a push to the branch could do more than
+store the run or when that cannot be ruled out (D-047):
+
+- the repository has an active workflow, or a sign of a deployment (an
+  environment, a deployment, GitHub Pages) was read;
+- a rule governs the service branch (restricted updates, required checks,
+  approvals or signatures);
+- the rules of the branch, the workflows or the visibility of the repository
+  could not be read, or a rule is of a kind this version does not understand.
+  A rule that was not read is never taken for "no rule", and no option sets
+  this aside: `--store-public` and `--store-deploy-unknown` each accept one
+  named risk and nothing else.
+
+There is no way around the refusal and nothing to install. The supported way
+on is the local store: start the same task without `--store-branch`. Such a
+run lives in `.gvidanto/` of this checkout and is continued there:
+
+- a new session on the same machine and in the same checkout continues with
+  `/gvidanto:resume`, after a crash or a restart too, because the state is
+  saved after every step;
+- a local scheduled task of Claude Code that opens a session in that same
+  checkout can wake it, where your Claude Code offers one and you agreed to
+  wake-ups;
+- another machine, a fresh clone and a cloud session cannot see the run.
+  Keep the checkout until the run is finished; `/gvidanto:status` shows where
+  it stands.
+
 ## Isolation between tasks
 
 - One active run per project. A second `start` shows the active run instead
@@ -507,7 +558,7 @@ what was observed last, what comes next, and whether anything will wake it up.
 | `IDLE` | The result of an issued agent action is overdue | `/gvidanto:resume` issues the same action again |
 | `NEEDS_OWNER` | A question, a plan to show, or a stop that needs your decision | Your answer in a real message |
 | `WAIT_LIMIT` | The Claude usage limit was recorded | `/gvidanto:resume` when the limit has reset |
-| `WAIT_CHECKS` | Checks of the pull request have not finished, or a required check has not reported | `/gvidanto:resume`, or a wake-up you agreed to; after 24 hours you decide |
+| `WAIT_CHECKS` | Checks of the pull request, or of the merge commit on the target branch, have not finished, or a required check has not reported | `/gvidanto:resume`, or a wake-up you agreed to; after 24 hours you decide |
 | `WAIT_EXTERNAL_REVIEW` | A rule of the target branch asks for a person's approval on GitHub, or a reviewer requested changes there | `/gvidanto:resume`, or a wake-up you agreed to; after 7 days you decide |
 | `NO_WAKEUP` | A stop that waits for another outside fact: GitHub did not answer, unknown costs, an unknown merge state | `/gvidanto:resume`, or a wake-up you agreed to |
 | `PAUSED` | You paused the run | Only `/gvidanto:resume` |
@@ -744,7 +795,7 @@ the plugin takes the same commands by hand; every command of a run takes
 | `scripts/gvidanto.py actions` | Print the closed list of actions and who performs each |
 | `scripts/gvidanto.py version` | Print the version |
 | `scripts/gvidanto.py observe` | A read-only look at one pull request as the merge gate sees it (`--pr N`) |
-| `scripts/gvidanto.py start` | Start a run (`--text` or `--request-json`, `--plan`, `--target`, `--plan-only`, `--simulate`, `--store`, `--store-public`, `--store-deploy-unknown`, `--merge-method`) |
+| `scripts/gvidanto.py start` | Start a run (`--text` or `--request-json`, `--plan`, `--target`, `--plan-only`, `--simulate`, `--store`, `--store-public`, `--store-deploy-unknown`, `--merge-method`, `--target-checks`) |
 | `scripts/gvidanto.py step` | Perform the module's own actions and print the next one |
 | `scripts/gvidanto.py submit` | Hand in the result of the pending action (`--action`, `--revision`, `--result-file` or `--empty`) |
 | `scripts/gvidanto.py status` | Where the run stands; changes nothing |

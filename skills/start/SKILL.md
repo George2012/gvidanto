@@ -2,7 +2,7 @@
 name: start
 description: Start a Gvidanto project in this repository, or show the next step of the one that is already running. Use when the user runs /gvidanto:start, or asks Gvidanto to build, add or change something through phases, pull requests and independent review, or hands over a plan to carry out.
 disable-model-invocation: true
-argument-hint: "<what to build> | --plan FILE [--target BRANCH] [--plan-only] [--simulate] [--store-branch] [--store-public] [--store-deploy-unknown] [--merge-method merge|squash|rebase] [--same-error N] [--fix-rounds N] [--after-analysis N]"
+argument-hint: "<what to build> | --plan FILE [--target BRANCH] [--plan-only] [--simulate] [--store-branch] [--store-public] [--store-deploy-unknown] [--merge-method merge|squash|rebase] [--target-checks required] [--same-error N] [--fix-rounds N] [--after-analysis N]"
 allowed-tools:
   - Bash(python3 "${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py" *)
   - Bash(python "${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py" *)
@@ -36,6 +36,7 @@ these fields:
   "store_public": false,
   "store_deploy_unknown": false,
   "merge_method": null,
+  "target_checks": "auto",
   "loop": null,
   "language": "en"
 }
@@ -44,7 +45,7 @@ these fields:
 - `text`: what the user asks for, in their own words, unchanged and
   untranslated. The options `--plan FILE`, `--target BRANCH`, `--plan-only`,
   `--simulate`, `--store-branch`, `--store-public`, `--store-deploy-unknown`,
-  `--merge-method`, `--same-error`, `--fix-rounds` and `--after-analysis` are
+  `--merge-method`, `--target-checks`, `--same-error`, `--fix-rounds` and `--after-analysis` are
   not part of the request: leave them out of `text` and set the fields below instead. With
   `--plan FILE` and no other text, use a short sentence such as "Carry out
   the plan in FILE".
@@ -66,6 +67,9 @@ these fields:
   refused: show the refusal and let the user decide.
 - `merge_method`: the method after `--merge-method` (`"merge"`, `"squash"`
   or `"rebase"`), else `null`.
+- `target_checks`: `"required"` only when the user gave
+  `--target-checks required` (the run then waits for a result of the remote
+  checks on every merge commit of the target branch), else `"auto"`.
 - `loop`: `null`, or an object with only the counters the user gave:
   `"same_error"` from `--same-error N`, `"fix_rounds"` from `--fix-rounds N`,
   `"after_analysis"` from `--after-analysis N`, each a whole number, for

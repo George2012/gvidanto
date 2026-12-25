@@ -67,6 +67,7 @@ from gvidanto.state import (
     ANSWER_STOPS,
     GRANT_DECISIONS,
     MERGE_METHODS,
+    TARGET_CHECKS,
     PERMISSION_KINDS,
     grant_for,
     is_granted,
@@ -133,7 +134,7 @@ NO_RUN_REASON = "there is no Gvidanto run in this project"
 
 _REQUEST_KEYS = {
     "text", "plan_file", "target", "project", "language", "plan_only", "simulate", "grants", "store", "store_public",
-    "store_deploy_unknown", "merge_method", "loop",
+    "store_deploy_unknown", "merge_method", "loop", "target_checks",
 }
 #: The order in which a merge method is chosen when the plan and the request name none
 #: the repository allows (D-056).
@@ -326,6 +327,22 @@ BLOCKS: Mapping[str, Block] = {
         "Do you want to read the reviews again now?",
         wait_state="WAIT_EXTERNAL_REVIEW",
         wake="none",
+    ),
+    "target_checks_wait": Block(
+        "the checks of the target branch have not finished on the merge commit",
+        "The merge is on the target branch. The phase is done only when the checks of that merge commit have "
+        "passed: results of the pull request do not count for it. Nothing watches them: they are read again on "
+        "resume and on a wake-up you agreed to, until the deadline of the wait.",
+        "Do you want to read the checks of the merge commit again now?",
+        wait_state="WAIT_CHECKS",
+        wake="none",
+    ),
+    "target_checks_failed": Block(
+        "a check of the target branch failed on the merge commit",
+        "The merge is on the target branch and a remote check of that merge commit failed or was cancelled. The "
+        "next phase does not start. Repair the target branch, or run the check again on GitHub; resume reads the "
+        "results of the merge commit again.",
+        "Do you want to repair the target branch, or run the check again?",
     ),
     "wait_expired": Block(
         "a wait outside the run reached its deadline",
@@ -794,6 +811,8 @@ def validate_request(request: Any) -> dict[str, Any]:
         problems.append(f"request.store: expected {' or '.join(STORE_KINDS)}")
     if request.get("merge_method") is not None and request.get("merge_method") not in MERGE_METHODS:
         problems.append(f"request.merge_method: expected {', '.join(MERGE_METHODS)} or null")
+    if request.get("target_checks") is not None and request.get("target_checks") not in TARGET_CHECKS:
+        problems.append(f"request.target_checks: expected {' or '.join(TARGET_CHECKS)}")
     if request.get("loop") is not None:
         problems.extend(loop_limit_problems(request["loop"], "request.loop"))
     target, project, language = request.get("target"), request.get("project"), request.get("language")
@@ -838,6 +857,7 @@ def validate_request(request: Any) -> dict[str, Any]:
         "store_public": request.get("store_public", False),
         "store_deploy_unknown": request.get("store_deploy_unknown", False),
         "merge_method": request.get("merge_method"),
+        "target_checks": request.get("target_checks") or "auto",
         "loop": state_loop_limits(request.get("loop")),
     }
 
@@ -1522,6 +1542,7 @@ class Engine:
             language=wanted["language"],
             merge_method=wanted["merge_method"],
             loop=wanted["loop"],
+            target_checks=wanted["target_checks"],
         )
         for item in wanted["grants"]:
             # A decision given with the request is stored like an answer:
@@ -3133,6 +3154,19 @@ class Engine:
         code = "gate_wait" if decision.retry else "gate_refused"
         return [event, _block(state, code, now=now, detail=reasons, recheck=True)]
 
+    def _target_results(self, hub: Any, merge_sha: str) -> ciwait.Results:
+        """The remote results of one commit of the target, read with the bounds of every wait for results.
+
+        Whether the repository has workflows decides only how "nothing was
+        reported" is named; when that cannot be read, workflows are assumed,
+        as the merge gate assumes them.
+        """
+        try:
+            workflows = bool(hub.automation().workflows)
+        except GitHubError:
+            workflows = True
+        return ciwait.wait(hub, merge_sha, required=(), workflows=workflows, limit=self.wait_limit, sleep=self._sleep)
+
     def _merge_method(self, state: dict[str, Any], phase_id: str, facts: Any, *, linear: bool = False) -> str | None:
         """The method of the owner's request, then of the plan, when the repository allows it; else the first allowed.
 
@@ -3397,6 +3431,26 @@ class Engine:
         if not contained.ok:
             detail = f"merge commit {_short(merge_sha)} is not in the history of {target} at {_short(target_sha)}"
             return [_block(state, "post_merge_failed", now=now, detail=detail, recheck=True)]
+        # The remote checks of the target are those of the merge commit itself: results of the
+        # pull request's head belong to another commit, and so do those of a later commit (P8-AC3).
+        waited, record["waiting"] = record["waiting"], None
+        results = self._target_results(hub, merge_sha)
+        required = state["request"]["target_checks"] == "required"
+        where = f"merge commit {_short(merge_sha)} of pull request #{number}"
+        if results.outcome in (ciwait.UNAVAILABLE, ciwait.ACCESS_DENIED):
+            # Results that were not read are no results: a running wait is neither over nor started anew.
+            record["waiting"] = waited
+            detail = f"the checks of {where} could not be read: {results.reason}"
+            if results.retry_after is not None:
+                detail += f"; GitHub asks to wait {round(results.retry_after)} s before the next read"
+            return [_block(state, "post_merge_unknown", now=now, detail=detail, recheck=True)]
+        if results.outcome == ciwait.FAILURE:
+            return [_block(state, "target_checks_failed", now=now, detail=f"{where}: {results.reason}", recheck=True)]
+        silent = results.outcome != ciwait.SUCCESS and results.outcome != ciwait.PENDING
+        if results.outcome == ciwait.PENDING or (silent and required):
+            seen = f"no result was reported, and the owner asked for one ({results.reason})" if silent else results.reason
+            return [_outside_wait(state, record, "target_checks", waited, now=now, detail=f"{where}: {seen}")]
+        remote = {"sha": merge_sha, "outcome": results.outcome, "reason": results.reason, "required": required}
         planned = phase_plan(state, phase_id)["checks"]
         agreed = [check for check in planned if check["argv"] in state["agreed_checks"]]
         verification = verify.run_checks(
@@ -3410,7 +3464,7 @@ class Engine:
         )
         full = verification.to_dict()
         full["phase_id"] = phase_id
-        full["after_merge"] = {"pr": number, "merge_sha": merge_sha, "target": target}
+        full["after_merge"] = {"pr": number, "merge_sha": merge_sha, "target": target, "target_checks": remote}
         path = self.store.write_verification(state["project_id"], phase_id, target_sha, full)
         record["post_merge"] = {
             "status": verification.status,
@@ -3425,7 +3479,7 @@ class Engine:
         }
         events: list[dict[str, Any]] = [{
             "event": "post_merge_checked", "phase": phase_id, "merge_sha": merge_sha, "target_sha": target_sha,
-            "status": verification.status,
+            "status": verification.status, "target_checks": remote,
         }]
         if verification.status == verify.STATUS_FAIL:
             failed = [check["id"] for check in verification.checks if check["exit_code"] != 0]

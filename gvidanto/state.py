@@ -77,6 +77,10 @@ QUESTION_KINDS = ("product", "permission")
 OPERATION_KINDS = ("push", "pull_request", "comment", "merge")
 #: The ways GitHub merges a pull request (``gvidanto.github.MERGE_METHODS``).
 MERGE_METHODS = ("merge", "squash", "rebase")
+#: What the owner asked for about the remote checks of the target branch after a
+#: merge: ``auto`` uses a result of the merge commit when one is reported,
+#: ``required`` waits for one and never takes silence for a pass (P8-AC3).
+TARGET_CHECKS = ("auto", "required")
 #: ``intended``: the write may or may not have happened; ``unknown``: it was sent and no answer came.
 OPERATION_STATUSES = ("intended", "done", "failed", "unknown")
 GRANT_DECISIONS = ("granted", "refused")
@@ -328,6 +332,7 @@ def new_state(
     timezone: str | None = None,
     merge_method: str | None = None,
     loop: dict[str, Any] | None = None,
+    target_checks: str = "auto",
 ) -> dict[str, Any]:
     """The state of a run that has just been started."""
     state: dict[str, Any] = {
@@ -345,6 +350,7 @@ def new_state(
             "plan_only": plan_only,
             "requester": requester,
             "merge_method": merge_method,
+            "target_checks": target_checks,
         },
         "mode": mode,
         "detection": detection,
@@ -966,10 +972,12 @@ def upgrade(value: Any) -> Any:
                 },
             }
     if isinstance(value, dict) and value.get("schema") == 5:
-        execution, wait = value.get("execution"), value.get("wait")
+        execution, wait, request = value.get("execution"), value.get("wait"), value.get("request")
         phases = execution.get("phases") if isinstance(execution, dict) else None
         if (
             "wakeups" not in value
+            and isinstance(request, dict)
+            and "target_checks" not in request
             and isinstance(phases, dict)
             and all(isinstance(item, dict) and "waiting" not in item for item in phases.values())
             and (wait is None or (isinstance(wait, dict) and not {"actor", "deadline"} & set(wait)))
@@ -978,6 +986,8 @@ def upgrade(value: Any) -> Any:
             value["schema"] = 6
             # Nothing is guessed about the past: wake-ups before this version were not counted.
             value["wakeups"] = {"observed": 0, "last_at": None, "complete": False}
+            # An earlier run never waited for the remote checks of a merge commit: it goes on as it was started.
+            value["request"] = {**request, "target_checks": "auto"}
             value["execution"] = {**execution, "phases": {key: {**item, "waiting": None} for key, item in phases.items()}}
             if wait is not None:
                 value["wait"] = {**wait, "actor": _WAIT_ACTOR.get(wait.get("state"), "owner"), "deadline": None}
@@ -1026,7 +1036,10 @@ def validate_state(value: Any) -> dict[str, Any]:
             problems.append("repo.push: expected true or false")
 
     request = value["request"]
-    if _keys(problems, "request", request, {"text", "plan_source", "plan_only", "requester", "merge_method"}):
+    if _keys(problems, "request", request,
+             {"text", "plan_source", "plan_only", "requester", "merge_method", "target_checks"}):
+        if request["target_checks"] not in TARGET_CHECKS:
+            problems.append(f"request.target_checks: expected one of {', '.join(TARGET_CHECKS)}")
         if request["merge_method"] is not None and request["merge_method"] not in MERGE_METHODS:
             problems.append(f"request.merge_method: expected one of {', '.join(MERGE_METHODS)} or null")
         if not isinstance(request["text"], str) or not request["text"].strip():

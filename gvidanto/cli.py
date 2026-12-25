@@ -39,7 +39,7 @@ ACCEPTANCE_SCENARIOS = ("unit", "demo", "handover", "package")
 #: a request file carries them itself.
 _REQUEST_OPTIONS = (
     "plan", "target", "project", "language", "plan_only", "simulate", "store", "store_public", "store_deploy_unknown",
-    "merge_method",
+    "merge_method", "target_checks",
 )
 
 
@@ -131,6 +131,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--merge-method",
         choices=("merge", "squash", "rebase"),
         help="how pull requests are merged when the repository allows it (default: squash, merge, rebase)",
+    )
+    cmd.add_argument(
+        "--target-checks",
+        choices=("auto", "required"),
+        help="the remote checks of a merge commit on the target branch: auto (default) uses a result when one is "
+        "reported; required waits for one and never takes silence for a pass",
     )
     cmd.add_argument(
         "--allow-self",
@@ -449,6 +455,7 @@ def _request(args: argparse.Namespace, project: Path) -> Any:
         "store_public": args.store_public,
         "store_deploy_unknown": args.store_deploy_unknown,
         "merge_method": args.merge_method,
+        "target_checks": args.target_checks,
     }
 
 

@@ -43,7 +43,7 @@ def new_state(project_id: str = PROJECT, target: str = "main") -> dict:
         "timezone": None,
         "repo": {"host": None, "slug": "example/reports", "target": target, "backend": "sim", "push": False},
         "request": {"text": "Добавить экспорт отчёта", "plan_source": None, "plan_only": False, "requester": None,
-                    "merge_method": None},
+                    "merge_method": None, "target_checks": "auto"},
         "mode": "GOAL",
         "detection": {"mode": "GOAL", "stages": [], "evidence": [], "ambiguous_order": False},
         "prep": "SURVEY",

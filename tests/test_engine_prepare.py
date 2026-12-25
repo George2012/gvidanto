@@ -285,7 +285,8 @@ class ValidatorTest(unittest.TestCase):
             {
                 "text": "Do it", "plan_file": None, "target": None, "project": None, "language": None,
                 "plan_only": False, "simulate": False, "grants": [], "store": "local", "store_public": False,
-                "store_deploy_unknown": False, "merge_method": None, "loop": {"same_error": 2, "fix_rounds": 3, "after_analysis": 1},
+                "store_deploy_unknown": False, "merge_method": None, "target_checks": "auto",
+                "loop": {"same_error": 2, "fix_rounds": 3, "after_analysis": 1},
             },
         )
 
@@ -1234,7 +1235,7 @@ class StartTest(Scenario):
         self.assertEqual(result.action["inputs"]["action_id"], "survey-r1")
         self.assertEqual(state["repo"], {"host": None, "slug": None, "target": "main", "backend": "sim", "push": False})
         self.assertEqual(state["request"], {"text": REQUEST, "plan_source": None, "plan_only": False, "requester": None,
-                                            "merge_method": None})
+                                            "merge_method": None, "target_checks": "auto"})
         self.assertEqual(self.events("run_started")[0]["backend"], "sim")
         # Nothing outside .gvidanto/ changed, and Git does not see the directory.
         self.assert_untouched()

@@ -213,7 +213,8 @@ Options of `/gvidanto:start`: `--plan FILE`, `--target BRANCH`, `--plan-only`,
 `--simulate` (no push; stops at the merge gate), `--store-branch`,
 `--store-public` and `--store-deploy-unknown` (keep the run on a service
 branch), `--merge-method
-merge|squash|rebase`, and the loop counters `--same-error N`, `--fix-rounds N`
+merge|squash|rebase`, `--target-checks required` (wait for the remote checks
+of every merge commit on the target branch), and the loop counters `--same-error N`, `--fix-rounds N`
 and `--after-analysis N`.
 
 The launcher `scripts/gvidanto.py` has more commands for use by hand, among

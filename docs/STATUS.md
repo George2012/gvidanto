@@ -182,8 +182,12 @@ listed separately in the [verification report](VERIFICATION.md).
   phase, and the module runs the failed checks on the base and stops the
   run with the result (D-094). Run the project's tests on the target before
   you start a run.
-- The check after a merge runs the agreed checks of the phase on the target
-  as fetched; it does not wait for remote CI of the merge commit. The items
+- The check after a merge reads the remote checks of the merge commit itself
+  (running ones are waited for, a failed one stops the run, D-100) and then
+  runs the agreed checks of the phase on the target as fetched. When nothing
+  was reported for the merge commit the phase goes on, unless the run was
+  started with `--target-checks required`. This was exercised with the
+  simulator only: no hosted CI system ran against a merge commit of a run. The items
   a plan names for after the merge are not run by the module: when no agreed
   check ran on the target, the run stops once and lists them, and the
   owner's `resume` records the phase as done with them marked as not checked
