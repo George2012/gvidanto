@@ -347,6 +347,46 @@ FINISHED_WAKEUPS = (
 )
 
 
+def wakeups_line(state: dict[str, Any], now: str | None = None) -> str | None:
+    """What the owner decided about wake-ups, and the wake-ups that were seen (R-WAIT-8, P8-AC2).
+
+    ``None`` while nothing is recorded. An agreement is the owner's decision
+    and shows no schedule: only the count of wake-ups that continued the run
+    does. Without ``now`` (a file is rendered from the state alone) the end
+    of an agreement is given and not compared with the time.
+    """
+    grant = None
+    for item in state["grants"]:
+        if item["kind"] == "background":
+            grant = item
+    seen = state["wakeups"]
+    if grant is None and seen["observed"] == 0:
+        return None
+    if grant is None:
+        decided = "no decision about wake-ups is recorded for this run, which was started before the question existed"
+    elif grant["decision"] != "granted":
+        decided = f"manual operation: a wake-up continues nothing; only {RESUME_COMMAND} continues the run"
+    else:
+        end = grant.get("expires_at")
+        scope = _dict(grant.get("scope"))
+        where = f"for {_line(scope.get('repo'))}, branch {_line(scope.get('branch'))}"
+        if is_time(end) and is_time(now) and parse_time(now) >= parse_time(end):
+            decided = (
+                f"the agreement ended at {_when(end)}: a wake-up continues nothing; only {RESUME_COMMAND} "
+                "continues the run. Disable the scheduled task you created"
+            )
+        else:
+            until = f"until {_when(end)}" if is_time(end) else "with no end"
+            decided = f"agreed {until} {where}. To switch them off, disable the scheduled task you created"
+    if seen["observed"] == 0:
+        observed = "None was observed yet: an agreement does not show that a schedule exists."
+    else:
+        observed = f"Observed: {seen['observed']}, the last at {_when(seen['last_at'])}."
+        if not seen["complete"]:
+            observed = observed[:-1] + " (counted only since the plugin was updated)."
+    return f"Wake-ups: {decided}. {observed}"
+
+
 def _finished(state: dict[str, Any]) -> bool:
     wait = state["wait"]
     return state["prep"] == "DONE" or (wait is not None and wait["state"] == "DONE")
@@ -538,6 +578,9 @@ def status_text(state: dict[str, Any], now: str | None = None) -> str:
             )
     actor, step = _next(state)
     lines.append(f"Next: {step.rstrip('.')}. Acts next: {actor}.")
+    agreed = wakeups_line(state, now)
+    if agreed is not None:
+        lines.append(agreed)
     if _finished(state):
         lines.append("The run is finished. Nothing is running in the background.")
         outcome = summary_line(state)

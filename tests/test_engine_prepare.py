@@ -394,7 +394,7 @@ class GoalOrderTest(Scenario):
         self.assertEqual((result.action["action"], result.actor), ("ASK_OWNER", "owner"))
         self.assertEqual(
             [item["id"] for item in result.action["inputs"]["questions"]],
-            ["Q1", "G-push", "G-pull_request", "G-run_checks"],
+            ["Q1", "G-push", "G-pull_request", "G-background", "G-run_checks"],
         )
         revision = result.action["expected_revision"]
         for name, payload in (("PLAN", plan_payload()), ("IMPLEMENT", {"summary": "done"})):
@@ -419,7 +419,7 @@ class GoalOrderTest(Scenario):
         )
         result = self.submit(result, survey_payload(questions=(WORDING, NOTES)))
         # The question that is not material stays a question: it is answered too.
-        result = self.answer(result, only=["Q1", "G-push", "G-pull_request", "G-run_checks"])
+        result = self.answer(result, only=["Q1", "G-push", "G-pull_request", "G-background", "G-run_checks"])
         self.assertEqual(result.action["action"], "ASK_OWNER")
         self.assertEqual([item["id"] for item in result.action["inputs"]["questions"]], ["Q2"])
         self.assert_refused(
@@ -497,7 +497,8 @@ class AnswersShapeThePlanTest(Scenario):
 
     def test_a_delegated_decision_must_become_a_visible_assumption(self) -> None:
         result = self.to_ask(permissions=(), checks=())
-        result = self.submit(result, {"answers": [{"id": "Q1", "quote": "you decide", "delegated": True}]})
+        answers = [{"id": "Q1", "quote": "you decide", "delegated": True}, {"id": "G-background", "quote": "I resume it myself", "choice": "refuse"}]
+        result = self.submit(result, {"answers": answers})
         self.assertEqual(result.action["action"], "PLAN")
         self.assert_refused(ValidationError, lambda: self.submit(result, plan_payload(checks=())), "Q1 was delegated")
         result = self.submit(result, plan_payload(checks=(), assumptions=["Q1: the short text is used"]))
@@ -623,6 +624,8 @@ class PlanModeTest(Scenario):
     grants = [
         {"kind": "push", "decision": "granted", "quote": "You may push the phase branches"},
         {"kind": "pull_request", "decision": "granted", "quote": "Open the pull requests"},
+        # Manual operation or wake-ups is decided at the start as well (P8-AC2); here it comes with the request.
+        {"kind": "background", "decision": "refused", "quote": "I resume it myself"},
     ]
 
     def start_plan(self, **request: Any) -> engine_module.Result:
@@ -680,7 +683,9 @@ class PlanModeTest(Scenario):
         result = self.answer(result, rights="refuse")
         self.assertEqual((result.action["action"], result.action["phase_id"]), ("IMPLEMENT", "P1"))
         grants = {item["kind"]: item["decision"] for item in self.state()["grants"]}
-        self.assertEqual(grants, {"push": "granted", "pull_request": "granted", "deploy": "refused"})
+        self.assertEqual(
+            grants, {"push": "granted", "pull_request": "granted", "background": "refused", "deploy": "refused"}
+        )
         self.assertEqual(self.seen, ["PLAN", "SHOW_PLAN", "ASK_OWNER", "IMPLEMENT"])
 
     def test_a_changed_stage_is_refused(self) -> None:
@@ -715,7 +720,7 @@ class PlanModeTest(Scenario):
 
     def test_a_refused_right_of_every_phase_stops_before_the_first_branch(self) -> None:
         self.remember()
-        refused = [dict(self.grants[0], decision="refused", quote="Do not push"), self.grants[1]]
+        refused = [dict(self.grants[0], decision="refused", quote="Do not push"), *self.grants[1:]]
         result = self.submit(self.start_plan(grants=refused), source_plan_payload())
         result = self.submit(result, {})
         self.assertEqual(result.action["action"], "ESCALATE")
@@ -729,18 +734,22 @@ class AskTest(Scenario):
 
     def test_partial_answers_leave_exactly_the_rest_open(self) -> None:
         result = self.to_ask(questions=(WORDING, NOTES))
-        self.assertEqual([item["id"] for item in result.action["inputs"]["questions"]], ["Q1", "Q2", "G-run_checks"])
+        self.assertEqual(
+            [item["id"] for item in result.action["inputs"]["questions"]], ["Q1", "Q2", "G-background", "G-run_checks"]
+        )
         self.assertEqual(result.state["wait"], "NEEDS_OWNER")
         first = result.action["inputs"]["result_file"]
         result = self.answer(result, only=["Q2"])
         self.assertEqual(result.action["action"], "ASK_OWNER")
-        self.assertEqual([item["id"] for item in result.action["inputs"]["questions"]], ["Q1", "G-run_checks"])
+        self.assertEqual(
+            [item["id"] for item in result.action["inputs"]["questions"]], ["Q1", "G-background", "G-run_checks"]
+        )
         self.assertNotEqual(result.action["inputs"]["result_file"], first)
         state = self.state()
-        self.assertEqual([item["status"] for item in state["questions"]], ["open", "resolved", "open"])
+        self.assertEqual([item["status"] for item in state["questions"]], ["open", "resolved", "open", "open"])
         self.assertEqual((state["grants"], state["agreed_checks"]), ([], []))
         result = self.answer(result, only=["Q1"])
-        self.assertEqual([item["id"] for item in result.action["inputs"]["questions"]], ["G-run_checks"])
+        self.assertEqual([item["id"] for item in result.action["inputs"]["questions"]], ["G-background", "G-run_checks"])
         self.assertEqual(result.state["wait"], "WAIT_PERMISSION")
         result = self.answer(result)
         self.assertEqual(result.action["action"], "PLAN")
@@ -787,10 +796,10 @@ class AskTest(Scenario):
                 self.assert_refused(ValidationError, lambda: self.submit(result, {"answers": answers}), expected)
         state = self.state()
         self.assertEqual((state["grants"], state["agreed_checks"]), ([], []))
-        self.assertEqual([item["status"] for item in state["questions"]], ["open", "open"])
-        # A delegated product question is an answer; the right stays open.
+        self.assertEqual([item["status"] for item in state["questions"]], ["open", "open", "open"])
+        # A delegated product question is an answer; the rights stay open.
         result = self.submit(result, {"answers": [{"id": "Q1", "quote": "you decide", "delegated": True}]})
-        self.assertEqual([item["id"] for item in result.action["inputs"]["questions"]], ["G-run_checks"])
+        self.assertEqual([item["id"] for item in result.action["inputs"]["questions"]], ["G-background", "G-run_checks"])
         self.assertEqual(self.state()["grants"], [])
 
     def test_a_plan_only_run_never_implements_without_an_order(self) -> None:
@@ -834,7 +843,8 @@ class AskTest(Scenario):
         result = self.note(self.engine().order_execute({"quote": "Now carry out the plan"}))
         self.assertEqual(result.action["action"], "ASK_OWNER")
         self.assertEqual(
-            [item["id"] for item in result.action["inputs"]["questions"]], ["G-push", "G-pull_request", "G-run_checks"]
+            [item["id"] for item in result.action["inputs"]["questions"]],
+            ["G-push", "G-pull_request", "G-background", "G-run_checks"],
         )
         self.assertEqual(self.events("execution_ordered")[0]["quote"], "Now carry out the plan")
         self.assertIs(self.state()["request"]["plan_only"], True)
@@ -1138,7 +1148,7 @@ class BackendTest(Scenario):
                 mock.patch.object(engine_module.ghrest.RestGitHub, "automation", return_value=public[1]):
             result = self.submit(result, survey_payload())
         asked = [item["id"] for item in self.state()["questions"]]
-        self.assertEqual(asked, ["Q1", "G-push", "G-pull_request", "G-run_checks"])
+        self.assertEqual(asked, ["Q1", "G-push", "G-pull_request", "G-background", "G-run_checks"])
         self.assertFalse(self.runner.git_calls("push"))
 
     def test_a_private_repository_with_workflows_asks_for_paid_actions(self) -> None:

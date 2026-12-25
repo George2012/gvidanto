@@ -548,6 +548,90 @@ class ContinueTest(Scenario):
                 else:
                     self.assertEqual(self.wake().action["action"], wanted)
 
+    def background(self) -> dict[str, Any]:
+        return [item for item in self.state()["grants"] if item["kind"] == "background"][-1]
+
+    def test_the_owner_is_asked_about_wake_ups_with_the_rights_and_the_answer_is_recorded(self) -> None:
+        """P8-AC2, R-WAIT-8: manual operation or wake-ups is agreed at the start, with scope and expiry."""
+        result = self.to_ask()
+        asked = {item["id"]: item for item in result.action["inputs"]["questions"]}
+        self.assertIn("G-background", asked)
+        text = asked["G-background"]["text"] + " " + " ".join(
+            option["consequence"] for option in asked["G-background"]["options"]
+        )
+        for part in ("scheduled or background session", "Gvidanto creates no schedule", "7 days",
+                     "disable the scheduled task", "/gvidanto:pause", "/gvidanto:resume"):
+            self.assertIn(part, text)
+        self.answer(result)
+        grant = self.background()
+        self.assertEqual((grant["decision"], grant["question_id"]), ("granted", "G-background"))
+        self.assertEqual(grant["scope"], {"project_id": "demo-1", "repo": self.state()["repo"]["slug"], "branch": "main"})
+        # No end was named: the agreement is bounded by the module, and the bound is recorded.
+        self.assertEqual(seconds_between(grant["at"], grant["expires_at"]), 7 * 24 * 3600)
+
+    def test_an_end_the_owner_named_is_kept_and_a_refusal_has_none(self) -> None:
+        result = self.to_ask()
+        answers = []
+        for question in result.action["inputs"]["questions"]:
+            if question["id"] == "G-background":
+                answers.append({"id": "G-background", "choice": "grant", "quote": "Until the second of January.",
+                                "expires_at": "2030-01-02T00:00:00Z"})
+            elif question["kind"] == "permission":
+                answers.append({"id": question["id"], "choice": "grant", "quote": "Yes."})
+            else:
+                answers.append({"id": question["id"], "choice": "short", "quote": "Short."})
+        self.submit(result, {"answers": answers})
+        self.assertEqual(self.background()["expires_at"], "2030-01-02T00:00:00Z")
+
+    def test_manual_operation_is_a_run_no_wake_up_continues(self) -> None:
+        result = self.to_ask()
+        result = self.answer(result, only=[item["id"] for item in result.action["inputs"]["questions"]
+                                           if item["id"] != "G-background"])
+        self.assertEqual([item["id"] for item in result.action["inputs"]["questions"]], ["G-background"])
+        result = self.answer(result, rights="refuse")
+        self.assertEqual(self.background()["decision"], "refused")
+        result = self.submit(self.submit(result, plan_payload()), {})
+        self.assertEqual(result.action["action"], "IMPLEMENT", result.action)
+        self.clock.advance(leases_module.AGENT_SECONDS + 1)
+        self.refused_wake("the owner chose manual operation", "/gvidanto:resume", "Disable the scheduled task")
+        self.assertEqual(self.events("continued"), [])
+        self.assertEqual(self.state()["wakeups"], {"observed": 0, "last_at": None, "complete": True})
+        # The owner's own session is not a wake-up: it goes on.
+        self.assertEqual(self.note(self.engine().resume()).action["action"], "IMPLEMENT")
+
+    def test_an_agreement_that_ended_continues_nothing_and_an_observed_wake_up_is_counted(self) -> None:
+        self.to_implement()
+        self.clock.advance(leases_module.AGENT_SECONDS + 1)
+        self.assertEqual(self.wake().action["action"], "IMPLEMENT")
+        seen = self.state()["wakeups"]
+        self.assertEqual((seen["observed"], seen["complete"]), (1, True))
+        # The time is the moment the wake-up was handled: the journal stamps its entry a moment later.
+        self.assertIn(seconds_between(seen["last_at"], self.events("continued")[0]["at"]), range(0, 5))
+        # A second wake-up of the session that holds the run saves nothing, so it is not counted twice.
+        self.wake()
+        self.assertEqual(self.state()["wakeups"]["observed"], 1)
+        self.clock.advance(7 * 24 * 3600)
+        ended = self.background()["expires_at"]
+        self.refused_wake("the agreement to wake-ups", "ended", ended, "/gvidanto:resume",
+                          "Disable the scheduled task")
+        self.assertEqual(self.state()["wakeups"]["observed"], 1)
+        self.assertEqual(self.note(self.engine().resume()).action["action"], "IMPLEMENT")
+
+    def test_a_run_started_before_the_question_existed_is_continued_as_before(self) -> None:
+        result = self.to_implement()
+        path = self.root / "projects" / "demo-1" / "state.json"
+        stored = before_schema_6(json.loads(path.read_text(encoding="utf-8")))
+        stored["schema"] = 5
+        stored["grants"] = [item for item in stored["grants"] if item["kind"] != "background"]
+        stored["questions"] = [item for item in stored["questions"] if item["id"] != "G-background"]
+        path.write_text(json.dumps(stored), encoding="utf-8")
+        self.clock.advance(leases_module.AGENT_SECONDS + 1)
+        woken = self.wake()
+        self.assertEqual((woken.action["action"], woken.action["inputs"]["action_id"]),
+                         ("IMPLEMENT", result.action["inputs"]["action_id"]))
+        self.assertEqual(self.state()["wakeups"]["observed"], 1)
+        self.assertIs(self.state()["wakeups"]["complete"], False)
+
     def test_a_run_that_waits_for_the_owner_is_not_continued_and_nothing_is_journalled(self) -> None:
         """Review round 1 of P4, F9: the answer the run needs is named; no ``continued`` without a save."""
         result = self.to_review()

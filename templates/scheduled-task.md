@@ -89,9 +89,21 @@ page of Claude Code on the web) with:
   not continue, report its reason and stop.
   ```
 
-Agree the wake-ups with the owner when the run starts: what triggers, how
-often, and who disables them at the end. Gvidanto does not record that
-agreement; keep it with the project's notes.
+## The owner's agreement
+
+Create the task only for a run whose owner agreed to wake-ups. Every run that
+can execute asks at its start, with the other rights, whether a scheduled or
+background session may continue it (`G-background`). A grant is recorded with
+its scope (the run, the repository, the target branch) and its end: the time
+the owner names, or 7 days after the answer. A refusal is manual operation.
+
+- For a run in manual operation, and after the end of an agreement, every
+  wake-up reports the reason and changes nothing. Do not create the task for
+  such a run, and disable one that exists.
+- The agreement is not the task. Gvidanto cannot see whether a task exists,
+  what triggers it or how often: keep the lifetime of the task inside the
+  agreement yourself. The status of the run counts only the wake-ups that
+  really continued it (`Wake-ups: ... Observed: ...`).
 
 ## Disable it
 

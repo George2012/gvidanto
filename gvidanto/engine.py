@@ -590,6 +590,24 @@ def _owner_need(state: dict[str, Any]) -> tuple[str, str] | None:
     return block.reason, f"the owner's decision ({block.question}), then /gvidanto:resume"
 
 
+def wakeup_agreement(state: dict[str, Any], now: str) -> tuple[str, str | None]:
+    """What the owner decided about wake-ups for this run, and the end of an agreement (R-WAIT-8, P8-AC2).
+
+    ``agreed`` while a granted ``background`` right is in force, ``expired``
+    after its end, ``manual`` when the owner refused it, and ``unrecorded``
+    for a run that was started before the question existed: such a run is
+    continued as before, because nothing may be added to its rights now.
+    """
+    grant = grant_for(state, "background")
+    if grant is None:
+        return "unrecorded", None
+    if grant["decision"] != "granted":
+        return "manual", None
+    if is_granted(state, "background", now=now):
+        return "agreed", grant["expires_at"]
+    return "expired", grant["expires_at"]
+
+
 def next_action(state: dict[str, Any], *, ignore_pause: bool = False) -> Pending:
     """What happens next in a run. No input, no output, no clock.
 
@@ -1424,7 +1442,7 @@ class Engine:
                     "question_id": None,
                     "quote": redact(item["quote"].strip()),
                     "at": now,
-                    "expires_at": None,
+                    "expires_at": survey.grant_expiry(item["kind"], item["decision"] == "granted", None, now),
                 }
             )
         lease_events = self._take_lease(state, now)
@@ -1837,6 +1855,19 @@ class Engine:
                 f"the run {active!r} is still being prepared with the owner (stage {state['prep']}); only the "
                 "owner continues it, with /gvidanto:resume"
             )
+        agreement = wakeup_agreement(state, now)
+        if agreement[0] == "manual":
+            raise NotContinued(
+                f"the owner chose manual operation for the run {active!r}: a wake-up continues nothing, and only "
+                "the owner continues it, with /gvidanto:resume. Disable the scheduled task: nothing it starts "
+                "goes on"
+            )
+        if agreement[0] == "expired":
+            raise NotContinued(
+                f"the agreement to wake-ups for the run {active!r} ended at {agreement[1]}; nothing was continued. "
+                "The owner continues the run with /gvidanto:resume. Disable the scheduled task if it is no "
+                "longer needed"
+            )
         if state["pause_requested"]:
             raise NotContinued(f"the run {active!r} is paused; only the owner continues it, with /gvidanto:resume")
         if state["limit"] is not None:
@@ -1888,7 +1919,9 @@ class Engine:
         settle(new, now)
         lease_events = self._take_lease(new, now)
         if new != state or self._overdue(new, now):
-            # Something is saved: the wake-up is journalled with it, in the same change set.
+            # Something is saved: the wake-up is journalled with it, in the same change set,
+            # and counted: only a wake-up that was seen shows that a schedule exists (P8-AC2).
+            new["wakeups"] = {**new["wakeups"], "observed": new["wakeups"]["observed"] + 1, "last_at": now}
             events = [*restored, {"event": "continued", "session": self._session}, *events, *lease_events]
             events += self._hold_for_agent(new, now)
             self.store.save(new, expected_revision=state["revision"], events=events)
@@ -2460,6 +2493,9 @@ class Engine:
         else:
             # Nothing is published: a right that cannot be used is not asked for.
             wanted.difference_update(REMOTE_KINDS)
+        if state["repo"]["backend"] in ("sim", "rest"):
+            # Manual operation or wake-ups is agreed at the start, with the rights (R-WAIT-8, P8-AC2).
+            wanted.add("background")
         return survey.permission_questions(
             state, [kind for kind in PERMISSION_KINDS if kind in wanted], checks, execution_ordered=ordered
         )

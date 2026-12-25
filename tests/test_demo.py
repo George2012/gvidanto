@@ -398,7 +398,11 @@ class AnswersTest(unittest.TestCase):
                 self.assertEqual((product[name]["answer"]["choice"], product[name]["answer"]["quote"]), (choice, words))
                 self.assertEqual(product[name]["status"], "resolved")
             rights = sorted(item["permission"] for item in state["questions"] if item["kind"] == "permission")
-            self.assertEqual(rights, ["merge", "pull_request", "push", "run_checks"])
+            self.assertEqual(rights, ["background", "merge", "pull_request", "push", "run_checks"])
+            # The scripted owner runs the demonstration in one go: manual operation, in so many words (D-098).
+            decided = {item["kind"]: (item["decision"], item["expires_at"]) for item in state["grants"]}
+            self.assertEqual(decided["background"], ("refused", None))
+            self.assertEqual(decided["merge"][0], "granted")
 
     def test_an_unknown_owner_is_refused_before_anything_is_built(self) -> None:
         with tempfile.TemporaryDirectory(prefix="gvidanto demo ") as tmp:

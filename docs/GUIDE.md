@@ -539,10 +539,35 @@ long waits you can create one standard Claude Code scheduled task from the
 template [templates/scheduled-task.md](../templates/scheduled-task.md): it
 starts on pull-request events where your plan offers them and checks once an
 hour as a fallback, and its fixed prompt only invokes `/gvidanto:continue`.
-Gvidanto never creates, changes or deletes a scheduled task (D-077). Agree the
-wake-ups when the run starts, and disable the task when the run ends; the
-status of a finished run reminds you. Gvidanto does not record which wake-ups
-you agreed: keep that note yourself (a known gap, see STATUS.md).
+Gvidanto never creates, changes or deletes a scheduled task (D-077).
+
+**Manual operation or wake-ups: your decision at the start.** With the other
+rights, every run that can execute asks whether a scheduled or background
+session may continue it (`G-background`, D-098):
+
+- **Refuse** for manual operation. The run continues only when you type
+  `/gvidanto:resume`; a wake-up changes nothing and says that you chose manual
+  operation. No scheduled task is needed.
+- **Grant** to agree to wake-ups. The agreement is recorded with its scope
+  (this run, this repository, this target branch) and its end: the time you
+  name in your answer, or 7 days after it when you name none. After the end a
+  wake-up continues nothing and says so; you continue with
+  `/gvidanto:resume`. A run under way takes no new agreement: the next run
+  asks again.
+
+To switch wake-ups off, disable the scheduled task you created; that is the
+only switch, because Gvidanto cannot see the task. `/gvidanto:pause` keeps a
+wake-up from continuing the run at once, until you type `/gvidanto:resume`.
+
+An agreement is not a schedule. The status line `Wake-ups:` shows what you
+decided and, apart from it, how many wake-ups really continued the run and
+when the last one did. "None was observed yet" means exactly that: nothing
+shows that a scheduled task exists or works. Only a wake-up that changed the
+run is counted; one that found nothing to do, or was refused, is not. A run
+started with an earlier version of the plugin has no recorded decision: it is
+continued by a wake-up as before, and its count starts when the plugin was
+updated. Disable the task when the run ends; the status of a finished run
+reminds you.
 
 **Where a wake-up can find the run.** A scheduled task of Claude Code on the
 web starts in a fresh cloud checkout of the repository. It finds only a run
@@ -564,8 +589,9 @@ lost either way: the state is saved after every step (R-WAIT-5).
 
 **The continuation handler.** `/gvidanto:continue` goes on only with a run you
 already started and permitted in this repository: active, of this repository,
-in execution, not paused, not at a usage limit, not held by another session,
-and with the module of the installed plugin. Otherwise it changes nothing and
+in execution, with wake-ups agreed and the agreement still in force, not
+paused, not at a usage limit, not held by another session, and with the
+module of the installed plugin. Otherwise it changes nothing and
 says why; the command then ends with an error code, so a session may show it
 as failed although the refusal is the correct result. It never starts a run,
 never changes a right, answers no question,

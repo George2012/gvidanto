@@ -431,10 +431,12 @@ class PauseTest(Scenario):
         self.assertEqual(self.engine().status().action["action"], "NONE")
         taken = self.answer(result, only=["Q1"])
         self.assertEqual(taken.action["action"], "NONE")
-        self.assertEqual([item["status"] for item in self.state()["questions"]], ["resolved", "open"])
+        self.assertEqual([item["status"] for item in self.state()["questions"]], ["resolved", "open", "open"])
         resumed = self.engine().resume()
         self.assertEqual(resumed.action["action"], "ASK_OWNER")
-        self.assertEqual([item["id"] for item in resumed.action["inputs"]["questions"]], ["G-run_checks"])
+        self.assertEqual(
+            [item["id"] for item in resumed.action["inputs"]["questions"]], ["G-background", "G-run_checks"]
+        )
         self.assertEqual(self.state()["grants"], [])
 
     def test_a_pause_keeps_a_stop_that_needs_the_owner(self) -> None:

@@ -1713,5 +1713,78 @@ class InjectionTest(Base):
         self.assertIn("- ```` echo '``` three' ````\n", render.decisions_md(value))
 
 
+class WakeupsLineTest(unittest.TestCase):
+    """P8-AC2: what was agreed about wake-ups, and what was seen, in the status."""
+
+    AT = "2030-01-01T00:00:00Z"
+    END = "2030-01-08T00:00:00Z"
+
+    def decided(self, decision="granted", expires=END, observed=0, last=None):
+        value = rich()
+        value["grants"].append(
+            {
+                "kind": "background",
+                "decision": decision,
+                "scope": {"project_id": value["project_id"], "repo": "example/reports", "branch": "main"},
+                "question_id": "G-background",
+                "quote": "yes" if decision == "granted" else "no",
+                "at": self.AT,
+                "expires_at": expires if decision == "granted" else None,
+            }
+        )
+        value["wakeups"] = {"observed": observed, "last_at": last, "complete": True}
+        state.validate_state(copy.deepcopy(value))
+        return value
+
+    def line(self, value, now=None):
+        found = [line for line in render.status_text(value, now=now).split("\n") if line.startswith("Wake-ups:")]
+        self.assertLessEqual(len(found), 1)
+        return found[0] if found else None
+
+    def test_a_run_without_a_recorded_decision_has_no_line(self):
+        self.assertIsNone(self.line(rich()))
+        self.assertNotIn("Wake-ups:", render.status_md(rich()))
+
+    def test_an_agreement_names_its_end_its_scope_the_way_off_and_that_none_was_seen(self):
+        line = self.line(self.decided(), now="2030-01-02T00:00:00Z")
+        for part in (
+            "agreed until 2030-01-08 00:00 UTC",
+            "example/reports",
+            "branch main",
+            "disable the scheduled task you created",
+            "None was observed yet: an agreement does not show that a schedule exists.",
+        ):
+            self.assertIn(part, line)
+        self.assertIn(line, render.status_md(self.decided()))
+
+    def test_an_observed_wake_up_is_counted_with_its_time(self):
+        line = self.line(self.decided(observed=3, last="2030-01-02T05:55:00Z"))
+        self.assertIn("Observed: 3, the last at 2030-01-02 05:55 UTC.", line)
+        self.assertNotIn("None was observed", line)
+
+    def test_an_agreement_that_ended_says_so_when_the_time_is_known(self):
+        line = self.line(self.decided(), now="2030-01-08T00:00:01Z")
+        self.assertIn("the agreement ended at 2030-01-08 00:00 UTC", line)
+        self.assertIn(RESUME, line)
+        self.assertNotIn("agreed until", line)
+        # A file is written without a clock: it gives the end and leaves the comparison to the reader.
+        self.assertIn("agreed until 2030-01-08 00:00 UTC", render.status_md(self.decided()))
+
+    def test_manual_operation_is_named(self):
+        line = self.line(self.decided(decision="refused"))
+        self.assertIn("manual operation", line)
+        self.assertIn("a wake-up continues nothing", line)
+        self.assertIn(RESUME, line)
+
+    def test_a_count_of_an_older_run_is_marked_as_incomplete(self):
+        value = rich()
+        value["wakeups"] = {"observed": 1, "last_at": "2030-01-02T05:55:00Z", "complete": False}
+        state.validate_state(copy.deepcopy(value))
+        line = self.line(value)
+        self.assertIn("no decision about wake-ups is recorded", line)
+        self.assertIn("Observed: 1, the last at 2030-01-02 05:55 UTC", line)
+        self.assertIn("counted only since the plugin was updated", line)
+
+
 if __name__ == "__main__":
     unittest.main()

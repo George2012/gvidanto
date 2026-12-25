@@ -15,7 +15,7 @@ import re
 import shlex
 from typing import Any, Iterable
 
-from gvidanto.clock import is_time, parse_time
+from gvidanto.clock import is_time, parse_time, shifted
 from gvidanto.errors import StateError, ValidationError
 from gvidanto.state import MODES, PERMISSION_KINDS, grant_for
 from gvidanto.textutil import looks_secret, redact, secret_excerpt, squeeze
@@ -26,6 +26,10 @@ REFUSE = "refuse"
 #: Rights that only matter once phases are executed. A request for a plan
 #: alone is never asked about them.
 EXECUTION_KINDS = tuple(kind for kind in PERMISSION_KINDS if kind != "state_write")
+
+#: How long an agreement to wake-ups lasts when the owner named no end (P8-AC2,
+#: R-WAIT-8): a bound the owner did not have to think of, said in the question.
+WAKEUP_AGREEMENT_DAYS = 7
 
 DEFAULT_TIMEOUT = 600
 MAX_TIMEOUT = 3600
@@ -96,9 +100,14 @@ _RIGHTS: dict[str, tuple[str, str, str]] = {
         "No action that may start a paid resource is taken; the run stops there.",
     ),
     "background": (
-        "Allow this run for {repo}, target branch {branch}, to continue in a background or scheduled session?",
-        "The run may continue while you are away.",
-        "The run continues only when you start a session and resume it.",
+        "May a scheduled or background session continue this run for {repo}, target branch {branch}, while you "
+        "are away? Gvidanto creates no schedule and cannot see one: you create it from "
+        "templates/scheduled-task.md and disable it yourself.",
+        "A wake-up may continue this run, and only this run, until the agreement ends: at the time you name, or "
+        f"{WAKEUP_AGREEMENT_DAYS} days after your answer when you name none. To switch wake-ups off, disable the "
+        "scheduled task you created; /gvidanto:pause keeps a wake-up from continuing the run at once.",
+        "Manual operation: the run continues only when you start a session and run /gvidanto:resume. A wake-up "
+        "continues nothing, so no scheduled task is needed.",
     ),
     "run_checks": (
         "Allow Gvidanto to run exactly these commands on this machine, in a clean copy of each phase "
@@ -436,6 +445,20 @@ def _question_id(state: dict[str, Any], kind: str) -> str:
     return identifier
 
 
+def grant_expiry(kind: str, granted: bool, named: str | None, now: str) -> str | None:
+    """When a decision about a right ends: the time the owner named, and a bound for wake-ups without one.
+
+    A refusal never ends. An agreement to wake-ups (``background``) that
+    names no end lasts ``WAKEUP_AGREEMENT_DAYS``: an open-ended one would
+    outlive the owner's attention to the schedule behind it.
+    """
+    if not granted:
+        return None
+    if named is None and kind == "background":
+        return shifted(now, WAKEUP_AGREEMENT_DAYS * 24 * 3600)
+    return named
+
+
 def permission_questions(
     state: dict[str, Any],
     kinds: Iterable[str],
@@ -624,7 +647,7 @@ def apply_answers(
                         "question_id": identifier,
                         "quote": redact(quote.strip()),
                         "at": now,
-                        "expires_at": expires if choice == GRANT else None,
+                        "expires_at": grant_expiry(kind, choice == GRANT, expires, now),
                     }
                 )
         else:

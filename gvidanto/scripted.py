@@ -298,6 +298,11 @@ def owner_answers(questions: Sequence[Mapping[str, Any]], answers: str = "A") ->
         identifier = str(question.get("id"))
         if question.get("kind") == "permission":
             right = question.get("permission")
+            if right == "background":
+                # The demonstration runs in one go: its owner chooses manual operation (D-098).
+                words = "No scheduled session: I continue this sandbox run myself."
+                given.append({"id": identifier, "choice": "refuse", "quote": words})
+                continue
             given.append({"id": identifier, "choice": "grant", "quote": f"Yes, {right} is allowed in this sandbox."})
         elif identifier in chosen:
             choice, words = chosen[identifier]

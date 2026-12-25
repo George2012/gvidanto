@@ -382,6 +382,12 @@ class RunCommandTest(unittest.TestCase):
         # Until the order, no branch and no work tree were made.
         self.assertEqual(real_git(self.project, "branch", "--list", "gvidanto/*").strip(), "")
         answer = self.call(order[0], *order[1:-1])
+        # The order makes the run one that executes: manual operation or wake-ups is decided now (D-098).
+        self.assertEqual(answer["action"]["action"], "ASK_OWNER")
+        self.assertEqual([item["id"] for item in answer["action"]["inputs"]["questions"]], ["G-background"])
+        self.assertEqual(real_git(self.project, "branch", "--list", "gvidanto/*").strip(), "")
+        manual = {"answers": [{"id": "G-background", "quote": "I continue it myself", "choice": "refuse"}]}
+        answer = self.hand_in(answer, manual)
         self.assertEqual((answer["action"]["action"], answer["action"]["phase_id"]), ("IMPLEMENT", "P1"))
         self.assertTrue(Path(answer["action"]["inputs"]["worktree"]).is_dir())
         self.assertIn("gvidanto/demo-1/p1", real_git(self.project, "branch", "--list", "gvidanto/*"))
