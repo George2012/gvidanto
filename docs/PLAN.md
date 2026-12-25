@@ -230,6 +230,7 @@ language or development platform.
 | P8-AC4 | The refusal of the branch store where workflows or deployments make it unsafe stays (D-047); unreadable rules prevent the write; the supported local recovery for such repositories is documented. | R-WAIT-5 |
 | P8-AC5 | Both input modes, owner checkpoints between runs, a withdrawn permission, a changed head, duplicate events and a repeated resume are covered; no state, reviewer decision or right leaks into a new run; the affected live scenarios of P6 and P7 are repeated. | R-SCOPE-1, R-ACC-4 |
 | P8-AC6 | Symbolic-link behaviour is verified on Linux; Windows coverage is recorded separately. The guide explains each wait, each supported recovery path and each known limitation. | R-ENV-2 |
+| P8-AC7 | The two gaps the P6 pilot found are closed. The Planner reads the files of the target branch, whatever branch the checkout is on, or the start is refused with the reason. A failing agreed check that the Implementer cannot fix inside the plan, for example a test that already fails on the base of the phase, ends in a recorded stop for the owner that names the check and the ways on; an empty result no longer leaves the run without a recorded state. | R-ZERO-1, R-WAIT-9 |
 
 ### P9 Release and directory submission
 
