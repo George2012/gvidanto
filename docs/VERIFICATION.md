@@ -4,8 +4,8 @@ What was checked for phase P4 (P4-AC8), in three separate tables, for
 phase P5 in its own section (section 4), for the pilot of phase P6 in
 section 5, for the first cloud sessions of phase P7 in section 6, for
 the scheduled recovery of phase P7 in section 7, for the hardening of
-phase P8 in section 8 and for the supervised live run of version 0.1.3 in
-section 9. The P4
+phase P8 in section 8, for the supervised live run of version 0.1.3 in
+section 9 and for Linux on the commit of version 0.1.4 in section 10. The P4
 tables are checks that
 ran for real, checks that ran against simulations, and scenarios that were not
 run, with the exact steps to run them. A simulation is never counted as a live
@@ -21,7 +21,7 @@ every criterion in [STATUS.md](STATUS.md).
 | Python | 3.12.10, 3.13.12, 3.14.3, 3.15.0rc2 (from the Windows launcher `py`) |
 | Git | 2.39.2 (Git for Windows) |
 | Claude Code | 2.1.351 |
-| Not available | macOS. Python 3.11 and Linux only in the cloud session of P5 (section 4) |
+| Not available | macOS. Python 3.11 and Linux only in cloud sessions: P5 (section 4) and version 0.1.4 (section 10) |
 
 Paths below are placeholders: `<scratch>` is a temporary directory of the
 machine, `<config>` a temporary Claude configuration directory, `<project>` a
@@ -240,6 +240,7 @@ stood:
   checks are made; agreed for at most 48 hours from 2026-12-25, 08:55 UTC.
   Its shutdown by the owner is recorded when it happens (P7-AC3).
 - **Linux**: the suite on the final commit in a cloud session (P7-AC5).
+  Since run on the commit of version 0.1.4: section 10.
 
 ### Repositories with active CI workflows (P7-AC4)
 
@@ -295,7 +296,7 @@ so; that observation is not evidence for the new behaviour.
 | A consent to a deployment that ended or was never given (D-103) | simulated | `tests/test_engine_merge.py`: `test_an_ended_consent_to_a_deployment_is_not_answered_with_merge_it_yourself`, `test_a_consent_to_deploy_that_was_never_given_is_not_answered_with_merge_it_yourself` | The gate stays refused and does not advise a merge by hand |
 | A state of a later schema, and a damaged one of schema 5 (D-103) | unit | `tests/test_state.py` | A later state is refused with "saved by a later version" and the remedy; a damaged wait is refused by the validation, with no traceback |
 | The run report | simulated | `tests/test_report.py`, `AfterTheEndTest` | Closing a finished run later adds no time; a phase merged outside the run is not counted as completed without rescue |
-| Symbolic links | Windows: skipped; Linux: open | `tests/test_packaging.py`, `RemoveTreeTest` | On the Windows workstation the four tests of real symbolic links are skipped, because the account may not create links. They ran and passed on Linux in P5 (section 4) on an earlier commit; the run on the final commit is open |
+| Symbolic links | Windows: skipped; Linux: section 10 | `tests/test_packaging.py`, `RemoveTreeTest` | On the Windows workstation the four tests of real symbolic links are skipped, because the account may not create links. They ran and passed on Linux in P5 (section 4) on an earlier commit; the run on the final commit was open when this phase was merged and is in section 10 |
 
 Not run when this phase was merged:
 
@@ -304,7 +305,7 @@ Not run when this phase was merged:
   status then counts, the stop for a missing right to merge followed by the
   owner's merge, a recorded usage limit followed by a resume in a new
   session. It needs the merged version in the owner's sessions.
-- The suite on Linux on the final commit.
+- The suite on Linux on the final commit (since run, section 10).
 - A repository with hosted checks or required approvals: a wait for checks
   or for a review, and the checks of a merge commit, against GitHub itself.
   This includes the merge state GitHub reports there: that it is "blocked"
@@ -366,3 +367,23 @@ Not shown by this run, and not counted:
   **required approvals**: as in section 8.
 - **Version 0.1.4 in a run.** The corrections of D-104 are shown by
   fixtures only.
+
+## 10. Version 0.1.4: Linux on the final commit, and `/gvidanto:version` live
+
+On 2026-12-26 (UTC), in one interactive cloud session (Claude Code on the
+web) that the owner started on this repository, with the plugin of the
+owner's account at version 0.1.4. The owner typed both messages of the
+session. The development session read the results from the log of that
+session and from the answer the owner copied. The session was told to change
+nothing; its work tree was clean at the end, and it made no commit, no push
+and no write on GitHub.
+
+| Check | What ran | Result |
+| --- | --- | --- |
+| `/gvidanto:version` in a live session (D-104) | The first message of the session, typed by the owner. The skill ran `version --json` of the account's copy of the plugin with `python3`, the first launcher it tries | "Gvidanto 0.1.4. It reads and writes runs of state schema 6 and brings runs of an earlier schema forward when it loads them; a run saved by a later version is refused." The session saw no request for a permission; it cannot see what the owner's application showed, and the owner did not mention one. The question how to update, for which the skill reads the README of the copy, was not asked. |
+| The suite on Linux on the final commit (P7-AC5, P8-AC6) | Commit `72a5a11` (version 0.1.4, the head of the default branch that day) checked out detached; Ubuntu 24.04.5, Git 2.43.0; for each Python `python -m unittest discover -s tests -v` with `PYTHONUTF8` and `PYTHONIOENCODING` unset, one run after another | PASS on Python 3.11.18, 3.12.3 and 3.13.18: 1811 tests each, no failure and no error. Skipped on all three: three tests of Windows batch files and drive letters (`tests/test_proc.py`). Skipped on 3.11 alone: the check of f-string syntax newer than 3.11 (`tests/test_package.py`). Python 3.14 and 3.15 are not installed there. |
+| Symbolic links and linked work trees | The same three runs | The five tests of `RemoveTreeTest` with file and folder links (`tests/test_packaging.py`), the four that the Windows workstation skips among them, and the test of a linked work tree (`tests/test_workspace.py`, `EnsureExcludedTest`) ran and passed on each Python; none was skipped. The session ran as root. |
+| The demo, the doctor and the version from the checkout | `python3 scripts/gvidanto.py demo`, `doctor --offline --allow-self` and `version --json`, with Python 3.13.18 | Exit code 0 each. The demo: "Result: OK", 261 commands. The doctor: 13 `PASS`, 0 `FAIL`, 2 `NOT_RUN` (subagents; the GitHub checks, which an offline run leaves out), 1 `UNSUPPORTED` (GraphQL). The version: 0.1.4, state schema 6. |
+
+Not run there: macOS, Python 3.14 and 3.15 on Linux, `acceptance`, and a run
+of the plugin with version 0.1.4.

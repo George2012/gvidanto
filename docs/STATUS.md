@@ -22,8 +22,8 @@ listed separately in the [verification report](VERIFICATION.md).
 | P5A Run report | Merged | The read-only run report (`/gvidanto:report`) and numbered journal entries (D-091); merged after P5 |
 | P6 Supervised pilot on GitHub | Merged | The installed plugin ran a synthetic two-phase project in a private sandbox repository and merged both phases itself; a refused right, a merge outside the run, a head changed after the review and a failing check, live; the outcome line names merges outside the run; two gaps found and listed |
 | P7A Cloud session fixes | Merged | What the first start in a cloud session found (D-092): the default target of a clone without `origin/HEAD`, environments and deployments that cannot be read there, a request the cloud proxy refuses; version 0.1.1 (D-093) |
-| P7 Scheduled recovery in the cloud | Recovery by a real schedule done (run A, version 0.1.1); the remaining live refusals, the manual recovery in a fresh clone and the shutdown of the schedule done with version 0.1.3 (`docs/VERIFICATION.md`, section 9); open: Linux on the final commit | A run started and stopped by the owner in a cloud session was taken over by a session the hourly schedule started, in a fresh checkout, and finished with every write made once (`docs/VERIFICATION.md`, section 7); what the cloud runs showed is fixed or listed; version 0.1.2 |
-| P8 Hardening | Implemented, with regressions; the live re-check of the affected P6 and P7 scenarios made with version 0.1.3 (section 9, with what it did not show); the Linux run on the final commit is open | Waits for checks and for a review with deadlines, the owner's decision about wake-ups at the start, the checks of the merge commit, the Planner on the target as fetched, refused results and a blocked Implementer recorded, a usage limit that ends the lease, two stops that name the ways on, state schema 6; version 0.1.3. Version 0.1.4 adds the skill `version` and three corrections of the waits (D-104) |
+| P7 Scheduled recovery in the cloud | Recovery by a real schedule done (run A, version 0.1.1); the remaining live refusals, the manual recovery in a fresh clone and the shutdown of the schedule done with version 0.1.3 (`docs/VERIFICATION.md`, section 9); Linux on the commit of version 0.1.4 (section 10) | A run started and stopped by the owner in a cloud session was taken over by a session the hourly schedule started, in a fresh checkout, and finished with every write made once (`docs/VERIFICATION.md`, section 7); what the cloud runs showed is fixed or listed; version 0.1.2 |
+| P8 Hardening | Implemented, with regressions; the live re-check of the affected P6 and P7 scenarios made with version 0.1.3 (section 9, with what it did not show); the Linux run made on the commit of version 0.1.4 (section 10) | Waits for checks and for a review with deadlines, the owner's decision about wake-ups at the start, the checks of the merge commit, the Planner on the target as fetched, refused results and a blocked Implementer recorded, a usage limit that ends the lease, two stops that name the ways on, state schema 6; version 0.1.3. Version 0.1.4 adds the skill `version` and three corrections of the waits (D-104) |
 | P9 Release and directory submission | Not started | |
 
 ## P0 criteria
@@ -151,7 +151,7 @@ listed separately in the [verification report](VERIFICATION.md).
 | P7-AC2 | Done. Live: no run, a held lease, a finished run (section 7); a stop that waits for the owner (the case of a missing right), a pause, a usage limit recorded by hand with `limit --until`, the owner's resume in a fresh clone (section 9, version 0.1.3). Regressions: every case. Not live: a limit the provider reported, and two wake-ups at the same moment | Live, section 9: "waits for the owner" (scheduled), "is paused" and "waits for the Claude usage limit to reset" (manual), the owner's `/gvidanto:resume` in a new clone, which took the run over and stopped at the same stop. Live, section 7: "there is no active run" (scheduled, twice), "another session holds the run" (scheduled, twice), "the run is finished" (manual and scheduled). Two presses of "Run now" two seconds apart started one session, so no two wake-ups reached the module at once: wake-ups at the same moment are covered by regressions only, and those at the level of the store and the lease (no test races two `continue` commands). Regressions: `tests/test_engine_store.py`, `ContinueTest` (no run, an archived run, a run in preparation, a held, paused or limited run, a run that waits for the owner, a tracked run directory, another repository, a plugin inside the project, the text of the event) and `LeaseTest` (a second manager is refused while the first holds the run); a missing right: `test_a_refused_right_of_every_phase_stops_before_the_first_branch` (`tests/test_engine_prepare.py`), `test_a_right_that_ended_after_the_phase_started_stops_the_publication` (`tests/test_engine_execute.py`), `test_an_expired_right_stops_the_merge` (`tests/test_engine_merge.py`); an interruption, in `tests/test_engine_execute.py`: `test_interrupted_after_the_commit_and_before_the_save`, `test_interrupted_while_the_checks_run`, `test_interrupted_after_the_push_and_before_the_pull_request`, `test_interrupted_after_the_pull_request_and_before_the_save`, and in `tests/test_engine_merge.py` `test_an_interruption_at_every_save_leaves_the_same_end`; `LimitTest` (`tests/test_engine_execute.py`). Also `tests/test_handover.py` (nothing is done twice), `tests/test_branchstore.py` (two managers start at once and exactly one proceeds; a writer that read an older revision gets a conflict), `tests/test_gate.py` (`FakeTextTest`: text of a pull request is no permission). No duplicate commit, push, pull request or merge was seen live or in a test |
 | P7-AC3 | Done (live) | Section 9: the owner switched the hourly task off on 2026-12-26 at 09:51 UTC, 25 hours and 56 minutes after its creation and inside the 48 hours agreed; it was read back as disabled, and the next two hour marks passed without a session. The task is kept, not deleted. The module created no schedule and removes none; its answer to a wake-up of the finished run asks the owner to disable the task |
 | P7-AC4 | Done (investigated from GitHub's documentation, not live) | Section 7, "Repositories with active CI workflows": the refusal of the service branch stays the default (D-047), and the local store is the supported way |
-| P7-AC5 | Open | Cloud sessions on Linux ran the plugin, a complete run and its agreed check (section 7); the suite itself, with its tests of real symbolic links, last ran on Linux in P5 on an earlier commit. The run on the final commit is open |
+| P7-AC5 | Done (Linux in a cloud session; macOS not available) | Cloud sessions on Linux ran the plugin, a complete run and its agreed check (section 7). The suite itself ran on Linux on commit `72a5a11` (version 0.1.4) with Python 3.11.18, 3.12.3 and 3.13.18: 1811 tests each, none failed, and its tests of real symbolic links ran and passed (`docs/VERIFICATION.md`, section 10) |
 
 ## P8 criteria
 
@@ -168,7 +168,7 @@ a check or an approval, and no usage limit was reached
 | P8-AC3 | Done (fixtures only: no hosted CI ran against a merge commit) | D-100. `gvidanto/engine.py` (`_post_merge`, `_target_results`), the option `--target-checks`; `tests/test_engine_merge.py` (`TargetChecksTest`: an outage keeps the wait for the checks of the target and names the service as the one that acts; a green result of the merge commit advances once; green checks of the pull request do not count for the merge commit; a cancelled check stops and a re-run that passes advances exactly once; running checks are a wait that a restart and a wake-up take up again; a wait that ran out is a stop; unreadable or missing results stop with what was not read; a target that moved on does not change which commit is read; nothing reported goes on by default and says so; `required` never takes silence for a result; an unknown value is refused). Projects without CI: `tests/test_demo.py`, `tests/test_acceptance.py` |
 | P8-AC4 | Done | D-047 is unchanged. `tests/test_engine_store.py` (`BranchStoreTest`: `test_rules_that_cannot_be_read_prevent_the_write_whatever_was_accepted` and the refusals for an active workflow, a sign of a deployment and a governed branch); the guide, "When the service branch is refused", gives the local recovery path |
 | P8-AC5 | Regressions done; the live repetition made with version 0.1.3 (section 9): the start over a finished run, the stop for a missing right followed by a merge outside the run, a recorded usage limit followed by a resume in a new session. Not repeated with this version: a takeover in the middle of an implementation (seen with 0.1.1, section 7) | `tests/test_engine_merge.py` (`NewRunTest`: the next run has none of the agreement, the waits and the wake-ups of the one before; a right that ran out and a withdrawn agreement stop their action and nothing else; `StaleGateDecisionTest` and `GateTest`: a head changed after the review; `MissingRightTest`, D-102), `tests/test_engine_prepare.py` (`GoalOrderTest`, `PlanModeTest`: both input modes and the owner's order between the plan and its execution; `test_step_resume_and_a_repeated_start_carry_no_answer`), `tests/test_engine_store.py` (`ContinueTest`: a held, paused or limited run is left alone, a wake-up is journalled only with a save; `LeaseTest`) |
-| P8-AC6 | Windows done; Linux open (the suite on the final commit in a cloud session) | Windows 11: the suite passes on four Python versions; its four tests of real symbolic links (`tests/test_packaging.py`, `RemoveTreeTest`) are skipped there because the account may not create links. Linux: these tests ran and passed in the cloud session of P5 on an earlier commit and are run again on the final one. The guide explains each wait ("Waiting states and wake-ups"), each recovery path ("Crash recovery and moving between sessions", "When the service branch is refused") and the limitations ("Known limitations") |
+| P8-AC6 | Done: Windows, and Linux in a cloud session on the commit of version 0.1.4 (section 10) | Windows 11: the suite passes on four Python versions; its four tests of real symbolic links (`tests/test_packaging.py`, `RemoveTreeTest`) are skipped there because the account may not create links. Linux: these tests ran and passed in the cloud session of P5 on an earlier commit and again on commit `72a5a11` (section 10), where the whole suite passed on Python 3.11, 3.12 and 3.13. The guide explains each wait ("Waiting states and wake-ups"), each recovery path ("Crash recovery and moving between sessions", "When the service branch is refused") and the limitations ("Known limitations") |
 | P8-AC7 | Done | D-094, D-096. `tests/test_engine_prepare.py` (`TargetReadTest`, `LocalTargetReadTest`: a checkout behind its remote or on another branch is not what the Planner reads), `tests/test_workspace.py` (`TargetCommitTest`), `tests/test_briefs.py`; `tests/test_engine_execute.py` (`RefusedResultTest`: an empty result is journalled, the third refusal in a row stops the run, the Planner is not asked without end either; `OutsidePlanTest`: a check that already fails on the base ends in a stop that names it); the Manager's guide names the bound (`tests/test_guide.py`) |
 
 Beyond the criteria: a recorded usage limit ends the lease whoever holds it
@@ -197,7 +197,9 @@ live with 0.1.3, where the copy was left untracked).
 ## Known gaps
 
 - macOS was not available. Linux and Python 3.11 ran in one cloud session
-  of P5 (the suite, the demo and `doctor --offline`). In P7 the plugin was
+  of P5 (the suite, the demo and `doctor --offline`) and in one of version
+  0.1.4 (`docs/VERIFICATION.md`, section 10); Python 3.14 and 3.15 ran on
+  Windows only. In P7 the plugin was
   installed through claude.ai, and a run was completed in cloud sessions on
   Linux with Python 3.13 (`docs/VERIFICATION.md`, section 7).
 - In a cloud session the environments and deployments of a repository cannot
@@ -435,6 +437,24 @@ live with 0.1.3, where the copy was left untracked).
   `GIT_ALLOW_PROTOCOL=file` too. A refspec named like a remote with a
   network address is refused as that remote. `send-email` and `imap-send`
   are covered by neither (D-079).
+- Two wordings seen in the live run of version 0.1.3 are open
+  (`docs/VERIFICATION.md`, section 9). A right the owner refuses in words
+  before the module asks for it is recorded as "not decided", not as
+  refused; the stop is the same. And the text of a `resume` that takes over
+  a merge made outside the run does not say that it did; the outcome line
+  of the run does.
+- Not repeated with version 0.1.3 or later: a scheduled session that takes
+  over a run stopped in the middle of an implementation (seen with 0.1.1,
+  section 7). Not seen live at all: a wake-up that continues a run under a
+  recorded agreement and is then counted by the status (D-098; fixtures
+  only).
+- After a refused read, the time GitHub names may be the reset of its
+  primary limit although a secondary limit refused the read, and a results
+  read can name "0 s". A definite stop after a merge leaves a wait that has
+  already run out in place. Where the plugin lies outside the project,
+  `/gvidanto:version` may ask for a permission to read the README of its
+  copy when the user asks how to update. These are notes of the reviews of
+  0.1.4, left as they are.
 - A wake-up opened on the head of a pull request may also load that head's own
   project configuration (`.claude/settings.json` with its hooks, `.claude/`
   skills, `CLAUDE.md`), as Claude Code does for any session; Gvidanto takes its
@@ -443,8 +463,9 @@ live with 0.1.3, where the copy was left untracked).
 
 ## Next step
 
-P8 is merged (0.1.3). The live checks that are open in P7 and the live
-re-check of P8 are made in one supervised run with that version, the owner
-disables the schedule at its end, and the suite is run on Linux on the commit
-of 0.1.4, where `/gvidanto:version` is also tried in a live session. Then P9
+P8 and its follow-up are merged (0.1.4). The live checks that were open in
+P7 and the live re-check of P8 were made in one supervised run with version
+0.1.3, the owner disabled the schedule at its end, and the suite ran on
+Linux on the commit of 0.1.4, where `/gvidanto:version` was tried in a live
+session (`docs/VERIFICATION.md`, sections 9 and 10). Next is P9
 (`docs/PLAN.md`), on the owner's word.

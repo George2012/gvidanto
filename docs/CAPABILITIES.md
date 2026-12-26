@@ -26,14 +26,14 @@ simulations and scenarios not run, are in the
 | | Local | Cloud |
 | --- | --- | --- |
 | Where | A developer workstation, Windows 11 | Claude Code on the web |
-| Tools | Python 3.12.10, 3.13.12, 3.14.3 and 3.15.0rc2, Git 2.39, GitHub CLI 2.95, Claude Code 2.1.351 | P5, 2026-12-24: one cloud session on Ubuntu 24.04.5 with Python 3.11.18, 3.12.3 and 3.13.18 and Git 2.43.0, used to run the suite, the demo and `doctor --offline` on a checkout of this repository; the plugin was not installed there. P7, 2026-12-25: cloud sessions of the owner's account (interactive and scheduled) on a private sandbox repository with the plugin installed through claude.ai: Python 3.13.18, Git 2.43.0, GitHub CLI 2.89.0, Claude Code 2.1.358 |
+| Tools | Python 3.12.10, 3.13.12, 3.14.3 and 3.15.0rc2, Git 2.39, GitHub CLI 2.95, Claude Code 2.1.351 | P5, 2026-12-24: one cloud session on Ubuntu 24.04.5 with Python 3.11.18, 3.12.3 and 3.13.18 and Git 2.43.0, used to run the suite, the demo and `doctor --offline` on a checkout of this repository; the plugin was not installed there. 2026-12-26: one more such session, on the commit of version 0.1.4, with the plugin of the owner's account at that version. P7, 2026-12-25: cloud sessions of the owner's account (interactive and scheduled) on a private sandbox repository with the plugin installed through claude.ai: Python 3.13.18, Git 2.43.0, GitHub CLI 2.89.0, Claude Code 2.1.358 |
 
 ## Table
 
 | Capability | Local | Cloud | Evidence or note |
 | --- | --- | --- | --- |
-| Python 3.11+ runs the module | PASS | PASS (Linux, P5) | Locally the full suite passes on 3.12, 3.13, 3.14 and 3.15rc2; in the cloud session on 3.11, 3.12 and 3.13 (P5, commit `b4f48c3`). |
-| Python 3.11 itself | NOT_RUN | PASS (Linux, P5) | Not installed on the workstation, where tests parse every source with the 3.11 grammar and scan f-strings for syntax that needs 3.12. In the cloud session Python 3.11.18 ran the full suite: 1600 tests, 3 skipped (two Windows-only tests and the check of f-string syntax newer than 3.11). |
+| Python 3.11+ runs the module | PASS | PASS (Linux, P5 and version 0.1.4) | Locally the full suite passes on 3.12, 3.13, 3.14 and 3.15rc2; in a cloud session on 3.11, 3.12 and 3.13 (P5, commit `b4f48c3`; version 0.1.4, commit `72a5a11`, 1811 tests, `VERIFICATION.md`, section 10). |
+| Python 3.11 itself | NOT_RUN | PASS (Linux, P5) | Not installed on the workstation, where tests parse every source with the 3.11 grammar and scan f-strings for syntax that needs 3.12. In the cloud session of P5 Python 3.11.18 ran the full suite: 1600 tests, 3 skipped (two Windows-only tests and the check of f-string syntax newer than 3.11). On the commit of version 0.1.4: 1811 tests, 4 skipped (three Windows-only tests and that check). |
 | Git is available | PASS | PASS (P7) | `git --version`; real repositories are created in the tests. P7 (`VERIFICATION.md`, section 6): Git 2.43.0 in a cloud session. |
 | GitHub CLI is available | PASS | PASS (P7) | Documented as preinstalled in cloud sessions. P7 (`VERIFICATION.md`, section 6): GitHub CLI 2.89.0 in a cloud session. |
 | REST reading through `gh api` | PASS | PASS except environments and deployments (P7) | A live `doctor` run read this repository: repository, branch, pull requests, protection, rulesets, check runs, commit statuses, workflows, deployments, environments and refs. Documented to work in the cloud for the attached repository. P7 (`VERIFICATION.md`, section 6): a live `doctor` in a cloud session read the repository, the branch, pull requests, check runs, commit statuses and workflows; the proxy refused the list of environments and GitHub refused the list of deployments to the session (HTTP 403), and a path ending in a slash got HTTP 400 (D-092). |
@@ -79,7 +79,7 @@ simulations and scenarios not run, are in the
 | Reproducible package (`package`) | PASS | NOT_RUN | Two builds of one commit give the same bytes and SHA-256 (`tests/test_packaging.py`, the `package` scenario of `acceptance`). Nothing is uploaded, tagged or released. |
 | Offline acceptance suite (`acceptance`) | PASS | NOT_RUN | `python scripts/gvidanto.py acceptance` runs the suite, the demo, the handover and the package check with the network guard on; a recorded network attempt fails the run (`tests/test_acceptance.py`). |
 | UTF-8 output under a legacy console encoding | PASS | NOT_RUN | A test forces an ASCII console encoding and reads UTF-8 output. |
-| macOS and Linux | NOT_RUN | PASS (Linux, P5) | No macOS machine was available. Linux: the cloud session (Ubuntu 24.04.5) ran the full suite, the demo and `doctor --offline --allow-self` (13 PASS, 0 FAIL); the eight tests of symbolic links and linked work trees ran there and passed, none skipped. |
+| macOS and Linux | NOT_RUN | PASS (Linux, P5 and version 0.1.4) | No macOS machine was available. Linux: the cloud session of P5 (Ubuntu 24.04.5) ran the full suite, the demo and `doctor --offline --allow-self` (13 PASS, 0 FAIL); the eight tests of symbolic links and linked work trees ran there and passed, none skipped. The same was run again on the commit of version 0.1.4: the demo and the doctor gave the same results, and the tests of links and of a linked work tree passed, none skipped (`VERIFICATION.md`, section 10). |
 
 ## Live reads of this repository
 
