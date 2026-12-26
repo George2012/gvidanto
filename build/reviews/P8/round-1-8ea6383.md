@@ -19,3 +19,5 @@ request or a state write happen with less authority than before. The split of th
 | R8 | note | `--target-checks required` | A first check that passed counts although a slower one may not exist yet. | Said in the guide. |
 | R9 | note | `continue_run` | The end of the wake-up agreement is read when a wake-up begins. | Said in the guide. |
 | R10 | note | `gvidanto/state.py` | A phase wait whose deadline lies before its start validated. | Refused; regression. |
+
+All ten are answered in `a46bd8b`.
