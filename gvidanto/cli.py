@@ -80,7 +80,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
     cmd.add_argument("--json", action="store_true", help="print JSON instead of text")
 
-    commands.add_parser("version", help="print the version")
+    cmd = commands.add_parser(
+        "version",
+        help="print the version",
+        description="Print the version of the plugin. Reads nothing of a project and changes nothing.",
+    )
+    cmd.add_argument("--json", action="store_true",
+                     help="print JSON: the version, the state schema this version reads and writes, and a sentence")
 
     cmd = commands.add_parser(
         "observe",
@@ -678,7 +684,18 @@ def _cmd_observe(args: argparse.Namespace) -> int:
 
 
 def _cmd_version(args: argparse.Namespace) -> int:
-    _write(f"gvidanto {__version__}")
+    if not args.json:
+        _write(f"gvidanto {__version__}")
+        return EXIT_OK
+    from gvidanto import state
+
+    # What a person needs to tell two copies apart: the version, and the schema of the runs it can
+    # continue. Whether a newer version exists is not known here, and nothing is said about it.
+    text = (
+        f"Gvidanto {__version__}. It reads and writes runs of state schema {state.SCHEMA} and brings runs of an "
+        "earlier schema forward when it loads them; a run saved by a later version is refused."
+    )
+    _write(_dump({"ok": True, "version": __version__, "state_schema": state.SCHEMA, "text": text}))
     return EXIT_OK
 
 

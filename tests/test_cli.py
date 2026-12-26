@@ -42,6 +42,20 @@ class LauncherTest(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual(done.stdout.decode("utf-8").strip(), f"gvidanto {__version__}")
 
+    def test_version_as_json_names_the_version_and_the_state_schema_and_reads_no_project(self) -> None:
+        """The skill ``version``: what tells two copies of the plugin apart, from a folder that is no project."""
+        from gvidanto import state
+
+        done = run_launcher("version", "--json", cwd=self.tmp)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        found = json.loads(done.stdout.decode("utf-8"))
+        self.assertEqual((found["ok"], found["version"], found["state_schema"]), (True, __version__, state.SCHEMA))
+        for part in (f"Gvidanto {__version__}", f"state schema {state.SCHEMA}", "a later version is refused"):
+            self.assertIn(part, found["text"])
+        self.assertNotIn("latest", found["text"])
+        self.assertEqual(sorted(found), ["ok", "state_schema", "text", "version"])
+        self.assertEqual(list(self.tmp.iterdir()), [])  # nothing was written where it ran
+
     def test_version_flag(self) -> None:
         done = run_launcher("--version", cwd=self.tmp)
         self.assertEqual(done.returncode, 0)

@@ -63,8 +63,11 @@ claude plugin marketplace update gvidanto
 claude plugin update gvidanto@gvidanto
 ```
 
-`claude plugin list` shows the installed version, and `/gvidanto:doctor`
-names the version the session runs. A run that is under way stays as it is:
+`claude plugin list` shows the installed version. `/gvidanto:version`
+(`/gvidanto-version` in the fallback) names the version the session runs and
+the state schema it reads and writes, and reads nothing of the project;
+`/gvidanto:doctor` names the version among its other findings. Neither knows
+whether a newer version exists. A run that is under way stays as it is:
 the new version reads its state, and a run saved by an earlier version is
 migrated when it is loaded. A cloud session loads the version your account
 has when the session starts; a session that is already open keeps the
@@ -188,7 +191,7 @@ python "<path to a clone>/scripts/gvidanto.py" install-fallback --project "<path
 | --- | --- |
 | `.claude/gvidanto/` | The module and the files of the package: the explicit module location |
 | `.claude/gvidanto/fallback.json` | The record of the installation: every file with its SHA-256 |
-| `.claude/skills/gvidanto-<name>/SKILL.md` | The skills; the commands are `/gvidanto-doctor`, `/gvidanto-start`, `/gvidanto-status`, `/gvidanto-pause`, `/gvidanto-resume`, `/gvidanto-continue`, `/gvidanto-report` |
+| `.claude/skills/gvidanto-<name>/SKILL.md` | The skills; the commands are `/gvidanto-doctor`, `/gvidanto-start`, `/gvidanto-status`, `/gvidanto-pause`, `/gvidanto-resume`, `/gvidanto-continue`, `/gvidanto-report`, `/gvidanto-version` |
 | `.claude/agents/gvidanto-<role>.md` | The roles: `gvidanto-planner`, `gvidanto-implementer`, `gvidanto-reviewer`, `gvidanto-expert` |
 
 From a Git clone of the plugin the installation takes the files of the commit
@@ -849,7 +852,7 @@ the plugin takes the same commands by hand; every command of a run takes
 | --- | --- |
 | `scripts/gvidanto.py doctor` | Read-only diagnostics (`--repo`, `--target`, `--offline`, `--host`, `--allow-self`) |
 | `scripts/gvidanto.py actions` | Print the closed list of actions and who performs each |
-| `scripts/gvidanto.py version` | Print the version |
+| `scripts/gvidanto.py version` | Print the version; with `--json` also the state schema this version reads and writes |
 | `scripts/gvidanto.py observe` | A read-only look at one pull request as the merge gate sees it (`--pr N`) |
 | `scripts/gvidanto.py start` | Start a run (`--text` or `--request-json`, `--plan`, `--target`, `--plan-only`, `--simulate`, `--store`, `--store-public`, `--store-deploy-unknown`, `--merge-method`, `--target-checks`) |
 | `scripts/gvidanto.py step` | Perform the module's own actions and print the next one |

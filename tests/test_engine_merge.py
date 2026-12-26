@@ -1499,6 +1499,44 @@ class OutsideWaitTest(MergeScenario):
                 self.assertEqual((waiting["since"], waiting["deadline"]), (first["since"], first["deadline"]))
                 self.assertEqual(self.merges(), [])
 
+    def test_an_outage_does_not_replace_a_wait_for_checks_by_a_wait_for_a_review(self) -> None:
+        """Review round 3 of P8, T1: a branch that requires a check and an approval, with the results unread."""
+        def both(sim: Any, head: str) -> None:
+            sim.set_rules("main", required_checks=[{"context": "tests"}], required_approvals=1)
+            sim.set_check_runs(head, PENDING)
+
+        result = self.to_gate(hold=both)
+        self.assertEqual(result.state["wait"], "WAIT_CHECKS")
+        first = dict(self.record()["waiting"])
+        self.clock.advance(3600)
+        sim = self.sim()
+        down = errors_module.GitHubError("the service did not answer", status=503)
+        with mock.patch.object(type(sim), "list_check_runs", side_effect=down):
+            result = self.note(self.engine(github=sim).resume())
+        reason = result.action["reason"]
+        self.assertTrue(reason.startswith(BLOCKS["gate_wait"].reason), reason)
+        self.assertIn("approval_required", reason)  # what could be read is named, and starts no wait of its own
+        self.assertEqual(self.record()["waiting"], first)
+        self.clock.advance(3600)
+        result = self.note(self.engine().resume())
+        self.assertEqual(result.state["wait"], "WAIT_CHECKS")
+        waiting = self.record()["waiting"]
+        self.assertEqual((waiting["kind"], waiting["since"], waiting["deadline"]),
+                         ("checks", first["since"], first["deadline"]))
+
+    def test_the_time_github_names_is_kept_when_a_rate_limit_comes_beside_blocked(self) -> None:
+        """Review round 3 of P8, T2: the stop for an unread service names the time to stay away, here too."""
+        self.to_gate(hold=self.required_check)
+        sim = self.sim()
+        limited = errors_module.RateLimited("API rate limit exceeded", status=403, retry_after=120)
+        with mock.patch.object(type(sim), "list_check_runs", side_effect=limited):
+            result = self.note(self.engine(github=sim).resume())
+        reason = result.action["reason"]
+        self.assertTrue(reason.startswith(BLOCKS["gate_wait"].reason), reason)
+        for part in ("github_blocked", "GitHub asks to wait 120 s"):
+            self.assertIn(part, reason)
+        self.assertEqual(self.events("gate_checked")[-1]["retry_after"], 120)
+
     def test_githubs_own_blocked_beside_a_missing_approval_is_a_wait_for_a_review(self) -> None:
         """Review round 1 of P8, R1: GitHub reports "blocked" while a required approval is missing."""
         result = self.to_gate(hold=self.needs_approval)
@@ -1910,6 +1948,24 @@ class MissingRightTest(MergeScenario):
         advice = self.state()["wait"]["next_step"]
         for part in ("never added to a run under way", "merge the pull request yourself"):
             self.assertNotIn(part, advice)
+        self.assertEqual((self.pulls()[0]["merged"], self.merges()), (False, []))
+
+    def test_a_check_that_passes_while_the_gate_waits_leaves_only_the_missing_right(self) -> None:
+        """Review round 3 of P8, T3: the one more look is taken also when the run lacks the right to merge."""
+        def required_check(sim: Any, head: str) -> None:
+            sim.set_rules("main", required_checks=[{"context": "tests"}])
+            sim.set_check_runs(head, [{"name": "tests", "status": "in_progress", "conclusion": None}])
+
+        self.to_gate(hold=required_check)
+        head = self.inputs["head_sha"]
+        result = self.note(self.engine(
+            wait_limit=240.0, sleep=lambda seconds: self.sim().set_check_runs(head, [{"name": "tests"}])
+        ).resume())
+        reason = result.action["reason"]
+        self.assertTrue(reason.startswith(BLOCKS["gate_right"].reason), reason)
+        self.assertNotIn("github_blocked", reason)
+        looks = [[refusal["code"] for refusal in item["refusals"]] for item in self.events("gate_checked")[-2:]]
+        self.assertEqual(looks, [["github_blocked", "right_missing"], ["right_missing"]])
         self.assertEqual((self.pulls()[0]["merged"], self.merges()), (False, []))
 
     def test_other_reasons_beside_the_right_stay_a_refused_gate_with_the_same_advice(self) -> None:

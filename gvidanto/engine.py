@@ -1095,11 +1095,11 @@ _LOST_COMMIT_ADVICE = (
     "back: close this run and start a new one."
 )
 
-#: Added to a refused gate that names the right to merge among other reasons.
 #: The pause before the one more look at a pull request that GitHub calls "blocked" for no reason
 #: the gate could read. Bounded by the engine's own limit for waiting on results.
 BLOCKED_SETTLE_SECONDS = 10.0
 
+#: Added to a refused gate that names the right to merge among other reasons.
 _RIGHT_ADVICE = (
     "The right to merge is never added to a run under way: once the other reasons are gone, merge the pull request "
     "yourself, or start a new run with the right."
@@ -3165,8 +3165,9 @@ class Engine:
 
         decision, observed = gate.check(hub, expected, results=results)
         earlier: list[dict[str, Any]] = []
-        if self.wait_limit > 0 and set(decision.codes()) == {gate.GITHUB_BLOCKED}:
-            # GitHub's "blocked" with nothing the gate read to explain it. The pull request is read
+        if self.wait_limit > 0 and set(decision.codes()) - gate.RIGHTS == {gate.GITHUB_BLOCKED}:
+            # GitHub's "blocked" with nothing the gate read to explain it (a missing right of the run
+            # explains nothing about GitHub's state, so it does not count). The pull request is read
             # before the results are waited for, so a required check that passed during that wait
             # leaves the state of before it; and GitHub may clear the state a moment after its reason
             # is gone. One more look, after a short pause, decides. It is a whole look: nothing of
@@ -3178,8 +3179,13 @@ class Engine:
         self._linear = bool(observed.rules is not None and observed.rules.linear_history)
         event = {"event": "gate_checked", "phase": phase_id, "pr": record["pr"], **decision.to_dict()}
         reasons = "; ".join(f"{item.code}: {item.text}" for item in decision.refusals)
+        codes = {item.code for item in decision.refusals}
+        # A read that failed, with GitHub's "blocked" beside it: the reason for "blocked" may be in
+        # what was not read, so it is not judged now. It is the same stop as a service alone.
+        rest = codes - {gate.GITHUB_BLOCKED}
+        unread = bool(rest) and rest <= {gate.ENDPOINT_UNAVAILABLE, gate.MERGEABILITY_UNKNOWN}
         retry_after = next((found.retry_after for found in reversed(read) if found.retry_after is not None), None)
-        if retry_after is not None and decision.retry:
+        if retry_after is not None and (decision.retry or unread):
             # GitHub named the time to stay away: the next look is not earlier.
             event["retry_after"] = round(retry_after)
             reasons += f"; GitHub asks to wait {round(retry_after)} s before the next read"
@@ -3193,14 +3199,15 @@ class Engine:
             }
             record["stage"] = "MERGING"
             return [*earlier, event]
-        codes = {item.code for item in decision.refusals}
         kind = _wait_kind(codes)
+        if kind is not None and waited is not None and waited["kind"] != kind and gate.ENDPOINT_UNAVAILABLE in codes:
+            # A read failed, and what could be read names another wait than the one that runs (a
+            # branch that requires a check and an approval, with the results of the checks unread):
+            # the running wait is not replaced on half the facts. It keeps its start and its deadline.
+            record["waiting"] = waited
+            return [*earlier, event, _block(state, "gate_wait", now=now, detail=reasons, recheck=True)]
         if kind is not None:
             return [*earlier, event, _outside_wait(state, record, kind, waited, now=now, detail=reasons)]
-        # A read that failed, with GitHub's "blocked" beside it: the reason for "blocked" may be in
-        # what was not read, so it is not judged now. It is the same stop as a service alone.
-        rest = codes - {gate.GITHUB_BLOCKED}
-        unread = bool(rest) and rest <= {gate.ENDPOINT_UNAVAILABLE, gate.MERGEABILITY_UNKNOWN}
         if decision.retry or unread:
             # GitHub did not answer: a wait for checks or for a review is neither over nor started anew.
             record["waiting"] = waited

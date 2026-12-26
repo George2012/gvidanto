@@ -23,7 +23,7 @@ listed separately in the [verification report](VERIFICATION.md).
 | P6 Supervised pilot on GitHub | Merged | The installed plugin ran a synthetic two-phase project in a private sandbox repository and merged both phases itself; a refused right, a merge outside the run, a head changed after the review and a failing check, live; the outcome line names merges outside the run; two gaps found and listed |
 | P7A Cloud session fixes | Merged | What the first start in a cloud session found (D-092): the default target of a clone without `origin/HEAD`, environments and deployments that cannot be read there, a request the cloud proxy refuses; version 0.1.1 (D-093) |
 | P7 Scheduled recovery in the cloud | Recovery by a real schedule done (run A, version 0.1.1); open: the remaining live refusals, manual recovery in a fresh clone, the shutdown of the schedule, Linux on the final commit | A run started and stopped by the owner in a cloud session was taken over by a session the hourly schedule started, in a fresh checkout, and finished with every write made once (`docs/VERIFICATION.md`, section 7); what the cloud runs showed is fixed or listed; version 0.1.2 |
-| P8 Hardening | Implemented, with regressions; the live re-check of the affected P6 and P7 scenarios and the Linux run on the final commit are open | Waits for checks and for a review with deadlines, the owner's decision about wake-ups at the start, the checks of the merge commit, the Planner on the target as fetched, refused results and a blocked Implementer recorded, a usage limit that ends the lease, two stops that name the ways on, state schema 6; version 0.1.3 |
+| P8 Hardening | Implemented, with regressions; the live re-check of the affected P6 and P7 scenarios and the Linux run on the final commit are open | Waits for checks and for a review with deadlines, the owner's decision about wake-ups at the start, the checks of the merge commit, the Planner on the target as fetched, refused results and a blocked Implementer recorded, a usage limit that ends the lease, two stops that name the ways on, state schema 6; version 0.1.3. Version 0.1.4 adds the skill `version` and three corrections of the waits (D-104) |
 | P9 Release and directory submission | Not started | |
 
 ## P0 criteria
@@ -163,7 +163,7 @@ a check or an approval, and no usage limit was reached
 
 | ID | State | Evidence |
 | --- | --- | --- |
-| P8-AC1 | Done (fixtures) | D-097, D-099, D-103. `gvidanto/state.py` (schema 6: `actor` and `deadline` of a wait, the phase record `waiting`), `gvidanto/engine.py` (`_wait_kind`, `_outside_wait`, the stops `checks_wait`, `review_wait`, `wait_expired`), `gvidanto/render.py`; `tests/test_engine_merge.py` (`OutsideWaitTest`: GitHub's own "blocked" beside a required check that runs or a missing approval is the same wait, a required check that passes while the gate waits for it is merged after one more look, alone and still there after that look it is a refusal, and an approval does not merge while GitHub still reports "blocked"; an outage neither ends nor restarts a wait, with or without "blocked" beside it; and the observation, the actor, the action, the deadline and the wake mechanism of each wait; the start and the deadline survive rechecks, reloads and wake-ups; a wait past its deadline is a stop for the owner; a wait, a refusal, a pause and a usage limit are told apart; a service that does not answer is no wait; a run saved at the earlier stop becomes a wait), `tests/test_state.py` (`WaitTest`, `PhaseWaitTest`, the upgrade from schema 5), `tests/test_engine_store.py` (`EarlierSchemaTest`: a run and a stop of schema 5 reload and go on), `tests/test_render.py` (`OutsideWaitLineTest`, `DistinctWaitTest`) |
+| P8-AC1 | Done (fixtures) | D-097, D-099, D-103, D-104. `gvidanto/state.py` (schema 6: `actor` and `deadline` of a wait, the phase record `waiting`), `gvidanto/engine.py` (`_wait_kind`, `_outside_wait`, the stops `checks_wait`, `review_wait`, `wait_expired`), `gvidanto/render.py`; `tests/test_engine_merge.py` (`OutsideWaitTest`: GitHub's own "blocked" beside a required check that runs or a missing approval is the same wait, a required check that passes while the gate waits for it is merged after one more look, alone and still there after that look it is a refusal, and an approval does not merge while GitHub still reports "blocked"; an outage neither ends nor restarts a wait, with or without "blocked" beside it, and does not replace a wait for checks by a wait for a review on a branch that requires both; the time GitHub names is kept in that stop; and the observation, the actor, the action, the deadline and the wake mechanism of each wait; the start and the deadline survive rechecks, reloads and wake-ups; a wait past its deadline is a stop for the owner; a wait, a refusal, a pause and a usage limit are told apart; a service that does not answer is no wait; a run saved at the earlier stop becomes a wait), `tests/test_state.py` (`WaitTest`, `PhaseWaitTest`, the upgrade from schema 5), `tests/test_engine_store.py` (`EarlierSchemaTest`: a run and a stop of schema 5 reload and go on), `tests/test_render.py` (`OutsideWaitLineTest`, `DistinctWaitTest`) |
 | P8-AC2 | Done (fixtures; an observed wake-up of a run with a recorded decision is part of the open live re-check) | D-098. `gvidanto/survey.py` (the question `G-background`, `grant_expiry`), `gvidanto/engine.py` (`wakeup_agreement`, `continue_run`), `gvidanto/render.py` (`wakeups_line`); `tests/test_engine_store.py` (`ContinueTest`: the question is asked with the rights and the answer recorded with scope and end; an end the owner named is kept; manual operation is continued by no wake-up; an ended agreement continues nothing and an observed wake-up is counted apart from the agreement; a run started before the question existed is continued as before), `tests/test_render.py` (`WakeupsLineTest`: agreed, manual, ended, no decision, observed count, how to switch off), `tests/test_state.py` (`WakeupsTest`). Polling is bounded and a named time to stay away is honoured: `tests/test_ciwait.py` (`WaitTest`), `tests/test_engine_merge.py` (`test_unreadable_results_stop_with_what_was_not_read`). D-077 and D-082 are unchanged: `tests/test_definitions.py` |
 | P8-AC3 | Done (fixtures only: no hosted CI ran against a merge commit) | D-100. `gvidanto/engine.py` (`_post_merge`, `_target_results`), the option `--target-checks`; `tests/test_engine_merge.py` (`TargetChecksTest`: an outage keeps the wait for the checks of the target and names the service as the one that acts; a green result of the merge commit advances once; green checks of the pull request do not count for the merge commit; a cancelled check stops and a re-run that passes advances exactly once; running checks are a wait that a restart and a wake-up take up again; a wait that ran out is a stop; unreadable or missing results stop with what was not read; a target that moved on does not change which commit is read; nothing reported goes on by default and says so; `required` never takes silence for a result; an unknown value is refused). Projects without CI: `tests/test_demo.py`, `tests/test_acceptance.py` |
 | P8-AC4 | Done | D-047 is unchanged. `tests/test_engine_store.py` (`BranchStoreTest`: `test_rules_that_cannot_be_read_prevent_the_write_whatever_was_accepted` and the refusals for an active workflow, a sign of a deployment and a governed branch); the guide, "When the service branch is refused", gives the local recovery path |
@@ -178,6 +178,15 @@ without rescue (D-101, `tests/test_report.py`, `AfterTheEndTest`); a commit
 that never left its session is named as lost, with the ways on
 (`tests/test_engine_store.py`,
 `test_a_commit_that_never_left_its_session_is_named_as_lost_with_the_ways_on`).
+
+Added in 0.1.4 (D-104): the skill `version` (`skills/version/SKILL.md`,
+`version --json` in `gvidanto/cli.py`; `tests/test_cli.py`,
+`test_version_as_json_names_the_version_and_the_state_schema_and_reads_no_project`;
+`tests/test_definitions.py`,
+`test_the_version_skill_reads_nothing_and_promises_nothing_about_other_versions`),
+not yet tried in a live session; and the missing right to merge that is left
+alone after the one more look (`tests/test_engine_merge.py`,
+`test_a_check_that_passes_while_the_gate_waits_leaves_only_the_missing_right`).
 
 ## Known gaps
 
@@ -428,7 +437,8 @@ that never left its session is named as lost, with the ways on
 
 ## Next step
 
-Review and merge P8. The live checks that are open in P7 and the live
-re-check of P8 are then made in one supervised run with the merged version
-(0.1.3), the owner disables the schedule at its end, and the suite is run on
-Linux on that commit. Then P9 (`docs/PLAN.md`).
+P8 is merged (0.1.3). The live checks that are open in P7 and the live
+re-check of P8 are made in one supervised run with that version, the owner
+disables the schedule at its end, and the suite is run on Linux on the commit
+of 0.1.4, where `/gvidanto:version` is also tried in a live session. Then P9
+(`docs/PLAN.md`), on the owner's word.

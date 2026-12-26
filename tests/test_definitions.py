@@ -17,7 +17,10 @@ from gvidanto import cli, engine
 
 ROOT = Path(__file__).resolve().parent.parent
 
-SKILLS = ("doctor", "start", "status", "pause", "resume", "continue", "report")
+SKILLS = ("doctor", "start", "status", "pause", "resume", "continue", "report", "version")
+
+#: Skills whose command reads nothing of a project, so it is given no project.
+NO_PROJECT = ("version",)
 
 #: Skills that run only on the owner's explicit command: Claude never invokes them on its own (R-WAIT-7, D-082).
 EXPLICIT_ONLY = ("start", "pause", "resume")
@@ -117,7 +120,7 @@ class SkillDefinitionsTest(unittest.TestCase):
                 self.assertNotIn("user-invocable", fields)
 
     def test_read_only_skills_approve_only_their_own_subcommand(self) -> None:
-        for name in ("doctor", "status", "pause", "report"):
+        for name in ("doctor", "status", "pause", "report", "version"):
             fields, _ = definition(ROOT / "skills" / name / "SKILL.md")
             for launcher, rule in zip(LAUNCHERS, fields["allowed-tools"]):
                 with self.subTest(skill=name, launcher=launcher):
@@ -136,9 +139,12 @@ class SkillDefinitionsTest(unittest.TestCase):
                 for command in commands:
                     self.assertTrue(command.startswith(prefix), command)
                     self.assertNotIn("\n", command)
-                    self.assertIn('--repo "${CLAUDE_PROJECT_DIR}"', command)
+                    if name in NO_PROJECT:
+                        self.assertNotIn("--repo", command)
+                    else:
+                        self.assertIn('--repo "${CLAUDE_PROJECT_DIR}"', command)
                     self.assertTrue(command.endswith("--json"), command)
-                self.assertIn(f"{MODULE} {name} --repo ", commands[0])
+                self.assertIn(f"{MODULE} {name} --json" if name in NO_PROJECT else f"{MODULE} {name} --repo ", commands[0])
                 if name == "continue":
                     self.assertIn('--session "${CLAUDE_SESSION_ID}"', commands[0])
                 if name == "start":
@@ -146,6 +152,13 @@ class SkillDefinitionsTest(unittest.TestCase):
                 if name == "resume":
                     self.assertIn(f"{MODULE} resume --repo ", commands[1])
                     self.assertIn(" --result-file .gvidanto/run/inbox/language.json ", commands[1])
+
+    def test_the_version_skill_reads_nothing_and_promises_nothing_about_other_versions(self) -> None:
+        fields, body = definition(ROOT / "skills" / "version" / "SKILL.md")
+        self.assertIn("Read-only", str(fields["description"]))
+        flat = " ".join(body.split())
+        for part in ("Change nothing", "reads nothing of the project", "does not know whether a newer version exists"):
+            self.assertIn(part, flat)
 
     def test_user_text_never_reaches_a_command(self) -> None:
         for name in SKILLS:
