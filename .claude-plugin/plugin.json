@@ -2,7 +2,7 @@
   "name": "gvidanto",
   "displayName": "Gvidanto",
   "version": "0.1.4",
-  "description": "Phased development run by one manager session: clarified requirements, an independent review of every pull request, and a guarded merge.",
+  "description": "Plan multi-phase development tasks in Claude Code, run your tests, open a GitHub pull request for each phase, have it independently reviewed, fix the findings and merge with your permission.",
   "author": {
     "name": "Gvidanto contributors"
   },
@@ -10,8 +10,11 @@
   "license": "MIT",
   "keywords": [
     "workflow",
+    "automation",
+    "multi-agent",
     "code-review",
     "pull-requests",
-    "planning"
+    "planning",
+    "github"
   ]
 }

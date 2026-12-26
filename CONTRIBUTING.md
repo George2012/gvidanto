@@ -1,0 +1,70 @@
+# Contributing to Gvidanto
+
+Thank you for your interest. Gvidanto is free, open-source software under the
+MIT licence, and bug reports, ideas and pull requests are welcome.
+
+## Reporting a problem
+
+Open an issue in the
+[issue tracker](https://github.com/George2012/gvidanto/issues) with the output
+of `/gvidanto:version`, your operating system, the step you tried, what you
+expected and what happened. The tracker is public: use a small fictional
+example and leave out repository names, credentials and private code.
+
+## Before you open a pull request
+
+Run the checks from the repository root and quote their real output in the
+pull request. Do not report a check that was not run as passed.
+
+```
+python -m unittest discover -s tests
+claude plugin validate .
+python scripts/gvidanto.py doctor --allow-self
+python scripts/gvidanto.py demo
+```
+
+The suite and the demo need Git and Python 3.11 or newer and nothing else: no
+network, no GitHub CLI, no account. Run `claude plugin validate .` with
+`CLAUDE_CONFIG_DIR` set to a temporary directory, so that your own
+configuration is not touched; it passes with one expected warning about the
+root `CLAUDE.md`. The doctor needs the GitHub CLI installed (without it
+`env.gh` is blocking, with `--offline` too) and reads this repository on
+GitHub when the CLI is signed in; without a sign-in add `--offline`, otherwise
+it reports `github.repo` as blocking.
+[CLAUDE.md](CLAUDE.md) maps the repository, explains the checks and lists the
+rules of the code: the standard library only, no shell, one pull request per
+change, and the others.
+
+## Commit identity
+
+The repository and its history are public, so a commit must not carry a
+personal email address.
+
+- Commit with the noreply address of your own GitHub account
+  (`<ID>+<login>@users.noreply.github.com`; GitHub: Settings, Emails), set
+  with `git config --local`.
+- Before every push, read the author and the committer of every commit the
+  push would add, not only of the last one:
+
+  ```
+  git fetch origin
+  git log HEAD --not --remotes=origin --format="%h %an <%ae> | %cn <%ce>"
+  ```
+
+- A commit that was pushed stays reachable on GitHub after its branch is
+  rewritten, so check first and push second.
+
+[CLAUDE.md](CLAUDE.md#commit-identity-and-privacy) has the full procedure.
+
+## Keep private things private
+
+Do not put credentials, tokens, personal addresses, local paths, account
+identifiers other than your GitHub login and its noreply address, or material
+from other projects into files, commit messages, pull requests, issues or
+comments. Use synthetic examples: fictional projects, and
+addresses under `example.com` or `.invalid`.
+
+## Licence
+
+By contributing you agree that your contribution is published under the MIT
+licence of this repository ([LICENSE](LICENSE)).

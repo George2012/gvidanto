@@ -116,7 +116,8 @@ plugin (`VERIFICATION.md`, section 5).
 ## How to check the Manager and the subagents yourself
 
 The row "Manager launches the plugin's subagents" was run in a local session
-only. The same steps check it in a cloud session, or with another model.
+and, in P7, in a cloud session. The same steps check it again in either, or
+with another model.
 
 1. Make a Git repository to throw away, with one commit and a few files.
 2. Start Claude Code in it with the plugin loaded, for example
