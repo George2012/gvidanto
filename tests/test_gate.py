@@ -416,6 +416,17 @@ class ObserveTest(unittest.TestCase):
                 self.assertTrue(decision.retry)
                 self.assertTrue(seen.errors or seen.results)
 
+    def test_the_time_github_names_for_a_refused_read_is_kept_with_the_observation(self) -> None:
+        """D-104: the longest of them, whichever read was refused; an outage without a time names none."""
+        hub = Hub(list_reviews=errors.RateLimited("limited", status=403, retry_after=120),
+                  branch_rules=errors.RateLimited("limited", status=429, retry_after=45))
+        decision, seen = gate.check(hub, expected())  # type: ignore[arg-type]
+        self.assertEqual((decision.allowed, seen.retry_after), (False, 120.0))
+        _, seen = gate.check(Hub(list_reviews=errors.ServerError("bad gateway")), expected())  # type: ignore[arg-type]
+        self.assertIsNone(seen.retry_after)
+        _, seen = gate.check(Hub(), expected())  # type: ignore[arg-type]
+        self.assertIsNone(seen.retry_after)
+
     def test_when_the_signs_of_automation_are_unknown_silence_is_not_read_as_no_ci(self) -> None:
         hub = Hub(automation=errors.Forbidden("Resource not accessible"))
         _, seen = gate.check(hub, expected())  # type: ignore[arg-type]

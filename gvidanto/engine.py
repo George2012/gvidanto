@@ -1135,14 +1135,19 @@ def _wait_kind(codes: set[str]) -> str | None:
 def _wait_fact_unread(kind: str, observed: gate.Observed) -> bool:
     """Whether the look did not read the fact a wait of this kind is about.
 
-    The rules of the branch say what is required, so without them neither
-    kind can be judged. A wait for checks is also about the results of the
-    head commit, a wait for a review about the reviews.
+    The pull request names the commit the results and the approvals are
+    about, and the rules of the branch say what is required: without either
+    neither kind can be judged. A wait for checks is also about the results
+    of the head commit, a wait for a review about the reviews.
     """
-    if observed.rules is None:
+    if observed.pull is None or observed.rules is None:
         return True
     if kind == "checks":
-        return observed.results is None or observed.results.outcome == ciwait.UNAVAILABLE
+        results = observed.results
+        if results is None or results.outcome == ciwait.UNAVAILABLE:
+            return True
+        # "Nothing was reported" says nothing while nobody knows whether the repository has workflows.
+        return results.outcome == ciwait.NOT_REPORTED and observed.automation is None
     return observed.reviews is None
 
 
@@ -1150,11 +1155,12 @@ def _beside_a_kept_wait(observed: gate.Observed) -> frozenset[str]:
     """The reasons that may stand beside an unread fact without ending the wait that runs.
 
     Without the rules of the branch a required check that has not reported
-    reads as "not reported" only, which is a refusal on its own: there it
-    is the unread rules speaking.
+    reads as "not reported", or as "no checks at all" in a repository with
+    no workflows, and either is a refusal on its own: there it is the unread
+    rules speaking.
     """
     codes = gate.TRANSIENT | gate.EXTERNAL | {gate.GITHUB_BLOCKED}
-    return codes | {gate.CI_NOT_REPORTED} if observed.rules is None else codes
+    return codes | {gate.CI_NOT_REPORTED, gate.NO_CHECKS} if observed.rules is None else codes
 
 
 def _outside_wait(
@@ -3224,7 +3230,10 @@ class Engine:
             and _wait_fact_unread(waited["kind"], observed)
             and codes <= _beside_a_kept_wait(observed)
         )
-        retry_after = next((found.retry_after for found in reversed(read) if found.retry_after is not None), None)
+        asked = [found.retry_after for found in read[-1:] if found.retry_after is not None]  # of the look that decided
+        if observed.retry_after is not None:
+            asked.append(observed.retry_after)
+        retry_after = max(asked) if asked else None
         if retry_after is not None and (decision.retry or unread or kept):
             # GitHub named the time to stay away: the next look is not earlier.
             event["retry_after"] = round(retry_after)
@@ -3252,8 +3261,9 @@ class Engine:
         if kind is not None:
             return [*earlier, event, _outside_wait(state, record, kind, waited, now=now, detail=reasons)]
         if decision.retry or unread:
-            # GitHub did not answer: a wait for checks or for a review is neither over nor started anew.
-            record["waiting"] = waited
+            # GitHub did not answer something, but not what a running wait is about (that case is
+            # the kept wait above): its fact was read and names nothing to wait for, so that wait
+            # is over. It is not carried past its reason, and not past its deadline.
             return [*earlier, event, _block(state, "gate_wait", now=now, detail=reasons, recheck=True)]
         # Which rights the refusals are about. The advice "merge it yourself" fits only when the right
         # to merge is the only one: a merge by hand also deploys and starts paid workflows, so it is
@@ -3550,10 +3560,13 @@ class Engine:
         where = f"merge commit {_short(merge_sha)} of pull request #{number}"
         if results.outcome in (ciwait.UNAVAILABLE, ciwait.ACCESS_DENIED):
             # Results that were not read are no results: a running wait is neither over nor started anew.
-            record["waiting"] = waited
             detail = f"the checks of {where} could not be read: {results.reason}"
             if results.retry_after is not None:
                 detail += f"; GitHub asks to wait {round(results.retry_after)} s before the next read"
+            if waited is not None and seconds_between(waited["deadline"], now) >= 0:
+                # Past its deadline the wait is the owner's, also while GitHub does not answer.
+                return [_outside_wait(state, record, waited["kind"], waited, now=now, detail=detail)]
+            record["waiting"] = waited
             return [_block(state, "post_merge_unknown", now=now, detail=detail, recheck=True)]
         if results.outcome == ciwait.FAILURE:
             return [_block(state, "target_checks_failed", now=now, detail=f"{where}: {results.reason}", recheck=True)]

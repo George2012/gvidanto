@@ -130,6 +130,9 @@ class Observed:
     repo: RepoFacts | None = None
     #: One line for every read that got no complete answer.
     errors: tuple[str, ...] = ()
+    #: The longest time, in seconds, GitHub named for staying away when it refused one of these reads.
+    #: The results of the head commit carry their own.
+    retry_after: float | None = None
 
 
 @dataclass(frozen=True)
@@ -400,6 +403,7 @@ def observe(
     """
     errors: list[str] = []
     found: dict[str, Any] = {}
+    named: list[float] = []
 
     def read(name: str, call: Callable[[], Any]) -> Any:
         try:
@@ -407,6 +411,9 @@ def observe(
         except GitHubError as exc:
             errors.append(f"{name}: {exc.message}")
             found[name] = None
+            wait_for = getattr(exc, "retry_after", None)
+            if isinstance(wait_for, (int, float)) and not isinstance(wait_for, bool) and wait_for > 0:
+                named.append(float(wait_for))
         return found[name]
 
     pull = read("pull", lambda: github.get_pull(expected.pr_number))
@@ -430,6 +437,7 @@ def observe(
         automation=automation,
         repo=found["repo"],
         errors=tuple(errors),
+        retry_after=max(named) if named else None,
     )
 
 
