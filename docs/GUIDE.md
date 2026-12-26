@@ -71,6 +71,16 @@ has when the session starts; a session that is already open keeps the
 version it started with. How the account's copy is updated is described
 under "Claude Code on the web".
 
+The other direction does not work: once a newer version has saved a run, an
+older one cannot read it. This matters when the same run is continued from
+two places, for example your machine and cloud sessions, or a session left
+open across an update. The older version changes nothing and refuses every
+command for that run. From 0.1.3 on the refusal says "the state was saved by
+a later version of Gvidanto"; versions before 0.1.3 say "the state has the
+wrong fields" and name a field they do not know. Update the plugin in the
+place that refuses, and start a new session there. Update every place that
+continues a run before you start the run.
+
 ### Local, from a clone or from the package
 
 Add the folder of a clone as a marketplace and install from it:
@@ -474,6 +484,12 @@ later commit on the target:
 | The results could not be read (no answer, a rate limit, no access) | The run stops and names what was not read; unread results never count as passed |
 | Nothing was reported | By default the phase goes on and the journal says that no result was reported. With `--target-checks required` the run waits for a result and never takes silence for a pass |
 
+"A result" means the results reported when the commit is read. The module
+does not know which checks your repository starts for a commit of the target:
+with `--target-checks required`, a first check that has already passed
+counts, also when a slower one has not been created yet. A check that is
+running or queued is waited for, and a failed one stops the run.
+
 Use `/gvidanto:start --target-checks required ...` when your repository runs
 its checks on the target branch after a merge and you want every phase to
 wait for them. Leave it out when checks run only on pull requests: a merge
@@ -597,7 +613,11 @@ with a refusal: it waits (`WAIT_CHECKS`, `WAIT_EXTERNAL_REVIEW`). The status
 then shows, from the saved state alone:
 
 - the last observation, with the reason code of the gate (`ci_pending`,
-  `ci_required_missing`, `approval_required`, `changes_requested`);
+  `ci_required_missing`, `approval_required`, `changes_requested`). GitHub
+  itself reports "blocked" while a required check or a required review is
+  missing; beside one of these codes `github_blocked` is part of the same
+  wait. Alone, with no check and no review the gate could read as missing,
+  it is a refusal you decide about: nobody knows what to wait for;
 - who acts next: the checks of the repository, or a reviewer on GitHub. An
   approval is given on GitHub, never in the conversation;
 - the action: nothing is to be decided, and the gate reads every fact again;
@@ -694,6 +714,11 @@ waits until the next wake-up or until you type `/gvidanto:resume`. A session
 you leave open in the background (where your Claude Code offers background
 sessions) goes on only while it runs and stops with the machine. Nothing is
 lost either way: the state is saved after every step (R-WAIT-5).
+
+**The end of the agreement.** Whether wake-ups are agreed, and until when, is
+read when a wake-up begins. A session that a wake-up started before that end
+finishes the steps it has begun, also when the end passes meanwhile; no new
+wake-up continues the run after it.
 
 **The continuation handler.** `/gvidanto:continue` goes on only with a run you
 already started and permitted in this repository: active, of this repository,
@@ -858,10 +883,11 @@ likely to meet:
   reason, and a run under way stops until `/gvidanto:resume` can fetch it.
 - Run the project's tests (the checks you expect the run to use) on the
   target before you start. The module does not run the agreed checks on
-  the base of a phase, and an Implementer cannot report that a check which
-  already fails there is outside the plan: the module refuses a result
-  that changes nothing. When that happens, close the run
-  and start again with a corrected task.
+  the base before a phase starts, so a check that fails there already shows
+  only after the first commit of the phase. The Implementer can then report
+  that the failure is outside the phase; the module runs the failed checks
+  on the base and stops the run with the result ("Loop protection"). Repair
+  the target, or close the run and start again with a corrected task.
 - Not run for real yet: a real usage limit, wake-ups by pull-request
   events, a local scheduled task, and macOS
   ([VERIFICATION.md](VERIFICATION.md)). The module's merge on GitHub ran for

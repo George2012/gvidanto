@@ -10,7 +10,7 @@ from __future__ import annotations
 import re
 from typing import Any
 
-from gvidanto.clock import compact, is_time, parse_time
+from gvidanto.clock import compact, is_time, parse_time, seconds_between
 from gvidanto.errors import StateError, ValidationError
 
 SCHEMA = 6
@@ -676,6 +676,10 @@ def _check_phase_exec(problems: list[str], where: str, item: Any) -> None:
         for key in ("since", "deadline"):
             if not is_time(waiting[key]):
                 problems.append(f"{where}.waiting.{key}: expected a time")
+        if is_time(waiting["since"]) and is_time(waiting["deadline"]) and seconds_between(
+            waiting["since"], waiting["deadline"]
+        ) < 0:
+            problems.append(f"{where}.waiting.deadline: expected a time not before the start of the wait")
         if not _is(waiting["rechecks"], int) or waiting["rechecks"] < 0:
             problems.append(f"{where}.waiting.rechecks: expected a number from 0")
     if item["stage"] == "DISPUTE" and not (isinstance(item["disputes"], dict) and item["disputes"].get("pending")):
@@ -990,7 +994,10 @@ def upgrade(value: Any) -> Any:
             value["request"] = {**request, "target_checks": "auto"}
             value["execution"] = {**execution, "phases": {key: {**item, "waiting": None} for key, item in phases.items()}}
             if wait is not None:
-                value["wait"] = {**wait, "actor": _WAIT_ACTOR.get(wait.get("state"), "owner"), "deadline": None}
+                # A damaged state may hold anything here; what it is, the validation says.
+                was = wait.get("state")
+                actor = _WAIT_ACTOR.get(was, "owner") if isinstance(was, str) else "owner"
+                value["wait"] = {**wait, "actor": actor, "deadline": None}
     return value
 
 
@@ -1002,6 +1009,14 @@ def validate_state(value: Any) -> dict[str, Any]:
     if not isinstance(value, dict):
         raise ValidationError("the state is not an object", problems=["expected an object"])
     problems: list[str] = []
+    found = value.get("schema")
+    if isinstance(found, int) and not isinstance(found, bool) and found > SCHEMA:
+        # Said before the fields are compared: a later schema has fields this version does not know,
+        # and "unknown field" would hide the reason.
+        raise ValidationError(
+            "the state was saved by a later version of Gvidanto",
+            problems=[f"schema: this version reads schema {SCHEMA}, found {found}; update the plugin and start a new session"],
+        )
     if not _keys(problems, "state", value, set(_TOP_LEVEL)):
         raise ValidationError("the state has the wrong fields", problems=problems)
     for key, expected in _TOP_LEVEL.items():

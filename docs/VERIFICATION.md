@@ -287,6 +287,10 @@ so; that observation is not evidence for the new behaviour.
 | The Planner reads the target as fetched (P8-AC7) | simulated, real Git | `tests/test_engine_prepare.py` (`TargetReadTest`, `LocalTargetReadTest`), `tests/test_workspace.py` (`TargetCommitTest`) | A checkout behind its remote or on another branch is not what the Planner is given: it reads a clean copy of the commit a phase would start from, and the journal names that commit |
 | Refused results and a blocked Implementer (P8-AC7) | simulated | `tests/test_engine_execute.py` (`RefusedResultTest`, `OutsidePlanTest`) | A refused result is journalled and leaves the state as it is; the third in a row stops the run. An Implementer's block commits nothing, and the failed checks are run on the base of the phase: the stop says which fail there as well |
 | A usage limit ends the lease (D-095) | simulated; the delay it removes was seen live in P7 | `tests/test_engine_store.py`, `LeaseTest` | After `limit`, recorded from another session or a terminal, no session holds the run; after the reset any session resumes, and a late write of the stopped session is refused |
+| GitHub's own "blocked" beside a missing check or review (D-103) | simulated: the simulator reports "blocked" while a rule it can judge is unmet, as GitHub's documentation describes that state; not observed against GitHub | `tests/test_engine_merge.py`, `OutsideWaitTest` (four tests named "blocked") | Beside a required check that runs, or a missing approval, the run waits with its deadline and an agreed wake-up reads the facts again. Alone, "blocked" is a refusal for the owner. An approval the gate reads does not merge while the state stays "blocked" |
+| An outage during a wait (D-099, D-100) | simulated | `tests/test_engine_merge.py`: `test_an_outage_neither_ends_nor_restarts_a_wait_at_the_gate`, `test_an_outage_neither_ends_nor_restarts_the_wait_for_the_checks_of_the_target` | The start and the deadline of the wait are the same after the service answers again; the stop in between names the service as the one that acts |
+| An ended consent to a deployment (D-103) | simulated | `tests/test_engine_merge.py`, `test_an_ended_consent_to_a_deployment_is_not_answered_with_merge_it_yourself` | The gate stays refused and does not advise a merge by hand |
+| A state of a later schema, and a damaged one of schema 5 (D-103) | unit | `tests/test_state.py` | A later state is refused with "saved by a later version" and the remedy; a damaged wait is refused by the validation, with no traceback |
 | The run report | simulated | `tests/test_report.py`, `AfterTheEndTest` | Closing a finished run later adds no time; a phase merged outside the run is not counted as completed without rescue |
 | Symbolic links | Windows: skipped; Linux: open | `tests/test_packaging.py`, `RemoveTreeTest` | On the Windows workstation the four tests of real symbolic links are skipped, because the account may not create links. They ran and passed on Linux in P5 (section 4) on an earlier commit; the run on the final commit is open |
 
@@ -300,3 +304,6 @@ Not run in this phase, and open:
 - The suite on Linux on the final commit.
 - A repository with hosted checks or required approvals: a wait for checks
   or for a review, and the checks of a merge commit, against GitHub itself.
+  This includes the merge state GitHub reports there: that it is "blocked"
+  while a required check or review is missing is taken from GitHub's
+  documentation, and the module was not run against such a repository.

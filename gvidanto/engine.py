@@ -289,6 +289,7 @@ BLOCKS: Mapping[str, Block] = {
         "GitHub or the remote could not be read, so the merge is not confirmed yet. Continue with resume later.",
         "Do you want to check again later?",
         wake="none",
+        actor="service",
     ),
     "no_adapter": Block(
         "the project has no GitHub repository as its origin; use --simulate or the demo",
@@ -1107,7 +1108,17 @@ def _wait_kind(codes: set[str]) -> str | None:
     ``None`` when a reason needs a decision or a fix, and when only the
     service did not answer. Checks come first when both are open: they end
     sooner, and the gate names every reason either way.
+
+    GitHub's own "a rule of the branch is not satisfied" is explained when
+    the gate itself read the check or the review that is missing: GitHub
+    reports that state for exactly these. It then changes nothing about
+    what the run waits for. Alone it stays a refusal: the gate found no
+    reason for it, so nobody knows what to wait for. A merge is allowed
+    only when the state has cleared, whatever is decided here.
     """
+    explained = codes & {gate.CI_PENDING, gate.CI_REQUIRED_MISSING, gate.APPROVAL_REQUIRED, gate.CHANGES_REQUESTED}
+    if explained:
+        codes = codes - {gate.GITHUB_BLOCKED}
     if not codes or not codes <= (gate.TRANSIENT | gate.EXTERNAL):
         return None
     if codes & {gate.CI_PENDING, gate.CI_REQUIRED_MISSING}:
@@ -3175,10 +3186,14 @@ class Engine:
             # GitHub did not answer: a wait for checks or for a review is neither over nor started anew.
             record["waiting"] = waited
             return [event, _block(state, "gate_wait", now=now, detail=reasons, recheck=True)]
-        if codes and codes <= gate.RIGHTS:
+        # The codes for an ended and a misplaced right are shared with the rights to deploy and to pay:
+        # only the right to merge makes "merge it yourself" the advice (an ended consent to a deployment
+        # must not be answered with a merge by hand, which deploys).
+        about = {item.right for item in decision.refusals if item.code in gate.RIGHTS}
+        if codes and codes <= gate.RIGHTS and about == {"merge"}:
             # Nothing is left to fix: the owner merges, or starts a run that may.
             return [event, _block(state, "gate_right", now=now, detail=reasons, recheck=True)]
-        advice = _RIGHT_ADVICE if codes & gate.RIGHTS else ""
+        advice = _RIGHT_ADVICE if about == {"merge"} else ""
         return [event, _block(state, "gate_refused", now=now, detail=reasons, recheck=True, advice=advice)]
 
     def _target_results(self, hub: Any, merge_sha: str) -> ciwait.Results:

@@ -136,6 +136,9 @@ class Observed:
 class Refusal:
     code: str
     text: str
+    #: The right a refusal for a missing, ended or misplaced right is about (``merge``, ``deploy``,
+    #: ``paid``). The codes for "ended" and "given for something else" are shared by the three.
+    right: str | None = field(default=None, compare=False)
 
     @property
     def transient(self) -> bool:
@@ -201,7 +204,8 @@ def _right(refusals: list[Refusal], permits: Mapping[str, Permit], kind: str, mi
         code = RIGHT_OUT_OF_SCOPE
     else:
         code = missing_code
-    refusals.append(Refusal(code, f"{what}: {found.text if found is not None else kind + ': the owner has not decided about it'}"))
+    text = found.text if found is not None else kind + ": the owner has not decided about it"
+    refusals.append(Refusal(code, f"{what}: {text}", right=kind))
 
 
 def decide(expected: Expected, observed: Observed) -> Decision:

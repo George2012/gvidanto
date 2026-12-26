@@ -824,6 +824,9 @@ class PhaseWaitTest(Base):
             with self.subTest(key=key, bad=bad):
                 self.assert_one_problem(self.with_waiting(self.good(**{key: bad})), fragment)
         self.assert_one_problem(self.with_waiting("checks"), ".waiting:")
+        # Review round 1 of P8, R10: a wait does not end before it began.
+        self.assert_one_problem(self.with_waiting(self.good(since=LATER, deadline=NOW)), ".waiting.deadline:")
+        state.validate_state(self.with_waiting(self.good(since=NOW, deadline=NOW)))
 
 
 class PlanTest(Base):
@@ -1706,6 +1709,37 @@ class OperationsAndLeaseTest(unittest.TestCase):
             self.assertIs(state.upgrade(odd), odd)
             with self.assertRaises(ValidationError):
                 state.validate_state(odd)
+
+    def test_a_damaged_wait_of_the_fifth_schema_is_refused_by_the_validation_not_by_a_crash(self):
+        """Review round 1 of P8, R4: the state of a wait that is no text reached a lookup that needs one."""
+        old = before_schema_6(minimal())
+        old["schema"] = 5
+        for bad in ([], {}, ["BLOCKED"], {"state": "BLOCKED"}, 5, None):
+            with self.subTest(bad=bad):
+                damaged = copy.deepcopy(old)
+                damaged["wait"] = {"state": bad, "since": NOW, "observation": "o", "next_step": "n", "wake": "none"}
+                new = state.upgrade(damaged)  # no TypeError for a value that cannot be a key
+                with self.assertRaises(ValidationError):
+                    state.validate_state(new)
+
+    def test_a_state_of_a_later_schema_is_named_as_one_before_its_fields_are_compared(self):
+        """Review round 1 of P8, R3: an earlier version said only "unknown field" about a later state."""
+        later = minimal()
+        later["schema"] = state.SCHEMA + 1
+        later["a_field_of_the_future"] = {}
+        del later["wakeups"]
+        with self.assertRaises(ValidationError) as caught:
+            state.validate_state(state.upgrade(later))
+        self.assertIn("later version", str(caught.exception))
+        self.assertEqual(len(caught.exception.problems), 1, caught.exception.problems)
+        for part in (f"reads schema {state.SCHEMA}", f"found {state.SCHEMA + 1}", "update the plugin"):
+            self.assertIn(part, caught.exception.problems[0])
+        # A number that is no schema is still a wrong field, as before.
+        odd = minimal()
+        odd["schema"] = True
+        with self.assertRaises(ValidationError) as caught:
+            state.validate_state(odd)
+        self.assertNotIn("later version", str(caught.exception))
 
     def test_nothing_else_is_brought_forward(self):
         current = minimal()

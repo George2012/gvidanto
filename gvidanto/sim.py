@@ -218,10 +218,46 @@ class SimGitHub:
             head_repo=extras.get("head_repo", facts["repo"]["full_name"]),
             base_repo=facts["repo"]["full_name"],
             mergeable=extras.get("mergeable", True if is_open else None),
-            mergeable_state=extras.get("mergeable_state", "clean" if is_open else "unknown"),
+            mergeable_state=extras.get(
+                "mergeable_state", self._merge_state(record, str(shas["head_ref"]), facts) if is_open else "unknown"
+            ),
             merge_commit_sha=extras.get("merge_commit_sha"),
             author=extras.get("author", "gvidanto-sim"),
         )
+
+    def _merge_state(self, record: dict[str, Any], head_sha: str, facts: dict[str, Any]) -> str:
+        """What GitHub reports for an open pull request: ``blocked`` while a rule of its base is not met.
+
+        GitHub names that state itself, beside the rule and the facts the gate
+        reads on its own. Only what the simulator can judge from its own
+        facts is read here: the required approvals of the head commit (with a
+        request for changes while approvals are required) and the required
+        checks. A test that sets ``mergeable_state`` decides it itself.
+        """
+        rules = self._rules(record["base_ref"], facts["rules"].get(record["base_ref"], {}))
+        if rules.required_approvals > 0:
+            latest: dict[str, Review] = {}
+            reviews = [self._made(Review, item, "reviews") for item in facts["reviews"].get(str(record["number"]), [])]
+            for review in sorted(reviews, key=lambda item: item.id):
+                if review.user and review.state in ("APPROVED", "CHANGES_REQUESTED", "DISMISSED"):
+                    latest[review.user] = review
+            approved = sum(1 for review in latest.values() if review.state == "APPROVED" and review.commit_id == head_sha)
+            if approved < rules.required_approvals or any(item.state == "CHANGES_REQUESTED" for item in latest.values()):
+                return "blocked"
+        if rules.required_checks:
+            runs, statuses = self._check_runs(head_sha), self._statuses(head_sha)
+            for check in rules.required_checks:
+                by_run = any(
+                    run.name == check.context and (check.app_id is None or run.app_id == check.app_id)
+                    and run.status == "completed" and run.conclusion in ("success", "neutral", "skipped")
+                    for run in runs
+                )
+                by_status = check.app_id is None and any(
+                    status.context == check.context and status.state == "success" for status in statuses
+                )
+                if not (by_run or by_status):
+                    return "blocked"
+        return "clean"
 
     @staticmethod
     def _require_refs(head_ref: str, base_ref: str) -> None:
@@ -469,6 +505,9 @@ class SimGitHub:
     def list_check_runs(self, sha: str) -> list[CheckRun]:
         self._enter("list_check_runs", {"sha": sha})
         self._require_sha(sha)
+        return self._check_runs(sha)
+
+    def _check_runs(self, sha: str) -> list[CheckRun]:
         latest: dict[tuple[int | None, str], CheckRun] = {}
         for item in self._facts()["check_runs"].get(sha, []):
             run = self._made(CheckRun, {**item, "head_sha": sha} if isinstance(item, dict) else item, "check_runs")
@@ -480,6 +519,9 @@ class SimGitHub:
     def list_statuses(self, sha: str) -> list[CommitStatus]:
         self._enter("list_statuses", {"sha": sha})
         self._require_sha(sha)
+        return self._statuses(sha)
+
+    def _statuses(self, sha: str) -> list[CommitStatus]:
         statuses = {}
         for item in self._facts()["statuses"].get(sha, []):
             status = self._made(CommitStatus, item, "statuses")
