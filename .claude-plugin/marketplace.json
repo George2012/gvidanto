@@ -4,13 +4,13 @@
     "name": "George2012"
   },
   "metadata": {
-    "description": "The Gvidanto plugin, installed straight from its own repository."
+    "description": "Gvidanto is a free, open-source Claude Code plugin for phased development and independent code review."
   },
   "plugins": [
     {
       "name": "gvidanto",
       "source": "./",
-      "description": "Phased development run by one manager session: clarified requirements, an independent review of every pull request, and a guarded merge."
+      "description": "Plan multi-phase tasks in Claude Code, run tests, review GitHub pull requests in a fresh context, and merge with permission."
     }
   ]
 }

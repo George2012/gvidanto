@@ -1,13 +1,52 @@
 # Gvidanto
 
-A Claude Code plugin for phased development, independent code review, and pull
-request management.
+**A free, open-source Claude Code plugin for multi-phase development and
+independent GitHub pull request review.** MIT licensed.
 
-You give one task to one Manager session. The Manager clarifies the
-requirements, splits the work into phases, and takes each phase through
-implementation, verification, a pull request, an independent review in a fresh
-context, fixes in the same pull request, a guarded merge and a check after the
-merge. You do not relay messages between agents.
+Give Gvidanto a goal or an existing plan. One Claude Code session coordinates
+implementation, tests, review and fixes for each phase. If a fix changes the
+commit, a fresh reviewer checks it again in the same pull request. You decide
+whether Gvidanto may push, open pull requests or merge.
+
+[Install](https://github.com/George2012/gvidanto#install) · [Quick start](https://github.com/George2012/gvidanto#quick-start) · [Commands](https://github.com/George2012/gvidanto#commands) · [Known limitations](https://github.com/George2012/gvidanto#what-is-not-done)
+
+## Try the workflow offline
+
+With Git and Python 3.11 or newer, run this in a terminal:
+
+```sh
+git clone https://github.com/George2012/gvidanto.git
+cd gvidanto
+python scripts/gvidanto.py demo
+```
+
+After cloning, the demo runs locally with scripted roles. Watch two phases
+go through review, including a fix and a second review. Look for
+`Result: OK` after both merges reach the local test repository. The demo
+uses no Claude quota and writes nothing to GitHub.
+
+## Use it in Claude Code
+
+Install from GitHub in a Claude Code session:
+
+```
+/plugin marketplace add George2012/gvidanto
+/plugin install gvidanto@gvidanto
+```
+
+Start a new session in a test project. Run `/gvidanto:doctor` for a read-only
+check. For example, in a project with a report, try:
+
+```
+/gvidanto:start Add CSV export of the report, with tests and documentation
+```
+
+For a first run, tell the Manager to leave the pull request open for you to
+merge. Use `/gvidanto:status` to see what happens next and
+`/gvidanto:report` to review the run.
+
+Gvidanto charges no fee. Live agents use your Claude Code access and count
+toward its usage limits. See [Requirements](https://github.com/George2012/gvidanto#requirements) for GitHub setup.
 
 > **Status: version 0.1.4.** There is no tag and no GitHub release; you can
 > always install it straight from this repository. A listing in the official
@@ -181,18 +220,6 @@ Acceptance criteria:
 The stages, their order and their criteria are kept as you wrote them; only
 material gaps and the rights are asked.
 
-### Without a project: the offline demo
-
-```
-python scripts/gvidanto.py demo
-```
-
-It builds a fictional project with a local origin and carries two phases
-through review, a fix in the same pull request, a second review, the merge and
-the check after the merge, with scripted roles. It ends with `Result: OK` only
-when the local origin holds both merges. Nothing leaves the machine; no agent
-is started, so it shows the module, not an agent.
-
 ## Commands
 
 | Skill | What it does |
@@ -268,6 +295,13 @@ request, no spending.
 
 The known limitations are listed in the
 [guide](https://github.com/George2012/gvidanto/blob/main/docs/GUIDE.md#known-limitations).
+
+## Feedback
+
+[Open a GitHub issue](https://github.com/George2012/gvidanto/issues/new)
+with the plugin version, operating system, the step you tried, what you
+expected and what happened. Use a small fictional example. Remove repository
+names, credentials and private code from any excerpts.
 
 ## License
 
