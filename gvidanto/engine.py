@@ -1096,6 +1096,10 @@ _LOST_COMMIT_ADVICE = (
 )
 
 #: Added to a refused gate that names the right to merge among other reasons.
+#: The pause before the one more look at a pull request that GitHub calls "blocked" for no reason
+#: the gate could read. Bounded by the engine's own limit for waiting on results.
+BLOCKED_SETTLE_SECONDS = 10.0
+
 _RIGHT_ADVICE = (
     "The right to merge is never added to a run under way: once the other reasons are gone, merge the pull request "
     "yourself, or start a new run with the right."
@@ -3160,6 +3164,17 @@ class Engine:
             return found
 
         decision, observed = gate.check(hub, expected, results=results)
+        earlier: list[dict[str, Any]] = []
+        if self.wait_limit > 0 and set(decision.codes()) == {gate.GITHUB_BLOCKED}:
+            # GitHub's "blocked" with nothing the gate read to explain it. The pull request is read
+            # before the results are waited for, so a required check that passed during that wait
+            # leaves the state of before it; and GitHub may clear the state a moment after its reason
+            # is gone. One more look, after a short pause, decides. It is a whole look: nothing of
+            # the first one is kept, and its decision is journalled as it was.
+            earlier.append({"event": "gate_checked", "phase": phase_id, "pr": record["pr"], **decision.to_dict()})
+            self._sleep(min(self.wait_limit, BLOCKED_SETTLE_SECONDS))
+            read.clear()
+            decision, observed = gate.check(hub, expected, results=results)
         self._linear = bool(observed.rules is not None and observed.rules.linear_history)
         event = {"event": "gate_checked", "phase": phase_id, "pr": record["pr"], **decision.to_dict()}
         reasons = "; ".join(f"{item.code}: {item.text}" for item in decision.refusals)
@@ -3171,30 +3186,34 @@ class Engine:
         if decision.allowed:
             if not state["repo"]["push"]:
                 detail = f"pull request #{record['pr']} at {_short(decision.head)} on {_short(decision.base)}"
-                return [event, _block(state, "merge_without_push", now=now, detail=detail)]
+                return [*earlier, event, _block(state, "merge_without_push", now=now, detail=detail)]
             record["merge"] = {
                 "head": str(decision.head), "base": str(decision.base), "method": None, "merge_sha": None,
                 "merged_at": None, "external": False,
             }
             record["stage"] = "MERGING"
-            return [event]
+            return [*earlier, event]
         codes = {item.code for item in decision.refusals}
         kind = _wait_kind(codes)
         if kind is not None:
-            return [event, _outside_wait(state, record, kind, waited, now=now, detail=reasons)]
-        if decision.retry:
+            return [*earlier, event, _outside_wait(state, record, kind, waited, now=now, detail=reasons)]
+        # A read that failed, with GitHub's "blocked" beside it: the reason for "blocked" may be in
+        # what was not read, so it is not judged now. It is the same stop as a service alone.
+        rest = codes - {gate.GITHUB_BLOCKED}
+        unread = bool(rest) and rest <= {gate.ENDPOINT_UNAVAILABLE, gate.MERGEABILITY_UNKNOWN}
+        if decision.retry or unread:
             # GitHub did not answer: a wait for checks or for a review is neither over nor started anew.
             record["waiting"] = waited
-            return [event, _block(state, "gate_wait", now=now, detail=reasons, recheck=True)]
-        # The codes for an ended and a misplaced right are shared with the rights to deploy and to pay:
-        # only the right to merge makes "merge it yourself" the advice (an ended consent to a deployment
-        # must not be answered with a merge by hand, which deploys).
-        about = {item.right for item in decision.refusals if item.code in gate.RIGHTS}
+            return [*earlier, event, _block(state, "gate_wait", now=now, detail=reasons, recheck=True)]
+        # Which rights the refusals are about. The advice "merge it yourself" fits only when the right
+        # to merge is the only one: a merge by hand also deploys and starts paid workflows, so it is
+        # no answer to a consent to those that ended, was given for something else or was never given.
+        about = {item.right for item in decision.refusals if item.right is not None}
         if codes and codes <= gate.RIGHTS and about == {"merge"}:
             # Nothing is left to fix: the owner merges, or starts a run that may.
-            return [event, _block(state, "gate_right", now=now, detail=reasons, recheck=True)]
+            return [*earlier, event, _block(state, "gate_right", now=now, detail=reasons, recheck=True)]
         advice = _RIGHT_ADVICE if about == {"merge"} else ""
-        return [event, _block(state, "gate_refused", now=now, detail=reasons, recheck=True, advice=advice)]
+        return [*earlier, event, _block(state, "gate_refused", now=now, detail=reasons, recheck=True, advice=advice)]
 
     def _target_results(self, hub: Any, merge_sha: str) -> ciwait.Results:
         """The remote results of one commit of the target, read with the bounds of every wait for results.

@@ -617,7 +617,10 @@ then shows, from the saved state alone:
   itself reports "blocked" while a required check or a required review is
   missing; beside one of these codes `github_blocked` is part of the same
   wait. Alone, with no check and no review the gate could read as missing,
-  it is a refusal you decide about: nobody knows what to wait for;
+  the gate looks once more after ten seconds (a check may have passed while
+  the gate waited for it, and GitHub may clear the state a moment late); when
+  it is still "blocked" alone, it is a refusal you decide about: nobody knows
+  what to wait for;
 - who acts next: the checks of the repository, or a reviewer on GitHub. An
   approval is given on GitHub, never in the conversation;
 - the action: nothing is to be decided, and the gate reads every fact again;
