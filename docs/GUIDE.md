@@ -638,9 +638,10 @@ Past the deadline the wait becomes a stop for you ("a wait outside the run
 reached its deadline"), with what was seen last. A wake-up leaves that stop
 alone; your `/gvidanto:resume` reads the facts again and, when nothing
 changed, starts a new wait. While GitHub does not answer what a running wait
-is about (the rules of the branch; the results for a wait for checks, the
-reviews for a wait for a review), the wait is neither ended nor started anew:
-the stop says that the service did not answer, and the wait keeps its
+is about (the pull request and the rules of the branch; the results for a
+wait for checks, the reviews for a wait for a review), the wait is neither
+ended nor started anew: the stop says that the service did not answer, with
+the time GitHub asks to stay away when it names one, and the wait keeps its
 deadline.
 
 These waits are not the other three ways a run stands still. A **refusal** of

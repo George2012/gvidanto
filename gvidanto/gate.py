@@ -411,9 +411,9 @@ def observe(
         except GitHubError as exc:
             errors.append(f"{name}: {exc.message}")
             found[name] = None
-            wait_for = getattr(exc, "retry_after", None)
-            if isinstance(wait_for, (int, float)) and not isinstance(wait_for, bool) and wait_for > 0:
-                named.append(float(wait_for))
+            wait_for = ciwait.asked_wait(exc)
+            if wait_for is not None and wait_for > 0:
+                named.append(wait_for)
         return found[name]
 
     pull = read("pull", lambda: github.get_pull(expected.pr_number))

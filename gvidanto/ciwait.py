@@ -172,6 +172,22 @@ def classify(
     return result(NO_CI, "no workflow, no required check and no result: the repository has no remote CI")
 
 
+def asked_wait(exc: GitHubError) -> float | None:
+    """The seconds GitHub asks to stay away after a refused read, or ``None`` when it named no time.
+
+    A rate limit names them directly (``retry_after``) or as the moment the
+    limit resets (``reset_at``, seconds since the epoch); any other refusal
+    names nothing. Every reader of GitHub's answers uses this one reading.
+    """
+    wait_for = getattr(exc, "retry_after", None)
+    if isinstance(wait_for, (int, float)) and not isinstance(wait_for, bool):
+        return float(wait_for)
+    reset_at = getattr(exc, "reset_at", None)
+    if isinstance(reset_at, (int, float)) and not isinstance(reset_at, bool):
+        return max(0.0, float(reset_at) - time.time())
+    return None
+
+
 def read_once(
     github: GitHub, sha: str, *, required: Sequence[RequiredCheck] = (), workflows: bool = False
 ) -> Results:
@@ -185,9 +201,7 @@ def read_once(
     except (Forbidden, Unauthorized) as exc:
         return Results(ACCESS_DENIED, sha, f"GitHub does not show the results: {exc.message}")
     except RateLimited as exc:
-        wait_for = float(exc.retry_after) if exc.retry_after is not None else None
-        if wait_for is None and exc.reset_at is not None:
-            wait_for = max(0.0, float(exc.reset_at) - time.time())
+        wait_for = asked_wait(exc)
         return Results(UNAVAILABLE, sha, f"rate limited: {exc.message}", retry_after=wait_for if wait_for is not None else 60.0)
     except NotFound as exc:
         return Results(UNAVAILABLE, sha, f"GitHub does not know this commit or hides it: {exc.message}")

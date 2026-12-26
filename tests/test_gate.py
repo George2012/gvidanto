@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+import time
 import unittest
 from typing import Any
 
@@ -426,6 +427,19 @@ class ObserveTest(unittest.TestCase):
         self.assertIsNone(seen.retry_after)
         _, seen = gate.check(Hub(), expected())  # type: ignore[arg-type]
         self.assertIsNone(seen.retry_after)
+
+    def test_a_limit_that_names_only_its_reset_names_the_time_to_it(self) -> None:
+        """D-104: the reset of a limit is read like the seconds to stay away, here as for the results."""
+        now = int(time.time())
+        hub = Hub(branch_rules=errors.RateLimited("limited", status=403, reset_at=now + 300))
+        _, seen = gate.check(hub, expected())  # type: ignore[arg-type]
+        self.assertTrue(240 <= seen.retry_after <= 300, seen.retry_after)
+        hub = Hub(branch_rules=errors.RateLimited("limited", status=403, reset_at=now - 600))  # already past
+        _, seen = gate.check(hub, expected())  # type: ignore[arg-type]
+        self.assertIsNone(seen.retry_after)
+        hub = Hub(list_check_runs=errors.RateLimited("limited", status=403, reset_at=now + 300))
+        _, seen = gate.check(hub, expected())  # type: ignore[arg-type]
+        self.assertTrue(240 <= seen.results.retry_after <= 300, seen.results.retry_after)
 
     def test_when_the_signs_of_automation_are_unknown_silence_is_not_read_as_no_ci(self) -> None:
         hub = Hub(automation=errors.Forbidden("Resource not accessible"))

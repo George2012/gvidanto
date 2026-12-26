@@ -6,6 +6,7 @@ The scenarios and their doubles are in ``_engine_support``.
 from __future__ import annotations
 
 import json
+import time
 import unittest
 from typing import Any, Sequence
 from unittest import mock
@@ -1595,6 +1596,47 @@ class OutsideWaitTest(MergeScenario):
         self.assertIn("ci_not_reported", reason)
         self.assertIsNone(self.record()["waiting"])
 
+    def test_silence_does_not_end_a_wait_for_checks_while_the_signs_of_automation_cannot_be_read(self) -> None:
+        """Review round 3 of 0.1.4, note 6: "not reported" is no fact while nobody knows whether workflows exist."""
+        self.to_gate(hold=lambda sim, head: sim.set_check_runs(head, PENDING))
+        first = dict(self.record()["waiting"])
+        self.assertEqual(first["kind"], "checks")
+        self.clock.advance(3600)
+        sim = self.sim()
+        sim.set_check_runs(self.inputs["head_sha"], [])
+        with mock.patch.object(type(sim), "automation", side_effect=self.DOWN):
+            result = self.note(self.engine(github=sim).resume())
+        reason = result.action["reason"]
+        self.assertTrue(reason.startswith(BLOCKS["gate_wait"].reason), reason)
+        self.assertEqual(self.record()["waiting"], first)
+
+    def test_a_stop_that_is_a_wait_names_the_time_github_asks_for(self) -> None:
+        """Review round 3 of 0.1.4, finding 3: the time is named also when the stop is a wait of its own."""
+        self.to_gate(hold=self.needs_approval)
+        first = dict(self.record()["waiting"])
+        sim = self.sim()
+        sim.set_check_runs(self.inputs["head_sha"], [{"name": "tests"}])
+        limited = errors_module.RateLimited("API rate limit exceeded", status=403, retry_after=120)
+        with mock.patch.object(type(sim), "automation", side_effect=limited):  # not what the wait is about
+            result = self.note(self.engine(github=sim).resume())
+        self.assertEqual(result.state["wait"], "WAIT_EXTERNAL_REVIEW")
+        self.assertIn("GitHub asks to wait 120 s", self.state()["wait"]["observation"])
+        self.assertEqual(self.events("gate_checked")[-1]["retry_after"], 120)
+        waiting = self.record()["waiting"]
+        self.assertEqual((waiting["since"], waiting["deadline"]), (first["since"], first["deadline"]))
+
+    def test_a_limit_named_by_its_reset_time_is_a_time_to_stay_away(self) -> None:
+        """Review round 3 of 0.1.4, finding 2: GitHub names the reset of a limit; every reader counts from it."""
+        self.to_gate(hold=self.needs_approval)
+        sim = self.sim()
+        limited = errors_module.RateLimited("API rate limit exceeded", status=403, reset_at=int(time.time()) + 300)
+        with mock.patch.object(type(sim), "list_reviews", side_effect=limited):
+            result = self.note(self.engine(github=sim).resume())
+        reason = result.action["reason"]
+        self.assertTrue(reason.startswith(BLOCKS["gate_wait"].reason), reason)
+        self.assertIn("GitHub asks to wait ", reason)
+        self.assertIn(self.events("gate_checked")[-1]["retry_after"], range(240, 301))
+
     def test_a_failed_check_ends_a_wait_also_while_the_rules_cannot_be_read(self) -> None:
         """Review round 2 of 0.1.4, N4: an unread fact keeps a wait only beside reasons a wait can stand for."""
         self.hold_checks()
@@ -1867,6 +1909,26 @@ class TargetChecksTest(MergeScenario):
         reason = result.action["reason"]
         self.assertTrue(reason.startswith(BLOCKS["wait_expired"].reason), reason)
         for part in (first["deadline"], "could not be read"):
+            self.assertIn(part, reason)
+        self.assertIsNone(self.record()["waiting"])
+        self.assertEqual(self.events("phase_done"), [])
+
+    def test_the_wait_for_the_checks_of_the_target_ends_at_its_deadline_whichever_read_fails(self) -> None:
+        """Review round 3 of 0.1.4, finding 1: the pull request unread after the merge keeps no expired wait."""
+        down = errors_module.GitHubError("the service did not answer", status=503)
+        self.merged(lambda sim, sha: sim.set_check_runs(sha, self.RUNNING))
+        first = dict(self.record()["waiting"])
+        sim = self.sim()
+        with mock.patch.object(type(sim), "get_pull", side_effect=down):  # before the deadline: the wait stays
+            result = self.note(self.engine(github=sim).resume())
+        self.assertTrue(result.action["reason"].startswith(BLOCKS["post_merge_unknown"].reason))
+        self.assertEqual(self.record()["waiting"], first)
+        self.clock.advance(seconds_between(first["since"], first["deadline"]) + 60)
+        with mock.patch.object(type(sim), "get_pull", side_effect=down):
+            result = self.note(self.engine(github=sim).resume())
+        reason = result.action["reason"]
+        self.assertTrue(reason.startswith(BLOCKS["wait_expired"].reason), reason)
+        for part in (first["deadline"], "the service did not answer"):
             self.assertIn(part, reason)
         self.assertIsNone(self.record()["waiting"])
         self.assertEqual(self.events("phase_done"), [])

@@ -3234,8 +3234,9 @@ class Engine:
         if observed.retry_after is not None:
             asked.append(observed.retry_after)
         retry_after = max(asked) if asked else None
-        if retry_after is not None and (decision.retry or unread or kept):
-            # GitHub named the time to stay away: the next look is not earlier.
+        if retry_after is not None and not decision.allowed:
+            # GitHub named the time to stay away: the next look is not earlier. It is named in every
+            # stop, also in one that is itself a wait for checks or for a review.
             event["retry_after"] = round(retry_after)
             reasons += f"; GitHub asks to wait {round(retry_after)} s before the next read"
         if decision.allowed:
@@ -3522,12 +3523,20 @@ class Engine:
         # here, was shown to the owner with the items of the plan (see below).
         shown = record["post_merge"] is not None and record["post_merge"]["status"] == verify.STATUS_ABSENT
         hub = self._hub(state)
+
+        def unknown(detail: str, waited: dict[str, Any] | None) -> list[dict[str, Any]]:
+            # What was not read is no result: a running wait is neither over nor started anew.
+            # Past its deadline the wait is the owner's, also while GitHub does not answer.
+            if waited is not None and seconds_between(waited["deadline"], now) >= 0:
+                return [_outside_wait(state, record, waited["kind"], waited, now=now, detail=detail)]
+            record["waiting"] = waited
+            return [_block(state, "post_merge_unknown", now=now, detail=detail, recheck=True)]
+
         try:
             name = self._repo_name(state, hub)
             pull = hub.get_pull(number)
         except GitHubError as error:
-            return [_block(state, "post_merge_unknown", now=now, detail=f"pull request #{number}: {error.message}",
-                           recheck=True)]
+            return unknown(f"pull request #{number}: {error.message}", record["waiting"])
         foreign = self._foreign(state, phase_id, pull, name)
         if foreign is not None:
             return [_block(state, "foreign_pr", now=now, detail=f"pull request #{number}: {foreign}")]
@@ -3539,13 +3548,12 @@ class Engine:
             return [_block(state, "merged_unreviewed", now=now, detail=detail)]
         merge_sha = pull.merge_commit_sha
         if not workspace.is_commit_sha(merge_sha):
-            return [_block(state, "post_merge_unknown", now=now,
-                           detail=f"GitHub names no merge commit for pull request #{number}", recheck=True)]
+            return unknown(f"GitHub names no merge commit for pull request #{number}", record["waiting"])
         record["merge"]["merge_sha"] = merge_sha
         try:
             target_sha = workspace.fetch_target(self.project, target, runner=self.runner)
         except GitError as error:
-            return [_block(state, "post_merge_unknown", now=now, detail=error.message, recheck=True)]
+            return unknown(error.message, record["waiting"])
         contained = Git(str(self.project), runner=self.runner).read_raw(
             ["merge-base", "--is-ancestor", str(merge_sha), target_sha]
         )
@@ -3559,15 +3567,10 @@ class Engine:
         required = state["request"]["target_checks"] == "required"
         where = f"merge commit {_short(merge_sha)} of pull request #{number}"
         if results.outcome in (ciwait.UNAVAILABLE, ciwait.ACCESS_DENIED):
-            # Results that were not read are no results: a running wait is neither over nor started anew.
             detail = f"the checks of {where} could not be read: {results.reason}"
             if results.retry_after is not None:
                 detail += f"; GitHub asks to wait {round(results.retry_after)} s before the next read"
-            if waited is not None and seconds_between(waited["deadline"], now) >= 0:
-                # Past its deadline the wait is the owner's, also while GitHub does not answer.
-                return [_outside_wait(state, record, waited["kind"], waited, now=now, detail=detail)]
-            record["waiting"] = waited
-            return [_block(state, "post_merge_unknown", now=now, detail=detail, recheck=True)]
+            return unknown(detail, waited)
         if results.outcome == ciwait.FAILURE:
             return [_block(state, "target_checks_failed", now=now, detail=f"{where}: {results.reason}", recheck=True)]
         silent = results.outcome != ciwait.SUCCESS and results.outcome != ciwait.PENDING
