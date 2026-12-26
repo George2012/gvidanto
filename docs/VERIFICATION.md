@@ -301,10 +301,13 @@ so; that observation is not evidence for the new behaviour.
 Not run when this phase was merged:
 
 - The live repetition of the affected scenarios of P6 and P7 with this
-  version (since made, section 9, where what it did not show is listed): a start that asks about wake-ups, a scheduled wake-up that the
+  version: a start that asks about wake-ups, a scheduled wake-up that the
   status then counts, the stop for a missing right to merge followed by the
   owner's merge, a recorded usage limit followed by a resume in a new
-  session. It needs the merged version in the owner's sessions.
+  session. It needs the merged version in the owner's sessions. Since made
+  in part (section 9, which lists what it did not show): no wake-up
+  continued the run, so none was counted, and the merge was made by the
+  development session at the owner's instruction.
 - The suite on Linux on the final commit (since run, section 10).
 - A repository with hosted checks or required approvals: a wait for checks
   or for a review, and the checks of a merge commit, against GitHub itself.
@@ -340,10 +343,10 @@ hand, and no quota was used to make it.
 
 | Check | Who or what started it | What ran | Result |
 | --- | --- | --- | --- |
-| The version in a new cloud session | the owner, 07:55 | `/gvidanto:doctor` in a new interactive cloud session, after the owner had updated the plugin on the account | Manifest 0.1.3. |
+| The version in a new cloud session | the owner, 07:55 | `/gvidanto:doctor` in a new interactive cloud session | Manifest 0.1.3. How the account's copy of the plugin came to that version was not recorded. |
 | A start over a finished run | the owner, 07:56 and 08:24 | `/gvidanto:start --store-branch --store-deploy-unknown` with a goal in one sentence | Not started at first: the repository still held the finished run of section 7 (1 of 1 phases merged), and the skill asked whether to close it and start the new request. The owner said yes at 08:24: the finished run was archived on the service branch and the new run started. **Finding, fixed in 0.1.4:** `start` had written its copy of the finished run into the checkout untracked and not ignored, and a hook of that cloud environment then asked the session to commit it; the session refused. Since D-104 `start` keeps the run directory out of Git first (`tests/test_engine_store.py`); this was not tried live with 0.1.4. |
-| The owner's decision about wake-ups (P8-AC2) | the owner | The questions of the start | The question about wake-ups came with the rights (D-098) and the owner agreed. The status of the run names the agreement with its end, seven days later, and apart from it "No wake-up has been observed". |
-| The run up to the stop for a missing right (D-102) | the owner's cloud session, 08:25 to 08:32 | The session was left to run; nobody stopped it | A plan of one phase, the commit, the agreed check (56 tests passed, Linux, Python 3.13.18), the push, one pull request, review round 1 (`PASS`, no finding), then the merge gate: the run stopped with "the pull request is ready to merge, and this run has no right to merge it" and the question whether the owner merges it themselves. Nothing was merged. **Finding, open (wording):** the owner had refused the merge in words; the module never asked for that answer, so its record of the right reads "the owner has not decided about it", not a refusal. The stop is the same either way. |
+| The owner's decision about wake-ups (P8-AC2) | the owner | The questions of the start | The question about wake-ups came with the rights (D-098) and the owner agreed. The status of the run names the agreement with its end, seven days later, and apart from it says of the wake-ups seen: "None was observed yet: an agreement does not show that a schedule exists." |
+| The run up to the stop for a missing right (D-102) | the owner's cloud session, 08:25 to 08:32 | The session ran on. A stop at the launch of the Implementer was planned, as in section 7, and was not made in time | A plan of one phase, the commit, the agreed check (56 tests passed, Linux, Python 3.13.18), the push, one pull request, review round 1 (`PASS`, no finding), then the merge gate: the run stopped with "the pull request is ready to merge, and this run has no right to merge it" and the question whether the owner merges it themselves. Nothing was merged. **Finding, open (wording):** the owner had refused the merge in words; the module never asked for that answer, so its record of the right reads "the owner has not decided about it", not a refusal. The stop is the same either way. |
 | A wake-up at a stop that waits for the owner | scheduled, 08:55 | The fixed prompt of `templates/scheduled-task.md`, in a fresh checkout | `NOT_CONTINUED`: "the run … waits for the owner (the pull request is ready to merge, and this run has no right to merge it); it needs the owner's decision (Do you want to merge the pull request yourself?), then /gvidanto:resume. A wake-up answers nothing for the owner: nothing was continued". The service branch did not move. A wake-up that is refused saves nothing, so the status went on saying that no wake-up was observed, as the guide says. |
 | The owner's resume in a fresh clone | the owner, 09:05, on the workstation (Windows) | `/gvidanto:resume` in a new clone of the sandbox that had never held the run | The run was found on the service branch and taken over from the cloud session that had ended (two saves at 09:06); the gate was read again and the run stopped at the same stop, with the same two ways on. The clone was clean afterwards: the run directory is ignored. |
 | A pause, and a wake-up of a paused run | the owner, 09:07; manual, 09:07 | `/gvidanto:pause` on the workstation, then the task | "The run is paused"; the pull request was not touched. The wake-up: `NOT_CONTINUED`, "the run … is paused; only the owner continues it, with /gvidanto:resume". |
@@ -351,37 +354,47 @@ hand, and no quota was used to make it.
 | The merge outside the run | the development session, at the owner's instruction, 09:22:30 | A squash merge of the pull request with the GitHub CLI, bound to the reviewed head commit, under the owner's GitHub account, after the recorded reset time | One merge. The module merged nothing, and the rights of the run did not change. The branch of the phase was kept. |
 | The resume after the limit, in a new cloud session (D-095, D-102) | the development session, at the owner's instruction, 09:24 | `/gvidanto:resume`, sent in a new interactive cloud session in the owner's browser | One command: the new session took the run although the session of the workstation had been its last holder (the limit record had ended that lease), found the pull request merged at the reviewed commit, took the merge over as one made outside the run, checked the target after the merge and ended the run at 09:24:14, in three saves. The module's outcome: "0 of 1 phases merged by the module and checked after the merge; 1 merged outside the run and checked after the merge, after 1 review round(s)". **Finding, open (wording):** the session summed this up as a finished run with nothing to resume; the text of a `resume` that takes a merge over does not say that it did. |
 | A wake-up after the end | manual, 09:25 | The task | `NOT_CONTINUED`: "the run … is finished; nothing was continued. Disable the scheduled task: Gvidanto created none and does not remove one". Nothing changed. |
-| The schedule switched off (P7-AC3) | the owner, 09:51 | The owner paused the task in the provider's list of tasks; the task was kept, not deleted | Read back by the development session through the provider's interface: disabled, last started at 09:25. At about 11:10 the newest session of the task was still that one: the hour marks 09:55 and 10:55 had passed without a session. The task existed for 25 hours and 56 minutes, inside the 48 hours agreed. One field of the task still named 09:55 as its next run after the pause; no run followed. The module created no schedule and removed none. |
+| The schedule switched off (P7-AC3) | the owner, 09:51 | The owner paused the task in the provider's list of tasks; the task was kept, not deleted | Read back by the development session through the provider's interface: disabled, last started at 09:25. At about 11:10 the newest session of the task was still that one: the hour marks 09:55 and 10:55 had passed without a session. The task had been enabled for just under 25 hours (it was created on 2026-12-25 at 08:55), inside the 48 hours agreed. One field of the task still named 09:55 as its next run after the pause; no run followed. The module created no schedule and removed none. |
 | GitHub at the end | the workstation | The pull requests and branches of the sandbox | One new pull request, merged once. The two older open pull requests and the other branches were untouched. The service branch holds the finished run. |
 
 Not shown by this run, and not counted:
 
-- **A takeover in the middle of an implementation with this version.** The
-  first session was not stopped, so no scheduled session had work to take
-  over. That was seen with version 0.1.1 (section 7, run A) and not again.
+- **A takeover in the middle of an implementation with this version.** A
+  stop at the launch of the Implementer was planned, but the session had
+  already run on to the merge gate, so no scheduled session had work to
+  take over. That was seen with version 0.1.1 (section 7, run A) and not
+  again.
+- **A merge by the module with this version.** The right to merge was
+  withheld on purpose, so the gate never allowed a merge, and the run had
+  one phase. The module's own merge, a second phase that starts from it, a
+  head changed after the review and a failing check were not repeated.
+  They were seen live with earlier versions (sections 5 and 7) and are
+  covered for this version by regressions only.
 - **A wake-up that continues a run and is then counted by the status.** All
-  four wake-ups of this run found a run they must not continue and were
-  refused, which is what they were for. The count of observed wake-ups
+  four wake-ups of this run (one scheduled, three started on request) found
+  a run they must not continue and were refused, which is what they were
+  for. The count of observed wake-ups
   stayed at zero.
 - **A usage limit reported by the provider**, **hosted checks** and
   **required approvals**: as in section 8.
 - **Version 0.1.4 in a run.** The corrections of D-104 are shown by
   fixtures only.
 
-## 10. Version 0.1.4: Linux on the final commit, and `/gvidanto:version` live
+## 10. Version 0.1.4: Linux, and `/gvidanto:version` live
 
 On 2026-12-26 (UTC), in one interactive cloud session (Claude Code on the
 web) that the owner started on this repository, with the plugin of the
-owner's account at version 0.1.4. The owner typed both messages of the
-session. The development session read the results from the log of that
+owner's account at version 0.1.4. The owner sent both messages of the
+session: the first typed, the second a prompt the development session had
+prepared. The development session read the results from the log of that
 session and from the answer the owner copied. The session was told to change
 nothing; its work tree was clean at the end, and it made no commit, no push
 and no write on GitHub.
 
 | Check | What ran | Result |
 | --- | --- | --- |
-| `/gvidanto:version` in a live session (D-104) | The first message of the session, typed by the owner. The skill ran `version --json` of the account's copy of the plugin with `python3`, the first launcher it tries | "Gvidanto 0.1.4. It reads and writes runs of state schema 6 and brings runs of an earlier schema forward when it loads them; a run saved by a later version is refused." The session saw no request for a permission; it cannot see what the owner's application showed, and the owner did not mention one. The question how to update, for which the skill reads the README of the copy, was not asked. |
-| The suite on Linux on the final commit (P7-AC5, P8-AC6) | Commit `72a5a11` (version 0.1.4, the head of the default branch that day) checked out detached; Ubuntu 24.04.5, Git 2.43.0; for each Python `python -m unittest discover -s tests -v` with `PYTHONUTF8` and `PYTHONIOENCODING` unset, one run after another | PASS on Python 3.11.18, 3.12.3 and 3.13.18: 1811 tests each, no failure and no error. Skipped on all three: three tests of Windows batch files and drive letters (`tests/test_proc.py`). Skipped on 3.11 alone: the check of f-string syntax newer than 3.11 (`tests/test_package.py`). Python 3.14 and 3.15 are not installed there. |
+| `/gvidanto:version` in a live session (D-104) | The first message of the session, typed by the owner. The skill ran `version --json` of the account's copy of the plugin with `python3`, the first launcher it tries | The module's text: "Gvidanto 0.1.4. It reads and writes runs of state schema 6 and brings runs of an earlier schema forward when it loads them; a run saved by a later version is refused." The session saw no request for a permission; it cannot see what the owner's application showed, and the owner did not mention one. The question how to update, for which the skill reads the README of the copy, was not asked. |
+| The suite on Linux on the commit of version 0.1.4 (P7-AC5, P8-AC6) | Commit `72a5a11` (version 0.1.4, the head of the default branch that day) checked out detached; Ubuntu 24.04.5, Git 2.43.0; for each Python `python -m unittest discover -s tests -v` with `PYTHONUTF8` and `PYTHONIOENCODING` unset, one run after another | PASS on Python 3.11.18, 3.12.3 and 3.13.18: 1811 tests each, no failure and no error. Skipped on all three: three tests of Windows batch files and drive letters (`tests/test_proc.py`). Skipped on 3.11 alone: the check of f-string syntax newer than 3.11 (`tests/test_package.py`). Python 3.14 and 3.15 are not installed there. |
 | Symbolic links and linked work trees | The same three runs | The five tests of `RemoveTreeTest` with file and folder links (`tests/test_packaging.py`), the four that the Windows workstation skips among them, and the test of a linked work tree (`tests/test_workspace.py`, `EnsureExcludedTest`) ran and passed on each Python; none was skipped. The session ran as root. |
 | The demo, the doctor and the version from the checkout | `python3 scripts/gvidanto.py demo`, `doctor --offline --allow-self` and `version --json`, with Python 3.13.18 | Exit code 0 each. The demo: "Result: OK", 261 commands. The doctor: 13 `PASS`, 0 `FAIL`, 2 `NOT_RUN` (subagents; the GitHub checks, which an offline run leaves out), 1 `UNSUPPORTED` (GraphQL). The version: 0.1.4, state schema 6. |
 
