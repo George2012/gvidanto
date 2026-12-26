@@ -24,7 +24,8 @@ version number and the number of the state schema as they are.
 
 The module does not know whether a newer version exists. Do not say that this
 version is the latest one, and do not compare it with a version you remember.
-When the user asks how to update, point to the section "Updating" of the
-guide: https://github.com/George2012/gvidanto/blob/main/docs/GUIDE.md#updating
+When the user asks how to update, point to the section "Updating" of the user
+guide. The README that came with the plugin (`${CLAUDE_PLUGIN_ROOT}/README.md`)
+links to the guide: take the address from there and do not make one up.
 
 If the command fails, show what it printed and stop.

@@ -159,6 +159,10 @@ class SkillDefinitionsTest(unittest.TestCase):
         flat = " ".join(body.split())
         for part in ("Change nothing", "reads nothing of the project", "does not know whether a newer version exists"):
             self.assertIn(part, flat)
+        # The way to the guide is the README of this copy: the skill carries no address of its own,
+        # which would name one owner and one repository (the source rule in test_package).
+        self.assertIn("${CLAUDE_PLUGIN_ROOT}/README.md", flat)
+        self.assertNotIn("://", body)
 
     def test_user_text_never_reaches_a_command(self) -> None:
         for name in SKILLS:
