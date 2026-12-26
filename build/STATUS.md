@@ -41,23 +41,21 @@ Updated: 2026-12-25 (UTC)
 | P7 Cloud recovery | `phase-7/cloud-recovery-2` (kept) | [#12](https://github.com/George2012/gvidanto/pull/12) | `4364505` | 2 rounds: CHANGES_REQUESTED on `263a223` (2 major, 5 minor, 2 notes), PASS on `4364505` (4 minor, 2 notes, follow in P8) | whole suite 1694 passed (4 skipped) on Python 3.12.10, 3.13.12, 3.14.3, 3.15.0rc2; validator, doctor 25/0/3, demo OK, 3.11 grammar | merged 2026-12-26 as a fast-forward of the reviewed head (D-019); version 0.1.2 | the merged commit is the tested commit |
 | P8 Hardening | `phase-8/hardening` (kept) | [#13](https://github.com/George2012/gvidanto/pull/13) | `b3c53bc` | 3 rounds: CHANGES_REQUESTED on `8ea6383` (2 major) and `a46bd8b` (2 major), PASS on `b3c53bc` (3 minor, 2 notes, follow in the next pull request) | whole suite 1787 passed (4 skipped) on the four interpreters; validator, doctor 25/0/3, demo OK, 3.11 grammar | merged 2026-12-26 as a fast-forward of the reviewed head (D-019); version 0.1.3, state schema 6 | the merged commit is the tested commit |
 | P8 follow-up (D-104) | `phase-8/follow-up` (kept) | [#14](https://github.com/George2012/gvidanto/pull/14) | `72a5a11` | 6 rounds, PASS each time (`build/reviews/P8/follow-up-0.1.4.md`); the first full suites, on `0ae6c7f`, failed one test (the source rule of the package: an owner named in a skill), fixed in `72a5a11` before any merge | whole suite 1811 passed (4 skipped) on Python 3.12.10, 3.13.12, 3.14.3, 3.15.0rc2; validator with the one known warning (root `CLAUDE.md`), doctor 25/0/3, demo OK, 3.11 grammar (87 files) | merged 2026-12-26 as a fast-forward of the reviewed head (D-019); version 0.1.4 | the merged commit is the tested commit |
+| Evidence record (documents only) | `docs/live-run-0.1.3` (kept) | [#15](https://github.com/George2012/gvidanto/pull/15) | `e05f6a8` | 2 rounds (`build/reviews/P8/evidence-record.md`): CHANGES_REQUESTED on `de944cf` (4 major, in the text), PASS on `e05f6a8` | whole suite 1811 passed (4 skipped) on Python 3.13.12 and 3.14.3; validator with the one known warning, doctor 25/0/3, demo OK, 3.11 grammar | merged 2026-12-26 as a fast-forward of the reviewed head (D-019); no version change | the merged commit is the tested commit |
 
 ## Open points
 
-- The suite on Linux on the final commit of 0.1.4 and `/gvidanto:version` in a live session (P7-AC5, P8-AC6): one
-  cloud session, started by the owner.
-- The sanitized record of the supervised live run of 0.1.3 (a stop that waits for the owner, a pause, a usage limit
-  recorded by hand, the owner's resume in a fresh clone, a merge made outside the run taken over by a later session,
-  the wake-ups that did not continue, the schedule disabled by the owner and seen disabled) goes into
-  `docs/VERIFICATION.md` in a documentation pull request, with two wording findings of that run that are not fixed.
-- Not repeated on 0.1.3 or later: a scheduled session taking over a run stopped in the middle of an implementation
-  (seen live on 0.1.1 in P7).
-- Notes of the reviews left open: see the last table of `build/reviews/P8/follow-up-0.1.4.md`.
+- P7 and P8 are closed. What their live runs did not show is listed in `docs/VERIFICATION.md`, section 9, and in
+  the known gaps of `docs/STATUS.md`: a takeover in the middle of an implementation and a merge by the module with
+  version 0.1.3 or later, a wake-up that continues a run and is then counted, a usage limit reported by the
+  provider, hosted checks and required approvals, macOS.
+- Two wordings of the live run of 0.1.3 and the notes of the reviews of 0.1.4 are open and recorded there.
+- The scheduled task of the pilot is switched off by the owner and kept.
 
 ## Next step
 
-The Linux run and the documentation pull request above. P9 (preparation for the directory) starts only on the
-owner's instruction.
+P9 (preparation for the directory, `docs/PLAN.md`) starts only on the owner's instruction. Before a submission the
+owner decides the publisher name and the support address; neither is invented.
 
 ## Continuing in a new session
 
