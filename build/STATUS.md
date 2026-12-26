@@ -38,24 +38,26 @@ Updated: 2026-12-25 (UTC)
 | P5A Run report | `phase-5a/run-report` (kept) | [#9](https://github.com/George2012/gvidanto/pull/9) | `8ab8367` | 3 final rounds after a rebase; PASS on `8ab8367` | whole suite 1678 passed (4 skipped) on the four interpreters | merged 2026-12-24 as a fast-forward of the reviewed head (D-019) | the merged commit is the tested commit |
 | P6 Supervised pilot | `phase-6/pilot` (kept) | [#10](https://github.com/George2012/gvidanto/pull/10) | `d984739` | 6 rounds; PASS on `b3ac15f` (not merged: one test failed) and on `d984739` | whole suite 1679 passed (4 skipped) on the four interpreters | merged 2026-12-25 as a fast-forward of the reviewed head (D-019) | the merged commit is the tested commit |
 | P7A Cloud session fixes | `phase-7a/cloud-session-fixes` (kept) | [#11](https://github.com/George2012/gvidanto/pull/11) | `f22d3cf` | 3 rounds, PASS each time: `7ff098c` (10 minor, answered), `72a2777` (5 minor, 2 notes, answered; this head failed engine tests, found before any merge), `f22d3cf` (4 minor, 3 notes, follow in P7) | whole suite 1693 passed (4 skipped) on Python 3.12.10, 3.13.12, 3.14.3, 3.15.0rc2; validator, doctor 25/0/3, demo OK, 3.11 grammar | merged 2026-12-25 as a fast-forward of the reviewed head (D-019); version 0.1.1 (D-093) | the merged commit is the tested commit |
-| P7 Cloud recovery | not opened yet | - | - | - | - | - | - |
+| P7 Cloud recovery | `phase-7/cloud-recovery` (kept) | [#12](https://github.com/George2012/gvidanto/pull/12) | `4364505` | 2 rounds: CHANGES_REQUESTED on `263a223` (2 major, 5 minor, 2 notes), PASS on `4364505` (4 minor, 2 notes, follow in P8) | whole suite 1694 passed (4 skipped) on Python 3.12.10, 3.13.12, 3.14.3, 3.15.0rc2; validator, doctor 25/0/3, demo OK, 3.11 grammar | merged 2026-12-26 as a fast-forward of the reviewed head (D-019); version 0.1.2 | the merged commit is the tested commit |
+| P8 Hardening | `phase-8/hardening` (kept) | [#13](https://github.com/George2012/gvidanto/pull/13) | `b3c53bc` | 3 rounds: CHANGES_REQUESTED on `8ea6383` (2 major) and `a46bd8b` (2 major), PASS on `b3c53bc` (3 minor, 2 notes, follow in the next pull request) | whole suite 1787 passed (4 skipped) on the four interpreters; validator, doctor 25/0/3, demo OK, 3.11 grammar | merged 2026-12-26 as a fast-forward of the reviewed head (D-019); version 0.1.3, state schema 6 | the merged commit is the tested commit |
+| P8 follow-up (D-104) | `phase-8/follow-up` (kept) | [#14](https://github.com/George2012/gvidanto/pull/14) | `72a5a11` | 6 rounds, PASS each time (`build/reviews/P8/follow-up-0.1.4.md`); the first full suites, on `0ae6c7f`, failed one test (the source rule of the package: an owner named in a skill), fixed in `72a5a11` before any merge | whole suite 1811 passed (4 skipped) on Python 3.12.10, 3.13.12, 3.14.3, 3.15.0rc2; validator with the one known warning (root `CLAUDE.md`), doctor 25/0/3, demo OK, 3.11 grammar (87 files) | merged 2026-12-26 as a fast-forward of the reviewed head (D-019); version 0.1.4 | the merged commit is the tested commit |
 
 ## Open points
 
-- Follow-ups of the last P7A review (F1 to F7, `build/reviews/P7A/round-3-f22d3cf.md`) are the first commit of the
-  P7 branch.
-- P7 so far: the plugin loads in interactive and scheduled cloud sessions once it is installed on the account; a
-  scheduled task created in the owner's browser at the owner's instruction started sessions on its hour mark, and
-  with no active run they changed nothing. A run has not been started in the cloud yet: the first start there was
-  refused, which P7A answers.
-- Gaps recorded for P8: the Planner reads the checkout, not the target; an Implementer cannot say that a failure is
-  outside the plan; the module does not record which wake-ups were agreed at the start.
+- The suite on Linux on the final commit of 0.1.4 and `/gvidanto:version` in a live session (P7-AC5, P8-AC6): one
+  cloud session, started by the owner.
+- The sanitized record of the supervised live run of 0.1.3 (a stop that waits for the owner, a pause, a usage limit
+  recorded by hand, the owner's resume in a fresh clone, a merge made outside the run taken over by a later session,
+  the wake-ups that did not continue, the schedule disabled by the owner and seen disabled) goes into
+  `docs/VERIFICATION.md` in a documentation pull request, with two wording findings of that run that are not fixed.
+- Not repeated on 0.1.3 or later: a scheduled session taking over a run stopped in the middle of an implementation
+  (seen live on 0.1.1 in P7).
+- Notes of the reviews left open: see the last table of `build/reviews/P8/follow-up-0.1.4.md`.
 
 ## Next step
 
-P7: the owner updates the installed plugin to 0.1.1 and starts a run in a cloud session on the private sandbox with
-the service branch; the session is stopped while work is left, and a scheduled session is observed to continue it.
-Then the negative cases, the manual recovery in a fresh clone, the records, an independent review and the merge.
+The Linux run and the documentation pull request above. P9 (preparation for the directory) starts only on the
+owner's instruction.
 
 ## Continuing in a new session
 
