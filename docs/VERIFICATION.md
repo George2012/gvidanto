@@ -3,8 +3,9 @@
 What was checked for phase P4 (P4-AC8), in three separate tables, for
 phase P5 in its own section (section 4), for the pilot of phase P6 in
 section 5, for the first cloud sessions of phase P7 in section 6, for
-the scheduled recovery of phase P7 in section 7 and for the hardening of
-phase P8 in section 8. The P4
+the scheduled recovery of phase P7 in section 7, for the hardening of
+phase P8 in section 8 and for the supervised live run of version 0.1.3 in
+section 9. The P4
 tables are checks that
 ran for real, checks that ran against simulations, and scenarios that were not
 run, with the exact steps to run them. A simulation is never counted as a live
@@ -221,7 +222,9 @@ An agreed schedule is not an observed wake-up: only the rows marked
 
 ### Open in this phase
 
-Not run yet, and not counted as passed:
+Not run when this phase was merged. The first three were run on 2026-12-26
+with version 0.1.3 and are recorded in section 9; they are kept here as they
+stood:
 
 - **Live refusals of a wake-up**: a paused run, a run at a stop that waits
   for the owner, and a run at a usage limit recorded with
@@ -294,10 +297,10 @@ so; that observation is not evidence for the new behaviour.
 | The run report | simulated | `tests/test_report.py`, `AfterTheEndTest` | Closing a finished run later adds no time; a phase merged outside the run is not counted as completed without rescue |
 | Symbolic links | Windows: skipped; Linux: open | `tests/test_packaging.py`, `RemoveTreeTest` | On the Windows workstation the four tests of real symbolic links are skipped, because the account may not create links. They ran and passed on Linux in P5 (section 4) on an earlier commit; the run on the final commit is open |
 
-Not run in this phase, and open:
+Not run when this phase was merged:
 
 - The live repetition of the affected scenarios of P6 and P7 with this
-  version: a start that asks about wake-ups, a scheduled wake-up that the
+  version (since made, section 9, where what it did not show is listed): a start that asks about wake-ups, a scheduled wake-up that the
   status then counts, the stop for a missing right to merge followed by the
   owner's merge, a recorded usage limit followed by a resume in a new
   session. It needs the merged version in the owner's sessions.
@@ -307,3 +310,59 @@ Not run in this phase, and open:
   This includes the merge state GitHub reports there: that it is "blocked"
   while a required check or review is missing is taken from GitHub's
   documentation, and the module was not run against such a repository.
+
+## 9. Phase P8: the supervised live run of version 0.1.3
+
+On 2026-12-26 (UTC), against the private sandbox repository of P6 and P7 (no
+workflow, no hosted check), with version 0.1.3 (commit `b3c53bc`) in the
+cloud sessions and on the workstation. One run with one phase (a new command
+with a test and a README text) was taken through the stops that sections 7
+and 8 list as open. The hourly task of section 6 was still the only schedule.
+
+Who did what is part of the record:
+
+- **the owner**: typed by the owner in a session of their own, in the cloud
+  or on the workstation.
+- **the development session**: done by the session that develops this plugin,
+  at the owner's instruction given in the build conversation and with the
+  owner's sign-in. Two steps of the run were made this way and are marked:
+  the merge of the pull request outside the run, and `/gvidanto:resume` sent
+  in a new cloud session. The owner typed neither.
+- A wake-up is **scheduled** (the provider's schedule started the session on
+  the hour mark; nobody pressed anything) or **manual** (the development
+  session started the task on request through the provider's interface), as
+  in section 7.
+
+No hosted check ran, no rule of the repository required a check or an
+approval, and no usage limit was reached: the limit below is a record made by
+hand, and no quota was used to make it.
+
+| Check | Who or what started it | What ran | Result |
+| --- | --- | --- | --- |
+| The version in a new cloud session | the owner, 07:55 | `/gvidanto:doctor` in a new interactive cloud session, after the owner had updated the plugin on the account | Manifest 0.1.3. |
+| A start over a finished run | the owner, 07:56 and 08:24 | `/gvidanto:start --store-branch --store-deploy-unknown` with a goal in one sentence | Not started at first: the repository still held the finished run of section 7 (1 of 1 phases merged), and the skill asked whether to close it and start the new request. The owner said yes at 08:24: the finished run was archived on the service branch and the new run started. **Finding, fixed in 0.1.4:** `start` had written its copy of the finished run into the checkout untracked and not ignored, and a hook of that cloud environment then asked the session to commit it; the session refused. Since D-104 `start` keeps the run directory out of Git first (`tests/test_engine_store.py`); this was not tried live with 0.1.4. |
+| The owner's decision about wake-ups (P8-AC2) | the owner | The questions of the start | The question about wake-ups came with the rights (D-098) and the owner agreed. The status of the run names the agreement with its end, seven days later, and apart from it "No wake-up has been observed". |
+| The run up to the stop for a missing right (D-102) | the owner's cloud session, 08:25 to 08:32 | The session was left to run; nobody stopped it | A plan of one phase, the commit, the agreed check (56 tests passed, Linux, Python 3.13.18), the push, one pull request, review round 1 (`PASS`, no finding), then the merge gate: the run stopped with "the pull request is ready to merge, and this run has no right to merge it" and the question whether the owner merges it themselves. Nothing was merged. **Finding, open (wording):** the owner had refused the merge in words; the module never asked for that answer, so its record of the right reads "the owner has not decided about it", not a refusal. The stop is the same either way. |
+| A wake-up at a stop that waits for the owner | scheduled, 08:55 | The fixed prompt of `templates/scheduled-task.md`, in a fresh checkout | `NOT_CONTINUED`: "the run … waits for the owner (the pull request is ready to merge, and this run has no right to merge it); it needs the owner's decision (Do you want to merge the pull request yourself?), then /gvidanto:resume. A wake-up answers nothing for the owner: nothing was continued". The service branch did not move. A wake-up that is refused saves nothing, so the status went on saying that no wake-up was observed, as the guide says. |
+| The owner's resume in a fresh clone | the owner, 09:05, on the workstation (Windows) | `/gvidanto:resume` in a new clone of the sandbox that had never held the run | The run was found on the service branch and taken over from the cloud session that had ended (two saves at 09:06); the gate was read again and the run stopped at the same stop, with the same two ways on. The clone was clean afterwards: the run directory is ignored. |
+| A pause, and a wake-up of a paused run | the owner, 09:07; manual, 09:07 | `/gvidanto:pause` on the workstation, then the task | "The run is paused"; the pull request was not touched. The wake-up: `NOT_CONTINUED`, "the run … is paused; only the owner continues it, with /gvidanto:resume". |
+| A usage limit recorded by hand, and a wake-up at it | the owner, 09:09; manual, 09:09 | `/gvidanto:resume`, then in a terminal `python scripts/gvidanto.py limit --repo <clone> --until 2026-12-26T09:22:00Z`, then the task | The status: waiting for the usage limit since 09:09, reset at 09:22 "as recorded", the owner acts next. The wake-up: `NOT_CONTINUED`, "the run … waits for the Claude usage limit to reset; the owner continues it with /gvidanto:resume". **A manual record, not a limit the provider reported.** |
+| The merge outside the run | the development session, at the owner's instruction, 09:22:30 | A squash merge of the pull request with the GitHub CLI, bound to the reviewed head commit, under the owner's GitHub account, after the recorded reset time | One merge. The module merged nothing, and the rights of the run did not change. The branch of the phase was kept. |
+| The resume after the limit, in a new cloud session (D-095, D-102) | the development session, at the owner's instruction, 09:24 | `/gvidanto:resume`, sent in a new interactive cloud session in the owner's browser | One command: the new session took the run although the session of the workstation had been its last holder (the limit record had ended that lease), found the pull request merged at the reviewed commit, took the merge over as one made outside the run, checked the target after the merge and ended the run at 09:24:14, in three saves. The module's outcome: "0 of 1 phases merged by the module and checked after the merge; 1 merged outside the run and checked after the merge, after 1 review round(s)". **Finding, open (wording):** the session summed this up as a finished run with nothing to resume; the text of a `resume` that takes a merge over does not say that it did. |
+| A wake-up after the end | manual, 09:25 | The task | `NOT_CONTINUED`: "the run … is finished; nothing was continued. Disable the scheduled task: Gvidanto created none and does not remove one". Nothing changed. |
+| The schedule switched off (P7-AC3) | the owner, 09:51 | The owner paused the task in the provider's list of tasks; the task was kept, not deleted | Read back by the development session through the provider's interface: disabled, last started at 09:25. At about 11:10 the newest session of the task was still that one: the hour marks 09:55 and 10:55 had passed without a session. The task existed for 25 hours and 56 minutes, inside the 48 hours agreed. One field of the task still named 09:55 as its next run after the pause; no run followed. The module created no schedule and removed none. |
+| GitHub at the end | the workstation | The pull requests and branches of the sandbox | One new pull request, merged once. The two older open pull requests and the other branches were untouched. The service branch holds the finished run. |
+
+Not shown by this run, and not counted:
+
+- **A takeover in the middle of an implementation with this version.** The
+  first session was not stopped, so no scheduled session had work to take
+  over. That was seen with version 0.1.1 (section 7, run A) and not again.
+- **A wake-up that continues a run and is then counted by the status.** All
+  four wake-ups of this run found a run they must not continue and were
+  refused, which is what they were for. The count of observed wake-ups
+  stayed at zero.
+- **A usage limit reported by the provider**, **hosted checks** and
+  **required approvals**: as in section 8.
+- **Version 0.1.4 in a run.** The corrections of D-104 are shown by
+  fixtures only.
