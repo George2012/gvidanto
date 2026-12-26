@@ -25,6 +25,6 @@ version number and the number of the state schema as they are.
 The module does not know whether a newer version exists. Do not say that this
 version is the latest one, and do not compare it with a version you remember.
 When the user asks how to update, point to the section "Updating" of the
-guide (`docs/GUIDE.md`).
+guide: https://github.com/George2012/gvidanto/blob/main/docs/GUIDE.md#updating
 
 If the command fails, show what it printed and stop.

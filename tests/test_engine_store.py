@@ -272,6 +272,24 @@ class BranchStoreTest(Scenario):
         self.assertEqual(real_git(clone, "status", "--porcelain"), "")
         self.assertEqual(real_git(clone, "check-ignore", ".gvidanto/gvidanto.json").strip(), ".gvidanto/gvidanto.json")
 
+    def test_a_start_that_finds_a_run_on_the_branch_keeps_its_copy_out_of_git(self) -> None:
+        """Seen live with 0.1.3: `start` in a fresh clone showed the run of the branch and left its files untracked.
+
+        A tool that offers to commit untracked files (a hook of a cloud
+        environment did) would put the records of the run on a product branch.
+        """
+        result = self.start(store="branch")
+        clone = self.clone()
+        self.clock.advance(3 * 3600)  # the session that started the run is gone, and its lease has ended
+        again = self.clone_engine(clone, session="another-session").start(
+            {"text": "Something else", "simulate": True, "store": "branch"}, local_remote_push=self.push
+        )
+        self.assertTrue(again.action["inputs"]["resumed_existing"])
+        self.assertEqual(again.state["project_id"], result.state["project_id"])
+        self.assertTrue((clone / ".gvidanto" / "gvidanto.json").is_file())
+        self.assertEqual(real_git(clone, "status", "--porcelain"), "")
+        self.assertEqual(real_git(clone, "check-ignore", ".gvidanto/gvidanto.json").strip(), ".gvidanto/gvidanto.json")
+
     def test_a_fresh_clone_takes_over_a_run_stopped_in_the_first_implementation(self) -> None:
         """P7-AC1 as it happened live: the first session ends while the Implementer of P1 works.
 

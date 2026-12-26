@@ -1132,6 +1132,31 @@ def _wait_kind(codes: set[str]) -> str | None:
     return None
 
 
+def _wait_fact_unread(kind: str, observed: gate.Observed) -> bool:
+    """Whether the look did not read the fact a wait of this kind is about.
+
+    The rules of the branch say what is required, so without them neither
+    kind can be judged. A wait for checks is also about the results of the
+    head commit, a wait for a review about the reviews.
+    """
+    if observed.rules is None:
+        return True
+    if kind == "checks":
+        return observed.results is None or observed.results.outcome == ciwait.UNAVAILABLE
+    return observed.reviews is None
+
+
+def _beside_a_kept_wait(observed: gate.Observed) -> frozenset[str]:
+    """The reasons that may stand beside an unread fact without ending the wait that runs.
+
+    Without the rules of the branch a required check that has not reported
+    reads as "not reported" only, which is a refusal on its own: there it
+    is the unread rules speaking.
+    """
+    codes = gate.TRANSIENT | gate.EXTERNAL | {gate.GITHUB_BLOCKED}
+    return codes | {gate.CI_NOT_REPORTED} if observed.rules is None else codes
+
+
 def _outside_wait(
     state: dict[str, Any], record: dict[str, Any], kind: str, waited: dict[str, Any] | None, *, now: str, detail: str
 ) -> dict[str, Any]:
@@ -1552,6 +1577,10 @@ class Engine:
         if wanted["store"] == "branch":
             self._use_branch_store(target, backend, push, host, slug, public=wanted["store_public"],
                                    deploy_unknown=wanted["store_deploy_unknown"])
+            # Before the copy of the branch is written into the run directory, as in every other way a
+            # checkout comes to a run: a start that finds a run there left its files untracked and not
+            # ignored, for any tool that offers to commit what is untracked.
+            workspace.ensure_excluded(self.project, runner=self.runner)
             active = self.store.active_project()
             if active is not None:
                 # Another checkout started a run on this service branch: it is continued, not doubled.
@@ -3165,9 +3194,11 @@ class Engine:
 
         decision, observed = gate.check(hub, expected, results=results)
         earlier: list[dict[str, Any]] = []
-        if self.wait_limit > 0 and set(decision.codes()) - gate.RIGHTS == {gate.GITHUB_BLOCKED}:
-            # GitHub's "blocked" with nothing the gate read to explain it (a missing right of the run
-            # explains nothing about GitHub's state, so it does not count). The pull request is read
+        if self.wait_limit > 0 and {item.code for item in decision.refusals if item.right is None} == {
+            gate.GITHUB_BLOCKED
+        }:
+            # GitHub's "blocked" with nothing the gate read to explain it (a right or a consent the run
+            # lacks explains nothing about GitHub's state, so it does not count). The pull request is read
             # before the results are waited for, so a required check that passed during that wait
             # leaves the state of before it; and GitHub may clear the state a moment after its reason
             # is gone. One more look, after a short pause, decides. It is a whole look: nothing of
@@ -3184,8 +3215,17 @@ class Engine:
         # what was not read, so it is not judged now. It is the same stop as a service alone.
         rest = codes - {gate.GITHUB_BLOCKED}
         unread = bool(rest) and rest <= {gate.ENDPOINT_UNAVAILABLE, gate.MERGEABILITY_UNKNOWN}
+        # A wait that runs, with the fact it is about unread: nothing says that it is over or that
+        # another one began. Only reasons a wait or an unread fact can stand for are beside it;
+        # anything else is judged as always.
+        kept = (
+            waited is not None
+            and gate.ENDPOINT_UNAVAILABLE in codes
+            and _wait_fact_unread(waited["kind"], observed)
+            and codes <= _beside_a_kept_wait(observed)
+        )
         retry_after = next((found.retry_after for found in reversed(read) if found.retry_after is not None), None)
-        if retry_after is not None and (decision.retry or unread):
+        if retry_after is not None and (decision.retry or unread or kept):
             # GitHub named the time to stay away: the next look is not earlier.
             event["retry_after"] = round(retry_after)
             reasons += f"; GitHub asks to wait {round(retry_after)} s before the next read"
@@ -3199,13 +3239,16 @@ class Engine:
             }
             record["stage"] = "MERGING"
             return [*earlier, event]
-        kind = _wait_kind(codes)
-        if kind is not None and waited is not None and waited["kind"] != kind and gate.ENDPOINT_UNAVAILABLE in codes:
-            # A read failed, and what could be read names another wait than the one that runs (a
-            # branch that requires a check and an approval, with the results of the checks unread):
-            # the running wait is not replaced on half the facts. It keeps its start and its deadline.
+        if kept:
+            # What could be read may name another wait (a branch that requires a check and an
+            # approval, with the results of the checks unread), or a refusal that only the unread
+            # rules would turn into a wait: the running wait is not replaced on half the facts. It
+            # keeps its start and its deadline, and past the deadline it is the owner's, as ever.
+            if seconds_between(waited["deadline"], now) >= 0:
+                return [*earlier, event, _outside_wait(state, record, waited["kind"], waited, now=now, detail=reasons)]
             record["waiting"] = waited
             return [*earlier, event, _block(state, "gate_wait", now=now, detail=reasons, recheck=True)]
+        kind = _wait_kind(codes)
         if kind is not None:
             return [*earlier, event, _outside_wait(state, record, kind, waited, now=now, detail=reasons)]
         if decision.retry or unread:

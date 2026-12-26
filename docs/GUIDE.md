@@ -136,8 +136,8 @@ started, continued by a scheduled session and finished there (section 7).
 
 A cloud session loads the plugin when it starts, and a session that is
 already running keeps the version it started with. Do not assume that a new
-version has arrived: `/gvidanto:doctor` names the version the session runs
-(`plugin.manifest`). In P7, after a new version was merged, the owner opened
+version has arrived: `/gvidanto:version` names the version the session runs
+(so does the row `plugin.manifest` of `/gvidanto:doctor`). In P7, after a new version was merged, the owner opened
 the plugin list at claude.ai (the plugin was listed there, and no control to
 update it was visible; whether it was installed again there was not
 recorded), and the next new session ran the new version. Whether a new
@@ -637,8 +637,11 @@ then shows, from the saved state alone:
 Past the deadline the wait becomes a stop for you ("a wait outside the run
 reached its deadline"), with what was seen last. A wake-up leaves that stop
 alone; your `/gvidanto:resume` reads the facts again and, when nothing
-changed, starts a new wait. While GitHub does not answer, a running wait is
-neither ended nor started anew.
+changed, starts a new wait. While GitHub does not answer what a running wait
+is about (the rules of the branch; the results for a wait for checks, the
+reviews for a wait for a review), the wait is neither ended nor started anew:
+the stop says that the service did not answer, and the wait keeps its
+deadline.
 
 These waits are not the other three ways a run stands still. A **refusal** of
 the gate (a failed check, a moved branch) is a stop that names what to fix
