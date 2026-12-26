@@ -177,7 +177,8 @@ def asked_wait(exc: GitHubError) -> float | None:
 
     A rate limit names them directly (``retry_after``) or as the moment the
     limit resets (``reset_at``, seconds since the epoch); any other refusal
-    names nothing. Every reader of GitHub's answers uses this one reading.
+    names nothing. The results of a commit, the reads of the merge gate and
+    the pull request read after a merge use this one reading.
     """
     wait_for = getattr(exc, "retry_after", None)
     if isinstance(wait_for, (int, float)) and not isinstance(wait_for, bool):

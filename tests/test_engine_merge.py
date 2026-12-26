@@ -5,6 +5,7 @@ The scenarios and their doubles are in ``_engine_support``.
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import time
 import unittest
@@ -1914,24 +1915,48 @@ class TargetChecksTest(MergeScenario):
         self.assertEqual(self.events("phase_done"), [])
 
     def test_the_wait_for_the_checks_of_the_target_ends_at_its_deadline_whichever_read_fails(self) -> None:
-        """Review round 3 of 0.1.4, finding 1: the pull request unread after the merge keeps no expired wait."""
-        down = errors_module.GitHubError("the service did not answer", status=503)
-        self.merged(lambda sim, sha: sim.set_check_runs(sha, self.RUNNING))
-        first = dict(self.record()["waiting"])
-        sim = self.sim()
-        with mock.patch.object(type(sim), "get_pull", side_effect=down):  # before the deadline: the wait stays
-            result = self.note(self.engine(github=sim).resume())
-        self.assertTrue(result.action["reason"].startswith(BLOCKS["post_merge_unknown"].reason))
-        self.assertEqual(self.record()["waiting"], first)
-        self.clock.advance(seconds_between(first["since"], first["deadline"]) + 60)
-        with mock.patch.object(type(sim), "get_pull", side_effect=down):
-            result = self.note(self.engine(github=sim).resume())
-        reason = result.action["reason"]
-        self.assertTrue(reason.startswith(BLOCKS["wait_expired"].reason), reason)
-        for part in (first["deadline"], "the service did not answer"):
-            self.assertIn(part, reason)
-        self.assertIsNone(self.record()["waiting"])
-        self.assertEqual(self.events("phase_done"), [])
+        """Review rounds 3 and 4 of 0.1.4: nothing unread after the merge keeps an expired wait."""
+        limited = errors_module.RateLimited("API rate limit exceeded", status=403, retry_after=120)
+
+        def no_pull(sim: Any) -> Any:
+            return mock.patch.object(type(sim), "get_pull", side_effect=limited)
+
+        def no_merge_commit(sim: Any) -> Any:
+            real = type(sim).get_pull
+            return mock.patch.object(type(sim), "get_pull", autospec=True, side_effect=lambda hub, number: (
+                dataclasses.replace(real(hub, number), merge_commit_sha=None)))
+
+        def no_fetch(sim: Any) -> Any:
+            return mock.patch.object(engine_module.workspace, "fetch_target",
+                                     side_effect=errors_module.GitError("the target could not be fetched"))
+
+        cases = (
+            (no_pull, "API rate limit exceeded; GitHub asks to wait 120 s"),
+            (no_merge_commit, "GitHub names no merge commit"),
+            (no_fetch, "the target could not be fetched"),
+        )
+        for index, (unread, seen) in enumerate(cases):
+            with self.subTest(unread=unread.__name__):
+                if index:
+                    self.setUp()
+                self.merged(lambda sim, sha: sim.set_check_runs(sha, self.RUNNING))
+                first = dict(self.record()["waiting"])
+                sim = self.sim()
+                with unread(sim):  # before the deadline: the wait stays as it is
+                    result = self.note(self.engine(github=sim).resume())
+                reason = result.action["reason"]
+                self.assertTrue(reason.startswith(BLOCKS["post_merge_unknown"].reason), reason)
+                self.assertIn(seen, reason)
+                self.assertEqual(self.record()["waiting"], first)
+                self.clock.advance(seconds_between(first["since"], first["deadline"]) + 60)
+                with unread(sim):
+                    result = self.note(self.engine(github=sim).resume())
+                reason = result.action["reason"]
+                self.assertTrue(reason.startswith(BLOCKS["wait_expired"].reason), reason)
+                for part in (first["deadline"], seen):
+                    self.assertIn(part, reason)
+                self.assertIsNone(self.record()["waiting"])
+                self.assertEqual(self.events("phase_done"), [])
 
     def test_green_checks_of_the_pull_request_do_not_count_for_the_merge_commit(self) -> None:
         """Stale green: the head was green, the merge commit is another commit and fails."""

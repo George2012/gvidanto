@@ -3536,7 +3536,11 @@ class Engine:
             name = self._repo_name(state, hub)
             pull = hub.get_pull(number)
         except GitHubError as error:
-            return unknown(f"pull request #{number}: {error.message}", record["waiting"])
+            detail = f"pull request #{number}: {error.message}"
+            asked = ciwait.asked_wait(error)
+            if asked is not None and asked > 0:
+                detail += f"; GitHub asks to wait {round(asked)} s before the next read"
+            return unknown(detail, record["waiting"])
         foreign = self._foreign(state, phase_id, pull, name)
         if foreign is not None:
             return [_block(state, "foreign_pr", now=now, detail=f"pull request #{number}: {foreign}")]
