@@ -2207,14 +2207,23 @@ class Engine:
         )
         if not targets:
             return
-        if len(targets) > 1:
+        stores = {
+            target: BranchStore(self.root, self.project, target=target, remote="origin", clock=self.clock,
+                                runner=self.runner)
+            for target in targets
+        }
+        if len(stores) > 1:
+            # A closed run leaves its branch behind: only a branch with an active run can be meant.
+            stores = {target: store for target, store in stores.items() if store.read_only_index()["active"] is not None}
+            if not stores:
+                return
+        if len(stores) > 1:
             raise StateError(
-                "the origin keeps runs on several service branches (" + ", ".join(targets) + "); say which one with "
-                "/gvidanto:start --store-branch --target BRANCH, which continues nothing, and then "
-                "/gvidanto:resume. Without --store-branch a start begins a second run in this checkout"
+                "the origin keeps active runs on several service branches (" + ", ".join(stores) + "); say which one "
+                "with /gvidanto:start --store-branch --target BRANCH followed by a few words, which shows that run and "
+                "continues nothing, then repeat this command. Without --store-branch a start begins a second run"
             )
-        self.store = BranchStore(self.root, self.project, target=targets[0], remote="origin", clock=self.clock,
-                                 runner=self.runner)
+        self.store = next(iter(stores.values()))
         if not read_only:
             workspace.ensure_excluded(self.project, runner=self.runner)
 

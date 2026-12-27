@@ -322,13 +322,29 @@ class BranchRunTest(RealRunTest):
         self.drive(real=True)
         self.git(self.origin, "update-ref", "refs/heads/gvidanto/_state/other", "refs/heads/gvidanto/_state/main")
         clone = self.fresh_clone()
-        with self.assertRaisesRegex(StateError, "several service branches.*--store-branch --target"):
+        with self.assertRaisesRegex(StateError, "several service branches.*--store-branch --target BRANCH followed by"):
             self.engine_at(clone).resume()
         origin = self.git(self.origin, "for-each-ref")
         result = self.start_in(clone, target="main")
         self.assertTrue(result.action["inputs"]["resumed_existing"])
         self.assert_only_noted(clone, origin)
         self.assertIsNotNone(self.engine_at(clone).store.read_only_index()["active"])
+
+    def test_a_branch_whose_run_is_closed_is_not_a_choice(self) -> None:
+        """Only an active run can be resumed: the branch a closed run left behind is passed over."""
+        self.drive(real=True)
+        state = self.git(self.origin, "rev-parse", "refs/heads/gvidanto/_state/main").strip()
+        self.run_engine().archive({"quote": "close it"})
+        closed = self.git(self.origin, "rev-parse", "refs/heads/gvidanto/_state/main").strip()
+        self.git(self.origin, "update-ref", "refs/heads/gvidanto/_state/other", state)
+        clone = self.fresh_clone()
+        engine = self.engine_at(clone)
+        engine._discover_store(read_only=True)
+        self.assertEqual(engine.store.branch, "gvidanto/_state/other")  # the one that still holds a run
+        self.git(self.origin, "update-ref", "refs/heads/gvidanto/_state/other", closed)
+        engine = self.engine_at(clone)
+        engine._discover_store(read_only=True)
+        self.assertNotIsInstance(engine.store, BranchStore)  # no active run anywhere
 
     def test_after_the_run_is_closed_a_simulation_writes_nothing_to_the_service_branch(self) -> None:
         self.drive(real=True)
