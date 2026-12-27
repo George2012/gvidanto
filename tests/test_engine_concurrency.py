@@ -13,12 +13,13 @@ from typing import Any, Callable
 from unittest import mock
 
 from _engine_support import (  # noqa: F401  (setUpModule is called by unittest)
+    STATE_REFS,
     StorageScenario,
     setUpModule,
 )
 
 from gvidanto import branchstore
-from gvidanto.branchstore import MARKER_NAME, BranchStore
+from gvidanto.branchstore import CLAIM_NAME, MARKER_NAME, BranchStore
 from gvidanto.engine import Engine
 from gvidanto.errors import GvidantoError, StateError, StoreConflict
 from gvidanto.store import LocalStore
@@ -292,9 +293,50 @@ class InterruptedCopyTest(ConcurrentScenario):
                 self.clock.advance(3 * 3600)
                 self.assertTrue(self.engine_in(checkout).resume().action)
                 self.assertIsInstance(self.engine_in(checkout).store, BranchStore)
-                # Under projects/ a leftover would count as a file of the store; beside the index it does not.
-                left = [path for path in contents(checkout) if path.startswith("projects/") and path.endswith(".tmp")]
-                self.assertEqual(left, [])
+
+
+    def test_a_deleted_branch_is_not_pushed_again_after_an_interrupted_copy(self) -> None:
+        checkout = self.clone("deleted branch")
+        real = branchstore._write_bytes
+
+        def killed(path: Path, data: bytes) -> None:
+            real(path, data)
+            if path.name == "state.json":
+                raise KeyboardInterrupt
+
+        with mock.patch.object(branchstore, "_write_bytes", killed), \
+                mock.patch.object(BranchStore, "forget", return_value=None), \
+                self.assertRaises(KeyboardInterrupt):
+            self.engine_in(checkout).resume()
+        self.git(self.origin, "update-ref", "-d", STATE_REFS + "main")
+        self.clock.advance(3 * 3600)
+        before, kept = self.remote(), contents(checkout)
+        with self.assertRaisesRegex(GvidantoError, "gone from the remote"):
+            self.engine_in(checkout).resume()
+        self.assertEqual(self.remote(), before)
+        kept.pop(CLAIM_NAME)  # a second command took up the copy (D-116)
+        self.assertEqual(contents(checkout), kept)
+
+    def test_a_temporary_file_that_cannot_be_removed_does_not_keep_the_run_out(self) -> None:
+        checkout = self.clone("held temporary")
+        real_replace, real_remove = branchstore.replace_file, branchstore._remove
+
+        def replace(source: Any, target: Any) -> None:
+            if Path(target).name == "state.json":
+                raise PermissionError("in use")
+            real_replace(source, target)
+
+        def remove(path: Path) -> None:
+            if path.name.endswith(".tmp"):
+                raise PermissionError("still in use")
+            real_remove(path)
+
+        with mock.patch.object(branchstore, "replace_file", replace), \
+                mock.patch.object(branchstore, "_remove", remove), \
+                self.assertRaisesRegex(PermissionError, "^in use"):
+            self.engine_in(checkout).resume()
+        self.clock.advance(3 * 3600)
+        self.assertTrue(self.engine_in(checkout).resume().action)
 
 
 class RecoveryTest(ConcurrentScenario):

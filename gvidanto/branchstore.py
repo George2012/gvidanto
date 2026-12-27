@@ -70,6 +70,10 @@ _DEVICE = re.compile(r"(?:con|prn|aux|nul|com[0-9]|lpt[0-9])(?:\..*)?\Z", re.IGN
 _FETCH = ("fetch", "--quiet", "--no-tags", "--no-recurse-submodules")
 
 
+#: The name ``_write_bytes`` and the atomic writers give a file until it is complete.
+_TEMPORARY = re.compile(r"\.[0-9]+\.tmp\Z")
+
+
 def _safe_name(name: str) -> bool:
     """Whether a path of the branch may become a file below the store."""
     return all(_SEGMENT.match(part) and not _DEVICE.match(part) for part in name.split("/"))
@@ -91,7 +95,8 @@ def _write_bytes(path: Path, data: bytes) -> None:
             os.fsync(handle.fileno())
         replace_file(temporary, path)
     except BaseException:
-        _remove(temporary)  # left behind it would count as a file of the store
+        with contextlib.suppress(OSError):  # the first failure is the one to report
+            _remove(temporary)
         raise
 
 
@@ -477,9 +482,9 @@ class BranchStore(LocalStore):
             # No copy was here: a file that would be replaced or removed belongs to someone else.
             self._refuse_foreign(extra + [name for name, _ in stale if os.path.lexists(self.root / name)])
             _write_bytes(self.root / CLAIM_NAME, self._claim)
-            # Marked as a copy before its first file: a copy that stops partway is completed by the next
-            # command, never taken for a local store.
-            self._set_marker(None)
+            # Marked as a copy of this commit before its first file: a copy that stops partway is completed
+            # by the next command, never taken for a local store or for a branch that does not exist yet.
+            self._set_marker(commit)
         ours = _read_bytes(self.root / CLAIM_NAME) == self._claim
         for name, data in contents:
             if ours and (name in self._added or not os.path.lexists(self.root / name)):
@@ -496,7 +501,8 @@ class BranchStore(LocalStore):
         if top.is_dir():
             for directory, _, files in os.walk(top):
                 for name in files:
-                    found.append((Path(directory) / name).relative_to(self.root).as_posix())
+                    if not _TEMPORARY.search(name):  # an unfinished write is no file of the store
+                        found.append((Path(directory) / name).relative_to(self.root).as_posix())
         return sorted(found)
 
     def _refresh(self) -> None:
