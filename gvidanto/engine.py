@@ -819,13 +819,18 @@ def _mode_conflicts(state: dict[str, Any], wanted: dict[str, Any]) -> list[str]:
     return found
 
 
-def _existing_run_options(state: dict[str, Any]) -> str:
+def _existing_run_options(state: dict[str, Any], *, simulation_on: str | None = None) -> str:
     """What the owner can decide about a run that a new request found."""
     text = "/gvidanto:status shows it. To continue it as it was started, the owner says /gvidanto:resume"
     if state["repo"]["push"] and state["repo"]["backend"] != "sim":
         text += ", which may push, open pull requests and merge with the rights given to that run"
     if state["prep"] == "ORDER":
         text += "; its plan is carried out only on the owner's order to execute it"
+    if simulation_on is not None:
+        return (
+            f"{text}. A simulation cannot run in this checkout, which keeps its runs on {simulation_on}: run it in "
+            "a separate clone. The existing run does not need to be closed for that."
+        )
     return (
         text + ". To carry out the new request instead, the owner says that this run is to be closed, then starts "
         "again; closing deletes nothing."
@@ -2204,8 +2209,9 @@ class Engine:
             return
         if len(targets) > 1:
             raise StateError(
-                "the origin keeps runs on several service branches (" + ", ".join(targets) + "); start the run "
-                "again with its target branch to continue it"
+                "the origin keeps runs on several service branches (" + ", ".join(targets) + "); say which one with "
+                "/gvidanto:start --store-branch --target BRANCH, which continues nothing, and then "
+                "/gvidanto:resume. Without --store-branch a start begins a second run in this checkout"
             )
         self.store = BranchStore(self.root, self.project, target=targets[0], remote="origin", clock=self.clock,
                                  runner=self.runner)
@@ -2286,12 +2292,15 @@ class Engine:
                 "is supported, so no second run was started"
             )
         conflicts = _mode_conflicts(state, wanted)
-        options = _existing_run_options(state)
+        # A checkout that keeps its runs on a service branch refuses a simulation even after the run is
+        # closed, so closing it must not be offered as the way to one.
+        kept = self.store.branch if isinstance(self.store, BranchStore) else None
+        options = _existing_run_options(state, simulation_on=kept if wanted["simulate"] else None)
         if conflicts:
             raise RunConflict(
                 f"the run {active!r} exists and does not match this request. Nothing was started, continued or "
                 f"changed. {options}",
-                detail={"problems": conflicts},
+                problems=conflicts,
             )
         now = self.clock()
         pending = next_action(state)

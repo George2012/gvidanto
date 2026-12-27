@@ -132,8 +132,8 @@ A project has one run at a time, and `start` never continues it (D-113).
   simulated, plan only or implementation). Show `error.message` and
   `error.problems`.
 
-In both cases stop there. Do not run `step`, `submit`, `resume`, `order` or
-`archive`, do not start an agent, and do not edit the request to make it fit.
+In both cases stop there. Do not run `step`, `submit`, `resume`, `continue`,
+`answer`, `order` or `archive`, do not start an agent, and do not edit the request to make it fit.
 The run is continued only when the user then asks for that, with
 `/gvidanto:resume`: tell them that a real run may then push, open a pull
 request or merge with the rights it was given.

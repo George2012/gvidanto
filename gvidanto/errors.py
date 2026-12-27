@@ -93,9 +93,18 @@ class StateError(GvidantoError):
 
 
 class RunConflict(StateError):
-    """A request that asks for another execution mode than the run that exists was started in."""
+    """A new request does not match the run the project already has; ``problems`` names every difference."""
 
     code = "RUN_CONFLICT"
+
+    def __init__(self, message: str, *, problems: list[str]) -> None:
+        super().__init__(message)
+        self.problems = list(problems)
+
+    def to_dict(self) -> dict[str, object]:
+        data = super().to_dict()
+        data["problems"] = list(self.problems)
+        return data
 
 
 class StaleRevision(StateError):

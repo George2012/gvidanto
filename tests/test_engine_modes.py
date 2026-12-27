@@ -141,6 +141,18 @@ class ModeScenario(Scenario):
             self.assertEqual(error.code, "RUN_CONFLICT", str(error))
             for part in ("Nothing was", "/gvidanto:resume", "closed"):
                 self.assertIn(part, str(error))
+            # Every difference is named where the command line reads it.
+            named = " ".join(getattr(error, "problems", []))
+            run = self.engine().store.read_only_load(self.engine().store.read_only_index()["active"])
+            if mode.get("simulate", False) != (run["repo"]["backend"] == "sim"):
+                self.assertIn("simulation:", named)
+            if mode.get("plan_only", False) != run["request"]["plan_only"]:
+                self.assertIn("plan only:", named)
+            self.assertTrue(named, str(error))
+            # A branch checkout refuses a simulation even after the run is closed: closing is not offered for one.
+            if self.store_kind == "branch" and mode.get("simulate"):
+                self.assertIn("separate clone", str(error))
+                self.assertIn("does not need to be closed", str(error))
         else:
             self.assertIsNone(error, str(error))
             self.assertEqual(result.action["action"], "NONE", result.action)
@@ -310,7 +322,7 @@ class BranchRunTest(RealRunTest):
         self.drive(real=True)
         self.git(self.origin, "update-ref", "refs/heads/gvidanto/_state/other", "refs/heads/gvidanto/_state/main")
         clone = self.fresh_clone()
-        with self.assertRaisesRegex(StateError, "several service branches"):
+        with self.assertRaisesRegex(StateError, "several service branches.*--store-branch --target"):
             self.engine_at(clone).resume()
         origin = self.git(self.origin, "for-each-ref")
         result = self.start_in(clone, target="main")

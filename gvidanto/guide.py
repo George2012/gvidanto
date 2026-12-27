@@ -207,8 +207,8 @@ def for_existing_run() -> list[str]:
     """The steps after ``start`` found a run: it decides nothing about that run."""
     return [
         "Show `text` to the user.",
-        "Nothing was started or continued: launch no agent, and run no step, submit, resume, order or archive "
-        "command unless the user then asks for it in their own words.",
+        "Nothing was started or continued: launch no agent, and run no step, submit, resume, continue, answer, "
+        "order or archive command unless the user then asks for it in their own words.",
         "The existing run continues only on the user's /gvidanto:resume; a new request needs it closed first.",
     ]
 
