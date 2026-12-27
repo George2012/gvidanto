@@ -43,6 +43,7 @@ from gvidanto.errors import (
 from gvidanto.gitio import Git
 from gvidanto.state import is_project_id, upgrade, validate_state
 from gvidanto.store import (
+    BRANCH_LOCK_STALE_SECONDS,
     BRANCH_MARKER_NAME,
     EVENTS_NAME,
     INDEX_NAME,
@@ -109,7 +110,7 @@ class BranchStore(LocalStore):
     """
 
     #: The lock is held while Git talks to the remote, which may take long.
-    lock_stale_seconds = 2 * REMOTE_TIMEOUT + 300
+    lock_stale_seconds = BRANCH_LOCK_STALE_SECONDS
 
     def __init__(
         self,

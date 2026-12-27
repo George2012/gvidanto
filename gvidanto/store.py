@@ -26,6 +26,7 @@ from gvidanto.clock import Clock, compact, is_time, seconds_between, utc_now
 from gvidanto.errors import NoActiveRun, StoreConflict, ValidationError
 from gvidanto.state import MAX_SEQ, VIEW_NAMES, is_phase_id, is_project_id, upgrade, validate_state
 from gvidanto.textutil import dump_json, redact, sha256_bytes, sha256_text, write_text_atomic
+from gvidanto.workspace import REMOTE_TIMEOUT
 
 INDEX_NAME = "gvidanto.json"
 INDEX_SCHEMA = 1
@@ -47,6 +48,8 @@ EVENT_KEYS = ("v", "seq", "revision")
 
 #: A lock older than this was left behind by a writer that died.
 LOCK_STALE_SECONDS = 60
+#: The same lock may cover two remote Git calls while a branch is copied.
+BRANCH_LOCK_STALE_SECONDS = 2 * REMOTE_TIMEOUT + 300
 
 _INDEX_KEYS = {"schema", "target", "active", "archived"}
 _SHA = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})\Z")
@@ -686,7 +689,9 @@ class LocalStore:
     def _acquire(self, now: str) -> str:
         path = self.root / LOCK_NAME
         token = secrets.token_hex(8)
-        data = dump_json({"created_at": now, "pid": os.getpid(), "token": token}).encode("utf-8")
+        data = dump_json({
+            "created_at": now, "pid": os.getpid(), "token": token, "stale_seconds": self.lock_stale_seconds,
+        }).encode("utf-8")
         if _create_exclusive(path, data):
             return token
         seen = _read_bytes(path)
@@ -719,12 +724,18 @@ class LocalStore:
         return token
 
     def _is_stale(self, path: Path, data: bytes, now: str) -> bool:
-        created = _lock_fields(data).get("created_at")
+        fields = _lock_fields(data)
+        created = fields.get("created_at")
+        # A local writer can arrive while the first branch copy is still fetching,
+        # before any marker exists. Only the holder knows how long it needs.
+        timeout = fields.get("stale_seconds")
+        if timeout not in (LOCK_STALE_SECONDS, BRANCH_LOCK_STALE_SECONDS):
+            timeout = self.lock_stale_seconds  # old or incomplete lock
         if is_time(created):
-            return seconds_between(created, now) > self.lock_stale_seconds
+            return seconds_between(created, now) > timeout
         # No readable time inside: a writer died while creating the file.
         try:
-            return time.time() - path.stat().st_mtime > self.lock_stale_seconds
+            return time.time() - path.stat().st_mtime > timeout
         except OSError:
             return False
 

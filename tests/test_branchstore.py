@@ -95,6 +95,29 @@ class Remote(unittest.TestCase):
         return real_git(self.remote, "rev-list", "--first-parent", REF).split()
 
 
+class SharedLockTest(Remote):
+    def test_the_holder_sets_the_timeout_for_both_kinds_of_writer_and_the_guard(self) -> None:
+        branch = self.store(self.one)
+        local = LocalStore(branch.root, self.clock)
+        branch.root.mkdir()
+        self.clock.step = 0
+        for holder, other in ((branch, local), (local, branch)):
+            with self.subTest(holder=type(holder).__name__):
+                token = holder._acquire(self.clock())
+                self.clock.advance(holder.lock_stale_seconds)
+                for contender in (local, branch):
+                    with self.assertRaises(StoreConflict):
+                        contender._acquire(self.clock())
+                with self.assertRaises(StoreConflict), LocalStore.guard(branch.root, self.clock):
+                    self.fail("the guard took a live lock")
+                self.clock.advance(1)
+                replacement = other._acquire(self.clock())
+                holder._release(token)
+                with self.assertRaises(StoreConflict):
+                    holder._acquire(self.clock())
+                other._release(replacement)
+
+
 class ReadOnlyRunTest(Remote):
     def test_every_record_comes_from_one_commit_and_nothing_changes(self) -> None:
         """The report reads a run as one commit of the branch holds it (P5A)."""

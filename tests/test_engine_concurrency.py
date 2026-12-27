@@ -78,6 +78,36 @@ class ConcurrentScenario(StorageScenario):
 
 
 class ConcurrentLocalStartTest(ConcurrentScenario):
+    def test_a_slow_first_copy_keeps_the_local_start_out_until_the_marker_is_written(self) -> None:
+        self.closed_run_on_the_branch()
+        self.clock.step = 0
+        before = self.remote()
+        replace = branchstore.replace_file
+        for delay in (59, 60, 61, 120):
+            with self.subTest(seconds=delay):
+                checkout = self.clone(f"slow copy {delay}")
+                root = checkout / ".gvidanto"
+                engine = self.engine_in(checkout)
+                attempted = False
+
+                def claim(src: Path, dst: Path) -> None:
+                    nonlocal attempted
+                    if dst == root / CLAIM_NAME and not attempted:
+                        # Git took this long. The copy already checked for foreign files.
+                        self.clock.advance(delay)
+                        attempted = True
+                        self.assertFalse((root / MARKER_NAME).exists())
+                        with self.assertRaises(StoreConflict):
+                            self.start_in(checkout, store="local", simulate=True)
+                    replace(src, dst)
+
+                with mock.patch.object(branchstore, "replace_file", claim), self.assertRaises(GvidantoError) as caught:
+                    engine.resume()
+                self.assertEqual(caught.exception.code, "NO_ACTIVE_RUN")
+                self.assertTrue(attempted)
+                self.assertEqual(self.remote(), before)
+                self.assertFalse(list((root / "projects").glob("*/state.json")))
+
     def test_a_local_start_while_a_command_looks_for_the_branch(self) -> None:
         self.closed_run_on_the_branch()
         for name, command in COMMANDS.items():

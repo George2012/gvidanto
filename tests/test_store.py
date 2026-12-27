@@ -604,6 +604,17 @@ class LockTest(StoreCase):
         before = snapshot(self.base)
         self.assert_unchanged(before, StoreConflict, self.store.save, value, expected_revision=0)
 
+    def test_an_invalid_timeout_neither_shortens_a_lock_nor_keeps_it_forever(self):
+        self.root.mkdir()
+        path = self.root / store.LOCK_NAME
+        for invalid in (0, -1, True, "60", [], {}, 10**12):
+            with self.subTest(timeout=invalid):
+                path.write_text(json.dumps({"created_at": T0, "stale_seconds": invalid}), encoding="utf-8")
+                with self.assertRaises(StoreConflict):
+                    self.store._acquire("2030-01-01T00:01:00Z")
+                token = self.store._acquire("2030-01-01T00:01:01Z")
+                self.store._release(token)
+
     def test_a_lock_without_a_readable_time_is_judged_by_its_file_time(self):
         value = self.created()
         lock = self.root / "store.lock"
