@@ -23,6 +23,7 @@ from the updated target.
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import os
 import re
@@ -31,7 +32,7 @@ import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Iterator, Mapping
 
 from gvidanto import actions, agentio, briefs, ciwait, gate, ghapi, ghrest, guide, intake, journal, paths, proc, render
 from gvidanto import expert
@@ -51,6 +52,7 @@ from gvidanto.errors import (
     LeaseHeld,
     NoActiveRun,
     NotContinued,
+    RunConflict,
     ProjectError,
     SourceMissing,
     StaleRevision,
@@ -293,8 +295,9 @@ BLOCKS: Mapping[str, Block] = {
     ),
     "no_adapter": Block(
         "the project has no GitHub repository as its origin; use --simulate or the demo",
-        "The plan is stored. Start the run with --simulate to execute it without any remote write; a "
-        "simulation pushes nothing, so it stops at the merge gate.",
+        "The plan is stored. To execute it without any remote write, close this run and start a new one with "
+        "--simulate (in a separate clone when this checkout holds runs of a service branch); a simulation pushes "
+        "nothing, so it stops at the merge gate.",
         "Do you want to run a simulation instead?",
     ),
     "gate_refused": Block(
@@ -778,6 +781,13 @@ def _secret_places(value: Any, where: str) -> list[str]:
     return []
 
 
+def _say(error: BaseException, note: str | None) -> None:
+    """Add to the answer of a failed command what its cleanup had to leave in place."""
+    if note is not None and isinstance(error, GvidantoError):
+        error.message = f"{error.message}. Note: {note}"
+        error.args = (error.message,)
+
+
 def _is_text(value: Any) -> bool:
     return isinstance(value, str) and bool(value.strip())
 
@@ -797,6 +807,49 @@ def _language_payload(payload: Any) -> str | None:
             problems=["expected exactly language, a tag such as en or pt-BR, or null"],
         )
     return language
+
+
+def _mode_conflicts(state: dict[str, Any], wanted: dict[str, Any]) -> list[str]:
+    """Where the execution mode a request asks for differs from the one the run has."""
+    found = []
+    simulated = state["repo"]["backend"] == "sim"
+    if wanted["simulate"] and not simulated:
+        found.append("simulation: this request asks for a simulation, and the existing run is not one")
+    if simulated and not wanted["simulate"]:
+        found.append("simulation: the existing run is a simulation, and this request asks for a real run")
+    # A plan-only run whose execution the owner has ordered implements like any other. The order is
+    # visible in the stage: only after it are rights asked once a plan exists.
+    ordered = state["prep"] in ("EXEC", "DONE") or (state["prep"] == "ASK" and state["plan"] is not None)
+    plan_only = state["request"]["plan_only"] and not ordered
+    if wanted["plan_only"] and not plan_only:
+        found.append("plan only: this request asks for a plan only, and the existing run implements its plan")
+    if plan_only and not wanted["plan_only"]:
+        found.append("plan only: the existing run was started for a plan only, and this request asks for execution")
+    return found
+
+
+def _existing_run_options(state: dict[str, Any], *, branch: str | None = None, simulate: bool = False) -> str:
+    """What the owner can decide about a run that a new request found."""
+    text = "/gvidanto:status shows it. To continue it as it was started, the owner says /gvidanto:resume"
+    if state["repo"]["push"] and state["repo"]["backend"] != "sim":
+        text += ", which may push, open pull requests and merge with the rights given to that run"
+    if state["prep"] == "ORDER":
+        text += "; its plan is carried out only on the owner's order to execute it"
+    if branch is None:
+        return (
+            text + ". To carry out the new request instead, the owner says that this run is to be closed, then "
+            "starts again; closing deletes nothing."
+        )
+    if simulate:
+        return (
+            f"{text}. A simulation cannot run in this checkout, which uses {branch}: run it in a separate clone. "
+            "The existing run does not need to be closed for that."
+        )
+    return (
+        text + ". To carry out the new request instead, the owner says that this run is to be closed, then starts "
+        f"again: with --store-branch to keep the new task on {branch}, or in a separate clone to keep it local. "
+        "Closing deletes nothing."
+    )
 
 
 def validate_request(request: Any) -> dict[str, Any]:
@@ -1530,10 +1583,13 @@ class Engine:
         local_remote_push: bool = False,
         allow_self: bool = False,
     ) -> Result:
-        """Start a run, or show the next step of the one that is active.
+        """Start a run, or show the one that is active.
 
-        Everything that can refuse the request is checked before the first
-        file is written. ``local_remote_push`` lets a simulation push its
+        A run that exists is never continued by ``start``: it is shown, without
+        a write anywhere, or the request is refused when it asks for another
+        execution mode (D-113). Going on with it is the owner's own order,
+        ``resume``. Everything that can refuse the request is checked before
+        the first file is written. ``local_remote_push`` lets a simulation push its
         phase branches to an ``origin`` that is a directory on this machine.
         """
         wanted = validate_request(request)
@@ -1549,20 +1605,24 @@ class Engine:
         self._require_project(git, allow_self)
         self._refuse_two_copies()
 
-        active = self.store.active_project()
+        # Read without a write: a request that finds a run changes nothing of it.
+        active = self.store.read_only_index()["active"]
         if active is not None and wanted["store"] == "branch" and not isinstance(self.store, BranchStore):
             raise StateError(
                 f"the run {active!r} is kept in the local store of this checkout; it is not moved to a service "
                 "branch, and one run at a time is supported"
             )
         if active is not None:
-            state = self.store.load(active)
-            if wanted["target"] is not None and wanted["target"] != state["repo"]["target"]:
-                raise StateError(
-                    f"the run {active!r} for target branch {state['repo']['target']!r} is active in this "
-                    "project; one run at a time is supported, so no second run was started"
-                )
-            return self._reattach({"resumed_existing": True})
+            return self._existing_run(active, wanted)
+        # A new task is kept where its own request says (D-115). That a checkout holds the runs of a
+        # service branch never sends a task there, and local files are not mixed into that copy.
+        if isinstance(self.store, BranchStore) and wanted["store"] != "branch":
+            choice = "" if wanted["simulate"] else "start it with --store-branch to keep this task on that branch, or "
+            raise StateError(
+                f"this checkout holds the runs of the service branch {self.store.branch}, and a new task goes there "
+                f"only when its own request asks for it: nothing was started or written. To go on, {choice}start "
+                "it in a separate clone, which keeps it locally"
+            )
 
         plan_text: str | None = None
         source: dict[str, Any] | None = None
@@ -1580,83 +1640,90 @@ class Engine:
             fetched = workspace.target_commit(self.project, target, fetch=push, runner=self.runner)
         except GitError as error:
             raise ProjectError(self._unread(target, error)) from error
+        held_a_copy = (self.root / MARKER_NAME).exists()
         if wanted["store"] == "branch":
             self._use_branch_store(target, backend, push, host, slug, public=wanted["store_public"],
                                    deploy_unknown=wanted["store_deploy_unknown"])
-            # Before the copy of the branch is written into the run directory, as in every other way a
-            # checkout comes to a run: a start that finds a run there left its files untracked and not
-            # ignored, for any tool that offers to commit what is untracked.
+            active = self.store.read_only_index()["active"]
+            # Before anything is written into the run directory, as in every other way a checkout
+            # comes to a run: its files are never left untracked and not ignored.
             workspace.ensure_excluded(self.project, runner=self.runner)
-            active = self.store.active_project()
             if active is not None:
-                # Another checkout started a run on this service branch: it is continued, not doubled.
-                return self._reattach({"resumed_existing": True})
-        detection = intake.detect(plan_text, from_plan_flag=True) if plan_text is not None else intake.detect(
-            wanted["text"]
-        )
-        now = self.clock()
-        project_id = wanted["project"] or make_project_id(wanted["text"], now)
-        if self.store.exists(project_id) or project_id in self.store.read_index()["archived"]:
-            raise StateError(f"the project identifier {project_id!r} was used before; choose another one")
-        state = new_state(
-            project_id=project_id,
-            request_text=wanted["text"],
-            mode=detection.mode,
-            detection=detection.to_dict(),
-            target=target,
-            now=now,
-            host=host,
-            slug=slug,
-            backend=backend,
-            push=push,
-            plan_source=source,
-            plan_only=wanted["plan_only"],
-            language=wanted["language"],
-            merge_method=wanted["merge_method"],
-            loop=wanted["loop"],
-            target_checks=wanted["target_checks"],
-        )
-        for item in wanted["grants"]:
-            # A decision given with the request is stored like an answer:
-            # for this run only, with the owner's words.
-            state["grants"].append(
-                {
-                    "kind": item["kind"],
-                    "decision": item["decision"],
-                    "scope": {"project_id": project_id, "repo": slug, "branch": target},
-                    "question_id": None,
-                    "quote": redact(item["quote"].strip()),
-                    "at": now,
-                    "expires_at": survey.grant_expiry(item["kind"], item["decision"] == "granted", None, now),
-                }
-            )
-        lease_events = self._take_lease(state, now)
-        settle(state, now)
-        lease_events += self._hold_for_agent(state, now)
-
-        workspace.ensure_excluded(self.project, runner=self.runner)
-        first = next_action(state)
-        if first.name in READS_TARGET:
-            # What the first Planner reads is made before the run exists: a target that
-            # cannot be read refuses the start, and nothing of the run is left behind.
-            try:
-                lease_events += self._target_events(state, first, self._ensure_target(state, first, fetched))
-            except (GitError, ProjectError) as error:
-                workspace.remove_tree(self.store.run_dir(project_id))
-                raise ProjectError(self._unread(target, error)) from error
-        event = {
-            "event": "run_started",
-            "mode": detection.mode,
-            "backend": backend,
-            "push": push,
-            "target": target,
-            "plan_only": wanted["plan_only"],
-            "grants": [f"{item['kind']}={item['decision']}" for item in wanted["grants"]],
-        }
+                # Another checkout started a run on this service branch: it is shown, not doubled.
+                return self._existing_run(active, wanted)
         try:
-            self.store.create(state, events=[event, *lease_events])
-        except BaseException:
-            workspace.remove_tree(self.store.run_dir(project_id))
+            detection = intake.detect(plan_text, from_plan_flag=True) if plan_text is not None else intake.detect(
+                wanted["text"]
+            )
+            now = self.clock()
+            project_id = wanted["project"] or make_project_id(wanted["text"], now)
+            if self.store.exists(project_id) or project_id in self.store.read_index()["archived"]:
+                raise StateError(f"the project identifier {project_id!r} was used before; choose another one")
+            state = new_state(
+                project_id=project_id,
+                request_text=wanted["text"],
+                mode=detection.mode,
+                detection=detection.to_dict(),
+                target=target,
+                now=now,
+                host=host,
+                slug=slug,
+                backend=backend,
+                push=push,
+                plan_source=source,
+                plan_only=wanted["plan_only"],
+                language=wanted["language"],
+                merge_method=wanted["merge_method"],
+                loop=wanted["loop"],
+                target_checks=wanted["target_checks"],
+            )
+            for item in wanted["grants"]:
+                # A decision given with the request is stored like an answer:
+                # for this run only, with the owner's words.
+                state["grants"].append(
+                    {
+                        "kind": item["kind"],
+                        "decision": item["decision"],
+                        "scope": {"project_id": project_id, "repo": slug, "branch": target},
+                        "question_id": None,
+                        "quote": redact(item["quote"].strip()),
+                        "at": now,
+                        "expires_at": survey.grant_expiry(item["kind"], item["decision"] == "granted", None, now),
+                    }
+                )
+            lease_events = self._take_lease(state, now)
+            settle(state, now)
+            lease_events += self._hold_for_agent(state, now)
+
+            workspace.ensure_excluded(self.project, runner=self.runner)
+            first = next_action(state)
+            if first.name in READS_TARGET:
+                # What the first Planner reads is made before the run exists: a target that
+                # cannot be read refuses the start, and nothing of the run is left behind.
+                try:
+                    lease_events += self._target_events(state, first, self._ensure_target(state, first, fetched))
+                except (GitError, ProjectError) as error:
+                    self._drop_exchange(project_id)
+                    raise ProjectError(self._unread(target, error)) from error
+            event = {
+                "event": "run_started",
+                "mode": detection.mode,
+                "backend": backend,
+                "push": push,
+                "target": target,
+                "plan_only": wanted["plan_only"],
+                "grants": [f"{item['kind']}={item['decision']}" for item in wanted["grants"]],
+            }
+            try:
+                self.store.create(state, events=[event, *lease_events])
+            except BaseException:
+                self._drop_exchange(project_id)
+                raise
+        except BaseException as error:
+            # A start that stored nothing leaves the storage of this checkout as it found it: reading
+            # the service branch copies it here, and that copy would refuse the next local task.
+            if wanted["store"] == "branch" and not held_a_copy and isinstance(self.store, BranchStore):
+                _say(error, self.store.forget())
             raise
         if plan_text is not None:
             write_text_atomic(self.store.project_dir(project_id) / SOURCE_PLAN_NAME, plan_text)
@@ -1782,7 +1849,7 @@ class Engine:
             problems=error.problems,
         ) from None
 
-    def run_records(self, last: int = 1) -> list[dict[str, Any]]:
+    def run_records(self, last: int = 1, target: str | None = None) -> list[dict[str, Any]]:
         """The records of the newest ``last`` runs of this project, newest first; reads only.
 
         The active run comes first, then the archived ones from the most
@@ -1791,7 +1858,7 @@ class Engine:
         read is returned with the error, so that it is reported as unknown.
         No lease is taken and no file is created or changed.
         """
-        self._discover_store(read_only=True)
+        self._discover_store(read_only=True, target=target)
         found: list[dict[str, Any]] = []
         # The index and every run are read from one version of the store (one commit of a service branch).
         with self.store.read_only_pinned():
@@ -1814,13 +1881,13 @@ class Engine:
                     item["consistent"] = False
         return found
 
-    def status(self) -> Result:
+    def status(self, target: str | None = None) -> Result:
         """Where the run stands. Reads only: no file or directory is created.
 
         In a checkout without a run of its own, a run on the service branch of
         the origin is found and read from the branch (F10).
         """
-        self._discover_store(read_only=True)
+        self._discover_store(read_only=True, target=target)
         active = self.store.read_only_index()["active"]
         if active is None:
             action = actions.make_action("NONE", NO_RUN_REASON, phase_id=None, expected_revision=0)
@@ -1844,13 +1911,16 @@ class Engine:
             _summary(state, now),
         )
 
-    def pause(self) -> Result:
+    def pause(self, target: str | None = None) -> Result:
         """Store a pause request. Nothing is closed, deleted or undone.
 
         A run on the service branch of the origin is found from a checkout
         without a run of its own, as ``resume`` finds it (F10).
         """
-        self._discover_store()
+        with self._found_store(target=target):
+            return self._pause()
+
+    def _pause(self) -> Result:
         state = self.store.load(self._active())
         if not state["pause_requested"]:
             new = copy.deepcopy(state)
@@ -1915,14 +1985,17 @@ class Engine:
             return []
         return [{"event": "lease_released", "owner": owner, "generation": generation, "reason": reason}]
 
-    def resume(self, payload: Any = None) -> Result:
+    def resume(self, payload: Any = None, target: str | None = None) -> Result:
         """Continue the run. Resuming carries no answer and grants nothing.
 
         ``payload`` may name the language the user writes in now, as
         ``{"language": tag}``; nothing else can be handed in here.
         """
         language = _language_payload(payload) if payload is not None else None
-        self._discover_store()
+        with self._found_store(target=target):
+            return self._resume(language)
+
+    def _resume(self, language: str | None) -> Result:
         self._refuse_two_copies()
         active = self._active()
         state = self.store.load(active)
@@ -2011,9 +2084,14 @@ class Engine:
         if problem is not None:
             raise NotContinued(f"nothing was continued: {problem}")
         try:
-            self._discover_store(read_only=True)
+            with self._found_store(read_only=True, choose=(
+                "a wake-up cannot choose one; the owner continues it with /gvidanto:resume and names the branch"
+            )):
+                return self._continue(git)
         except StateTracked as error:
             raise NotContinued(f"nothing was continued: {error.message}") from None
+
+    def _continue(self, git: Git) -> Result:
         on_branch = isinstance(self.store, BranchStore)
         # On a service branch every decision is made on the branch as the remote holds it now.
         index = self.store.read_only_index() if on_branch else self.store.read_index()
@@ -2134,7 +2212,41 @@ class Engine:
             return f"it was started without a repository on GitHub, and the origin of this checkout is {slug}"
         return None
 
-    def _discover_store(self, *, read_only: bool = False) -> None:
+    def _drop_exchange(self, project_id: str) -> None:
+        """Remove the exchange area of a start that stored no run.
+
+        Two sessions can name a run alike: once a run of that name is stored,
+        the area is that run's and stays. Looked at under the lock, so no run
+        appears in between; a busy lock keeps the area.
+        """
+        with contextlib.suppress(StoreConflict), LocalStore.guard(self.root, self.clock):
+            if not os.path.lexists(self.store.project_dir(project_id)):
+                workspace.remove_tree(self.store.run_dir(project_id))
+
+    @contextlib.contextmanager
+    def _found_store(
+        self, *, read_only: bool = False, target: str | None = None, choose: str | None = None
+    ) -> Iterator[None]:
+        """Work on the run found by :meth:`_discover_store`; a refusal leaves the checkout as it was.
+
+        A checkout that held no copy of a service branch keeps none when the
+        command is refused before it moved the branch, so the refusal does not
+        decide where a later task may go (D-115).
+        """
+        original = self.store
+        held = (self.root / MARKER_NAME).exists()
+        self._discover_store(read_only=read_only, target=target, choose=choose)
+        try:
+            yield
+        except BaseException as error:
+            if not held and isinstance(self.store, BranchStore) and not self.store.wrote:
+                _say(error, self.store.forget())
+                self.store = original
+            raise
+
+    def _discover_store(
+        self, *, read_only: bool = False, target: str | None = None, choose: str | None = None
+    ) -> None:
         """In a checkout that keeps no run itself, find the run on the service branch of the origin.
 
         A fresh clone has no ``.gvidanto/``; a run kept on a service branch is
@@ -2152,7 +2264,18 @@ class Engine:
             error = self._tracked_refusal()
             self.store = _RefusedStore(error)
             raise error
-        if isinstance(self.store, BranchStore) or (self.root / INDEX_NAME).exists():
+        named = None if target is None else workspace.store_branch(target)
+        if isinstance(self.store, BranchStore):
+            if named is not None and named != self.store.branch:
+                raise StateError(
+                    f"this checkout holds the runs of the service branch {self.store.branch}, not of {named}; use a "
+                    "separate clone for that branch"
+                )
+            return
+        if (self.root / INDEX_NAME).exists():
+            kept = self.store.read_only_index()["target"]
+            if target is not None and kept not in (None, target):
+                raise StateError(f"the runs of this checkout are local and aim at {kept}, not at {target}")
             return
         git = Git(str(self.project), runner=self.runner)
         if git.remote_url("origin") is None:
@@ -2166,15 +2289,28 @@ class Engine:
             for ref in (line.partition("\t")[2].strip() for line in done.stdout.splitlines())
             if ref.startswith(prefix)
         )
+        if target is not None:
+            if target not in targets:
+                raise StateError(f"the origin has no service branch {named}")
+            targets = [target]
         if not targets:
             return
-        if len(targets) > 1:
+        stores = {
+            name: BranchStore(self.root, self.project, target=name, remote="origin", clock=self.clock,
+                              runner=self.runner)
+            for name in targets
+        }
+        if len(stores) > 1:
+            # A closed run leaves its branch behind: only a branch with an active run can be meant.
+            stores = {name: store for name, store in stores.items() if store.read_only_index()["active"] is not None}
+            if not stores:
+                return
+        if len(stores) > 1:
             raise StateError(
-                "the origin keeps runs on several service branches (" + ", ".join(targets) + "); start the run "
-                "again with its target branch to continue it"
+                "the origin keeps active runs on several service branches (" + ", ".join(stores) + "); "
+                + (choose or "repeat this command with --target BRANCH to say which one is meant")
             )
-        self.store = BranchStore(self.root, self.project, target=targets[0], remote="origin", clock=self.clock,
-                                 runner=self.runner)
+        self.store = next(iter(stores.values()))
         if not read_only:
             workspace.ensure_excluded(self.project, runner=self.runner)
 
@@ -2235,12 +2371,49 @@ class Engine:
             return [{"event": "work_not_restored", "phase": current, "reason": error.message}]
         return [{"event": "work_restored", "phase": current, "branch": record["branch"], "sha": sha}]
 
-    def _reattach(self, extra: dict[str, Any]) -> Result:
-        """The next step of a run that already exists, after its work came back into this checkout."""
-        active = self._active()
-        for event in self._restore_work(self.store.load(active)):
-            self.store.append_event(active, event)
-        return self._step(extra)
+    def _existing_run(self, active: str, wanted: dict[str, Any]) -> Result:
+        """What ``start`` answers when the project has a run: the run as it stands, read only.
+
+        Nothing of the request is applied to it and no step of it is taken,
+        whatever rights it holds: a module action such as a pending push would
+        otherwise be carried out on behalf of a request that never asked for
+        it. A request for another execution mode or target is refused with
+        what differs and what the owner can do.
+        """
+        state = self.store.read_only_load(active)
+        target = state["repo"]["target"]
+        if wanted["target"] is not None and wanted["target"] != target:
+            raise StateError(
+                f"the run {active!r} for target branch {target!r} is active in this project; one run at a time "
+                "is supported, so no second run was started"
+            )
+        conflicts = _mode_conflicts(state, wanted)
+        # A checkout that keeps its runs on a service branch refuses a simulation even after the run is
+        # closed, so closing it must not be offered as the way to one.
+        kept = self.store.branch if isinstance(self.store, BranchStore) else None
+        options = _existing_run_options(state, branch=kept, simulate=wanted["simulate"])
+        if conflicts:
+            raise RunConflict(
+                f"the run {active!r} exists and does not match this request. Nothing was started, continued or "
+                f"changed. {options}",
+                problems=conflicts,
+            )
+        now = self.clock()
+        pending = next_action(state)
+        action = actions.make_action(
+            "NONE",
+            "a run already exists in this project; start does not continue it",
+            phase_id=pending.phase_id,
+            expected_revision=state["revision"],
+            inputs={"resumed_existing": True, "run_action": pending.name},
+        )
+        text = (
+            f"The run {active!r} already exists, so nothing was started, continued or changed. {options}\n\n"
+            + render.status_text(state, now=now)
+        )
+        return Result(
+            action, actions.ACTOR_NONE, None, guide.for_existing_run(), text, _summary(state, now)
+        )
 
     def order_execute(self, payload: Any) -> Result:
         """The owner's explicit order to execute a plan that was only requested."""
@@ -2376,7 +2549,7 @@ class Engine:
         self.store.save(new, expected_revision=state["revision"], events=events)
         return self._step({"answered": number})
 
-    def archive(self, payload: Any = None) -> str:
+    def archive(self, payload: Any = None, target: str | None = None) -> str:
         """Close the active run, so that a new one can be started; returns its id.
 
         Nothing is deleted: the branches, the work trees and the records of
@@ -2393,9 +2566,11 @@ class Engine:
                     problems=["archive: expected exactly quote, with the owner's own words"],
                 )
             event["quote"] = redact(payload["quote"].strip())
-        active = self._active()
-        self.store.append_event(active, event)
-        self.store.archive(active)
+        # The owner's order reaches a run on a service branch from any checkout, as ``resume`` does.
+        with self._found_store(target=target):
+            active = self._active()
+            self.store.append_event(active, event)
+            self.store.archive(active)
         return active
 
     # -- the loop ---------------------------------------------------------------
@@ -2575,15 +2750,22 @@ class Engine:
         the request says ``store_deploy_unknown: true``. Signs that were read
         are never set aside by that option (D-092).
         """
-        if isinstance(self.store, BranchStore):
-            return
+        kept = self.store if isinstance(self.store, BranchStore) else None
         alternative = "; start without store=branch to keep the run in this checkout"
-        if (self.root / INDEX_NAME).exists():
+        if kept is not None:
+            alternative = "; a separate clone keeps its runs locally"
+        elif (self.root / INDEX_NAME).exists():
             raise StateError("this checkout already keeps runs in the local store" + alternative)
         if not push or backend not in ("rest", "sim"):
-            raise ProjectError("a service branch needs a repository on GitHub that the run pushes to; a run with "
-                               "--simulate pushes nothing" + alternative)
+            where = f"this checkout keeps its runs on {kept.branch}, and " if kept is not None else ""
+            raise ProjectError(where + "a service branch needs a repository on GitHub that the run pushes to; a run "
+                               "with --simulate pushes nothing, so nothing was started" + alternative)
         branch = workspace.store_branch(target)
+        if kept is not None and kept.branch != branch:
+            raise StateError(
+                f"this checkout holds the runs of the service branch {kept.branch}, not of {branch}: nothing was "
+                "started or written" + alternative
+            )
         state = {"repo": {"backend": backend, "host": host, "slug": slug}}
         hub = self._hub(state)
         try:
@@ -2631,9 +2813,10 @@ class Engine:
                 "the repository does not allow a service branch safely: " + "; ".join(problems) + alternative,
                 detail={"problems": problems},
             )
-        self.store = BranchStore(self.root, self.project, target=target, remote="origin", clock=self.clock,
-                                 runner=self.runner,
-                                 repo=(str(host), str(slug)) if backend == "rest" else None)
+        if kept is None:
+            self.store = BranchStore(self.root, self.project, target=target, remote="origin", clock=self.clock,
+                                     runner=self.runner,
+                                     repo=(str(host), str(slug)) if backend == "rest" else None)
 
     def _backend(self, git: Git, simulate: bool, local_remote_push: bool) -> tuple[str | None, str | None, str, bool]:
         """Host, repository, backend and whether phase branches are pushed."""

@@ -31,7 +31,7 @@ listed separately in the [verification report](VERIFICATION.md).
 | ID | State | Evidence |
 | --- | --- | --- |
 | P0-AC1 | Done | `README.md`, `CLAUDE.md`, `docs/SPEC.md`, `docs/PLAN.md`, `docs/STATUS.md`, `docs/DECISIONS.md`; `tests/test_package.py` checks presence and cross-references |
-| P0-AC2 | Done | `claude plugin validate .` passes with the expected warning that the root `CLAUDE.md` is a note for working on this repository and is not shipped as plugin context; since P4 it also validates the marketplace file; since D-088 the icon is set and the validator no longer warns about it |
+| P0-AC2 | Done | `claude plugin validate .` passes with the expected warning that the root `CLAUDE.md` is a note for working on this repository and is not shipped as plugin context; since P4 it also validates the marketplace file; since D-088 the icon is set and the validator no longer warns about it; since D-114 the instructions are in `.claude/CLAUDE.md` and the root warning is gone too |
 | P0-AC3 | Done | A separate Claude Code session started with `--plugin-dir` ran `/gvidanto:doctor` against a fresh clone; see `docs/CAPABILITIES.md` |
 | P0-AC4 | Done | `tests/test_doctor.py` (`NoMutationTest` compares every Git call with an explicit list of expected commands), `tests/test_gitio.py` (argument forms that write or execute are refused, also against a real repository), `tests/test_ghapi.py` (`ReaderTest`) |
 | P0-AC5 | Done | `gvidanto/actions.py`, `tests/test_actions.py`; a test compares the code with the table in `docs/SPEC.md` |
@@ -112,7 +112,7 @@ listed separately in the [verification report](VERIFICATION.md).
 | P5-AC3 | Done (Windows, live), with one exception | `docs/VERIFICATION.md`, section 4: installed from the GitHub repository (commit `ae42d38`, version 0.1.0) in a fresh configuration directory, every installed file byte-identical with the 106 files of the default branch, `/gvidanto:doctor` in a new session in a synthetic project, the four roles and the skills offered, removal complete; `settings.json` and the plugin files of the user's configuration unchanged. The exception: `.claude.json` of the user's configuration changed and cannot be attributed (other sessions write it), so it is not claimed as unchanged |
 | P5-AC4 | Done (Windows, live) | `docs/VERIFICATION.md`, section 4: the fallback installed and removed from PowerShell; `/gvidanto-status` and `/gvidanto-continue` run in live sessions from the copy (the second refuses); a repeated installation writes nothing; a changed file stops the removal and is kept; the user's own files stay; with the plugin enabled the fallback is refused |
 | P5-AC5 | Done | `docs/VERIFICATION.md`, section 4: the full suite on the default branch before the phase (`ae42d38`) on Python 3.12, 3.13, 3.14 and 3.15rc2, and on Linux at `b4f48c3` on 3.11, 3.12 and 3.13; the results on the head of the phase (the suite on every installed Python, the 3.11 grammar check, `claude plugin validate .`, `doctor --allow-self`, `demo`) are recorded in the Local Test Evidence of the pull request of P5 for the commit that is merged, before it is merged; recording them here would change that commit |
-| P5-AC6 | Done | D-090 in `docs/DECISIONS.md` (D-013 and D-080 kept as they were; D-081 and MIT unchanged); `README.md`, `docs/GUIDE.md` and `CLAUDE.md` name the authorised listing and the route from GitHub; `tests/test_docs.py` (`test_distribution_is_described_truthfully`) replaces the assertion that required "no submission to a plugin catalogue" |
+| P5-AC6 | Done | D-090 (its authorisation since withdrawn by D-112) in `docs/DECISIONS.md` (D-013 and D-080 kept as they were; D-081 and MIT unchanged); `README.md`, `docs/GUIDE.md` and `CLAUDE.md` named the then authorised listing and the route from GitHub; `tests/test_docs.py` (`test_distribution_is_described_truthfully`) replaces the assertion that required "no submission to a plugin catalogue" |
 
 ## P5A criteria
 
@@ -369,8 +369,9 @@ live with 0.1.3, where the copy was left untracked).
 - The scripted roles know one fictional project. They show the module, not
   an agent.
 - The icon is `.claude-plugin/icon.png` (D-088). The licence is MIT (D-080).
-  No tag and no GitHub release is made. A listing in the official Claude
-  plugin directory is authorised by the owner (D-090) and comes in P9.
+  No tag and no GitHub release is made. P9 prepares a submission to the
+  official Claude plugin directory; submitting and publishing need the
+  owner's fresh explicit approval (D-112; D-090 no longer authorises them).
 - The installation from the GitHub repository was checked in P5 on
   Windows, in a fresh configuration directory with a new session. The cloud
   route ran in P7: the plugin was installed through claude.ai in the owner's
@@ -473,3 +474,13 @@ Linux on the commit of 0.1.4, where `/gvidanto:version` was tried in a live
 session (`docs/VERIFICATION.md`, sections 9 and 10; section 9 lists what
 that run did not show). Next is P9
 (`docs/PLAN.md`), on the owner's word.
+
+A review of the public documents found that a second `start` could carry a
+real run on when the request asked for a simulation or a plan only; D-113
+closes it, `tests/test_engine_modes.py` covers it. The authorisation to
+publish of D-090 is withdrawn (D-112).
+
+Version 0.1.5 carries both fixes, and D-115: a new task is kept where its own
+request says, so a checkout that held a run of a service branch sends no later
+task there unasked (`tests/test_engine_storage.py`). The state schema is
+unchanged, and runs saved by 0.1.4 are resumed as they are.

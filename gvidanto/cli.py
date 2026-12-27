@@ -101,8 +101,8 @@ def build_parser() -> argparse.ArgumentParser:
     cmd = _run_parser(
         commands,
         "start",
-        "start a run, or show the next step of the active one",
-        "Start a run in the project. With a run already active nothing is replaced: its next step is shown.",
+        "start a run, or show the active one",
+        "Start a run in the project. A run already active is shown or refused, never continued.",
     )
     source = cmd.add_mutually_exclusive_group(required=True)
     source.add_argument("--request-json", metavar="FILE", help="the request as a JSON file inside the project")
@@ -120,7 +120,8 @@ def build_parser() -> argparse.ArgumentParser:
     cmd.add_argument(
         "--store",
         choices=("local", "branch"),
-        help="keep the run in this checkout (local, the default) or on a service branch of the repository",
+        help="where this task is kept: in this checkout (local, the default) or on a service branch; a checkout "
+        "that holds the runs of a service branch takes a new task only with branch",
     )
     cmd.add_argument(
         "--store-public",
@@ -169,13 +170,15 @@ def build_parser() -> argparse.ArgumentParser:
     result.add_argument("--result-file", metavar="FILE", help="the result as a file inside the project")
     result.add_argument("--empty", action="store_true", help="the action has no result (SHOW_PLAN)")
 
-    _run_parser(
+    cmd = _run_parser(
         commands,
         "status",
         "show where the run stands",
         "Reads only: no file and no directory is created or changed.",
     )
-    _run_parser(commands, "pause", "pause the run", "Nothing is closed, deleted or undone.")
+    _add_run_branch(cmd)
+    cmd = _run_parser(commands, "pause", "pause the run", "Nothing is closed, deleted or undone.")
+    _add_run_branch(cmd)
     cmd = _run_parser(
         commands,
         "limit",
@@ -194,6 +197,7 @@ def build_parser() -> argparse.ArgumentParser:
         "continue the run from its stored state",
         "Continuing is not an answer: open questions are shown again, and no right is granted.",
     )
+    _add_run_branch(cmd)
     cmd.add_argument(
         "--result-file",
         metavar="FILE",
@@ -244,6 +248,7 @@ def build_parser() -> argparse.ArgumentParser:
         "close the run, so that another one can be started",
         "Nothing is deleted: the branches, the work trees and the records of the run stay where they are.",
     )
+    _add_run_branch(cmd)
     cmd.add_argument(
         "--result-file", metavar="FILE", required=True, help='a JSON file inside the project: {"quote": "..."}'
     )
@@ -260,6 +265,7 @@ def build_parser() -> argparse.ArgumentParser:
     cmd.add_argument("--repo", metavar="PATH", required=True, help="project directory")
     cmd.add_argument("--last", metavar="N", type=_runs, default=1,
                      help="compare the newest N runs of this project, up to 10 (default: 1)")
+    _add_run_branch(cmd)
     cmd.add_argument("--share", action="store_true",
                      help="print only the summary that can be shared: counts, fixed codes, version, duration "
                      "buckets; the summary is printed, never sent")
@@ -347,6 +353,14 @@ def _runs(value: str) -> int:
     if not 1 <= number <= MAX_RUNS:
         raise argparse.ArgumentTypeError(f"expected a number from 1 to {MAX_RUNS}")
     return number
+
+
+def _add_run_branch(cmd: argparse.ArgumentParser) -> None:
+    cmd.add_argument(
+        "--target",
+        metavar="BRANCH",
+        help="in a checkout without a run of its own, where several service branches hold one: whose run is meant",
+    )
 
 
 def _run_parser(commands: Any, name: str, summary: str, description: str) -> argparse.ArgumentParser:
@@ -507,11 +521,11 @@ def _run_submit(args: argparse.Namespace, project: Path) -> Any:
 
 
 def _run_status(args: argparse.Namespace, project: Path) -> Any:
-    return _engine(project, args).status()
+    return _engine(project, args).status(args.target)
 
 
 def _run_pause(args: argparse.Namespace, project: Path) -> Any:
-    return _engine(project, args).pause()
+    return _engine(project, args).pause(args.target)
 
 
 def _run_limit(args: argparse.Namespace, project: Path) -> Any:
@@ -520,7 +534,7 @@ def _run_limit(args: argparse.Namespace, project: Path) -> Any:
 
 def _run_resume(args: argparse.Namespace, project: Path) -> Any:
     payload = _read_input(project, args.result_file, "language file") if args.result_file else None
-    return _engine(project, args).resume(payload)
+    return _engine(project, args).resume(payload, args.target)
 
 
 def _run_answer(args: argparse.Namespace, project: Path) -> Any:
@@ -540,7 +554,7 @@ def _run_order(args: argparse.Namespace, project: Path) -> Any:
 
 def _run_archive(args: argparse.Namespace, project: Path) -> Any:
     engine = _engine(project, args)
-    engine.archive(_read_input(project, args.result_file, "order file"))
+    engine.archive(_read_input(project, args.result_file, "order file"), args.target)
     return engine.status()
 
 
@@ -585,7 +599,7 @@ def _cmd_report(args: argparse.Namespace) -> int:
     if args.at is not None and not is_time(args.at):
         raise UsageError("--at: expected a UTC time such as 2030-01-31T18:00:00Z")
     try:
-        records = _engine(_project(args), args).run_records(args.last)
+        records = _engine(_project(args), args).run_records(args.last, args.target)
     except GvidantoError as exc:
         if args.json:
             _write(_dump(_error(exc)))

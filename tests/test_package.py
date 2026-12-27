@@ -411,14 +411,14 @@ class NamingTest(unittest.TestCase):
 
 class DocumentsTest(unittest.TestCase):
     def test_phase_zero_documents_exist(self) -> None:
-        for name in ("README.md", "CLAUDE.md", "docs/SPEC.md", "docs/PLAN.md", "docs/STATUS.md",
+        for name in ("README.md", ".claude/CLAUDE.md", "docs/SPEC.md", "docs/PLAN.md", "docs/STATUS.md",
                      "docs/DECISIONS.md", "docs/CAPABILITIES.md"):
             with self.subTest(document=name):
                 self.assertGreater((ROOT / name).stat().st_size, 200)
 
     def test_check_command_is_documented(self) -> None:
         command = "python -m unittest discover -s tests"
-        for name in ("CLAUDE.md", "README.md"):
+        for name in (".claude/CLAUDE.md", "README.md"):
             with self.subTest(document=name):
                 self.assertIn(command, (ROOT / name).read_text(encoding="utf-8"))
 

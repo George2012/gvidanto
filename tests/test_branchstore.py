@@ -13,7 +13,7 @@ import _support  # noqa: F401
 from _support import FakeClock, real_git
 
 from gvidanto import branchstore, lease, state as state_module
-from gvidanto.branchstore import BranchStore
+from gvidanto.branchstore import CLAIM_NAME, BranchStore
 from gvidanto.errors import (
     GitError,
     LeaseHeld,
@@ -93,6 +93,29 @@ class Remote(unittest.TestCase):
 
     def commits(self) -> list[str]:
         return real_git(self.remote, "rev-list", "--first-parent", REF).split()
+
+
+class SharedLockTest(Remote):
+    def test_the_holder_sets_the_timeout_for_both_kinds_of_writer_and_the_guard(self) -> None:
+        branch = self.store(self.one)
+        local = LocalStore(branch.root, self.clock)
+        branch.root.mkdir()
+        self.clock.step = 0
+        for holder, other in ((branch, local), (local, branch)):
+            with self.subTest(holder=type(holder).__name__):
+                token = holder._acquire(self.clock())
+                self.clock.advance(holder.lock_stale_seconds)
+                for contender in (local, branch):
+                    with self.assertRaises(StoreConflict):
+                        contender._acquire(self.clock())
+                with self.assertRaises(StoreConflict), LocalStore.guard(branch.root, self.clock):
+                    self.fail("the guard took a live lock")
+                self.clock.advance(1)
+                replacement = other._acquire(self.clock())
+                holder._release(token)
+                with self.assertRaises(StoreConflict):
+                    holder._acquire(self.clock())
+                other._release(replacement)
 
 
 class ReadOnlyRunTest(Remote):
@@ -470,7 +493,11 @@ class RefusalsTest(Remote):
         store.create(new_state())
         base = self.head()
         self.store(self.two).load(PROJECT)
-        before = snapshot(self.two / ".gvidanto")
+        # The claim on a new copy goes when a second store object uses it (D-116); everything else stays.
+        def copied() -> dict[str, bytes | None]:
+            return {name: data for name, data in snapshot(self.two / ".gvidanto").items() if name != CLAIM_NAME}
+
+        before = copied()
         # Somebody else commits a changed state together with a file the store never writes.
         three = self.clone("three")
         real_git(three, "fetch", "--quiet", "origin", REF)
@@ -486,11 +513,11 @@ class RefusalsTest(Remote):
         real_git(three, "push", "--quiet", "origin", f"HEAD:{REF}")
         with self.assertRaises(ValidationError):
             self.store(self.two).load(PROJECT)
-        self.assertEqual(snapshot(self.two / ".gvidanto"), before)
+        self.assertEqual(copied(), before)
         # Moved back, the branch is again what the directory holds.
         real_git(self.remote, "update-ref", REF, base)
         self.assertEqual(self.store(self.two).load(PROJECT)["revision"], 0)
-        self.assertEqual(snapshot(self.two / ".gvidanto"), before)
+        self.assertEqual(copied(), before)
 
     def test_a_file_beside_the_store_stays_on_the_branch_and_is_not_copied(self) -> None:
         store = self.store(self.one)

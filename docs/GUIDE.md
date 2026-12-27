@@ -32,10 +32,10 @@ Contents:
 Gvidanto is a Claude Code plugin named `gvidanto`. Its repository is also a
 plugin marketplace named `gvidanto`, so the plugin's full name is
 `gvidanto@gvidanto`. It has no tag and no GitHub release; it is installed
-straight from the repository (D-081). The owner has authorised a listing in
-the official Claude plugin directory (D-090); the directory, not this guide,
-shows whether it is listed, and installation from the repository works either
-way.
+straight from the repository (D-081). A submission to the official Claude
+plugin directory needs the owner's fresh explicit approval (D-112, which
+withdraws the authorisation of D-090); the directory, not this guide, shows
+whether it is listed, and installation from the repository works either way.
 
 Whatever the route, install **one copy** per project: the plugin, or the
 fallback, never both (R-COMPAT-2).
@@ -526,9 +526,15 @@ pushes nothing, so such a run stops at the merge gate of its first phase.
   (D-075). A run in the local store lives in its checkout and cannot move.
   `/gvidanto:status` and `/gvidanto:pause` find such a run in a fresh clone
   too; `status` only reads the branch and writes nothing into the clone.
-  The other commands of a run (`step`, `submit`, `answer`, `limit`, `order`,
-  `archive`) do not look for it: in a new checkout run `/gvidanto:resume`
-  (by hand, `resume`) first; until then they answer that there is no run.
+  `/gvidanto:report` and closing the run (`archive`) find it as well. Where
+  several service branches hold an active run, add `--target BRANCH` to say
+  which one; a wake-up cannot choose, so resume such a run by hand. A
+  command that is refused leaves no copy of the branch in the new checkout.
+  It removes only what it made itself: when another session of the same
+  checkout has used the copy meanwhile, the copy stays and the answer says so.
+  The other commands of a run (`step`, `submit`, `answer`, `limit`, `order`)
+  do not look for it: in a new checkout run `/gvidanto:resume` (by hand,
+  `resume`) first; until then they answer that there is no run.
   `python scripts/gvidanto.py demo --handover` shows a handover offline: the
   first checkout is deleted, and a fresh clone with a new session finishes the
   run without repeating a push, a pull request or a merge.
@@ -576,10 +582,19 @@ run lives in `.gvidanto/` of this checkout and is continued there:
 
 ## Isolation between tasks
 
-- One active run per project. A second `start` shows the active run instead
-  of starting another one (D-032). To start something new, close the active run
-  with `/gvidanto:start` and say in your own words that it is to be closed;
-  the Manager then runs `archive`. Closing deletes nothing.
+- One active run per project. A second `start` never continues the active run
+  (D-113): when the request matches it (real or simulated, plan only or
+  implementation) it shows the run and changes nothing, and when it does not
+  match it is refused with `RUN_CONFLICT`. So a `--simulate` or `--plan-only`
+  request never pushes, opens a pull request or merges on behalf of a real run.
+  To continue the run, use `/gvidanto:resume`: a real run then acts with the
+  rights it was given. To start something new, close the active run with
+  `/gvidanto:start` and say in your own words that it is to be closed; the
+  Manager then runs `archive`. Closing deletes nothing.
+- Each task says itself where it is kept (D-115). A checkout that holds the
+  runs of a service branch takes a new task only with `--store-branch`, and
+  refuses a local one, a simulation included, before writing anything: start
+  that one in a separate clone.
 - Decisions, rights and appointed reviewers of a finished or archived task are
   history: a new task inherits none of them (R-SCOPE-1).
 - Every phase works in a work tree of its own, on a branch of its own; your

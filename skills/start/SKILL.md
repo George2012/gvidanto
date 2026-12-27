@@ -1,6 +1,6 @@
 ---
 name: start
-description: Start a Gvidanto project in this repository, or show the next step of the one that is already running. Use when the user runs /gvidanto:start, or asks Gvidanto to build, add or change something through phases, pull requests and independent review, or hands over a plan to carry out.
+description: Start a Gvidanto project in this repository, or show the one that already exists without continuing it. Use when the user runs /gvidanto:start, or asks Gvidanto to build, add or change something through phases, pull requests and independent review, or hands over a plan to carry out.
 disable-model-invocation: true
 argument-hint: "<what to build> | --plan FILE [--target BRANCH] [--plan-only] [--simulate] [--store-branch] [--store-public] [--store-deploy-unknown] [--merge-method merge|squash|rebase] [--target-checks required] [--same-error N] [--fix-rounds N] [--after-analysis N]"
 allowed-tools:
@@ -57,7 +57,9 @@ these fields:
   simulation pushes nothing and keeps its pull requests in this checkout, so
   it stops at the merge gate: nothing is merged.
 - `store`: `"branch"` only when the user asked to keep the run on a service
-  branch of the repository (`--store-branch`), else `"local"`.
+  branch of the repository (`--store-branch`), else `"local"`. Decide it from
+  this request only: never carry it over from an earlier task, and never add
+  it because a start was refused.
 - `store_public`: `true` only when the user gave `--store-public`: a service
   branch in a public repository publishes the memory of the run.
 - `store_deploy_unknown`: `true` only when the user gave
@@ -124,9 +126,19 @@ Rules that hold for every action:
 
 ## 3. When the project already has a run
 
-If the answer to `start` has `action.inputs.resumed_existing` set to `true`,
-nothing new was started: the project has a run, and the answer shows what that
-run waits for. Tell the user so. A project has one run at a time.
+A project has one run at a time, and `start` never continues it (D-113).
+
+- The answer has `action.inputs.resumed_existing` set to `true`: nothing was
+  started or continued. Show what the run waits for.
+- `error.code` is `RUN_CONFLICT`: the run does not match the request (real or
+  simulated, plan only or implementation). Show `error.message` and
+  `error.problems`.
+
+In both cases stop there. Do not run `step`, `submit`, `resume`, `continue`,
+`answer`, `order` or `archive`, do not start an agent, and do not edit the request to make it fit.
+The run is continued only when the user then asks for that, with
+`/gvidanto:resume`: tell them that a real run may then push, open a pull
+request or merge with the rights it was given.
 
 Close the existing run only when the user then says, in their own words, that
 it is to be closed. Write `.gvidanto/run/inbox/close.json` with exactly

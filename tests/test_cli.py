@@ -413,6 +413,11 @@ class RunCommandTest(unittest.TestCase):
         origin = self.tmp / "box" / "origin.git"
         self.assertEqual(real_git(self.tmp, f"--git-dir={origin}", "branch", "--list", "gvidanto/*").strip(), "")
 
+    def test_a_conflicting_start_names_the_differences(self) -> None:
+        self.start()
+        error = self.refused("RUN_CONFLICT", "start", "--text", REQUEST, "--plan-only")
+        self.assertEqual([item.partition(":")[0] for item in error["problems"]], ["simulation", "plan only"])
+
     def test_the_session_that_started_a_run_holds_it(self) -> None:
         first = self.start("--session", "session-one")
         self.assertIn("--session session-one", " ".join(first["guide"]))

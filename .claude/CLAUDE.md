@@ -16,6 +16,7 @@ A Claude Code plugin. The repository root is the plugin root.
 | `templates/scheduled-task.md` | The wake-up template; the owner creates the scheduled task, Gvidanto never does. |
 | `tests/` | `unittest` suite. `_support.py` holds the fakes. |
 | `README.md`, `docs/GUIDE.md` | The public documents, in English (D-084). `tests/test_docs.py` checks every command, option, skill and agent they name. |
+| `CONTRIBUTING.md` | The short version of this file for contributors: checks, commit identity, privacy. |
 | `docs/SPEC.md` | Requirements with IDs (`R-…`). Read before changing behaviour. |
 | `docs/PLAN.md` | The phases and their acceptance criteria (`P<n>-AC<m>`). |
 | `docs/STATUS.md` | What is implemented and verified. |
@@ -47,7 +48,8 @@ A Claude Code plugin. The repository root is the plugin root.
 ## Checks
 
 Run all of them from the repository root before opening or updating a pull
-request, and quote the real output in the pull request.
+request, and report the real results in the pull request, sanitized as
+"Commit identity and privacy" describes.
 
 ```
 python -m unittest discover -s tests
@@ -66,8 +68,8 @@ python scripts/gvidanto.py package --out <dir>
 ```
 
 `claude plugin validate .` checks the manifest and the marketplace file and
-passes with one expected warning: this file sits at the plugin root and is not
-loaded as plugin context, which is intended. Run `claude
+passes without a warning, also with `--profile directory --strict`: these
+instructions live in `.claude/` and not at the plugin root (D-114). Run `claude
 plugin ...` commands only with `CLAUDE_CONFIG_DIR` pointing at a temporary
 directory, so that your own configuration is never changed.
 
@@ -115,14 +117,98 @@ such a file for review, and a test keeps the limit.
 - Code, identifiers, commit messages and pull requests are in English.
 - One phase, one branch, one pull request. Fixes go into the same pull request.
   Every review round uses a new context. A new head needs a new review.
-- No workflow files, tags or GitHub releases are added. Submission to the
-  official Claude plugin directory and publication of a version happen only
-  by an owner decision (D-090), never automatically; no document claims a
-  listing. The licence is MIT (`LICENSE`, D-080).
-- Nothing private goes into the repository: no tokens, local paths, personal
-  addresses or material from other projects. Examples are synthetic.
+- No workflow files are added. **Nothing is published without the owner's
+  fresh, explicit approval for that action** (D-112, which withdraws the
+  authorisation of D-090): no submission to the official Claude plugin
+  directory, no upload of submission material, no publication, no GitHub
+  release, no release tag and no external announcement. Development, testing,
+  documentation, preparation, local packaging and readiness checks need no
+  further approval. No document claims a listing. The licence is MIT
+  (`LICENSE`, D-080).
+- Nothing private goes into the repository, see "Commit identity and privacy"
+  below. Examples are synthetic.
 - The action list in `gvidanto/actions.py` and the table in `docs/SPEC.md`
   section 5 change together; a test compares them.
+
+## Commit identity and privacy
+
+The repository is public, and so are its branches, its pull requests and the
+metadata of every commit. Public history must not carry a personal address
+(D-012). A commit that was pushed stays reachable on GitHub after its branch
+is rewritten or deleted, so the check comes before the push, every time.
+
+1. Before the first commit in a clone, set the identity for this clone only.
+   Never change the global configuration.
+
+   ```
+   git config --local user.name "<GitHub login>"
+   git config --local user.email "<ID>+<login>@users.noreply.github.com"
+   ```
+
+   The maintainer's commits use
+   `George2012 <1042464+George2012@users.noreply.github.com>`. Every other
+   contributor uses the noreply address of their own GitHub account (GitHub:
+   Settings, Emails).
+2. Check what Git will really use. The variables `GIT_AUTHOR_NAME`,
+   `GIT_AUTHOR_EMAIL`, `GIT_COMMITTER_NAME` and `GIT_COMMITTER_EMAIL`, an
+   option `git -c` and `--author` all override the configuration. Both lines
+   must show the noreply address:
+
+   ```
+   git var GIT_AUTHOR_IDENT
+   git var GIT_COMMITTER_IDENT
+   ```
+
+3. Before every push, list every commit the push would add, not only `HEAD`:
+
+   ```
+   git fetch origin
+   git log HEAD --not --remotes=origin --format="%h %an <%ae> | %cn <%ce>"
+   git log HEAD --not --remotes=origin --format="%ae%n%ce" | sort -u
+   git log HEAD --not --remotes=origin --format=%B | grep "@"
+   ```
+
+   The first `git log` shows the author and the committer of each commit of
+   the checked-out branch that the remote does not hold, the second each
+   address once, the third the addresses in messages and trailers such as
+   `Co-Authored-By`. To push another branch, name it in place of `HEAD`. The
+   last two commands need a POSIX shell, on Windows Git Bash. Every address
+   must end in `@users.noreply.github.com`.
+   The only others allowed are `noreply@github.com` as the committer of a
+   commit GitHub made and `noreply@anthropic.com` in a trailer. When any other
+   address shows, do not push: make the commits again first. For your own
+   commits that is
+   `git rebase <base> --exec "git commit --amend --no-edit --reset-author"`.
+   It resets the author and the committer only: an address in a message or a
+   trailer needs the message written again (`git commit --amend`, or
+   `git rebase -i <base>` with `reword`). Run the three commands again
+   afterwards, and once more after any later amend.
+4. Do not create commits through an interface that sets the identity itself (a
+   web editor, a merge button, an API call, an integration with its own
+   configuration) unless you checked that it uses the noreply address. On
+   GitHub, "Keep my email addresses private" and "Block command line pushes
+   that expose my email" (Settings, Emails) are the account settings for this.
+
+The same holds for everything else that is published: files, commit messages,
+pull requests, issues and comments.
+
+- No tokens, keys, passwords or other credentials, and no output that
+  contains them.
+- Evidence is sanitized before it is published. `doctor`, a test failure, a
+  traceback and Git print local paths, user and machine names, repository
+  names, account names and addresses: replace each with a placeholder such as
+  `<path>`, `<user>` or `<owner/repository>`. Keep what proves the result: the
+  command, the versions, the counts, the statuses, the error codes and the
+  SHAs of this repository. Never change a result while sanitizing it, and say
+  that the output was sanitized. The output of the identity commands above is
+  read, not published.
+- No personal addresses, real names that were not published on purpose,
+  telephone numbers, local paths or machine names, and no account identifiers
+  other than a GitHub login and its noreply address.
+- No material from other projects and no private notes: what is not about how
+  the plugin works stays outside the repository.
+- Examples are synthetic: fictional projects and repositories, and addresses
+  under `example.com` or `.invalid`.
 
 ## Continuing in a new session
 

@@ -272,11 +272,13 @@ class BranchStoreTest(Scenario):
         self.assertEqual(real_git(clone, "status", "--porcelain"), "")
         self.assertEqual(real_git(clone, "check-ignore", ".gvidanto/gvidanto.json").strip(), ".gvidanto/gvidanto.json")
 
-    def test_a_start_that_finds_a_run_on_the_branch_keeps_its_copy_out_of_git(self) -> None:
+    def test_a_start_that_finds_a_run_on_the_branch_leaves_the_clone_alone(self) -> None:
         """Seen live with 0.1.3: `start` in a fresh clone showed the run of the branch and left its files untracked.
 
         A tool that offers to commit untracked files (a hook of a cloud
         environment did) would put the records of the run on a product branch.
+        Since D-113 such a start reads only; the resume that follows takes the
+        run over and keeps its copy out of Git.
         """
         result = self.start(store="branch")
         clone = self.clone()
@@ -286,6 +288,9 @@ class BranchStoreTest(Scenario):
         )
         self.assertTrue(again.action["inputs"]["resumed_existing"])
         self.assertEqual(again.state["project_id"], result.state["project_id"])
+        self.assertFalse((clone / ".gvidanto" / "gvidanto.json").exists())
+        self.assertEqual(real_git(clone, "status", "--porcelain"), "")
+        self.clone_engine(clone, session="another-session").resume()
         self.assertTrue((clone / ".gvidanto" / "gvidanto.json").is_file())
         self.assertEqual(real_git(clone, "status", "--porcelain"), "")
         self.assertEqual(real_git(clone, "check-ignore", ".gvidanto/gvidanto.json").strip(), ".gvidanto/gvidanto.json")
