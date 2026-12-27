@@ -6,17 +6,19 @@ A Claude Code plugin. The repository root is the plugin root.
 
 | Path | What it is |
 | --- | --- |
-| `.claude-plugin/plugin.json` | Plugin manifest. Its version equals `gvidanto.__version__`. |
+| `.claude-plugin/plugin.json` | Plugin manifest. Its version equals `gvidanto.__version__`; it names the author, the icon and the links of the listing (D-105). |
 | `.claude-plugin/marketplace.json` | The repository as a marketplace named `gvidanto` with the one plugin (D-081). |
-| `.claude-plugin/icon.png` | Plugin icon, found by the validator without a manifest entry (D-088). |
+| `.claude-plugin/icon.png` | Plugin icon (D-088), named by the manifest (D-105). |
 | `skills/<name>/SKILL.md` | User commands, invoked as `/gvidanto:<name>`. |
 | `agents/<name>.md` | Role definitions, launched as `gvidanto:<name>`: `planner`, `implementer`, `reviewer`, and `expert` for disputes and analyses. |
 | `gvidanto/` | Control module: Python 3.11+, standard library only. |
 | `scripts/gvidanto.py` | Launcher. Skills call it through `${CLAUDE_PLUGIN_ROOT}`. |
 | `templates/scheduled-task.md` | The wake-up template; the owner creates the scheduled task, Gvidanto never does. |
 | `tests/` | `unittest` suite. `_support.py` holds the fakes. |
-| `README.md`, `docs/GUIDE.md` | The public documents, in English (D-084). `tests/test_docs.py` checks every command, option, skill and agent they name. |
-| `CONTRIBUTING.md` | The short version of this file for contributors: checks, commit identity, privacy. |
+| `README.md`, `docs/GUIDE.md` | The public documents, in English (D-084). The README is also the text prepared for the listing (D-105, D-111). `tests/test_docs.py` checks every command, option, skill and agent they name. |
+| `docs/PRIVACY.md`, `SECURITY.md` | What the plugin runs, sends and stores, and how to report a vulnerability (D-105). They change with the behaviour they describe. |
+| `CONTRIBUTING.md` | The short version of this file for contributors: how to report a problem, checks, commit identity, privacy. |
+| `.claude/CLAUDE.md` | This file: the instructions for working on the repository. It is not at the root, where the directory's validation fails on it, and it is not packaged (D-106, D-114). |
 | `docs/SPEC.md` | Requirements with IDs (`R-…`). Read before changing behaviour. |
 | `docs/PLAN.md` | The phases and their acceptance criteria (`P<n>-AC<m>`). |
 | `docs/STATUS.md` | What is implemented and verified. |
@@ -28,7 +30,7 @@ A Claude Code plugin. The repository root is the plugin root.
 
 | Module | Role |
 | --- | --- |
-| `cli.py` | Commands: `doctor`, `actions`, `start`, `step`, `submit`, `status`, `pause`, `limit`, `resume`, `continue`, `answer`, `order`, `archive`, `report`, `demo`, `observe`, `package`, `acceptance`, `install-fallback`, `uninstall-fallback`. `start` takes `--merge-method`, `--store-public` and `--store-deploy-unknown` among its options; `limit` takes `--until`; `demo --handover` runs the handover scenario. |
+| `cli.py` | Commands: `doctor`, `actions`, `start`, `step`, `submit`, `status`, `pause`, `limit`, `resume`, `continue`, `answer`, `order`, `archive`, `report`, `demo`, `observe`, `package`, `acceptance`, `version`, `install-fallback`, `uninstall-fallback`. `start` takes `--merge-method`, `--store-public` and `--store-deploy-unknown` among its options; `limit` takes `--until`; `demo --handover` runs the handover scenario. |
 | `engine.py` | The pure rule `next_action`, the handlers of submissions, the module's own actions (push, pull request, merge gate, merge, check after the merge), the lease, pause, the usage limit, the identifiers of issued actions and recovery. |
 | `loop.py`, `expert.py` | Loop protection: failures with their fingerprints, diagnostic methods, the counters and what follows them; validation of the expert's dispute and analysis reports. |
 | `actions.py` | The closed list of actions and who performs each. |
@@ -68,21 +70,27 @@ python scripts/gvidanto.py package --out <dir>
 ```
 
 `claude plugin validate .` checks the manifest and the marketplace file and
-passes without a warning, also with `--profile directory --strict`: these
-instructions live in `.claude/` and not at the plugin root (D-114). Run `claude
+passes without a warning, also with `--profile directory --strict`, which
+adds the checks of the plugin directory that can run locally and fails on any
+warning: these instructions live in `.claude/` and not at the plugin root
+(D-106, D-114). Run the strict form too before a release candidate. Run `claude
 plugin ...` commands only with `CLAUDE_CONFIG_DIR` pointing at a temporary
 directory, so that your own configuration is never changed.
 
 Run the suite on every installed Python from 3.11 up (for example
 `py -3.12 -m unittest discover -s tests`). Never report a test that was not
-run as passed. The suite needs Git on `PATH` and nothing else: no network, no
-GitHub CLI, no account. It builds real temporary repositories and takes a few
-minutes; while working on one module run its own tests
+run as passed. The suite needs Git 2.32 or newer on `PATH` and nothing else:
+no network, no GitHub CLI, no account. It builds real temporary repositories
+and takes several minutes on Linux and half an hour and more on Windows;
+while working on one module run its own tests
 (`python -m unittest discover -s tests -p "test_gate.py"`) and the whole
 suite before a pull request. The tests of the engine are split by behaviour
 into `tests/test_engine_prepare.py`, `test_engine_execute.py`,
-`test_engine_merge.py`, `test_engine_store.py` and `test_engine_loop.py`
-(`-p "test_engine_*.py"` runs all five); their scenarios and doubles are in
+`test_engine_merge.py`, `test_engine_store.py` and `test_engine_loop.py`,
+with `test_engine_modes.py`, `test_engine_storage.py` and
+`test_engine_concurrency.py` for what a second `start` may do, where a task
+is kept and what two sessions of one checkout leave to each other
+(`-p "test_engine_*.py"` runs all eight); their scenarios and doubles are in
 `tests/_engine_support.py`. A new engine test goes into the module of its
 behaviour, and no source file reaches 256 KiB: the plugin directory flags
 such a file for review, and a test keeps the limit.
@@ -112,6 +120,11 @@ such a file for review, and a test keeps the limit.
   `gh pr` or `gh issue`. Paths are built with `RepoRef.api()`, which refuses
   dot segments.
 - No top-level `bin/` directory: claude.ai refuses such a plugin.
+- `.gitattributes` holds no attribute that rewrites file contents (D-107):
+  nothing converts line endings, so commit text files with LF. A test reads
+  every source file for a carriage return.
+- A public text says what the code does. When behaviour changes, change
+  `README.md`, `docs/GUIDE.md` and `docs/PRIVACY.md` in the same pull request.
 - The module finds its own files relative to itself and receives the user's
   project as a separate, validated path.
 - Code, identifiers, commit messages and pull requests are in English.

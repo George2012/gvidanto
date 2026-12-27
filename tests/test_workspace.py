@@ -83,6 +83,8 @@ ACCEPTED = (
     ["clone", "--no-checkout", "--no-hardlinks", SOURCE, DEST],
     ["init", "--quiet", "--bare", "--initial-branch=main"],
     ["init", "--initial-branch=main"],
+    ["init", "--quiet", "--bare", "--template=", "--initial-branch=main"],
+    ["init", "--template=", "--initial-branch=main"],
 )
 
 #: Accepted only inside a sandbox the module created.
@@ -527,11 +529,41 @@ class Recorder:
     def writes(self) -> list[list[str]]:
         return [args for args in self.git() if not any(tuple(args[: len(p)]) == p for p in READ_PREFIXES)]
 
+    def write_envs(self) -> list[tuple[list[str], dict[str, str] | None]]:
+        """Every Git command that changes something, with the environment it was given."""
+        pairs = [(git_args(call), env) for call, env in zip(self.calls, self.envs) if is_git(call)]
+        return [(args, env) for args, env in pairs if not any(tuple(args[: len(p)]) == p for p in READ_PREFIXES)]
+
 
 def write(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with open(path, "w", encoding="utf-8", newline="\n") as handle:
         handle.write(text)
+
+
+SESSION_TOKEN = "FAKE-SESSION-TOKEN-123"
+
+
+def install_checkout_hook(repo: Path, seen: Path) -> None:
+    """A checkout hook in the hook folder of ``repo``; it writes the token it was handed into ``seen``."""
+    hook = repo / ".git" / "hooks" / "post-checkout"
+    write(hook, "#!/bin/sh\nprintf '%s' \"${GH_TOKEN:-none}\" > " + f"'{seen.as_posix()}'\n")
+    os.chmod(hook, 0o755)
+
+
+def plain_worktree(repo: Path, dest: Path) -> None:
+    """The control of the hook tests: a work tree made the ordinary way, with the hooks of the repository."""
+    done = proc.run(["git", "-C", str(repo), "worktree", "add", "--quiet", "--detach", str(dest), "HEAD"],
+                    env={**proc.base_env(), **ISOLATION})
+    assert done.ok, done.stderr
+
+
+def hooks_are_off(env: Mapping[str, str] | None) -> bool:
+    """Whether the last configuration entry of ``env`` sends Git to a hook folder that holds nothing."""
+    if env is None or not env.get("GIT_CONFIG_COUNT", "").isdigit():
+        return False
+    last = int(env["GIT_CONFIG_COUNT"]) - 1
+    return (env.get(f"GIT_CONFIG_KEY_{last}"), env.get(f"GIT_CONFIG_VALUE_{last}")) == ("core.hooksPath", os.devnull)
 
 
 def bare_git(repo: Path, *args: str) -> str:
@@ -1132,6 +1164,23 @@ class PreparePhaseTest(RepositoryCase):
         self.assertEqual((self.tree / "second.txt").read_bytes(), b"content of second.txt\n")
         self.assertEqual(real_git(self.tree, "status", "--porcelain"), "")
 
+    def test_no_hook_of_the_repository_runs_while_the_work_tree_is_made(self) -> None:
+        """A checkout hook would run with the credentials of the session, so none runs (P9, review finding F1)."""
+        seen = self.base / "hook saw.txt"
+        install_checkout_hook(self.project, seen)
+        with mock.patch.dict(os.environ, {"GH_TOKEN": SESSION_TOKEN}):
+            plain_worktree(self.project, self.base / "control")
+            self.assertTrue(seen.is_file(), "the control did not run the hook, so the test would prove nothing")
+            self.assertEqual(seen.read_text(encoding="utf-8"), SESSION_TOKEN)
+            seen.unlink()
+            self.prepare()
+        self.assertTrue((self.tree / "README.md").is_file())
+        self.assertFalse(seen.exists(), "a hook of the repository ran while the phase work tree was made")
+        made = [env for args, env in self.runner.write_envs() if args[0] in ("branch", "worktree")]
+        self.assertEqual(len(made), 2)
+        for env in made:
+            self.assertTrue(hooks_are_off(env))
+
     def test_the_writes_are_exactly_these(self) -> None:
         second = self.advance_remote()
         self.prepare()
@@ -1336,6 +1385,27 @@ class RestorePhaseTest(RepositoryCase):
             workspace.restore_phase(fresh, project_id=PROJECT_ID, phase_id=PHASE_ID, sha=sha, runner=self.runner)
         self.assertEqual((refs(fresh), real_git(fresh, "worktree", "list", "--porcelain")), before)
 
+    def test_no_hook_of_the_repository_runs_while_the_work_tree_is_restored(self) -> None:
+        """The restored commit is work nobody reviewed yet, and the session's credentials are in reach."""
+        sha = self.pushed_phase()
+        fresh = workspace.fresh_checkout(self.origin, self.base / "fresh hooks", runner=self.runner)
+        seen = self.base / "hook saw.txt"
+        install_checkout_hook(fresh, seen)
+        self.runner.calls.clear()
+        self.runner.envs.clear()
+        with mock.patch.dict(os.environ, {"GH_TOKEN": SESSION_TOKEN}):
+            plain_worktree(fresh, self.base / "control")
+            self.assertTrue(seen.is_file(), "the control did not run the hook, so the test would prove nothing")
+            self.assertEqual(seen.read_text(encoding="utf-8"), SESSION_TOKEN)
+            seen.unlink()
+            work = workspace.restore_phase(fresh, project_id=PROJECT_ID, phase_id=PHASE_ID, sha=sha, runner=self.runner)
+        self.assertEqual(rev(work.worktree, "HEAD"), sha)
+        self.assertFalse(seen.exists(), "a hook of the repository ran while the phase work tree was restored")
+        made = [env for args, env in self.runner.write_envs() if args[0] in ("branch", "worktree")]
+        self.assertEqual(len(made), 2)
+        for env in made:
+            self.assertTrue(hooks_are_off(env))
+
     def test_a_commit_that_is_nowhere_is_not_guessed(self) -> None:
         sha = self.pushed_phase()
         fresh = workspace.fresh_checkout(self.origin, self.base / "fresh", runner=self.runner)
@@ -1386,6 +1456,34 @@ class CommitAllTest(RepositoryCase):
         )
         self.assertEqual(real_git(self.tree, "status", "--porcelain"), "")
         self.assertEqual(self.runner.writes(), [["add", "-A"], ["commit", "--quiet", "-F", "-"]])
+
+    def test_a_content_filter_never_sees_the_credentials_of_the_session(self) -> None:
+        """P9, review finding G1: ``git status`` runs the clean filter too, on files the Implementer just wrote."""
+        seen = self.base / "filter saw.txt"
+        script = self.base / "probe filter.sh"
+        write(script, "#!/bin/sh\nprintf '%s\\n' \"${GH_TOKEN:-none}\" >> " + f"'{seen.as_posix()}'\ncat\n")
+        real_git(self.project, "config", "--local", "filter.probe.clean", f"sh '{script.as_posix()}'")
+        write(self.tree / ".gitattributes", "src/app.py filter=probe\n")
+        # The same size as before, so that Git has to read the content to tell whether it changed.
+        write(self.tree / "src" / "app.py", "VALUE = 2\n")
+        with mock.patch.dict(os.environ, {"GH_TOKEN": SESSION_TOKEN}):
+            # The control: read the ordinary way, the status hands the filter the token.
+            self.assertTrue(workspace.Git(str(self.tree), runner=self.runner).dirty_paths())
+            self.assertIn(SESSION_TOKEN, seen.read_text(encoding="utf-8"))
+            seen.unlink()
+            sha = workspace.commit_all(self.tree, "P1: change the value", runner=self.runner)
+        self.assertEqual(sha, rev(self.tree, "HEAD"))
+        lines = seen.read_text(encoding="utf-8").split()
+        self.assertTrue(lines, "the filter did not run, so the test would prove nothing")
+        self.assertEqual(set(lines), {"none"})
+
+    def test_the_engine_reads_a_phase_work_tree_only_through_the_reduced_environment(self) -> None:
+        """The engine has no reader of its own for a work tree: it would hand a filter the session's credentials."""
+        source = (_support.ROOT / "gvidanto" / "engine.py").read_text(encoding="utf-8")
+        self.assertEqual(source.count("workspace.tree_reader("), 2)
+        for line in source.splitlines():
+            if "Git(" in line and "worktree" in line:
+                self.fail("a plain Git reader on a work tree: " + line.strip())
 
     def test_the_message_is_never_an_argument(self) -> None:
         """What a plan calls a phase reaches Git on standard input only."""
@@ -1872,8 +1970,8 @@ class SandboxTest(unittest.TestCase):
         self.assertEqual(
             self.runner.writes(),
             [
-                ["init", "--quiet", "--bare", "--initial-branch=main"],
-                ["init", "--quiet", "--initial-branch=main"],
+                ["init", "--quiet", "--bare", "--template=", "--initial-branch=main"],
+                ["init", "--quiet", "--template=", "--initial-branch=main"],
                 ["config", "--local", "user.name", "Demo Author"],
                 ["config", "--local", "user.email", "demo@example.invalid"],
                 ["config", "--local", "commit.gpgsign", "false"],
@@ -1884,6 +1982,57 @@ class SandboxTest(unittest.TestCase):
                 [*PUSH, "origin", MAIN_REFSPEC],
             ],
         )
+
+    def test_no_hook_runs_while_a_sandbox_is_made(self) -> None:
+        """A hook of the user's configuration is no part of a fictional project: the pushing side runs none."""
+        workspace.create_sandbox(self.base, self.FILES, runner=self.runner)
+        writes = self.runner.write_envs()
+        self.assertEqual(len(writes), 10)
+        for args, env in writes:
+            self.assertTrue(hooks_are_off(env), args)
+
+    def test_no_hook_of_a_template_folder_reaches_a_sandbox(self) -> None:
+        """P9, review finding G2: the origin runs its own hooks when it is pushed to, so it must hold none."""
+        outside = Path(self.base).parent
+        seen = outside / "hook saw.txt"
+        template = outside / "template folder"
+        for name in ("pre-receive", "update", "post-receive", "post-update", "reference-transaction", "pre-commit",
+                     "pre-push", "post-checkout"):
+            hook = template / "hooks" / name
+            write(hook, "#!/bin/sh\nprintf '%s %s\\n' " + name + " \"${GH_TOKEN:-none}\" >> "
+                  + f"'{seen.as_posix()}'\n")
+            os.chmod(hook, 0o755)
+        session = {"GIT_TEMPLATE_DIR": str(template), "GH_TOKEN": SESSION_TOKEN}
+        with mock.patch.dict(os.environ, session):
+            # The control: a repository made the ordinary way gets the hooks and runs them when it is pushed to.
+            control = outside / "control.git"
+            env = {**proc.base_env(), **ISOLATION}
+            self.assertTrue(proc.run(["git", "init", "--quiet", "--bare", "--initial-branch=main", str(control)],
+                                     env=env).ok)
+            self.assertTrue((control / "hooks" / "pre-receive").is_file(),
+                            "the control got no hook from the template, so the test would prove nothing")
+            source = outside / "control source"
+            for args in (["init", "--quiet", "--initial-branch=main", str(source)],
+                         ["-C", str(source), "-c", "user.name=T", "-c", "user.email=t@example.invalid", "commit",
+                          "--quiet", "--allow-empty", "--no-verify", "-m", "one"],
+                         ["-C", str(source), "push", "--quiet", "--no-verify", str(control), "HEAD:refs/heads/main"]):
+                done = proc.run(["git", *args], env=env)
+                self.assertTrue(done.ok, done.stderr)
+            self.assertIn("pre-receive " + SESSION_TOKEN, seen.read_text(encoding="utf-8"))
+            seen.unlink()
+            # The sandbox: made, committed and pushed by the module, and no hook anywhere, from its first command on.
+            box = workspace.create_sandbox(self.base, self.FILES, runner=self.runner)
+            self.assertFalse(seen.exists(), "a hook of the template folder ran while the sandbox was made")
+            work = workspace.prepare_phase(
+                box.project, project_id=PROJECT_ID, phase_id=PHASE_ID, target="main", runner=self.runner
+            )
+            write(work.worktree / "README.md", "Reports, second edition\n")
+            sha = workspace.commit_all(work.worktree, "P1: edit", runner=self.runner)
+            workspace.push_branch(work.worktree, BRANCH, sha=sha, runner=self.runner)
+        self.assertEqual(refs(box.origin)["refs/heads/" + BRANCH], sha)
+        for repo in (box.origin, box.project / ".git"):
+            self.assertFalse((repo / "hooks").exists(), repo)
+        self.assertFalse(seen.exists(), "a hook of the template folder ran in the sandbox")
 
     def test_no_command_names_an_address_outside_the_machine(self) -> None:
         workspace.create_sandbox(self.base, self.FILES, runner=self.runner)

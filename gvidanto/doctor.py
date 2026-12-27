@@ -16,6 +16,7 @@ Statuses:
 from __future__ import annotations
 
 import os
+import re
 import sys
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
@@ -58,6 +59,13 @@ UNSUPPORTED = "UNSUPPORTED"
 STATUSES = (PASS, FAIL, NOT_RUN, UNSUPPORTED)
 
 MIN_PYTHON = (3, 11)
+
+#: The oldest Git the module's protections work with. The settings that switch the hooks folder
+#: and the credential helper off travel in ``GIT_CONFIG_COUNT`` (Git 2.31), and the demo and the
+#: checks are kept apart from the user's configuration with ``GIT_CONFIG_GLOBAL`` (Git 2.32).
+#: An older Git ignores both without a word.
+MIN_GIT = (2, 32)
+_GIT_VERSION = re.compile(r"\bgit version (\d+)\.(\d+)")
 INSTRUCTION_FILES = ("CLAUDE.md", "AGENTS.md")
 
 
@@ -215,7 +223,7 @@ class Doctor:
         if git_ok:
             root, repo = self._check_project(report, project, allow_self, host)
         else:
-            self._skip(report, "project.repo", "project", "Git work tree", "Git is not available")
+            self._skip(report, "project.repo", "project", "Git work tree", "Git is missing or too old")
 
         refused = any(cap.id == "project.identity" and cap.status == FAIL for cap in report.capabilities)
         if refused:
@@ -267,11 +275,25 @@ class Doctor:
             ("env.gh", "GitHub CLI", "gh", ["--version"], True, "install the GitHub CLI (gh) and sign in"),
         ):
             try:
-                report.add(Capability(cap_id, "environment", title, PASS, self._tool_version(name, args)))
+                found = self._tool_version(name, args)
             except (ToolMissing, ToolTimeout, GitError) as exc:
                 report.add(
                     Capability(cap_id, "environment", title, FAIL, f"{exc.message}; {hint}", blocking=blocking)
                 )
+                continue
+            number = _GIT_VERSION.search(found) if name == "git" else None
+            if number is not None and (int(number[1]), int(number[2])) < MIN_GIT:
+                wanted = ".".join(str(part) for part in MIN_GIT)
+                report.add(
+                    Capability(
+                        cap_id, "environment", title, FAIL,
+                        f"{found} is too old; Git {wanted} or newer is required: an older Git ignores the settings "
+                        "with which Gvidanto switches hooks and credential helpers off",
+                        blocking=blocking,
+                    )
+                )
+            else:
+                report.add(Capability(cap_id, "environment", title, PASS, found))
 
         try:
             detail = self._tool_version("claude", ["--version"])
@@ -645,8 +667,9 @@ class Doctor:
         if visibility == "public":
             report.limit(
                 "visibility.public",
-                "The repository is public: state, pull requests and comments written by Gvidanto are "
-                "visible to everyone. Confidential material is never copied there.",
+                "The repository is public: the branches and pull requests Gvidanto writes are visible to "
+                "everyone, and so is a run kept on a service branch, which is refused here unless the start "
+                "names --store-public. Keep confidential material out of a task for this repository.",
             )
 
         self._check_target(report, reader, branch)
@@ -1148,7 +1171,7 @@ class Doctor:
         if name in existing:
             detail = f"{name} exists: an earlier run can be resumed"
         else:
-            detail = f"{name} does not exist yet; it is created only after permission to write state"
+            detail = f"{name} does not exist yet; it is created only by a run started with --store-branch"
         report.add(
             Capability(
                 "github.state_branch",

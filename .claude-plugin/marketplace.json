@@ -4,13 +4,14 @@
     "name": "George2012"
   },
   "metadata": {
-    "description": "Gvidanto, a free, open-source Claude Code plugin for multi-phase development and independent pull request review, installed straight from its own repository."
+    "description": "Gvidanto, a free and open-source Claude Code plugin: an autonomous multi-agent development manager, installed straight from its own repository."
   },
   "plugins": [
     {
       "name": "gvidanto",
       "source": "./",
-      "description": "Plan multi-phase development tasks in Claude Code, run your tests, open a GitHub pull request for each phase, have it independently reviewed, fix the findings and merge with your permission."
+      "description": "Autonomous multi-agent development manager: plans a task in phases, implements it, runs your checks, reviews every pull request independently, and merges only with your permission.",
+      "category": "development"
     }
   ]
 }

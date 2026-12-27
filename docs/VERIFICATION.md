@@ -5,7 +5,9 @@ phase P5 in its own section (section 4), for the pilot of phase P6 in
 section 5, for the first cloud sessions of phase P7 in section 6, for
 the scheduled recovery of phase P7 in section 7, for the hardening of
 phase P8 in section 8, for the supervised live run of version 0.1.3 in
-section 9 and for Linux on the commit of version 0.1.4 in section 10. The P4
+section 9, for Linux on the commit of version 0.1.4 in section 10 and for
+phase P9 (version 0.2.0, on the tree before its rebase onto version
+0.1.5) in section 11. The P4
 tables are checks that
 ran for real, checks that ran against simulations, and scenarios that were not
 run, with the exact steps to run them. A simulation is never counted as a live
@@ -20,7 +22,7 @@ every criterion in [STATUS.md](STATUS.md).
 | Operating system | Windows 11 (build 26300), one developer workstation |
 | Python | 3.12.10, 3.13.12, 3.14.3, 3.15.0rc2 (from the Windows launcher `py`) |
 | Git | 2.39.2 (Git for Windows) |
-| Claude Code | 2.1.351 |
+| Claude Code | 2.1.351; 2.1.358 for phase P9 (section 11) |
 | Not available | macOS. Python 3.11 and Linux only in cloud sessions: P5 (section 4) and version 0.1.4 (section 10) |
 
 Paths below are placeholders: `<scratch>` is a temporary directory of the
@@ -400,3 +402,172 @@ and no write on GitHub.
 
 Not run there: macOS, Python 3.14 and 3.15 on Linux, `acceptance`, and a run
 of the plugin with version 0.1.4.
+
+## 11. Phase P9: version 0.2.0, on the tree before its rebase
+
+On 2026-12-26 and 2026-12-27 (UTC), on the workstation of the "Environment" table, with
+Claude Code 2.1.358 and GitHub CLI 2.95.0. The checks ran on commit `fdaa34f`,
+the last commit of the phase branch, before its rebase, that changed the
+module or its tests of behaviour. The three commits after it, up to
+`2d031c1`, change the README, the
+description and the keywords of the two manifests, documents and the tests
+that read documents (D-111), and add one test of a refusal that existed
+before; none of them changes the module. The package and the installations
+below are of `2d031c1`, and the commit of that branch that added this section
+(`10b59fc`) changed no file the package held.
+**The commits named in this section are of the phase branch before its
+rebase.** After these checks the default branch received version 0.1.5:
+`start` never continues a run (D-113), a task is kept where its own request
+says (D-115), a failed command removes only what it made (D-116), the
+instructions of the repository moved to `.claude/CLAUDE.md` there too
+(D-114), and every publication needs a fresh approval (D-112). The phase
+branch was then rebased onto it, reconciled with it, and its commits were
+folded into one, so that every commit of the default branch that names
+version 0.2.0 holds the whole of it. `fdaa34f` and `2d031c1` name commits of
+the branch as it stood before: they are not ancestors of the commit that is
+merged and are named only in the earlier history of the pull request, and the
+tree these checks ran on held the `start` and the stores of version 0.1.4.
+"The base of this phase" below is the default branch before
+version 0.1.5. Everything in this section is kept as it was recorded and
+holds for that earlier tree; its figures (118 tracked files, the size of
+`gvidanto/engine.py`, 1832 and 1834 tests, the size and the SHA-256 of the
+package, the projected cost of about 765 tokens a session) are of that tree
+as well, and the rebased tree, with the module and the tests of version
+0.1.5 added, has other counts, sizes and digests. The cost was measured a
+second time under other conditions: for an installation from a clone of
+the rebased tree, before the last corrections of its documents, on
+Linux with Claude Code 2.1.358, `claude plugin details` estimated about
+1,090 tokens, against 765 for the unpacked package on Windows with the same
+Claude Code. The descriptions of the skills and agents, which are what a
+session always carries, differ between the two trees in one sentence only,
+so the tree does not explain the difference, and its cause was not
+established. The README gives the larger figure, rounded. Not repeated on the
+rebased tree: the suite on Windows and its four Python versions, the
+installations, the upgrade and the roll-back (they started from 0.1.4; an
+upgrade from 0.1.5 was not tried), the live examples and the live run. The
+changes of version 0.1.5 were not run live in this phase; the suite covers
+them (`tests/test_engine_modes.py`, `tests/test_engine_storage.py`,
+`tests/test_engine_concurrency.py`). What runs on the rebased head is to be
+recorded with the pull request, as the next paragraph says.
+
+What a commit cannot say about itself is to be recorded with the pull
+request and on the branch `claude/gvidanto-state/build`: the suite on the
+head that is merged, the run on Linux on that head, and the installation
+from GitHub after the merge. Until it is there, it was not run.
+
+`<package>` is the folder the package was unpacked into, `<config>` a
+temporary Claude configuration directory, `<project>` a throw-away Git
+repository.
+
+### The source the directory reads (P9-AC1)
+
+| Check | What ran | Result |
+| --- | --- | --- |
+| The local checks of the plugin directory | `claude plugin validate . --profile directory --strict` with a temporary `<config>` | PASS: "These checks found nothing to report", "Validation passed". On the base of this phase the same command failed on one warning, the `CLAUDE.md` at the plugin root (D-106). The command says itself that the directory also runs a safety scan and a policy review that it does not run |
+| The checklist of the directory, read against the tree | The tracked files, their modes, sizes and kinds | 118 tracked files (the hold starts above 512); no symbolic link, submodule or LFS pointer; the largest file that is no image is `gvidanto/engine.py` with 243,994 bytes (a file of 262,144 bytes or more is held; `tests/test_package.py` keeps the limit); the icon is the only binary, a PNG of 1024 by 1024 pixels and 187,295 bytes; a `LICENSE` file and `license: MIT`; front matter with a description in the eight skills and the four agents (`tests/test_package.py`, `tests/test_definitions.py`) |
+| The listing data | `plugin.json` read by the validator and by `tests/test_package.py` (`test_the_listing_fields_point_into_this_repository`) | The author, the icon by its path, and three `https://` links into this repository: support (the issue tracker), documentation (the guide), privacy (`docs/PRIVACY.md`); no e-mail address in a manifest (D-105). A wrong icon path and a link that is not `https://` were tried once and the validator warned about both (`ICON_INVALID`, `LISTING_URL_SCHEME`) |
+| Attributes that rewrite file contents | `.gitattributes` holds one rule, `* -text` (D-107) | The local validator does not read the file: with a `filter` rule added for a trial it still passed. So a test is the guard (`test_no_attribute_rewrites_file_contents`, `test_text_files_are_committed_with_lf`). A fresh clone with `core.autocrlf=true` checked every file out with LF |
+
+### The acceptance commands (P9-AC4)
+
+The suite, the packaging tests and the handover in a fresh clone of commit
+`fdaa34f`; the offline acceptance, which runs the whole suite once more, and
+the package in a fresh clone of commit `2d031c1`. Each with a clean work tree,
+`PYTHONUTF8` and `PYTHONIOENCODING` unset.
+
+| Check | What ran | Result |
+| --- | --- | --- |
+| The suite on every installed Python | `py -3.X -m unittest discover -s tests`, two interpreters at a time | On commit `fdaa34f`, Python 3.12.10, 3.13.12, 3.14.3 and 3.15.0rc2: 1832 tests each, `OK (skipped=4)`, in 2,474, 2,244, 2,183 and 2,634 seconds. The four skipped tests make symbolic links, which this Windows account may not create; they run on Linux |
+| The packaging tests | `python -m unittest discover -s tests -p "test_packag*.py" -v` | On commit `fdaa34f`, Python 3.13: 57 tests, `OK (skipped=4)`, the same four |
+| The handover | `python scripts/gvidanto.py demo --handover` | On commit `fdaa34f`, Python 3.13: exit code 0, `Result: OK`. Both pull requests merged once each on the origin of the sandbox, the first session's checkout deleted and the second session in a fresh clone, 1191 commands, all on the machine |
+| The offline acceptance | On commit `2d031c1`: `python scripts/gvidanto.py acceptance`, all four scenarios (no `--fast`) | Python 3.13, exit code 0, `Result: OK (4 of 4 scenarios passed)`: `unit` (1834 tests, `OK (skipped=4)`, 1,788 seconds; the two tests more than on `fdaa34f` are the ones added after it), `demo` (two squash merges, each checked after the merge), `handover` (a new session in another checkout continued from the service branch at the stage `FIX` of the first phase) and `package` (the same SHA-256 twice, 63 files, the unpacked package answered `--help` and ran the demo from a folder with spaces and non-ASCII letters in its name) |
+| The package, twice | In a fresh clone of commit `2d031c1`: `python scripts/gvidanto.py package --out <a>` with Python 3.13 and `--out <b>` with Python 3.14, two fresh folders outside the checkout | The two archives are the same bytes (`cmp`), 1,373,238 bytes, SHA-256 `45fd104d2ca83d450deb9797754ce14dd847327b4200b47c228a1cc61d0eeb65`. 63 files under one folder `gvidanto/`: the two manifests and the icon, `LICENSE`, `README.md`, the four agents, the eight skills, the launcher, the wake-up template and the 44 files of the module. No document of `docs/`, no test, no notes of the repository, no run state, no compiled file. Against the package of `fdaa34f` it differs in three files only: the README and the two manifests |
+
+### Installation, upgrade and roll-back (P9-AC3, P9-AC4)
+
+Every `claude plugin` command ran with a temporary `<config>`.
+
+| Check | What ran | Result |
+| --- | --- | --- |
+| The unpacked package in a clean profile | `claude plugin marketplace add <package>`, `claude plugin install gvidanto@gvidanto`, `claude plugin list`, `claude plugin details gvidanto@gvidanto` | Installed: version 0.2.0, enabled. Eight skills, four agents, no hook, no MCP server; the projected cost that is always on is about 765 tokens a session |
+| The package against an installation from a clone | The files of the copy installed from the package compared with the copy installed from a clone of the same commit | The 63 files of the package are byte for byte the files of the clone's copy. The clone's copy holds 55 more: `docs/`, `tests/`, `.claude/CLAUDE.md`, `CONTRIBUTING.md`, `SECURITY.md`, `.gitattributes`, `.gitignore`. An installation from GitHub is a clone, so it carries those too |
+| The upgrade of an earlier installation | A clone at the commit of version 0.1.4 added as a marketplace and installed (0.1.4); the clone moved to the release commit; `claude plugin marketplace update gvidanto`, `claude plugin update gvidanto@gvidanto` | "Plugin "gvidanto" updated from 0.1.4 to 0.2.0". The cache keeps the folder of 0.1.4 beside the new one, as Claude Code does after every update; the new one is the installed one |
+| The roll-back, as the guide says | Uninstall, `claude plugin marketplace remove gvidanto`, the clone checked out at the commit of 0.1.4, added and installed again | Version 0.1.4 installed. Both versions read and write state schema 6 |
+| An installation from a folder | `claude plugin list` after each of the installations above | For a marketplace that is a folder, Claude Code names that folder as the place the plugin is read from, and keeps a copy per version in its cache. The comparison above read the copies of the cache |
+| The upgrade from GitHub | Version 0.1.4 installed from the default branch into a clean profile before the merge, kept for the update after it | To be recorded after the merge, on the build-notes branch |
+
+### The examples of the README, live (P9-AC2)
+
+In separate headless sessions of the workstation (`claude -p`), started for
+these checks, with the plugin loaded for the session from the unpacked
+package (`--plugin-dir <package>`), a mid-size model, and file edits
+accepted for the session; no session reported a refused permission. The
+profile of the workstation has an older copy installed (0.1.3): the sessions
+ran the copy they were given, as the version skill and the doctor's line
+`plugin.manifest` showed. The owner's part in a run (the answers and the
+rights) was played by the development session. The rows describe the
+sessions with the package of commit `fdaa34f` (the version skill and the doctor
+were repeated with the package of `2d031c1`, with the same result; that package
+differs from the one of `fdaa34f` in the README and the two manifests only); the examples had been run before
+with the packages of earlier commits of the phase, which is how the wrong
+stop of a simulation (D-109) was found.
+
+| Check | What ran | Result |
+| --- | --- | --- |
+| The version skill | `/gvidanto:version` | "Gvidanto 0.2.0. It reads and writes runs of state schema 6 and brings runs of an earlier schema forward when it loads them; a run saved by a later version is refused." |
+| Example 1, the doctor | `/gvidanto:doctor` in a fresh clone of the private sandbox repository on GitHub | "No blocking problems": 23 `PASS`, 0 `FAIL`, 5 `NOT_RUN`, 0 `UNSUPPORTED`; the checks with status and detail; the agent tool and the four agents found by the session; "Nothing was changed", and the work tree was clean afterwards. The rules of the private repository were not readable on its plan and are reported as such (D-089) |
+| Example 2, a goal into a plan | `/gvidanto:start --plan-only` with a goal in one sentence, in `<project>` with a bare repository of the machine as its origin | One message with one product question and its three options (the Planner had found a plan document in the project that the goal did not mention), then the plan: one phase, three acceptance criteria, what is not included, the assumptions, the two rights the plan would need named as not yet decided, and that nothing was implemented because only a plan was requested. No right was asked. In the session with the package of an earlier commit the same goal drew three questions in one message, the storing of the run's state among them, and a plan with four criteria: the questions are the Planner's and differ from run to run. Written: `.gvidanto/` in the project and its line in `.git/info/exclude`; the origin unchanged. In the first trial of this example, with an earlier package, the start was refused, correctly: the origin of the trial named a default branch it did not have ("the default branch of origin could not be read … name the target branch with --target; the request file was removed"); that message is a row of the README's troubleshooting table |
+| Example 3, a supplied plan in a sandbox | `/gvidanto:start --plan <file> --simulate` in a second clone of that origin; the plan file has two phases with their criteria | The phases and criteria of the file were kept. Asked: the storing of the state, the wake-ups, and the commands of the check. Phase 1: the Implementer worked in the work tree under `.gvidanto/work/`, the check passed on the exact commit (2 tests), a fresh Reviewer passed it in round 1, and the pull request existed only in the simulator. The run stopped at the merge gate with "the phase is ready, and this run is a simulation, so nothing is merged" and the advice to merge the phase branch by hand or to start a run without `--simulate` (the wording of that tree; since the rebase the stop says to close the run first, because `start` never continues or replaces a run, D-113); nothing reached the origin, which held only its `main` |
+| The stop of a simulation (D-109) | The same example with the package of the commit before that fix | The stop named the missing right to merge and advised merging the pull request on GitHub, where there is none. This is how the defect was found; the row above is the run after the fix |
+| The hooks folder at the work tree of a phase (D-110) | In the clones of example 3 and of the run below, control hooks in the hooks folder of the repository (`post-checkout`, `reference-transaction`, and for the run below `pre-commit` and `pre-push`), each writing its name, its folder and the value of `GH_TOKEN` to a file outside; a made-up token in the environment of the session of example 3 | The control, a work tree made with plain Git, ran the hooks. In the runs: no `post-checkout`, no `pre-push`, and nothing from the folder of the project. From the work tree of the phase, at the commit: `pre-commit` and `reference-transaction`, and both saw no token. Not shown live, and kept by tests: a clean filter at the reads of the work tree sees no credential of the session, and no hook of a template folder reaches the sandbox of the demo (`tests/test_workspace.py`, `tests/test_engine_execute.py`). Not switched off, and said so on the privacy page: what the user's own Git configuration names, a hook defined in configuration (Git 2.54 and newer) and a file-system monitor among them. The Git of the workstation is 2.39.2, which knows no hook defined in configuration; an independent reviewer of this phase saw one run on Git 2.56 |
+| A complete run with a merge by the module | `/gvidanto:start --target <branch>` with a small goal in a fresh clone of the private sandbox repository, on a target branch made for these checks; granted: push, pull requests, merge, the check command, the storing of the state; refused: wake-ups | One product question and the six rights in one message. Then without a further question: the phase branch pushed, one pull request opened against the target branch, the check passed (72 tests), the review passed in round 1, the merge gate allowed, the module merged through GitHub at the reviewed commit, and the check after the merge passed. The run report: "1 of 1 done, 1 merged by the module and checked after the merge", 2 minutes 56 seconds from start to finish. The records of the two headless sessions count four agent launches and 21,906 output tokens of the mid-size model (5,664 and 16,242); what the sessions read is not in that figure. The text of the pull request ends with the corrected sentence about merging (D-109), and no comment was written. The default branch of the sandbox and its open pull requests were not touched. The same run was made twice before, with the packages of two earlier commits of the phase, with the same result (61 and 66 tests then) |
+
+### Not run, and open
+
+- Linux on this version: a cloud session, to be recorded with the pull
+  request and on the build-notes branch; not run when this section was
+  written. macOS: no
+  machine.
+- The directory's own validation, safety scan and policy review. Only its
+  portal runs them, and nothing was submitted in this phase: the submission
+  needs the owner's fresh, explicit approval (D-112).
+- The first run after a trial as the README now describes it: since
+  version 0.1.5 a real `start` in a project that still holds a simulated
+  run is refused with `RUN_CONFLICT` until that run is closed (D-113).
+  Covered by the suite, not run live. The same holds for the refusal of a
+  local task in a checkout that holds the runs of a service branch (D-115).
+- A fix and re-review round with the real agents. No live run had one: in
+  the runs against GitHub every review passed in its first round, and the
+  one live review that asked for changes, in an early simulated run
+  (criterion P1-AC11), ended in a dispute that stopped for the owner. The Expert and the loop limits
+  ran with scripted roles only. The loop is covered by the scripted demo
+  and the suite (section 2), and the README says so.
+- A hosted CI system on a commit of a run, a required approval, a merge
+  queue, a real usage limit, a wake-up by a pull-request event, a local
+  scheduled task: as in the sections above, covered by fixtures only.
+- The live run of this section merged in a private repository without branch
+  rules. A cloud session with version 0.2.0 was not started in this phase;
+  the scheduled recovery was shown with versions 0.1.1 and 0.1.3 (sections 7
+  and 9).
+- The minimum version of Git, 2.32, was not itself run: the suites ran on
+  Git 2.39.2 (Windows) and, for earlier revisions, 2.43.0 (Linux). Only the
+  doctor checks the version; a run does not.
+- Private vulnerability reporting was switched off in the settings of the
+  repository when `SECURITY.md` was written; switching it on is the owner's
+  step, and `SECURITY.md` names the way that works without it.
+
+### Verdicts (P9-AC5)
+
+`GO` is given only for what was shown; each verdict names its scope. The
+verdicts were given on the tree before the rebase onto version 0.1.5, as
+the start of this section says. Until a run on the rebased head is recorded
+with the pull request, they hold for that earlier tree only; that run is
+what carries them over.
+
+| Scope | Verdict | Reasons |
+| --- | --- | --- |
+| Supervised local use: the owner starts a run, answers its questions and its stops | GO | Shown live on Windows with the real Planner, Implementer and Reviewer: the two-phase pilot (section 5), the supervised run of version 0.1.3 (section 9), and with version 0.2.0 the three examples and a complete run with a merge (this section). The suite passed on four Python versions on Windows before the rebase onto version 0.1.5 and, for 0.1.4, on three on Linux; the suite on the rebased revision, on Linux, is to be recorded with the pull request and on the build-notes branch. Not shown: macOS, a fix and re-review round with the real agents, the Expert, and the owner's answer to a stop of a loop or of a dispute |
+| Unattended merges on GitHub: the module merges with the right to merge, without a question per merge | GO for a repository without branch rules, as in the trials (private, the caller its administrator). NO-GO beyond that | Shown live in a private repository without branch rules: with version 0.2.0 here, earlier in sections 5 and 7. The merge request names the reviewed commit, and the gate reads every fact again. Required checks, required approvals and the waits for them ran against fixtures only (section 8), and merge queues are refused; there the owner should merge, or watch the first runs |
+| Scheduled recovery in the cloud | GO for the scope of the trial: an hourly schedule the owner creates, with an agreement that ends, and a run kept on a service branch. NO-GO as a general promise | Shown live: a session started by the schedule took a stopped run over and finished it without a second pull request or a second merge (version 0.1.1, section 7); four wake-ups that had to refuse did refuse, and the owner switched the schedule off (version 0.1.3, section 9). Not shown live: a wake-up that continues a run and is counted with version 0.1.3 or later, two wake-ups at the same moment, and any cloud session with version 0.2.0 |
+| CI handling: waiting for checks, required checks, the checks of a merge commit | NO-GO as proven behaviour | Implemented and covered by regressions (D-099, D-100, D-103), but no hosted CI system ever ran against a commit of a run, and no live repository required a check (section 8). Use it supervised, and read the first waits yourself |
+| Readiness for the directory | GO for the submission, which needs the owner's fresh, explicit approval (D-112) | The local checks of the directory pass in the strict profile, the checklist was read against the tree, the README is the listing, says what the plugin is for with the limits beside the promises (D-111), and names what the plugin runs, sends and stores; the privacy, support and security pages exist. Open and outside this repository: the directory's own scan and review; the owner's answers and acknowledgements in the portal; private vulnerability reporting in the repository's settings |

@@ -97,6 +97,21 @@ class BranchStoreTest(Scenario):
                 self.assertIn("deployment", str(caught.exception))
                 self.assertEqual(self.branches(self.origin), ["main"])
 
+    def test_the_branch_is_refused_in_a_checkout_that_keeps_runs_locally(self) -> None:
+        """Review round 6 of P9, L2: an active local run is not moved, and a closed one still decides."""
+        self.start()
+        with self.assertRaises(StateError) as caught:
+            self.start(store="branch")
+        self.assertIn("is kept in the local store of this checkout", str(caught.exception))
+        self.assertIn("not moved to a service branch", str(caught.exception))
+        self.engine().archive({"quote": "Close it."})
+        with self.assertRaises(StateError) as caught:
+            self.start(store="branch")
+        self.assertIn("this checkout already keeps runs in the local store", str(caught.exception))
+        self.assertIn("without store=branch", str(caught.exception))
+        self.assertEqual(self.branches(self.origin), ["main"])
+        self.assertNotIsInstance(self.engine().store, BranchStore)
+
     def test_github_pages_is_a_sign_that_was_read(self) -> None:
         """Review of P7A, round 2: Pages is read with the repository, so accepting the unknown never covers it."""
         sim = self.engine().github

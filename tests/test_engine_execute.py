@@ -1207,6 +1207,49 @@ class OutsidePlanTest(Scenario):
         (entry,) = self.events("implementer_blocked")
         self.assertEqual(entry["base_checks"], [{"id": "unit", "exit_code": 0, "timed_out": False}])
 
+    def tree_reads(self, worktree: Path) -> list[dict[str, str] | None]:
+        """The environment of every ``git status`` the module ran in the work tree of the phase."""
+        wanted = os.path.normcase(os.path.abspath(str(worktree)))
+        found = []
+        for call, env in zip(self.runner.calls, self.runner.envs):
+            if "status" in call and "-C" in call:
+                if os.path.normcase(os.path.abspath(call[call.index("-C") + 1])) == wanted:
+                    found.append(env)
+        return found
+
+    def assert_reduced(self, envs: list[dict[str, str] | None]) -> None:
+        self.assertTrue(envs, "the work tree was not read, so the test would prove nothing")
+        for env in envs:
+            self.assertIsNotNone(env)
+            self.assertNotIn("GH_TOKEN", env)
+            self.assertNotIn("FAKE-SESSION-TOKEN-123", env.values())
+            self.assertEqual(env.get("GH_CONFIG_DIR"), os.devnull)
+
+    def test_the_work_tree_of_a_phase_is_read_without_the_credentials_of_the_session(self) -> None:
+        """P9, review findings G1 and H5: ``git status`` runs the filters of the configuration on the Implementer's files."""
+        with mock.patch.dict(os.environ, {"GH_TOKEN": "FAKE-SESSION-TOKEN-123"}):
+            result = self.to_implement()
+            worktree = Path(result.action["inputs"]["worktree"])
+            self.runner.calls.clear()
+            self.runner.envs.clear()
+            result = self.implement(result, {"app.py": APP + BYE, "tests/test_bye.py": BYE_TEST})
+        self.assertEqual(result.action["action"], "REVIEW", result.action)
+        # Once by the engine before it commits, once by the commit itself.
+        envs = self.tree_reads(worktree)
+        self.assertGreaterEqual(len(envs), 2)
+        self.assert_reduced(envs)
+
+    def test_a_blocked_implementation_is_read_without_the_credentials_of_the_session(self) -> None:
+        with mock.patch.dict(os.environ, {"GH_TOKEN": "FAKE-SESSION-TOKEN-123"}):
+            result = self.to_implement()
+            worktree = Path(result.action["inputs"]["worktree"])
+            write(worktree / "notes.txt", "half a thought\n")
+            self.runner.calls.clear()
+            self.runner.envs.clear()
+            result = self.submit(result, {"summary": "x", "blocked": {"reason": "the plan names no such file"}})
+        self.assertEqual(result.action["action"], "ESCALATE", result.action)
+        self.assert_reduced(self.tree_reads(worktree))
+
     def test_a_block_in_the_first_implementation_runs_no_check_and_commits_nothing(self) -> None:
         result = self.to_implement()
         worktree = Path(result.action["inputs"]["worktree"])

@@ -82,9 +82,9 @@ _RIGHTS: dict[str, tuple[str, str, str]] = {
     ),
     "comment": (
         "Allow Gvidanto to write a review summary as a comment in its own pull requests against {branch} "
-        "in {repo}?",
-        "Comments marked as written by Gvidanto appear in those pull requests.",
-        "No comment is written; the review stays in the local records.",
+        "in {repo}? This version writes no comment yet: the answer is recorded and changes nothing.",
+        "Nothing yet: this version of Gvidanto writes no comment.",
+        "No comment is written; the review stays in the records of the run.",
     ),
     "deploy": (
         "A push to {repo} or a merge into {branch} may start a deployment: the repository has environments or "

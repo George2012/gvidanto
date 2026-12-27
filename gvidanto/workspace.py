@@ -350,7 +350,8 @@ ALLOWED_FORMS: tuple[_Form, ...] = (
     _Form(
         "init", ("init",),
         flags=_flags("--quiet", "--bare"), required=_flags("--initial-branch"),
-        assigned={"--initial-branch": _branch}, place=_EMPTY,
+        # ``--template=`` with nothing after it: no template directory, so no hook is copied in.
+        assigned={"--initial-branch": _branch, "--template": _exactly("")}, place=_EMPTY,
     ),
     _Form(
         "remote add", ("remote", "add"),
@@ -574,6 +575,18 @@ def _reader(directory: os.PathLike[str] | str, runner: proc.Runner) -> Git:
     return Git(str(directory), runner=runner)
 
 
+def tree_reader(worktree: os.PathLike[str] | str, runner: proc.Runner = proc.run) -> Git:
+    """Read-only Git commands for the work tree of a phase.
+
+    ``git status`` runs the content filters of the user's configuration on
+    the files it compares, and in a phase work tree those are files the
+    Implementer wrote a moment ago. So the reads there get what a commit
+    there gets: the environment of :func:`hook_env`, without the credentials
+    of the session.
+    """
+    return Git(str(worktree), runner=runner, env=hook_env())
+
+
 def _commit_of(git: Git, ref: str) -> str | None:
     done = git.read_raw(["rev-parse", "--verify", "--quiet", ref + "^{commit}"])
     found = done.stdout.strip()
@@ -751,7 +764,8 @@ def fetch_target(
     """Fetch ``target`` from ``remote`` into the user's checkout and return the commit it points at.
 
     Only the tracking ref moves: no work tree, index or local branch is
-    touched. The fetch carries the user's credentials, so no hook runs on it.
+    touched. The fetch carries the user's credentials, so the hooks folder is
+    switched off for it (:func:`no_hook_env`).
     """
     if not isinstance(target, str) or _branch(target) is not None:
         raise UsageError(f"not a valid target branch name: {target!r}")
@@ -827,6 +841,9 @@ def prepare_phase(
     or at the local target branch when there is no remote. A second call
     finds what the first one made and creates nothing, so it needs no
     network. The user's work tree, index and current branch are not used.
+    The hooks folder is switched off while the branch and the work tree are
+    made (:func:`no_hook_env`): a checkout hook of the repository would run
+    with the credentials of the session.
     """
     path = worktree_path(project, project_id, phase_id)
     branch = phase_branch(project_id, phase_id)
@@ -853,7 +870,7 @@ def prepare_phase(
     if os.path.lexists(path) and (not path.is_dir() or any(path.iterdir())):
         raise ProjectError(f"{path} exists and is not the work tree of this phase")
 
-    write = GitWrite(root, runner)
+    write = GitWrite(root, runner, env=no_hook_env())
     if exists:
         base = _fork_point(git, branch, target, remote)
         ensure_excluded(root, runner=runner)
@@ -880,6 +897,7 @@ def restore_phase(
     recorded commit comes from the remote, where the phase branch was pushed,
     and nothing is guessed. A branch or a work tree that exists is never
     replaced; a commit that is neither here nor on the remote is refused.
+    The hooks folder is switched off, as in :func:`prepare_phase`.
     """
     sha = _require_sha(sha, "sha")
     path = worktree_path(project, project_id, phase_id)
@@ -907,7 +925,7 @@ def restore_phase(
     if _commit_of(git, sha) is None:
         raise GitError(f"the recorded commit {sha[:12]} of {branch} is neither in this checkout nor on {remote}")
     ensure_excluded(root, runner=runner)
-    write = GitWrite(root, runner)
+    write = GitWrite(root, runner, env=no_hook_env())
     write.run(["branch", "--no-track", branch, sha])
     write.run(["worktree", "add", "--quiet", str(path), branch])
     return PhaseWork(branch, path, sha, True)
@@ -979,8 +997,10 @@ def checkout_env() -> dict[str, str]:
 
     The commit that is checked out has not been reviewed, and a hook is no
     part of a clean copy. With a hook path from the user's own configuration,
-    Git would run a file of that commit. So no hook runs here at all, and
-    what does run gets the environment of :func:`hook_env`.
+    Git would run a file of that commit. So the hooks folder is switched off
+    here, and what Git still starts from the configuration (a filter, a hook
+    defined in the configuration itself) gets the environment of
+    :func:`hook_env`.
     """
     env = hook_env()
     env.update({"GIT_CONFIG_COUNT": "2", "GIT_CONFIG_KEY_1": "core.hooksPath", "GIT_CONFIG_VALUE_1": os.devnull})
@@ -1002,7 +1022,7 @@ def commit_all(
     problem = _message(message) if isinstance(message, str) else "a commit message must be text"
     if problem is not None:
         raise UsageError(problem)
-    git = _reader(worktree, runner)
+    git = tree_reader(worktree, runner)
     if not git.dirty_paths():
         return None
     missing = []
@@ -1055,7 +1075,15 @@ def push_branch(
 
 
 def no_hook_env() -> dict[str, str]:
-    """The environment of a Git command in the user's checkout that talks to the remote: no hook runs.
+    """The environment of a Git command that runs with the session's own environment: the hooks folder is off.
+
+    It is used in the user's checkout for the commands that talk to the
+    remote and for those that make the branch and the work tree of a phase.
+    ``core.hooksPath`` governs the hooks of the hooks folder only. What the
+    user's configuration names itself still runs, with this environment: a
+    content filter, a file-system monitor (``core.fsmonitor``), and from Git
+    2.54 a hook defined in the configuration (``hook.<name>.command``).
+    ``docs/PRIVACY.md`` says so.
 
     The user's own ``GIT_CONFIG_*`` entries stay, and ``core.hooksPath`` is
     added after them, so it wins. Configuration handed down through
@@ -1088,8 +1116,8 @@ def push_commit(
     """Push one verified commit of a phase branch to a real remote, from the user's checkout.
 
     This push carries the user's credentials, so it runs where the user
-    works, never in the work tree of a phase, and no hook runs at all: a
-    hook path of the configuration could name a file the Implementer wrote.
+    works, never in the work tree of a phase, with the hooks folder switched
+    off: a hook path of the configuration could name a file the Implementer wrote.
     Git accepts it only as a fast-forward; nothing is forced.
     """
     sha = _require_sha(sha, "sha")
@@ -1209,9 +1237,13 @@ def create_sandbox(
     origin, project = top / "origin.git", top / "project"
     origin.mkdir(parents=True)
     project.mkdir()
-    GitWrite(origin, runner).run(["init", "--quiet", "--bare", f"--initial-branch={target}"])
-    write = GitWrite(project, runner)
-    write.run(["init", "--quiet", f"--initial-branch={target}"])
+    # A hook is no part of a sandbox. None is copied in from a template directory (``--template=``):
+    # the origin would run such a hook when it is pushed to, whatever the pushing side switches off.
+    # The runner of the demo also leaves the user's configuration out of these commands.
+    env = no_hook_env()
+    GitWrite(origin, runner, env=env).run(["init", "--quiet", "--bare", "--template=", f"--initial-branch={target}"])
+    write = GitWrite(project, runner, env=env)
+    write.run(["init", "--quiet", "--template=", f"--initial-branch={target}"])
     _mark_sandbox(project)
     settings = (
         ("user.name", author_name), ("user.email", author_email),

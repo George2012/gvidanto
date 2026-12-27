@@ -209,6 +209,81 @@ class GateTest(MergeScenario):
         self.assertTrue(resumed.action["reason"].startswith(BLOCKS["merge_without_push"].reason))
         self.assertEqual((self.record()["stage"], self.merges(), self.first_parents()), ("MERGE_CHECK", [], []))
 
+    def test_a_simulation_that_was_never_asked_for_the_right_to_merge_ends_at_the_gate(self) -> None:
+        """P9, seen live: a run that pushes nothing is not asked for the right; the stop must not send it to GitHub."""
+        self.push = False
+        self.rights = ()
+        result = self.to_gate()
+        reason = result.action["reason"]
+        self.assertTrue(reason.startswith(BLOCKS["simulation_end"].reason), reason)
+        self.assertNotIn("right_missing", reason)
+        self.assertIn("pull request #1 at ", reason)
+        self.assertEqual(self.events("blocked")[-1]["code"], "simulation_end")
+        # The gate itself is unchanged: it did not allow the merge, and nothing was merged.
+        self.assertEqual([item["allowed"] for item in self.events("gate_checked")], [False])
+        self.assertEqual((self.record()["stage"], self.merges(), self.first_parents()), ("MERGE_CHECK", [], []))
+        advice = result.action["inputs"]["recommendation"]
+        self.assertIn("This run was started with --simulate: it pushes nothing", advice)
+        self.assertIn("holds no right to merge", advice)
+        self.assertIn("close this run, then start one without --simulate", advice)
+        for part in ("on GitHub", "start a new one with the right to merge", "takes the merge over"):
+            self.assertNotIn(part, advice)
+        self.assertIs(result.action["inputs"]["resume_rechecks"], False)
+        resumed = self.note(self.engine().resume())
+        self.assertTrue(resumed.action["reason"].startswith(BLOCKS["simulation_end"].reason))
+        self.assertEqual((self.record()["stage"], self.merges(), self.first_parents()), ("MERGE_CHECK", [], []))
+
+    def test_a_simulation_refused_for_another_reason_is_not_sent_to_github_either(self) -> None:
+        """P9, review finding G3: with no agreed checks the gate refuses for two reasons; the advice names no PR to merge."""
+        self.push = False
+        self.rights = ()
+        result = self.answer(self.submit(self.start(), survey_payload(permissions=(), checks=())))
+        result = self.submit(result, plan_payload(permissions=(), checks=()))
+        result = self.submit(result, {})
+        self.assertEqual(result.action["action"], "IMPLEMENT", result.action)
+        result = self.implement(result, {"app.py": APP + BYE, "tests/test_bye.py": BYE_TEST})
+        self.assertEqual(result.action["action"], "REVIEW", result.action)
+        result = self.submit(result, report(result.action["inputs"], "PASS"))
+        reason = result.action["reason"]
+        self.assertEqual(self.events("blocked")[-1]["code"], "gate_refused")
+        self.assertIn("no_checks", reason)
+        self.assertIn("right_missing", reason)
+        advice = result.action["inputs"]["recommendation"]
+        self.assertIn("This run was started with --simulate", advice)
+        self.assertIn("no pull request on GitHub to merge", advice)
+        for part in ("merge the pull request yourself", "start a new run with the right"):
+            self.assertNotIn(part, advice)
+        self.assertEqual((self.record()["stage"], self.merges(), self.first_parents()), ("MERGE_CHECK", [], []))
+
+    def test_a_run_that_pushes_and_lacks_the_right_is_still_sent_to_its_pull_request(self) -> None:
+        """The other side: where a pull request exists on the remote, the owner can merge it and resume (D-102)."""
+        self.rights = ("push", "pull_request")
+        result = self.to_gate()
+        self.assertTrue(result.action["reason"].startswith(BLOCKS["gate_right"].reason))
+        self.assertIn("Merge the pull request yourself", result.action["inputs"]["recommendation"])
+
+
+class NewRunAdviceTest(unittest.TestCase):
+    """D-113, D-109 (6): `start` never continues or replaces a run, so no stop sends the owner to one unprepared."""
+
+    def test_every_stop_that_advises_a_new_run_says_to_close_this_one_first(self) -> None:
+        from gvidanto import engine
+
+        texts = {name: f"{block.recommendation} {block.question}" for name, block in BLOCKS.items()}
+        texts.update({name: getattr(engine, name) for name in ("_RIGHT_ADVICE", "_SIMULATION_ADVICE",
+                                                               "_LOST_COMMIT_ADVICE")})
+        advising = {name for name, text in texts.items()
+                    if any(part in text for part in ("new run", "new one", "start one", "start again"))}
+        for name in ("merge_without_push", "simulation_end", "merge_right", "right_refused", "right_undecided",
+                     "not_converged", "paid_push", "right_ended", "deploy_push", "_RIGHT_ADVICE"):
+            self.assertIn(name, advising)
+        for name in sorted(advising):
+            with self.subTest(stop=name):
+                self.assertRegex(texts[name], r"([Cc]los(e|ing)|archive) (this|the) run")
+        for name in ("merge_without_push", "simulation_end"):
+            with self.subTest(stop=name):
+                self.assertIn("push the target branch", texts[name])
+
 
 class MergeTest(MergeScenario):
     """P3-AC1: the module merges once, with a method the repository allows, at the head the gate allowed."""

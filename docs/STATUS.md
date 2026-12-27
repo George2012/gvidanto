@@ -24,21 +24,21 @@ listed separately in the [verification report](VERIFICATION.md).
 | P7A Cloud session fixes | Merged | What the first start in a cloud session found (D-092): the default target of a clone without `origin/HEAD`, environments and deployments that cannot be read there, a request the cloud proxy refuses; version 0.1.1 (D-093) |
 | P7 Scheduled recovery in the cloud | Recovery by a real schedule done (run A, version 0.1.1); the remaining live refusals, the manual recovery in a fresh clone and the shutdown of the schedule done with version 0.1.3 (`docs/VERIFICATION.md`, section 9); Linux on the commit of version 0.1.4 (section 10) | A run started and stopped by the owner in a cloud session was taken over by a session the hourly schedule started, in a fresh checkout, and finished with every write made once (`docs/VERIFICATION.md`, section 7); what the cloud runs showed is fixed or listed; version 0.1.2 |
 | P8 Hardening | Implemented, with regressions; the live re-check of the affected P6 and P7 scenarios made with version 0.1.3 (section 9, with what it did not show); the Linux run made on the commit of version 0.1.4 (section 10) | Waits for checks and for a review with deadlines, the owner's decision about wake-ups at the start, the checks of the merge commit, the Planner on the target as fetched, refused results and a blocked Implementer recorded, a usage limit that ends the lease, two stops that name the ways on, state schema 6; version 0.1.3. Version 0.1.4 adds the skill `version` and three corrections of the waits (D-104) |
-| P9 Release and directory submission | Not started | |
+| P9 Release and directory submission | Release part implemented (version 0.2.0, on top of the fixes of version 0.1.5). The submission to the directory has not been made: it needs the owner's fresh, explicit approval (D-112) | The source passes the local checks of the plugin directory in the strict profile; the listing data, the privacy and the security page; the README as the listing with three examples run live, and version 0.2.0 with the upgrade and the roll-back checked, both on commits of the phase made before its rebase onto version 0.1.5; the texts and the one stop that said something untrue corrected (D-109); the acceptance and the verdicts, on the tree before the rebase (`docs/VERIFICATION.md`, section 11) |
 
 ## P0 criteria
 
 | ID | State | Evidence |
 | --- | --- | --- |
-| P0-AC1 | Done | `README.md`, `CLAUDE.md`, `docs/SPEC.md`, `docs/PLAN.md`, `docs/STATUS.md`, `docs/DECISIONS.md`; `tests/test_package.py` checks presence and cross-references |
-| P0-AC2 | Done | `claude plugin validate .` passes with the expected warning that the root `CLAUDE.md` is a note for working on this repository and is not shipped as plugin context; since P4 it also validates the marketplace file; since D-088 the icon is set and the validator no longer warns about it; since D-114 the instructions are in `.claude/CLAUDE.md` and the root warning is gone too |
+| P0-AC1 | Done | `README.md`, `.claude/CLAUDE.md` (at the root until version 0.1.5, D-106 and D-114), `docs/SPEC.md`, `docs/PLAN.md`, `docs/STATUS.md`, `docs/DECISIONS.md`; `tests/test_package.py` checks presence and cross-references |
+| P0-AC2 | Done | `claude plugin validate .` passes; since P4 it also validates the marketplace file; since D-088 the icon is set and the validator no longer warns about it; since version 0.1.5 the notes for working on this repository are `.claude/CLAUDE.md` (D-114; D-106 records the same move in P9), so the one warning it gave until then, about a `CLAUDE.md` at the plugin root, is gone and `--profile directory --strict` passes too |
 | P0-AC3 | Done | A separate Claude Code session started with `--plugin-dir` ran `/gvidanto:doctor` against a fresh clone; see `docs/CAPABILITIES.md` |
 | P0-AC4 | Done | `tests/test_doctor.py` (`NoMutationTest` compares every Git call with an explicit list of expected commands), `tests/test_gitio.py` (argument forms that write or execute are refused, also against a real repository), `tests/test_ghapi.py` (`ReaderTest`) |
 | P0-AC5 | Done | `gvidanto/actions.py`, `tests/test_actions.py`; a test compares the code with the table in `docs/SPEC.md` |
 | P0-AC6 | Done | `gvidanto/ghapi.py`, `tests/test_ghapi.py` (including paths that try to leave the repository), `tests/test_proc.py` (program lookup, process tree on timeout) |
 | P0-AC7 | Done | `gvidanto/doctor.py`, `tests/test_doctor.py` (`UnansweredRequestTest`: an unanswered request is `NOT_RUN`), `docs/CAPABILITIES.md` |
 | P0-AC8 | Done | `tests/test_cli.py` (own directory refused with exit code 1, decoy tools in the project not executed), `tests/test_proc.py`, `tests/test_gitio.py` |
-| P0-AC9 | Done | Commands in `CLAUDE.md`; suite run on Python 3.12, 3.13, 3.14 and 3.15rc2; grammar test for 3.11 plus a tokenizer check for f-string syntax newer than 3.11 |
+| P0-AC9 | Done | Commands in `.claude/CLAUDE.md`; suite run on Python 3.12, 3.13, 3.14 and 3.15.0rc2; grammar test for 3.11 plus a tokenizer check for f-string syntax newer than 3.11 |
 
 ## P1 criteria
 
@@ -111,8 +111,8 @@ listed separately in the [verification report](VERIFICATION.md).
 | P5-AC2 | Done | F1: `gvidanto/proc.py` recognises a remote by the list `git remote` gives, by the keys `remote.<name>.url` and `remote.<name>.pushurl` of the configuration (also outside a repository) and by the old files `remotes/<name>` and `branches/<name>`, so any spelling Git accepts and remotes from `-c` or the user's configuration, with all their addresses, are checked (`tests/test_proc.py`, `test_a_remote_whose_name_no_pattern_lists_is_checked` and `test_a_remote_git_lists_nowhere_or_cannot_name_is_checked`, each failing with the earlier code for the forms it adds, `test_a_configured_remote_is_checked_outside_a_repository` and `test_a_git_batch_file_gets_no_lookup_with_an_argument_it_would_parse`); D-079 amended. F2: `docs/CAPABILITIES.md` marks four rows `PASS (offline simulation)` and defines that status (`tests/test_docs.py`, `CapabilityStatusTest`). F3: the docstring of `state.upgrade` and P4-AC9 above describe `owner_since` (`tests/test_docs.py`, `RetiredWordingTest`) |
 | P5-AC3 | Done (Windows, live), with one exception | `docs/VERIFICATION.md`, section 4: installed from the GitHub repository (commit `ae42d38`, version 0.1.0) in a fresh configuration directory, every installed file byte-identical with the 106 files of the default branch, `/gvidanto:doctor` in a new session in a synthetic project, the four roles and the skills offered, removal complete; `settings.json` and the plugin files of the user's configuration unchanged. The exception: `.claude.json` of the user's configuration changed and cannot be attributed (other sessions write it), so it is not claimed as unchanged |
 | P5-AC4 | Done (Windows, live) | `docs/VERIFICATION.md`, section 4: the fallback installed and removed from PowerShell; `/gvidanto-status` and `/gvidanto-continue` run in live sessions from the copy (the second refuses); a repeated installation writes nothing; a changed file stops the removal and is kept; the user's own files stay; with the plugin enabled the fallback is refused |
-| P5-AC5 | Done | `docs/VERIFICATION.md`, section 4: the full suite on the default branch before the phase (`ae42d38`) on Python 3.12, 3.13, 3.14 and 3.15rc2, and on Linux at `b4f48c3` on 3.11, 3.12 and 3.13; the results on the head of the phase (the suite on every installed Python, the 3.11 grammar check, `claude plugin validate .`, `doctor --allow-self`, `demo`) are recorded in the Local Test Evidence of the pull request of P5 for the commit that is merged, before it is merged; recording them here would change that commit |
-| P5-AC6 | Done | D-090 (its authorisation since withdrawn by D-112) in `docs/DECISIONS.md` (D-013 and D-080 kept as they were; D-081 and MIT unchanged); `README.md`, `docs/GUIDE.md` and `CLAUDE.md` named the then authorised listing and the route from GitHub; `tests/test_docs.py` (`test_distribution_is_described_truthfully`) replaces the assertion that required "no submission to a plugin catalogue" |
+| P5-AC5 | Done | `docs/VERIFICATION.md`, section 4: the full suite on the default branch before the phase (`ae42d38`) on Python 3.12, 3.13, 3.14 and 3.15.0rc2, and on Linux at `b4f48c3` on 3.11, 3.12 and 3.13; the results on the head of the phase (the suite on every installed Python, the 3.11 grammar check, `claude plugin validate .`, `doctor --allow-self`, `demo`) are recorded in the Local Test Evidence of the pull request of P5 for the commit that is merged, before it is merged; recording them here would change that commit |
+| P5-AC6 | Done | D-090 (its authorisation since withdrawn by D-112) in `docs/DECISIONS.md` (D-013 and D-080 kept as they were; D-081 and MIT unchanged); `README.md`, `docs/GUIDE.md` and the notes of the repository (`CLAUDE.md` then, `.claude/CLAUDE.md` since D-106 and D-114) named the then authorised listing and the route from GitHub; `tests/test_docs.py` (`test_distribution_is_described_truthfully`) replaces the assertion that required "no submission to a plugin catalogue" |
 
 ## P5A criteria
 
@@ -189,10 +189,35 @@ consent, that is left alone after the one more look
 (`tests/test_engine_merge.py`,
 `test_a_check_that_passes_while_the_gate_waits_leaves_only_the_missing_right`,
 `test_a_missing_consent_does_not_keep_a_blocked_that_is_gone`); and a `start`
-that finds a run on the service branch keeps its copy out of Git
-(`tests/test_engine_store.py`,
-`test_a_start_that_finds_a_run_on_the_branch_keeps_its_copy_out_of_git`; seen
-live with 0.1.3, where the copy was left untracked).
+that finds a run on the service branch kept its copy out of Git. That was
+the answer of 0.1.4 to what was seen live with 0.1.3, where such a `start`
+wrote the copy into the clone and left it untracked and not ignored. Since
+version 0.1.5 (D-113) a `start` that finds a run only reads and writes no
+copy at all; the `resume` that follows takes the run over and makes the
+copy, ignored by Git (`tests/test_engine_store.py`,
+`test_a_start_that_finds_a_run_on_the_branch_leaves_the_clone_alone`, which
+replaces the test of 0.1.4). What 0.1.4 and 0.1.5 do here is covered by
+tests, not by a live run.
+
+## P9 criteria
+
+The evidence is `docs/VERIFICATION.md`, section 11, which names the commit
+of each check. Those commits (`fdaa34f`, `2d031c1`) belong to the phase
+branch as it stood before it was rebased onto version 0.1.5 (D-112 to
+D-116); they are not ancestors of the commit that is merged, and section 11
+says what was not repeated on the rebased tree. The rows say what a commit
+can say about itself; the suite on the merged head,
+the run on Linux on that head and the installation from GitHub after the
+merge are to be recorded with the pull request and on the build-notes
+branch.
+
+| ID | State | Evidence |
+| --- | --- | --- |
+| P9-AC1 | Done | `claude plugin validate . --profile directory --strict` passes (it failed on the root `CLAUDE.md` until that file moved, D-106 and D-114). The checklist of the directory read against the tree: file count, sizes, kinds, links, licence, front matter, icon. The listing data in `plugin.json` (D-105). No attribute that rewrites file contents (D-107). `tests/test_package.py` (`test_the_listing_fields_point_into_this_repository`, `test_no_attribute_rewrites_file_contents`, `test_text_files_are_committed_with_lf`, `test_the_notes_for_working_on_this_repository_are_not_at_the_plugin_root`, `test_no_file_reaches_256_kib`). Not done here, because only the portal does it: the directory's own validation, scan and review |
+| P9-AC2 | Done | `README.md` as the listing, positioned as the owner asked (D-111): what the plugin is and whom it is for, the first five minutes, the problem it solves, what you get, how a run works, how autonomous it is and what it costs (with a measured example), requirements, where it was verified, three examples with their expected outcome and the right each write needs, what it runs, sends and stores, installation, update, roll-back, removal, troubleshooting, support. `docs/PRIVACY.md` and `SECURITY.md`, written from the code (D-105). `tests/test_docs.py` (`DataHandlingTest`: no network code in the module, the links of the listing, the sections of the listing, the limits the privacy page must name). The three examples ran live on commits of this phase made before the rebase onto version 0.1.5 (section 11); the first run after a trial, which `start` now refuses with `RUN_CONFLICT` until the trial is closed (D-113), is described from the code and its tests and was not run live. Found on the way and corrected: texts of the module, of `doctor` and of the guide, and one stop, that said something untrue (D-109) |
+| P9-AC3 | Done on the tree before the rebase; for the release revision the suite on the release head is to be recorded outside this commit | Every criterion of P0 to P8 has its row above (84 rows for the 84 criteria of `docs/PLAN.md`), each with the kind of its evidence: the rows backed by tests held on the tree before the rebase, where the suite passed on `fdaa34f` (four Python versions) and on `2d031c1` (Python 3.13, in the acceptance), both commits of the branch before its rebase onto version 0.1.5; for the release revision, which holds the tests of both lines, they rest on the run of the suite on the release head, which is to be recorded with the pull request; the rows backed by a live check name the version it was made with, and "Known gaps" lists what was not repeated. One version, 0.2.0, in `plugin.json`, `gvidanto/__init__.py`, the README and the name of the package (`tests/test_package.py`, `test_name_and_version`); state schema 6 as in 0.1.3, 0.1.4 and 0.1.5 (D-108). Installation, update, roll-back and removal are in the README and the guide ("Updating", "Rolling back", "Disabling and removal"); recovery in the guide ("Crash recovery and moving between sessions"). Checked before the rebase: installation of the package, the upgrade from 0.1.4 and the roll-back to it (section 11); an upgrade from 0.1.5 was not tried |
+| P9-AC4 | Done on Windows on `fdaa34f` (four Python versions) and on `2d031c1` (Python 3.13, in the acceptance), commits of the branch before its rebase onto version 0.1.5; the suite on the rebased release head, Linux and GitHub are to be recorded outside this commit | Section 11: the suite on Python 3.12, 3.13, 3.14 and 3.15.0rc2, the packaging tests, `demo --handover`, `acceptance` with its four scenarios, the package built twice with identical bytes and its contents read, the package installed in a clean profile and compared with a clone's installation. To be recorded with the pull request and on the build-notes branch, because they follow the last commit: the same commands on the merged head, the run on Linux, and the installation from GitHub compared with the package |
+| P9-AC5 | Done | Section 11, "Verdicts": supervised local use GO; unattended merges GO for a repository without branch rules, as in the trials, NO-GO beyond; scheduled recovery GO for the scope of the trial; CI handling NO-GO as proven behaviour; readiness for the directory GO for the submission, which needs the owner's fresh, explicit approval (D-112) |
 
 ## Known gaps
 
@@ -276,7 +301,7 @@ live with 0.1.3, where the copy was left untracked).
   the repository's writers (D-047). The local store is the default.
 - A session that dies while its agent works keeps the run for at most two
   hours, the length of the lease during an agent action (D-046).
-- The credentialed pushes run without hooks, but other settings of the shared
+- The credentialed pushes run with the hooks folder switched off, but other settings of the shared
   `.git/config` still apply to them: `core.sshCommand`, `credential.helper`
   and similar keys. The push URL is checked against the run's repository
   (D-053); the rest relies on the Implementer keeping to its work tree, which
@@ -346,7 +371,8 @@ live with 0.1.3, where the copy was left untracked).
   scenario runs the whole suite and takes as long as the suite.
 - A run started with `--simulate` (on the command line or with the start
   skill) pushes nothing, so it cannot merge: its first phase stops at the
-  merge gate (`merge_without_push`), and `resume` keeps that stop. Only the
+  merge gate (`simulation_end`, D-109; `merge_without_push` when the request
+  itself carried the right to merge), and `resume` keeps that stop. Only the
   offline demo pushes and merges, into a local origin it creates for itself;
   no command offers that to a run of a real project.
 - GitHub reports a repository's merge settings only to callers who may
@@ -372,6 +398,28 @@ live with 0.1.3, where the copy was left untracked).
   No tag and no GitHub release is made. P9 prepares a submission to the
   official Claude plugin directory; submitting and publishing need the
   owner's fresh explicit approval (D-112; D-090 no longer authorises them).
+- No comment is written into a pull request. R-REVIEW-4 asks for a review
+  summary there when the owner permits comments; that part is not
+  implemented, the right `comment` is recorded and gates nothing, and its
+  question says so (D-109). The right `state_write` gates nothing either:
+  where a run is kept is decided by the start option `--store-branch`.
+- The directory's own validation, safety scan and policy review were not
+  run: only its portal runs them, and nothing was submitted yet. Private
+  vulnerability reporting was off in the settings of the repository when
+  `SECURITY.md` was written; `SECURITY.md` names the way that works
+  without it.
+- Switching the hooks folder off does not reach the programs that the
+  user's own Git configuration names: a hook defined in configuration
+  (Git 2.54 and newer), a file-system monitor, a filter, a signing
+  program, a credential helper, an SSH command. Git starts them where it
+  would for the user, with the environment `docs/PRIVACY.md` names place
+  by place (D-110). The suite runs on Git 2.39.2, which knows no hook
+  defined in configuration, so no test covers one. Git LFS was not tried.
+  The minimum, Git 2.32, was not itself run, and only the doctor checks
+  the version of Git: a run does not.
+- With version 0.2.0 no cloud session was started in P9: the plugin of an
+  account is updated by its owner. The scheduled recovery was shown with
+  0.1.1 and 0.1.3 (`docs/VERIFICATION.md`, sections 7 and 9).
 - The installation from the GitHub repository was checked in P5 on
   Windows, in a fresh configuration directory with a new session. The cloud
   route ran in P7: the plugin was installed through claude.ai in the owner's
@@ -446,9 +494,12 @@ live with 0.1.3, where the copy was left untracked).
   of the run does.
 - Not repeated with version 0.1.3 or later: a scheduled session that takes
   over a run stopped in the middle of an implementation (seen with 0.1.1,
-  section 7); a merge by the module, a second phase that starts from it, a
+  section 7); a second phase that starts from a merge by the module, a
   head changed after the review and a failing check (seen live with
-  earlier versions, sections 5 and 7; regressions only since). Not seen
+  earlier versions, sections 5 and 7; regressions only since). A merge by
+  the module was repeated with version 0.2.0, on a commit of the phase made
+  before its rebase onto version 0.1.5, in a run of one phase (section 11).
+  Not seen
   live at all: a wake-up that continues a run under a
   recorded agreement and is then counted by the status (D-098; fixtures
   only).
@@ -472,8 +523,7 @@ P7 and the live re-check of P8 were made in one supervised run with version
 0.1.3, the owner disabled the schedule at its end, and the suite ran on
 Linux on the commit of 0.1.4, where `/gvidanto:version` was tried in a live
 session (`docs/VERIFICATION.md`, sections 9 and 10; section 9 lists what
-that run did not show). Next is P9
-(`docs/PLAN.md`), on the owner's word.
+that run did not show).
 
 A review of the public documents found that a second `start` could carry a
 real run on when the request asked for a simulation or a plan only; D-113
@@ -484,3 +534,13 @@ Version 0.1.5 carries both fixes, and D-115: a new task is kept where its own
 request says, so a checkout that held a run of a service branch sends no later
 task there unasked (`tests/test_engine_storage.py`). The state schema is
 unchanged, and runs saved by 0.1.4 are resumed as they are.
+
+The release part of P9 is in this tree (0.2.0), rebased onto version 0.1.5
+so that it holds those fixes. Next, in this order: the run on Linux on the
+release head, to be recorded with the pull request, and the installation
+from GitHub after the merge, to be recorded on the build-notes branch; then,
+on the owner's fresh, explicit approval and not before (D-112), the
+submission through the directory's portal, with
+the owner's own answers and acknowledgements there. Whether the plugin is
+submitted, approved or listed is a fact of the portal and is recorded on the
+build-notes branch, never claimed here.

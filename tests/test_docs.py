@@ -10,6 +10,8 @@ every skill must be documented.
 from __future__ import annotations
 
 import argparse
+import ast
+import json
 import re
 import unittest
 from pathlib import Path
@@ -172,18 +174,73 @@ class PublicDocumentsTest(unittest.TestCase):
                 self.assertIn("claude plugin marketplace add George2012/gvidanto", flat)
                 self.assertIn("gvidanto@gvidanto", flat)
         decisions = (ROOT / "docs/DECISIONS.md").read_text(encoding="utf-8")
-        for decision in ("| D-013 |", "| D-080 |", "| D-081 |", "| D-090 |", "| D-112 |"):
+        for decision in ("| D-013 |", "| D-080 |", "| D-081 |", "| D-090 |", "| D-111 |", "| D-112 |"):
             self.assertIn(decision, decisions)
 
     def test_no_document_reads_the_withdrawn_authorisation_as_current(self) -> None:
         """D-112: wherever D-090 is named, the same paragraph or table row says it was withdrawn."""
         for name in ("README.md", "docs/GUIDE.md", "docs/PLAN.md", "docs/STATUS.md", "docs/DECISIONS.md",
-                     ".claude/CLAUDE.md"):
+                     ".claude/CLAUDE.md", "docs/VERIFICATION.md", "docs/CAPABILITIES.md", "docs/PRIVACY.md",
+                     "SECURITY.md", "CONTRIBUTING.md"):
             text = (ROOT / name).read_text(encoding="utf-8")
             for block in re.split(r"\n\s*\n|\n(?=\||- )", text):
-                if "D-090" in block:
+                # D-111 (2) is the earlier wording of the approval gate: an approval is never named with it alone.
+                if "D-090" in block or ("D-111" in block and "approv" in block):
                     with self.subTest(document=name, block=block[:80]):
                         self.assertIn("D-112", block)
+
+    def test_every_decision_has_one_number_and_the_numbers_ascend(self) -> None:
+        """Two lines of work numbered their decisions apart (D-105 to D-111, D-112 to D-116): no number twice."""
+        numbers = [int(number) for number in
+                   re.findall(r"^\| D-(\d{3}) \|", text_of("docs/DECISIONS.md"), flags=re.MULTILINE)]
+        self.assertEqual(numbers, sorted(set(numbers)))
+        for number in range(105, 117):
+            with self.subTest(decision=number):
+                self.assertIn(number, numbers)
+
+    def test_the_listing_describes_a_second_start_as_the_module_behaves(self) -> None:
+        """D-113, D-115: the texts written for the listing say what `start` and the stores do since 0.1.5."""
+        readme = " ".join(text_of("README.md").split())
+        for needed in ("`start` never continues a run", "`RUN_CONFLICT`", "Each task asks for the branch itself",
+                       "it never continues it", "with the rights it was given"):
+            with self.subTest(needed=needed):
+                self.assertIn(needed, readme)
+        for retired in ("or show the next step of the active one", "the Manager shows it and starts nothing new"):
+            with self.subTest(retired=retired):
+                self.assertNotIn(retired, readme)
+        privacy = " ".join(text_of("docs/PRIVACY.md").split())
+        self.assertIn("nothing a checkout did before selects the branch", privacy)
+        guide = " ".join(text_of("docs/GUIDE.md").split())
+        self.assertIn("0.1.5 and 0.2.0 share state schema 6", guide)
+
+    def test_every_test_a_record_cites_exists(self) -> None:
+        """A test renamed by one line of work stayed cited under its old name in the records of the other."""
+        defined: set[str] = set()
+        for path in (ROOT / "tests").glob("*.py"):
+            defined.update(re.findall(r"def (test_\w+)", path.read_text(encoding="utf-8")))
+        for name in DOCUMENTS + ("docs/STATUS.md", "docs/VERIFICATION.md", "docs/CAPABILITIES.md",
+                                 "docs/DECISIONS.md", "docs/PRIVACY.md"):
+            for cited in sorted(set(re.findall(r"`(test_[a-z0-9_]{12,})`", (ROOT / name).read_text(encoding="utf-8")))):
+                with self.subTest(document=name, test=cited):
+                    self.assertIn(cited, defined)
+
+    def test_the_release_evidence_says_which_tree_it_is_of(self) -> None:
+        """The checks of section 11 ran before the rebase onto 0.1.5: the records say so where they name them."""
+        section = text_of("docs/VERIFICATION.md").split("\n## 11. ", 1)[1]
+        flat = " ".join(section.split())
+        self.assertIn("are of the phase branch before its rebase", flat)
+        self.assertIn("they are not ancestors of the commit that is merged", flat)
+        status = " ".join(text_of("docs/STATUS.md").split())
+        for commit in ("`fdaa34f`", "`2d031c1`"):
+            for block in re.split(r"\n\s*\n|\n(?=\||- )", text_of("docs/STATUS.md")):
+                if commit in block:
+                    with self.subTest(commit=commit, block=block[:60]):
+                        self.assertRegex(" ".join(block.split()), r"before (it was rebased|its rebase)")
+        self.assertIn("rebased onto version 0.1.5", status)
+        for row in text_of("docs/CAPABILITIES.md").split("\n"):
+            if "version 0.2.0" in row and "section 11" in row:
+                with self.subTest(row=row[:60]):
+                    self.assertIn("before its rebase onto version 0.1.5", row)
 
     def test_every_link_of_the_readme_works_in_the_package_too(self) -> None:
         """Review round 2 of P4, N3: the packaged README links only files the package holds, else the repository."""
@@ -227,13 +284,113 @@ class PublicDocumentsTest(unittest.TestCase):
                 self.assertFalse("russian guide" in (ROOT / name).read_text(encoding="utf-8").lower(), name)
 
     def test_no_local_path_or_address_in_the_public_documents(self) -> None:
-        for name in DOCUMENTS + ("docs/VERIFICATION.md",):
+        for name in DOCUMENTS + ("docs/VERIFICATION.md", "docs/PRIVACY.md", "SECURITY.md", "CONTRIBUTING.md"):
             text = (ROOT / name).read_text(encoding="utf-8")
             with self.subTest(document=name):
                 self.assertIsNone(re.search(r"[A-Za-z]:[\\/](?:Users|tmp|github)", text))
                 self.assertIsNone(re.search(r"/(?:home|Users)/[a-z]", text))
                 self.assertEqual(re.findall(r"[\w.+-]+@[\w-]+\.[\w.]+", text), [])
 
+
+
+class DataHandlingTest(unittest.TestCase):
+    """P9-AC2, D-105: the privacy page, the security page and the README say what the code does."""
+
+    #: Standard modules that open a connection. `urllib.parse` only takes addresses apart and is allowed.
+    NETWORK_MODULES = ("asyncio", "ftplib", "http", "imaplib", "poplib", "smtplib", "socket", "socketserver", "ssl",
+                       "telnetlib", "urllib.request", "webbrowser", "xmlrpc")
+
+    def test_the_module_has_no_network_code_of_its_own(self) -> None:
+        """ "The module opens no network connection itself": every import of every source says so."""
+        sources = sorted([*(ROOT / "gvidanto").glob("*.py"), *(ROOT / "scripts").glob("*.py")])
+        self.assertGreater(len(sources), 30)
+        for path in sources:
+            imported: set[str] = set()
+            for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+                if isinstance(node, ast.Import):
+                    imported.update(alias.name for alias in node.names)
+                elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+                    imported.add(node.module)
+                    imported.update(f"{node.module}.{alias.name}" for alias in node.names)
+            for name in sorted(imported):
+                with self.subTest(source=path.name, module=name):
+                    self.assertNotEqual(name, "urllib")
+                    self.assertFalse(any(name == bad or name.startswith(bad + ".") for bad in self.NETWORK_MODULES))
+
+    def test_the_readme_leads_to_privacy_security_and_support(self) -> None:
+        readme = text_of("README.md")
+        manifest = json.loads((ROOT / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8"))
+        for target in (manifest["privacyPolicyUrl"], manifest["supportUrl"], manifest["documentationUrl"],
+                       REPOSITORY_FILES + "SECURITY.md"):
+            with self.subTest(target=target):
+                self.assertIn(f"]({target})", readme)
+        self.assertTrue((ROOT / "SECURITY.md").is_file())
+
+    def test_the_listing_sections_are_there(self) -> None:
+        """P9-AC2: what a reader of the listing looks for, by heading."""
+        headings = re.findall(r"^## (.+)$", text_of("README.md"), flags=re.MULTILINE)
+        for expected in ("The first five minutes", "The problem it solves", "What you get", "How a run works",
+                         "How autonomous it is, and what it costs", "Questions people ask", "Contributing",
+                         "Requirements", "Where it was verified", "Three examples",
+                         "What it runs, sends and stores", "Install", "Update, roll back, remove", "Troubleshooting",
+                         "Support, privacy, security", "License"):
+            with self.subTest(section=expected):
+                self.assertIn(expected, headings)
+        # The plan file of the third example has headings of its own, so the section ends at the next real one.
+        examples = text_of("README.md").split("\n## Three examples\n", 1)[1]
+        examples = examples.split("\n## What it runs, sends and stores\n", 1)[0]
+        self.assertEqual(len(re.findall(r"^### \d\. ", examples, flags=re.MULTILINE)), 3)
+        self.assertEqual(examples.count("Expected:"), 3)
+        # Review finding J3: the listing itself names every program the plugin starts.
+        runs = " ".join(text_of("README.md").split("\n## What it runs, sends and stores\n", 1)[1]
+                        .split("\n- **Sends.**", 1)[0].split())
+        for program in ("`git`", "`gh`", "`claude`", "`taskkill`", "further Python processes", "check commands"):
+            with self.subTest(program=program):
+                self.assertIn(program, runs)
+
+    def test_the_limits_stand_beside_the_promises(self) -> None:
+        """Review rounds 5 and 6 of P9 (D-111): the listing keeps its limits, and the retired claims stay out."""
+        flat = " ".join(text_of("README.md").split())
+        for needed in ("Nothing watches a run", "**Not yet seen live:** a fix and re-review round",
+                       "or when it has to wait for something outside the run",
+                       "only for a run started with `--store-branch`",
+                       "in a checkout that already holds runs in the local store",
+                       "If your Claude Code is billed by usage", "for at most two hours",
+                       "is not in that figure", "a project has one run at a time",
+                       "Claude Code's own permission prompts stay as you set them",
+                       "not repeated with this one", "ran with scripted roles only"):
+            with self.subTest(needed=needed):
+                self.assertIn(needed, flat)
+        for claim in ("only when a decision is yours", "every live review",
+                      "needs no supervision", "fully autonomous", "or a fresh clone |"):
+            with self.subTest(claim=claim):
+                self.assertNotIn(claim, flat)
+        # One list of checks before a pull request, in the three files that give one (finding L8).
+        commands = ("python -m unittest discover -s tests\nclaude plugin validate .\n"
+                    "python scripts/gvidanto.py doctor --allow-self\npython scripts/gvidanto.py demo\n")
+        for name in ("README.md", "CONTRIBUTING.md", ".claude/CLAUDE.md"):
+            with self.subTest(file=name):
+                self.assertIn(commands, text_of(name))
+
+    def test_the_privacy_page_names_the_limits_of_the_protections(self) -> None:
+        """The sentences a reader must not miss are there, and the page promises no more than the code keeps."""
+        flat = " ".join(text_of("docs/PRIVACY.md").split())
+        for needed in ("no telemetry", "opens no network connection itself", "**not** run in a sandbox",
+                       "commit hooks", "no other hook of your hooks folder runs", "a content filter",
+                       "with the environment of your session", "reads the state of the work tree of a phase",
+                       "a hook that is defined in the configuration itself", "`core.fsmonitor`",
+                       "Git must be 2.32 or newer", "Only the doctor checks the version of Git",
+                       "the kind of system", "A case to avoid", "`filter.<name>.smudge`",
+                       "made without a template folder", "`taskkill`", "stores no token",
+                       "Other kinds of secret are not recognised",
+                       "`--store-branch`", "There is no expiry", "GUIDE.md#disabling-and-removal"):
+            with self.subTest(needed=needed):
+                self.assertIn(needed, flat)
+        for claim in ("never leaves your machine", "all data stays local", "cannot access your credentials",
+                      "are sandboxed", "only github.com", "no other hook of your repository runs", "no hook runs"):
+            with self.subTest(claim=claim):
+                self.assertNotIn(claim, flat.lower())
+        self.assertIn("## Disabling and removal", text_of("docs/GUIDE.md"))
 
 
 class CapabilityStatusTest(unittest.TestCase):

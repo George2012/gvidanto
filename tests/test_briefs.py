@@ -842,7 +842,10 @@ class PullRequestBodyTest(unittest.TestCase):
         self.assertIn(f"- head: {HEAD}", text)
         self.assertIn(f"Status: PASS on {HEAD}.", text)
         self.assertIn("- unit: `python -m unittest discover -s tests` (exit code 0)", text)
-        self.assertIn("Gvidanto does not merge in this version.", text)
+        # P9: the sentence says what the module does. It merges with the right and a passed gate (D-057).
+        self.assertIn("Gvidanto merges it only when the owner gave this run the right to merge and the merge gate "
+                      "passed; otherwise the merge is the owner's.", text)
+        self.assertNotIn("does not merge", text)
         self.assertNotIn(IMPLEMENTER_SUMMARY, text)
         self.assertNotIn("take the long one", text)
 

@@ -12,6 +12,7 @@ import unittest
 from typing import Any
 
 import _support  # noqa: F401
+from _support import ROOT
 
 from gvidanto import state, survey
 from gvidanto.errors import StateError, ValidationError
@@ -459,6 +460,19 @@ class StoredQuestionsTest(unittest.TestCase):
                 self.assertNotIn("{", item["text"] + item["options"][0]["consequence"] + item["options"][1]["consequence"])
         made["questions"] = questions
         state.validate_state(made)
+
+    def test_the_question_about_comments_promises_none(self) -> None:
+        """P9: nothing writes a comment in this version, and the question says so instead of promising one."""
+        (question,) = survey.permission_questions(make_state(), ["comment"], [CHECK], round=1)
+        self.assertIn("This version writes no comment yet", question["text"])
+        granted, refused = (option["consequence"] for option in question["options"])
+        self.assertEqual(granted, "Nothing yet: this version of Gvidanto writes no comment.")
+        self.assertIn("No comment is written", refused)
+        # The promise is kept by the module itself: no part of it calls the interface's comment.
+        callers = [path.name for path in sorted((ROOT / "gvidanto").glob("*.py"))
+                   if path.name not in ("github.py", "ghrest.py", "sim.py")
+                   and "create_comment" in path.read_text(encoding="utf-8")]
+        self.assertEqual(callers, [])
 
     def test_run_checks_lists_the_exact_commands(self) -> None:
         made = make_state()

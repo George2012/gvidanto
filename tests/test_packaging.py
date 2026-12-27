@@ -38,11 +38,12 @@ PLUGIN = {
     "tests/test_x.py": "test\n",
     "docs/STATUS.md": "status of the work\n",
     "CLAUDE.md": "development notes\n",
+    ".claude/CLAUDE.md": "development notes\n",
     "gvidanto/__pycache__/cli.cpython-312.pyc": "compiled\n",
     "gvidanto/old.pyc": "compiled\n",
     ".gitignore": "",
 }
-PACKAGED = sorted(name for name in PLUGIN if not name.startswith(("tests/", "docs/", "CLAUDE", ".gitignore"))
+PACKAGED = sorted(name for name in PLUGIN if not name.startswith(("tests/", "docs/", "CLAUDE", ".claude/", ".gitignore"))
                   and not name.endswith(".pyc"))
 
 

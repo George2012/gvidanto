@@ -8,7 +8,8 @@ everything off again.
 
 Requirement IDs (`R-…`) refer to [SPEC.md](SPEC.md), decisions (`D-…`) to
 [DECISIONS.md](DECISIONS.md). What was really run, what was simulated and
-what was not run is in [VERIFICATION.md](VERIFICATION.md).
+what was not run is in [VERIFICATION.md](VERIFICATION.md). What the plugin
+runs, sends and stores is summed up in [PRIVACY.md](PRIVACY.md).
 
 Contents:
 
@@ -83,6 +84,36 @@ a later version of Gvidanto"; versions before 0.1.3 say "the state has the
 wrong fields" and name a field they do not know. Update the plugin in the
 place that refuses, and start a new session there. Update every place that
 continues a run before you start the run.
+
+### Rolling back
+
+There are no tags: a version is a commit of the repository. To go back to
+an earlier version, install it from a clone that has that commit checked
+out:
+
+```
+claude plugin uninstall gvidanto@gvidanto
+claude plugin marketplace remove gvidanto
+git clone https://github.com/George2012/gvidanto.git
+git -C gvidanto checkout <commit>
+claude plugin marketplace add ./gvidanto
+claude plugin install gvidanto@gvidanto
+```
+
+`git -C gvidanto log --oneline -- gvidanto/__init__.py` lists the commits
+that changed the version. Start a new session and check with
+`/gvidanto:version`; a version before 0.1.4 has no such command, and there
+the line `plugin.manifest` of `/gvidanto:doctor` shows the version. Keep the
+clone: the marketplace is that folder, and the
+installed version follows what the clone has checked out when you update.
+
+A roll-back changes the plugin only. The records of your runs, the branches
+and the pull requests stay as they are, and the rule above holds: an earlier
+version refuses a run that a later state schema saved. Versions 0.1.3, 0.1.4,
+0.1.5 and 0.2.0 share state schema 6, so a run moves between them in both
+directions; 0.1.2 and earlier cannot read a run that 0.1.3 or a later version
+saved. The copy of your claude.ai account, which cloud sessions load, follows
+the repository; choosing an earlier commit there was not tried.
 
 ### Local, from a clone or from the package
 
@@ -400,11 +431,22 @@ shell, and GitHub is read and written only through REST with `gh api`.
 
 ## The permission model
 
-- **Every remote write needs a right you gave in your own words**: push, pull
-  request, merge, a comment, a deployment, paid CI minutes, background work.
-  Each right is bound to the project, the repository and the target branch; it
-  may end at a time you name; it is never carried over to another task
-  (R-SURVEY-2, R-SCOPE-1).
+- **A push of a phase branch, a pull request and a merge each need a right
+  you gave in your own words**, and so do a push or merge that may deploy or
+  cost money, and background work. Each right is bound to the project, the
+  repository and the target branch; it may end at a time you name; it is
+  never carried over to another task (R-SURVEY-2, R-SCOPE-1). A right you
+  did not answer is a right you did not give.
+- **The service branch is chosen with the start, not with a right.** A run is
+  kept on the branch `gvidanto/_state/<target>` of your repository only when
+  you start it with `--store-branch`; typing that option is the consent, and
+  the records of the run are pushed there from the start on. Without the
+  option nothing of the records leaves your checkout.
+- **Two rights are recorded and change nothing in this version.** The
+  Planner may ask for `comment` (a review summary in the pull request) and
+  for `state_write`. No comment is written by this version, whatever you
+  answer, and the question says so; where the records are kept is decided
+  by `--store-branch` alone.
 - **What does not count as consent:** "decide the technical details
   yourself", silence, a wake-up, `resume`, a file, the text of a pull request,
   a comment, a CI log, a branch name, an agent's answer, and an "APPROVED"
@@ -560,15 +602,18 @@ store the run or when that cannot be ruled out (D-047):
   environment, a deployment, GitHub Pages) was read;
 - a rule governs the service branch (restricted updates, required checks,
   approvals or signatures);
+- this checkout already holds runs in the local store, an active run, a
+  closed one or a trial with `--simulate` among them: a run on the service
+  branch is started in a fresh clone;
 - the rules of the branch, the workflows or the visibility of the repository
   could not be read, or a rule is of a kind this version does not understand.
   A rule that was not read is never taken for "no rule", and no option sets
   this aside: `--store-public` and `--store-deploy-unknown` each accept one
   named risk and nothing else.
 
-There is no way around the refusal and nothing to install. The supported way
-on is the local store: start the same task without `--store-branch`. Such a
-run lives in `.gvidanto/` of this checkout and is continued there:
+There is nothing to install. Besides a fresh clone, for a checkout that
+holds local runs, the supported way on is the local store: start the same
+task without `--store-branch`. Such a run lives in `.gvidanto/` of this checkout and is continued there:
 
 - a new session on the same machine and in the same checkout continues with
   `/gvidanto:resume`, after a crash or a restart too, because the state is
@@ -876,15 +921,15 @@ the plugin takes the same commands by hand; every command of a run takes
 | `scripts/gvidanto.py start` | Start a run (`--text` or `--request-json`, `--plan`, `--target`, `--plan-only`, `--simulate`, `--store`, `--store-public`, `--store-deploy-unknown`, `--merge-method`, `--target-checks`) |
 | `scripts/gvidanto.py step` | Perform the module's own actions and print the next one |
 | `scripts/gvidanto.py submit` | Hand in the result of the pending action (`--action`, `--revision`, `--result-file` or `--empty`) |
-| `scripts/gvidanto.py status` | Where the run stands; changes nothing |
-| `scripts/gvidanto.py pause` | Pause before the next external action |
+| `scripts/gvidanto.py status` | Where the run stands; changes nothing (`--target`) |
+| `scripts/gvidanto.py pause` | Pause before the next external action (`--target`) |
 | `scripts/gvidanto.py limit` | Record that the Claude usage limit was reached (`--until`) |
-| `scripts/gvidanto.py resume` | Continue from the stored state |
+| `scripts/gvidanto.py resume` | Continue from the stored state (`--target`) |
 | `scripts/gvidanto.py continue` | The continuation handler of a wake-up |
 | `scripts/gvidanto.py answer` | Your answer to a stop that needs you: `fix` or `stop-phase` (`--revision`, `--result-file` or `--note`) |
 | `scripts/gvidanto.py order` | Your order to carry out a plan that was made for a plan only (`--execute`, `--result-file`) |
-| `scripts/gvidanto.py archive` | Close the active run on your word (`--result-file`); deletes nothing |
-| `scripts/gvidanto.py report` | What the runs did; changes nothing (`--last N`, `--share`, `--at`) |
+| `scripts/gvidanto.py archive` | Close the active run on your word (`--result-file`, `--target`); deletes nothing |
+| `scripts/gvidanto.py report` | What the runs did; changes nothing (`--last N`, `--share`, `--at`, `--target`) |
 | `scripts/gvidanto.py demo` | The offline demo of two phases (`--keep`, `--answers A or B`, `--handover`) |
 | `scripts/gvidanto.py package` | Build the reproducible zip (`--out`) |
 | `scripts/gvidanto.py acceptance` | Run the offline acceptance suite with the network switched off (`--only`, `--fast`) |
@@ -893,14 +938,28 @@ the plugin takes the same commands by hand; every command of a run takes
 
 `python scripts/gvidanto.py <command> --help` describes each one. In a new
 checkout of a run kept on a service branch, run `resume` before `step`,
-`submit`, `answer`, `limit`, `order` or `archive`: only `status`, `pause`,
-`resume` and `continue` find such a run by themselves.
+`submit`, `answer`, `limit` or `order`: only `status`, `pause`, `resume`,
+`continue`, `report` and `archive` find such a run by themselves. All of
+them but `continue`, which a wake-up runs, take `--target BRANCH`
+where several service branches of the repository hold an active run.
 
 ## Known limitations
 
 The full list is in [STATUS.md](STATUS.md#known-gaps); the ones you are most
 likely to meet:
 
+- A repository that uses Git LFS was not tried. Gvidanto pushes a phase
+  branch with the hooks folder of your checkout switched off, and Git LFS
+  uploads its files from a push hook, so a phase that adds or changes an LFS
+  file would reach GitHub without that file's content.
+- Switching the hooks folder off does not reach what your Git configuration
+  names itself: a content filter, a file-system monitor, and with Git 2.54
+  or newer a hook defined in the configuration (`hook.<name>.command`).
+  Those run as in your own use of Git; the
+  [privacy page](PRIVACY.md#credentials) says with which environment, and
+  names the case to avoid.
+- Git must be 2.32 or newer; `/gvidanto:doctor` fails on an older one whose
+  version it can read.
 - The Planner plans from the target branch as fetched, so work that is
   only in your checkout (another branch, uncommitted files) is not part of
   the project it reads. Push what the run should build on to the target
@@ -921,6 +980,9 @@ likely to meet:
   installation from the GitHub repository was checked on Windows only;
   Linux and Python 3.11 ran the suite in a cloud session.
 - The usage limit is not noticed by the module; record it with `limit`.
+- No comment is written into a pull request. The review reports stay in
+  the records of the run; the text of the pull request names the checks and
+  their exit codes.
 - A run in the local store cannot be handed over to a fresh clone; use
   `--store-branch` when you expect to move.
 - The service branch is offered only where no workflow is active, no sign
@@ -981,8 +1043,9 @@ commit its removal as well.
 template, with `/schedule` or on the scheduled tasks page. Gvidanto cannot see
 or disable it.
 
-**A run and what it leaves.** Pausing and archiving delete nothing. To remove
-the traces of a run:
+**A run and what it leaves.** Pausing and archiving delete nothing, and
+neither does uninstalling the plugin. To remove the traces of a run, in this
+order:
 
 - Close it first: `/gvidanto:pause`, then `/gvidanto:start` and say that the
   active run is to be closed (the Manager runs `archive`).
@@ -996,4 +1059,12 @@ the traces of a run:
 - **The service branch**, when the run used `--store-branch`:
   `git push origin --delete gvidanto/_state/<target>`. It holds the memory of
   every run for that target: delete it only when no run of that target is
-  active.
+  active. Other clones keep the copy they fetched until they prune it
+  (`git fetch --prune`).
+
+Remove the work trees before the folder `.gvidanto/`: deleting the folder
+first leaves their records in Git, and `git worktree prune` then clears
+them. What stays in any case is ordinary history: the commits merged into
+your target branch, and the closed or merged pull requests on GitHub with
+their text. Folders you asked for yourself are yours to delete as well: the
+output of `package --out`, and a demo kept with `demo --keep`.

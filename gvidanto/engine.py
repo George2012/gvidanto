@@ -220,15 +220,27 @@ BLOCKS: Mapping[str, Block] = {
         "The phase is implemented, verified and reviewed, and the merge gate found no reason against a merge. "
         "This run was started with --simulate: it pushes nothing, and its pull requests exist only in the "
         "simulator of this checkout, so there is nothing on the remote to merge, and resume does not change that. "
-        "The simulation ends here; the following phases do not start. Merge the reviewed phase branch yourself if "
-        "you want the change, and start a run without --simulate for the rest of the plan. Only the offline demo "
-        "(gvidanto demo) merges, into a local origin it creates for itself.",
+        "The simulation ends here; the following phases do not start. If you want the change, merge the reviewed "
+        "phase branch yourself and push the target branch; for the rest of the plan, close this run, then start "
+        "one without --simulate. Only the offline demo (gvidanto demo) merges, into a local origin it creates for "
+        "itself.",
         "Do you want to merge the phase branch yourself?",
+    ),
+    "simulation_end": Block(
+        "the phase is ready, and this run is a simulation, so nothing is merged",
+        "The phase is implemented, verified and reviewed, and the merge gate found nothing to fix. This run was "
+        "started with --simulate: it pushes nothing, its pull requests exist only in the simulator of this "
+        "checkout, and it holds no right to merge, because there is nothing on the remote to merge; resume does "
+        "not change that. The simulation ends here; the following phases do not start. The reviewed work is on "
+        "the phase branch in this checkout: if you want the change, merge that branch yourself and push the target "
+        "branch. To carry a plan to the remote, close this run, then start one without --simulate. Only the "
+        "offline demo (gvidanto demo) merges, into a local origin it creates for itself.",
+        "Do you want to keep the phase branch as it is, or close the run?",
     ),
     "merge_right": Block(
         "the right to merge is not in force now",
-        "Rights are checked where they are used. Nothing was merged. The module does not renew a right: start a "
-        "new run and grant it, or merge yourself.",
+        "Rights are checked where they are used. Nothing was merged. The module does not renew a right: merge "
+        "yourself, or close this run and start a new run that is given the right.",
         "Do you want to start a new run with the right to merge?",
     ),
     "merge_method": Block(
@@ -364,13 +376,15 @@ BLOCKS: Mapping[str, Block] = {
     ),
     "right_refused": Block(
         "a right that every phase needs was not granted",
-        "Without pushing and pull requests no phase can be published. Nothing was pushed.",
-        "Do you want to grant the right in a new run?",
+        "Without pushing and pull requests no phase can be published. Nothing was pushed. A right is never "
+        "added to a run under way: close this run and start a new run that is given the right.",
+        "Do you want to close this run and grant the right in a new one?",
     ),
     "right_undecided": Block(
         "a right the plan needs was never decided",
-        "No phase starts while a right of the plan is undecided.",
-        "Do you want to start the run again so that the right is asked?",
+        "No phase starts while a right of the plan is undecided. Close this run and start a new run, so that "
+        "the right is asked.",
+        "Do you want to close this run and start again so that the right is asked?",
     ),
     "target_unread": Block(
         "the target branch could not be read as fetched",
@@ -387,8 +401,8 @@ BLOCKS: Mapping[str, Block] = {
     ),
     "not_converged": Block(
         "clarification did not converge",
-        "The Planner asked for more rounds of questions than a run allows. State the goal more exactly in a "
-        "new run.",
+        "The Planner asked for more rounds of questions than a run allows. Close this run and start a new run "
+        "that states the goal more exactly.",
         "Do you want to restate the goal?",
     ),
     "dispute_unsettled": Block(
@@ -423,13 +437,14 @@ BLOCKS: Mapping[str, Block] = {
     "paid_push": Block(
         "publishing the phase may start paid workflows, and the right for paid resources is not granted",
         "The repository is private and has active workflows, which a push or a pull request may start. Nothing "
-        "was pushed. Disable the workflows, or start a new run and grant the right for paid resources, then resume.",
+        "was pushed. Disable the workflows and resume, or close this run and start a new run that is given the "
+        "right for paid resources.",
         "Do you want to disable the workflows of the repository for this project?",
     ),
     "right_ended": Block(
         "a right that publishing the phase needs is not in force now",
         "Rights are checked where they are used. Nothing was pushed and no pull request was written. The module "
-        "does not renew a right: start a new run and grant it, or close this run.",
+        "does not renew a right: close this run, and start a new run that is given the right if the work is to go on.",
         "Do you want to start a new run with the right?",
     ),
     "deploy_push": Block(
@@ -437,7 +452,7 @@ BLOCKS: Mapping[str, Block] = {
         "The repository has environments or recorded deployments, publishes GitHub Pages, or those signs could "
         "not be read and may exist; a pushed branch may start a deployment. Nothing was pushed. Where a deployment "
         "hook exists, remove it for this project and resume. Otherwise, and always where the signs cannot be "
-        "read, start a new run and grant the right to deploy.",
+        "read, close this run and start a new run that is given the right to deploy.",
         "Do you want to grant the right to deploy in a new run?",
     ),
     "push_target": Block(
@@ -1155,7 +1170,14 @@ BLOCKED_SETTLE_SECONDS = 10.0
 #: Added to a refused gate that names the right to merge among other reasons.
 _RIGHT_ADVICE = (
     "The right to merge is never added to a run under way: once the other reasons are gone, merge the pull request "
-    "yourself, or start a new run with the right."
+    "yourself, or close this run and start a new run with the right."
+)
+
+#: The same place in a run that pushes nothing: no pull request exists outside this checkout.
+_SIMULATION_ADVICE = (
+    "This run was started with --simulate: it pushes nothing, so it holds no right to merge and there "
+    "is no pull request on GitHub to merge. Once the other reasons are gone, the simulation ends at this gate with "
+    "the reviewed work on its phase branch."
 )
 
 
@@ -3127,7 +3149,7 @@ class Engine:
                     pass
                 elif rest:
                     # A push to GitHub carries the user's credentials: it is sent from the
-                    # user's checkout, and no hook runs (D-044).
+                    # user's checkout, with the hooks folder off (D-044).
                     workspace.push_commit(self.project, branch, sha=head, runner=self.runner)
                 else:
                     workspace.push_branch(self._worktree(record), branch, sha=head, runner=self.runner)
@@ -3454,9 +3476,17 @@ class Engine:
         # no answer to a consent to those that ended, was given for something else or was never given.
         about = {item.right for item in decision.refusals if item.right is not None}
         if codes and codes <= gate.RIGHTS and about == {"merge"}:
+            if not state["repo"]["push"]:
+                # A run that pushes nothing is not asked for the right to merge (a right that cannot be
+                # used is not asked for), so its absence is no finding and "merge it on GitHub" no advice:
+                # the simulation ends here, as it does when the gate allows (``merge_without_push``).
+                detail = f"pull request #{record['pr']} at {_short(decision.head)} on {_short(decision.base)}"
+                return [*earlier, event, _block(state, "simulation_end", now=now, detail=detail)]
             # Nothing is left to fix: the owner merges, or starts a run that may.
             return [*earlier, event, _block(state, "gate_right", now=now, detail=reasons, recheck=True)]
-        advice = _RIGHT_ADVICE if about == {"merge"} else ""
+        advice = ""
+        if about == {"merge"}:
+            advice = _RIGHT_ADVICE if state["repo"]["push"] else _SIMULATION_ADVICE
         return [*earlier, event, _block(state, "gate_refused", now=now, detail=reasons, recheck=True, advice=advice)]
 
     def _target_results(self, hub: Any, merge_sha: str) -> ciwait.Results:
@@ -3842,7 +3872,7 @@ class Engine:
             return self._open_dispute(state, phase_id, result, disputed, now)
 
         worktree = self._worktree(record)
-        git = Git(str(worktree), runner=self.runner)
+        git = workspace.tree_reader(worktree, self.runner)
         if git.current_branch() != record["branch"]:
             raise StateError(f"the work tree of phase {phase_id} is not on its branch {record['branch']}")
         recorded = record["head_sha"] or record["base_sha"]
@@ -3937,7 +3967,7 @@ class Engine:
                         f"the agreed check {check['id']} passes on the base of the phase ({_short(base)}): the "
                         "failure came with the change of this phase"
                     )
-        left = Git(str(self._worktree(record)), runner=self.runner).dirty_paths()
+        left = workspace.tree_reader(self._worktree(record), self.runner).dirty_paths()
         if left:
             found.append(f"left uncommitted in the work tree: {_names(sorted(left))}")
         blocked = result["blocked"]

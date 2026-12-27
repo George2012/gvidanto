@@ -1004,7 +1004,8 @@ def pr_body(state: dict[str, Any], phase_id: str) -> str:
             lines.append(f"Not run, because the owner did not agree to them: {', '.join(verification['not_agreed'])}.")
     lines += [
         "",
-        "The pull request is reviewed independently before any merge. Gvidanto does not merge in this version.",
+        "The pull request is reviewed independently before any merge. Gvidanto merges it only when the owner "
+        "gave this run the right to merge and the merge gate passed; otherwise the merge is the owner's.",
         "",
     ]
     return redact("\n".join(lines))

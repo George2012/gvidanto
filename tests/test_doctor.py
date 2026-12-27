@@ -451,8 +451,20 @@ class LimitsTest(unittest.TestCase):
     def test_public_visibility_is_a_limit(self) -> None:
         scenario = Scenario(self)
         scenario.routes["repos/octo/demo"] = gh_reply(200, repo_info(visibility="public"))
-        self.assertIn("visibility.public", limit_ids(scenario.run()))
+        report = scenario.run()
+        self.assertIn("visibility.public", limit_ids(report))
         self.assertNotIn("visibility.public", limit_ids(Scenario(self).run()))
+        # The sentence names what is public and the option a public service branch needs (D-109).
+        text = next(item["text"] for item in report.limits if item["id"] == "visibility.public")
+        self.assertIn("visible to everyone", text)
+        self.assertIn("--store-public", text)
+        self.assertNotIn("never", text)
+
+    def test_a_missing_state_branch_names_the_option_that_creates_it(self) -> None:
+        item = cap(Scenario(self).run(), "github.state_branch")
+        self.assertIn("does not exist yet", item.detail)
+        self.assertIn("--store-branch", item.detail)
+        self.assertNotIn("permission", item.detail)
 
     def test_existing_state_branch_is_recognised(self) -> None:
         scenario = Scenario(self)
@@ -488,6 +500,26 @@ class BlockingProblemsTest(unittest.TestCase):
         self.assertIn("env.gh", report.blocking)
         self.assertEqual(cap(report, "github.repo").status, doctor.NOT_RUN)
         self.assertEqual([c for c in scenario.runner.calls if is_gh_api(c.argv)], [])
+
+    def test_a_git_that_ignores_the_protections_blocks(self) -> None:
+        """P9, review finding H2: below 2.32 Git ignores the settings that switch hooks and helpers off."""
+        for line, old in (("git version 2.30.2\n", True), ("git version 2.31.9.windows.1\n", True),
+                          ("git version 2.32.0\n", False), ("git version 2.39.2.windows.1\n", False),
+                          ("git version 3.0.0\n", False), ("some other output\n", False)):
+            with self.subTest(line=line.strip()):
+                scenario = Scenario(self)
+                scenario.tools["git"] = Reply(0, line, "")
+                report = scenario.run()
+                item = cap(report, "env.git")
+                if old:
+                    self.assertEqual(item.status, doctor.FAIL)
+                    self.assertIn("Git 2.32 or newer is required", item.detail)
+                    self.assertIn("env.git", report.blocking)
+                    self.assertEqual(cap(report, "project.repo").status, doctor.NOT_RUN)
+                    self.assertIn("missing or too old", cap(report, "project.repo").detail)
+                else:
+                    self.assertEqual((item.status, item.detail), (doctor.PASS, line.strip()))
+                    self.assertNotIn("env.git", report.blocking)
 
     def test_missing_git_blocks_and_skips_the_project(self) -> None:
         scenario = Scenario(self)

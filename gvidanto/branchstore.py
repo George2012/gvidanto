@@ -130,7 +130,7 @@ class BranchStore(LocalStore):
         self.remote = remote
         self.branch = store_branch(target)
         self._git = Git(self.project, runner=runner, timeout=REMOTE_TIMEOUT)
-        # The store's pushes carry the user's credentials: no hook runs on them (D-044).
+        # The store's pushes carry the user's credentials: the hooks folder is off for them (D-044).
         self._writer = GitWrite(self.project, runner, env=no_hook_env())
         self._staged: dict[str, bytes] | None = None
         #: Whether this store has moved the branch of the remote.

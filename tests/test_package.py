@@ -20,6 +20,9 @@ from _support import ROOT
 import gvidanto
 from gvidanto import paths
 
+#: The directories whose files are sources of this repository (the root files are added apart).
+SOURCE_TOPS = (".claude-plugin", "agents", "docs", "gvidanto", "scripts", "skills", "templates", "tests")
+
 FRONTMATTER = re.compile(r"\A---\n(.*?)\n---\n", re.DOTALL)
 
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
@@ -191,6 +194,23 @@ class ManifestTest(unittest.TestCase):
         self.assertEqual(self.manifest["version"], gvidanto.__version__)
         self.assertRegex(self.manifest["version"], r"^\d+\.\d+\.\d+$")
 
+    def test_the_listing_fields_point_into_this_repository(self) -> None:
+        """P9-AC1, P9-AC2: the links and the icon the plugin directory shows, and no private address."""
+        repository = self.manifest["repository"]
+        self.assertEqual(self.manifest["supportUrl"], repository + "/issues")
+        for key, target in (("documentationUrl", "docs/GUIDE.md"), ("privacyPolicyUrl", "docs/PRIVACY.md")):
+            with self.subTest(field=key):
+                self.assertEqual(self.manifest[key], f"{repository}/blob/main/{target}")
+                self.assertTrue((ROOT / target).is_file())
+        icon = self.manifest["icon"]
+        self.assertTrue(icon.startswith("./"))
+        self.assertTrue((ROOT / icon).is_file())
+        owner = repository.rstrip("/").split("/")[-2]
+        self.assertEqual(self.manifest["author"], {"name": owner, "url": "https://github.com/" + owner})
+        # No e-mail address anywhere in the manifests: support is the issue tracker (owner decision).
+        for name in ("plugin.json", "marketplace.json"):
+            self.assertNotIn("@", (ROOT / ".claude-plugin" / name).read_text(encoding="utf-8"))
+
     def test_fields_the_validator_warns_about_are_present(self) -> None:
         for key in ("description", "author"):
             self.assertTrue(self.manifest.get(key), key)
@@ -265,15 +285,33 @@ class LayoutTest(unittest.TestCase):
         self.assertIn('--repo "${CLAUDE_PROJECT_DIR}"', text)
         self.assertIn("Change nothing", text)
 
-    def test_line_endings_are_normalised(self) -> None:
-        self.assertIn("eol=lf", (ROOT / ".gitattributes").read_text(encoding="utf-8"))
+    def test_no_attribute_rewrites_file_contents(self) -> None:
+        # P9-AC1: the plugin directory stops at an attribute that rewrites file contents, so line
+        # endings are not converted at all and every file is checked out as it was committed.
+        rules = [line.split() for line in (ROOT / ".gitattributes").read_text(encoding="utf-8").splitlines()
+                 if line.strip() and not line.lstrip().startswith("#")]
+        self.assertEqual(rules, [["*", "-text"]])
+
+    def test_text_files_are_committed_with_lf(self) -> None:
+        # Nothing normalises line endings any more, so the files themselves are checked.
+        found = [path for top in SOURCE_TOPS for path in (ROOT / top).rglob("*")] + list(ROOT.iterdir())
+        found.append(ROOT / ".claude" / "CLAUDE.md")
+        for path in sorted(found):
+            if path.is_file() and "__pycache__" not in path.parts and path.suffix != ".png":
+                with self.subTest(file=path.relative_to(ROOT).as_posix()):
+                    self.assertNotIn(b"\r", path.read_bytes())
+
+    def test_the_notes_for_working_on_this_repository_are_not_at_the_plugin_root(self) -> None:
+        # P9-AC1: a CLAUDE.md at the plugin root is not loaded as plugin context and the validator
+        # warns about it; the notes for working on this repository live under .claude/.
+        self.assertFalse((ROOT / "CLAUDE.md").exists())
+        self.assertTrue((ROOT / ".claude" / "CLAUDE.md").is_file())
 
     def test_no_file_reaches_256_kib(self) -> None:
         # The plugin directory flags a file of 256 KiB or more for review, images and fonts apart.
         # A source that grows that far is split by behaviour, as the tests of the engine were (P9-AC1).
         limit = 256 * 1024
-        tops = (".claude-plugin", "agents", "docs", "gvidanto", "scripts", "skills", "templates", "tests")
-        found = [path for top in tops for path in (ROOT / top).rglob("*")] + list(ROOT.iterdir())
+        found = [path for top in SOURCE_TOPS for path in (ROOT / top).rglob("*")] + list(ROOT.iterdir())
         large = {
             path.relative_to(ROOT).as_posix(): path.stat().st_size
             for path in found

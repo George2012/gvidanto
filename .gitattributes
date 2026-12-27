@@ -1,3 +1,4 @@
-* text=auto eol=lf
-*.png binary
-*.zip binary
+# Every file is checked out byte for byte as committed: no attribute here rewrites
+# file contents, which the plugin directory refuses. Text files are committed with
+# LF line endings; tests/test_package.py checks both.
+* -text
