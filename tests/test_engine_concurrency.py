@@ -17,6 +17,7 @@ from _engine_support import (  # noqa: F401  (setUpModule is called by unittest)
     setUpModule,
 )
 
+from gvidanto import branchstore
 from gvidanto.branchstore import MARKER_NAME, BranchStore
 from gvidanto.engine import Engine
 from gvidanto.errors import GvidantoError, StateError, StoreConflict
@@ -240,6 +241,60 @@ class SameIdentifierTest(ConcurrentScenario):
             self.start_in(checkout, store="local", simulate=True, project="same-run")
         self.assertTrue([name for name in kept if name.startswith("run/")], sorted(kept))
         self.assert_the_other_run_is_whole(checkout, kept)
+
+
+class InterruptedCopyTest(ConcurrentScenario):
+    """A copy of the branch that stops partway never keeps the checkout from the run."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.drive(real=True)
+        self.clock.advance(3 * 3600)
+
+    def test_a_write_that_fails_leaves_a_checkout_that_works(self) -> None:
+        for number, (name, command) in enumerate(COMMANDS.items()):
+            for fault in (PermissionError, KeyboardInterrupt):
+                if name == "archive" and number and fault is KeyboardInterrupt:
+                    continue  # the run is closed by now
+                with self.subTest(command=name, fault=fault.__name__):
+                    checkout = self.clone(f"fails {name} {fault.__name__}")
+                    real = branchstore.replace_file
+
+                    def failing(source: Any, target: Any) -> None:
+                        if Path(target).name == "state.json":
+                            raise fault("interrupted")
+                        real(source, target)
+
+                    with mock.patch.object(branchstore, "replace_file", failing), self.assertRaises(fault):
+                        command(self.engine_in(checkout))
+                    self.assertEqual([path for path in contents(checkout) if path.endswith(".tmp")], [])
+                    if name != "archive":
+                        self.clock.advance(3 * 3600)
+                        command(self.engine_in(checkout))
+
+    def test_a_killed_process_leaves_a_copy_that_the_next_command_completes(self) -> None:
+        for last in ("gvidanto.json", "state.json"):
+            with self.subTest(killed_after=last):
+                checkout = self.clone(f"killed after {last}")
+                real = branchstore._write_bytes
+
+                def killed(path: Path, data: bytes) -> None:
+                    real(path, data)
+                    if path.name == last:
+                        (path.parent / f"{path.name}.1.tmp").write_bytes(data[:1])
+                        raise KeyboardInterrupt
+
+                # A killed process runs no cleanup.
+                with mock.patch.object(branchstore, "_write_bytes", killed), \
+                        mock.patch.object(BranchStore, "forget", return_value=None), \
+                        self.assertRaises(KeyboardInterrupt):
+                    self.engine_in(checkout).resume()
+                self.clock.advance(3 * 3600)
+                self.assertTrue(self.engine_in(checkout).resume().action)
+                self.assertIsInstance(self.engine_in(checkout).store, BranchStore)
+                # Under projects/ a leftover would count as a file of the store; beside the index it does not.
+                left = [path for path in contents(checkout) if path.startswith("projects/") and path.endswith(".tmp")]
+                self.assertEqual(left, [])
 
 
 class RecoveryTest(ConcurrentScenario):

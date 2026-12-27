@@ -84,11 +84,15 @@ def _blob_id(data: bytes, like: str) -> str:
 def _write_bytes(path: Path, data: bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(f"{path.name}.{os.getpid()}.tmp")
-    with open(temporary, "wb") as handle:
-        handle.write(data)
-        handle.flush()
-        os.fsync(handle.fileno())
-    replace_file(temporary, path)
+    try:
+        with open(temporary, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        replace_file(temporary, path)
+    except BaseException:
+        _remove(temporary)  # left behind it would count as a file of the store
+        raise
 
 
 class BranchStore(LocalStore):
@@ -473,6 +477,9 @@ class BranchStore(LocalStore):
             # No copy was here: a file that would be replaced or removed belongs to someone else.
             self._refuse_foreign(extra + [name for name, _ in stale if os.path.lexists(self.root / name)])
             _write_bytes(self.root / CLAIM_NAME, self._claim)
+            # Marked as a copy before its first file: a copy that stops partway is completed by the next
+            # command, never taken for a local store.
+            self._set_marker(None)
         ours = _read_bytes(self.root / CLAIM_NAME) == self._claim
         for name, data in contents:
             if ours and (name in self._added or not os.path.lexists(self.root / name)):
