@@ -175,6 +175,16 @@ class PublicDocumentsTest(unittest.TestCase):
         for decision in ("| D-013 |", "| D-080 |", "| D-081 |", "| D-090 |", "| D-112 |"):
             self.assertIn(decision, decisions)
 
+    def test_no_document_reads_the_withdrawn_authorisation_as_current(self) -> None:
+        """D-112: wherever D-090 is named, the same paragraph or table row says it was withdrawn."""
+        for name in ("README.md", "docs/GUIDE.md", "docs/PLAN.md", "docs/STATUS.md", "docs/DECISIONS.md",
+                     ".claude/CLAUDE.md"):
+            text = (ROOT / name).read_text(encoding="utf-8")
+            for block in re.split(r"\n\s*\n|\n(?=\||- )", text):
+                if "D-090" in block:
+                    with self.subTest(document=name, block=block[:80]):
+                        self.assertIn("D-112", block)
+
     def test_every_link_of_the_readme_works_in_the_package_too(self) -> None:
         """Review round 2 of P4, N3: the packaged README links only files the package holds, else the repository."""
         from gvidanto import package

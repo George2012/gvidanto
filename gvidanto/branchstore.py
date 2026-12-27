@@ -322,6 +322,12 @@ class BranchStore(LocalStore):
             )
         return value
 
+    def remember(self) -> None:
+        """Note in this checkout which service branch it uses. Nothing of the branch is read or written."""
+        if self._marker() is None:
+            self.root.mkdir(parents=True, exist_ok=True)
+            self._set_marker(None)
+
     def _set_marker(self, commit: str | None) -> None:
         value = {"schema": MARKER_SCHEMA, "remote": self.remote, "branch": self.branch, "commit": commit}
         write_text_atomic(self.root / MARKER_NAME, dump_json(value))

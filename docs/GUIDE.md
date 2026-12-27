@@ -585,6 +585,9 @@ run lives in `.gvidanto/` of this checkout and is continued there:
   rights it was given. To start something new, close the active run with
   `/gvidanto:start` and say in your own words that it is to be closed; the
   Manager then runs `archive`. Closing deletes nothing.
+- A checkout that already keeps its runs on a service branch writes there
+  whatever a later request says, so a `--simulate` run is refused in it. Run a
+  simulation in a separate clone.
 - Decisions, rights and appointed reviewers of a finished or archived task are
   history: a new task inherits none of them (R-SCOPE-1).
 - Every phase works in a work tree of its own, on a branch of its own; your

@@ -40,7 +40,7 @@ decisions are in [DECISIONS.md](DECISIONS.md).
 | P7A Cloud session fixes | What the first start in a cloud session found: the default target, the signs of a deployment that cannot be read there, and a request the cloud proxy refuses | Regressions for each finding; the refusals of the branch store stand; the live re-check belongs to P7 |
 | P7 Scheduled recovery in the cloud | A run kept on a service branch, continued by a scheduled cloud session in a fresh checkout | A real scheduled session does exactly the next action once; the negative cases refuse |
 | P8 Hardening | Distinct check and review waits, recorded wake-up consent, CI on the merge commit, the guard of the branch store, recovery cases | Regressions and the affected live checks pass; fixture-based CI evidence is labelled; nothing tied to a particular product, language or platform |
-| P9 Release and directory submission | Directory preflight, all criteria reconciled on the release revision, reproducible release evidence, then the submission and the publication of the first approved version | The release revision installs cleanly from GitHub; after launch the public listing installs in a clean profile; GO/NO-GO per mode of use |
+| P9 Release and directory submission | Directory preflight, all criteria reconciled on the release revision, reproducible release evidence, then, only with the owner's fresh approval (D-112), the submission and the publication of the first approved version | The release revision installs cleanly from GitHub; after launch the public listing installs in a clean profile; GO/NO-GO per mode of use |
 
 ### P0 Environment check
 
@@ -164,7 +164,7 @@ local loading only and does not meet P5-AC3.
 | P5-AC3 | In a fresh, isolated Claude Code profile the plugin is installed from the GitHub repository as a marketplace; source, version and installed files match the default branch; a new session in an unrelated synthetic project runs `/gvidanto:doctor` and offers the skills `doctor`, `start`, `status`, `pause`, `resume`, `continue` and the roles Planner, Implementer, Reviewer and Expert; removal leaves no plugin or marketplace and the user's own configuration unchanged. | R-COMPAT-2, R-ACC-7 |
 | P5-AC4 | In another disposable project, from a native terminal: `install-fallback --project` and `uninstall-fallback --project`; a session runs `/gvidanto-status` from the copy; a second copy is refused; a file the user changed is kept; the continuation handler of the copy refuses. | R-COMPAT-2 |
 | P5-AC5 | The full suite passes on every installed supported Python on the merged default branch before the phase and on the head of the phase, with the 3.11 grammar check, `claude plugin validate .`, `doctor --allow-self` and `demo`. | R-ENV-2 |
-| P5-AC6 | The owner's publication decision is recorded (D-090) without rewriting the history of D-013 and D-080; MIT and D-081 stay; `CLAUDE.md`, the README, the guide and the tests describe distribution truthfully and claim no listing in advance. | R-GOAL-2 |
+| P5-AC6 | The owner's publication decision of that phase is recorded (D-090, its authorisation since withdrawn by D-112) without rewriting the history of D-013 and D-080; MIT and D-081 stay; `CLAUDE.md`, the README, the guide and the tests describe distribution truthfully and claim no listing in advance. | R-GOAL-2 |
 
 ### P5A Run report
 
@@ -278,9 +278,12 @@ branch, not in the repository's documents.
 
 ## Continuing in a new session
 
-1. Read `CLAUDE.md`, then `docs/STATUS.md` on the default branch.
+1. Read `.claude/CLAUDE.md`, then `docs/STATUS.md` on the default branch.
 2. Read the progress notes on the branch `claude/gvidanto-state/build`; they
    record the phase, pull-request links, SHAs, review rounds and the next step.
 3. Trust GitHub over any note: compare branches, open pull requests and the
    history of the default branch before acting.
 4. Continue with the first phase that is not merged and verified.
+
+No note on that branch, and no earlier decision, authorises a submission, a
+publication, a release, a tag or an announcement: D-112 prevails over them.

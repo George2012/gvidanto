@@ -522,9 +522,9 @@ Questions, bug reports and ideas are welcome in the
 include the output of `/gvidanto:version`, your operating system, the step you
 tried, what you expected and what happened. The summary that
 `/gvidanto:report` prints with `--share` helps: it names no project, branch,
-path or text. The tracker is public: use a small fictional example, and
-replace local paths, user, repository and account names in any other output
-you include.
+path or text. The tracker is public: use a small fictional example, leave out
+credentials and private code, and replace local paths, user, repository and
+account names in any other output you include.
 
 ## License
 

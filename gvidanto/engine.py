@@ -1611,16 +1611,20 @@ class Engine:
             fetched = workspace.target_commit(self.project, target, fetch=push, runner=self.runner)
         except GitError as error:
             raise ProjectError(self._unread(target, error)) from error
-        if wanted["store"] == "branch":
+        # A checkout that already keeps its runs on a service branch writes there whatever the request
+        # says, so a new run there passes the same checks as one that asks for the branch.
+        if wanted["store"] == "branch" or isinstance(self.store, BranchStore):
             self._use_branch_store(target, backend, push, host, slug, public=wanted["store_public"],
                                    deploy_unknown=wanted["store_deploy_unknown"])
             active = self.store.read_only_index()["active"]
+            # Before anything is written into the run directory, as in every other way a checkout
+            # comes to a run: its files are never left untracked and not ignored.
+            workspace.ensure_excluded(self.project, runner=self.runner)
             if active is not None:
                 # Another checkout started a run on this service branch: it is shown, not doubled.
+                # Which branch that is stays noted here, so that the owner can resume or close it.
+                self.store.remember()
                 return self._existing_run(active, wanted)
-            # Before the copy of the branch is written into the run directory, as in every other way a
-            # checkout comes to a run: its files are never left untracked and not ignored.
-            workspace.ensure_excluded(self.project, runner=self.runner)
         detection = intake.detect(plan_text, from_plan_flag=True) if plan_text is not None else intake.detect(
             wanted["text"]
         )
@@ -2639,15 +2643,17 @@ class Engine:
         the request says ``store_deploy_unknown: true``. Signs that were read
         are never set aside by that option (D-092).
         """
-        if isinstance(self.store, BranchStore):
-            return
+        kept = self.store if isinstance(self.store, BranchStore) else None
         alternative = "; start without store=branch to keep the run in this checkout"
-        if (self.root / INDEX_NAME).exists():
+        if kept is not None:
+            alternative = "; a separate clone keeps its runs locally"
+        elif (self.root / INDEX_NAME).exists():
             raise StateError("this checkout already keeps runs in the local store" + alternative)
         if not push or backend not in ("rest", "sim"):
-            raise ProjectError("a service branch needs a repository on GitHub that the run pushes to; a run with "
-                               "--simulate pushes nothing" + alternative)
-        branch = workspace.store_branch(target)
+            where = f"this checkout keeps its runs on {kept.branch}, and " if kept is not None else ""
+            raise ProjectError(where + "a service branch needs a repository on GitHub that the run pushes to; a run "
+                               "with --simulate pushes nothing, so nothing was started" + alternative)
+        branch = kept.branch if kept is not None else workspace.store_branch(target)
         state = {"repo": {"backend": backend, "host": host, "slug": slug}}
         hub = self._hub(state)
         try:
@@ -2695,9 +2701,10 @@ class Engine:
                 "the repository does not allow a service branch safely: " + "; ".join(problems) + alternative,
                 detail={"problems": problems},
             )
-        self.store = BranchStore(self.root, self.project, target=target, remote="origin", clock=self.clock,
-                                 runner=self.runner,
-                                 repo=(str(host), str(slug)) if backend == "rest" else None)
+        if kept is None:
+            self.store = BranchStore(self.root, self.project, target=target, remote="origin", clock=self.clock,
+                                     runner=self.runner,
+                                     repo=(str(host), str(slug)) if backend == "rest" else None)
 
     def _backend(self, git: Git, simulate: bool, local_remote_push: bool) -> tuple[str | None, str | None, str, bool]:
         """Host, repository, backend and whether phase branches are pushed."""

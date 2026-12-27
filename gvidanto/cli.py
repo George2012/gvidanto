@@ -101,8 +101,8 @@ def build_parser() -> argparse.ArgumentParser:
     cmd = _run_parser(
         commands,
         "start",
-        "start a run, or show the next step of the active one",
-        "Start a run in the project. With a run already active nothing is replaced: its next step is shown.",
+        "start a run, or show the active one",
+        "Start a run in the project. A run already active is shown or refused, never continued.",
     )
     source = cmd.add_mutually_exclusive_group(required=True)
     source.add_argument("--request-json", metavar="FILE", help="the request as a JSON file inside the project")

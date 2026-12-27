@@ -36,7 +36,7 @@ from _engine_support import (  # noqa: F401  (setUpModule is called by unittest)
 from gvidanto import workspace
 from gvidanto.branchstore import BranchStore
 from gvidanto.engine import Engine
-from gvidanto.errors import GvidantoError, StateError
+from gvidanto.errors import GvidantoError, ProjectError, StateError
 
 RIGHTS = ("push", "pull_request", "merge")
 WRITES = ("create_pull", "update_pull", "create_comment", "merge_pull")
@@ -260,20 +260,85 @@ class BranchRunTest(RealRunTest):
         with mock.patch.object(BranchStore, "save", save), self.assertRaises(Interrupted):
             self.hand_in(result)
 
-    def test_a_fresh_checkout_writes_nothing(self) -> None:
-        self.drive(real=True)
+    def fresh_clone(self) -> Path:
         clone = self.base / "fresh clone"
         real_git(self.base, "clone", "--quiet", str(self.origin), str(clone))
-        self.clock.advance(3 * 3600)
-        before, origin = tree(clone, skip=(".git",)), self.git(self.origin, "for-each-ref")
-        engine = Engine(clone, clock=self.clock, ids=self.ids, plugin_root=self.run_engine().plugin_root,
-                        runner=self.runner, github=self.sim_double)
+        real_git(clone, "config", "user.name", "Test")
+        real_git(clone, "config", "user.email", "test@example.invalid")
+        self.clock.advance(3 * 3600)  # the lease of the session that started the run has ended
+        return clone
+
+    def engine_at(self, clone: Path) -> Engine:
+        return Engine(clone, clock=self.clock, ids=self.ids, plugin_root=self.run_engine().plugin_root,
+                      runner=self.runner, github=self.sim_double)
+
+    def start_in(self, clone: Path, **request: Any) -> Any:
+        """``start --store-branch`` as the skill hands it in: the request is a file in the run directory."""
+        write(clone / ".gvidanto" / "run" / "inbox" / "request.json", "{}")
+        asked = {"text": "Add something else", "store": "branch", **request}
+        if asked.get("simulate"):
+            return self.engine_at(clone).start(asked, local_remote_push=True)
+        # A real request: the origin of the test is a directory, so the GitHub repository is stood in for.
+        with mock.patch.object(Engine, "_backend", return_value=("github.com", "example/reports", "rest", True)):
+            return self.engine_at(clone).start(asked)
+
+    def assert_only_noted(self, clone: Path, origin: str) -> None:
+        """The checkout knows its branch and nothing more: no run file, nothing Git would offer to commit."""
+        self.assertEqual(self.git(self.origin, "for-each-ref"), origin)
+        self.assertEqual(real_git(clone, "status", "--porcelain", "-uall"), "")
+        self.assertTrue((clone / ".gvidanto" / "branch-store.json").is_file())
+        self.assertFalse((clone / ".gvidanto" / "gvidanto.json").exists())
+        self.assertFalse((clone / ".gvidanto" / "projects").exists())
+
+    def test_a_fresh_checkout_changes_no_run(self) -> None:
+        self.drive(real=True)
+        clone = self.fresh_clone()
+        origin = self.git(self.origin, "for-each-ref")
         with self.assertRaises(StateError) as caught:
-            engine.start({"text": "Add something else", "store": "branch", "simulate": True},
-                         local_remote_push=True)
+            self.start_in(clone, simulate=True)
         self.assertEqual(caught.exception.code, "RUN_CONFLICT", str(caught.exception))
-        self.assertEqual((tree(clone, skip=(".git",)), self.git(self.origin, "for-each-ref")), (before, origin))
-        self.assertEqual(self.pulls(), [])
+        self.assert_only_noted(clone, origin)
+
+    def test_the_run_a_conflict_found_can_be_closed_from_that_checkout(self) -> None:
+        self.drive(real=True)
+        clone = self.fresh_clone()
+        with self.assertRaises(StateError):
+            self.start_in(clone, plan_only=True)
+        self.assertTrue(self.engine_at(clone).archive({"quote": "close it"}))
+
+    def test_with_several_service_branches_a_start_that_names_one_lets_resume_find_it(self) -> None:
+        self.drive(real=True)
+        self.git(self.origin, "update-ref", "refs/heads/gvidanto/_state/other", "refs/heads/gvidanto/_state/main")
+        clone = self.fresh_clone()
+        with self.assertRaisesRegex(StateError, "several service branches"):
+            self.engine_at(clone).resume()
+        origin = self.git(self.origin, "for-each-ref")
+        result = self.start_in(clone, target="main")
+        self.assertTrue(result.action["inputs"]["resumed_existing"])
+        self.assert_only_noted(clone, origin)
+        self.assertIsNotNone(self.engine_at(clone).store.read_only_index()["active"])
+
+    def test_after_the_run_is_closed_a_simulation_writes_nothing_to_the_service_branch(self) -> None:
+        self.drive(real=True)
+        self.run_engine().archive({"quote": "close it"})
+        for mode in (SIMULATE, BOTH):
+            with self.subTest(mode=mode):
+                before = self.snapshot()
+                with self.assertRaisesRegex(ProjectError, "pushes nothing"):
+                    self.run_engine().start({"text": "Try it in a simulation", **mode})
+                after = self.snapshot()
+                for key in ("origin", "pulls", "writes", "pushes", "run files", "worktrees", "product", "branches"):
+                    self.assertEqual(after[key], before[key], f"start {mode} changed: {key}")
+
+    def test_a_new_run_on_a_remembered_branch_passes_the_same_checks(self) -> None:
+        self.drive(real=True)
+        self.run_engine().archive({"quote": "close it"})
+        before = self.git(self.origin, "for-each-ref")
+        self.sim_double.set_repo(full_name="example/reports", private=False)
+        with mock.patch.object(Engine, "_backend", return_value=("github.com", "example/reports", "rest", True)):
+            with self.assertRaisesRegex(ProjectError, "public"):
+                self.run_engine().start({"text": "The next task"})
+        self.assertEqual(self.git(self.origin, "for-each-ref"), before)
 
 
 def report_text(inputs: dict[str, Any]) -> str:
