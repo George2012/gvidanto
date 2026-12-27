@@ -19,17 +19,17 @@ from unittest import mock
 
 from _support import real_git
 from _engine_support import (  # noqa: F401  (setUpModule is called by unittest)
-    APP,
-    BYE,
-    BYE_TEST,
-    FlakyStore,
     Interrupted,
-    Scenario,
+    ModeScenario,
+    RIGHTS,
+    SIMULATE,
+    PLAN_ONLY,
+    BOTH,
+    EXECUTE,
     plan_payload,
-    report,
+    report_text,
     setUpModule,
     survey_payload,
-    tree,
     write,
 )
 
@@ -37,128 +37,6 @@ from gvidanto import workspace
 from gvidanto.branchstore import BranchStore
 from gvidanto.engine import Engine
 from gvidanto.errors import GvidantoError, ProjectError, StateError
-
-RIGHTS = ("push", "pull_request", "merge")
-WRITES = ("create_pull", "update_pull", "create_comment", "merge_pull")
-
-#: What a new request can ask for, as ``start`` receives it.
-SIMULATE = {"simulate": True}
-PLAN_ONLY = {"plan_only": True}
-BOTH = {"simulate": True, "plan_only": True}
-EXECUTE: dict[str, Any] = {}
-
-
-class ModeScenario(Scenario):
-    """Runs driven to a stage, and everything a new request could have changed."""
-
-    push = True
-    store_kind = "local"
-
-    def setUp(self) -> None:
-        super().setUp()
-        self.sim_double = self.engine().github
-        # ``origin`` is a directory on this machine: the check that it is the repository of the run is
-        # stood in for, as in the other tests that push for a run against GitHub.
-        patcher = mock.patch.object(Engine, "_push_target_problem", return_value=None)
-        patcher.start()
-        self.addCleanup(patcher.stop)
-        patcher = mock.patch.object(BranchStore, "_check_push_target", return_value=None)
-        patcher.start()
-        self.addCleanup(patcher.stop)
-
-    def run_engine(self, **options: Any):
-        return self.engine(github=self.sim_double, **options)
-
-    def drive(self, *, real: bool, rights: Sequence[str] = RIGHTS) -> Any:
-        """A run up to the Implementer's action; ``real`` makes it a run against GitHub."""
-        request = {"store": self.store_kind} if self.store_kind == "branch" else {}
-        result = self.answer(self.submit(self.start(**request), survey_payload(permissions=rights)))
-        result = self.submit(result, plan_payload(permissions=rights))
-        result = self.submit(result, {})
-        self.assertEqual(result.action["action"], "IMPLEMENT", result.action)
-        if real:
-            self.make_real()
-            result = self.note(self.run_engine().step())
-        write(Path(result.action["inputs"]["worktree"]) / "app.py", APP + BYE)
-        write(Path(result.action["inputs"]["worktree"]) / "tests" / "test_bye.py", BYE_TEST)
-        return result
-
-    def make_real(self) -> None:
-        """The stored run becomes one against a repository on GitHub, rights included."""
-        self.sim_double.set_repo(full_name="example/reports")
-        store = self.engine().store
-        state = store.load(str(store.active_project()))
-        state["repo"].update(backend="rest", host="github.com", slug="example/reports")
-        for grant in state["grants"]:
-            grant["scope"]["repo"] = "example/reports"
-        store.save(state, expected_revision=state["revision"])
-
-    def hand_in(self, result: Any, **options: Any) -> Any:
-        action = result.action
-        return self.run_engine(**options).submit(action["action"], action["expected_revision"], '{"summary": "bye"}')
-
-    # -- interruptions -----------------------------------------------------------
-
-    def interrupt_by_save(self, result: Any, number: int) -> None:
-        """Die at the n-th save after the Implementer's result came in."""
-        with self.assertRaises(Interrupted):
-            self.hand_in(result, store=FlakyStore(self.root, self.clock, fail_on=number))
-
-    def interrupt_at(self, result: Any, target: Any, name: str) -> None:
-        """Die where ``name`` of ``target`` would be called."""
-        with mock.patch.object(target, name, side_effect=Interrupted(name)), self.assertRaises(Interrupted):
-            self.hand_in(result)
-
-    # -- what may not change -------------------------------------------------------
-
-    def snapshot(self) -> dict[str, Any]:
-        return {
-            "origin": self.git(self.origin, "for-each-ref"),
-            "pulls": self.pulls(),
-            "writes": [name for name, _ in self.sim_double.calls if name in WRITES],
-            "pushes": [call for call in self.runner.calls if "push" in call],
-            "run files": tree(self.root),
-            "worktrees": self.worktrees(),
-            "product": self.product(),
-            "branches": real_git(self.project, "for-each-ref", "refs/heads"),
-        }
-
-    def assert_nothing_happens(self, mode: dict[str, Any], *, refused: bool) -> None:
-        """``start`` with ``mode`` writes nothing; it refuses, or it only shows the run."""
-        before = self.snapshot()
-        request = {"text": "Add something else", "store": self.store_kind, **mode}
-        push = self.push and request.get("simulate", False)
-        error = result = None
-        try:
-            result = self.run_engine().start(request, local_remote_push=push)
-        except GvidantoError as caught:
-            error = caught
-        after = self.snapshot()
-        for key, value in before.items():
-            self.assertEqual(after[key], value, f"start {mode} changed: {key}")
-        if refused:
-            self.assertIsNotNone(error, f"start {mode} was not refused: {result and result.action}")
-            self.assertEqual(error.code, "RUN_CONFLICT", str(error))
-            for part in ("Nothing was", "/gvidanto:resume", "closed"):
-                self.assertIn(part, str(error))
-            # Every difference is named where the command line reads it.
-            named = " ".join(getattr(error, "problems", []))
-            run = self.engine().store.read_only_load(self.engine().store.read_only_index()["active"])
-            if mode.get("simulate", False) != (run["repo"]["backend"] == "sim"):
-                self.assertIn("simulation:", named)
-            if mode.get("plan_only", False) != run["request"]["plan_only"]:
-                self.assertIn("plan only:", named)
-            self.assertTrue(named, str(error))
-            # A branch checkout refuses a simulation even after the run is closed: closing is not offered for one.
-            if self.store_kind == "branch" and mode.get("simulate"):
-                self.assertIn("separate clone", str(error))
-                self.assertIn("does not need to be closed", str(error))
-        else:
-            self.assertIsNone(error, str(error))
-            self.assertEqual(result.action["action"], "NONE", result.action)
-            self.assertTrue(result.action["inputs"]["resumed_existing"])
-            self.assertIn("/gvidanto:resume", result.text)
-
 
 class RealRunTest(ModeScenario):
     """An interrupted real run with its rights, and a new request in every mode."""
@@ -295,10 +173,10 @@ class BranchRunTest(RealRunTest):
             return self.engine_at(clone).start(asked)
 
     def assert_only_noted(self, clone: Path, origin: str) -> None:
-        """The checkout knows its branch and nothing more: no run file, nothing Git would offer to commit."""
+        """Nothing of the branch is kept here: no marker, no run file, nothing Git would offer to commit."""
         self.assertEqual(self.git(self.origin, "for-each-ref"), origin)
         self.assertEqual(real_git(clone, "status", "--porcelain", "-uall"), "")
-        self.assertTrue((clone / ".gvidanto" / "branch-store.json").is_file())
+        self.assertFalse((clone / ".gvidanto" / "branch-store.json").exists())
         self.assertFalse((clone / ".gvidanto" / "gvidanto.json").exists())
         self.assertFalse((clone / ".gvidanto" / "projects").exists())
 
@@ -318,17 +196,16 @@ class BranchRunTest(RealRunTest):
             self.start_in(clone, plan_only=True)
         self.assertTrue(self.engine_at(clone).archive({"quote": "close it"}))
 
-    def test_with_several_service_branches_a_start_that_names_one_lets_resume_find_it(self) -> None:
+    def test_with_several_service_branches_the_owner_names_the_one_meant(self) -> None:
         self.drive(real=True)
         self.git(self.origin, "update-ref", "refs/heads/gvidanto/_state/other", "refs/heads/gvidanto/_state/main")
         clone = self.fresh_clone()
-        with self.assertRaisesRegex(StateError, "several service branches.*--store-branch --target BRANCH followed by"):
+        with self.assertRaisesRegex(StateError, "several service branches.*--target BRANCH"):
             self.engine_at(clone).resume()
         origin = self.git(self.origin, "for-each-ref")
         result = self.start_in(clone, target="main")
         self.assertTrue(result.action["inputs"]["resumed_existing"])
         self.assert_only_noted(clone, origin)
-        self.assertIsNotNone(self.engine_at(clone).store.read_only_index()["active"])
 
     def test_a_branch_whose_run_is_closed_is_not_a_choice(self) -> None:
         """Only an active run can be resumed: the branch a closed run left behind is passed over."""
@@ -352,7 +229,7 @@ class BranchRunTest(RealRunTest):
         for mode in (SIMULATE, BOTH):
             with self.subTest(mode=mode):
                 before = self.snapshot()
-                with self.assertRaisesRegex(ProjectError, "pushes nothing"):
+                with self.assertRaisesRegex(StateError, "separate clone"):
                     self.run_engine().start({"text": "Try it in a simulation", **mode})
                 after = self.snapshot()
                 for key in ("origin", "pulls", "writes", "pushes", "run files", "worktrees", "product", "branches"):
@@ -365,14 +242,8 @@ class BranchRunTest(RealRunTest):
         self.sim_double.set_repo(full_name="example/reports", private=False)
         with mock.patch.object(Engine, "_backend", return_value=("github.com", "example/reports", "rest", True)):
             with self.assertRaisesRegex(ProjectError, "public"):
-                self.run_engine().start({"text": "The next task"})
+                self.run_engine().start({"text": "The next task", "store": "branch"})
         self.assertEqual(self.git(self.origin, "for-each-ref"), before)
-
-
-def report_text(inputs: dict[str, Any]) -> str:
-    import json
-
-    return json.dumps(report(inputs, "PASS"))
 
 
 if __name__ == "__main__":

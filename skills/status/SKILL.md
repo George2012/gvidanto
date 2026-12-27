@@ -19,6 +19,10 @@ the command does not exist, repeat it with `python`, then with `py -3`.
 python3 "${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py" status --repo "${CLAUDE_PROJECT_DIR}" --json
 ```
 
+When the answer says that several service branches hold a run and asks for
+`--target`, ask the user which one, then add `--target` with that name, taken
+from the list in the message, to the same command.
+
 Show the user the content of `text` in the language they write in (in
 `state.language` when there is no message to go by). Keep identifiers, branch names, commit
 hashes and the words `PASS`, `FAIL`, `NOT_RUN` as they are.

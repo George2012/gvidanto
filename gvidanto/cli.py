@@ -120,7 +120,8 @@ def build_parser() -> argparse.ArgumentParser:
     cmd.add_argument(
         "--store",
         choices=("local", "branch"),
-        help="keep the run in this checkout (local, the default) or on a service branch of the repository",
+        help="where this task is kept: in this checkout (local, the default) or on a service branch; a checkout "
+        "that holds the runs of a service branch takes a new task only with branch",
     )
     cmd.add_argument(
         "--store-public",
@@ -169,13 +170,15 @@ def build_parser() -> argparse.ArgumentParser:
     result.add_argument("--result-file", metavar="FILE", help="the result as a file inside the project")
     result.add_argument("--empty", action="store_true", help="the action has no result (SHOW_PLAN)")
 
-    _run_parser(
+    cmd = _run_parser(
         commands,
         "status",
         "show where the run stands",
         "Reads only: no file and no directory is created or changed.",
     )
-    _run_parser(commands, "pause", "pause the run", "Nothing is closed, deleted or undone.")
+    _add_run_branch(cmd)
+    cmd = _run_parser(commands, "pause", "pause the run", "Nothing is closed, deleted or undone.")
+    _add_run_branch(cmd)
     cmd = _run_parser(
         commands,
         "limit",
@@ -194,6 +197,7 @@ def build_parser() -> argparse.ArgumentParser:
         "continue the run from its stored state",
         "Continuing is not an answer: open questions are shown again, and no right is granted.",
     )
+    _add_run_branch(cmd)
     cmd.add_argument(
         "--result-file",
         metavar="FILE",
@@ -244,6 +248,7 @@ def build_parser() -> argparse.ArgumentParser:
         "close the run, so that another one can be started",
         "Nothing is deleted: the branches, the work trees and the records of the run stay where they are.",
     )
+    _add_run_branch(cmd)
     cmd.add_argument(
         "--result-file", metavar="FILE", required=True, help='a JSON file inside the project: {"quote": "..."}'
     )
@@ -347,6 +352,14 @@ def _runs(value: str) -> int:
     if not 1 <= number <= MAX_RUNS:
         raise argparse.ArgumentTypeError(f"expected a number from 1 to {MAX_RUNS}")
     return number
+
+
+def _add_run_branch(cmd: argparse.ArgumentParser) -> None:
+    cmd.add_argument(
+        "--target",
+        metavar="BRANCH",
+        help="in a checkout without a run of its own, where several service branches hold one: whose run is meant",
+    )
 
 
 def _run_parser(commands: Any, name: str, summary: str, description: str) -> argparse.ArgumentParser:
@@ -507,11 +520,11 @@ def _run_submit(args: argparse.Namespace, project: Path) -> Any:
 
 
 def _run_status(args: argparse.Namespace, project: Path) -> Any:
-    return _engine(project, args).status()
+    return _engine(project, args).status(args.target)
 
 
 def _run_pause(args: argparse.Namespace, project: Path) -> Any:
-    return _engine(project, args).pause()
+    return _engine(project, args).pause(args.target)
 
 
 def _run_limit(args: argparse.Namespace, project: Path) -> Any:
@@ -520,7 +533,7 @@ def _run_limit(args: argparse.Namespace, project: Path) -> Any:
 
 def _run_resume(args: argparse.Namespace, project: Path) -> Any:
     payload = _read_input(project, args.result_file, "language file") if args.result_file else None
-    return _engine(project, args).resume(payload)
+    return _engine(project, args).resume(payload, args.target)
 
 
 def _run_answer(args: argparse.Namespace, project: Path) -> Any:
@@ -540,7 +553,7 @@ def _run_order(args: argparse.Namespace, project: Path) -> Any:
 
 def _run_archive(args: argparse.Namespace, project: Path) -> Any:
     engine = _engine(project, args)
-    engine.archive(_read_input(project, args.result_file, "order file"))
+    engine.archive(_read_input(project, args.result_file, "order file"), args.target)
     return engine.status()
 
 

@@ -526,9 +526,11 @@ pushes nothing, so such a run stops at the merge gate of its first phase.
   (D-075). A run in the local store lives in its checkout and cannot move.
   `/gvidanto:status` and `/gvidanto:pause` find such a run in a fresh clone
   too; `status` only reads the branch and writes nothing into the clone.
-  The other commands of a run (`step`, `submit`, `answer`, `limit`, `order`,
-  `archive`) do not look for it: in a new checkout run `/gvidanto:resume`
-  (by hand, `resume`) first; until then they answer that there is no run.
+  Closing the run (`archive`) finds it as well. Where several service
+  branches hold an active run, add `--target BRANCH` to say which one.
+  The other commands of a run (`step`, `submit`, `answer`, `limit`, `order`)
+  do not look for it: in a new checkout run `/gvidanto:resume` (by hand,
+  `resume`) first; until then they answer that there is no run.
   `python scripts/gvidanto.py demo --handover` shows a handover offline: the
   first checkout is deleted, and a fresh clone with a new session finishes the
   run without repeating a push, a pull request or a merge.
@@ -585,9 +587,10 @@ run lives in `.gvidanto/` of this checkout and is continued there:
   rights it was given. To start something new, close the active run with
   `/gvidanto:start` and say in your own words that it is to be closed; the
   Manager then runs `archive`. Closing deletes nothing.
-- A checkout that already keeps its runs on a service branch writes there
-  whatever a later request says, so a `--simulate` run is refused in it. Run a
-  simulation in a separate clone.
+- Each task says itself where it is kept (D-115). A checkout that holds the
+  runs of a service branch takes a new task only with `--store-branch`, and
+  refuses a local one, a simulation included, before writing anything: start
+  that one in a separate clone.
 - Decisions, rights and appointed reviewers of a finished or archived task are
   history: a new task inherits none of them (R-SCOPE-1).
 - Every phase works in a work tree of its own, on a branch of its own; your

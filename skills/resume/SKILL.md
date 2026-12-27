@@ -25,6 +25,10 @@ the command does not exist, repeat it with `python`, then with `py -3`.
 python3 "${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py" resume --repo "${CLAUDE_PROJECT_DIR}" --session "${CLAUDE_SESSION_ID}" --json
 ```
 
+When the answer says that several service branches hold a run and asks for
+`--target`, ask the user which one, then add `--target` with that name, taken
+from the list in the message, to the same command.
+
 The module answers with one JSON object.
 
 If the user now writes in another language than `state.language` of that

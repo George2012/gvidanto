@@ -280,7 +280,8 @@ the run waits instead of merging.
   machine. Started with `--store-branch`, it is kept on a service branch of
   your repository, so a fresh clone or a cloud session can continue it. The
   [guide](https://github.com/George2012/gvidanto/blob/main/docs/GUIDE.md#crash-recovery-and-moving-between-sessions)
-  says when that option is refused. A checkout that already holds runs
+  says when that option is refused. Each new task asks for the branch itself:
+  nothing is uploaded because an earlier task was. A checkout that already holds runs
   in `.gvidanto/`, the trial run above for example, refuses it too: use a
   fresh clone for such a run.
 - Only one session moves a run at a time; a second one is refused.

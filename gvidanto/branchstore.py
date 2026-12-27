@@ -322,11 +322,14 @@ class BranchStore(LocalStore):
             )
         return value
 
-    def remember(self) -> None:
-        """Note in this checkout which service branch it uses. Nothing of the branch is read or written."""
-        if self._marker() is None:
-            self.root.mkdir(parents=True, exist_ok=True)
-            self._set_marker(None)
+    def forget(self) -> None:
+        """Drop the copy of the branch from the directory. The branch itself is not touched.
+
+        Only for a checkout that held no copy before: everything removed here
+        was read from the branch.
+        """
+        for name in [*self._local_names(), MARKER_NAME]:
+            _remove(self.root / name)
 
     def _set_marker(self, commit: str | None) -> None:
         value = {"schema": MARKER_SCHEMA, "remote": self.remote, "branch": self.branch, "commit": commit}

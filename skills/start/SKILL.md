@@ -57,7 +57,9 @@ these fields:
   simulation pushes nothing and keeps its pull requests in this checkout, so
   it stops at the merge gate: nothing is merged.
 - `store`: `"branch"` only when the user asked to keep the run on a service
-  branch of the repository (`--store-branch`), else `"local"`.
+  branch of the repository (`--store-branch`), else `"local"`. Decide it from
+  this request only: never carry it over from an earlier task, and never add
+  it because a start was refused.
 - `store_public`: `true` only when the user gave `--store-public`: a service
   branch in a public repository publishes the memory of the run.
 - `store_deploy_unknown`: `true` only when the user gave

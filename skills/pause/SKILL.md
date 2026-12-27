@@ -21,6 +21,10 @@ the command does not exist, repeat it with `python`, then with `py -3`.
 python3 "${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py" pause --repo "${CLAUDE_PROJECT_DIR}" --session "${CLAUDE_SESSION_ID}" --json
 ```
 
+When the answer says that several service branches hold a run and asks for
+`--target`, ask the user which one, then add `--target` with that name, taken
+from the list in the message, to the same command.
+
 Show the user the content of `text` in the language they write in (in
 `state.language` when there is no message to go by), and
 tell them that `/gvidanto:resume` continues the project. Do not launch an

@@ -479,3 +479,8 @@ A review of the public documents found that a second `start` could carry a
 real run on when the request asked for a simulation or a plan only; D-113
 closes it, `tests/test_engine_modes.py` covers it. The authorisation to
 publish of D-090 is withdrawn (D-112).
+
+Version 0.1.5 carries both fixes, and D-115: a new task is kept where its own
+request says, so a checkout that held a run of a service branch sends no later
+task there unasked (`tests/test_engine_storage.py`). The state schema is
+unchanged, and runs saved by 0.1.4 are resumed as they are.
