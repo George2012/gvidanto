@@ -265,6 +265,7 @@ def build_parser() -> argparse.ArgumentParser:
     cmd.add_argument("--repo", metavar="PATH", required=True, help="project directory")
     cmd.add_argument("--last", metavar="N", type=_runs, default=1,
                      help="compare the newest N runs of this project, up to 10 (default: 1)")
+    _add_run_branch(cmd)
     cmd.add_argument("--share", action="store_true",
                      help="print only the summary that can be shared: counts, fixed codes, version, duration "
                      "buckets; the summary is printed, never sent")
@@ -598,7 +599,7 @@ def _cmd_report(args: argparse.Namespace) -> int:
     if args.at is not None and not is_time(args.at):
         raise UsageError("--at: expected a UTC time such as 2030-01-31T18:00:00Z")
     try:
-        records = _engine(_project(args), args).run_records(args.last)
+        records = _engine(_project(args), args).run_records(args.last, args.target)
     except GvidantoError as exc:
         if args.json:
             _write(_dump(_error(exc)))

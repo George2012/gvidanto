@@ -23,6 +23,9 @@ python3 "${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py" report --repo "${CLAUDE_PROJ
 Options, only when the user asks for them, placed before `--json`:
 
 - `--last N` (N from 1 to 10) compares the newest N runs of this project.
+- `--target BRANCH` when the module says that several service branches keep
+  an active run: ask the user which one is meant and use the name from the
+  message.
 - `--share` prints only the summary that can be shared for troubleshooting:
   counts, fixed codes, the version, the class of the system and duration
   buckets. It is printed, never sent: show it and tell the user that sharing

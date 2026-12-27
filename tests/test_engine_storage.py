@@ -24,6 +24,7 @@ from _engine_support import (  # noqa: F401  (setUpModule is called by unittest)
 )
 
 from gvidanto.branchstore import MARKER_NAME, BranchStore
+from gvidanto.cli import build_parser
 from gvidanto.engine import Engine
 from gvidanto.errors import GvidantoError, StateError
 
@@ -269,6 +270,57 @@ class AuthorisedAndRecoveryTest(StorageScenario):
                 self.assertRaises(StateError):
             self.start_in(checkout, store="branch", plan_only=True)
         self.assertEqual(self.remote(), before)
+        self.assertEqual(self.assert_stays_here(checkout, plan_only=True), "local")
+
+    def test_with_two_active_branches_report_takes_the_branch_and_continue_says_what_to_do(self) -> None:
+        self.drive(real=True)
+        self.git(self.origin, "update-ref", STATE_REFS + "other", STATE_REFS + "main")
+        checkout = self.clone("two reports")
+        with self.assertRaisesRegex(StateError, "repeat this command with --target BRANCH"):
+            self.engine_in(checkout).run_records()
+        self.assertTrue(self.engine_in(checkout).run_records(target="other"))
+        with self.assertRaises(GvidantoError) as caught:
+            self.engine_in(checkout).continue_run()
+        self.assertNotIn("repeat this command", str(caught.exception))
+        self.assertIn("/gvidanto:resume", str(caught.exception))
+        self.assertFalse((checkout / ".gvidanto").exists())
+        self.assertEqual(build_parser().parse_args(["report", "--repo", ".", "--target", "main"]).target, "main")
+
+
+class RefusedCommandTest(StorageScenario):
+    """A command that is refused leaves no copy that would decide where later tasks may go."""
+
+    COMMANDS = {
+        "resume": lambda engine: engine.resume(),
+        "pause": lambda engine: engine.pause(),
+        "archive": lambda engine: engine.archive({"quote": "close it"}),
+    }
+
+    def assert_left_alone(self, checkout: Path, command: Any, code: str) -> None:
+        before = self.remote()
+        with self.assertRaises(GvidantoError) as caught:
+            command(self.engine_in(checkout))
+        self.assertEqual(caught.exception.code, code, str(caught.exception))
+        self.assertEqual(self.remote(), before)
+        files = tree(checkout / ".gvidanto") if (checkout / ".gvidanto").exists() else []
+        # Nothing of the store; run/ holds only what this session wrote about itself.
+        self.assertEqual([name for name in files if not name.endswith("/") and not name.startswith("run/")], [])
+
+    def test_refused_where_the_run_is_closed(self) -> None:
+        self.drive(real=True)
+        self.close()
+        for name, command in self.COMMANDS.items():
+            with self.subTest(command=name):
+                checkout = self.clone(f"closed {name}")
+                self.assert_left_alone(checkout, command, "NO_ACTIVE_RUN")
+                self.assertEqual(self.assert_stays_here(checkout, plan_only=True), "local")
+
+    def test_resume_refused_while_another_manager_holds_the_run(self) -> None:
+        self.drive(real=True)
+        checkout = self.clone("held")
+        self.assert_left_alone(checkout, self.COMMANDS["resume"], "LEASE_HELD")
+        self.clock.advance(3 * 3600)
+        self.close()
         self.assertEqual(self.assert_stays_here(checkout, plan_only=True), "local")
 
 

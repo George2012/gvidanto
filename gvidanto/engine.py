@@ -23,6 +23,7 @@ from the updated target.
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import os
 import re
@@ -31,7 +32,7 @@ import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Iterator, Mapping
 
 from gvidanto import actions, agentio, briefs, ciwait, gate, ghapi, ghrest, guide, intake, journal, paths, proc, render
 from gvidanto import expert
@@ -1841,7 +1842,7 @@ class Engine:
             problems=error.problems,
         ) from None
 
-    def run_records(self, last: int = 1) -> list[dict[str, Any]]:
+    def run_records(self, last: int = 1, target: str | None = None) -> list[dict[str, Any]]:
         """The records of the newest ``last`` runs of this project, newest first; reads only.
 
         The active run comes first, then the archived ones from the most
@@ -1850,7 +1851,7 @@ class Engine:
         read is returned with the error, so that it is reported as unknown.
         No lease is taken and no file is created or changed.
         """
-        self._discover_store(read_only=True)
+        self._discover_store(read_only=True, target=target)
         found: list[dict[str, Any]] = []
         # The index and every run are read from one version of the store (one commit of a service branch).
         with self.store.read_only_pinned():
@@ -1909,7 +1910,10 @@ class Engine:
         A run on the service branch of the origin is found from a checkout
         without a run of its own, as ``resume`` finds it (F10).
         """
-        self._discover_store(target=target)
+        with self._found_store(target=target):
+            return self._pause()
+
+    def _pause(self) -> Result:
         state = self.store.load(self._active())
         if not state["pause_requested"]:
             new = copy.deepcopy(state)
@@ -1981,7 +1985,10 @@ class Engine:
         ``{"language": tag}``; nothing else can be handed in here.
         """
         language = _language_payload(payload) if payload is not None else None
-        self._discover_store(target=target)
+        with self._found_store(target=target):
+            return self._resume(language)
+
+    def _resume(self, language: str | None) -> Result:
         self._refuse_two_copies()
         active = self._active()
         state = self.store.load(active)
@@ -2070,9 +2077,14 @@ class Engine:
         if problem is not None:
             raise NotContinued(f"nothing was continued: {problem}")
         try:
-            self._discover_store(read_only=True)
+            with self._found_store(read_only=True, choose=(
+                "a wake-up cannot choose one; the owner continues it with /gvidanto:resume and names the branch"
+            )):
+                return self._continue(git)
         except StateTracked as error:
             raise NotContinued(f"nothing was continued: {error.message}") from None
+
+    def _continue(self, git: Git) -> Result:
         on_branch = isinstance(self.store, BranchStore)
         # On a service branch every decision is made on the branch as the remote holds it now.
         index = self.store.read_only_index() if on_branch else self.store.read_index()
@@ -2193,7 +2205,30 @@ class Engine:
             return f"it was started without a repository on GitHub, and the origin of this checkout is {slug}"
         return None
 
-    def _discover_store(self, *, read_only: bool = False, target: str | None = None) -> None:
+    @contextlib.contextmanager
+    def _found_store(
+        self, *, read_only: bool = False, target: str | None = None, choose: str | None = None
+    ) -> Iterator[None]:
+        """Work on the run found by :meth:`_discover_store`; a refusal leaves the checkout as it was.
+
+        A checkout that held no copy of a service branch keeps none when the
+        command is refused before it moved the branch, so the refusal does not
+        decide where a later task may go (D-115).
+        """
+        original = self.store
+        held = (self.root / MARKER_NAME).exists()
+        self._discover_store(read_only=read_only, target=target, choose=choose)
+        try:
+            yield
+        except BaseException:
+            if not held and isinstance(self.store, BranchStore) and not self.store.wrote:
+                self.store.forget()
+                self.store = original
+            raise
+
+    def _discover_store(
+        self, *, read_only: bool = False, target: str | None = None, choose: str | None = None
+    ) -> None:
         """In a checkout that keeps no run itself, find the run on the service branch of the origin.
 
         A fresh clone has no ``.gvidanto/``; a run kept on a service branch is
@@ -2254,8 +2289,8 @@ class Engine:
                 return
         if len(stores) > 1:
             raise StateError(
-                "the origin keeps active runs on several service branches (" + ", ".join(stores) + "); repeat this "
-                "command with --target BRANCH to say which one is meant"
+                "the origin keeps active runs on several service branches (" + ", ".join(stores) + "); "
+                + (choose or "repeat this command with --target BRANCH to say which one is meant")
             )
         self.store = next(iter(stores.values()))
         if not read_only:
@@ -2514,10 +2549,10 @@ class Engine:
                 )
             event["quote"] = redact(payload["quote"].strip())
         # The owner's order reaches a run on a service branch from any checkout, as ``resume`` does.
-        self._discover_store(target=target)
-        active = self._active()
-        self.store.append_event(active, event)
-        self.store.archive(active)
+        with self._found_store(target=target):
+            active = self._active()
+            self.store.append_event(active, event)
+            self.store.archive(active)
         return active
 
     # -- the loop ---------------------------------------------------------------

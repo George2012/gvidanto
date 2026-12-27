@@ -526,8 +526,10 @@ pushes nothing, so such a run stops at the merge gate of its first phase.
   (D-075). A run in the local store lives in its checkout and cannot move.
   `/gvidanto:status` and `/gvidanto:pause` find such a run in a fresh clone
   too; `status` only reads the branch and writes nothing into the clone.
-  Closing the run (`archive`) finds it as well. Where several service
-  branches hold an active run, add `--target BRANCH` to say which one.
+  `/gvidanto:report` and closing the run (`archive`) find it as well. Where
+  several service branches hold an active run, add `--target BRANCH` to say
+  which one; a wake-up cannot choose, so resume such a run by hand. A
+  command that is refused leaves no copy of the branch in the new checkout.
   The other commands of a run (`step`, `submit`, `answer`, `limit`, `order`)
   do not look for it: in a new checkout run `/gvidanto:resume` (by hand,
   `resume`) first; until then they answer that there is no run.

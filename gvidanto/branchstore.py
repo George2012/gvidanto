@@ -111,6 +111,8 @@ class BranchStore(LocalStore):
         # The store's pushes carry the user's credentials: no hook runs on them (D-044).
         self._writer = GitWrite(self.project, runner, env=no_hook_env())
         self._staged: dict[str, bytes] | None = None
+        #: Whether this store has moved the branch of the remote.
+        self.wrote = False
         self._base: str | None = None
         #: The head every read-only call uses inside :meth:`read_only_pinned`.
         self._pinned: str | None = None
@@ -240,6 +242,7 @@ class BranchStore(LocalStore):
     def _push(self, commit: str) -> None:
         """Move the remote branch to ``commit``. Git accepts it only as a fast-forward."""
         self._writer.run(["push", "--quiet", "--no-follow-tags", self.remote, f"{commit}:refs/heads/{self.branch}"])
+        self.wrote = True
 
     @staticmethod
     def _message(staged: dict[str, bytes]) -> str:
