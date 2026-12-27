@@ -9,12 +9,14 @@ Open an issue in the
 [issue tracker](https://github.com/George2012/gvidanto/issues) with the output
 of `/gvidanto:version`, your operating system, the step you tried, what you
 expected and what happened. The tracker is public: use a small fictional
-example and leave out repository names, credentials and private code.
+example, and sanitize any output you include (see "Keep private things
+private").
 
 ## Before you open a pull request
 
-Run the checks from the repository root and quote their real output in the
-pull request. Do not report a check that was not run as passed.
+Run the checks from the repository root and report their real results in the
+pull request: the command, the versions, the counts and the statuses,
+sanitized. Do not report a check that was not run as passed.
 
 ```
 python -m unittest discover -s tests
@@ -26,12 +28,11 @@ python scripts/gvidanto.py demo
 The suite and the demo need Git and Python 3.11 or newer and nothing else: no
 network, no GitHub CLI, no account. Run `claude plugin validate .` with
 `CLAUDE_CONFIG_DIR` set to a temporary directory, so that your own
-configuration is not touched; it passes with one expected warning about the
-root `CLAUDE.md`. The doctor needs the GitHub CLI installed (without it
+configuration is not touched; it passes without a warning. The doctor needs the GitHub CLI installed (without it
 `env.gh` is blocking, with `--offline` too) and reads this repository on
 GitHub when the CLI is signed in; without a sign-in add `--offline`, otherwise
 it reports `github.repo` as blocking.
-[CLAUDE.md](CLAUDE.md) maps the repository, explains the checks and lists the
+[.claude/CLAUDE.md](.claude/CLAUDE.md) maps the repository, explains the checks and lists the
 rules of the code: the standard library only, no shell, one pull request per
 change, and the others.
 
@@ -54,7 +55,7 @@ personal email address.
 - A commit that was pushed stays reachable on GitHub after its branch is
   rewritten, so check first and push second.
 
-[CLAUDE.md](CLAUDE.md#commit-identity-and-privacy) has the full procedure.
+[.claude/CLAUDE.md](.claude/CLAUDE.md#commit-identity-and-privacy) has the full procedure.
 
 ## Keep private things private
 
@@ -63,6 +64,12 @@ identifiers other than your GitHub login and its noreply address, or material
 from other projects into files, commit messages, pull requests, issues or
 comments. Use synthetic examples: fictional projects, and
 addresses under `example.com` or `.invalid`.
+
+The output of `/gvidanto:doctor`, of a test failure and of Git names local
+paths, your user and machine, repositories and accounts. Before you post it,
+replace each with a placeholder such as `<path>`, `<user>` or
+`<owner/repository>`, and keep the command, the versions, the counts, the
+statuses and the error codes as they were. Say that you sanitized it.
 
 ## Licence
 

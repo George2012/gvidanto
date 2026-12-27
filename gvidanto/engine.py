@@ -51,6 +51,7 @@ from gvidanto.errors import (
     LeaseHeld,
     NoActiveRun,
     NotContinued,
+    RunConflict,
     ProjectError,
     SourceMissing,
     StaleRevision,
@@ -293,8 +294,8 @@ BLOCKS: Mapping[str, Block] = {
     ),
     "no_adapter": Block(
         "the project has no GitHub repository as its origin; use --simulate or the demo",
-        "The plan is stored. Start the run with --simulate to execute it without any remote write; a "
-        "simulation pushes nothing, so it stops at the merge gate.",
+        "The plan is stored. To execute it without any remote write, close this run and start a new one with "
+        "--simulate; a simulation pushes nothing, so it stops at the merge gate.",
         "Do you want to run a simulation instead?",
     ),
     "gate_refused": Block(
@@ -797,6 +798,38 @@ def _language_payload(payload: Any) -> str | None:
             problems=["expected exactly language, a tag such as en or pt-BR, or null"],
         )
     return language
+
+
+def _mode_conflicts(state: dict[str, Any], wanted: dict[str, Any]) -> list[str]:
+    """Where the execution mode a request asks for differs from the one the run has."""
+    found = []
+    simulated = state["repo"]["backend"] == "sim"
+    if wanted["simulate"] and not simulated:
+        found.append("simulation: this request asks for a simulation, and the existing run is not one")
+    if simulated and not wanted["simulate"]:
+        found.append("simulation: the existing run is a simulation, and this request asks for a real run")
+    # A plan-only run whose execution the owner has ordered implements like any other. The order is
+    # visible in the stage: only after it are rights asked once a plan exists.
+    ordered = state["prep"] in ("EXEC", "DONE") or (state["prep"] == "ASK" and state["plan"] is not None)
+    plan_only = state["request"]["plan_only"] and not ordered
+    if wanted["plan_only"] and not plan_only:
+        found.append("plan only: this request asks for a plan only, and the existing run implements its plan")
+    if plan_only and not wanted["plan_only"]:
+        found.append("plan only: the existing run was started for a plan only, and this request asks for execution")
+    return found
+
+
+def _existing_run_options(state: dict[str, Any]) -> str:
+    """What the owner can decide about a run that a new request found."""
+    text = "/gvidanto:status shows it. To continue it as it was started, the owner says /gvidanto:resume"
+    if state["repo"]["push"] and state["repo"]["backend"] != "sim":
+        text += ", which may push, open pull requests and merge with the rights given to that run"
+    if state["prep"] == "ORDER":
+        text += "; its plan is carried out only on the owner's order to execute it"
+    return (
+        text + ". To carry out the new request instead, the owner says that this run is to be closed, then starts "
+        "again; closing deletes nothing."
+    )
 
 
 def validate_request(request: Any) -> dict[str, Any]:
@@ -1530,10 +1563,13 @@ class Engine:
         local_remote_push: bool = False,
         allow_self: bool = False,
     ) -> Result:
-        """Start a run, or show the next step of the one that is active.
+        """Start a run, or show the one that is active.
 
-        Everything that can refuse the request is checked before the first
-        file is written. ``local_remote_push`` lets a simulation push its
+        A run that exists is never continued by ``start``: it is shown, without
+        a write anywhere, or the request is refused when it asks for another
+        execution mode (D-113). Going on with it is the owner's own order,
+        ``resume``. Everything that can refuse the request is checked before
+        the first file is written. ``local_remote_push`` lets a simulation push its
         phase branches to an ``origin`` that is a directory on this machine.
         """
         wanted = validate_request(request)
@@ -1549,20 +1585,15 @@ class Engine:
         self._require_project(git, allow_self)
         self._refuse_two_copies()
 
-        active = self.store.active_project()
+        # Read without a write: a request that finds a run changes nothing of it.
+        active = self.store.read_only_index()["active"]
         if active is not None and wanted["store"] == "branch" and not isinstance(self.store, BranchStore):
             raise StateError(
                 f"the run {active!r} is kept in the local store of this checkout; it is not moved to a service "
                 "branch, and one run at a time is supported"
             )
         if active is not None:
-            state = self.store.load(active)
-            if wanted["target"] is not None and wanted["target"] != state["repo"]["target"]:
-                raise StateError(
-                    f"the run {active!r} for target branch {state['repo']['target']!r} is active in this "
-                    "project; one run at a time is supported, so no second run was started"
-                )
-            return self._reattach({"resumed_existing": True})
+            return self._existing_run(active, wanted)
 
         plan_text: str | None = None
         source: dict[str, Any] | None = None
@@ -1583,14 +1614,13 @@ class Engine:
         if wanted["store"] == "branch":
             self._use_branch_store(target, backend, push, host, slug, public=wanted["store_public"],
                                    deploy_unknown=wanted["store_deploy_unknown"])
-            # Before the copy of the branch is written into the run directory, as in every other way a
-            # checkout comes to a run: a start that finds a run there left its files untracked and not
-            # ignored, for any tool that offers to commit what is untracked.
-            workspace.ensure_excluded(self.project, runner=self.runner)
-            active = self.store.active_project()
+            active = self.store.read_only_index()["active"]
             if active is not None:
-                # Another checkout started a run on this service branch: it is continued, not doubled.
-                return self._reattach({"resumed_existing": True})
+                # Another checkout started a run on this service branch: it is shown, not doubled.
+                return self._existing_run(active, wanted)
+            # Before the copy of the branch is written into the run directory, as in every other way a
+            # checkout comes to a run: its files are never left untracked and not ignored.
+            workspace.ensure_excluded(self.project, runner=self.runner)
         detection = intake.detect(plan_text, from_plan_flag=True) if plan_text is not None else intake.detect(
             wanted["text"]
         )
@@ -2235,12 +2265,46 @@ class Engine:
             return [{"event": "work_not_restored", "phase": current, "reason": error.message}]
         return [{"event": "work_restored", "phase": current, "branch": record["branch"], "sha": sha}]
 
-    def _reattach(self, extra: dict[str, Any]) -> Result:
-        """The next step of a run that already exists, after its work came back into this checkout."""
-        active = self._active()
-        for event in self._restore_work(self.store.load(active)):
-            self.store.append_event(active, event)
-        return self._step(extra)
+    def _existing_run(self, active: str, wanted: dict[str, Any]) -> Result:
+        """What ``start`` answers when the project has a run: the run as it stands, read only.
+
+        Nothing of the request is applied to it and no step of it is taken,
+        whatever rights it holds: a module action such as a pending push would
+        otherwise be carried out on behalf of a request that never asked for
+        it. A request for another execution mode or target is refused with
+        what differs and what the owner can do.
+        """
+        state = self.store.read_only_load(active)
+        target = state["repo"]["target"]
+        if wanted["target"] is not None and wanted["target"] != target:
+            raise StateError(
+                f"the run {active!r} for target branch {target!r} is active in this project; one run at a time "
+                "is supported, so no second run was started"
+            )
+        conflicts = _mode_conflicts(state, wanted)
+        options = _existing_run_options(state)
+        if conflicts:
+            raise RunConflict(
+                f"the run {active!r} exists and does not match this request. Nothing was started, continued or "
+                f"changed. {options}",
+                detail={"problems": conflicts},
+            )
+        now = self.clock()
+        pending = next_action(state)
+        action = actions.make_action(
+            "NONE",
+            "a run already exists in this project; start does not continue it",
+            phase_id=pending.phase_id,
+            expected_revision=state["revision"],
+            inputs={"resumed_existing": True, "run_action": pending.name},
+        )
+        text = (
+            f"The run {active!r} already exists, so nothing was started, continued or changed. {options}\n\n"
+            + render.status_text(state, now=now)
+        )
+        return Result(
+            action, actions.ACTOR_NONE, None, guide.for_existing_run(), text, _summary(state, now)
+        )
 
     def order_execute(self, payload: Any) -> Result:
         """The owner's explicit order to execute a plan that was only requested."""

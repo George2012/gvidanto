@@ -31,7 +31,7 @@ listed separately in the [verification report](VERIFICATION.md).
 | ID | State | Evidence |
 | --- | --- | --- |
 | P0-AC1 | Done | `README.md`, `CLAUDE.md`, `docs/SPEC.md`, `docs/PLAN.md`, `docs/STATUS.md`, `docs/DECISIONS.md`; `tests/test_package.py` checks presence and cross-references |
-| P0-AC2 | Done | `claude plugin validate .` passes with the expected warning that the root `CLAUDE.md` is a note for working on this repository and is not shipped as plugin context; since P4 it also validates the marketplace file; since D-088 the icon is set and the validator no longer warns about it |
+| P0-AC2 | Done | `claude plugin validate .` passes with the expected warning that the root `CLAUDE.md` is a note for working on this repository and is not shipped as plugin context; since P4 it also validates the marketplace file; since D-088 the icon is set and the validator no longer warns about it; since D-114 the instructions are in `.claude/CLAUDE.md` and the root warning is gone too |
 | P0-AC3 | Done | A separate Claude Code session started with `--plugin-dir` ran `/gvidanto:doctor` against a fresh clone; see `docs/CAPABILITIES.md` |
 | P0-AC4 | Done | `tests/test_doctor.py` (`NoMutationTest` compares every Git call with an explicit list of expected commands), `tests/test_gitio.py` (argument forms that write or execute are refused, also against a real repository), `tests/test_ghapi.py` (`ReaderTest`) |
 | P0-AC5 | Done | `gvidanto/actions.py`, `tests/test_actions.py`; a test compares the code with the table in `docs/SPEC.md` |
@@ -369,8 +369,9 @@ live with 0.1.3, where the copy was left untracked).
 - The scripted roles know one fictional project. They show the module, not
   an agent.
 - The icon is `.claude-plugin/icon.png` (D-088). The licence is MIT (D-080).
-  No tag and no GitHub release is made. A listing in the official Claude
-  plugin directory is authorised by the owner (D-090) and comes in P9.
+  No tag and no GitHub release is made. P9 prepares a submission to the
+  official Claude plugin directory; submitting and publishing need the
+  owner's fresh explicit approval (D-112; D-090 no longer authorises them).
 - The installation from the GitHub repository was checked in P5 on
   Windows, in a fresh configuration directory with a new session. The cloud
   route ran in P7: the plugin was installed through claude.ai in the owner's
@@ -473,3 +474,8 @@ Linux on the commit of 0.1.4, where `/gvidanto:version` was tried in a live
 session (`docs/VERIFICATION.md`, sections 9 and 10; section 9 lists what
 that run did not show). Next is P9
 (`docs/PLAN.md`), on the owner's word.
+
+A review of the public documents found that a second `start` could carry a
+real run on when the request asked for a simulation or a plan only; D-113
+closes it, `tests/test_engine_modes.py` covers it. The authorisation to
+publish of D-090 is withdrawn (D-112).

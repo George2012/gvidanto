@@ -14,9 +14,10 @@ licensed.
 [User guide](https://github.com/George2012/gvidanto/blob/main/docs/GUIDE.md)
 
 > **Status: version 0.1.4.** There is no tag and no GitHub release; you can
-> always install it straight from this repository. A listing in the official
-> Claude plugin directory is authorised by the owner (D-090); whether it is
-> listed is shown by the directory itself, not by this file. What was verified
+> always install it straight from this repository. A submission to the
+> official Claude plugin directory is prepared, but needs the owner's fresh
+> approval (D-112, which withdraws the authorisation of D-090); whether the
+> plugin is listed is shown by the directory itself, not by this file. What was verified
 > for real, what was simulated and what was not run is listed in
 > [docs/VERIFICATION.md](https://github.com/George2012/gvidanto/blob/main/docs/VERIFICATION.md);
 > the state of every criterion is in
@@ -148,8 +149,11 @@ you to merge the pull request on GitHub: a trial run has none.
 
 A project has one run at a time, and a stopped or finished run stays until you
 close it. Before the next run, type `/gvidanto:start` with your next request.
-The Manager shows the existing run instead of starting a new one; say that
-the old run is to be closed, and the new request is started after that.
+`start` never continues the existing run: the Manager shows it, or says why
+the request does not match it (real or simulated, plan only or
+implementation). Say that the old run is to be closed, and the new request is
+started after that. `/gvidanto:resume` continues the old run instead, with the
+rights it was given.
 Closing deletes nothing: the guide says under
 [Disabling and removal](https://github.com/George2012/gvidanto/blob/main/docs/GUIDE.md#disabling-and-removal)
 how to remove what a run left behind.
@@ -373,9 +377,9 @@ describes the permission model in full.
 
 ## Known limitations
 
-- No tag, no GitHub release and no public package. A listing in the official
-  Claude plugin directory is authorised (D-090); its state is the directory's,
-  and every later version is published only by an explicit owner decision.
+- No tag, no GitHub release and no public package. A submission to the
+  official Claude plugin directory, and every publication, needs the owner's
+  fresh explicit approval (D-112, replacing the authorisation of D-090).
 - Not yet run for real: a real Claude usage limit, wake-ups by
   pull-request events, a local scheduled task, and macOS. The verification
   report says what ran and what did not. The module's merge on GitHub ran
@@ -509,7 +513,7 @@ commits.
 | [docs/DECISIONS.md](https://github.com/George2012/gvidanto/blob/main/docs/DECISIONS.md) | Technical decisions and their reasons |
 | [docs/CAPABILITIES.md](https://github.com/George2012/gvidanto/blob/main/docs/CAPABILITIES.md) | What was verified in local and cloud sessions |
 | [CONTRIBUTING.md](https://github.com/George2012/gvidanto/blob/main/CONTRIBUTING.md) | How to contribute: checks, commit identity, privacy |
-| [CLAUDE.md](https://github.com/George2012/gvidanto/blob/main/CLAUDE.md) | Navigation and check commands for working on this repository |
+| [.claude/CLAUDE.md](https://github.com/George2012/gvidanto/blob/main/.claude/CLAUDE.md) | Navigation and check commands for working on this repository |
 
 ## Feedback and issues
 
@@ -518,8 +522,9 @@ Questions, bug reports and ideas are welcome in the
 include the output of `/gvidanto:version`, your operating system, the step you
 tried, what you expected and what happened. The summary that
 `/gvidanto:report` prints with `--share` helps: it names no project, branch,
-path or text. The tracker is public: use a small fictional example, and leave
-out repository names, credentials and private code.
+path or text. The tracker is public: use a small fictional example, and
+replace local paths, user, repository and account names in any other output
+you include.
 
 ## License
 

@@ -203,5 +203,15 @@ def for_status() -> list[str]:
     ]
 
 
-__all__ = ["DEFAULT_LAUNCHER", "FALLBACK_LAUNCHER", "REPO_ARGUMENT", "command", "for_action", "for_status",
-           "launcher_for"]
+def for_existing_run() -> list[str]:
+    """The steps after ``start`` found a run: it decides nothing about that run."""
+    return [
+        "Show `text` to the user.",
+        "Nothing was started or continued: launch no agent, and run no step, submit, resume, order or archive "
+        "command unless the user then asks for it in their own words.",
+        "The existing run continues only on the user's /gvidanto:resume; a new request needs it closed first.",
+    ]
+
+
+__all__ = ["DEFAULT_LAUNCHER", "FALLBACK_LAUNCHER", "REPO_ARGUMENT", "command", "for_action",
+           "for_existing_run", "for_status", "launcher_for"]

@@ -32,10 +32,10 @@ Contents:
 Gvidanto is a Claude Code plugin named `gvidanto`. Its repository is also a
 plugin marketplace named `gvidanto`, so the plugin's full name is
 `gvidanto@gvidanto`. It has no tag and no GitHub release; it is installed
-straight from the repository (D-081). The owner has authorised a listing in
-the official Claude plugin directory (D-090); the directory, not this guide,
-shows whether it is listed, and installation from the repository works either
-way.
+straight from the repository (D-081). A submission to the official Claude
+plugin directory needs the owner's fresh explicit approval (D-112, which
+withdraws the authorisation of D-090); the directory, not this guide, shows
+whether it is listed, and installation from the repository works either way.
 
 Whatever the route, install **one copy** per project: the plugin, or the
 fallback, never both (R-COMPAT-2).
@@ -576,10 +576,15 @@ run lives in `.gvidanto/` of this checkout and is continued there:
 
 ## Isolation between tasks
 
-- One active run per project. A second `start` shows the active run instead
-  of starting another one (D-032). To start something new, close the active run
-  with `/gvidanto:start` and say in your own words that it is to be closed;
-  the Manager then runs `archive`. Closing deletes nothing.
+- One active run per project. A second `start` never continues the active run
+  (D-113): when the request matches it (real or simulated, plan only or
+  implementation) it shows the run and changes nothing, and when it does not
+  match it is refused with `RUN_CONFLICT`. So a `--simulate` or `--plan-only`
+  request never pushes, opens a pull request or merges on behalf of a real run.
+  To continue the run, use `/gvidanto:resume`: a real run then acts with the
+  rights it was given. To start something new, close the active run with
+  `/gvidanto:start` and say in your own words that it is to be closed; the
+  Manager then runs `archive`. Closing deletes nothing.
 - Decisions, rights and appointed reviewers of a finished or archived task are
   history: a new task inherits none of them (R-SCOPE-1).
 - Every phase works in a work tree of its own, on a branch of its own; your

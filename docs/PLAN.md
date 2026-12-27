@@ -250,10 +250,11 @@ language or development platform.
 ### P9 Release and directory submission
 
 Scope: the directory preflight, reconciliation of all criteria on the
-release revision, the release evidence, and then the submission to the
-official Claude plugin directory and the publication of its first approved
-version (D-090). No tag, GitHub release, public archive or webhook. Every
-later version is published only by an explicit decision of the owner.
+release revision, the release evidence and the preparation of the submission
+to the official Claude plugin directory. The submission itself, an upload of
+its material, a publication, a GitHub release, a release tag and an external
+announcement each need the owner's fresh explicit approval (D-112, which
+withdraws the authorisation of D-090). No public archive or webhook.
 
 | ID | Criterion | Spec |
 | --- | --- | --- |
@@ -265,7 +266,8 @@ later version is published only by an explicit decision of the owner.
 
 ### Launch
 
-After P9 is merged and verified: the submission through the directory's
+Only after P9 is merged and verified, and only with the owner's fresh
+explicit approval (D-112): the submission through the directory's
 developer portal (source `George2012/gvidanto`, tracked branch `main`, the
 tracked commit equal to the tested release commit, scheduled checks only,
 automatic publication off), the portal's validation, fixes through reviewed

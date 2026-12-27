@@ -63,6 +63,7 @@ from gvidanto.errors import (
     ActionMismatch,
     NoActiveRun,
     ProjectError,
+    RunConflict,
     SourceMissing,
     StaleRevision,
     StateError,
@@ -769,11 +770,20 @@ class AskTest(Scenario):
         }
         for name, call in calls.items():
             with self.subTest(call=name):
+                if name == "start with grants":
+                    # A real request against a simulated run: refused, so its grants reach nothing (D-113).
+                    with self.assertRaises(RunConflict):
+                        call()
+                    self.assertEqual(tree(self.root), before, f"{name} changed a file")
+                    continue
                 again = call()
-                expected = dict(result.action)
-                if name.startswith("start"):
-                    expected["inputs"] = {**expected["inputs"], "resumed_existing": True}
-                self.assertEqual(again.action, expected)
+                if name == "start":
+                    self.assertEqual(again.action["action"], "NONE")
+                    self.assertEqual(
+                        again.action["inputs"], {"resumed_existing": True, "run_action": result.action["action"]}
+                    )
+                else:
+                    self.assertEqual(again.action, result.action)
                 self.assertEqual(again.to_dict()["state"], result.to_dict()["state"])
                 self.assertEqual(tree(self.root), before, f"{name} changed a file")
         state = self.state()

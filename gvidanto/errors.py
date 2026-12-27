@@ -92,6 +92,12 @@ class StateError(GvidantoError):
     code = "STATE"
 
 
+class RunConflict(StateError):
+    """A request that asks for another execution mode than the run that exists was started in."""
+
+    code = "RUN_CONFLICT"
+
+
 class StaleRevision(StateError):
     """A result was computed for an older revision of the state."""
 

@@ -48,7 +48,8 @@ A Claude Code plugin. The repository root is the plugin root.
 ## Checks
 
 Run all of them from the repository root before opening or updating a pull
-request, and quote the real output in the pull request.
+request, and report the real results in the pull request, sanitized as
+"Commit identity and privacy" describes.
 
 ```
 python -m unittest discover -s tests
@@ -67,8 +68,8 @@ python scripts/gvidanto.py package --out <dir>
 ```
 
 `claude plugin validate .` checks the manifest and the marketplace file and
-passes with one expected warning: this file sits at the plugin root and is not
-loaded as plugin context, which is intended. Run `claude
+passes without a warning, also with `--profile directory --strict`: these
+instructions live in `.claude/` and not at the plugin root (D-114). Run `claude
 plugin ...` commands only with `CLAUDE_CONFIG_DIR` pointing at a temporary
 directory, so that your own configuration is never changed.
 
@@ -116,10 +117,14 @@ such a file for review, and a test keeps the limit.
 - Code, identifiers, commit messages and pull requests are in English.
 - One phase, one branch, one pull request. Fixes go into the same pull request.
   Every review round uses a new context. A new head needs a new review.
-- No workflow files, tags or GitHub releases are added. Submission to the
-  official Claude plugin directory and publication of a version happen only
-  by an owner decision (D-090), never automatically; no document claims a
-  listing. The licence is MIT (`LICENSE`, D-080).
+- No workflow files are added. **Nothing is published without the owner's
+  fresh, explicit approval for that action** (D-112, which withdraws the
+  authorisation of D-090): no submission to the official Claude plugin
+  directory, no upload of submission material, no publication, no GitHub
+  release, no release tag and no external announcement. Development, testing,
+  documentation, preparation, local packaging and readiness checks need no
+  further approval. No document claims a listing. The licence is MIT
+  (`LICENSE`, D-080).
 - Nothing private goes into the repository, see "Commit identity and privacy"
   below. Examples are synthetic.
 - The action list in `gvidanto/actions.py` and the table in `docs/SPEC.md`
@@ -189,6 +194,14 @@ pull requests, issues and comments.
 
 - No tokens, keys, passwords or other credentials, and no output that
   contains them.
+- Evidence is sanitized before it is published. `doctor`, a test failure, a
+  traceback and Git print local paths, user and machine names, repository
+  names, account names and addresses: replace each with a placeholder such as
+  `<path>`, `<user>` or `<owner/repository>`. Keep what proves the result: the
+  command, the versions, the counts, the statuses, the error codes and the
+  SHAs of this repository. Never change a result while sanitizing it, and say
+  that the output was sanitized. The output of the identity commands above is
+  read, not published.
 - No personal addresses, real names that were not published on purpose,
   telephone numbers, local paths or machine names, and no account identifiers
   other than a GitHub login and its noreply address.
