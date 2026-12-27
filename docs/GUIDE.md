@@ -530,6 +530,8 @@ pushes nothing, so such a run stops at the merge gate of its first phase.
   several service branches hold an active run, add `--target BRANCH` to say
   which one; a wake-up cannot choose, so resume such a run by hand. A
   command that is refused leaves no copy of the branch in the new checkout.
+  It removes only what it made itself: when another session of the same
+  checkout has used the copy meanwhile, the copy stays and the answer says so.
   The other commands of a run (`step`, `submit`, `answer`, `limit`, `order`)
   do not look for it: in a new checkout run `/gvidanto:resume` (by hand,
   `resume`) first; until then they answer that there is no run.

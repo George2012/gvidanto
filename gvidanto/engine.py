@@ -781,6 +781,13 @@ def _secret_places(value: Any, where: str) -> list[str]:
     return []
 
 
+def _say(error: BaseException, note: str | None) -> None:
+    """Add to the answer of a failed command what its cleanup had to leave in place."""
+    if note is not None and isinstance(error, GvidantoError):
+        error.message = f"{error.message}. Note: {note}"
+        error.args = (error.message,)
+
+
 def _is_text(value: Any) -> bool:
     return isinstance(value, str) and bool(value.strip())
 
@@ -1696,7 +1703,7 @@ class Engine:
                 try:
                     lease_events += self._target_events(state, first, self._ensure_target(state, first, fetched))
                 except (GitError, ProjectError) as error:
-                    workspace.remove_tree(self.store.run_dir(project_id))
+                    self._drop_exchange(project_id)
                     raise ProjectError(self._unread(target, error)) from error
             event = {
                 "event": "run_started",
@@ -1710,13 +1717,13 @@ class Engine:
             try:
                 self.store.create(state, events=[event, *lease_events])
             except BaseException:
-                workspace.remove_tree(self.store.run_dir(project_id))
+                self._drop_exchange(project_id)
                 raise
-        except BaseException:
+        except BaseException as error:
             # A start that stored nothing leaves the storage of this checkout as it found it: reading
             # the service branch copies it here, and that copy would refuse the next local task.
             if wanted["store"] == "branch" and not held_a_copy and isinstance(self.store, BranchStore):
-                self.store.forget()
+                _say(error, self.store.forget())
             raise
         if plan_text is not None:
             write_text_atomic(self.store.project_dir(project_id) / SOURCE_PLAN_NAME, plan_text)
@@ -2205,6 +2212,17 @@ class Engine:
             return f"it was started without a repository on GitHub, and the origin of this checkout is {slug}"
         return None
 
+    def _drop_exchange(self, project_id: str) -> None:
+        """Remove the exchange area of a start that stored no run.
+
+        Two sessions can name a run alike: once a run of that name is stored,
+        the area is that run's and stays. Looked at under the lock, so no run
+        appears in between; a busy lock keeps the area.
+        """
+        with contextlib.suppress(StoreConflict), LocalStore.guard(self.root, self.clock):
+            if not os.path.lexists(self.store.project_dir(project_id)):
+                workspace.remove_tree(self.store.run_dir(project_id))
+
     @contextlib.contextmanager
     def _found_store(
         self, *, read_only: bool = False, target: str | None = None, choose: str | None = None
@@ -2220,9 +2238,9 @@ class Engine:
         self._discover_store(read_only=read_only, target=target, choose=choose)
         try:
             yield
-        except BaseException:
+        except BaseException as error:
             if not held and isinstance(self.store, BranchStore) and not self.store.wrote:
-                self.store.forget()
+                _say(error, self.store.forget())
                 self.store = original
             raise
 

@@ -31,6 +31,8 @@ INDEX_NAME = "gvidanto.json"
 INDEX_SCHEMA = 1
 STATE_NAME = "state.json"
 EVENTS_NAME = "events.jsonl"
+#: Present where the directory is the copy of a service branch (``gvidanto.branchstore``).
+BRANCH_MARKER_NAME = "branch-store.json"
 LOCK_NAME = "store.lock"
 LOCK_GUARD_NAME = "store.lock.break"
 
@@ -646,6 +648,17 @@ class LocalStore:
 
     # -- lock -----------------------------------------------------------------
 
+    @classmethod
+    @contextlib.contextmanager
+    def guard(cls, root: Path, clock: Clock) -> Iterator[None]:
+        """Hold the lock of the store in ``root`` to look at it, whichever store is kept there."""
+        store = LocalStore(root, clock)
+        token = store._acquire(clock())
+        try:
+            yield
+        finally:
+            store._release(token)
+
     @contextlib.contextmanager
     def _locked(self) -> Iterator[str]:
         """Hold the lock of the store; yields the time of this operation."""
@@ -653,9 +666,22 @@ class LocalStore:
         self.root.mkdir(parents=True, exist_ok=True)
         token = self._acquire(now)
         try:
+            self._check_place()
             yield now
         finally:
             self._release(token)
+
+    def _check_place(self) -> None:
+        """Refuse to write into a directory that became the copy of a service branch.
+
+        Read under the lock: a session that chose the local store before
+        another one copied a branch here would mix its run into that copy.
+        """
+        if os.path.lexists(self.root / BRANCH_MARKER_NAME):
+            raise StoreConflict(
+                "another session made this checkout the copy of a service branch; nothing was written. Run the "
+                "command again, or use a separate clone to keep a task locally"
+            )
 
     def _acquire(self, now: str) -> str:
         path = self.root / LOCK_NAME

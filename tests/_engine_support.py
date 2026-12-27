@@ -31,7 +31,7 @@ from _support import ROOT, FakeClock, real_git
 
 from gvidanto import actions, proc, workspace
 from gvidanto.branchstore import BranchStore
-from gvidanto.errors import GvidantoError
+from gvidanto.errors import GvidantoError, StateError
 from gvidanto import engine as engine_module
 from gvidanto.engine import Engine
 from gvidanto.state import new_phase_exec, new_state, validate_state
@@ -976,3 +976,93 @@ def report_text(inputs: dict[str, Any]) -> str:
     import json
 
     return json.dumps(report(inputs, "PASS"))
+
+
+NEW_TASK = "UNRELATED-TASK-TEXT: list the overdue reports"
+STATE_REFS = "refs/heads/gvidanto/_state/"
+GITHUB = ("github.com", "example/reports", "rest", True)
+
+#: The new task as the command line hands it in: without ``--store`` it asks for the local store.
+REQUESTS = {
+    "regular, local named": {"store": "local"},
+    "regular, store left out": {},
+    "plan only, local named": {"store": "local", "plan_only": True},
+    "plan only, store left out": {"plan_only": True},
+    "simulation, local named": {"store": "local", "simulate": True},
+    "simulation, store left out": {"simulate": True},
+}
+
+
+class StorageScenario(ModeScenario):
+    store_kind = "branch"
+
+    # -- what the remote holds ------------------------------------------------
+
+    def remote(self) -> dict[str, Any]:
+        """Everything a task could have reached outside the checkout."""
+        refs = self.git(self.origin, "for-each-ref", "--format=%(refname) %(objectname)")
+        branches = [line.split()[0] for line in refs.splitlines() if line.startswith(STATE_REFS)]
+        return {
+            "refs": refs,
+            "files": [self.git(self.origin, "ls-tree", "-r", ref) for ref in branches],
+            "text": "".join(self.git(self.origin, "log", "-p", ref) for ref in branches),
+            "pushes": [call for call in self.runner.calls if "push" in call],
+            "writes": [name for name, _ in self.sim_double.calls if name in WRITES],
+            "pulls": self.pulls(),
+        }
+
+    # -- checkouts -------------------------------------------------------------
+
+    def clone(self, name: str) -> Path:
+        path = self.base / name
+        real_git(self.base, "clone", "--quiet", str(self.origin), str(path))
+        real_git(path, "config", "user.name", "Test")
+        real_git(path, "config", "user.email", "test@example.invalid")
+        return path
+
+    def engine_in(self, checkout: Path) -> Engine:
+        return Engine(checkout, clock=self.clock, ids=self.ids, plugin_root=self.run_engine().plugin_root,
+                      runner=self.runner, github=self.sim_double)
+
+    def start_in(self, checkout: Path, *, engine: Engine | None = None, **request: Any) -> Any:
+        """``start`` as the skill hands it in, the request file included."""
+        write(checkout / ".gvidanto" / "run" / "inbox" / "request.json", "{}")
+        asked = {"text": NEW_TASK, **request}
+        engine = engine if engine is not None else self.engine_in(checkout)
+        if asked.get("simulate"):
+            return engine.start(asked, local_remote_push=asked.get("store") == "branch")
+        # The origin of the test is a directory: the GitHub repository is stood in for.
+        with mock.patch.object(Engine, "_backend", return_value=GITHUB):
+            return engine.start(asked)
+
+    def refused_after_conflict(self, name: str) -> Path:
+        """A fresh clone that asked for another mode on the branch and was refused."""
+        checkout = self.clone(name)
+        with self.assertRaises(StateError) as caught:
+            self.start_in(checkout, store="branch", plan_only=True)
+        self.assertEqual(caught.exception.code, "RUN_CONFLICT", str(caught.exception))
+        return checkout
+
+    def close(self) -> None:
+        self.run_engine().archive({"quote": "close it"})
+
+    # -- the rule ---------------------------------------------------------------
+
+    def assert_stays_here(self, checkout: Path, **request: Any) -> str:
+        """A task that did not ask for the branch reaches nothing outside; says what became of it."""
+        before = self.remote()
+        try:
+            result = self.start_in(checkout, **request)
+        except GvidantoError as error:
+            outcome = "refused"
+            for part in ("nothing was started or written", "separate clone"):
+                self.assertIn(part, str(error))
+        else:
+            outcome = "local"
+            self.assertNotIn("resumed_existing", result.action["inputs"])
+            self.assertNotIsInstance(self.engine_in(checkout).store, BranchStore)
+        after = self.remote()
+        for key, value in before.items():
+            self.assertEqual(after[key], value, f"{request} changed: {key}")
+        self.assertNotIn(NEW_TASK, after["text"])
+        return outcome

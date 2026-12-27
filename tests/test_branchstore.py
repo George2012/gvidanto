@@ -13,7 +13,7 @@ import _support  # noqa: F401
 from _support import FakeClock, real_git
 
 from gvidanto import branchstore, lease, state as state_module
-from gvidanto.branchstore import BranchStore
+from gvidanto.branchstore import CLAIM_NAME, BranchStore
 from gvidanto.errors import (
     GitError,
     LeaseHeld,
@@ -470,7 +470,11 @@ class RefusalsTest(Remote):
         store.create(new_state())
         base = self.head()
         self.store(self.two).load(PROJECT)
-        before = snapshot(self.two / ".gvidanto")
+        # The claim on a new copy goes when a second store object uses it (D-116); everything else stays.
+        def copied() -> dict[str, bytes | None]:
+            return {name: data for name, data in snapshot(self.two / ".gvidanto").items() if name != CLAIM_NAME}
+
+        before = copied()
         # Somebody else commits a changed state together with a file the store never writes.
         three = self.clone("three")
         real_git(three, "fetch", "--quiet", "origin", REF)
@@ -486,11 +490,11 @@ class RefusalsTest(Remote):
         real_git(three, "push", "--quiet", "origin", f"HEAD:{REF}")
         with self.assertRaises(ValidationError):
             self.store(self.two).load(PROJECT)
-        self.assertEqual(snapshot(self.two / ".gvidanto"), before)
+        self.assertEqual(copied(), before)
         # Moved back, the branch is again what the directory holds.
         real_git(self.remote, "update-ref", REF, base)
         self.assertEqual(self.store(self.two).load(PROJECT)["revision"], 0)
-        self.assertEqual(snapshot(self.two / ".gvidanto"), before)
+        self.assertEqual(copied(), before)
 
     def test_a_file_beside_the_store_stays_on_the_branch_and_is_not_copied(self) -> None:
         store = self.store(self.one)

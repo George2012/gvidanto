@@ -25,6 +25,7 @@ import hashlib
 import json
 import os
 import re
+import secrets
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -41,12 +42,23 @@ from gvidanto.errors import (
 )
 from gvidanto.gitio import Git
 from gvidanto.state import is_project_id, upgrade, validate_state
-from gvidanto.store import EVENTS_NAME, INDEX_NAME, RECORD_FOLDERS, STATE_NAME, LocalStore, _read_bytes, _remove
+from gvidanto.store import (
+    BRANCH_MARKER_NAME,
+    EVENTS_NAME,
+    INDEX_NAME,
+    RECORD_FOLDERS,
+    STATE_NAME,
+    LocalStore,
+    _read_bytes,
+    _remove,
+)
 from gvidanto.textutil import dump_json, replace_file, write_text_atomic
 from gvidanto.workspace import REMOTE_TIMEOUT, GitWrite, is_commit_sha, no_hook_env, store_branch
 
 #: The file that says which commit of the service branch the directory holds.
-MARKER_NAME = "branch-store.json"
+MARKER_NAME = BRANCH_MARKER_NAME
+#: Which store object made the copy, for as long as no other one has used it.
+CLAIM_NAME = "branch-copy-claim"
 MARKER_SCHEMA = 1
 PROJECTS = "projects"
 
@@ -113,6 +125,9 @@ class BranchStore(LocalStore):
         self._staged: dict[str, bytes] | None = None
         #: Whether this store has moved the branch of the remote.
         self.wrote = False
+        #: What names this object in the claim on a copy it made, and the files it added there.
+        self._claim = secrets.token_hex(8).encode("ascii")
+        self._added: dict[str, bytes] = {}
         self._base: str | None = None
         #: The head every read-only call uses inside :meth:`read_only_pinned`.
         self._pinned: str | None = None
@@ -325,14 +340,32 @@ class BranchStore(LocalStore):
             )
         return value
 
-    def forget(self) -> None:
-        """Drop the copy of the branch from the directory. The branch itself is not touched.
+    def forget(self) -> str | None:
+        """Take back the copy of the branch this object made. The branch itself is not touched.
 
-        Only for a checkout that held no copy before: everything removed here
-        was read from the branch.
+        Only files this object added are removed, under the lock of the store,
+        and only while its claim on the copy stands: no other one has used the
+        copy since. Otherwise everything stays and the answer says why.
+        ``None`` means that nothing of this object is left behind.
         """
-        for name in [*self._local_names(), MARKER_NAME]:
-            _remove(self.root / name)
+        if _read_bytes(self.root / CLAIM_NAME) is None and not self._added:
+            return None  # this object made no copy
+        kept = "the copy of the service branch stays in this checkout, because "
+        try:
+            with LocalStore._locked(self):
+                if _read_bytes(self.root / CLAIM_NAME) != self._claim:
+                    return kept + "another session has used it since"
+                if any(_read_bytes(self.root / name) not in (None, data) for name, data in self._added.items()):
+                    return kept + "its files were changed since"
+                for name in [*self._added, MARKER_NAME, CLAIM_NAME]:
+                    _remove(self.root / name)
+                self._added = {}
+        except StoreConflict:
+            return kept + "another session holds the lock of the store"
+        return None
+
+    def _check_place(self) -> None:
+        """This store belongs in the copy of its branch; ``_sync`` checks which one."""
 
     def _set_marker(self, commit: str | None) -> None:
         value = {"schema": MARKER_SCHEMA, "remote": self.remote, "branch": self.branch, "commit": commit}
@@ -366,12 +399,17 @@ class BranchStore(LocalStore):
         if marker is None and os.path.lexists(self.root / INDEX_NAME):
             raise StoreConflict("this checkout keeps its runs in the local store; a service branch does not take them over")
         known = marker["commit"] if marker is not None else None
+        claim = self.root / CLAIM_NAME
+        if marker is not None and _read_bytes(claim) not in (None, self._claim):
+            _remove(claim)  # used by a second object: the one that made the copy no longer removes it
         head = self._remote_head()
         if head == known:
             if head is not None:
                 # The directory is a copy: what is read is what the branch holds, also after a change by hand (F1).
                 self._materialize(head)
             if marker is None:
+                self._refuse_foreign(self._local_names())
+                _write_bytes(claim, self._claim)
                 self._set_marker(None)
             return head
         if head is None:
@@ -383,11 +421,20 @@ class BranchStore(LocalStore):
                 "the service branch was rewritten: it no longer holds what this checkout read",
                 problems=[f"{self.branch}: {head} does not continue {known}"],
             )
-        self._materialize(head)
+        self._materialize(head, new=marker is None)
         self._set_marker(head)
         return head
 
-    def _materialize(self, commit: str) -> None:
+    def _refuse_foreign(self, names: list[str]) -> None:
+        """Files the branch does not account for, in a checkout that holds no copy of it, are kept."""
+        if names:
+            raise StoreConflict(
+                "this checkout holds files under .gvidanto/projects that are not a copy of the service branch; "
+                "nothing was changed. Move them away, or use a separate clone",
+                detail={"files": names[:20]},
+            )
+
+    def _materialize(self, commit: str, *, new: bool = False) -> None:
         """Make the files of the store in the directory exactly those of ``commit``, all or none.
 
         The whole tree is checked first and every file that differs is read
@@ -422,10 +469,18 @@ class BranchStore(LocalStore):
         contents = [(name, self._git.read_bytes(["cat-file", "blob", blob])) for name, blob in stale]
         names = {name for name, _ in wanted}
         extra = [name for name in self._local_names() if name not in names]
+        if new:
+            # No copy was here: a file that would be replaced or removed belongs to someone else.
+            self._refuse_foreign(extra + [name for name, _ in stale if os.path.lexists(self.root / name)])
+            _write_bytes(self.root / CLAIM_NAME, self._claim)
+        ours = _read_bytes(self.root / CLAIM_NAME) == self._claim
         for name, data in contents:
+            if ours and (name in self._added or not os.path.lexists(self.root / name)):
+                self._added[name] = data
             _write_bytes(self.root / name, data)
         for name in extra:
             _remove(self.root / name)
+            self._added.pop(name, None)
 
     def _local_names(self) -> list[str]:
         """The files of the store in the directory, as paths of the branch."""
