@@ -423,7 +423,8 @@ class OwnerAnswerTest(Scenario):
         result = self.to_loop_stop()
         inputs = result.action["inputs"]
         self.assertEqual(set(inputs["answer_args"]), {"fix", "stop-phase"})
-        self.assertEqual(inputs["answer_choices"], engine_module.ANSWER_TEXT)
+        self.assertEqual(inputs["answer_choices"],
+                         {choice: engine_module.ANSWER_TEXT[choice] for choice in ("fix", "stop-phase")})
         revision = result.action["expected_revision"]
         steps = "\n".join(result.guide)
         self.assertIn("Wait for a real message of the user", steps)
