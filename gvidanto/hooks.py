@@ -5,7 +5,11 @@ session, whether it has anything to do with Gvidanto or not. So a hook does
 nothing unless everything fits: the event names a session and a directory,
 that directory lies in a project with a run directory Git does not track,
 the project has an active run with a model policy, and the lease of that
-run is in force and held by exactly the session of the event. Then:
+run is in force and held by exactly the session of the event. An event the
+host marks as coming from a subagent or a teammate (``agent_id``,
+``teammate_name``) is ignored before anything of a run is read: such an agent
+shares the session identifier of the Manager, and its failed turn is not the
+Manager's. Then:
 
 * ``stop-failure`` (``StopFailure``: a turn ended with an API error): a
   ``rate_limit`` is recorded as a usage limit of unknown scope; every other
@@ -15,8 +19,12 @@ run is in force and held by exactly the session of the event. Then:
 
 A hook never starts a run, grants nothing, clears no pause and touches no
 other session's lease. Of the event only the session, the directory, the
-kind of the error and the family of the model are used: no text of the host
-is stored. Whatever happens, the caller ends with exit code 0: the host
+marks of an agent, the kind of the error and the family of the model are
+used: no text and no identifier of the host is stored beyond the session
+that already holds the lease. The event carries no generation: a late copy
+of an event of the session that holds the run again cannot be told from a
+new one (the identifier of the prompt does not change when a session goes
+on after a limit, so it does not tell them apart either). Whatever happens, the caller ends with exit code 0: the host
 ignores the output, and a hook must never break a session.
 """
 
@@ -59,6 +67,21 @@ def find_project(cwd: Any) -> Path | None:
     return None
 
 
+#: Fields the host sets when a hook fires inside a subagent or an in-process teammate. ``agent_type``
+#: alone is not one of them: the host also sets it for a main session started with an agent name.
+AGENT_FIELDS = ("agent_id", "teammate_name")
+
+
+def in_agent(event: dict[str, Any]) -> bool:
+    """Whether the event says it comes from a subagent or teammate and not from the session's main thread.
+
+    Any value but an absent, null or empty one counts, whatever its type:
+    an event that marks itself in a way this version does not understand is
+    not the Manager's either.
+    """
+    return any(event.get(field) not in (None, "") for field in AGENT_FIELDS)
+
+
 def _ignored(name: str, reason: str) -> dict[str, Any]:
     return {"hook": name, "done": "ignored", "reason": reason}
 
@@ -81,6 +104,10 @@ def _handle(name: str, data: bytes, engine: Callable[..., Any] | None) -> dict[s
         return _ignored(name, "no_event")
     if event.get("hook_event_name") not in (None, EVENTS[name]):
         return _ignored(name, "other_event")
+    if in_agent(event):
+        # A subagent or teammate shares the session identifier of the Manager that started it. Its turn
+        # is not the Manager's: nothing of the run is read for it, and nothing is written.
+        return _ignored(name, "agent_event")
     session = event.get("session_id")
     project = find_project(event.get("cwd"))
     if not isinstance(session, str) or project is None:
@@ -96,4 +123,4 @@ def _handle(name: str, data: bytes, engine: Callable[..., Any] | None) -> dict[s
     return {"hook": name, "done": done} if done != "ignored" else _ignored(name, "not_this_session")
 
 
-__all__ = ["EVENTS", "MAX_INPUT_BYTES", "find_project", "handle", "parse_event"]
+__all__ = ["AGENT_FIELDS", "EVENTS", "MAX_INPUT_BYTES", "find_project", "handle", "in_agent", "parse_event"]
