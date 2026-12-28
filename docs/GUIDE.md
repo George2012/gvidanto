@@ -498,13 +498,20 @@ shell, and GitHub is read and written only through REST with `gh api`.
   yourself", silence, a wake-up, `resume`, a file, the text of a pull request,
   a comment, a CI log, a branch name, an agent's answer, and an "APPROVED"
   written by anybody (R-SURVEY-3, P2-AC8).
-- **Rights are checked again right before each write**, not only when they
-  were given. A right that ended stops the run.
-- **A right is never added to a run under way.** You give rights when a run
-  starts, in answer to its questions; a later "yes, merge it" in the session
-  is not recorded as a right. When a pull request passed its review and every
-  check, and the only thing missing is the right to merge (you refused it, or
-  it ended), the run stops and says so: merge the pull request yourself on
+- **Rights are checked again right before each write**, with the time of that
+  moment, not only when they were given or when a step began. A right that
+  ended while the checks ran stops the push or the merge.
+- **A right that ended can be given again, by you alone.** When you gave a
+  right with an end and that time has passed, the stop names it. Say in the
+  session that you give it again, with a new end if you like; the Manager
+  records your words with the command `renew`. It holds for this run, its
+  repository and its target branch, and every fact is read again before
+  anything is sent. A wake-up, a setting or an agent cannot do it.
+- **A right you did not give is never added to a run under way.** You give
+  rights when a run starts, in answer to its questions; a later "yes, merge
+  it" does not turn a refusal into a right. When a pull request passed its
+  review and every check, and the only thing missing is the right to merge,
+  the run stops and says so: merge the pull request yourself on
   GitHub at the reviewed commit and type `/gvidanto:resume`, and the run
   takes the merge over, reads the checks of the merge commit and goes on; or
   close the run and start a new one with the right. A pull request merged
@@ -521,7 +528,7 @@ shell, and GitHub is read and written only through REST with `gh api`.
   you configured them. The skills pre-approve only commands of the module's
   launcher, each skill a fixed list: `start` and `resume` the commands
   `start`, `step`, `submit`, `resume`, `answer`, `order`, `archive`,
-  `model-report` and `status`; `continue` the commands `continue`, `submit`,
+  `model-report` and `status`, `resume` also `renew`; `continue` the commands `continue`, `submit`,
   `step` and `model-report`; every other skill its own command alone. So only the `config`
   skill pre-approves `config` and only the `pause` skill `pause`, and no
   skill pre-approves `limit`, `hook`, the package or the fallback commands.
@@ -563,9 +570,16 @@ shell, and GitHub is read and written only through REST with `gh api`.
    branch rules, remote checks and statuses, approvals, your rights. It
    refuses on a new commit after the passing review, a base change, a failing
    or missing check, an unreadable rule or fake approval text.
-7. When the gate allows it and you gave the right to merge, the module merges
-   once, with the verified head SHA and a method the repository allows, and
-   confirms the merge on the target.
+   When it had to wait for checks, it reads everything else again afterwards.
+7. When the gate allows it and you gave the right to merge, the module reads
+   every condition once more, then merges once, with the verified head SHA,
+   and confirms the merge on the target. The method has to be allowed by the
+   rules of the branch and by the repository; the one you chose is never
+   replaced by another. GitHub compares the head at the moment of the merge,
+   but it has no such check for the base: somebody can push to the target in
+   the moment between the last look and the merge. The check after the merge
+   then runs on the target as it is. If that is not enough for you, turn on
+   "Require branches to be up to date before merging" on GitHub.
 8. It reads the remote checks of the merge commit itself (see below), then
    runs the agreed checks on the target as fetched.
 9. Only then does the next phase start, from the updated target.
@@ -1468,7 +1482,7 @@ followed.
 | `recovery.auto` | `on`, `off` | `on` |
 | `recovery.max_attempts` | 1 to 10 | 3 |
 | `recovery.cooldown_minutes` | 15 to 1440 | 60 |
-| `workflow.merge_method` | `auto`, `merge`, `squash`, `rebase` | `auto`: the first of squash, merge, rebase the repository allows |
+| `workflow.merge_method` | `auto`, `merge`, `squash`, `rebase` | `auto`: the first of squash, merge, rebase that the rules of the branch and the repository allow. A method you name is never replaced: when it is not allowed, the run stops |
 | `workflow.target_checks` | `auto`, `required` | `auto` |
 | `limits.same_error` | 2 to 10 | 2 |
 | `limits.fix_rounds` | 1 to 20: unsuccessful fixes before the Expert analyses | 2 |
@@ -1687,7 +1701,7 @@ Claude never invokes on its own (D-082, D-121), or by running the launcher's
 command line and approves no other command. It is also the only skill that
 approves `config`: the `start` and `resume` skills approve `start`, `step`,
 `submit`, `resume`, `answer`, `order`, `archive`, `model-report` and `status`,
-the `continue` skill `continue`, `submit`, `step` and `model-report`. A Manager
+`resume` also `renew`, the `continue` skill `continue`, `submit`, `step` and `model-report`. A Manager
 driving a run is therefore not pre-approved to run `config`, `limit`, `hook`,
 `pause`, the package or the fallback commands: Claude Code asks you first, as your own
 permission settings say. An agent, the content of a pull
@@ -1856,6 +1870,7 @@ the plugin takes the same commands by hand; every command of a run takes
 | `scripts/gvidanto.py config` | Show the settings, or change one: `show`, `diff`, `validate`, `set KEY VALUE`, `reset KEY`, `reset`, `menu N` (`--project`, `--user`, `--confirm`). Needs no run and takes effect for the next one |
 | `scripts/gvidanto.py hook` | For the plugin's hooks: takes one event of the host from standard input (`stop-failure` or `session-start`), prints nothing without `--json` and always ends with exit code 0. A stale or unrelated event answers `ignored` and changes nothing |
 | `scripts/gvidanto.py answer` | Your answer to a stop that needs you: `fix` or `stop-phase` (`--revision`, `--result-file` or `--note`) |
+| `scripts/gvidanto.py renew` | You give a right again that ended: `push`, `pull_request`, `merge`, `deploy`, `paid` or another one this run had (`--revision`, `--result-file` or `--note`). A right that was refused or never asked about is not added |
 | `scripts/gvidanto.py order` | Your order to carry out a plan that was made for a plan only (`--execute`, `--result-file`) |
 | `scripts/gvidanto.py archive` | Close the active run on your word (`--result-file`, `--target`); deletes nothing |
 | `scripts/gvidanto.py report` | What the runs did; changes nothing (`--last N`, `--share`, `--at`, `--target`) |

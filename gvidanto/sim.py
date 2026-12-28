@@ -90,6 +90,8 @@ _PULL_EXTRAS = {
     # Who opened the pull request, and the repository of its head: a fork or a stranger for tests.
     "author": (str,),
     "head_repo": (str,),
+    # The base commit the pull request names, when GitHub has not moved it with the branch.
+    "base_sha": (str,),
 }
 #: Who the simulator's own merges are made by.
 MERGER_NAME = "GitHub Simulator"
@@ -217,7 +219,7 @@ class SimGitHub:
             head_ref=record["head_ref"],
             head_sha=str(shas["head_ref"]),
             base_ref=record["base_ref"],
-            base_sha=str(shas["base_ref"]),
+            base_sha=str(extras.get("base_sha", shas["base_ref"])),
             title=record["title"],
             body=record["body"],
             html_url=f"simulated://pulls/{record['number']}",
@@ -378,6 +380,11 @@ class SimGitHub:
         repo = self._made(RepoFacts, self._facts()["repo"], "repo")
         if method not in repo.allowed_merge_methods():
             raise NotMergeable(f"{method} merges are not allowed on this repository", status=405)
+        rules = self._rules(record["base_ref"], self._facts()["rules"].get(record["base_ref"], {}))
+        if (rules.merge_methods is not None and method not in rules.merge_methods) or (
+            rules.linear_history and method == "merge"
+        ):
+            raise NotMergeable(f"Repository rule violations found: {method} merges are not allowed", status=405)
         extras = dict(self._facts()["pulls"].get(str(number), {}))
         if extras.get("mergeable") is False:
             raise NotMergeable("Pull Request is not mergeable", status=405)
@@ -497,7 +504,7 @@ class SimGitHub:
         checks = stored.pop("required_checks", [])
         if not isinstance(checks, list):
             raise ValidationError(f"the simulator file is damaged: {self.facts_file}", problems=["rules: required_checks"])
-        for key in ("required_deployments", "unknown", "unreadable"):
+        for key in ("required_deployments", "unknown", "unreadable", "merge_methods"):
             if key in stored:
                 stored[key] = tuple(stored[key]) if isinstance(stored[key], list) else stored[key]
         stored["required_checks"] = tuple(self._made(RequiredCheck, item, "rules") for item in checks)
@@ -740,8 +747,8 @@ class SimGitHub:
         stored["required_checks"] = [
             item.to_dict() if isinstance(item, RequiredCheck) else item for item in stored.get("required_checks", [])
         ]
-        for key in ("required_deployments", "unknown", "unreadable"):
-            if key in stored:
+        for key in ("required_deployments", "unknown", "unreadable", "merge_methods"):
+            if stored.get(key) is not None:
                 stored[key] = list(stored[key])
         self._rules(branch, stored)  # a rule set that cannot be read back is refused before it is stored
         self._change("rules", branch, stored)

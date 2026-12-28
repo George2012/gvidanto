@@ -32,7 +32,7 @@ import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Iterator, Mapping
+from typing import Any, Callable, Iterable, Iterator, Mapping
 
 from gvidanto import actions, agentio, briefs, ghapi, ghrest, guide, intake, journal, models, paths, proc
 from gvidanto import render
@@ -79,6 +79,7 @@ from gvidanto.errors import (
 )
 from gvidanto.gitio import Git, is_branch_name
 from gvidanto.merging import CHECKS_WAIT_SECONDS, REVIEW_WAIT_SECONDS, Merging, _names  # noqa: F401 - part of the interface
+from gvidanto.renewing import Renewing, ended_rights
 from gvidanto.rounds import Rounds, _to_answer, contest
 from gvidanto.sim import SimGitHub
 from gvidanto.submissions import (  # noqa: F401 - part of the engine's interface
@@ -136,6 +137,7 @@ MODULE_KINDS = ("push", "pull_request")
 SOURCE_PLAN_NAME = "source-plan.md"
 ORDER_RESULT_NAME = "order"
 ANSWER_RESULT_NAME = "answer"
+RENEWAL_RESULT_NAME = "renew"
 
 #: What each answer of the owner does (P4-AC9). No answer approves a change,
 #: allows a merge, drops a finding or changes a right.
@@ -618,7 +620,7 @@ def _tracked_error(found: list[str], unknown: str | None = None) -> StateTracked
     )
 
 
-class Engine(recovering.Recovery, Merging, Closing, Rounds):
+class Engine(recovering.Recovery, Merging, Closing, Renewing, Rounds):
     """One project directory and the run stored in it."""
 
     def __init__(
@@ -680,9 +682,11 @@ class Engine(recovering.Recovery, Merging, Closing, Rounds):
         #: (run, phase, head, revision of that save). A merge is sent only on
         #: it, and only while the stored run is still at that revision (D-057).
         self._decided: tuple[str, str, str, int] | None = None
-        #: Whether the target branch of that decision requires a linear history,
-        #: as the gate read it in the same step (review round 4 of P3, F3).
-        self._linear = False
+        #: The rules of the target branch as the gate read them for that decision, in the same step: they limit
+        #: the merge method (review round 4 of P3, F3; D-132).
+        self._rules_read: Any = None
+        #: The rights the next write of the phase needs, by the signs read last (D-131).
+        self._needed: tuple[str, ...] = ()
 
     #: The pure rule of the engine, also reachable from an instance.
     next_action = staticmethod(next_action)
@@ -2024,6 +2028,9 @@ class Engine(recovering.Recovery, Merging, Closing, Rounds):
     def _intend(self, state: dict[str, Any], key: str, kind: str, phase_id: str, intent: dict[str, Any], now: str) -> None:
         """Store the intent of an external write before it is sent (R-STORE-4).
 
+        ``now`` is the time of the intent, not of the step: a push or a wait
+        for checks may have come before it.
+
         The save compares revisions: when another manager changed the run
         since it was read, nothing is sent. Right after the save the run is
         read once more, because the write follows at once: a pause requested
@@ -2050,6 +2057,19 @@ class Engine(recovering.Recovery, Merging, Closing, Rounds):
         if fresh["revision"] != state["revision"]:
             raise _NotSent("the run changed since it was read", key)
         leases.confirm(fresh, self.owner, leases.generation(state), now)
+
+    def _ended_right(self, state: dict[str, Any], kinds: Iterable[str]) -> str | None:
+        """Why one of the rights ``kinds`` does not cover this run at this moment, or ``None``.
+
+        Asked right before every external write, with the time of that
+        moment: reading, pushing and waiting for checks take time.
+        """
+        now = self.clock()
+        for kind in kinds:
+            answer = rights.permit(state, kind, repo=state["repo"]["slug"], branch=state["repo"]["target"], now=now)
+            if not answer.ok:
+                return answer.text
+        return None
 
     def _handlers(self) -> dict[str, Callable[[dict[str, Any], Pending, dict[str, Any], str], list[dict[str, Any]]]]:
         return {
@@ -2388,6 +2408,8 @@ class Engine(recovering.Recovery, Merging, Closing, Rounds):
             return "right_undecided", ", ".join(kind for kind in PERMISSION_KINDS if kind in undecided)
         if state["repo"]["push"]:
             refused = [kind for kind in MODULE_KINDS if not is_granted(state, kind, now=now)]
+            if refused and set(refused) <= set(ended_rights(state, now)):
+                return "right_ended", f"{', '.join(refused)}: the owner allowed it until a time that has passed"
             if refused:
                 return "right_refused", ", ".join(refused)
         return None
@@ -2396,7 +2418,7 @@ class Engine(recovering.Recovery, Merging, Closing, Rounds):
         phase_id = str(pending.phase_id)
         problem = self._rights_problem(state, now)
         if problem is not None:
-            return [_block(state, problem[0], now=now, detail=problem[1])]
+            return [_block(state, problem[0], now=now, detail=problem[1], recheck=problem[0] == "right_ended")]
         phase = phase_plan(state, phase_id)
         records = state["execution"]["phases"]
         waiting = [other for other in phase["depends_on"] if records.get(other, {}).get("stage") != "DONE"]
@@ -2501,7 +2523,10 @@ class Engine(recovering.Recovery, Merging, Closing, Rounds):
             key = journal.key_for("push", phase_id, head)
             entry = journal.find(state, key)
             if entry is None or entry["status"] != journal.DONE:
-                self._intend(state, key, "push", phase_id, {"branch": branch, "sha": head}, now)
+                self._intend(state, key, "push", phase_id, {"branch": branch, "sha": head}, self.clock())
+                stop = self._ended_before(state, key)
+                if stop is not None:
+                    return [stop]
                 rest = state["repo"]["backend"] == "rest"
                 if rest and journal.find(state, key)["attempts"] > 1 and hub.branch_sha(branch) == head:
                     # The earlier attempt arrived; its answer was lost. Nothing is sent again.
@@ -2513,11 +2538,16 @@ class Engine(recovering.Recovery, Merging, Closing, Rounds):
                 else:
                     workspace.push_branch(self._worktree(record), branch, sha=head, runner=self.runner)
                 journal.complete(state, key, result={"branch": branch, "sha": head}, now=now)
+                # The push took its time and may have started something: the rights, the signs of cost and of
+                # a deployment are read again before the pull request.
+                stop = self._publishing_stop(state, hub, self.clock())
+                if stop is not None:
+                    return [stop]
         title = squeeze(f"{phase_id}: {phase['title']}")
         body = briefs.pr_body(state, phase_id)
         key = journal.key_for("pull_request", phase_id, f"r{record['round'] + 1}")
         known = journal.find(state, key)
-        self._intend(state, key, "pull_request", phase_id, {"branch": branch, "target": target, "head": head}, now)
+        self._intend(state, key, "pull_request", phase_id, {"branch": branch, "target": target, "head": head}, self.clock())
         if record["pr"] is None and known is not None and known["status"] == journal.DONE and known["result"]:
             # This round already has its pull request: the journal names it. It is
             # read by its number, never looked for or created again (D-051).
@@ -2544,6 +2574,10 @@ class Engine(recovering.Recovery, Merging, Closing, Rounds):
                 detail = f"pull request #{earlier.number} of {branch} is {earlier.state}"
                 return [_block(state, "pr_closed_earlier", now=now, detail=detail, recheck=True)]
         created = pull is None
+        if journal.find(state, key)["status"] != journal.DONE:
+            stop = self._ended_before(state, key)
+            if stop is not None:
+                return [stop]
         if pull is None:
             try:
                 pull = hub.create_pull(branch, target, title, body)
@@ -2589,11 +2623,12 @@ class Engine(recovering.Recovery, Merging, Closing, Rounds):
         and whether a push may start paid workflows or a deployment (D-050).
         """
         slug, target = state["repo"]["slug"], state["repo"]["target"]
+        self._needed = MODULE_KINDS if state["repo"]["push"] else ()
         if state["repo"]["push"]:
             for kind in MODULE_KINDS:
                 answer = rights.permit(state, kind, repo=slug, branch=target, now=now)
                 if not answer.ok:
-                    return _block(state, "right_ended", now=now, detail=answer.text)
+                    return _block(state, "right_ended", now=now, detail=answer.text, recheck=True)
         if state["repo"]["push"] and state["repo"]["backend"] == "rest":
             problem = self._push_target_problem(state)
             if problem is not None:
@@ -2607,6 +2642,7 @@ class Engine(recovering.Recovery, Merging, Closing, Rounds):
             if not answer.ok:
                 detail = f"{answer.text}; active workflows: {_names(automation.workflows)}"
                 return _block(state, "paid_push", now=now, detail=detail, recheck=True)
+            self._needed += ("paid",)
         if automation.may_deploy or facts.pages:
             answer = rights.permit(state, "deploy", repo=slug, branch=target, now=now)
             if not answer.ok:
@@ -2618,7 +2654,17 @@ class Engine(recovering.Recovery, Merging, Closing, Rounds):
                 if automation.unreadable:
                     signs.append(f"{' and '.join(automation.unreadable)} could not be read, so they may exist")
                 return _block(state, "deploy_push", now=now, detail=f"{answer.text}; {'; '.join(signs)}", recheck=True)
+            self._needed += ("deploy",)
         return None
+
+    def _ended_before(self, state: dict[str, Any], key: str) -> dict[str, Any] | None:
+        """A block when a right the write ``key`` needs ended since its intent was stored; nothing is sent then."""
+        ended = self._ended_right(state, self._needed)
+        if ended is None:
+            return None
+        now = self.clock()
+        journal.fail(state, key, error=f"not sent: {ended}", now=now)
+        return _block(state, "right_ended", now=now, detail=ended, recheck=True)
 
     def _push_target_problem(self, state: dict[str, Any]) -> str | None:
         """Why the push URLs of ``origin`` are not the repository of the run; ``None`` when they all are.
@@ -3181,6 +3227,17 @@ class Engine(recovering.Recovery, Merging, Closing, Rounds):
                         ["answer", choice, "--revision", str(revision), "--result-file", relative, "--json"]
                     )
                     for choice in ANSWER_CHOICES
+                }
+            ended = ended_rights(state, self.clock())
+            if ended and block in self._stops_of_rights():
+                result = run / "results" / f"{RENEWAL_RESULT_NAME}-{len(state['grants']) + 1}.json"
+                inputs["renew_file"] = str(result)
+                (run / "results").mkdir(parents=True, exist_ok=True)
+                inputs["renew_args"] = {
+                    kind: self._safe(
+                        ["renew", kind, "--revision", str(revision), "--result-file", self._relative(result), "--json"]
+                    )
+                    for kind in ended
                 }
         elif name == "NONE" and state["prep"] == "ORDER" and not state["pause_requested"]:
             result = run / "results" / f"{ORDER_RESULT_NAME}.json"

@@ -239,6 +239,7 @@ class RestGitHub:
             "deployments": [],
             "signatures": False,
             "linear": False,
+            "methods": None,
             "restricted": False,
             "unknown": [],
             "unreadable": [],
@@ -279,6 +280,7 @@ class RestGitHub:
             required_deployments=tuple(sorted(set(facts["deployments"]))),
             required_signatures=facts["signatures"],
             linear_history=facts["linear"],
+            merge_methods=facts["methods"],
             restricted_updates=facts["restricted"],
             unknown=tuple(sorted(set(facts["unknown"]))),
             unreadable=tuple(facts["unreadable"]),
@@ -312,6 +314,12 @@ class RestGitHub:
             facts["code_owner"] |= params.get("require_code_owner_review") is True
             facts["last_push"] |= params.get("require_last_push_approval") is True
             facts["conversations"] |= params.get("required_review_thread_resolution") is True
+            named = params.get("allowed_merge_methods")
+            if named is not None:
+                _require(isinstance(named, list), "a pull-request rule with odd merge methods", path)
+                # Every rule that applies has to allow the method.
+                before = facts["methods"] if facts["methods"] is not None else MERGE_METHODS
+                facts["methods"] = tuple(method for method in before if method in named)
         elif kind == "required_status_checks":
             checks = params.get("required_status_checks")
             _require(isinstance(checks, list), "a status-check rule without checks", path)

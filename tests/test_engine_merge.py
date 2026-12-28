@@ -292,7 +292,6 @@ class MergeTest(MergeScenario):
             ({"allow_squash_merge": False, "allow_merge_commit": False}, {}, "rebase"),
             ({"allow_squash_merge": False}, {}, "merge"),
             ({}, {"merge_method": "rebase"}, "rebase"),
-            ({"allow_merge_commit": False}, {"merge_method": "merge"}, "squash"),
         ]
         for facts, request, expected in cases:
             with self.subTest(facts=facts, request=request):
@@ -433,8 +432,8 @@ class MergeTest(MergeScenario):
     def test_a_linear_history_never_gets_a_merge_commit(self) -> None:
         """Review round 4 of P3, F3: the target's linear-history rule goes into the method choice."""
         linear = lambda sim, head: sim.set_rules("main", linear_history=True)  # noqa: E731
-        cases = [({"merge_method": "merge"}, None, "squash"), ({}, "merge", "squash"),
-                 ({"merge_method": "merge"}, "rebase", "rebase")]
+        cases = [({}, None, "squash"), ({}, "merge", "squash"), ({}, "rebase", "rebase"),
+                 ({"merge_method": "rebase"}, "squash", "rebase")]
         for request, planned, expected in cases:
             with self.subTest(request=request, planned=planned):
                 self.setUp()
@@ -453,8 +452,9 @@ class MergeTest(MergeScenario):
         """Review round 4 of P3, F3: only merge named with hidden settings, or only merge allowed: a clear stop."""
         cases = [
             ({"merge_settings_readable": False}, {"merge_method": "merge"},
-             "GitHub did not report the merge settings to this account, and the request and the plan name no other"),
-            ({"allow_squash_merge": False, "allow_rebase_merge": False}, {}, "allowed otherwise: none"),
+             "the owner chose merge, and it is not allowed"),
+            ({"allow_squash_merge": False, "allow_rebase_merge": False}, {}, "the repository allows merge"),
+            ({}, {"merge_method": "merge"}, "the owner chose merge, and it is not allowed"),
         ]
         for repo, request, detail in cases:
             with self.subTest(repo=repo):
@@ -469,12 +469,41 @@ class MergeTest(MergeScenario):
                     result = self.to_gate(hold=linear, **request)
                 reason = result.action["reason"]
                 self.assertTrue(reason.startswith(BLOCKS["merge_method"].reason), reason)
-                self.assertIn("the target branch main requires a linear history, so merge (a merge commit) is never "
-                              "used", reason)
+                self.assertIn("main requires a linear history, so merge (a merge commit) is never used", reason)
                 self.assertIn(detail, reason)
                 self.assertIs(result.action["inputs"]["resume_rechecks"], True)
                 self.assertEqual((sent, self.merges(), self.pulls()[0]["merged"]), ([], [], False))
                 self.assertEqual(self.record()["stage"], "MERGE_CHECK")
+
+    def test_the_method_is_one_the_rules_the_repository_and_the_owner_allow(self) -> None:
+        """F25, D-132: the intersection of the three; the owner's choice is never replaced."""
+        cases: list[Any] = [
+            ({}, {"merge_methods": ("rebase",)}, {}, "rebase"),
+            ({}, {"merge_methods": ("merge", "rebase")}, {}, "merge"),
+            ({}, {"merge_methods": ("merge", "rebase"), "linear_history": True}, {}, "rebase"),
+            ({"allow_rebase_merge": False}, {"merge_methods": ("rebase",)}, {}, "nothing is allowed by both"),
+            ({}, {"merge_methods": ("rebase",)}, {"merge_method": "squash"}, "the owner chose squash"),
+            ({"allow_merge_commit": False}, {}, {"merge_method": "merge"}, "the owner chose merge"),
+            ({}, {"merge_methods": ()}, {}, "the rules of main allow none"),
+            ({"merge_settings_readable": False}, {"merge_methods": ("rebase",)}, {"merge_method": "rebase"}, "rebase"),
+            ({"merge_settings_readable": False}, {"merge_methods": ("rebase",)}, {}, "neither the request nor the plan"),
+        ]
+        for repo, rules, request, expected in cases:
+            with self.subTest(repo=repo, rules=rules, request=request):
+                self.setUp()
+
+                def hold(sim: Any, head: str) -> None:
+                    sim.set_repo(**repo)
+                    sim.set_rules("main", **rules)
+
+                result = self.to_gate(hold=hold, **request)
+                if expected in ("merge", "squash", "rebase"):
+                    self.assertEqual((self.record()["stage"], self.record()["merge"]["method"]), ("DONE", expected))
+                else:
+                    self.assertTrue(result.action["reason"].startswith(BLOCKS["merge_method"].reason), result.action)
+                    self.assertIn(expected, result.action["reason"])
+                    self.assertEqual((self.merges(), self.pulls()[0]["merged"]), ([], False))
+                self.doCleanups()
 
     def test_the_right_to_merge_is_checked_when_merging(self) -> None:
         real = Engine._merge_check
@@ -1507,10 +1536,10 @@ class OutsideWaitTest(MergeScenario):
         sim.set_check_runs(head, PENDING)
 
     def test_a_required_check_that_passes_while_the_gate_waits_for_it_is_merged_by_the_same_look(self) -> None:
-        """Review round 2 of P8, S1: the pull request is read before the results are waited for.
+        """Review round 2 of P8, S1: GitHub clears "blocked" a moment after the check that caused it passed.
 
-        The check passes during the wait, so the state read first is the
-        "blocked" of before it. One more look decides, in the same command.
+        The facts are read again after the wait for the check (D-130) and still
+        say "blocked". One more look decides, in the same command.
         """
         self.to_gate(hold=self.required_check)
         head, slept = self.inputs["head_sha"], []
@@ -1518,6 +1547,8 @@ class OutsideWaitTest(MergeScenario):
         def passes(seconds: float) -> None:
             slept.append(seconds)
             self.sim().set_check_runs(head, [{"name": "tests"}])
+            state = "clean" if seconds == 7.5 else "blocked"
+            self.sim().set_pull(self.pulls()[0]["number"], mergeable_state=state)
 
         with mock.patch.object(merging, "BLOCKED_SETTLE_SECONDS", 7.5):  # a pause no other wait uses
             result = self.note(self.engine(wait_limit=240.0, sleep=passes).resume())
@@ -2312,8 +2343,8 @@ class MissingRightTest(MergeScenario):
         reason = result.action["reason"]
         self.assertTrue(reason.startswith(BLOCKS["gate_right"].reason), reason)
         self.assertNotIn("github_blocked", reason)
-        looks = [[refusal["code"] for refusal in item["refusals"]] for item in self.events("gate_checked")[-2:]]
-        self.assertEqual(looks, [["github_blocked", "right_missing"], ["right_missing"]])
+        looks = [[refusal["code"] for refusal in item["refusals"]] for item in self.events("gate_checked")[-1:]]
+        self.assertEqual(looks, [["right_missing"]])
         self.assertEqual((self.pulls()[0]["merged"], self.merges()), (False, []))
 
     def test_a_missing_consent_does_not_keep_a_blocked_that_is_gone(self) -> None:
@@ -2331,9 +2362,8 @@ class MissingRightTest(MergeScenario):
         reason = result.action["reason"]
         self.assertTrue(reason.startswith(BLOCKS["gate_refused"].reason), reason)
         self.assertNotIn("github_blocked", reason)
-        looks = [sorted(refusal["code"] for refusal in item["refusals"]) for item in self.events("gate_checked")[-2:]]
-        self.assertEqual(looks, [["deploy_unapproved", "github_blocked", "right_missing"],
-                                 ["deploy_unapproved", "right_missing"]])
+        looks = [sorted(refusal["code"] for refusal in item["refusals"]) for item in self.events("gate_checked")[-1:]]
+        self.assertEqual(looks, [["deploy_unapproved", "right_missing"]])
         self.assertEqual((self.pulls()[0]["merged"], self.merges()), (False, []))
 
     def test_other_reasons_beside_the_right_stay_a_refused_gate_with_the_same_advice(self) -> None:

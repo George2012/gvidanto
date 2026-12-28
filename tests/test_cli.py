@@ -898,7 +898,7 @@ class RunCommandTest(unittest.TestCase):
             self.assertIn(name, text)
         self.assertEqual(sorted(cli._COMMANDS), sorted(
             ["acceptance", "actions", "answer", "archive", "config", "continue", "demo", "doctor", "hook", "limit", "model-report", "observe", "order",
-             "package", "pause", "report", "resume", "start", "status", "step", "submit", "version",
+             "package", "pause", "renew", "report", "resume", "start", "status", "step", "submit", "version",
              "install-fallback", "uninstall-fallback"]
         ))
 

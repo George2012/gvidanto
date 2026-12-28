@@ -34,6 +34,8 @@ CONTINUE_COMMANDS = ("continue", "submit", "step", "model-report")
 #: What the Manager of a run runs: the commands a guide names. Not `config`: only /gvidanto:config
 #: changes a setting, so no other skill pre-approves it (review of 0.3.0, C1).
 MANAGER_COMMANDS = ("start", "step", "submit", "resume", "answer", "order", "archive", "model-report", "status")
+#: The owner gives a right again that ended through `resume` alone: no other skill reaches it without a prompt.
+RESUME_COMMANDS = (*MANAGER_COMMANDS[:5], "renew", *MANAGER_COMMANDS[5:])
 AGENTS = ("planner", "implementer", "reviewer", "expert")
 
 READ_TOOLS = {"Read", "Grep", "Glob"}
@@ -88,7 +90,7 @@ class SkillDefinitionsTest(unittest.TestCase):
             with self.subTest(skill=name):
                 self.assertIsInstance(allowed, list)
                 groups = {"continue": len(CONTINUE_COMMANDS), "start": len(MANAGER_COMMANDS),
-                          "resume": len(MANAGER_COMMANDS)}.get(name, 1)
+                          "resume": len(RESUME_COMMANDS)}.get(name, 1)
                 self.assertEqual(len(allowed), groups * len(LAUNCHERS))
                 for launcher, rule in zip(LAUNCHERS * groups, allowed):
                     self.assertNotEqual(rule, f"Bash({launcher} {MODULE} *)", "the whole launcher is approved")
@@ -134,15 +136,15 @@ class SkillDefinitionsTest(unittest.TestCase):
 
     def test_the_manager_skills_approve_the_commands_of_a_run_and_never_config(self) -> None:
         """Only /gvidanto:config changes a setting: start and resume cannot reach it without a prompt."""
-        expected = [f"Bash({launcher} {MODULE} {command} *)" for command in MANAGER_COMMANDS for launcher in LAUNCHERS]
-        for name in ("start", "resume"):
+        for name, commands in (("start", MANAGER_COMMANDS), ("resume", RESUME_COMMANDS)):
+            expected = [f"Bash({launcher} {MODULE} {command} *)" for command in commands for launcher in LAUNCHERS]
             fields, _ = definition(ROOT / "skills" / name / "SKILL.md")
             with self.subTest(skill=name):
                 self.assertEqual(fields["allowed-tools"], expected)
-        for command in MANAGER_COMMANDS:
+        for command in RESUME_COMMANDS:
             self.assertIn(command, cli._COMMANDS)
         for command in ("config", "hook", "limit", "install-fallback", "uninstall-fallback", "package", "pause"):
-            self.assertNotIn(command, MANAGER_COMMANDS)
+            self.assertNotIn(command, RESUME_COMMANDS)
 
     def test_read_only_skills_approve_only_their_own_subcommand(self) -> None:
         for name in ("doctor", "status", "pause", "report", "version", "config"):

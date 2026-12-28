@@ -262,9 +262,28 @@ def _escalate(action: Mapping[str, Any], launcher_hint: str, session: str | None
                 '{"quote": "<the user\'s own words>"} as JSON to the file `inputs.result_file`, then run '
                 f"exactly this command: {line}"
             )
-    elif inputs.get("resume_rechecks"):
+    renewals = inputs.get("renew_args")
+    ended = [
+        (str(kind), line)
+        for kind, args in sorted(renewals.items() if isinstance(renewals, dict) else ())
+        if (line := command(args, launcher_hint=launcher_hint, session=session)) is not None
+    ]
+    if ended:
+        lines += [
+            "A right the owner gave this run has ended. Say which one, and for which repository and branch it was "
+            "given. The owner may give it again; ask, and wait for a real message of the user. Never ask for a "
+            "longer time than the user names, and never renew a right on your own.",
+        ]
+        for kind, line in ended:
+            lines.append(
+                f"Only when the user gives the right {kind} again in a real message: write "
+                '{"quote": "<the user\'s own words>"} as JSON to the file `inputs.renew_file`, with '
+                '"expires_at" (a UTC time such as 2030-01-01T00:00:00Z) when the user named an end, then run '
+                f"exactly this command: {line}"
+            )
+    if not commands and inputs.get("resume_rechecks"):
         lines.append("When the user says the cause is removed, /gvidanto:resume checks again.")
-    else:
+    elif not commands and not ended:
         lines.append("Nothing can be submitted for this stop in this version.")
     return lines
 

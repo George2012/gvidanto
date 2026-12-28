@@ -4,7 +4,7 @@ Exit codes: ``0`` success, ``1`` a blocking problem was found, ``2`` wrong
 usage, ``3`` unexpected internal error.
 
 The commands of a run (``start``, ``step``, ``submit``, ``status``,
-``pause``, ``limit``, ``resume``, ``continue``, ``answer``, ``order``, ``archive``) print one JSON object with
+``pause``, ``limit``, ``resume``, ``continue``, ``answer``, ``renew``, ``order``, ``archive``) print one JSON object with
 ``--json``:
 the next action, or ``{"ok": false, "error": {...}}`` when the module
 refused. What the user wrote reaches them in files, never as an argument;
@@ -23,6 +23,7 @@ from typing import Any, Callable, Sequence
 
 from gvidanto import __version__, actions, configcli, doctor, models, paths
 from gvidanto.errors import GvidantoError, ProjectError, SourceMissing, UsageError, ValidationError
+from gvidanto.state import PERMISSION_KINDS
 
 EXIT_OK = 0
 EXIT_BLOCKED = 1
@@ -299,6 +300,23 @@ def build_parser() -> argparse.ArgumentParser:
     words = cmd.add_mutually_exclusive_group(required=True)
     words.add_argument(
         "--result-file", metavar="FILE", help='a JSON file inside the project: {"quote": "the owner\'s words"}'
+    )
+    words.add_argument("--note", metavar="TEXT", help="the owner's words (for use by hand)")
+
+    cmd = _run_parser(
+        commands,
+        "renew",
+        "record that the owner gives a right again that ended",
+        "Only a right the owner gave this run, for its repository and its target branch, and whose time has "
+        "passed. A right that was refused or never asked about is not added: that needs a new run. Afterwards "
+        "every fact is read again.",
+    )
+    cmd.add_argument("right", choices=PERMISSION_KINDS, help="the right that ended")
+    cmd.add_argument("--revision", metavar="N", required=True, type=_revision, help="the revision of the stop")
+    words = cmd.add_mutually_exclusive_group(required=True)
+    words.add_argument(
+        "--result-file", metavar="FILE",
+        help='a JSON file inside the project: {"quote": "the owner\'s words"}, and "expires_at" for a new end',
     )
     words.add_argument("--note", metavar="TEXT", help="the owner's words (for use by hand)")
 
@@ -643,6 +661,13 @@ def _run_answer(args: argparse.Namespace, project: Path) -> Any:
     return _engine(project, args).answer(args.choice, args.revision, payload)
 
 
+def _run_renew(args: argparse.Namespace, project: Path) -> Any:
+    payload: Any = (
+        {"quote": args.note} if args.note is not None else _read_input(project, args.result_file, "renewal file")
+    )
+    return _engine(project, args).renew(args.right, args.revision, payload)
+
+
 def _run_continue(args: argparse.Namespace, project: Path) -> Any:
     return _engine(project, args).continue_run()
 
@@ -843,6 +868,7 @@ _COMMANDS: dict[str, Callable[[argparse.Namespace], int]] = {
     "resume": _cmd_run(_run_resume),
     "continue": _cmd_run(_run_continue),
     "answer": _cmd_run(_run_answer),
+    "renew": _cmd_run(_run_renew),
     "order": _cmd_run(_run_order),
     "archive": _cmd_run(_run_archive),
     "report": _cmd_report,

@@ -60,8 +60,8 @@ BLOCKED_SETTLE_SECONDS = 10.0
 
 #: Added to a refused gate that names the right to merge among other reasons.
 _RIGHT_ADVICE = (
-    "The right to merge is never added to a run under way: once the other reasons are gone, merge the pull request "
-    "yourself, or close this run and start a new run with the right."
+    "The right to merge is never added to a run under way; one you gave and that ended you can give again. Once the "
+    "other reasons are gone, merge the pull request yourself, or close this run and start a new run with the right."
 )
 
 #: The same place in a run that pushes nothing: no pull request exists outside this checkout.
@@ -225,6 +225,48 @@ class Merging:
             "external": external,
         }]
 
+    def _expected(self, state: dict[str, Any], phase_id: str, name: str, now: str) -> gate.Expected:
+        """What the run holds to be true at ``now``: its review, its checks, its lock and its rights."""
+        record = state["execution"]["phases"][phase_id]
+        # The whole round counts: a pass that is missing or did not pass leaves the gate without a review.
+        passed = routing.passing_review(record)
+        review_fact = None
+        if passed is not None:
+            review_fact = gate.ReviewFact(
+                verdict=passed["verdict"], pr=passed["pr"], head=passed["head_sha"], base=passed["base_sha"],
+                round=passed["round"], blocking=passed["blocking"],
+            )
+        checked = record["verifications"][-1] if record["verifications"] else None
+        verification = None
+        if checked is not None and checked["status"] != verify.STATUS_ABSENT:
+            verification = gate.VerificationFact(sha=checked["sha"], passed=checked["status"] == verify.STATUS_PASS)
+        return gate.Expected(
+            project_id=state["project_id"], repo=name, target=state["repo"]["target"], phase_id=phase_id,
+            pr_number=int(record["pr"]), head_ref=record["branch"], review=review_fact, verification=verification,
+            local_checks_agreed=bool(state["agreed_checks"]),
+            lease_held=leases.status(state, self.owner, now) == leases.MINE,
+            paused=state["pause_requested"],
+            permits=rights.permits(state, repo=state["repo"]["slug"], branch=state["repo"]["target"], now=now),
+            author=self._pr_author(state, phase_id, int(record["pr"])),
+        )
+
+    def _scope_of(self, state: dict[str, Any], phase_id: str) -> Any:
+        """Which workflows can report for the head of the phase's pull request, as the gate asks for it."""
+        record = state["execution"]["phases"][phase_id]
+
+        def scope(automation: Any, pull: Any) -> triggers.Scope:
+            return self._workflow_scope(automation, head=pull.head_sha, branch=record["branch"],
+                                        base=record["base_sha"], target=state["repo"]["target"])
+
+        return scope
+
+    def _decide_now(self, state: dict[str, Any], phase_id: str, name: str, observed: gate.Observed) -> gate.Decision:
+        """The decision on facts read just now, with the rights and the lock as they are at this moment.
+
+        Reading may have waited for checks: a right that ended meanwhile has ended.
+        """
+        return gate.decide(self._expected(state, phase_id, name, self.clock()), observed)
+
     def _merge_check(self, state: dict[str, Any], pending: Pending, now: str) -> list[dict[str, Any]]:
         """Evaluate the merge gate on facts read now and record the decision.
 
@@ -238,7 +280,6 @@ class Merging:
         # A wait outside the run lasts only while the gate finds it again.
         waited, record["waiting"] = record["waiting"], None
         hub = self._hub(state)
-        slug = state["repo"]["slug"]
         name = self._repo_name(state, hub)
         try:
             seen = hub.get_pull(int(record["pr"]))
@@ -262,27 +303,7 @@ class Merging:
                 journal.complete(state, key, result={"sha": seen.merge_commit_sha, "found": True}, now=now)
             return self._merged_found(state, phase_id, seen, now, external=not earlier,
                                       method=earlier[-1] if earlier else None)
-        # The whole round counts: a pass that is missing or did not pass leaves the gate without a review.
-        passed = routing.passing_review(record)
-        review_fact = None
-        if passed is not None:
-            review_fact = gate.ReviewFact(
-                verdict=passed["verdict"], pr=passed["pr"], head=passed["head_sha"], base=passed["base_sha"],
-                round=passed["round"], blocking=passed["blocking"],
-            )
-        checked = record["verifications"][-1] if record["verifications"] else None
-        verification = None
-        if checked is not None and checked["status"] != verify.STATUS_ABSENT:
-            verification = gate.VerificationFact(sha=checked["sha"], passed=checked["status"] == verify.STATUS_PASS)
-        expected = gate.Expected(
-            project_id=state["project_id"], repo=name, target=state["repo"]["target"], phase_id=phase_id,
-            pr_number=int(record["pr"]), head_ref=record["branch"], review=review_fact, verification=verification,
-            local_checks_agreed=bool(state["agreed_checks"]),
-            lease_held=leases.status(state, self.owner, now) == leases.MINE,
-            paused=state["pause_requested"],
-            permits=rights.permits(state, repo=slug, branch=state["repo"]["target"], now=now),
-            author=self._pr_author(state, phase_id, int(record["pr"])),
-        )
+        expected = self._expected(state, phase_id, name, self.clock())
 
         read: list[ciwait.Results] = []
 
@@ -292,11 +313,9 @@ class Merging:
             read.append(found)
             return found
 
-        def scope(automation: Any, pull: Any) -> triggers.Scope:
-            return self._workflow_scope(automation, head=pull.head_sha, branch=record["branch"],
-                                        base=record["base_sha"], target=state["repo"]["target"])
-
-        decision, observed = gate.check(hub, expected, results=results, scope=scope)
+        scope = self._scope_of(state, phase_id)
+        observed = gate.observe(hub, expected, results=results, scope=scope)
+        decision = self._decide_now(state, phase_id, name, observed)
         earlier: list[dict[str, Any]] = []
         if self.wait_limit > 0 and {item.code for item in decision.refusals if item.right is None} == {
             gate.GITHUB_BLOCKED
@@ -310,8 +329,9 @@ class Merging:
             earlier.append({"event": "gate_checked", "phase": phase_id, "pr": record["pr"], **decision.to_dict()})
             self._sleep(min(self.wait_limit, BLOCKED_SETTLE_SECONDS))
             read.clear()
-            decision, observed = gate.check(hub, expected, results=results, scope=scope)
-        self._linear = bool(observed.rules is not None and observed.rules.linear_history)
+            observed = gate.observe(hub, expected, results=results, scope=scope)
+            decision = self._decide_now(state, phase_id, name, observed)
+        self._rules_read = observed.rules
         event = {"event": "gate_checked", "phase": phase_id, "pr": record["pr"], **decision.to_dict()}
         reasons = "; ".join(f"{item.code}: {item.text}" for item in decision.refusals)
         codes = {item.code for item in decision.refusals}
@@ -423,31 +443,46 @@ class Merging:
             workflows = True
         return ciwait.wait(hub, merge_sha, required=(), workflows=workflows, limit=self.wait_limit, sleep=self._sleep)
 
-    def _merge_method(self, state: dict[str, Any], phase_id: str, facts: Any, *, linear: bool = False) -> str | None:
-        """The method of the owner's request, then of the plan, when the repository allows it; else the first allowed.
+    @staticmethod
+    def _merge_method(state: dict[str, Any], phase_id: str, facts: Any, rules: Any) -> tuple[str | None, str]:
+        """The merge method, or ``None`` with the reason why there is none (D-132).
 
-        The owner's request comes first: a method the Planner wrote into the
-        plan never overrides what the owner asked for (D-056, amended). When
-        GitHub did not report the merge settings at all (it leaves them out
-        for callers who may not change them), the method the owner or the plan
-        named is tried as it is and GitHub's answer decides: a refusal is a
-        definite answer and sends the phase back to the gate (review round 3
-        of P3, F2). Without a named method nothing is guessed.
-
-        When the target branch requires a linear history, ``merge`` (a merge
-        commit) is never chosen: a named ``merge`` is passed over like a method
-        the repository does not allow, and when nothing else is left there is
-        no method (review round 4 of P3, F3).
+        A method has to be allowed by the rules of the target branch, by the
+        repository and by the owner. The owner's own choice is never replaced
+        by another one: when it is not allowed, nothing is merged. The method
+        a plan names is a preference and is passed over when it is not
+        allowed. When GitHub did not report the settings of the repository (it
+        leaves them out for callers who may not change them), a method the
+        owner or the plan named is tried and GitHub's answer decides; without
+        a named one nothing is guessed.
         """
-        named = [item for item in (state["request"]["merge_method"], phase_plan(state, phase_id).get("merge_method"))
-                 if item is not None and not (linear and item == "merge")]
-        if not facts.merge_settings_readable:
-            return str(named[0]) if named else None
-        allowed = tuple(item for item in facts.allowed_merge_methods() if not (linear and item == "merge"))
-        for item in named:
-            if item in allowed:
-                return str(item)
-        return next((method for method in MERGE_PREFERENCE if method in allowed), None)
+        target = state["repo"]["target"]
+        by_rules = MERGE_METHODS
+        limits = []
+        if rules is not None and rules.merge_methods is not None:
+            by_rules = tuple(method for method in by_rules if method in rules.merge_methods)
+            limits.append(f"the rules of {target} allow {', '.join(rules.merge_methods) or 'none'}")
+        if rules is not None and rules.linear_history:
+            by_rules = tuple(method for method in by_rules if method != "merge")
+            limits.append(f"{target} requires a linear history, so merge (a merge commit) is never used")
+        readable = facts.merge_settings_readable
+        allowed = tuple(method for method in facts.allowed_merge_methods() if method in by_rules)
+        limits.append(f"the repository allows {', '.join(facts.allowed_merge_methods()) or 'none'}" if readable else
+                      "GitHub did not report the merge settings to this account")
+        usable = allowed if readable else by_rules
+        why = "; ".join(limits)
+        chosen = state["request"]["merge_method"]
+        if chosen is not None:
+            if chosen in usable:
+                return str(chosen), ""
+            return None, f"the owner chose {chosen}, and it is not allowed: {why}"
+        named = phase_plan(state, phase_id).get("merge_method")
+        if named is not None and named in usable:
+            return str(named), ""
+        if not readable:
+            return None, f"{why}, and neither the request nor the plan names a method that may be tried"
+        found = next((method for method in MERGE_PREFERENCE if method in allowed), None)
+        return found, "" if found is not None else f"nothing is allowed by both: {why}"
 
     def _back_to_gate(self, state: dict[str, Any], phase_id: str) -> None:
         """Nothing was merged: the merge gate decides again, on fresh facts, before any new attempt."""
@@ -463,6 +498,10 @@ class Merging:
         again. The intent is stored before the request, the run is read again
         right before it, and an answer that did not come is looked up, never
         answered by a second request.
+
+        After the intent is stored, every condition is read once more
+        (:meth:`_last_look`); a change found there is not sent and goes back
+        to the gate.
 
         A request is sent only on a gate decision this engine made in the same
         step, with no save in between (``self._decided``). Every other way to
@@ -538,33 +577,37 @@ class Merging:
                 why = (f"the gate's decision for {_short(head)} was not made in this step (a stop, a pause, a limit "
                        "or an interruption came after it); the gate decides again on fresh facts")
             return [{"event": "merge_not_sent", "phase": phase_id, "pr": number, "reason": why}]
-        answer = rights.permit(state, "merge", repo=slug, branch=target, now=now)
+        answer = rights.permit(state, "merge", repo=slug, branch=target, now=self.clock())
         if not answer.ok:
             self._back_to_gate(state, phase_id)
-            return [_block(state, "merge_right", now=now, detail=answer.text)]
+            return [_block(state, "merge_right", now=now, detail=answer.text, recheck=True)]
         try:
             facts = hub.repo_facts()
         except GitHubError as error:
             # Nothing was sent; by the time GitHub answers again the decision is old.
             self._back_to_gate(state, phase_id)
             return [_block(state, "merge_unknown", now=now, detail=f"merge methods: {error.message}", recheck=True)]
-        linear, self._linear = self._linear, False
-        method = self._merge_method(state, phase_id, facts, linear=linear)
+        rules, self._rules_read = self._rules_read, None
+        method, why = self._merge_method(state, phase_id, facts, rules)
         if method is None:
             self._back_to_gate(state, phase_id)
-            detail = ("allowed: none" if facts.merge_settings_readable else
-                      "GitHub did not report the merge settings to this account, and neither the request nor the "
-                      "plan names a method")
-            if linear:
-                detail = (f"the target branch {target} requires a linear history, so merge (a merge commit) is "
-                          f"never used; " + ("allowed otherwise: none" if facts.merge_settings_readable else
-                                             "GitHub did not report the merge settings to this account, and the "
-                                             "request and the plan name no other method"))
-            return [_block(state, "merge_method", now=now, detail=detail, recheck=True)]
+            return [_block(state, "merge_method", now=now, detail=why, recheck=True)]
         intent: dict[str, Any] = {"pr": number, "sha": head, "method": method}
         if entry is not None and _unconfirmed_methods(entry):
             intent["unconfirmed_methods"] = _unconfirmed_methods(entry)
-        self._intend(state, key, "merge", phase_id, intent, now)
+        self._intend(state, key, "merge", phase_id, intent, self.clock())
+        kinds, refused = self._last_look(state, phase_id, hub, name, method)
+        if refused is not None:
+            journal.fail(state, key, error=f"not sent: {refused}", now=self.clock())
+            self._back_to_gate(state, phase_id)
+            return [{"event": "merge_not_sent", "phase": phase_id, "pr": number, "reason": refused}]
+        # Reading took a moment: the run, the lock and the rights once more, right before the request.
+        self._before_send(state, key)
+        ended = self._ended_right(state, kinds)
+        if ended is not None:
+            journal.fail(state, key, error=f"not sent: {ended}", now=self.clock())
+            self._back_to_gate(state, phase_id)
+            return [_block(state, "merge_right", now=now, detail=ended, recheck=True)]
         try:
             result = hub.merge_pull(number, sha=head, method=method)
         except GitHubError as error:
@@ -585,6 +628,38 @@ class Merging:
         record["stage"] = "POST_MERGE"
         return [{"event": "merged", "phase": phase_id, "pr": number, "head_sha": head, "merge_sha": result.sha,
                  "method": method, "external": False}]
+
+    def _last_look(
+        self, state: dict[str, Any], phase_id: str, hub: Any, name: str, method: str
+    ) -> tuple[tuple[str, ...], str | None]:
+        """Read every condition of the merge once more, right before the request, without waiting (D-130).
+
+        The whole gate decides again, with the results of the commit as they
+        are now: a check that failed since, a base that moved, a rule, an
+        approval or a right that is gone stops the request. Returned are the
+        rights the merge needs, and why it is not sent (``None`` when it may
+        be). GitHub itself compares the head with the one the request names;
+        for the base it has no such field, so a push to the target between
+        this look and the merge stays possible and is found by the check after
+        the merge.
+        """
+        expected = self._expected(state, phase_id, name, self.clock())
+        observed = gate.observe(hub, expected, scope=self._scope_of(state, phase_id))
+        decision = self._decide_now(state, phase_id, name, observed)
+        if not decision.allowed:
+            reasons = "; ".join(f"{item.code}: {item.text}" for item in decision.refusals)
+            return (), f"a fact changed since the gate decided; {reasons}"
+        if decision.head != state["execution"]["phases"][phase_id]["merge"]["head"]:
+            return (), f"the head is {_short(decision.head)}"
+        again, why = self._merge_method(state, phase_id, observed.repo, observed.rules)
+        if again != method:
+            return (), f"the merge method {method} is not the one to use any more; {why or again}"
+        kinds = ["merge"]
+        if observed.automation.may_deploy or observed.repo.pages:
+            kinds.append("deploy")
+        if observed.automation.workflows and observed.repo.private:
+            kinds.append("paid")
+        return tuple(kinds), None
 
     @staticmethod
     def _by_hand(facts: Any, method: str, head: str) -> str:

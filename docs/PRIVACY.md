@@ -89,7 +89,8 @@ session runs.
   ask for permission at every step, the skills pre-approve commands of the
   module's own launcher, each a fixed list: `/gvidanto:start` and
   `/gvidanto:resume` the commands `start`, `step`, `submit`, `resume`,
-  `answer`, `order`, `archive`, `model-report` and `status`;
+  `answer`, `order`, `archive`, `model-report` and `status`, and
+  `/gvidanto:resume` alone also `renew`;
   `/gvidanto:continue` the commands `continue`, `submit`, `step` and
   `model-report`; every other skill
   only its own command, so only `/gvidanto:config` pre-approves `config`.

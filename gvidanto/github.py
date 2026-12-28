@@ -188,6 +188,8 @@ class BranchRules:
     required_deployments: tuple[str, ...] = ()
     required_signatures: bool = False
     linear_history: bool = False
+    #: The merge methods the rules of the branch allow, or ``None`` when no rule names any.
+    merge_methods: tuple[str, ...] | None = None
     #: A rule restricts who may update the branch at all.
     restricted_updates: bool = False
     unknown: tuple[str, ...] = ()

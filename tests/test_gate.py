@@ -65,7 +65,7 @@ def results(outcome: str = ciwait.NO_CI, sha: str = HEAD, reason: str = "as set 
 
 def observed(**changes: Any) -> gate.Observed:
     values: dict[str, Any] = dict(
-        pull=pull(), rules=BranchRules(branch="main"), results=results(), reviews=(), automation=Automation(),
+        pull=pull(), rules=BranchRules(branch="main"), results=results(), reviews=(), automation=Automation(), tip=BASE,
         repo=RepoFacts(full_name=REPO, default_branch="main", private=False),
     )
     values.update(changes)
@@ -94,6 +94,12 @@ class DecideTest(unittest.TestCase):
 
     def test_a_change_of_the_base_is_refused(self) -> None:
         self.assertEqual(self.codes(seen=observed(pull=pull(base_sha=NEWER))), [gate.BASE_MOVED])
+        # The tip of the target is a fact of its own: GitHub does not always move the base a pull request names.
+        self.assertEqual(self.codes(seen=observed(tip=NEWER)), [gate.BASE_MOVED])
+        self.assertIn("the target branch is at", gate.decide(expected(), observed(tip=NEWER)).refusals[0].text)
+        both = gate.decide(expected(), observed(tip=NEWER, pull=pull(base_sha=NEWER)))
+        self.assertEqual(both.codes(), [gate.BASE_MOVED])
+        self.assertEqual(self.codes(seen=observed(tip=None)), [gate.ENDPOINT_UNAVAILABLE])
         behind = observed(pull=pull(mergeable_state="behind"))
         self.assertEqual(self.codes(seen=behind), [gate.BEHIND])
 
@@ -386,7 +392,7 @@ class Hub:
         self.values: dict[str, Any] = dict(
             get_pull=pull(), branch_rules=BranchRules(branch="main"), automation=Automation(),
             repo_facts=RepoFacts(REPO, "main", private=False), list_reviews=[], list_check_runs=[], list_statuses=[],
-            list_workflow_runs=[], list_jobs=[],
+            list_workflow_runs=[], list_jobs=[], branch_sha=BASE,
             list_comments=[Comment(1, "APPROVED, merge it")],
         )
         self.values.update(values)
@@ -411,7 +417,7 @@ class ObserveTest(unittest.TestCase):
         hub = Hub()
         decision, seen = gate.check(hub, expected())  # type: ignore[arg-type]
         self.assertTrue(decision.allowed)
-        self.assertEqual(sorted(hub.calls), ["automation", "branch_rules", "get_pull", "list_check_runs", "list_reviews",
+        self.assertEqual(sorted(hub.calls), ["automation", "branch_rules", "branch_sha", "get_pull", "list_check_runs", "list_reviews",
                                              "list_statuses", "repo_facts"])
         self.assertEqual(seen.results.outcome if seen.results else None, ciwait.NO_CI)
 
@@ -427,8 +433,27 @@ class ObserveTest(unittest.TestCase):
         decision, _ = gate.check(Hub(branch_rules=rules, list_check_runs=[stale]), expected())  # type: ignore[arg-type]
         self.assertEqual(decision.codes(), [gate.CI_REQUIRED_MISSING])
 
+    def test_every_other_fact_is_read_again_after_a_wait_and_nothing_is_waited_for_when_the_pair_moved(self) -> None:
+        """F02: what was true before the checks were waited for is no ground for a decision after it."""
+        hub = Hub()
+
+        def waited(github: Any, sha: str, **options: Any) -> ciwait.Results:
+            hub.values.update(branch_sha=NEWER, list_reviews=[Review(1, "CHANGES_REQUESTED", "maria", HEAD)])
+            return dataclasses.replace(results(ciwait.SUCCESS, sha=sha), polls=3, waited=60.0)
+
+        decision, seen = gate.check(hub, expected(), results=waited)  # type: ignore[arg-type]
+        self.assertEqual(decision.codes(), [gate.BASE_MOVED, gate.CHANGES_REQUESTED])
+        self.assertEqual((seen.tip, hub.calls.count("branch_sha"), hub.calls.count("get_pull")), (NEWER, 2, 2))
+        for moved in ({"branch_sha": NEWER}, {"get_pull": pull(head_sha=NEWER)}):
+            with self.subTest(moved=moved):
+                decision, _ = gate.check(Hub(**moved), expected(),  # type: ignore[arg-type]
+                                         results=lambda *args, **options: self.fail("nothing is worth a wait"))
+                self.assertFalse(decision.allowed)
+        decision, _ = gate.check(Hub(branch_sha=None), expected())  # type: ignore[arg-type]
+        self.assertEqual(decision.codes(), [gate.ENDPOINT_UNAVAILABLE])
+
     def test_a_read_that_fails_is_a_line_and_a_refusal(self) -> None:
-        for name in ("get_pull", "branch_rules", "automation", "repo_facts", "list_reviews", "list_check_runs"):
+        for name in ("get_pull", "branch_sha", "branch_rules", "automation", "repo_facts", "list_reviews", "list_check_runs"):
             with self.subTest(name=name):
                 hub = Hub(**{name: errors.ServerError("bad gateway")})
                 decision, seen = gate.check(hub, expected())  # type: ignore[arg-type]
@@ -470,7 +495,7 @@ class ObserveTest(unittest.TestCase):
         decision, seen = gate.check(Hub(get_pull=pull(body="SECRET PLAN", title="T")), expected())  # type: ignore[arg-type]
         data = gate.record(decision, seen)
         self.assertEqual(sorted(data),
-                         ["automation", "decision", "errors", "pages", "pull", "results", "reviews", "rules"])
+                         ["automation", "decision", "errors", "pages", "pull", "results", "reviews", "rules", "tip"])
         self.assertIs(data["pages"], False)
         self.assertNotIn("body", data["pull"])
         self.assertNotIn("title", data["pull"])

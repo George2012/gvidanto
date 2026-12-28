@@ -132,6 +132,9 @@ class Observed:
     repo: RepoFacts | None = None
     #: One line for every read that got no complete answer.
     errors: tuple[str, ...] = ()
+    #: The commit the target branch points at. A pull request names a base commit of its own, which
+    #: GitHub does not always move with the branch.
+    tip: str | None = None
     #: The longest time, in seconds, GitHub named for staying away when it refused one of these reads.
     #: The results of the head commit carry their own.
     retry_after: float | None = None
@@ -234,6 +237,7 @@ def decide(expected: Expected, observed: Observed) -> Decision:
             name
             for name, value in (
                 ("the rules of the branch", observed.rules),
+                ("the tip of the target branch", observed.tip),
                 ("the reviews", observed.reviews),
                 ("the signs of automation", observed.automation),
                 ("the repository", observed.repo),
@@ -242,7 +246,7 @@ def decide(expected: Expected, observed: Observed) -> Decision:
             if value is None
         ]
         for name in unread:
-            refuse(ENDPOINT_UNAVAILABLE, f"{name} were not read" if name.endswith("s") else f"{name} was not read")
+            refuse(ENDPOINT_UNAVAILABLE, f"{name} were not read" if name.endswith("s") or name.startswith("the rules") else f"{name} was not read")
 
     head = base = None
     if pull is None:
@@ -286,8 +290,11 @@ def decide(expected: Expected, observed: Observed) -> Decision:
             refuse(REVIEW_STALE, "the review belongs to another pull request")
         if pull is not None and review.head != pull.head_sha:
             refuse(HEAD_MOVED, f"the head is {pull.head_sha[:12]}, the review passed {review.head[:12]}")
-        if pull is not None and review.base != pull.base_sha:
-            refuse(BASE_MOVED, f"the base is {pull.base_sha[:12]}, the review compared with {review.base[:12]}")
+        if observed.tip is not None and review.base != observed.tip:
+            refuse(BASE_MOVED, f"the target branch is at {observed.tip[:12]}, the review compared with {review.base[:12]}")
+        elif pull is not None and review.base != pull.base_sha:
+            refuse(BASE_MOVED, f"the pull request names the base {pull.base_sha[:12]}, the review compared with "
+                               f"{review.base[:12]}")
         if review.blocking > 0:
             refuse(BLOCKING_FINDING, f"{review.blocking} blocking finding(s) are not resolved")
 
@@ -409,7 +416,25 @@ def observe(
     reads once and never sleeps. Pass :func:`gvidanto.ciwait.wait` to wait.
     ``scope`` says which workflows can report for that commit; without it
     every active workflow may.
+
+    The tip of the target branch is read as a fact of its own. When the head
+    or the tip is already not the reviewed one, nothing is waited for. After
+    a wait every other fact is read again: what was true before it is no
+    ground for a decision after it.
     """
+    outcome: ciwait.Results | None = None
+    while True:
+        observed = _observe_once(github, expected, results=results, scope=scope, known=outcome)
+        if outcome is not None or observed.results is None or observed.results.polls <= 1:
+            return observed
+        outcome = observed.results
+
+
+def _observe_once(
+    github: GitHub, expected: Expected, *, results: Callable[..., ciwait.Results],
+    scope: Callable[[Automation, PullRequest], Scope] | None, known: ciwait.Results | None,
+) -> Observed:
+    """One read of every fact; ``known`` is the outcome of a wait that just ended, which is not repeated."""
     errors: list[str] = []
     found: dict[str, Any] = {}
     named: list[float] = []
@@ -426,16 +451,21 @@ def observe(
         return found[name]
 
     pull = read("pull", lambda: github.get_pull(expected.pr_number))
+    tip = read("target", lambda: github.branch_sha(expected.target))
+    if tip is None and not errors:
+        errors.append("target: the target branch was not found")
     rules = read("rules", lambda: github.branch_rules(expected.target))
     automation = read("automation", github.automation)
     read("repo", github.repo_facts)
     reviews = read("reviews", lambda: tuple(github.list_reviews(expected.pr_number)))
-    outcome = None
-    if pull is not None:
+    outcome = known
+    if pull is not None and known is None:
         workflows: Any = True
         if automation is not None:
             workflows = scope(automation, pull) if scope is not None else bool(automation.workflows)
-        outcome = results(
+        review = expected.review
+        moved = review is not None and (review.head != pull.head_sha or (tip is not None and review.base != tip))
+        outcome = (ciwait.read_once if moved else results)(
             github,
             pull.head_sha,
             required=rules.required_checks if rules is not None else (),
@@ -448,6 +478,7 @@ def observe(
         reviews=reviews,
         automation=automation,
         repo=found["repo"],
+        tip=tip,
         errors=tuple(errors),
         retry_after=max(named) if named else None,
     )
@@ -473,6 +504,7 @@ def record(decision: Decision, observed: Observed) -> dict[str, Any]:
         "pull": {key: value for key, value in observed.pull.to_dict().items() if key not in ("title", "body")}
         if observed.pull is not None
         else None,
+        "tip": observed.tip,
         "rules": observed.rules.to_dict() if observed.rules is not None else None,
         "results": observed.results.to_dict() if observed.results is not None else None,
         "reviews": [asdict(review) for review in observed.reviews] if observed.reviews is not None else None,

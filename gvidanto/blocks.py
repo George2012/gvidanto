@@ -66,20 +66,20 @@ BLOCKS: Mapping[str, Block] = {
     ),
     "merge_right": Block(
         "the right to merge is not in force now",
-        "Rights are checked where they are used. Nothing was merged. The module does not renew a right: merge "
-        "yourself, or close this run and start a new run that is given the right.",
-        "Do you want to start a new run with the right to merge?",
+        "Rights are checked where they are used. Nothing was merged. When the right you gave ended, you can give "
+        "it again for this run; the merge gate then reads every fact again. Or merge yourself, or close this run and "
+        "start a new run that is given the right.",
+        "Do you want to give the right to merge again?",
     ),
     "merge_method": Block(
         "no merge method could be chosen",
-        "Nothing was merged. Either the repository's settings allow none of merge, squash and rebase, or GitHub "
-        "did not report them: it reports them only to callers who may change the settings. When they are not "
-        "reported, the module tries only a method the owner named when the run started (--merge-method) or the "
-        "plan names for the phase, and GitHub's answer decides. Merge the pull request yourself at the "
-        "reviewed head, then resume: the run takes over a merge at the reviewed head and checks "
-        "the target. When the settings allow no method at all, allowing one and resuming works as well. When the "
-        "target branch requires a linear history, merge (a merge commit) is never used: squash or rebase is, when "
-        "the repository allows one, or the one the owner or the plan names.",
+        "Nothing was merged. A method has to be allowed by the rules of the target branch and by the settings of the "
+        "repository, and a method you chose when the run started (--merge-method, or the setting) is never replaced "
+        "by another one. The reason names what allows what. A target branch that requires a linear history takes no "
+        "merge commit. GitHub reports the settings only to callers who may change them; when they are not reported, "
+        "the module tries only a method you or the plan named, and GitHub's answer decides. Merge the pull request "
+        "yourself at the reviewed head, then resume: the run takes over a merge at the reviewed head and checks the "
+        "target. Or allow the method on GitHub, then resume.",
         "Do you want to merge the pull request yourself at the reviewed head?",
     ),
     "merge_refused": Block(
@@ -147,8 +147,8 @@ BLOCKS: Mapping[str, Block] = {
     ),
     "gate_right": Block(
         "the pull request is ready to merge, and this run has no right to merge it",
-        "Everything else the merge gate reads is in order. A right is given when a run starts and is never added "
-        "to a run under way. Merge the pull request yourself on GitHub, at the reviewed commit, then continue with "
+        "Everything else the merge gate reads is in order. A right is given when a run starts; one you refused, or "
+        "were not asked about, is never added to a run under way, and one that ended you can give again. Merge the pull request yourself on GitHub, at the reviewed commit, then continue with "
         "resume: the run takes the merge over and checks the target. Or close this run and start a new one with "
         "the right to merge.",
         "Do you want to merge the pull request yourself?",
@@ -271,23 +271,25 @@ BLOCKS: Mapping[str, Block] = {
     ),
     "paid_push": Block(
         "publishing the phase may start paid workflows, and the right for paid resources is not granted",
-        "The repository is private and has active workflows, which a push or a pull request may start. Nothing "
-        "was pushed. Disable the workflows and resume, or close this run and start a new run that is given the "
-        "right for paid resources.",
+        "The repository is private and has active workflows, which a push or a pull request may start. "
+        "Nothing more is published. Disable the workflows and resume, or close this run and start a new run that is given the "
+        "right for paid resources. A right you gave and that ended you can give again.",
         "Do you want to disable the workflows of the repository for this project?",
     ),
     "right_ended": Block(
         "a right that publishing the phase needs is not in force now",
-        "Rights are checked where they are used. Nothing was pushed and no pull request was written. The module "
-        "does not renew a right: close this run, and start a new run that is given the right if the work is to go on.",
-        "Do you want to start a new run with the right?",
+        "Rights are checked right before each write. The write that needs the right was not sent; what was sent "
+        "before it stays as it is. You can give the right again for this run: its facts are then read again and the "
+        "work goes on. Otherwise close this run, and start a new run when the work is to go on.",
+        "Do you want to give the right again?",
     ),
     "deploy_push": Block(
         "publishing the phase may start a deployment, and the right to deploy is not granted",
         "The repository has environments or recorded deployments, publishes GitHub Pages, or those signs could "
-        "not be read and may exist; a pushed branch may start a deployment. Nothing was pushed. Where a deployment "
+        "not be read and may exist; a pushed branch may start a deployment. Nothing more is published. Where a deployment "
         "hook exists, remove it for this project and resume. Otherwise, and always where the signs cannot be "
-        "read, close this run and start a new run that is given the right to deploy.",
+        "read, close this run and start a new run that is given the right to deploy. A right "
+        "you gave and that ended you can give again.",
         "Do you want to grant the right to deploy in a new run?",
     ),
     "push_target": Block(

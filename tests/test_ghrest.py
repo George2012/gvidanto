@@ -418,6 +418,24 @@ def branch_json(protected: Any) -> dict[str, Any]:
     return {"name": "main", "commit": {"sha": BASE_SHA}, "protected": protected}
 
 
+class MergeMethodRulesTest(unittest.TestCase):
+    def methods(self, *named: Any) -> Any:
+        rules = [{"type": "pull_request", "parameters": {"required_approving_review_count": 0, **(
+            {} if item is None else {"allowed_merge_methods": item})}} for item in named]
+        server = Server().add("GET", "rules/branches/main", gh_reply(200, rules))
+        server.add("GET", "branches/main", gh_reply(200, branch_json(False)))
+        return server.github.branch_rules("main").merge_methods
+
+    def test_every_rule_that_applies_has_to_allow_a_method(self) -> None:
+        """F25: ``allowed_merge_methods`` of the rulesets, as GitHub documents the parameter."""
+        self.assertIsNone(self.methods(None))
+        self.assertEqual(self.methods(["squash", "rebase"]), ("squash", "rebase"))
+        self.assertEqual(self.methods(["merge", "squash", "rebase"], None, ["merge", "squash"]), ("merge", "squash"))
+        self.assertEqual(self.methods(["squash"], ["rebase"]), ())
+        with self.assertRaises(errors.MalformedResponse):
+            self.methods("squash")
+
+
 class RulesTest(unittest.TestCase):
     def rules(self, rule_list: list[Any], protected: Any = False, protection: Any = None) -> Any:
         server = Server()
