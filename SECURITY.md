@@ -46,8 +46,7 @@ unrestricted shell access under your account, a session you allowed to run
 arbitrary commands included, can edit. The skills pre-approve fixed lists of
 the launcher's commands, not the whole launcher; only `/gvidanto:config`
 pre-approves `config`, and none pre-approves `limit`, which any session may run
-and which, recorded for the whole run, ends the lease of the session that
-holds it. What the Manager
-reports about a refused model goes through `model-report`: the module takes it
-only from the session that holds the run, at the revision, for the agent action
-and for the model that are out.
+and which ends the lease of the session that holds the run whenever it makes
+the run wait. What the Manager reports about a refused model goes through
+`model-report`: the module takes it only from the session that holds the run, at
+the revision, for the agent action and for the model that are out.

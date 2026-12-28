@@ -1652,6 +1652,7 @@ class Engine(recovering.Recovery):
                     "source": "reported",
                 })
         events += self._apply_manager(new, now)
+        events += self._review_model_wait(new, now)
         settle(new, now)
         events += self._hold_for_agent(new, now)
         if new["limit"] is not None:

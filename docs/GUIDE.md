@@ -929,8 +929,10 @@ host is the Manager's word and is not verified; a reset time is added only
 when the host's message states one. `limit` is a separate command, yours: it
 can be recorded from any session or terminal, and no skill pre-approves it. A
 limit of the whole run ends the lease of whoever holds it (D-095);
-`limit --model` leaves the lease and, from a session that does not hold the
-run, only records and shows the status: it starts no agent and performs no step. A model reported as
+`limit --model`
+ends it only when the role that acts next is left without a model, because the
+run then waits. From a session that does not hold the run it only records and
+shows the status: it starts no agent and performs no step. A model reported as
 `paid` stays passed over for the whole run (D-123): when that was wrong, close
 the run and start a new one.
 
@@ -958,7 +960,7 @@ time is when Gvidanto tries again, never proof that the limit is over.
 
 | Scope | Recorded by | What happens |
 | --- | --- | --- |
-| One model | The Manager, with the `model-report` command an action names, or you, with `limit --model ALIAS` | Only that model is passed over. The run goes on with the next model of its policy, and waits (`WAIT_LIMIT`) only when the role that acts next has no model left |
+| One model | The Manager, with the `model-report` command an action names, or you, with `limit --model ALIAS` | Only that model is passed over. The run goes on with the next model of its policy, and waits (`WAIT_LIMIT`) only when the role that acts next has no model left; a step that needs no model goes on |
 | Every model of the account ("shared") | `limit --shared` | The whole run waits |
 | Not known | `limit` alone, or the hook after a turn that ended with a rate-limit error | The whole run waits: a refused request does not say which quota was used up |
 
@@ -1254,6 +1256,8 @@ The policies of the host, of your account and of your organisation apply on
 top of all of them. The model choice (`models.mode` with `models.priority`
 or `models.strict`) is one unit: the highest layer that makes a choice
 decides all three keys, and they are never mixed across layers.
+A list saved for a role is a setting of its own: `--models` of a run replaces
+the order and not that list (a strict model overrides every list).
 
 **Next run only.** A run takes a snapshot of the resolved settings when it
 starts. Changing a setting never changes a run under way;

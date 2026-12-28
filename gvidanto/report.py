@@ -114,7 +114,7 @@ EVENT_NAMES = frozenset({
     "fix_round_granted", "gate_checked", "implemented", "implementer_blocked", "language_changed",
     "interruption_recorded", "lease_released", "lease_taken", "limit_cleared", "limit_recorded",
     "limit_recovered", "manager_model", "manual_edit_preserved",
-    "merge_found", "merge_not_sent", "merged", "model_skipped", "model_switched", "model_used",
+    "merge_found", "merge_not_sent", "merged", "model_skipped", "model_switched", "model_used", "model_wait_ended",
     "owner_answered", "pause_requested", "phase_done",
     "phase_prepared", "plan_recorded", "plan_shown", "policy_recorded", "post_merge_checked", "pr_opened",
     "pr_updated", "questions_asked", "recovery_exhausted", "result_refused", "result_repaired", "resumed",

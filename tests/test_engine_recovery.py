@@ -676,6 +676,74 @@ class ModelNotNeededTest(MergeScenario):
         self.merged_by_a_wake_up({"model": "opus", "until": "2030-01-05T00:00:00Z"}, model_strict="opus")
 
 
+class ResultDuringModelWaitTest(Runs):
+    """A model is recorded while its agent works: the result still comes, and the wait is judged by what is next."""
+
+    def to_review(self, **request: Any) -> Any:
+        result = self.note(self.engine(session="session-one").start(
+            {"text": "Add a farewell function", "simulate": True, "project": "demo-1", **request}))
+        result = self.hand_in(result, survey_payload())
+        answers = [{"id": item["id"], "choice": "grant" if item["kind"] == "permission" else "short", "quote": "yes"}
+                   for item in result.action["inputs"]["questions"]]
+        result = self.hand_in(self.hand_in(self.hand_in(result, {"answers": answers}), plan_payload()), {})
+        write(Path(result.action["inputs"]["worktree"]) / "app.py", APP + BYE)
+        result = self.hand_in(result, {"summary": "bye was added"})
+        self.assertEqual(result.action["action"], "REVIEW")
+        return result
+
+    def hand_in(self, result: Any, payload: dict[str, Any]) -> Any:
+        return self.note(self.engine(session="session-one").submit(
+            result.action["action"], result.action["expected_revision"], json.dumps(payload)))
+
+    def test_the_review_that_was_out_ends_the_wait_and_the_gate_is_reached(self) -> None:
+        for record in ({"reason": "unavailable"}, {"until": T5}):
+            with self.subTest(**record):
+                self.setUp()
+                review = self.to_review(model_strict="opus")
+                self.engine(session="a-terminal").limit(model="opus", **record)
+                self.assertEqual((self.state()["wait"]["state"], self.state()["lease"]["owner"]), ("WAIT_LIMIT", None))
+                after = self.hand_in(review, report(review.action["inputs"]))
+                self.assertIsNone(self.state()["limit"])
+                self.assertNotEqual(after.state["wait"], "WAIT_LIMIT")  # the gate gave its answer (a simulation)
+                self.assertEqual(self.names("model_wait_ended"), [{}])
+                self.assertEqual(self.recovery()["attempts"], 0)
+                self.assertIn("opus", self.recovery()["skipped"])  # still passed over for the next agent action
+
+    def test_the_survey_that_was_out_brings_the_questions_to_the_owner(self) -> None:
+        first = self.note(self.engine(session="session-one").start(
+            {"text": "Add a farewell function", "simulate": True, "project": "demo-1", "model_strict": "opus"}))
+        self.engine(session="a-terminal").limit(model="opus")
+        self.assertEqual(self.hand_in(first, survey_payload()).action["action"], "ASK_OWNER")
+
+    def test_the_wait_goes_on_for_the_role_that_is_next_with_its_own_time(self) -> None:
+        self.settings = FakeSettings({"roles.reviewer": ["sonnet"]})
+        result = self.to_implement()
+        self.engine(session="a-terminal").limit("2030-01-01T09:00:00Z", model="sonnet")
+        for name in ("fable", "opus"):
+            self.engine(session="a-terminal").limit(T5, model=name)
+        self.assertEqual(self.state()["limit"]["until"], T5)  # the Implementer has a model again first at T5
+        write(Path(result.action["inputs"]["worktree"]) / "app.py", APP + BYE)
+        state = self.state()
+        done = self.note(self.engine().submit("IMPLEMENT", state["counters"]["held_from"],
+                                              json.dumps({"summary": "bye was added"})))
+        # The checks and the pull request need no model and were made; the review needs sonnet and waits for it.
+        self.assertEqual((done.action["action"], done.state["wait"]), ("NONE", "WAIT_LIMIT"))
+        self.assertEqual(self.state()["limit"]["until"], "2030-01-01T09:00:00Z")
+        self.assertEqual(self.state()["execution"]["phases"]["P1"]["stage"], "REVIEW")
+
+    def test_a_limit_of_the_account_and_a_pause_stay(self) -> None:
+        review = self.to_review(model_strict="opus")
+        self.engine(session="a-terminal").limit(shared=True)
+        self.hand_in(review, report(review.action["inputs"]))
+        self.assertEqual(self.state()["limit"]["scope"], "shared")
+        self.setUp()
+        review = self.to_review(model_strict="opus")
+        self.engine(session="a-terminal").limit(model="opus")
+        self.engine(session="a-terminal").pause()
+        paused = self.hand_in(review, report(review.action["inputs"]))
+        self.assertEqual((paused.state["wait"], self.state()["pause_requested"]), ("PAUSED", True))
+
+
 class ModelReportTest(Runs):
     """`model-report`: the Manager says that the host refused the model of the action that is out, and nothing else."""
 

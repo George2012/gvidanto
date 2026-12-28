@@ -326,6 +326,28 @@ class Recovery:
         event = {"event": "limit_recorded", "until": until, "scope": "model", "source": "owner", "derived": True}
         self.store.save(new, expected_revision=state["revision"], events=[event, *released])
 
+    def _review_model_wait(self, new: dict[str, Any], now: str) -> list[dict[str, Any]]:
+        """After a result came in during a wait for models: the wait was for the action that result answered.
+
+        It is over when what comes next needs no model, or a role that has a
+        model nobody passed over. A model that is back only by a recorded
+        time ends no wait here: that stays with a wake-up or the owner.
+        Otherwise the wait goes on for the role that is next, with its time.
+        A limit of the account is not looked at.
+        """
+        limit = new["limit"]
+        if limit is None or limit["scope"] != "model":
+            return []
+        policy, skipped = new["policy"], new["recovery"]["skipped"]
+        roles = _agent_roles(self.next_action(new, ignore_pause=True).name)
+        if all(any(name not in skipped for name in models.effective_priority(policy, role)) for role in roles):
+            new["limit"] = None
+            return [{"event": "model_wait_ended"}]
+        ready, again = self._models_ready(new, now)
+        if not ready:
+            limit["until"] = again
+        return []
+
     def _native_recovery(self, state: dict[str, Any], now: str) -> bool:
         """End a limit a hook recorded for this very session, which is running again (native continuation).
 
