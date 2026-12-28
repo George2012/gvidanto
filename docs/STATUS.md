@@ -224,7 +224,7 @@ branch.
 
 **Every row is simulated**: scripted roles, a fake clock, synthetic hook
 events, the simulator of GitHub and local origins, on Linux in the cloud
-session that developed the version. No usage limit was reached, no host
+session that developed the version. The plugin met no usage limit, no host
 fired a hook, no scheduled task was created for it, the plugin of this
 version drove no run, and nothing ran in a terminal, desktop or background
 session or on Windows or macOS (`docs/VERIFICATION.md`, section 12, with the
@@ -233,10 +233,10 @@ steps for each live check).
 | ID | State | Evidence |
 | --- | --- | --- |
 | P10-AC1 | Done (simulated) | D-117. `gvidanto/models.py`, `gvidanto/recovery.py` (`_choice`, `_model_inputs`, `_apply_manager`, `_strict_problem`), `gvidanto/guide.py` (`_model`), the options `--models`, `--strict-model`, `--manager-model` and `submit --model`; `tests/test_models.py`, `tests/test_engine_recovery.py` (`ModelDirectiveTest`, `ManagerModelTest`), `tests/test_guide.py`, `tests/test_definitions.py`. Not shown: that a host accepts the alias, or which model ran |
-| P10-AC2 | Done (simulated) | D-118. `gvidanto/state.py` (schema 7: `policy`, `recovery`, the scope, source and session of `limit`), `gvidanto/recovery.py` (`limit`, `_limit_model`, `models_ready`, `record_hold`); `tests/test_engine_recovery.py` (`ModelDirectiveTest`, `HeldResultTest`, `EarlierRunTest`), `tests/test_state.py`, `tests/test_cli.py` |
+| P10-AC2 | Done (simulated) | D-118. `gvidanto/state.py` (schema 7: `policy`, `recovery`, the scope, source and session of `limit`), `gvidanto/recovery.py` (`limit`, `model_report`, `_limit_model`, `models_ready`, `record_hold`); `tests/test_engine_recovery.py` (`ModelDirectiveTest`, `ModelReportTest`: only the session, revision, action and model that are out; `HeldResultTest`, `EarlierRunTest`), `tests/test_state.py`, `tests/test_cli.py` |
 | P10-AC3 | Done (simulated: the wake-up is the test calling `continue`; no schedule existed) | D-119. `gvidanto/engine.py` (`continue_run`), `gvidanto/recovery.py` (`_recovery_allowed`, `_limit_ready`, `_recover`), `gvidanto/survey.py` (the question about wake-ups says what it covers), `gvidanto/render.py`; `tests/test_engine_recovery.py` (`WakeUpRecoveryTest`, `RaceTest`, `FreshCloneTest`, `StageTest`), `tests/test_survey.py`, `tests/test_render.py` |
-| P10-AC4 | Done (simulated with synthetic events: no host fired a hook) | D-120. `hooks/hooks.json`, `gvidanto/hooks.py`, the command `hook`, `gvidanto/recovery.py` (`hook_stop_failure`, `hook_session_start`, `_native_recovery`); `tests/test_hooks.py`. The lease is checked on the state the record is saved against; an event marked as a subagent's or a teammate's is ignored (`test_an_event_of_a_subagent_or_teammate_never_writes_for_the_manager`); a late event of the session that still holds the run cannot be told from a new one, which is a limit of the host's event and is documented (`test_a_late_event_of_the_session_that_still_holds_the_run_cannot_be_told_from_a_new_one`) |
-| P10-AC5 | Done (Linux; the Windows and macOS locations were not run; the skill was not invoked in a session) | D-121. `gvidanto/config.py`, `gvidanto/configcli.py`, `skills/config/SKILL.md`; `tests/test_config.py`, `tests/test_configcli.py`, `tests/test_engine_recovery.py` (`StartSettingsTest`), `tests/test_definitions.py`; `tests/_support.py` sets `GVIDANTO_CONFIG_HOME`, so no test reads the developer's own settings. Only the skill `config` approves the command `config`: the skills `start` and `resume` approve `start`, `step`, `submit`, `resume`, `answer`, `order`, `archive`, `limit` and `status`, the skill `continue` approves `continue`, `submit`, `step` and `limit`. Not prevented, and said so in the guide: a session the owner allowed to run arbitrary shell commands, or any process under the owner's account, can edit the settings files |
+| P10-AC4 | Done (simulated with synthetic events: no host fired a hook) | D-120. `hooks/hooks.json`, `gvidanto/hooks.py`, the command `hook`, `gvidanto/recovery.py` (`hook_stop_failure`, `hook_session_start`, `_native_recovery`); `tests/test_hooks.py`. A limit is saved only on the state the lease was checked on; for a run on a service branch an unrelated event reaches no remote and changes no file (`ServiceBranchTest`); an event marked as a subagent's or a teammate's is ignored (`test_an_event_of_a_subagent_or_teammate_never_writes_for_the_manager`); a late event of the session that still holds the run cannot be told from a new one, which is a limit of the host's event and is documented (`test_a_late_event_of_the_session_that_still_holds_the_run_cannot_be_told_from_a_new_one`) |
+| P10-AC5 | Done (Linux; the Windows and macOS locations were not run; the skill was not invoked in a session) | D-121. `gvidanto/config.py`, `gvidanto/configcli.py`, `skills/config/SKILL.md`; `tests/test_config.py`, `tests/test_configcli.py`, `tests/test_engine_recovery.py` (`StartSettingsTest`), `tests/test_definitions.py`; `tests/_support.py` sets `GVIDANTO_CONFIG_HOME`, so no test reads the developer's own settings. Only the skill `config` approves the command `config`: the skills `start` and `resume` approve `start`, `step`, `submit`, `resume`, `answer`, `order`, `archive`, `model-report` and `status`, the skill `continue` approves `continue`, `submit`, `step` and `model-report`. Not prevented, and said so in the guide: a session the owner allowed to run arbitrary shell commands, or any process under the owner's account, can edit the settings files |
 | P10-AC6 | Done (simulated; the documents) | D-122, D-123. `gvidanto/report.py`, `gvidanto/doctor.py`, `gvidanto/render.py` (`model_lines`); `tests/test_report.py`, `tests/test_doctor.py`, `tests/test_render.py`, `tests/test_engine_recovery.py` (`NoPaidContinuationTest`); `README.md`, `docs/GUIDE.md` ("Models, usage limits and recovery", "Settings"), `templates/scheduled-task.md`, `docs/VERIFICATION.md` (section 12), checked by `tests/test_docs.py` |
 
 ## Known gaps
@@ -300,9 +300,9 @@ steps for each live check).
   pull request that somebody re-opened after the run's merge is not looked at
   again.
 - The Claude usage limit is not observed by the module: it is recorded with
-  `gvidanto limit` by the owner, by the Manager when an action names the
-  command for a model the host refused (the skills `start`, `resume` and,
-  since 0.3.0, `continue` approve it), or by the plugin's hook after a turn
+  `gvidanto limit` by the owner, for the model of an agent action
+  by the Manager with `gvidanto model-report` (the skills `start`, `resume` and
+  `continue` approve that one and not `limit`), or by the plugin's hook after a turn
   that ended with a rate-limit error. Its reset time is known only when one
   was given: the host documents none that a program can read. A real usage
   limit was not exercised; the tests simulate the clock

@@ -4676,7 +4676,7 @@ class Engine(recovering.Recovery):
             if choice is not None:
                 if choice["model"] is None:
                     raise StateError("no model of the run's policy can be used for this action; nothing is issued")
-                inputs.update(self._model_inputs(choice, state["policy"]["models"]["mode"]))
+                inputs.update(self._model_inputs(choice, state["policy"]["models"]["mode"], name, revision))
             _write_if_changed(brief, brief_text)
         elif name == "ASK_OWNER":
             result = run / "results" / f"{stem}.json"

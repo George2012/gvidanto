@@ -17,6 +17,11 @@ Manager's. Then:
 * ``session-start`` (``SessionStart``): the family of the session's model is
   kept for the status.
 
+Whether the session holds the run is read from the files of the checkout
+alone. Only for ``rate_limit``, and only when they say so, a run on a service
+branch is then read from the branch, checked again there and saved with a
+push. No other event, session or project makes Git contact a remote.
+
 A hook never starts a run, grants nothing, clears no pause and touches no
 other session's lease. Of the event only the session, the directory, the
 marks of an agent, the kind of the error and the family of the model are
@@ -32,13 +37,19 @@ ignores the output, and a hook must never break a session.
 from __future__ import annotations
 
 import json
+import time
 from pathlib import Path
 from typing import Any, Callable
 
-from gvidanto import workspace
+from gvidanto import proc, workspace
+from gvidanto.errors import ToolTimeout
 
 #: The largest event that is read; a larger one is ignored.
 MAX_INPUT_BYTES = 64 * 1024
+
+#: Seconds all programs of one hook may take together, below the timeout ``hooks/hooks.json`` gives the
+#: host: a hook the host ends in the middle of a push would leave the lock of the store behind.
+TIME_BUDGET = 40.0
 
 #: The events this module answers, by the name ``gvidanto hook`` takes, with the name the host gives them.
 EVENTS = {"stop-failure": "StopFailure", "session-start": "SessionStart"}
@@ -97,6 +108,21 @@ def handle(name: str, data: bytes, *, engine: Callable[..., Any] | None = None) 
         return _ignored(name, "error")
 
 
+def bounded(runner: proc.Runner, budget: float, clock: Callable[[], float] = time.monotonic) -> proc.Runner:
+    """``runner`` with one time limit for everything it starts from now on."""
+    end = clock() + budget
+
+    def run(argv: Any, **options: Any) -> Any:
+        left = end - clock()
+        if left <= 0:
+            raise ToolTimeout("the time of the hook is used up; nothing more is started")
+        given = options.get("timeout")
+        options["timeout"] = left if given is None else min(given, left)
+        return runner(argv, **options)
+
+    return run
+
+
 def _handle(name: str, data: bytes, engine: Callable[..., Any] | None) -> dict[str, Any]:
     if name not in EVENTS:
         return _ignored(name, "unknown_event")
@@ -115,8 +141,11 @@ def _handle(name: str, data: bytes, engine: Callable[..., Any] | None) -> dict[s
         return _ignored(name, "no_run")
     if engine is None:
         from gvidanto.engine import Engine as engine  # imported here: most hooks end above this line
-    # An identifier that cannot name a manager is refused by the engine; the caller turns that into "ignored".
-    made = engine(project, session=session)
+
+        # An identifier that cannot name a manager is refused by the engine; the caller answers "ignored".
+        made = engine(project, session=session, runner=bounded(proc.run, TIME_BUDGET))
+    else:
+        made = engine(project, session=session)
     if name == "stop-failure":
         done = made.hook_stop_failure(event.get("error"))
     else:

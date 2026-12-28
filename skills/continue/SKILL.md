@@ -11,9 +11,9 @@ allowed-tools:
   - Bash(python3 "${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py" step *)
   - Bash(python "${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py" step *)
   - Bash(py -3 "${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py" step *)
-  - Bash(python3 "${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py" limit *)
-  - Bash(python "${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py" limit *)
-  - Bash(py -3 "${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py" limit *)
+  - Bash(python3 "${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py" model-report *)
+  - Bash(python "${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py" model-report *)
+  - Bash(py -3 "${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py" model-report *)
 ---
 
 # Gvidanto continue
@@ -55,8 +55,9 @@ The module answers with one JSON object.
    only `inputs.prompt`. An owner action means: stop and report it; only a real
    message of the user is an answer, and a wake-up is not one.
 3. Never write product code, review it, or run Git or `gh` yourself. Only
-   the commands `continue`, `submit`, `step` and `limit` of the module are
+   the commands `continue`, `submit`, `step` and `model-report` of the module are
    approved for this skill: a command `guide` names for the owner (an order,
-   an answer) is the owner's, in a session of the owner. Run `limit` only as
-   `guide` names it, when the host refuses a model or reports its usage limit:
-   it makes the run wait or pass that model over, and never grants anything.
+   an answer) is the owner's, in a session of the owner. Run `model-report` only
+   as `guide` names it, when the host refuses the model of the agent action or
+   reports its usage limit: the module takes it only for the action that is out,
+   and the run then goes on with the next model of its policy or waits.

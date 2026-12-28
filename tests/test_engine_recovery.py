@@ -36,6 +36,7 @@ from gvidanto import lease as leases_module
 from gvidanto import recovery as recovery_module
 from gvidanto.engine import Engine
 from gvidanto.errors import (
+    ActionMismatch,
     GvidantoError,
     LeaseHeld,
     NotContinued,
@@ -48,7 +49,7 @@ from gvidanto.errors import (
 T5 = "2030-01-01T05:00:00Z"
 HOUR = 3600
 WAKE = "wake-up-session"
-MODEL_KEYS = {"model", "model_fallbacks", "model_policy", "model_preferred", "limit_args"}
+MODEL_KEYS = {"model", "model_fallbacks", "model_policy", "model_preferred", "model_report_args"}
 
 
 class Runs(Scenario):
@@ -84,15 +85,15 @@ class ModelDirectiveTest(Runs):
         inputs = result.action["inputs"]
         self.assertEqual((inputs["model"], inputs["model_fallbacks"], inputs["model_policy"], inputs["model_preferred"]),
                          ("fable", ["opus", "sonnet"], "auto", "fable"))
-        self.assertEqual(sorted(inputs["limit_args"]), ["fable", "opus", "sonnet"])
-        for alias, records in inputs["limit_args"].items():
-            self.assertEqual(sorted(records), ["limit", "paid", "unavailable"])
-            for reason, args in records.items():
-                self.assertEqual(args, ["limit", "--model", alias, "--reason", reason, "--json"])
-                self.assertTrue(all(re.match(r"^[A-Za-z0-9._/-]+\Z", arg) for arg in args))
+        self.assertEqual(sorted(inputs["model_report_args"]), ["limit", "paid", "unavailable"])
+        for reason, args in inputs["model_report_args"].items():
+            # Bound to what was handed out: the action, its revision and the model it was issued with.
+            self.assertEqual(args, ["model-report", "--action", "SURVEY", "--revision", "0", "--model", "fable",
+                                    "--reason", reason, "--json"])
+            self.assertTrue(all(re.match(r"^[A-Za-z0-9._/-]+\Z", arg) for arg in args))
         text = "\n".join(result.guide)
         for part in ("Pass `inputs.model` (fable) as the `model` parameter of the agent tool",
-                     "do not pick a model yourself", "do not try it again", "limit --repo", "--model fable --reason limit",
+                     "do not pick a model yourself", "do not try it again", "model-report --repo", "--model fable --reason limit",
                      "--model fable --reason unavailable", "--model fable --reason paid", guide.NO_PAID_USAGE,
                      "falls back in this order when a model is recorded: opus, sonnet",
                      "`--model <alias>`", "Leave `--model` out when you cannot tell", guide.MANAGER_OPTION,
@@ -120,14 +121,15 @@ class ModelDirectiveTest(Runs):
         # Two saves: the record of the model, and the action issued with the next one (the switch).
         self.assertEqual(on_opus.action["expected_revision"], revision + 2)
         self.assertIsNone(on_opus.state["wait"])
-        self.assertEqual(sorted(on_opus.action["inputs"]["limit_args"]), ["opus", "sonnet"])
+        self.assertEqual(on_opus.action["inputs"]["model_report_args"]["limit"][:7],
+                         ["model-report", "--action", "IMPLEMENT", "--revision", str(revision + 2), "--model", "opus"])
 
         on_sonnet = self.limit(model="opus", reason="unavailable")
         self.assertEqual(self.models_of(on_sonnet), ("sonnet", []))
         self.assertIn("No other model of the policy can be used now", "\n".join(on_sonnet.guide))
         self.assertEqual(self.names("model_skipped"), [
-            {"model": "fable", "reason": "limit", "until": T5, "tries": 0},
-            {"model": "opus", "reason": "unavailable", "until": None, "tries": 0},
+            {"model": "fable", "reason": "limit", "until": T5, "tries": 0, "by": "owner"},
+            {"model": "opus", "reason": "unavailable", "until": None, "tries": 0, "by": "owner"},
         ])
         self.assertEqual(self.names("model_switched"), [
             {"role": "implementer", "from": "fable", "to": "opus", "reason": "fallback"},
@@ -294,7 +296,7 @@ class ModelDirectiveTest(Runs):
                          [{"mode": "strict", "recovery": "auto", "origins": {"models.mode": "run", "models.priority": "run", "models.strict": "run"}}])
         inputs = result.action["inputs"]
         self.assertEqual((inputs["model"], inputs["model_fallbacks"], inputs["model_policy"]), ("opus", [], "strict"))
-        self.assertEqual(sorted(inputs["limit_args"]), ["opus"])
+        self.assertIn("opus", inputs["model_report_args"]["limit"])
         self.assertIn("The policy of this run is strict: only opus is used and there is no fallback",
                       "\n".join(result.guide))
         # A record about a model the run does not use changes nothing for it.
@@ -650,6 +652,104 @@ class ManagerModelTest(Runs):
     def to_implement_strict(self) -> Any:
         result = self.submit(self.start(model_strict="opus"), survey_payload())
         return self.submit(self.submit(self.answer(result), plan_payload()), {})
+
+
+class ModelReportTest(Runs):
+    """`model-report`: the Manager says that the host refused the model of the action that is out, and nothing else."""
+
+    def report(self, result: Any, session: str | None = "session-one", **changes: Any) -> Any:
+        given = {"action": result.action["action"], "revision": result.action["expected_revision"],
+                 "model": result.action["inputs"]["model"], "reason": "limit", "until": None, **changes}
+        return self.engine(session=session).model_report(
+            given["action"], given["revision"], given["model"], given["reason"], given["until"])
+
+    def started_as(self, session: str = "session-one", **request: Any) -> Any:
+        return self.note(self.engine(session=session).start(
+            {"text": "Add a farewell function", "simulate": True, "project": "demo-1", **request}))
+
+    def test_the_session_that_holds_the_run_falls_back_model_by_model_and_then_waits(self) -> None:
+        first = self.started_as()
+        on_opus = self.note(self.report(first, until=T5))
+        self.assertEqual((on_opus.action["action"], on_opus.action["inputs"]["model"]), ("SURVEY", "opus"))
+        self.assertEqual(on_opus.action["inputs"]["action_id"], first.action["inputs"]["action_id"])
+        self.assertEqual(self.state()["lease"]["owner"], "session-one")
+        on_sonnet = self.note(self.report(on_opus, reason="unavailable"))
+        self.assertEqual(on_sonnet.action["inputs"]["model"], "sonnet")
+        self.assertEqual([(item["model"], item["reason"], item["until"], item["by"])
+                          for item in self.names("model_skipped")],
+                         [("fable", "limit", T5, "manager"), ("opus", "unavailable", None, "manager")])
+        waiting = self.note(self.report(on_sonnet, reason="paid"))
+        self.assertEqual((waiting.action["action"], waiting.state["wait"]), ("NONE", "WAIT_LIMIT"))
+        # The wait follows from the reports: it does not count as a record the owner made by hand.
+        self.assertEqual([item.get("derived") for item in self.names("limit_recorded")], [True])
+
+    def test_a_session_a_wake_up_started_can_report_once_it_holds_the_run(self) -> None:
+        self.to_implement()
+        self.clock.advance(3 * 3600)  # the lease of the first session ends
+        woken = self.note(self.engine(session="wake-up-session").continue_run())
+        self.assertEqual(woken.action["action"], "IMPLEMENT")
+        after = self.note(self.report(woken, session="wake-up-session"))
+        self.assertEqual((after.action["action"], after.action["inputs"]["model"]), ("IMPLEMENT", "opus"))
+
+    def test_everything_that_does_not_fit_what_is_out_is_refused_and_changes_no_byte(self) -> None:
+        first = self.started_as()
+        cases = (
+            (LeaseHeld, {"session": "session-two"}),
+            (UsageError, {"session": None}),
+            (StaleRevision, {"revision": first.action["expected_revision"] + 1}),
+            (ValidationError, {"revision": -1}),
+            (ActionMismatch, {"action": "IMPLEMENT"}),
+            (ActionMismatch, {"action": "MERGE"}),
+            (ValidationError, {"model": "opus"}),  # a fallback of the policy, but not what this action was issued with
+            (ValidationError, {"model": "haiku"}),
+            (ValidationError, {"model": "gpt"}),
+            (ValidationError, {"reason": "tired"}),
+            (ValidationError, {"reason": "paid", "until": T5}),
+            (ValidationError, {"until": "soon"}),
+        )
+        for error, changes in cases:
+            with self.subTest(**changes):
+                self.assert_refused(error, lambda: self.report(first, **changes))
+
+    def test_a_report_that_comes_twice_or_late_is_refused(self) -> None:
+        first = self.started_as()
+        on_opus = self.note(self.report(first))
+        # The same report again, and one that names the new model but the old revision.
+        self.assert_refused(StaleRevision, lambda: self.report(first))
+        self.assert_refused(StaleRevision, lambda: self.report(first, model="opus"))
+        self.assertEqual(sorted(self.recovery()["skipped"]), ["fable"])
+        # Paused, and at a limit: nothing is out.
+        self.engine(session="a-terminal").pause()
+        self.assert_refused(ActionMismatch, lambda: self.report(on_opus, revision=self.state()["revision"]))
+        self.note(self.engine(session="session-one").resume())
+        self.engine(session="a-terminal").limit()
+        self.assert_refused(LeaseHeld, lambda: self.report(on_opus, revision=self.state()["revision"]))
+        # The lease ran out or another session took the run over.
+        self.note(self.engine(session="session-two").resume())
+        self.assert_refused(LeaseHeld, lambda: self.report(on_opus, revision=self.state()["revision"]))
+        self.assertEqual(self.state()["lease"]["owner"], "session-two")
+
+    def test_a_save_that_slips_in_after_the_check_wins(self) -> None:
+        first = self.started_as()
+        engine = self.engine(session="session-one")
+        real, raced = engine.store.save, []
+
+        def save(new: dict[str, Any], **options: Any) -> Any:
+            if not raced:
+                raced.append(1)
+                self.engine(session="a-terminal").pause()
+            return real(new, **options)
+
+        engine.store.save = save  # type: ignore[method-assign]
+        with self.assertRaises(StateError):
+            engine.model_report("SURVEY", first.action["expected_revision"], "fable", "paid")
+        self.assertEqual((self.recovery()["skipped"], self.state()["pause_requested"]), ({}, True))
+
+    def test_a_strict_run_waits_after_the_report_of_its_one_model(self) -> None:
+        strict = self.started_as(model_strict="opus")
+        waiting = self.note(self.report(strict))
+        self.assertEqual(waiting.state["wait"], "WAIT_LIMIT")
+        self.assertEqual(self.names("model_switched"), [])
 
 
 class EarlierRunTest(Runs):

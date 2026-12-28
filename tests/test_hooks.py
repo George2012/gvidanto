@@ -16,6 +16,7 @@ from _engine_support import (  # noqa: F401  (setUpModule is called by unittest)
     APP,
     BYE,
     Scenario,
+    StorageScenario,
     before_schema_7,
     plan_payload,
     setUpModule,
@@ -26,9 +27,10 @@ from _engine_support import (  # noqa: F401  (setUpModule is called by unittest)
 from _support import LAUNCHER, ROOT
 
 from gvidanto import cli, hooks, models
+from gvidanto.engine import Engine
 from gvidanto import lease as leases_module
 from gvidanto import recovery as recovery_module
-from gvidanto.errors import LeaseHeld, NotContinued, StaleRevision
+from gvidanto.errors import LeaseHeld, NotContinued, ProjectError, StaleRevision, ToolTimeout
 
 ONE = "session-one"
 TWO = "session-two"
@@ -59,7 +61,7 @@ class EventTest(unittest.TestCase):
             (entry,) = group["hooks"]
             self.assertEqual(sorted(entry), ["command", "timeout", "type"])
             self.assertEqual(entry["type"], "command")
-            self.assertTrue(1 <= entry["timeout"] <= 30)
+            self.assertTrue(1 <= entry["timeout"] <= 60)
             commands[event] = entry["command"]
         launcher = 'python3 "${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py" hook '
         self.assertEqual(commands, {"StopFailure": launcher + "stop-failure", "SessionStart": launcher + "session-start"})
@@ -248,6 +250,25 @@ class StopFailureTest(HookScenario):
         self.assertEqual(done["done"], "ignored")
         state = self.state()
         self.assertEqual((state["lease"]["owner"], state["limit"], state["pause_requested"]), (ONE, None, True))
+        # The note of another error is written only by the session that still holds the run when it is written.
+        self.setUp()
+        self.to_implement_as(ONE)
+        hooked = self.engine(session=ONE)
+        real_state = hooked._hook_state
+
+        def checked() -> Any:
+            found = real_state()
+            self.engine(session="a-terminal").limit()
+            self.note(self.engine(session=TWO).resume())
+            return found
+
+        hooked._hook_state = checked  # type: ignore[method-assign]
+        other = json.dumps({"session_id": ONE, "cwd": str(self.project), "hook_event_name": "StopFailure",
+                            "error": "billing_error"}).encode()
+        done = hooks.handle("stop-failure", other, engine=lambda project, session: hooked)
+        self.assertEqual(done["done"], "ignored")
+        self.assertEqual(self.names("interruption_recorded"), [])
+        self.assertEqual(self.state()["lease"]["owner"], TWO)
 
     def test_an_event_of_a_subagent_or_teammate_never_writes_for_the_manager(self) -> None:
         """A subagent shares the session identifier of its Manager: its failed turn or its start is not the Manager's."""
@@ -339,6 +360,131 @@ class StopFailureTest(HookScenario):
         data = json.dumps({"session_id": ONE, "cwd": str(self.project), "error": "rate_limit"}).encode()
         self.assertEqual(hooks.handle("stop-failure", data, engine=broken),
                          {"hook": "stop-failure", "done": "ignored", "reason": "error"})
+
+
+class ServiceBranchTest(StorageScenario):
+    """A run kept on a service branch is read with a fetch and saved with a push.
+
+    Whether a session has anything to do with the run is therefore read from
+    the copy in the checkout first, without Git and without changing it. Only
+    a rate limit of the session that holds the run there goes on to the
+    branch, where the lease is checked again.
+    """
+
+    REQUEST = {"text": "Add a farewell function", "simulate": True, "project": "demo-1", "store": "branch"}
+    REMOTE = (" ls-remote ", " fetch ", " push ", " pull ", " clone ")
+
+    def manager(self, checkout: Path, session: str) -> Any:
+        return Engine(checkout, clock=self.clock, ids=self.ids, plugin_root=self.run_engine().plugin_root,
+                      runner=self.runner, github=self.sim_double, session=session)
+
+    def fire(self, name: str, session: str, cwd: Path | None = None, **fields: Any) -> dict[str, Any]:
+        payload = {"session_id": session, "cwd": str(cwd or self.project), "hook_event_name": hooks.EVENTS[name],
+                   **fields}
+        return hooks.handle(name, json.dumps(payload).encode("utf-8"), engine=self.manager)
+
+    def remote_calls(self, since: int) -> list[str]:
+        later = [" ".join(str(part) for part in call) for call in self.runner.calls[since:]]
+        return [call for call in later if any(word in call for word in self.REMOTE)]
+
+    def assert_untouched(self, name: str, session: str, **fields: Any) -> None:
+        before, calls = tree(self.project / ".gvidanto"), len(self.runner.calls)
+        with self.subTest(session=session, hook=name, fields=fields):
+            self.assertEqual(self.fire(name, session, **fields)["done"], "ignored")
+            self.assertEqual(self.remote_calls(calls), [])
+            self.assertEqual(tree(self.project / ".gvidanto"), before)
+
+    def test_only_a_rate_limit_of_the_session_that_holds_the_run_reaches_the_branch(self) -> None:
+        self.manager(self.project, ONE).start(self.REQUEST, local_remote_push=True)
+        self.assertIn("branch-copy-claim", tree(self.project / ".gvidanto"))
+        for fields in ({"error": "rate_limit"}, {"error": "server_error"}):
+            self.assert_untouched("stop-failure", TWO, **fields)
+            self.assert_untouched("stop-failure", ONE, agent_id="worker-1", **fields)
+        self.assert_untouched("stop-failure", ONE, error="server_error")  # a note is not worth a push
+        for session in (ONE, TWO):
+            self.assert_untouched("session-start", session, model="claude-opus-5-6")
+        # The Manager's own rate limit is recorded on the branch, and a fresh clone sees it.
+        self.assertEqual(self.fire("stop-failure", ONE, error="rate_limit")["done"], "limit_recorded")
+        fresh = self.manager(self.clone("fresh"), TWO).status()
+        self.assertEqual(fresh.state["wait"], "WAIT_LIMIT")
+        # A second copy of the event finds no lease in the copy of the branch and goes no further.
+        self.assert_untouched("stop-failure", ONE, error="rate_limit")
+        # The session that goes on by itself ends the record, as for a run in a checkout.
+        again = self.manager(self.project, ONE).step()
+        self.assertEqual((again.action["action"], again.state["wait"]), ("SURVEY", None))
+
+    def test_a_copy_that_is_behind_the_branch_is_not_believed(self) -> None:
+        """The copy still names this session; on the branch another one holds the run by now."""
+        self.manager(self.project, ONE).start(self.REQUEST, local_remote_push=True)
+        other = self.clone("other")
+        self.manager(other, "a-terminal").pause()  # the first command that finds the run in the new clone
+        self.manager(other, "a-terminal").limit()  # ends the lease of the first session
+        self.manager(other, TWO).resume(None)
+        calls = len(self.runner.calls)
+        self.assertEqual(self.fire("stop-failure", ONE, error="rate_limit")["done"], "ignored")
+        self.assertFalse([call for call in self.remote_calls(calls) if " push " in call])
+        seen = self.manager(other, TWO).step()
+        self.assertEqual((seen.action["action"], seen.state["wait"]), ("SURVEY", None))
+
+    def test_a_remote_that_does_not_answer_leaves_the_run_as_it_is_and_no_lock_behind(self) -> None:
+        self.manager(self.project, ONE).start(self.REQUEST, local_remote_push=True)
+        before = tree(self.project / ".gvidanto" / "projects")
+
+        def limited(project: Path, session: str) -> Any:
+            real = self.runner
+
+            def slow(argv: Any, **options: Any) -> Any:
+                if any(word in f" {' '.join(map(str, argv))} " for word in self.REMOTE):
+                    raise ToolTimeout("no answer")
+                return real(argv, **options)
+
+            return Engine(project, clock=self.clock, ids=self.ids, plugin_root=self.run_engine().plugin_root,
+                          runner=slow, github=self.sim_double, session=session)
+
+        payload = {"session_id": ONE, "cwd": str(self.project), "hook_event_name": "StopFailure", "error": "rate_limit"}
+        done = hooks.handle("stop-failure", json.dumps(payload).encode("utf-8"), engine=limited)
+        self.assertEqual(done["done"], "ignored")
+        self.assertEqual(tree(self.project / ".gvidanto" / "projects"), before)
+        self.assertFalse((self.project / ".gvidanto" / "store.lock").exists())
+        self.assertEqual(self.manager(self.project, ONE).step().action["action"], "SURVEY")
+
+    def test_the_programs_of_a_hook_share_one_time_limit_below_the_host_s(self) -> None:
+        now = [100.0]
+        seen: list[Any] = []
+
+        def runner(argv: Any, **options: Any) -> str:
+            seen.append(options["timeout"])
+            now[0] += 15
+            return "ran"
+
+        run = hooks.bounded(runner, 40.0, clock=lambda: now[0])  # type: ignore[arg-type]
+        self.assertEqual([run(["git"], timeout=600.0), run(["git"]), run(["git"], timeout=5.0)], ["ran"] * 3)
+        self.assertEqual(seen, [40.0, 25.0, 5.0])
+        with self.assertRaises(ToolTimeout):
+            run(["git"], timeout=600.0)
+        declared = json.loads((ROOT / "hooks" / "hooks.json").read_text(encoding="utf-8"))["hooks"]["StopFailure"]
+        self.assertGreater(declared[0]["hooks"][0]["timeout"], hooks.TIME_BUDGET + 10)
+
+    def test_a_hook_takes_nothing_from_a_start_that_is_refused_on_a_service_branch(self) -> None:
+        """D-116: the copy a refused start made is removed by that start, whatever hook ran in between."""
+        request = {"text": "Add a farewell function", "simulate": True, "project": "demo-1", "store": "branch"}
+        engine = self.manager(self.project, ONE)
+        seen: list[dict[str, bytes]] = []
+
+        def refused_late(state: Any, now: str) -> Any:
+            seen.append(tree(self.project / ".gvidanto"))
+            for session in (ONE, TWO):
+                self.assertEqual(self.fire("stop-failure", session, error="server_error")["done"], "ignored")
+            self.assertEqual(tree(self.project / ".gvidanto"), seen[0])
+            raise ProjectError("a refusal late in the start")
+
+        with mock.patch.object(engine, "_take_lease", refused_late), self.assertRaises(ProjectError):
+            engine.start(request, local_remote_push=True)
+        self.assertIn("branch-store.json", seen[0])  # the start had made its copy when it was refused
+        self.assertEqual(tree(self.project / ".gvidanto"), {})  # and removed all of it, hook or no hook
+        # So the checkout takes a local task afterwards (D-115).
+        started = self.manager(self.project, ONE).start({"text": "A local task", "simulate": True, "project": "demo-2"})
+        self.assertEqual(started.action["action"], "SURVEY")
 
 
 class SessionStartTest(HookScenario):

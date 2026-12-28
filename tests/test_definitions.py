@@ -27,10 +27,13 @@ NO_PROJECT = ("version",)
 EXPLICIT_ONLY = ("start", "pause", "resume", "config")
 
 #: The only subcommands the continuation handler of a wake-up may run (P4-AC4).
-CONTINUE_COMMANDS = ("continue", "submit", "step", "limit")
+#: Not `limit`: that is the owner's record, taken from any session, and it ends the lease of whoever holds the
+#: run. What the host says about the model of an agent goes through `model-report`, which the module binds to
+#: the session, the revision, the action and the model that are out (review of 273ef27, F3).
+CONTINUE_COMMANDS = ("continue", "submit", "step", "model-report")
 #: What the Manager of a run runs: the commands a guide names. Not `config`: only /gvidanto:config
 #: changes a setting, so no other skill pre-approves it (review of 0.3.0, C1).
-MANAGER_COMMANDS = ("start", "step", "submit", "resume", "answer", "order", "archive", "limit", "status")
+MANAGER_COMMANDS = ("start", "step", "submit", "resume", "answer", "order", "archive", "model-report", "status")
 AGENTS = ("planner", "implementer", "reviewer", "expert")
 
 READ_TOOLS = {"Read", "Grep", "Glob"}
@@ -93,11 +96,11 @@ class SkillDefinitionsTest(unittest.TestCase):
                     self.assertTrue(rule.startswith(prefix), rule)
                     self.assertTrue(rule.endswith("*)"), rule)
 
-    def test_the_wake_up_handler_approves_only_continue_submit_step_and_limit(self) -> None:
+    def test_the_wake_up_handler_approves_only_continue_submit_step_and_model_report(self) -> None:
         """P4-AC4: a wake-up can neither start a run, nor answer, order, archive nor resume one.
 
-        It may record a usage limit: that only makes the run wait or pass a model over, and without it a
-        session a schedule started could not fall back to the next model of the run's policy.
+        It may report that the host refused the model of the agent action that is out: without that a session
+        a schedule started could not fall back to the next model of the run's policy.
         """
         fields, body = definition(ROOT / "skills" / "continue" / "SKILL.md")
         expected = [f"Bash({launcher} {MODULE} {command} *)" for command in CONTINUE_COMMANDS for launcher in LAUNCHERS]
@@ -138,7 +141,7 @@ class SkillDefinitionsTest(unittest.TestCase):
                 self.assertEqual(fields["allowed-tools"], expected)
         for command in MANAGER_COMMANDS:
             self.assertIn(command, cli._COMMANDS)
-        for command in ("config", "hook", "install-fallback", "uninstall-fallback", "package", "pause"):
+        for command in ("config", "hook", "limit", "install-fallback", "uninstall-fallback", "package", "pause"):
             self.assertNotIn(command, MANAGER_COMMANDS)
 
     def test_read_only_skills_approve_only_their_own_subcommand(self) -> None:

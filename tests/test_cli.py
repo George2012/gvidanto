@@ -721,9 +721,11 @@ class RunCommandTest(unittest.TestCase):
 
     def test_a_model_is_recorded_as_limited_unavailable_or_paid_and_the_answer_goes_on(self) -> None:
         first = self.start("--session", "session-one")
-        records = first["action"]["inputs"]["limit_args"]
-        # The command the guide printed, as the Manager runs it.
-        on_opus = self.call(*records["fable"]["limit"][:1], "--session", "session-one", *records["fable"]["limit"][1:-1])
+        printed = first["action"]["inputs"]["model_report_args"]["limit"]
+        # The command the guide printed: from another session it is refused, from the Manager's it is taken.
+        self.refused("LEASE_HELD", *printed[:1], "--session", "session-two", *printed[1:-1])
+        self.assertEqual(self.stored()["recovery"]["skipped"], {})
+        on_opus = self.call(*printed[:1], "--session", "session-one", *printed[1:-1])
         self.assertEqual((on_opus["action"]["action"], on_opus["action"]["inputs"]["model"]), ("SURVEY", "opus"))
         on_sonnet = self.call("limit", "--session", "session-one", "--model", "opus", "--reason", "unavailable")
         self.assertEqual(on_sonnet["action"]["inputs"]["model"], "sonnet")
@@ -895,7 +897,7 @@ class RunCommandTest(unittest.TestCase):
                      "uninstall-fallback", "report", "hook"):
             self.assertIn(name, text)
         self.assertEqual(sorted(cli._COMMANDS), sorted(
-            ["acceptance", "actions", "answer", "archive", "config", "continue", "demo", "doctor", "hook", "limit", "observe", "order",
+            ["acceptance", "actions", "answer", "archive", "config", "continue", "demo", "doctor", "hook", "limit", "model-report", "observe", "order",
              "package", "pause", "report", "resume", "start", "status", "step", "submit", "version",
              "install-fallback", "uninstall-fallback"]
         ))

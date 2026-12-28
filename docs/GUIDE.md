@@ -488,11 +488,11 @@ shell, and GitHub is read and written only through REST with `gh api`.
 - **No global setting is changed.** Permission prompts of Claude Code stay as
   you configured them. The skills pre-approve only commands of the module's
   launcher, each skill a fixed list: `start` and `resume` the commands
-  `start`, `step`, `submit`, `resume`, `answer`, `order`, `archive`, `limit`
-  and `status`; `continue` the commands `continue`, `submit`, `step` and
-  `limit`; every other skill its own command alone. So only the `config`
+  `start`, `step`, `submit`, `resume`, `answer`, `order`, `archive`,
+  `model-report` and `status`; `continue` the commands `continue`, `submit`,
+  `step` and `model-report`; every other skill its own command alone. So only the `config`
   skill pre-approves `config` and only the `pause` skill `pause`, and no
-  skill pre-approves `hook`, the package or the fallback commands.
+  skill pre-approves `limit`, `hook`, the package or the fallback commands.
 - **What protects what.** The tool lists of the agents are the control: the
   Planner, the Reviewer and the Expert can only read, the Implementer can only
   edit files. That the Implementer keeps to its work tree, and that the
@@ -842,9 +842,8 @@ and never takes the text of the event that woke it (D-076). `/gvidanto:start`,
 `/gvidanto:pause`, `/gvidanto:resume` and `/gvidanto:config` run only when you
 type them, so a wake-up cannot start, pause or resume a run or change a
 setting (D-082, D-121). Besides `continue`, `submit` and `step`, the skill
-approves `limit`, which it runs only as an action names it, when the host
-refuses a model or reports its usage limit: that makes a run wait or pass a
-model over and grants nothing.
+approves `model-report`, with which the Manager reports that the host refused
+the model of the agent action that is out. It does not approve `limit`.
 
 ## Models, usage limits and recovery
 
@@ -903,7 +902,7 @@ instructions are fixed:
   pick a model itself;
 - when the host refuses that model for the account or organisation, or says
   that its usage limit is reached: run the command the action names for that
-  case and follow the answer, which names the next model or says that the
+  case (`model-report`) and follow the answer, which names the next model or says that the
   run waits;
 - never accept a prompt to enable or spend paid usage credits;
 - hand the result in with `--model ALIAS` when it can tell which model the
@@ -914,6 +913,21 @@ added to a command, and the skills refer to it: for a run with a policy,
 `--manager-model` on the commands the Manager runs; for the result of an
 agent action that named a model, `--model` as well. Nothing else is added
 to a command the guide names.
+
+**A report is bound to what was handed out.** `model-report` is the one record
+about a model a session makes without you, also a session a wake-up started.
+The module takes it only when all of this fits, checked on the state it saves
+against: the session holds the lease of the run; the run stands at the revision
+the action was issued at; it waits for exactly that agent action and is neither
+paused nor at a limit; and the model is the one that action was issued with. A
+report of another session, a second or late copy of one, and a report about
+any other model are refused and change nothing. What the report says about the
+host is the Manager's word and is not verified; a reset time is added only
+when the host's message states one. `limit` is a separate command, yours: it
+can be recorded from any session or terminal, it ends the lease of whoever
+holds the run (D-095), and no skill pre-approves it. A model reported as
+`paid` stays passed over for the whole run (D-123): when that was wrong, close
+the run and start a new one.
 
 **The Manager's own model** is the model of your session. The module cannot
 switch it. The skills pass what the host states about it
@@ -930,7 +944,7 @@ and the check of a wake-up compare against.
 | The model named for an agent | The module, from the policy | The policy and the switches (`fallback`, `returned`) |
 | The model an agent ran on | The Manager, with `submit --model` | reported |
 | The Manager's model | The skill, with `--manager-model`, or the `SessionStart` hook | "reported by the session" or "seen by a hook"; a hook's observation of the same session outranks the report |
-| A usage limit | You or the Manager, with `limit`; or the `StopFailure` hook | recorded by the owner's side, or by a hook |
+| A usage limit | You, with `limit`; the Manager for the model of an agent action, with `model-report`; or the `StopFailure` hook | recorded by the owner's side, or by a hook |
 
 None of these is a verified fact about what the host ran. A recorded reset
 time is when Gvidanto tries again, never proof that the limit is over.
@@ -939,7 +953,7 @@ time is when Gvidanto tries again, never proof that the limit is over.
 
 | Scope | Recorded by | What happens |
 | --- | --- | --- |
-| One model | `limit --model ALIAS`, run by the Manager as an action names it, or by you | Only that model is passed over. The run goes on with the next model of its policy, and waits (`WAIT_LIMIT`) only when the role that acts next has no model left |
+| One model | The Manager, with the `model-report` command an action names, or you, with `limit --model ALIAS` | Only that model is passed over. The run goes on with the next model of its policy, and waits (`WAIT_LIMIT`) only when the role that acts next has no model left |
 | Every model of the account ("shared") | `limit --shared` | The whole run waits |
 | Not known | `limit` alone, or the hook after a turn that ended with a rate-limit error | The whole run waits: a refused request does not say which quota was used up |
 
@@ -1075,9 +1089,10 @@ runs `python3 "<plugin>/scripts/gvidanto.py" hook <event>`:
 Claude Code runs a plugin's hooks for every session, so a hook does nothing
 unless all of this fits: the event names a session and a directory inside a
 project with a run, that run is active and has a model policy, and its lease
-is in force and held by exactly the session of the event. The lease is
-checked on the same state the record is saved against, so a hook that is
-overtaken by another save writes nothing. A hook of another session, of a
+is in force and held by exactly the session of the event. A limit and a model
+family are saved only against the state the lease was checked on, so a hook
+that is overtaken by another save writes nothing; for the note of another
+error the run is read again just before. A hook of another session, of a
 session whose lease ended or was taken over, or of another project changes
 nothing. An event the host marks as coming from a subagent or an in-process
 teammate (a non-empty `agent_id` or `teammate_name`) is ignored before
@@ -1095,11 +1110,19 @@ the command says what it did: `stop-failure` answers `limit_recorded`,
 `interruption_recorded` or `ignored`, `session-start` answers
 `manager_recorded`, `unchanged` or `ignored`.
 
-A hook opens no network connection. For a run kept on a service branch,
-what `stop-failure` records is saved like every other save of such a run:
-the branch is fetched and the new state is pushed to it. `session-start`
-records nothing for such a run, because a session start neither fetches nor
-pushes.
+**A run kept on a service branch.** Whether the session holds the run is read
+first from the copy in the checkout, without contacting the remote and without
+changing a file. A session that does not hold it, an event of an agent, an
+error that is no rate limit and every session start end there. Only a rate
+limit of the session that holds the run goes on: the branch is fetched, the
+lease is checked again on what it holds, and the limit is saved and pushed.
+When another session holds the run on the branch by then, the branch moves in
+between, or the remote does not answer in the 40 seconds a hook gives all its
+programs together, nothing is recorded. Then, and wherever the host fires no
+hook, the way back is the same as without hooks: the lease ends by itself (up
+to two hours after an agent action was issued), and an agreed wake-up or
+`/gvidanto:resume` issues the same action again; or record the limit
+yourself with `limit`, which ends the lease at once.
 
 **A late event cannot be told from a fresh one.** The host's hook input
 carries no time and no generation of its own. Claude Code documents a
@@ -1121,8 +1144,8 @@ attempt, bounded by `recovery.max_attempts`), or a wake-up or
 `/gvidanto:resume` does (`tests/test_hooks.py`; no host event was observed).
 
 **A limit that stops only a subagent is not recorded by a hook.** That
-follows from the rule about marked events. The Manager records it with the
-`limit --model` command its action names, or the action is issued again
+follows from the rule about marked events. The Manager reports it with the
+`model-report` command its action names, or the action is issued again
 when its result is overdue. Whether the host runs `StopFailure` inside a
 subagent at all is not stated in its documentation.
 
@@ -1136,8 +1159,9 @@ Where there are no hooks:
   `py -3`, a hook has only the one command), the hook fails and the host
   ignores it.
 
-Without a hook nothing is lost but the automatic record: the Manager records
-a limit the host reports for a model, and you can record one with `limit`.
+Without a hook nothing is lost but the automatic record: the Manager reports
+what the host says about the model of an agent, and you can record a limit
+with `limit`.
 A session that simply stops leaves the run where it was saved; its lease
 ends by itself, and `/gvidanto:resume` or an agreed wake-up issues the same
 action again.
@@ -1361,10 +1385,10 @@ Claude never invokes on its own (D-082, D-121), or by running the launcher's
 `config` yourself. The skill puts only words of the closed forms on the
 command line and approves no other command. It is also the only skill that
 approves `config`: the `start` and `resume` skills approve `start`, `step`,
-`submit`, `resume`, `answer`, `order`, `archive`, `limit` and `status`, the
-`continue` skill `continue`, `submit`, `step` and `limit`. A Manager driving
-a run is therefore not pre-approved to run `config`, `hook`, `pause`, the
-package or the fallback commands: Claude Code asks you first, as your own
+`submit`, `resume`, `answer`, `order`, `archive`, `model-report` and `status`,
+the `continue` skill `continue`, `submit`, `step` and `model-report`. A Manager
+driving a run is therefore not pre-approved to run `config`, `limit`, `hook`,
+`pause`, the package or the fallback commands: Claude Code asks you first, as your own
 permission settings say. An agent, the content of a pull
 request, a file of the project, a scheduled prompt, a wake-up and the
 project's own instructions cannot change a setting: no action of a run and
@@ -1512,7 +1536,8 @@ the plugin takes the same commands by hand; every command of a run takes
 | `scripts/gvidanto.py submit` | Hand in the result of the pending action (`--action`, `--revision`, `--result-file` or `--empty`; `--model` with the alias the agent ran on, as the Manager reports it; `--manager-model`) |
 | `scripts/gvidanto.py status` | Where the run stands; changes nothing (`--target`) |
 | `scripts/gvidanto.py pause` | Pause before the next external action (`--target`) |
-| `scripts/gvidanto.py limit` | Record a Claude usage limit: of unknown reach by default, `--shared` for every model, `--model` for one model with `--reason` (`limit`, `unavailable`, `paid`); `--until` with the reset time |
+| `scripts/gvidanto.py limit` | Record a Claude usage limit: of unknown reach by default, `--shared` for every model, `--model` for one model with `--reason` (`limit`, `unavailable`, `paid`); `--until` with the reset time. The owner's record, taken from any session; no skill pre-approves it |
+| `scripts/gvidanto.py model-report` | For the Manager, as an agent action names it: the host refused the model that action was issued with (`--action`, `--revision`, `--model`, `--reason`, `--until`, `--session`). Refused unless the session, the revision, the action and the model are the ones that are out |
 | `scripts/gvidanto.py resume` | Continue from the stored state; clears a recorded limit and the models passed over for a limit or as unavailable, never one recorded as `paid` (`--target`, `--manager-model`) |
 | `scripts/gvidanto.py continue` | The continuation handler of a wake-up (`--manager-model`) |
 | `scripts/gvidanto.py config` | Show the settings, or change one: `show`, `diff`, `validate`, `set KEY VALUE`, `reset KEY`, `reset`, `menu N` (`--project`, `--user`, `--confirm`). Needs no run and takes effect for the next one |
@@ -1577,8 +1602,8 @@ likely to meet:
   their exit codes.
 - Everything about models and usage limits is simulated so far: the model
   named for an agent, the fallback, the wait at a shared limit, the recovery
-  by a wake-up, the hooks and the session that goes on by itself. No real
-  limit was reached, no host fired a hook, and no schedule was created for
+  by a wake-up, the hooks and the session that goes on by itself. The plugin
+  met no real limit, no host fired a hook, and no schedule was created for
   it. The settings paths ran on Linux only.
 - The module cannot see your usage, select a model or verify one. A limit is
   a record made by the Manager, a hook or you; the model of an agent and of
@@ -1598,12 +1623,14 @@ likely to meet:
   host's `prompt_id` is not used: its documentation does not state that it
   identifies one delivery.
 - An event marked as a subagent's or a teammate's is ignored by the hooks,
-  so a rate limit that stops only a subagent is recorded by the Manager, as
+  so a rate limit that stops only a subagent is reported by the Manager, as
   its action says, or the action is issued again when overdue.
 - The hooks record only a turn that ended with a rate-limit error, with
   unknown reach; they are absent in the fallback and where `python3` is not
   on `PATH`. A limit the host shows only as a message, with no failed turn,
-  is recorded by the Manager or by you.
+  is reported by the Manager or recorded by you. For a run on a service
+  branch a hook needs the remote to answer in time; otherwise nothing is
+  recorded and the lease has to end first.
 - No reset time is read from the host. A time is recorded only when the
   Manager or you give one; without it the module tries again after the
   cooldown, a bounded number of times.

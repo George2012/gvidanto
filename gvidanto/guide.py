@@ -75,6 +75,11 @@ _RUN_WITH_MODEL_OR_MANAGER = (
 )
 
 #: What the Manager never does about paid usage, whatever a prompt of the host offers.
+REPORT_UNTIL = (
+    "To that command, and only to that one, you may add `--until <time>` before `--json` when the message of the host "
+    "states when the limit of this model resets, with its time zone: the time in UTC, such as 2030-01-31T18:00:00Z. "
+    "Leave it out otherwise; never guess a time."
+)
 NO_PAID_USAGE = (
     "Never accept a prompt to enable or to spend paid usage credits (extra usage), and never switch them on: "
     "Gvidanto does not continue on paid usage. Record the model with the reason paid instead."
@@ -95,8 +100,7 @@ def _run(args: Any, launcher_hint: str, session: str | None = None, lead: str = 
 def _model(inputs: Mapping[str, Any], launcher_hint: str, session: str | None) -> list[str]:
     """What the Manager does about the model of the subagent; nothing for an action that names none."""
     model = inputs.get("model")
-    records = inputs.get("limit_args")
-    own = records.get(model) if isinstance(records, dict) and isinstance(model, str) else None
+    own = inputs.get("model_report_args")
     if not isinstance(model, str) or not isinstance(own, dict):
         return []
     lines = [
@@ -116,6 +120,8 @@ def _model(inputs: Mapping[str, Any], launcher_hint: str, session: str | None) -
         line = command(own.get(reason), launcher_hint=launcher_hint, session=session)
         if line is not None:
             lines.append(f"{text}, run exactly this command: {line}")
+            if reason == "limit":
+                lines.append(REPORT_UNTIL)
     lines.append(NO_PAID_USAGE)
     fallbacks = inputs.get("model_fallbacks")
     if inputs.get("model_policy") == "strict":
@@ -126,7 +132,7 @@ def _model(inputs: Mapping[str, Any], launcher_hint: str, session: str | None) -
     elif isinstance(fallbacks, list) and fallbacks:
         lines.append(
             "The module falls back in this order when a model is recorded: " + ", ".join(str(item) for item in fallbacks)
-            + ". The commands for those models are in `inputs.limit_args`; use them the same way."
+            + ". The answer names the model to use next and the commands that belong to it."
         )
     else:
         lines.append(f"No other model of the policy can be used now: when {model} cannot be used, the run waits.")
@@ -316,5 +322,5 @@ def for_existing_run() -> list[str]:
     ]
 
 
-__all__ = ["DEFAULT_LAUNCHER", "FALLBACK_LAUNCHER", "MANAGER_OPTION", "NO_PAID_USAGE", "REPO_ARGUMENT", "command",
-           "for_action", "for_existing_run", "for_status", "launcher_for"]
+__all__ = ["DEFAULT_LAUNCHER", "FALLBACK_LAUNCHER", "MANAGER_OPTION", "NO_PAID_USAGE", "REPORT_UNTIL", "REPO_ARGUMENT",
+           "command", "for_action", "for_existing_run", "for_status", "launcher_for"]

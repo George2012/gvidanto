@@ -524,7 +524,7 @@ class Doctor:
             "models.access", "models", "Models this account can use", NOT_RUN,
             "not read: whether the account or its organisation offers each model, and how much of a usage limit "
             "is left, shows only when a request is sent, and diagnostics send none. A model the host refuses is "
-            "passed over when the Manager records it (`limit --model`). " + MODEL_SENTENCE + ".",
+            "passed over when the Manager reports it for the action that is out (`model-report`). " + MODEL_SENTENCE + ".",
             unverified=True,
         ))
 

@@ -3,7 +3,7 @@
 :class:`Recovery` is mixed into :class:`gvidanto.engine.Engine`. It holds
 what the engine does about the model policy of a run (which model an agent
 action names, which model the Manager's session reported), about a recorded
-usage limit (``limit``, the hooks of the host) and about leaving one again
+usage limit (``limit``, ``model-report``, the hooks of the host) and about leaving one again
 (a wake-up within the owner's agreement, the session that goes on by itself).
 The rules themselves are pure and live in :mod:`gvidanto.models`.
 
@@ -23,8 +23,18 @@ from gvidanto import actions, models, render
 from gvidanto import lease as leases
 from gvidanto.branchstore import BranchStore
 from gvidanto.clock import is_time, seconds_between, shifted
+from gvidanto.errors import (
+    ActionMismatch,
+    LeaseHeld,
+    NotContinued,
+    StaleRevision,
+    StateError,
+    StoreConflict,
+    UsageError,
+    ValidationError,
+)
 from gvidanto.state import grant_for
-from gvidanto.errors import NotContinued, StateError, StoreConflict, ValidationError
+from gvidanto.store import LocalStore
 
 #: What the Manager may pass as the model of its session: an identifier of the host, never free text.
 MODEL_TEXT = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/\[\]-]{0,79}\Z")
@@ -275,18 +285,17 @@ class Recovery:
         self.store.save(new, expected_revision=state["revision"], events=events)
         return True
 
-    def _model_inputs(self, choice: dict[str, Any], mode: str) -> dict[str, Any]:
-        """What an agent action says about its model: the one to pass, the fallbacks, and how to record a refusal."""
-        names = [choice["model"], *choice["fallbacks"]]
+    def _model_inputs(self, choice: dict[str, Any], mode: str, action: str, revision: int) -> dict[str, Any]:
+        """What an agent action says about its model: the one to pass, the fallbacks, and how to report a refusal."""
         return {
             "model": choice["model"],
             "model_fallbacks": list(choice["fallbacks"]),
             "model_policy": mode,
             "model_preferred": choice["preferred"],
-            "limit_args": {
-                name: {reason: self._safe(["limit", "--model", name, "--reason", reason, "--json"])
-                       for reason in models.SKIP_REASONS}
-                for name in names
+            "model_report_args": {
+                reason: self._safe(["model-report", "--action", action, "--revision", str(revision),
+                                    "--model", choice["model"], "--reason", reason, "--json"])
+                for reason in models.SKIP_REASONS
             },
         }
 
@@ -432,8 +441,67 @@ class Recovery:
         self.store.save(new, expected_revision=state["revision"], events=events)
         return True
 
-    def _limit_model(self, model: Any, reason: Any, until: Any) -> Any:
-        """Pass one model over (``limit --model``); the run waits only when its policy has no other one."""
+    def model_report(self, action_name: Any, expected_revision: Any, model: Any, reason: Any, until: Any = None) -> Any:
+        """The Manager reports that the host refused the model an agent action was issued with (``model-report``).
+
+        This is the one record about a model that a session makes without
+        the owner, also a session a wake-up started, so it is bound to what
+        the module handed out: the session must hold the lease of the run,
+        the run must stand at the revision the action was issued at and wait
+        for exactly that agent action, neither paused nor at a limit, and the
+        model must be the one the action was issued with. Everything is
+        checked on the state the record is saved against. Anything else is
+        refused and nothing changes. ``limit`` stays the owner's own record.
+        """
+        if not isinstance(action_name, str):
+            raise ValidationError("the action name is not a text")
+        spec = actions.spec_for(action_name)
+        if isinstance(expected_revision, bool) or not isinstance(expected_revision, int) or expected_revision < 0:
+            raise ValidationError("the revision is a whole number from 0")
+        if self._session is None:
+            raise UsageError("model-report needs --session: only the session that manages the run reports a model")
+        state = self.store.load(self._active())
+        now = self.clock()
+        if state["policy"] is None:
+            raise StateError("this run was started before model policies existed; nothing was recorded")
+        if leases.status(state, self._session, now) != leases.MINE:
+            raise LeaseHeld(
+                "this session does not hold the run, so it reports nothing about its models; nothing was recorded"
+            )
+        self._refuse_strict(state)
+        if state["pause_requested"] or state["limit"] is not None:
+            raise ActionMismatch(
+                "the run is paused or waits at a usage limit: no action is out, so no model of one is reported; "
+                "nothing was recorded"
+            )
+        if expected_revision != state["revision"]:
+            raise StaleRevision(
+                f"the report was made for revision {expected_revision}, but the run is at revision "
+                f"{state['revision']}; ask for the next step and follow that one",
+                detail={"expected": expected_revision, "stored": state["revision"]},
+            )
+        pending = self.next_action(state)
+        if pending.name != action_name or spec.actor != actions.ACTOR_AGENT or spec.role is None:
+            raise ActionMismatch(
+                f"the run waits for {pending.name}, not for an agent on {action_name}; nothing was recorded",
+                detail={"pending": pending.name, "reported": action_name},
+            )
+        issued = state["recovery"]["last_models"].get(spec.role)
+        if issued is None or model != issued:
+            raise ValidationError(
+                f"the {spec.role} was not issued with that model; nothing was recorded",
+                problems=[f"model: expected {issued}" if issued is not None else "model: none was issued"],
+            )
+        return self._limit_model(model, reason, until, state=state)
+
+    def _limit_model(self, model: Any, reason: Any, until: Any, *, state: dict[str, Any] | None = None) -> Any:
+        """Pass one model over; the run waits only when its policy has no other one.
+
+        ``limit --model`` of the owner reads the run here. A report of the
+        Manager hands in the ``state`` it was checked on; the save is refused
+        when the stored run has moved since.
+        """
+        by = "owner" if state is None else "manager"
         alias = model.strip().lower() if isinstance(model, str) else None
         if alias not in models.ALIASES:
             raise ValidationError(
@@ -452,7 +520,8 @@ class Recovery:
                 problems=["until: give it with --reason limit, or leave it out"],
             )
         self._check_until(until)
-        state = self.store.load(self._active())
+        if state is None:
+            state = self.store.load(self._active())
         now = self.clock()
         self._check_until(until, now)
         policy = state["policy"]
@@ -485,7 +554,8 @@ class Recovery:
             entry = {"reason": reason, "at": known["at"], "until": until, "tries": known["tries"]}
         skipped[alias] = entry
         events: list[dict[str, Any]] = [
-            {"event": "model_skipped", "model": alias, "reason": reason, "until": until, "tries": entry["tries"]}
+            {"event": "model_skipped", "model": alias, "reason": reason, "until": until, "tries": entry["tries"],
+             "by": by}
         ]
         record_hold(new, state)
         ready, again = self._models_ready(new, now)
@@ -503,7 +573,9 @@ class Recovery:
                 "at": now, "until": again, "revision": issued if isinstance(issued, int) else state["revision"],
                 "scope": "model", "source": "owner", "session": None,
             }
-            events.append({"event": "limit_recorded", "until": again, "scope": "model", "source": "owner"})
+            waits = {"event": "limit_recorded", "until": again, "scope": "model", "source": "owner"}
+            # The wait that follows from a report of the Manager is no record the owner made.
+            events.append(waits if by == "owner" else {**waits, "derived": True})
             events += self._give_back(new, now, "limit")
         self._settle(new, now)
         self.store.save(new, expected_revision=state["revision"], events=events)
@@ -629,10 +701,14 @@ class Recovery:
         """
         if self._session is None or self._refused():
             return None
-        active = self.store.active_project()
+        # The files of this checkout as they lie there. For a run on a service branch that is the copy: a
+        # read through its own store would fetch, rewrite the copy and take the claim on it, for a session
+        # that may have nothing to do with the run. Reading creates and changes nothing.
+        local = LocalStore(self.root, self.clock)
+        active = local.active_project()
         if active is None:
             return None
-        state = self.store.load(active)
+        state = local.load(active)
         if state["policy"] is None or leases.status(state, self._session, self.clock()) != leases.MINE:
             return None
         return active, state
@@ -651,8 +727,16 @@ class Recovery:
         active, _ = found
         kind = error if isinstance(error, str) and error in INTERRUPTION_KINDS else "unknown"
         if kind != "rate_limit":
+            if isinstance(self.store, BranchStore):
+                return "ignored"  # a note is not worth a fetch and a push
+            # Read again just before the note: a session that lost the run meanwhile notes nothing.
+            state = self.store.load(active)
+            if state["policy"] is None or leases.status(state, self._session, self.clock()) != leases.MINE:
+                return "ignored"
             self.store.append_event(active, {"event": "interruption_recorded", "kind": kind, "source": "hook"})
             return "interruption_recorded"
+        # On a service branch the copy only said that this session may hold the run. The record reads the
+        # branch itself, checks the lease there, and is saved only while the branch stands where it was read.
         try:
             recorded = self._record_limit(None, scope="unknown", source="hook", session=self._session)
         except StoreConflict:
@@ -663,8 +747,7 @@ class Recovery:
         """A session started or resumed (``SessionStart``): keep the family of its model; what was done."""
         family = models.family_of(model) if isinstance(model, str) and MODEL_TEXT.match(model) else None
         if family is None or isinstance(self.store, BranchStore):
-            # A run on a service branch is read with a fetch and saved with a push: a session start does neither.
-            return "ignored"
+            return "ignored"  # a session start neither fetches nor pushes
         found = self._hook_state()
         if found is None:
             return "ignored"

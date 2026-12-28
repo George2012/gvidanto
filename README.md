@@ -35,7 +35,7 @@ inside the agreement you gave and where the host offers one. The optional
 > [docs/STATUS.md](https://github.com/George2012/gvidanto/blob/main/docs/STATUS.md).
 > New in 0.3.0: a default model order with fallback, bounded recovery after
 > a usage limit, two hooks that record, and optional settings. All of it was
-> checked against simulations only: no real usage limit was reached and no
+> checked against simulations only: the plugin met no real usage limit and no
 > host fired a hook (verification report, section 12). A run saved by 0.3.0
 > is not read by 0.2.0 and earlier ("Update, roll back, remove").
 
@@ -874,8 +874,8 @@ of a public repository.
 - Everything about models and usage limits in 0.3.0 ran against simulations
   only: the model named for an agent, the fallback to the next model, the
   wait at a shared limit, the recovery by a wake-up, the hooks and the
-  session that goes on by itself. No hook was fired by a host, no scheduled
-  task was created for it, and the settings paths ran on Linux only.
+  session that goes on by itself. The plugin met no real limit, no hook was fired by a host,
+  no scheduled task was created for it, and the settings paths ran on Linux only.
 - The module cannot see your usage or select a model. A limit is recorded
   by the Manager when the host reports one for a model, by the plugin's hook
   when a turn ends with a rate-limit error, or by you with `limit`. The

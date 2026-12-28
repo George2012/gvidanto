@@ -404,13 +404,13 @@ class ModelDirectiveTest(unittest.TestCase):
     ]
 
     @staticmethod
-    def records(*names: str) -> dict[str, Any]:
-        return {name: {reason: ["limit", "--model", name, "--reason", reason, "--json"]
-                       for reason in ("limit", "unavailable", "paid")} for name in names}
+    def records(name: str) -> dict[str, Any]:
+        return {reason: ["model-report", "--action", "SURVEY", "--revision", "3", "--model", name, "--reason", reason,
+                         "--json"] for reason in ("limit", "unavailable", "paid")}
 
     def directed(self, **changes: Any) -> dict[str, Any]:
         values = {"model": "fable", "model_fallbacks": ["opus", "sonnet"], "model_policy": "auto",
-                  "model_preferred": "fable", "limit_args": self.records("fable", "opus", "sonnet")}
+                  "model_preferred": "fable", "model_report_args": self.records("fable")}
         values.update(changes)
         return agent(**values)
 
@@ -418,8 +418,8 @@ class ModelDirectiveTest(unittest.TestCase):
         self.assertEqual(guide.for_action(agent()), self.BEFORE)
         # A model without the commands to record a refusal, or the other way round, names nothing either.
         self.assertEqual(guide.for_action(agent(model="opus")), self.BEFORE)
-        self.assertEqual(guide.for_action(agent(limit_args=self.records("opus"))), self.BEFORE)
-        self.assertEqual(guide.for_action(agent(model="opus", limit_args={"fable": {}})), self.BEFORE)
+        self.assertEqual(guide.for_action(agent(model_report_args=self.records("opus"))), self.BEFORE)
+        self.assertEqual(guide.for_action(agent(model="opus", model_report_args=["limit"])), self.BEFORE)
 
     def test_the_model_is_passed_and_a_refusal_is_recorded_not_worked_around(self) -> None:
         lines = guide.for_action(self.directed(), session="session-one")
@@ -429,15 +429,19 @@ class ModelDirectiveTest(unittest.TestCase):
                       lines[1])
         self.assertIn("do not pick a model yourself", lines[1])
         self.assertIn("do not try it again and do not choose another model yourself", lines[2])
-        launcher = 'python3 "${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py" limit --repo "${CLAUDE_PROJECT_DIR}" '
+        launcher = 'python3 "${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py" model-report --repo "${CLAUDE_PROJECT_DIR}" '
         for reason, said in (("limit", "When the usage limit of fable is reached"),
                              ("unavailable", "When fable is not offered to this account, organisation or host"),
                              ("paid", "When fable could only be used on paid usage credits")):
-            self.assertIn(f"{said}, run exactly this command: {launcher}--session session-one --model fable "
-                          f"--reason {reason} --json", lines)
+            self.assertIn(f"{said}, run exactly this command: {launcher}--session session-one --action SURVEY "
+                          f"--revision 3 --model fable --reason {reason} --json", lines)
+        # A reset time belongs to a usage limit alone, only as the host stated it.
+        self.assertEqual(lines.count(guide.REPORT_UNTIL), 1)
+        self.assertIn("--reason limit", lines[lines.index(guide.REPORT_UNTIL) - 1])
+        self.assertIn("never guess a time", guide.REPORT_UNTIL)
         self.assertIn(guide.NO_PAID_USAGE, lines)
-        self.assertIn("The module falls back in this order when a model is recorded: opus, sonnet. The commands for "
-                      "those models are in `inputs.limit_args`; use them the same way.", lines)
+        self.assertIn("The module falls back in this order when a model is recorded: opus, sonnet. The answer "
+                      "names the model to use next and the commands that belong to it.", lines)
         # The result is handed in with the command of every action, and one option may be added to it.
         (submit,) = [line for line in lines if " submit " in line]
         self.assertTrue(submit.startswith("Run exactly this command. You may add one thing at its end and nothing "
@@ -450,18 +454,18 @@ class ModelDirectiveTest(unittest.TestCase):
 
     def test_a_strict_policy_and_a_last_model_have_no_fallback(self) -> None:
         strict = guide.for_action(self.directed(model="opus", model_fallbacks=[], model_policy="strict",
-                                                model_preferred="opus", limit_args=self.records("opus")))
+                                                model_preferred="opus", model_report_args=self.records("opus")))
         self.assertIn("The policy of this run is strict: only opus is used and there is no fallback. When it cannot "
                       "be used, the run waits; never launch the subagent on another model.", strict)
         self.assertNotIn("falls back", "\n".join(strict))
-        last = guide.for_action(self.directed(model="sonnet", model_fallbacks=[], limit_args=self.records("sonnet")))
+        last = guide.for_action(self.directed(model="sonnet", model_fallbacks=[], model_report_args=self.records("sonnet")))
         self.assertIn("No other model of the policy can be used now: when sonnet cannot be used, the run waits.", last)
 
     def test_a_command_that_cannot_be_trusted_is_not_printed(self) -> None:
         records = self.records("fable")
-        records["fable"]["paid"] = ["limit", "--model", "fable; rm -rf /", "--json"]
-        lines = guide.for_action(self.directed(model_fallbacks=[], limit_args=records))
-        self.assertEqual(len([line for line in lines if " limit " in line and "exactly this command" in line]), 2)
+        records["paid"] = ["model-report", "--model", "fable; rm -rf /", "--json"]
+        lines = guide.for_action(self.directed(model_fallbacks=[], model_report_args=records))
+        self.assertEqual(len([line for line in lines if " model-report " in line and "exactly this command" in line]), 2)
         self.assertNotIn("rm -rf", "\n".join(lines))
 
     def test_a_run_with_a_policy_is_told_where_the_manager_s_model_may_be_added(self) -> None:

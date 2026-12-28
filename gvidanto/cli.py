@@ -245,6 +245,24 @@ def build_parser() -> argparse.ArgumentParser:
     )
     cmd = _run_parser(
         commands,
+        "model-report",
+        "report that the host refused the model of the agent action that is out",
+        "For the Manager, as the guide of an agent action names it; the owner records a limit with limit. It is "
+        "taken only from the session that holds the run, for the agent action and revision that are out and the "
+        "model that action was issued with. Only that model is passed over; the run goes on with the next model "
+        "of its policy, or waits when none is left.",
+    )
+    cmd.add_argument("--action", metavar="NAME", required=True, help="the agent action that is out")
+    cmd.add_argument("--revision", metavar="N", required=True, type=_revision, help="the revision of that action")
+    cmd.add_argument("--model", metavar="ALIAS", required=True, choices=_ALIASES,
+                     help="the model the action was issued with")
+    cmd.add_argument("--reason", required=True, choices=_SKIP_REASONS,
+                     help="limit (its usage limit), unavailable (not offered to this account or host) or paid "
+                     "(usable only on paid usage credits, which Gvidanto never spends)")
+    cmd.add_argument("--until", metavar="TIME",
+                     help="with limit: when the host says it resets, as a UTC time such as 2030-01-31T18:00:00Z")
+    cmd = _run_parser(
+        commands,
         "resume",
         "continue the run from its stored state",
         "Continuing is not an answer: open questions are shown again, and no right is granted.",
@@ -609,6 +627,10 @@ def _run_limit(args: argparse.Namespace, project: Path) -> Any:
     return _engine(project, args).limit(args.until, shared=args.shared, model=args.model, reason=args.reason)
 
 
+def _run_model_report(args: argparse.Namespace, project: Path) -> Any:
+    return _engine(project, args).model_report(args.action, args.revision, args.model, args.reason, args.until)
+
+
 def _run_resume(args: argparse.Namespace, project: Path) -> Any:
     payload = _read_input(project, args.result_file, "language file") if args.result_file else None
     return _engine(project, args).resume(payload, args.target)
@@ -817,6 +839,7 @@ _COMMANDS: dict[str, Callable[[argparse.Namespace], int]] = {
     "status": _cmd_run(_run_status),
     "pause": _cmd_run(_run_pause),
     "limit": _cmd_run(_run_limit),
+    "model-report": _cmd_run(_run_model_report),
     "resume": _cmd_run(_run_resume),
     "continue": _cmd_run(_run_continue),
     "answer": _cmd_run(_run_answer),

@@ -492,8 +492,9 @@ class HooksAndSettingsDisclosureTest(unittest.TestCase):
     def test_the_skills_approve_what_the_privacy_page_lists(self) -> None:
         """The page names the commands start and resume approve; the frontmatter is the fact."""
         flat = " ".join(text_of("docs/PRIVACY.md").split())
-        for name, absent in (("start", ("config", "hook", "pause")), ("resume", ("config", "hook", "pause")),
-                             ("continue", ("config", "hook", "resume", "start"))):
+        for name, absent in (("start", ("config", "hook", "limit", "pause")),
+                             ("resume", ("config", "hook", "limit", "pause")),
+                             ("continue", ("config", "hook", "limit", "resume", "start"))):
             front = text_of(f"skills/{name}/SKILL.md").split("---")[1]
             approved = sorted(set(re_commands(front)))
             for command in approved:
@@ -512,8 +513,8 @@ class HooksAndSettingsDisclosureTest(unittest.TestCase):
         self.assertEqual(plugin["description"], entry["description"])
         text = plugin["description"]
         self.assertIn("Autonomous multi-agent development manager", text)  # the positioning of D-111 stays
-        self.assertIn("another model at a usage limit", text)
-        self.assertIn("scheduled recovery where the host allows it", text)
+        # Both are qualified: neither is promised where the host does not offer it.
+        self.assertIn("Supports model fallback and scheduled recovery where the host allows it.", text)
         for promise in ("guarantee", "unlimited", "always", "unattended"):
             self.assertNotIn(promise, text.lower())
         self.assertIn("/gvidanto:config", text_of("README.md").split("## ")[0])

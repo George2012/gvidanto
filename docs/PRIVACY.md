@@ -89,11 +89,15 @@ session runs.
   ask for permission at every step, the skills pre-approve commands of the
   module's own launcher, each a fixed list: `/gvidanto:start` and
   `/gvidanto:resume` the commands `start`, `step`, `submit`, `resume`,
-  `answer`, `order`, `archive`, `limit` and `status`; `/gvidanto:continue`
-  the commands `continue`, `submit`, `step` and `limit`; every other skill
+  `answer`, `order`, `archive`, `model-report` and `status`;
+  `/gvidanto:continue` the commands `continue`, `submit`, `step` and
+  `model-report`; every other skill
   only its own command, so only `/gvidanto:config` pre-approves `config`.
-  No skill pre-approves `hook`, the package or the fallback commands, and no
-  other program is pre-approved. This limits what a skill runs without a
+  No skill pre-approves `limit`, `hook`, the package or the fallback commands,
+  and no other program is pre-approved. With `model-report` the Manager says
+  that the host refused the model of an agent; the module takes it only from
+  the session that holds the run, for the action, the revision and the model
+  it handed out. This limits what a skill runs without a
   prompt; it is not a barrier against a session you allowed to run arbitrary
   commands.
 
@@ -106,8 +110,11 @@ session and a working directory; that directory lies in a project with a
 `.gvidanto/` folder that Git does not track; the project has an active run
 with a model policy (a run started with version 0.3.0 or later); and the
 lease of that run is in force and held by exactly the session of the event.
-The lease is checked on the very state the record is saved against. In every
-other case the hook reads the event, writes nothing and ends.
+For
+a limit and a model family the lease is checked on the very state the record
+is saved against; for the note of another error the run is read again just
+before the line is added to its journal. In every other case the hook reads
+the event, writes nothing and ends.
 
 An event the host marks as coming from a subagent or an in-process teammate
 (a non-empty `agent_id` or `teammate_name`) is ignored first, before
@@ -119,8 +126,8 @@ started with `--agent`.
 
 | Hook | When the host runs it | Used from the event | What is stored |
 | --- | --- | --- | --- |
-| `StopFailure` | A turn of a session ended with an API error | The session identifier (`session_id`), the working directory (`cwd`), the kind of the error (`error`); `agent_id` and `teammate_name` as marks | For the kind `rate_limit`: a usage limit of the run with the fixed scope `unknown`, the fixed source `hook`, the time, and the session identifier, which the run already holds as the owner of its lease. For any other kind: one journal entry with the kind as a word of a fixed list (anything else becomes `unknown`), and nothing else changes |
-| `SessionStart` | A session starts or is resumed | The session identifier (`session_id`), the working directory (`cwd`), the model identifier (`model`); `agent_id` and `teammate_name` as marks | The family of the model as one word (`fable`, `opus`, `sonnet`, `haiku` or `other`), with the source `hook`, the session identifier and the time. Not for a run kept on a service branch: there this hook stores nothing |
+| `StopFailure` | A turn of a session ended with an API error | The session identifier (`session_id`), the working directory (`cwd`), the kind of the error (`error`); `agent_id` and `teammate_name` as marks | For the kind `rate_limit`: a usage limit of the run with the fixed scope `unknown`, the fixed source `hook`, the time, and the session identifier, which the run already holds as the owner of its lease. For any other kind: one journal entry with the kind as a word of a fixed list (anything else becomes `unknown`), and nothing else changes; not for a run kept on a service branch |
+| `SessionStart` | A session starts or is resumed | The session identifier (`session_id`), the working directory (`cwd`), the model identifier (`model`); `agent_id` and `teammate_name` as marks | The family of the model as one word (`fable`, `opus`, `sonnet`, `haiku` or `other`), with the source `hook`, the session identifier and the time. Not for a run kept on a service branch: there this hook stores nothing and contacts nothing |
 
 Everything else in the event is discarded and never stored: the details of
 the error (`error_details`), the last message of the assistant
@@ -134,12 +141,20 @@ code 0, start no run, give no right, end no pause and touch no other
 session's lease.
 
 Where the records go: into the state and the journal of that run, in
-`.gvidanto/` of the project. The hooks open no network connection. For a
-run kept on a service branch (`--store-branch`), a limit or an error kind
-recorded by `StopFailure` is saved like every other save of such a run: Git
-fetches the service branch and pushes the new state to it, with your
-sign-in. "Personal data in the records" says what of this then lies on the
-branch.
+`.gvidanto/` of the project. For
+a run kept there a hook makes no Git command contact a remote.
+
+A run kept on a service branch (`--store-branch`) is different in one case
+only. Whether the session holds the run is read first from the copy in the
+checkout, without contacting a remote and without changing a file. A session
+that does not hold it, an event of an agent, any error kind other than
+`rate_limit` and every `SessionStart` end there. A `rate_limit` of the session
+that holds the run goes on: Git fetches the service branch with your
+sign-in, the lease is checked again on what the branch holds, and only then
+the limit is saved and pushed, as every save of such a run. When the branch
+moved or the remote does not answer within the 40 seconds a hook gives all
+its programs together, nothing is recorded. "Personal data in the records"
+says what then lies on the branch.
 
 A limit of the host's hook input: the event carries no time and no
 generation of its own, so the module cannot tell a `StopFailure` that
@@ -156,8 +171,7 @@ that session ends the record itself at its next call of the module, counted
 as one automatic attempt, or a wake-up or `/gvidanto:resume` does.
 
 A rate limit that stops only a subagent is not recorded by a hook, by the
-rule above. The Manager records it for that model as its guide says, or the
-action of the agent is issued again when its result is overdue. Whether the
+rule above. The Manager reports it (`model-report`) as its guide says, or the action of the agent is issued again when its result is overdue. Whether the
 host runs `StopFailure` inside a subagent at all is not stated in its
 documentation.
 
@@ -169,8 +183,8 @@ limit is recorded by the Manager or by you.
 
 - The module itself sends nothing: it has no network code. That holds for
   the hooks and for the settings as well: the settings are read and written
-  as local files only, and a hook reaches the network only through the save
-  of a run kept on a service branch ("The hooks").
+  as local files only, and a hook makes Git reach the network only for a rate limit of
+  the session that holds a run kept on a service branch ("The hooks").
 - `git` reads and writes the remotes configured in your repository:
   `ls-remote`; `fetch` of the target branch, of the service branch when a
   run is kept there, and of a phase branch when a run is continued in
