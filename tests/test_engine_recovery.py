@@ -622,6 +622,53 @@ class HeldResultTest(Runs):
         self.assertEqual(waits.state["wait"], "WAIT_LIMIT")
         self.refused_wake("no reset time is known")
 
+    def test_a_limit_of_the_run_without_a_reset_time_counts_from_its_own_record(self) -> None:
+        for name, records in (("corrected", [(("2030-01-01T09:00:00Z",), {})]),
+                              ("after a wait for models", [((), {"model": m}) for m in ("fable", "opus", "sonnet")]),
+                              ("the same again", [((), {})])):
+            with self.subTest(before=name):
+                self.setUp()
+                self.to_implement()
+                for args, kwargs in records:
+                    self.limit(*args, **kwargs)
+                self.clock.advance(2 * HOUR)
+                self.limit()
+                self.refused_wake("no reset time is known")
+                self.clock.advance(HOUR + 60)
+                self.assertEqual(self.engine(session=WAKE).continue_run().action["action"], "IMPLEMENT")
+                self.assertGreaterEqual(self.names("limit_recovered")[-1]["waited_seconds"], 3 * HOUR)
+
+    def test_a_wake_up_under_a_limit_of_the_run_waits_for_the_models_as_well(self) -> None:
+        """It would end that limit only to wait for a model, use up an attempt and give up the result that is out."""
+        names = ("fable", "opus", "sonnet")
+        for name, args, reason, words in (("reset", (T5,), "limit", "as recorded"),
+                                          ("unavailable", (), "unavailable", "no time is recorded")):
+            for first in ("models", "limit"):
+                with self.subTest(models=name, first=first):
+                    self.setUp()
+                    self.settings = FakeSettings({"recovery.max_attempts": 1})
+                    out = self.to_implement()
+                    if first == "limit":
+                        self.limit()
+                    for alias in names:
+                        self.limit(*args, model=alias, reason=reason)
+                    if first == "models":
+                        self.limit()
+                    self.clock.advance(HOUR + 60)
+                    shown = self.engine().status()
+                    self.assertEqual("only /gvidanto:resume continues" in shown.text, name == "unavailable", shown.text)
+                    self.assertNotIn("minutes apart", shown.text)
+                    if name == "reset":
+                        self.assertIn("The usage limit resets: 2030-01-01 05:00 UTC (as recorded)", shown.text)
+                    self.refused_wake(words)
+                    self.assertEqual(self.recovery()["attempts"], 0)
+                    if name == "reset":
+                        self.clock.advance(5 * HOUR)
+                        self.assertEqual(self.engine(session=WAKE).continue_run().action["action"], "IMPLEMENT")
+                    else:
+                        write(Path(out.action["inputs"]["worktree"]) / "app.py", APP + BYE)
+                        self.engine().submit("IMPLEMENT", out.action["expected_revision"], json.dumps({"summary": "x"}))
+
     def test_a_native_step_into_a_wait_for_models_keeps_the_result_that_is_out(self) -> None:
         one = "session-one"
         first = self.note(self.engine(session=one).start(

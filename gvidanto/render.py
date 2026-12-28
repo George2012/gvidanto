@@ -578,17 +578,17 @@ def manual_recovery(state: dict[str, Any], now: str | None = None) -> str | None
 def _model_wait(state: dict[str, Any]) -> tuple[str | None, str | None]:
     """What ends a wait for models (``recovery.model_wait``); ``(None, None)`` for any other wait.
 
-    A limit of the whole run may be recorded on top of models that all need
-    paid credits. What follows that limit is then the same wait nothing
-    ends, so it is named whatever the recorded limit covers.
+    A limit of the whole run may be recorded on top of models that are all
+    passed over. When they are what the run waits for longest, or what
+    nothing on record ends, that is named whatever the limit covers.
     """
     limit = state.get("limit")
     if _policy(state) is None or not isinstance(limit, dict):
         return None, None
-    from gvidanto.recovery import model_wait  # the recovery module writes with this one
+    from gvidanto.recovery import limit_retry, model_wait  # the recovery module writes with this one
 
     found = model_wait(state)
-    return found if limit.get("scope") == "model" or found[0] == "paid" else (None, None)
+    return found if limit.get("scope") == "model" or found[0] == "paid" or limit_retry(state) == found else (None, None)
 
 
 def _paid_wait(state: dict[str, Any]) -> bool:
@@ -681,15 +681,18 @@ def model_lines(state: dict[str, Any], now: str | None = None) -> list[str]:
         text = f"Recovery after a usage limit: manual ({why})"
         if _model_wait(state)[0] != "paid":
             text += f"; only {RESUME_COMMAND} continues" + (
-                ", or the limited session when it goes on by itself" if _session_goes_on(state) else "")
+                ", or the limited session when it goes on by itself" if _session_goes_on(state, now) else "")
     attempts = recovery.get("attempts", 0)
     if isinstance(attempts, int) and attempts > 0:
         text += f"; automatic attempts used: {attempts} of {policy['recovery']['max_attempts']}"
     return [" ".join(parts), text + "."]
 
 
-def _session_goes_on(state: dict[str, Any]) -> bool:
+def _session_goes_on(state: dict[str, Any], now: str | None) -> bool:
     """Whether the session a hook recorded the limit for may end that record itself (``_native_recovery``)."""
+    kind, at = _model_wait(state)
+    if kind is not None and not (is_time(at) and is_time(now) and parse_time(str(now)) >= parse_time(str(at))):
+        return False  # it would only come to wait for a model
     policy, limit, recovery = _policy(state), _dict(state.get("limit")), _dict(state.get("recovery"))
     attempts = recovery.get("attempts", 0)
     return (
@@ -711,7 +714,7 @@ def _limit_lines(state: dict[str, Any], now: str | None) -> list[str]:
     if manual_recovery(state, now) is None:
         if kind == "cooldown":
             ways.append("a wake-up of the scheduled task you created from the time it is tried again")
-        elif is_time(limit.get("until")):
+        elif kind == "reset" or is_time(limit.get("until")):
             ways.append("a wake-up of the scheduled task you created once the recorded time has passed")
         else:
             ways.append(
@@ -719,7 +722,7 @@ def _limit_lines(state: dict[str, Any], now: str | None) -> list[str]:
                 f"{_plural(policy['recovery']['max_attempts'], 'time')}, {policy['recovery']['cooldown_minutes']} "
                 "minutes apart"
             )
-    if _session_goes_on(state):
+    if _session_goes_on(state, now):
         # The session whose turn ended at the limit undoes its own record when it runs again: that needs
         # no wake-up, so it does not depend on the agreement to wake-ups.
         ways.append("the session that reached it, when it goes on by itself")
@@ -774,15 +777,22 @@ def _issued_line(issued: dict[str, Any]) -> str:
 
 def _limit_until(state: dict[str, Any], now: str | None = None) -> str:
     kind, at = _model_wait(state)
+    limit = _dict(state.get("limit"))
     if kind == "cooldown":
+        # A limit of the whole run may have a reset time while the models behind it have none.
+        own = f"{_when(limit['until'])} (as recorded)" if limit.get("scope") != "model" and is_time(
+            limit.get("until")) else None
         if manual_recovery(state, now) is not None:
-            return LIMIT_UNKNOWN  # nothing tries again here, so no time is named
+            return own or LIMIT_UNKNOWN  # nothing tries again here, so no other time is named
+        if own:
+            return (f"{own}, but for the models of the next step no reset time is known; a wake-up may try again "
+                    f"from {_when(at)}, which is a waiting time and no reset time")
         return f"unknown; a wake-up may try again from {_when(at)}, which is a waiting time and no reset time"
     if kind == "paid":
         return "does not matter here: the models need paid usage credits"
     if kind == "none":
         return f"no time is expected; {RESUME_COMMAND} tries the models again"
-    until = at if kind == "reset" else _dict(state.get("limit")).get("until")
+    until = at if kind == "reset" else limit.get("until")
     return f"{_when(until)} (as recorded)" if is_time(until) else LIMIT_UNKNOWN
 
 

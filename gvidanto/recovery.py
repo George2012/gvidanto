@@ -174,6 +174,34 @@ def model_wait(state: dict[str, Any]) -> tuple[str, str | None]:
     return models.retry(state["policy"], state["recovery"], roles[0]) if roles else ("free", None)
 
 
+def limit_retry(state: dict[str, Any]) -> tuple[str, str | None]:
+    """When the recorded limit may be tried again: the word and time of :func:`models.retry`.
+
+    A limit of the whole run may lie on top of models that are all passed
+    over. Both must be over: behind the limit the run would only wait for a
+    model again, with an attempt used up and a result that is out given up.
+    The later of the two times counts, and nothing does when the models have
+    none. The wake-up and what a person reads both come from here.
+    """
+    limit, policy, recovery = state["limit"], state["policy"], state["recovery"]
+    waited = model_wait(state)
+    if limit["scope"] == "model":
+        return waited
+    if limit["until"] is not None:
+        whole = ("reset", limit["until"])
+    else:
+        since, last = limit["at"], recovery["last_attempt_at"]
+        if last is not None and seconds_between(since, last) > 0:
+            since = last
+        whole = ("cooldown", shifted(since, policy["recovery"]["cooldown_minutes"] * 60))
+    roles = _waited_roles(state)
+    if not roles or any(name not in recovery["skipped"] for name in models.effective_priority(policy, roles[0])):
+        return whole  # a model is there for what comes next
+    if waited[1] is None:
+        return waited
+    return waited if seconds_between(whole[1], waited[1]) > 0 else whole
+
+
 def recorded_reset(state: dict[str, Any]) -> str | None:
     """The reset time of a wait for models, only when one was recorded for a model the run waits for."""
     kind, at = model_wait(state)
@@ -426,7 +454,8 @@ class Recovery:
     @staticmethod
     def _end_limit(new: dict[str, Any], now: str, path: str) -> list[dict[str, Any]]:
         """Clear the recorded limit of ``new`` as an automatic recovery, counted; the event of the journal."""
-        limit, recovery = new["limit"], new["recovery"]
+        limit, recovery, wait = new["limit"], new["recovery"], new["wait"]
+        since = wait["since"] if wait is not None and wait["state"] == "WAIT_LIMIT" else limit["at"]
         recovery["attempts"] += 1
         recovery["last_attempt_at"] = now
         new["limit"] = None
@@ -434,7 +463,7 @@ class Recovery:
             new["wait"] = None
         return [{
             "event": "limit_recovered", "path": path, "attempt": recovery["attempts"], "scope": limit["scope"],
-            "source": limit["source"], "waited_seconds": max(0, int(seconds_between(limit["at"], now))),
+            "source": limit["source"], "waited_seconds": max(0, int(seconds_between(since, now))),
             "until_recorded": limit["until"] is not None,
         }]
 
@@ -496,12 +525,15 @@ class Recovery:
             return False
         new = copy.deepcopy(state)
         earlier = state["limit"]
-        if earlier is not None and (earlier["until"], earlier["scope"]) == (until, scope):
-            return False  # recorded already: nothing changes
+        if earlier is not None and (earlier["until"], earlier["scope"]) == (until, scope) and (
+            until is not None or state["policy"] is None or seconds_between(limit_retry(state)[1] or now, now) <= 0
+        ):
+            return False  # recorded already: nothing changes, unless its waiting time is over and it counts anew
         record_hold(new, state)
         issued = new["counters"].get("held_from")
         new["limit"] = {
-            "at": earlier["at"] if earlier is not None else now,
+            # Without a reset time the waiting time counts from this record, not from an older one.
+            "at": earlier["at"] if earlier is not None and (until is not None or state["policy"] is None) else now,
             "until": until,
             "revision": issued if isinstance(issued, int) else state["revision"],
             "scope": scope,
@@ -731,20 +763,6 @@ class Recovery:
             "with /gvidanto:resume"
         )
 
-    def _limit_ready(self, state: dict[str, Any], now: str) -> tuple[bool, str | None]:
-        """Whether the recorded limit may be tried now, and the recorded time from which it may (``None``: unknown)."""
-        limit, policy, recovery = state["limit"], state["policy"], state["recovery"]
-        if limit["scope"] == "model":
-            return self._models_ready(state, now)
-        if limit["until"] is not None:
-            return seconds_between(limit["until"], now) >= 0, limit["until"]
-        since = limit["at"]
-        last = recovery["last_attempt_at"]
-        if last is not None and seconds_between(since, last) > 0:
-            since = last
-        again = shifted(since, policy["recovery"]["cooldown_minutes"] * 60)
-        return seconds_between(again, now) >= 0, again
-
     def _recovery_due(self, state: dict[str, Any], active: str, now: str) -> None:
         """:class:`NotContinued` while the recorded limit may not be tried yet; nothing is written.
 
@@ -756,13 +774,15 @@ class Recovery:
             # wake-up would use up an attempt and give up a result that is still out.
             raise NotContinued(f"the run {active!r} waits for a model: {render.PAID_WAIT}: "
                                f"{render.paid_way_out(state)}; nothing was continued")
-        ready, again = self._limit_ready(state, now)
+        kind, again = limit_retry(state)
+        if state["limit"]["scope"] == "model":
+            ready = self._models_ready(state, now)[0]
+        else:
+            ready = again is not None and seconds_between(again, now) >= 0
         if not ready:
-            limit = state["limit"]
-            reset = recorded_reset(state) if limit["scope"] == "model" else limit["until"]
             when = (
                 f"it is tried again from {again}, as recorded (a recorded time is when Gvidanto tries again, not "
-                "proof that the limit is over)" if reset is not None
+                "proof that the limit is over)" if kind == "reset"
                 else f"no reset time is known, and it is tried again from {again} (a waiting time, not a reset)"
                 if again is not None
                 else "no time is recorded at which it could be tried again"
@@ -882,5 +902,5 @@ class Recovery:
 
 __all__ = [
     "INTERRUPTION_KINDS", "MODEL_TEXT", "Recovery", "held_from", "limit_observation", "model_wait", "models_ready",
-    "record_hold", "recorded_reset", "still_taken",
+    "limit_retry", "record_hold", "recorded_reset", "still_taken",
 ]

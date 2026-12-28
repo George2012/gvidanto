@@ -1041,8 +1041,8 @@ this holds:
   run's lists (for a strict run: on another model than the strict one);
 - the limit may be tried again as recorded: the recorded reset time has
   passed; or, with no recorded time, the cooldown has passed since the limit
-  or since the last attempt; or, for a wait on models, a model of the role
-  that acts next can be used again;
+  or since the last attempt; and in every case a model of the role that acts
+  next can be used, or used again;
 - fewer automatic attempts than `recovery.max_attempts` were made in a row.
 
 Otherwise the wake-up changes nothing and says exactly why. Each automatic
