@@ -33,24 +33,97 @@ _STRONG = (
     rf"(?=(?={_CHARS}*[0-9])(?={_CHARS}*[a-z])(?={_CHARS}*[A-Z])|(?:{_CHARS}*?[0-9]){{6}}|{_CHARS}*[+=])" + _CHARS
 )
 _SECRETS = (
-    (re.compile(r"\bgh[pousr]_[A-Za-z0-9]{16,}"), MASK),
-    (re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}"), MASK),
-    (re.compile(r"\b((?i:bearer|token))\s+" + _STRONG + r"{20,}"), r"\1 " + MASK),
-    (
-        re.compile(r"((?i:authorization\s*[:=]\s*(?:basic|bearer|token|digest)\s+))" + _VALUE + r"{8,}"),
-        r"\1" + MASK,
-    ),
-    (re.compile(r"((?i:authorization\s*[:=]\s*))" + _VALUE + r"{16,}"), r"\1" + MASK),
-    (re.compile(r"(?<=://)[^/\s:@]+:[^/\s@]+(?=@)"), MASK),
-    (re.compile(r"(?<=://)(?=[^/\s:@]*[0-9])[^/\s:@]{16,}(?=@)"), MASK),
+    # No word boundary before a prefix: whatever stands before it, a token is a token.
+    re.compile(r"gh[pousr]_[A-Za-z0-9]{16,}"),
+    re.compile(r"github_pat_[A-Za-z0-9_]{20,}"),
+    # A group is the word that names the value; it stays, and what follows it is masked.
+    re.compile(r"\b((?i:bearer|token))\s+" + _STRONG + r"{20,}"),
+    re.compile(r"((?i:authorization\s*[:=]\s*(?:basic|bearer|token|digest)\s+))" + _VALUE + r"{8,}"),
+    re.compile(r"((?i:authorization\s*[:=]\s*))" + _VALUE + r"{16,}"),
+    re.compile(r"(?<=://)[^/\s:@]+:[^/\s@]+(?=@)"),
+    re.compile(r"(?<=://)(?=[^/\s:@]*[0-9])[^/\s:@]{16,}(?=@)"),
 )
+
+
+# What a terminal obeys instead of showing: the escape sequences of ANSI (colours, cursor moves, a new
+# window title, a link), whole, so that no part of one is left as text. A string sequence (a title) counts as
+# one only when it ends on its line: without its end just the introducer goes, or it would take the text after
+# it along (a single stray byte of a wrong encoding looks like one).
+_SEQUENCE = re.compile(
+    "\x1b\\[[0-?]*[ -/]*[@-~]|\x9b[0-?]*[ -/]*[@-~]"
+    "|(?:\x1b[\\]PX^_]|[\x90\x98\x9d-\x9f])[^\x07\x1b\x9c\r\n]*(?:\x07|\x1b\\\\|\x9c)"
+    "|\x1b[ -/]*[0-~]?"
+)
+# Every other control character but tab, line feed and carriage return, and the characters of Unicode that
+# show nothing and change how the text around them reads: the marks and overrides of the writing direction,
+# line and paragraph separators, the zero-width space, word joiner and byte order mark. The two joiners that
+# scripts and emoji need stay.
+_UNSEEN = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u061c\u200b\u200e\u200f\u2028-\u202e\u2060-\u206f\ufeff]")
+# Everything that can stand inside a word without being seen: those, the joiners, the soft hyphen, variation
+# selectors, fillers and tags. A credential is looked for with them taken out.
+_HIDDEN = re.compile(
+    "[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\xad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180b-\u180f\u200b-\u200f\u2028-\u202e"
+    "\u2060-\u206f\u3164\ufe00-\ufe0f\ufeff\uffa0\ufff9-\ufffb\U000e0000-\U000e0fff]"
+)
+
+
+def _spans(text: str) -> list[tuple[int, int]]:
+    """Where ``text`` holds a value that is masked; the word before it (``bearer``) is no part of the place."""
+    found = []
+    for pattern in _SECRETS:
+        for match in pattern.finditer(text):
+            start = match.end(1) if pattern.groups else match.start()
+            while start < match.end() and text[start].isspace():
+                start += 1
+            found.append((start, match.end()))
+    return found
+
+
+def _without(text: str, patterns: Iterable[re.Pattern[str]], put: str) -> tuple[str, list[int]]:
+    """``text`` with every match of ``patterns`` replaced by ``put``, and the place in ``text`` of each character."""
+    places = list(range(len(text)))
+    for pattern in patterns:
+        parts: list[str] = []
+        kept: list[int] = []
+        last = 0
+        for match in pattern.finditer(text):
+            parts += [text[last: match.start()], put]
+            kept += places[last: match.start()] + [places[match.start()]] * len(put)
+            last = match.end()
+        text, places = "".join([*parts, text[last:]]), kept + places[last:]
+    return text, places
+
+
+def _secret_places(text: str) -> list[tuple[int, int]]:
+    """Every place of ``text`` that holds a credential, also one that something unseen divides or stands before.
+
+    A colour before a token, or a zero-width space in the middle of one, is
+    gone when the text is shown: what is then read as a whole is judged as a
+    whole. The text is judged as it is, without its escape sequences and
+    hidden characters, without the hidden characters alone (a sequence can
+    carry a credential itself), and with a space for each of them.
+    """
+    found = _spans(text)
+    if _HIDDEN.search(text):
+        for patterns, put in (((_SEQUENCE, _HIDDEN), ""), ((_HIDDEN,), ""), ((_SEQUENCE, _HIDDEN), " ")):
+            bare, places = _without(text, patterns, put)
+            found += [(places[start], places[end - 1] + 1) for start, end in _spans(bare) if end > start]
+    merged: list[tuple[int, int]] = []
+    for start, end in sorted(found):
+        if merged and start <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(end, merged[-1][1]))
+        else:
+            merged.append((start, end))
+    return merged
 
 
 def redact(text: str) -> str:
     """Mask credential-shaped strings and credentials inside URLs."""
-    for pattern, replacement in _SECRETS:
-        text = pattern.sub(replacement, text)
-    return text
+    parts, last = [], 0
+    for start, end in _secret_places(text):
+        parts += [text[last:start], MASK]
+        last = end
+    return "".join([*parts, text[last:]]) if parts else text
 
 
 def looks_secret(text: str) -> bool:
@@ -81,19 +154,6 @@ def quoted_names(names: Iterable[Any], limit: int = 5) -> str:
     shown = [json.dumps(_UNSAFE_IN_NAME.sub("?", item)[:60]) for item in items[:limit]]
     more = f" and {len(items) - limit} more" if len(items) > limit else ""
     return ", ".join(shown) + more
-
-
-# What a terminal obeys instead of showing: the escape sequences of ANSI (colours, cursor moves, a new
-# window title, a link), whole, so that no part of one is left as text.
-_SEQUENCE = re.compile(
-    "\x1b\\[[0-?]*[ -/]*[@-~]|\x9b[0-?]*[ -/]*[@-~]|(?:\x1b[\\]PX^_]|[\x90\x98\x9d-\x9f])[^\x07\x1b\x9c]*(?:\x07|\x1b\\\\|\x9c)?"
-    "|\x1b[ -/]*[0-~]?"
-)
-# Every other control character but tab, line feed and carriage return, and the characters of Unicode that
-# show nothing and change how the text around them reads: the marks and overrides of the writing direction,
-# line and paragraph separators, the zero-width space, word joiner and byte order mark. The two joiners that
-# scripts and emoji need stay.
-_UNSEEN = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u061c\u200b\u200e\u200f\u2028-\u202e\u2060-\u206f\ufeff]")
 
 
 def visible(text: str) -> str:

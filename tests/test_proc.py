@@ -785,6 +785,89 @@ class TimeoutTest(unittest.TestCase):
                     self.silent(detached)
                     self.assertIsNone(other.poll(), "a process the module did not start was stopped")
 
+    @unittest.skipIf(os.name == "nt", "a signal from outside is a POSIX matter")
+    def test_a_second_signal_does_not_save_the_tree(self) -> None:
+        """The first signal asks the tree to end and then kills it; one that comes meanwhile changes nothing."""
+        import signal
+
+        stubborn = ("import os, signal, sys, time\n"
+                    "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+                    "open(sys.argv[1], 'w').write(str(os.getpid()))\n"
+                    "time.sleep(40)\n")
+        module = ("import sys\nfrom gvidanto import cli, proc\n"
+                  "cli._main = lambda argv: proc.run([sys.executable, '-c', *argv], timeout=60).returncode\n"
+                  "sys.exit(cli.main(sys.argv[1:]))\n")
+        with tempfile.TemporaryDirectory(prefix="gvidanto twice ") as name:
+            for first, second in ((signal.SIGTERM, signal.SIGTERM), (signal.SIGTERM, signal.SIGINT),
+                                  (signal.SIGINT, signal.SIGINT)):
+                with self.subTest(first=first.name, second=second.name):
+                    place = Path(name) / f"{first}-{second}"
+                    outer = subprocess.Popen([sys.executable, "-c", module, stubborn, str(place)],
+                                             cwd=_support.ROOT, stderr=subprocess.PIPE)
+                    until = time.monotonic() + 20
+                    while time.monotonic() < until and not (place.exists() and place.read_text()):
+                        time.sleep(0.02)
+                    outer.send_signal(first)
+                    for _ in range(3):
+                        time.sleep(0.2)
+                        outer.send_signal(second)
+                    outer.communicate(timeout=20)
+                    self.assertEqual(outer.returncode, 128 + first)
+                    with self.assertRaises(OSError):
+                        os.kill(int(place.read_text()), 0)
+
+    @unittest.skipIf(os.name == "nt", "a signal from outside is a POSIX matter")
+    def test_a_signal_while_a_program_is_started_or_stopped_waits_until_it_is_known_or_gone(self) -> None:
+        import signal
+
+        started: list[Any] = []
+        real, stop = subprocess.Popen, proc._kill_tree
+
+        def start(*args: Any, **options: Any) -> Any:
+            started.append(real(*args, **options))
+            os.kill(os.getpid(), signal.SIGTERM)  # after the program runs, before anybody here knows it
+            return started[-1]
+
+        with proc.cancellable(), unittest.mock.patch.object(proc.subprocess, "Popen", start):
+            with self.assertRaises(proc.Cancelled):
+                proc.run([sys.executable, "-c", "import time; time.sleep(40)"], timeout=60)
+        self.assertIsNotNone(started[0].poll())
+
+        def killing(child: Any, **options: Any) -> None:
+            started.append(child)
+            os.kill(os.getpid(), signal.SIGINT)
+            stop(child, **options)
+
+        with unittest.mock.patch.object(proc, "_kill_tree", killing), self.assertRaises(KeyboardInterrupt):
+            proc.run([sys.executable, "-c", "import time; time.sleep(40)"], timeout=0.5)  # without cancellable
+        self.assertIsNotNone(started[1].poll())
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "who holds a pipe is read from /proc")
+    def test_a_detached_process_that_holds_the_output_is_stopped_and_one_that_does_not_goes_on(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="gvidanto detached ") as name:
+            held, free = Path(name) / "held", Path(name) / "free"
+            code = ("import subprocess, sys\n"
+                    "a = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(40)'], start_new_session=True)\n"
+                    "b = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(40)'], start_new_session=True,\n"
+                    "                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+                    "open(sys.argv[1], 'w').write(str(a.pid)); open(sys.argv[2], 'w').write(str(b.pid))\n")
+            done = proc.run([sys.executable, "-c", code, str(held), str(free)], timeout=30.0)
+            self.assertEqual((done.returncode, done.output_open), (0, True))
+            until = time.monotonic() + 5
+            while time.monotonic() < until and Path(f"/proc/{held.read_text()}").exists():
+                time.sleep(0.05)
+            self.assertFalse(Path(f"/proc/{held.read_text()}").exists())
+            self.assertTrue(Path(f"/proc/{free.read_text()}").exists())
+            os.kill(int(free.read_text()), 9)
+
+    def test_no_signal_goes_to_the_number_of_a_child_whose_exit_code_was_taken(self) -> None:
+        """The number may belong to somebody else by then."""
+        child = subprocess.Popen([sys.executable, "-c", "pass"], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        child.communicate()
+        with unittest.mock.patch.object(proc.os, "killpg", create=True) as group:
+            proc._stop_leftover(child)
+        group.assert_not_called()
+
     def test_the_handlers_of_the_caller_come_back(self) -> None:
         import signal
 

@@ -696,10 +696,51 @@ class Cancelled(KeyboardInterrupt):
         self.number = number
 
 
-#: The signals that end a command of the module: a stopped session, a closed terminal, a shutdown.
+#: The signals that end a command of the module: Ctrl+C, a stopped session, a closed terminal, a shutdown.
 _CANCEL_SIGNALS = tuple(
-    getattr(signal, name) for name in ("SIGTERM", "SIGHUP", "SIGBREAK") if hasattr(signal, name)
+    getattr(signal, name) for name in ("SIGINT", "SIGTERM", "SIGHUP", "SIGBREAK") if hasattr(signal, name)
 )
+
+
+class _Signals:
+    """What the handlers of :func:`cancellable` know. Only the main thread, which runs them, changes it."""
+
+    #: How deep the main thread is inside :func:`_undisturbed`, and the signal that arrived there.
+    holding = 0
+    waiting: int | None = None
+    #: The command was cancelled: it is being cleaned up, and no further signal cuts that short.
+    cancelled = False
+
+
+def _on_signal(number: int, _frame: Any) -> None:
+    if _Signals.cancelled:
+        return
+    if _Signals.holding:
+        _Signals.waiting = number
+        return
+    _Signals.cancelled = True
+    raise Cancelled(number)
+
+
+def _ours(number: int) -> bool:
+    """Whether nobody else decided what this signal does: it ends the process, or raises ``KeyboardInterrupt``."""
+    return signal.getsignal(number) in (signal.SIG_DFL, signal.default_int_handler)
+
+
+@contextlib.contextmanager
+def _handling(numbers: Sequence[int]) -> Iterator[None]:
+    before: dict[int, Any] = {}
+    for number in numbers:
+        try:
+            if _ours(number):
+                before[number] = signal.signal(number, _on_signal)
+        except (OSError, ValueError):
+            continue
+    try:
+        yield
+    finally:
+        for number, handler in before.items():
+            signal.signal(number, handler)
 
 
 @contextlib.contextmanager
@@ -707,26 +748,47 @@ def cancellable() -> Iterator[None]:
     """Turn a signal that ends this process into :class:`Cancelled` while the body runs.
 
     Without it the process would end at once and leave the program it
-    started, which runs in a session of its own, behind. A signal the
-    caller ignores (``nohup``) stays ignored. Only the main thread can set a
-    handler; anywhere else nothing changes.
+    started, which runs in a session of its own, behind. The first signal
+    counts; the ones after it are taken and dropped until the body ended, so
+    that a second Ctrl+C does not cut off the clean-up of the first. A signal
+    the caller ignores (``nohup``) stays ignored. Only the main thread can
+    set a handler; anywhere else nothing changes.
     """
-    def stop(number: int, _frame: Any) -> None:
-        raise Cancelled(number)
-
-    before: dict[int, Any] = {}
-    if threading.current_thread() is threading.main_thread():
-        for number in _CANCEL_SIGNALS:
-            try:
-                if signal.getsignal(number) is signal.SIG_DFL:
-                    before[number] = signal.signal(number, stop)
-            except (OSError, ValueError):
-                continue
-    try:
+    if threading.current_thread() is not threading.main_thread() or signal.getsignal(signal.SIGTERM) is _on_signal:
         yield
-    finally:
-        for number, handler in before.items():
-            signal.signal(number, handler)
+        return
+    _Signals.cancelled, _Signals.waiting = False, None
+    with _handling(_CANCEL_SIGNALS):
+        try:
+            yield
+        finally:
+            _Signals.cancelled, _Signals.waiting = False, None
+
+
+@contextlib.contextmanager
+def _undisturbed() -> Iterator[None]:
+    """Let the body end before a signal is acted on: it is raised as :class:`Cancelled` right after it.
+
+    For what must not be cut in two: starting a program and knowing it, and
+    stopping one. Inside :func:`cancellable` its handlers do the holding; a
+    Ctrl+C of a caller without it is held the same way.
+    """
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+    if signal.getsignal(signal.SIGTERM) is not _on_signal and not _Signals.holding:
+        _Signals.cancelled, _Signals.waiting = False, None
+    with _handling((signal.SIGINT,)):
+        _Signals.holding += 1
+        try:
+            yield
+        finally:
+            _Signals.holding -= 1
+    number = _Signals.waiting
+    if number is not None and not _Signals.holding:
+        _Signals.waiting = None
+        _Signals.cancelled = signal.getsignal(signal.SIGTERM) is _on_signal
+        raise Cancelled(number)
 
 
 def _parents() -> dict[int, int]:
@@ -767,6 +829,67 @@ def _descendants(pid: int) -> list[int]:
         level = {child for child, parent in parents.items() if parent in level and child not in found}
         found += sorted(level)
     return found
+
+
+def _holders(streams: Sequence[Any]) -> list[int]:
+    """The processes that hold the writing end of one of our pipes (Linux; empty elsewhere).
+
+    Only a program this module started, or one that program started, can have
+    one: that identifies a process that left its session and its parent,
+    which no list of descendants would name any more.
+    """
+    try:
+        wanted = {os.readlink(f"/proc/self/fd/{stream.fileno()}") for stream in streams if stream is not None}
+        names = os.listdir("/proc")
+    except (OSError, ValueError):
+        return []
+    found = []
+    for name in names:
+        if not name.isdigit() or int(name) == os.getpid():
+            continue
+        folder = f"/proc/{name}/fd"
+        try:
+            for item in os.listdir(folder):
+                place = f"{folder}/{item}"
+                if os.readlink(place) in wanted and os.lstat(place).st_mode & 0o200:
+                    found.append(int(name))
+                    break
+        except OSError:
+            continue
+    return found
+
+
+def _has_ended(child: "subprocess.Popen[bytes]") -> bool:
+    """Whether a child ended, without taking its exit code where the system can say it that way.
+
+    Until the code is taken its process number, and with it the group it
+    leads, belongs to nobody else.
+    """
+    if child.returncode is None and hasattr(os, "waitid"):
+        try:
+            return os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOWAIT | os.WNOHANG) is not None
+        except OSError:
+            pass
+    return child.poll() is not None
+
+
+def _stop_leftover(child: "subprocess.Popen[bytes]") -> None:
+    """Stop what a command that ended left behind and what keeps its output open. Nothing on Windows.
+
+    There a process whose parent ended is not found below it any more.
+    """
+    if os.name == "nt":
+        return
+    if child.returncode is None:  # the code was not taken: the group is still the child's
+        try:
+            os.killpg(child.pid, signal.SIGKILL)
+        except (OSError, AttributeError):
+            pass
+    for pid in _holders((child.stdout, child.stderr)):
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
 
 
 def _signal_all(pid: int, others: Sequence[int], number: int) -> None:
@@ -811,10 +934,10 @@ def _kill_tree(child: "subprocess.Popen[bytes]", *, grace: float = 0.0) -> None:
         if grace > 0:
             _signal_all(child.pid, below, signal.SIGTERM)
             until = time.monotonic() + grace
-            while time.monotonic() < until and (child.poll() is None or any(_alive(pid) for pid in below)):
+            while time.monotonic() < until and (not _has_ended(child) or any(_alive(pid) for pid in below)):
                 time.sleep(0.02)
             below = [pid for pid in below if _alive(pid)]
-        _signal_all(child.pid, below, signal.SIGKILL)
+        _signal_all(child.pid, [*below, *_holders((child.stdout, child.stderr))], signal.SIGKILL)
     try:
         child.kill()
     except OSError:
@@ -933,46 +1056,57 @@ def _run(
     # The output is read as UTF-8: a Python child is asked to write it, also in an environment its caller
     # built on a console without UTF-8 mode (review round 1 of P4, F3). A caller's own choice is kept.
     child_env.setdefault("PYTHONIOENCODING", "utf-8")
-    try:
-        child = subprocess.Popen(
-            args,
-            cwd=cwd,
-            env=_guarded_env(child_env),
-            stdin=subprocess.PIPE if input is not None else subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            shell=False,
-            **options,
-        )
-    except FileNotFoundError as exc:
-        raise ToolMissing(f"program not found: {argv[0]}") from exc
-    except NotADirectoryError as exc:
-        raise ToolMissing(f"working directory does not exist: {cwd}") from exc
-    except OSError as exc:
-        raise ToolMissing(f"{argv[0]} cannot be started: {exc.strerror or exc}") from exc
     chunks: tuple[list[bytes], list[bytes]] = ([], [])
     readers: list[threading.Thread] = []
+    child: "subprocess.Popen[bytes] | None" = None
     try:
+        with _undisturbed():  # a signal between the start and the assignment would leave the program unknown
+            child = _start(args, str(argv[0]), cwd, _guarded_env(child_env), input is not None, options)
         readers += [threading.Thread(target=_collect, args=(stream, kept), daemon=True)
-                   for stream, kept in zip((child.stdout, child.stderr), chunks)]
+                    for stream, kept in zip((child.stdout, child.stderr), chunks)]
         for reader in readers:
             reader.start()
         if input is not None:
             threading.Thread(target=_feed, args=(child.stdin, input), daemon=True).start()
         ended = _wait(child, readers, timeout)
     except BaseException:
-        # Cancelled, or something failed here: nothing this call started goes on without it.
-        _kill_tree(child, grace=CANCEL_GRACE)
-        _reap(child, readers)
+        if child is not None:
+            # Cancelled, or something failed here: nothing this call started goes on without it.
+            with _undisturbed():
+                _kill_tree(child, grace=CANCEL_GRACE)
+                _reap(child, readers)
         raise
-    if ended is None:
-        _kill_tree(child)
+    with _undisturbed():
+        if ended is None:
+            _kill_tree(child)
+        elif ended:
+            _stop_leftover(child)
         _reap(child, readers)
+    if ended is None:
         raise ToolTimeout(f"{argv[0]} did not finish within {timeout} seconds")
-    if ended:
-        _kill_tree(child)
-    _reap(child, readers)
     return child.returncode, b"".join(chunks[0]), b"".join(chunks[1]), ended
+
+
+def _start(
+    args: list[str], name: str, cwd: str | None, env: dict[str, str], fed: bool, options: dict[str, Any]
+) -> "subprocess.Popen[bytes]":
+    try:
+        return subprocess.Popen(
+            args,
+            cwd=cwd,
+            env=env,
+            stdin=subprocess.PIPE if fed else subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            shell=False,
+            **options,
+        )
+    except FileNotFoundError as exc:
+        raise ToolMissing(f"program not found: {name}") from exc
+    except NotADirectoryError as exc:
+        raise ToolMissing(f"working directory does not exist: {cwd}") from exc
+    except OSError as exc:
+        raise ToolMissing(f"{name} cannot be started: {exc.strerror or exc}") from exc
 
 
 def _wait(child: "subprocess.Popen[bytes]", readers: Sequence[threading.Thread], timeout: float | None) -> bool | None:
@@ -986,7 +1120,7 @@ def _wait(child: "subprocess.Popen[bytes]", readers: Sequence[threading.Thread],
     ended_at: float | None = None
     while True:
         now = time.monotonic()
-        if ended_at is None and child.poll() is not None:
+        if ended_at is None and _has_ended(child):
             ended_at = now
         reading = next((reader for reader in readers if reader.is_alive()), None)
         if ended_at is not None:
