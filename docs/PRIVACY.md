@@ -17,6 +17,12 @@ session runs.
 - The records of a run are kept in the folder `.gvidanto/` of your project.
   They leave your machine only when you start a run with `--store-branch`:
   then they are pushed to a branch of your own repository.
+- Settings, when you save any with `/gvidanto:config`, are kept in a private
+  directory of your user account, outside the project and the plugin. They
+  are sent nowhere.
+- The plugin has two hooks. They only record, for the one session that
+  holds a run, that a turn ended at a rate limit and which model family the
+  session runs on. They store no text of the event.
 - Nothing is deleted for you. The last section says what to delete.
 
 ## Who handles what
@@ -72,16 +78,99 @@ session runs.
   program started. The commands `demo` and `acceptance` start further Python
   processes: the tests of the fictional project, and for `acceptance` the
   module's own test suite and launcher.
-- **Nothing else.** The plugin ships no hooks and no MCP server, changes no
-  setting of Claude Code, and never creates a scheduled task. `/gvidanto:start`
-  and `/gvidanto:resume` pre-approve the commands of the module's own launcher,
-  so that a run does not ask for permission at every step; `/gvidanto:continue`
-  pre-approves three of them, and the other skills only their own command.
-  No other program is pre-approved.
+- **The plugin's two hooks.** The plugin declares two hooks of Claude Code
+  in `hooks/hooks.json`; "The hooks" below says when the host runs them, what
+  they read and what they store. Each starts the module once
+  (`python3 "${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py" hook <event>`) and
+  nothing else. They are part of the installed plugin only: the fallback
+  installation has none.
+- **Nothing else.** The plugin ships no MCP server, changes no setting of
+  Claude Code, and never creates a scheduled task. So that a run does not
+  ask for permission at every step, the skills pre-approve commands of the
+  module's own launcher, each a fixed list: `/gvidanto:start` and
+  `/gvidanto:resume` the commands `start`, `step`, `submit`, `resume`,
+  `answer`, `order`, `archive`, `limit` and `status`; `/gvidanto:continue`
+  the commands `continue`, `submit`, `step` and `limit`; every other skill
+  only its own command, so only `/gvidanto:config` pre-approves `config`.
+  No skill pre-approves `hook`, the package or the fallback commands, and no
+  other program is pre-approved. This limits what a skill runs without a
+  prompt; it is not a barrier against a session you allowed to run arbitrary
+  commands.
+
+## The hooks
+
+Claude Code runs the hooks of an installed plugin in every session of yours,
+whether the session has anything to do with Gvidanto or not. Gvidanto's two
+hooks therefore do nothing unless all of this holds: the event names a
+session and a working directory; that directory lies in a project with a
+`.gvidanto/` folder that Git does not track; the project has an active run
+with a model policy (a run started with version 0.3.0 or later); and the
+lease of that run is in force and held by exactly the session of the event.
+The lease is checked on the very state the record is saved against. In every
+other case the hook reads the event, writes nothing and ends.
+
+An event the host marks as coming from a subagent or an in-process teammate
+(a non-empty `agent_id` or `teammate_name`) is ignored first, before
+anything of a run is read: such an agent shares the session identifier of
+the Manager, and its failed turn or its start is not the Manager's. The two
+fields are used as marks only and never stored. `agent_type` alone is no
+such mark: Claude Code documents that it is also set for a main session
+started with `--agent`.
+
+| Hook | When the host runs it | Used from the event | What is stored |
+| --- | --- | --- | --- |
+| `StopFailure` | A turn of a session ended with an API error | The session identifier (`session_id`), the working directory (`cwd`), the kind of the error (`error`); `agent_id` and `teammate_name` as marks | For the kind `rate_limit`: a usage limit of the run with the fixed scope `unknown`, the fixed source `hook`, the time, and the session identifier, which the run already holds as the owner of its lease. For any other kind: one journal entry with the kind as a word of a fixed list (anything else becomes `unknown`), and nothing else changes |
+| `SessionStart` | A session starts or is resumed | The session identifier (`session_id`), the working directory (`cwd`), the model identifier (`model`); `agent_id` and `teammate_name` as marks | The family of the model as one word (`fable`, `opus`, `sonnet`, `haiku` or `other`), with the source `hook`, the session identifier and the time. Not for a run kept on a service branch: there this hook stores nothing |
+
+Everything else in the event is discarded and never stored: the details of
+the error (`error_details`), the last message of the assistant
+(`last_assistant_message`), the path of the transcript (`transcript_path`),
+the permission mode, the identifier of the prompt (`prompt_id`), the type of
+an agent, the model identifier itself (only its family is kept), and any
+other field or text. No identifier of the host is stored other than the
+session identifier that already is the owner of the lease. At most 64 KiB of an event are read; a larger
+or malformed one is ignored. The hooks print nothing, always end with exit
+code 0, start no run, give no right, end no pause and touch no other
+session's lease.
+
+Where the records go: into the state and the journal of that run, in
+`.gvidanto/` of the project. The hooks open no network connection. For a
+run kept on a service branch (`--store-branch`), a limit or an error kind
+recorded by `StopFailure` is saved like every other save of such a run: Git
+fetches the service branch and pushes the new state to it, with your
+sign-in. "Personal data in the records" says what of this then lies on the
+branch.
+
+A limit of the host's hook input: the event carries no time and no
+generation of its own, so the module cannot tell a `StopFailure` that
+arrives late from a fresh one. Claude Code documents a `prompt_id`, the
+identifier of the user prompt being processed; its documentation does not
+state whether that identifier stays the same across a retry, a second
+delivery or a session that goes on after a limit, and one prompt can meet
+more than one real limit, so the module does not use it. Whether the host
+ever delivers an event late or twice is not stated either; no host event
+was observed. An event of a session that no longer holds the lease (it
+ended, or another session took the run over) is ignored. A late event of
+the session that still holds the lease records a limit of unknown reach;
+that session ends the record itself at its next call of the module, counted
+as one automatic attempt, or a wake-up or `/gvidanto:resume` does.
+
+A rate limit that stops only a subagent is not recorded by a hook, by the
+rule above. The Manager records it for that model as its guide says, or the
+action of the agent is issued again when its result is overdue. Whether the
+host runs `StopFailure` inside a subagent at all is not stated in its
+documentation.
+
+To switch the hooks off, disable or uninstall the plugin: they are loaded
+with it and removed with it. Nothing depends on them; without them a usage
+limit is recorded by the Manager or by you.
 
 ## What is sent over the network
 
-- The module itself sends nothing: it has no network code.
+- The module itself sends nothing: it has no network code. That holds for
+  the hooks and for the settings as well: the settings are read and written
+  as local files only, and a hook reaches the network only through the save
+  of a run kept on a service branch ("The hooks").
 - `git` reads and writes the remotes configured in your repository:
   `ls-remote`; `fetch` of the target branch, of the service branch when a
   run is kept there, and of a phase branch when a run is continued in
@@ -169,8 +258,8 @@ issue, release or setting, and it deletes nothing there.
 
 ## What is stored on your machine
 
-Everything is inside your project, in `.gvidanto/`, which the module keeps
-out of Git through a line in `.git/info/exclude`:
+The records of a run are inside your project, in `.gvidanto/`, which the
+module keeps out of Git through a line in `.git/info/exclude`:
 
 | Place | Content |
 | --- | --- |
@@ -185,13 +274,42 @@ Your own checkout, its index and the branch you are on are never changed.
 The fallback installation, when you use it, writes the plugin's files into
 `.claude/` of the project and records what it wrote.
 
+**The settings** are the one thing stored outside the project, and only
+when you save one with `/gvidanto:config` (or the launcher's `config`):
+reading and showing them creates no file and no directory.
+
+| Place | Content |
+| --- | --- |
+| The settings directory: the one `GVIDANTO_CONFIG_HOME` names when it is set; else `%APPDATA%\gvidanto` on Windows, `~/Library/Application Support/gvidanto` on macOS, and `$XDG_CONFIG_HOME/gvidanto` or `~/.config/gvidanto` elsewhere | Created for your user only on POSIX systems. A directory inside the project or the plugin is refused |
+| `config.json` there | Your preferences for every project: keys and values of a closed vocabulary (model aliases, `on` or `off`, a word of a short list, a whole number), a revision and a time. No command, path, address, credential or free text can be stored |
+| `projects/<digest>.json` there | Your override for one project: the same kind of keys and values, the identity of the project (the host, owner and name of its `origin` on GitHub as Git reports it, or else the path of its top level) and the path of the checkout the file was last saved from |
+| `config.lock` there, with its guard `config.lock.break`, while a setting is written | Bookkeeping; no text of yours |
+
+The settings are never sent anywhere, never committed (they are not in the
+project), never packaged and not touched by an update of the plugin. The
+identity and the path stay in the settings file: a run takes a snapshot of
+the resolved values when it starts. The snapshot holds the values, and the
+journal of the run names for each value that is not a default the layer it
+came from (user, project or the options of the run); neither holds a path
+of the settings or the path of the checkout. A cloud session runs on another
+machine and finds no settings of yours.
+
 ## Personal data in the records
 
 Gvidanto collects no personal data for anybody. The records of a run can
 still contain some, because they describe your work:
 
 - what you typed: the request and your answers, word for word;
-- the identifier of the Claude Code session that ran the run;
+- the identifier of the Claude Code session that ran the run, also beside a
+  usage limit or a model family that a hook recorded for that session;
+- what the run recorded about models, as fixed words: the model policy it
+  took at its start (the mode, the order of aliases, a list per role, the
+  recovery and report settings), the aliases named for agents and reported
+  back by the Manager, the family of the Manager's model as reported or as
+  seen by a hook, the models passed over with the reason, recorded limits
+  with their reach and reset time, and the kind of an error that ended a
+  turn. No model identifier of your account is stored, only the family, and
+  none of it is verified;
 - GitHub logins: the authors and reviewers of the pull requests it read;
 - the version of your operating system, and paths of your machine where the
   output of a check shows them;
@@ -199,22 +317,41 @@ still contain some, because they describe your work:
   make.
 
 With `--store-branch` the state of the run, with all of that, is pushed to
-the service branch of your repository. Without it, it stays in `.gvidanto/`.
+the service branch of your repository, where everybody who can read the
+repository can read it: the policy snapshot, the models and limits recorded,
+the session identifiers and what the `StopFailure` hook recorded included.
+Without it, it stays in `.gvidanto/`. The settings files themselves, with
+the identity of the project and the path of the checkout, are never part of
+a run and never pushed.
 `/gvidanto:report --share` prints a summary built only from counts, codes,
 the version, the kind of system (the operating system family and the
-version of Python) and rounded durations; it sends nothing, and sharing it
-is up to you.
+version of Python) and rounded durations; about models and recovery it
+holds counts and fixed words only. It sends nothing, and sharing it is up to
+you.
 
 ## How long it is kept, and how to remove it
 
 There is no expiry. Finishing, pausing or closing a run deletes nothing, and
 uninstalling the plugin does not remove the records, the branches, the pull
-requests or the service branch. To remove them, follow
+requests, the service branch or the settings. A run keeps the snapshot of
+the settings it started with for as long as its records exist, whatever you
+change or remove in the settings later. To remove them, follow
 ["Disabling and removal"](GUIDE.md#disabling-and-removal) in the guide: the
 work trees, the `gvidanto/...` branches on your machine and on GitHub, the
 folder `.gvidanto/`, the exclude line and the service branch. What was merged
 into your target branch, and the text of the pull requests, stays in your
 repository like any other history.
+
+- **The settings:** `/gvidanto:config reset --user` and, in a project,
+  `/gvidanto:config reset --project` each show a preview and then remove one
+  file; or delete the settings directory yourself. A file the reset does not
+  read (a symbolic link, a file that is too large) is removed by hand.
+- **The hooks:** they are part of the plugin. Disabling or uninstalling the
+  plugin removes them; what they recorded stays in the records of the run
+  until you remove those.
+- **A service branch:** deleting it on GitHub removes the records, the
+  policy snapshot included, from the repository; clones that fetched it keep
+  their copy until they prune it.
 
 ## Security
 

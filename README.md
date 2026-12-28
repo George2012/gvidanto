@@ -9,14 +9,16 @@ wait for something outside the run.
 
 Free and open source (MIT). It runs inside your own Claude Code session, on
 the plan you already have: no API key, no server, no extra service. It
-works without any configuration: it names a model for each agent from a
-default order, goes on with the next model when one reaches its usage limit,
-and recovers from a limit where the host makes that possible.
-`/gvidanto:config` is optional and only changes preferences for the next run.
+needs no configuration: a run names a model for each agent from a default
+order and goes on with the next model when one reaches its usage limit; a
+run that has to wait at a limit can be continued by a schedule you create,
+inside the agreement you gave and where the host offers one. The optional
+`/gvidanto:config` only changes preferences for the next run.
 
 [Quick start](https://github.com/George2012/gvidanto#the-first-five-minutes) ·
 [How a run works](https://github.com/George2012/gvidanto#how-a-run-works) ·
 [Autonomy and cost](https://github.com/George2012/gvidanto#how-autonomous-it-is-and-what-it-costs) ·
+[Models and usage limits](https://github.com/George2012/gvidanto#models-and-usage-limits-the-defaults) ·
 [Examples](https://github.com/George2012/gvidanto#three-examples) ·
 [Commands](https://github.com/George2012/gvidanto#commands) ·
 [Privacy](https://github.com/George2012/gvidanto/blob/main/docs/PRIVACY.md) ·
@@ -31,32 +33,11 @@ and recovers from a limit where the host makes that possible.
 > [docs/VERIFICATION.md](https://github.com/George2012/gvidanto/blob/main/docs/VERIFICATION.md);
 > the state of every criterion is in
 > [docs/STATUS.md](https://github.com/George2012/gvidanto/blob/main/docs/STATUS.md).
-> New in 0.3.0: a default model order with fallback, recovery after a usage
-> limit, and optional settings. All of it was checked against simulations
-> only: no real usage limit was reached and no host fired a hook
-> (verification report, section 12).
-
-## First run
-
-Install the plugin (the other routes are under "Install" below):
-
-```
-/plugin marketplace add George2012/gvidanto
-/plugin install gvidanto@gvidanto
-```
-
-Start a new session in a repository of yours and give the goal:
-
-```
-/gvidanto:start Add CSV export of the report, with tests and documentation
-```
-
-That is the whole setup. There is no configuration file to write, no setup
-wizard and no question about models. The Manager asks what it needs to know
-about the work and which rights you give (push, pull request, merge,
-wake-ups), in one message, and then carries the plan out phase by phase. The
-run uses the defaults listed under "Defaults" below; nothing has to be
-configured before or after.
+> New in 0.3.0: a default model order with fallback, bounded recovery after
+> a usage limit, two hooks that record, and optional settings. All of it was
+> checked against simulations only: no real usage limit was reached and no
+> host fired a hook (verification report, section 12). A run saved by 0.3.0
+> is not read by 0.2.0 and earlier ("Update, roll back, remove").
 
 ## The first five minutes
 
@@ -93,6 +74,11 @@ configured before or after.
    request, and the merge is yours. That is a good choice for a first real
    task. The plan is shown but not waited on; to approve a plan before
    anything is implemented, start with `--plan-only`.
+
+That is the whole setup. There is no configuration file to write, no setup
+wizard and no question about models: a run uses the defaults listed under
+["Models and usage limits"](https://github.com/George2012/gvidanto#models-and-usage-limits-the-defaults),
+and `/gvidanto:config` is there only if you want other ones.
 
 ## The problem it solves
 
@@ -220,7 +206,8 @@ these:
 - The Manager is your Claude Code session, so a run moves while a session is
   open. When the session ends, the run waits; `/gvidanto:resume` continues it
   from the saved state. A run continues without you only through a schedule
-  that you create yourself and may switch off at any time.
+  that you create yourself and may switch off at any time, and only inside
+  the agreement to wake-ups you gave at the start.
 - It stops and waits for you when a decision is yours: a right it does not
   have, a question only you can answer, a review loop that reached its limit,
   a check that fails after a merge, or anything it cannot verify. It does not
@@ -228,14 +215,18 @@ these:
 - Nothing watches a run. Remote checks are polled for about four minutes;
   when they still run, or a person's approval is missing, the run saves a
   wait and goes on only when you type `/gvidanto:resume` or a wake-up you
-  agreed to reads the facts again.
+  agreed to reads the facts again. The same holds at a usage limit: the
+  plugin's hook or the Manager records it, and a wake-up you agreed to tries
+  again once it is over as recorded, at most three times in a row by
+  default; without the agreement only `/gvidanto:resume` continues.
 - Claude Code's own permission prompts stay as you set them: in the default
   mode it asks you to approve the file edits of the Manager and the
-  Implementer. Gvidanto pre-approves only its own launcher. The launcher
+  Implementer. Gvidanto pre-approves only commands of its own launcher, a
+  fixed list for each skill. The launcher
   is what runs Git, the GitHub CLI and your agreed checks, so those run
   without a prompt of their own; what holds them back is the rights you
   gave. The Implementer is kept to its work tree by instruction, not by a
-  sandbox. The headless sessions of the live checks of this version, made
+  sandbox. The headless sessions of the live checks of version 0.2.0, made
   before the fixes of 0.1.5 were taken in, were started with file edits
   accepted for the session (verification report, section 11).
 - It was shown live with the real agents for plans, phases, checks, reviews,
@@ -251,7 +242,7 @@ these:
   (a dispute, an analysis of repeated failures), the loop limits, or your
   answer to such a stop: these run in the test suite with scripted roles
   only. Runs in several phases and the schedule's recovery were seen with
-  earlier versions (0.1.0 to 0.1.3) and, with a commit of this version
+  earlier versions (0.1.0 to 0.1.3) and, with a commit of version 0.2.0
   made before the fixes of 0.1.5 were taken in, a run of one phase that
   ended in a merge; the verification report says which. The
   [verification report](https://github.com/George2012/gvidanto/blob/main/docs/VERIFICATION.md)
@@ -277,10 +268,14 @@ that.
 - Installed, the plugin adds about 1,100 tokens to the context of every
   session (the estimate of `claude plugin details`); a skill or an agent
   costs more only when it runs.
-- The module does not see your usage. When your limit is reached in the
-  middle of a run, the run keeps its saved state and the action that was
-  cut off is issued again after `/gvidanto:resume` (simulated only: no
-  session has reached a real limit yet).
+- The module does not see your usage. When one model reaches its limit
+  and the host says so, the agents go on with the next model of the run's
+  order. When your limit is reached for every model, or its reach is not
+  known, the run keeps its saved state and waits; the action that was cut
+  off is issued again after `/gvidanto:resume`, or after a wake-up you
+  agreed to once the limit is over as recorded (simulated only: no session
+  has reached a real limit yet). Gvidanto never enables or spends paid
+  usage credits to get past a limit.
 - `--plan-only` and `--simulate` start agents too, but write nothing to
   GitHub (a plan-only run started with `--store-branch` does push its
   records). The offline demo starts no agent and costs nothing.
@@ -294,8 +289,8 @@ that.
 - Claude Code with plugin support (verified with 2.1.351 and 2.1.358)
 - Python 3.11 or newer, standard library only (the suite ran on 3.11 to 3.13
   on Linux with version 0.1.4, and on 3.12 to 3.14 and 3.15.0rc2 on Windows
-  on a commit of this version made before the fixes of 0.1.5 were taken
-  in; see the verification report)
+  on a commit of version 0.2.0 made before the fixes of 0.1.5 were taken
+  in; for version 0.3.0 on 3.13 on Linux; see the verification report)
 - Git 2.32 or newer
 - GitHub CLI (`gh`), signed in for the host of your repository, for runs
   against GitHub (the demo, a simulated run and the fallback do not need it)
@@ -306,9 +301,9 @@ No API key, no third-party AI service, no server and no CI workflow is needed.
 
 | Surface | State |
 | --- | --- |
-| Claude Code in local sessions on Windows 11 | Verified: installation from this repository on GitHub with version 0.1.0; and, on commits of this version made before the fixes of 0.1.5 were taken in, installation from a clone and from the package, runs with the real agents, and a merge by the module in a private sandbox repository (merges in several phases with earlier versions) |
+| Claude Code in local sessions on Windows 11 | Verified: installation from this repository on GitHub with version 0.1.0; and, on commits of version 0.2.0 made before the fixes of 0.1.5 were taken in, installation from a clone and from the package, runs with the real agents, and a merge by the module in a private sandbox repository (merges in several phases with earlier versions) |
 | Claude Code on the web (cloud sessions, Linux) | Verified with earlier versions (0.1.1 to 0.1.3), not repeated with this one: the plugin added to the account, runs started and finished there, and a stopped run continued by a session an hourly schedule started |
-| Linux outside a cloud session | Not tried separately. With earlier versions (up to 0.1.4; verification report, sections 4 and 10) the test suite, the demo and the offline diagnostics ran on Ubuntu inside cloud sessions; for this version no such run is recorded in the report |
+| Linux outside a cloud session | Not tried separately. With earlier versions (up to 0.1.4; verification report, sections 4 and 10) the test suite, the demo and the offline diagnostics ran on Ubuntu inside cloud sessions; for version 0.2.0 no such run is recorded in the report. The test suite of version 0.3.0 ran on Ubuntu inside a cloud session (section 12) |
 | macOS | Not run |
 
 GitHub is the only host the module was tried with (github.com). The
@@ -317,9 +312,10 @@ simulation.
 
 ## Three examples
 
-Each of them was run live while this version was prepared; the verification
+Each of them was run live while version 0.2.0 was prepared; the verification
 report (section 11) records how, on which commit, and what was not repeated
-after the fixes of 0.1.5 were taken in. Examples 2 and 3 start a run: when the
+after the fixes of 0.1.5 were taken in. They were not run again with version
+0.3.0. Examples 2 and 3 start a run: when the
 project still holds an earlier one, close it first, because `start` never
 continues a run and refuses a request of another kind (real or simulated,
 plan only or implementation).
@@ -427,7 +423,10 @@ stops when the pull request is ready, and you merge it yourself.
   where that of your session. `/gvidanto:doctor` also asks `gh` and `claude`
   for their versions; on Windows `taskkill` ends a program that ran past its
   time limit; the commands `demo` and `acceptance` start further Python
-  processes.
+  processes. The plugin also has two hooks, which Claude Code runs when a
+  session starts and when a turn ends with an API error: each starts the
+  same Python program once, and it only records for the session that holds
+  a run.
 - **Sends.** Nothing to the publisher: no telemetry, no analytics, no update
   check. `git` and `gh` talk to the remote of your repository and its GitHub
   host with your own sign-in. Claude, in your own session, reads your request,
@@ -439,6 +438,10 @@ stops when the pull request is ready, and you merge it yourself.
   run is also pushed to the branch `gvidanto/_state/<target>` of your
   repository, where everybody with access to the repository can read it.
   In a public repository the pull requests of a run are public as well.
+  Settings, only if you save any with `/gvidanto:config`, are kept in a
+  private directory of your user account outside the project: a few fixed
+  words, the identity of the project and the path of its checkout. They are
+  never committed and never sent.
 - **Keeps no credentials.** It asks for no key and stores no token.
 - **Deletes nothing for you.** Records, branches and pull requests stay until
   you remove them.
@@ -542,7 +545,10 @@ its records.
 repository. Uninstall the plugin, remove its marketplace, and install from a
 clone that has that commit checked out; the guide has the commands. An older
 version cannot read a run
-that a newer one saved with a later state schema; the
+that a newer one saved with a later state schema: version 0.3.0 saves runs
+with schema 7, which 0.2.0 and earlier refuse, and a run of schema 6 that
+0.3.0 has continued is brought forward and no longer readable by them.
+Finish or close your runs before you go back to an earlier version. The
 [guide](https://github.com/George2012/gvidanto/blob/main/docs/GUIDE.md#rolling-back)
 says which versions share a schema and what the refusal looks like.
 
@@ -558,35 +564,7 @@ where they are. The guide lists what a run leaves behind and how to delete
 it:
 [disabling and removal](https://github.com/George2012/gvidanto/blob/main/docs/GUIDE.md#disabling-and-removal).
 
-## Optional configuration
-
-`/gvidanto:config` shows what the next run would use and where each value
-comes from, with a short numbered menu. Every setting can also be changed
-directly:
-
-```
-/gvidanto:config set models.priority opus,sonnet
-/gvidanto:config set models.strict opus --project
-/gvidanto:config set recovery.auto off
-/gvidanto:config reset models.priority
-```
-
-Options of a run win over your override for the project, which wins over
-your preference for every project, which wins over the built-in defaults;
-the policies of your Claude account and organisation always apply. The
-settings live in a private directory of your user account, outside the
-project and outside the plugin, so they are never committed and survive an
-update of the plugin. A change applies to the **next** run: a run under way
-keeps what it started with. A setting never grants a right.
-
-Settings saved on one device do not configure a cloud session: it runs on
-another machine and finds no settings file. Give the choice with the run
-there instead: `/gvidanto:start --models opus,sonnet …`,
-`--strict-model opus` or `--recovery manual`. The
-[guide](https://github.com/George2012/gvidanto/blob/main/docs/GUIDE.md#settings-gvidantoconfig)
-lists every key.
-
-## Defaults
+## Models and usage limits: the defaults
 
 What a run uses when you configure nothing:
 
@@ -596,8 +574,8 @@ What a run uses when you configure nothing:
 | The Manager's own model | The model your session runs on. Gvidanto cannot switch or verify it; when the session says it runs on another model than the preferred one, you are told once, and you can change it with `/model` |
 | One model reaches its own usage limit, or is not offered to your account | That model is passed over and the next one of the order is used. After its recorded reset the preferred model is used again |
 | A usage limit that covers every model, or whose reach is not known | The run saves its state and waits |
-| Recovery after a usage limit | Automatic, and only inside the agreement to wake-ups you gave at the start: a scheduled wake-up continues once the limit is over as recorded, at most 3 times in a row, 60 minutes apart when no reset time is known. Without that agreement, and always possible: `/gvidanto:resume` |
-| Costs | Plan usage only. Gvidanto never enables or spends paid usage credits and never switches to API credentials; a model that could only run on paid credits is passed over |
+| Recovery after a usage limit | Automatic, and only inside the agreement to wake-ups you gave at the start: a wake-up of a scheduled task you created continues once the limit is over as recorded, at most 3 times in a row, 60 minutes apart when no reset time is known. If you refused wake-ups, nothing recovers by itself. Always possible: `/gvidanto:resume` |
+| Costs | Plan usage only. Gvidanto never enables or spends paid usage credits and never switches to API credentials; a model that could only run on paid credits is passed over for the rest of the run and never tried again |
 | Merge method | The first of squash, merge and rebase that the repository allows |
 | Loop protection | Another diagnostic method after the same error twice, an independent analysis after 3 fix rounds, then 1 more round |
 | Report detail | `standard` |
@@ -605,11 +583,20 @@ What a run uses when you configure nothing:
 The module names a model for each agent it asks the Manager to launch; the
 host decides what really runs. What a run records about models is what the
 session reported or what a hook of the plugin saw, never a verified fact.
+The plugin's two hooks only record: a turn of the session that holds the run
+ended at a rate limit, and the model family that session runs on
+([privacy page](https://github.com/George2012/gvidanto/blob/main/docs/PRIVACY.md#the-hooks)).
+The
+[guide](https://github.com/George2012/gvidanto/blob/main/docs/GUIDE.md#models-usage-limits-and-recovery)
+has every rule.
 
-## An overnight run
+### An overnight run
 
 1. Start the run with its state on a service branch, so that another session
    can find it: `/gvidanto:start --store-branch Add CSV export of the report`.
+   Where the start answers that it cannot read whether a push may deploy, as
+   in a cloud session, it names `--store-deploy-unknown`; the guide says what
+   that option accepts.
 2. When the Manager asks, with the other rights, whether a scheduled or
    background session may continue the run, agree. The agreement ends at the
    time you name, or after 7 days.
@@ -624,7 +611,8 @@ session reported or what a hook of the plugin saw, never a verified fact.
    model, or its reach is not known, the run saves a checkpoint and waits; the
    next wake-up that comes after the recorded reset (or after the cooldown)
    continues it, a bounded number of times. The module cannot see your usage:
-   it acts on what the session or a hook recorded.
+   it acts on what the session or a hook recorded. A task pinned to a model
+   that is itself at its limit cannot wake anything until that limit is over.
 5. In the morning: `/gvidanto:status` says where the run stands and what it
    waits for; `/gvidanto:report` says what it did, including model switches
    and recoveries.
@@ -651,6 +639,38 @@ bills extra usage by itself is decided in your account alone:
   you leave a run unattended. A session that keeps working on paid credits
   never shows Gvidanto a limit, so nothing in the plugin can stop it.
 
+## Optional configuration
+
+Nothing here is needed for a run. `/gvidanto:config` shows what the next run
+would use and where each value comes from, with a short numbered menu. Every
+setting can also be changed directly:
+
+```
+/gvidanto:config set models.priority opus,sonnet
+/gvidanto:config set models.strict opus --project
+/gvidanto:config set recovery.auto off
+/gvidanto:config reset models.priority
+```
+
+Options of a run win over your override for the project, which wins over
+your preference for every project, which wins over the built-in defaults;
+the policies of your Claude account and organisation always apply. The
+settings live in a private directory of your user account, outside the
+project and outside the plugin, so they are never committed and survive an
+update of the plugin. A change applies to the **next** run: a run under way
+keeps what it started with. A setting is one word of a closed vocabulary and
+never grants a right. Only `/gvidanto:config`, which runs only when you type
+it, changes one; the files are ordinary files of your account, so a session
+you allowed to run arbitrary shell commands could edit them too.
+
+Settings saved on one device do not configure a cloud session: it runs on
+another machine and finds no settings file. Give the choice with the run
+there instead: `/gvidanto:start --models opus,sonnet …`,
+`--strict-model opus` or `--recovery manual`. These options are for a new
+run; they never change a run that exists. The
+[guide](https://github.com/George2012/gvidanto/blob/main/docs/GUIDE.md#settings-gvidantoconfig)
+lists every key.
+
 ## Commands
 
 | Skill | What it does |
@@ -675,7 +695,7 @@ Options of `/gvidanto:start`: `--plan FILE`, `--target BRANCH`, `--plan-only`,
 branch), `--merge-method
 merge|squash|rebase`, `--target-checks required` (wait for the remote checks
 of every merge commit on the target branch), the loop counters `--same-error N`, `--fix-rounds N`
-and `--after-analysis N`, and the model choice of this one run: `--models
+and `--after-analysis N`, and the model choice of a new run: `--models
 LIST` (an order of `fable`, `opus`, `sonnet`, `haiku`), `--strict-model
 ALIAS` (only that model, never another) and `--recovery auto|manual`.
 
@@ -743,6 +763,15 @@ waits. `/gvidanto:resume` continues it from the saved state, also in a new
 session; in a fresh clone or a cloud session only for a run started with
 `--store-branch`. A session that ended while an agent worked keeps the run
 for at most two hours; the refusal names the time.
+
+**What happens at a Claude usage limit?** When the host says that one
+model is at its limit, the agents go on with the next model of the run's
+order. When the limit covers everything, or its reach is not known, the run
+saves its state and waits. `/gvidanto:resume` continues it at any time; a
+scheduled task you created continues it once the limit is over as recorded,
+a bounded number of times, if you agreed to wake-ups at the start. Gvidanto
+never spends paid usage credits to go on, and none of this was run against
+a real limit yet.
 
 **Which projects does it work with?** A Git repository on GitHub. The
 module is not tied to a language: it runs the check commands you agree to.
@@ -848,8 +877,11 @@ of a public repository.
   session that goes on by itself. No hook was fired by a host, no scheduled
   task was created for it, and the settings paths ran on Linux only.
 - The module cannot see your usage or select a model. A limit is recorded
-  by the Manager when the host reports one, by the plugin's hook when a turn
-  ends with a rate-limit error, or by you with `limit`. Which model an agent
+  by the Manager when the host reports one for a model, by the plugin's hook
+  when a turn ends with a rate-limit error, or by you with `limit`. The
+  host's hook event carries no time of its own, so a late event of the
+  session that still holds the run is recorded like a fresh one; that
+  session, a wake-up or `/gvidanto:resume` ends the record. Which model an agent
   or the Manager really ran on is recorded as reported, never verified.
 - No unattended operation is guaranteed. Recovery needs a scheduled task
   that you create and that Gvidanto cannot see; a task has one pinned model,

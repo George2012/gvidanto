@@ -578,7 +578,8 @@ what carries them over.
 **Almost everything in this section is simulated.** Version 0.3.0 was
 developed on 2026-12-27 (UTC) in one cloud session (Claude Code on the web,
 Claude Code 2.1.358) on Ubuntu 24.04.5 with Python 3.11.18, 3.12.3 and
-3.13.18 and Git 2.43.0, on a checkout of this repository. The plugin under
+3.13.18 and Git 2.43.0, on a checkout of this repository, and was then
+brought onto version 0.2.0 (P9), also in a cloud session. The plugin under
 development was not installed in a session and drove no run. No Claude usage
 limit was reached, on purpose or otherwise. No host fired a hook of the
 plugin. No scheduled task was created. No session ran in a terminal, in the
@@ -607,7 +608,7 @@ most of this ran; every other row is a real environment.
 | Interactive CLI (terminal) | NOT RUN | NOT RUN | NOT RUN | NOT RUN | NOT RUN | NOT RUN | NOT RUN |
 | Desktop application | NOT RUN | NOT RUN | NOT RUN | NOT RUN | NOT RUN | NOT RUN | NOT RUN |
 | Background session on a local machine | NOT RUN | NOT RUN | NOT RUN | NOT RUN | NOT RUN | NOT RUN | NOT RUN |
-| Cloud session (Claude Code on the web) | TO BE FILLED BY THE INTEGRATOR: LIVE VERIFIED or NOT RUN, from whether the agent tool of the cloud development session accepted a `model` alias | NOT RUN | NOT RUN for 0.3.0 (a plain recorded limit and the owner's resume ran live with 0.1.3, section 9) | NOT RUN | NOT RUN | NOT RUN | NOT RUN as a skill; settings of another device are not there by design |
+| Cloud session (Claude Code on the web) | LIVE VERIFIED for the host's side and the alias `sonnet` only (table below); NOT RUN with the plugin: no run of this version named a model to a Manager there | NOT RUN | NOT RUN for 0.3.0 (a plain recorded limit and the owner's resume ran live with 0.1.3, section 9) | NOT RUN | NOT RUN | NOT RUN | NOT RUN as a skill; settings of another device are not there by design |
 | Scheduled task in the cloud | NOT RUN | NOT RUN | NOT RUN | NOT RUN (a schedule finished a stopped run with 0.1.1, section 7; never from a usage limit) | UNSUPPORTED: every wake-up is a new session, and only the limited session itself can go on | NOT RUN | UNSUPPORTED by design: the skill runs only when the owner types it; that a scheduled prompt cannot invoke it was not observed |
 | Local scheduled task | NOT RUN | NOT RUN | NOT RUN | NOT RUN | UNSUPPORTED, as above | NOT RUN | UNSUPPORTED by design, as above; not observed |
 | Plugin hooks fired by a host, on any surface | not applicable | not applicable | not applicable | not applicable | NOT RUN | NOT RUN | not applicable |
@@ -617,13 +618,16 @@ most of this ran; every other row is a real environment.
 
 | Check | What ran | Result |
 | --- | --- | --- |
-| The suite on Linux on the commit of this version | TO BE FILLED BY THE INTEGRATOR: the command, the commit, and for each of Python 3.11, 3.12 and 3.13 the number of tests, failures, errors and skipped tests | TO BE FILLED BY THE INTEGRATOR |
-| The manifest, the marketplace file and the hooks file | TO BE FILLED BY THE INTEGRATOR: `claude plugin validate .` with `CLAUDE_CONFIG_DIR` in a temporary directory, and its result | TO BE FILLED BY THE INTEGRATOR |
-| A model alias given to the agent tool | TO BE FILLED BY THE INTEGRATOR: whether the agent tool of the cloud development session accepted a `model` alias for a subagent, which alias, and what the session could and could not see of the model that ran | TO BE FILLED BY THE INTEGRATOR |
+| The suite on Linux on the commit of this version | `python -m unittest discover -s tests` on Linux with Python 3.13, on the final commit of the pull request of this version | The run and its counts follow the last commit, so they are quoted in the pull request and not here; no count is written into this file. Python 3.12 is run by the owner separately; no other version and no other system is claimed for this version |
+| The manifest, the marketplace file and the hooks file | `claude plugin validate .`, also with `--profile directory --strict`, with `CLAUDE_CONFIG_DIR` in a temporary directory, on the final commit of the pull request | The results are quoted in the pull request, for the same reason. The command checks the files; it fires no hook and submits nothing (D-112) |
+| A model alias given to the agent tool, Cloud session | The agent tool of the cloud development session was given a `model` alias for a subagent | In the cloud session that built this version, the agent tool accepted the alias `sonnet` for a subagent, and that subagent's own system prompt named a Sonnet model; the module took no part in this, and no alias other than `sonnet` was tried. This shows that the host took one alias in one session; it does not show the module's directive reaching a Manager, a fallback, or which model a run would get |
 
 The suite passing is a live fact about the module on Linux, not about any
 host behaviour: its content is the simulations below. Nothing else of this
-version was verified live.
+version was verified live. The offline demo, `doctor --allow-self`, the
+offline acceptance and the two package builds of the final commit are run
+by the integrator and recorded in the pull request as well; none of them
+meets a host, a usage limit or a hook.
 
 ### Run by hand
 
@@ -643,10 +647,10 @@ setting was exercised only by the tests.
 | Behaviour | What ran | What it shows, and what it does not |
 | --- | --- | --- |
 | The model directive (D-117) | `tests/test_engine_recovery.py` (`ModelDirectiveTest`, `ManagerModelTest`), `tests/test_models.py`, `tests/test_guide.py`, `tests/test_definitions.py` | Every agent action names the model, the fallbacks and the commands for a refusal; the guide tells the Manager to pass the model and never to choose one; a strict run names no fallback and refuses a session known to be on another model. The roles are scripted: no host was given an alias, and which model would run is not shown |
-| Fallback to the next model and back (D-118) | `ModelDirectiveTest`, with a fake clock | `fable`, then `opus`, then `sonnet`, and `fable` again after the recorded reset; with the return switched off the fallback stays; an unavailable or paid model does not come back by itself; a role whose own list is used up waits. The limits are records typed into the module, not limits of an account |
+| Fallback to the next model and back (D-118) | `ModelDirectiveTest`, with a fake clock | `fable`, then `opus`, then `sonnet`, and `fable` again after the recorded reset; with the return switched off a role stays on the models that were never passed over and does not move back up, and only when none of those is left are the models whose limit is over as recorded used again; an unavailable or paid model does not come back by itself, and a model recorded as paid stays so whatever is recorded later and is not cleared by `resume`; a role whose own list is used up waits. The limits are records typed into the module, not limits of an account |
 | The result that is out when a model or a limit is recorded | `HeldResultTest`, `tests/test_state.py` | It is accepted once, for the revision it was issued at, and refused after a later save |
 | The wait at a shared or unknown limit, and recovery by a wake-up (D-119) | `WakeUpRecoveryTest`, `RaceTest`, `FreshCloneTest`, `StageTest`, `EarlierRunTest`; `tests/test_survey.py`, `tests/test_render.py` | A wake-up ends an eligible limit and nothing else: not before the recorded reset or the cooldown, not without the agreement, not in manual recovery, not while paused, not behind a decision of the owner, not past the bound on attempts; two wake-ups at once recover once; a session in a fresh clone recovers a run on a service branch; a limit at each stage of a phase is recovered without a second push, pull request or merge; a run of schema 6 is left as it was. The clock is fake, GitHub is the simulator, the origin is local, and the "wake-up" is the test calling `continue`: no schedule existed |
-| Native continuation and the hooks (D-120) | `tests/test_hooks.py` | A synthetic `StopFailure` event with `rate_limit` for the lease holder's session records a limit once; other error kinds are no limit; a hook of another session, a stale one or another project changes nothing; the family of the model is kept; the limited session ends its own limit when it calls the module again, bounded; the command never fails. **A synthetic event proves only the module's side of the path**: that a host sends such an event for a plugin hook, in which sessions, with which fields, and that an interactive session really continues at the reset, is taken from the Claude Code documentation and was not observed |
+| Native continuation and the hooks (D-120) | `tests/test_hooks.py` | A synthetic `StopFailure` event with `rate_limit` for the lease holder's session records a limit once; other error kinds are no limit; a hook of another session, a stale one or another project changes nothing, with the lease checked on the state the record is saved against; an event marked as a subagent's or a teammate's (`agent_id`, `teammate_name`) writes nothing although it carries the Manager's session identifier (`test_an_event_of_a_subagent_or_teammate_never_writes_for_the_manager`); the family of the model is kept; the limited session ends its own limit when it calls the module again, bounded, not while paused and not when the owner refused wake-ups; the command never fails. A late copy of an event of the session that still holds the run is recorded like a new one, because the host's event carries no generation (`test_a_late_event_of_the_session_that_still_holds_the_run_cannot_be_told_from_a_new_one`): SIMULATED, and no host event was observed, so whether a host ever delivers an event late or twice, or fires `StopFailure` inside a subagent, is not known and not stated in its documentation. **A synthetic event proves only the module's side of the path**: that a host sends such an event for a plugin hook, in which sessions, with which fields, and that an interactive session really continues at the reset, is taken from the Claude Code documentation and was not observed |
 | Settings (D-121) | `tests/test_config.py`, `tests/test_configcli.py`, `StartSettingsTest`, `tests/test_cli.py` | The closed vocabulary, the layers, the model choice as one unit, the project identity, a foreign and a damaged file, the lock, the reset with its token, the menu, untrusted words refused, a start that stores the resolved values or refuses unreadable settings before anything is written. Real files in temporary directories on Linux; `tests/_support.py` sets `GVIDANTO_CONFIG_HOME`, so no test reads the developer's own settings. The Windows and macOS locations are computed in code that never ran on those systems |
 | No paid usage (D-123) | `NoPaidContinuationTest` | No source of the module sets, reads or spends paid usage, and the guide tells the Manager never to accept it. This is a check of the sources, not of an account |
 | The report and the doctor (D-122) | `tests/test_report.py`, `tests/test_doctor.py` | The block "Models and recovery" from stored records, and the doctor's rows for the settings, the policy of the next run, the hooks and usage credits (always `NOT_RUN`) |
@@ -675,3 +679,9 @@ setting was exercised only by the tests.
   pinned for it.
 - A cloud task continuing a run kept in the local store of a machine.
 - Hooks in the fallback installation.
+- Telling a late hook event of the session that still holds the lease from
+  a fresh one: the host's event carries no generation and no time, and
+  Claude Code does not state that `prompt_id` identifies one delivery, so
+  the module does not use it.
+- Recording, by a hook, a rate limit that stops only a subagent: an event
+  marked as a subagent's is ignored; the Manager records such a limit.

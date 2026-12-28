@@ -5,8 +5,8 @@ continues an **already running** Gvidanto project when nobody is in a session
 (R-WAIT-5, R-WAIT-7, R-WAIT-8). Gvidanto never creates, changes or deletes a
 scheduled task itself: you create it, you disable it.
 
-Status in this version: an hourly task made from this template ran in Claude
-Code on the web against a private sandbox repository. The schedule itself
+Status: with earlier versions (0.1.1 to 0.1.3) an hourly task made from this
+template ran in Claude Code on the web against a private sandbox repository. The schedule itself
 started the sessions; one of them continued and finished a run whose first
 session had been stopped, and the others refused as described below
 (`docs/VERIFICATION.md`, section 7). Pull-request events as triggers were not

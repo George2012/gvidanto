@@ -115,7 +115,13 @@ and the pull requests stay as they are, and the rule above holds: an earlier
 version refuses a run that a later state schema saved. Versions 0.1.3, 0.1.4,
 0.1.5 and 0.2.0 share state schema 6, so a run moves between them in both
 directions; 0.1.2 and earlier cannot read a run that 0.1.3 or a later version
-saved. The copy of your claude.ai account, which cloud sessions load, follows
+saved. Version 0.3.0 has state schema 7: a run it starts or saves is refused
+by 0.2.0 and every earlier version, and a run of schema 6 is brought forward
+when 0.3.0 saves it and is then no longer readable by them either. Finish or
+close your runs before you roll back from 0.3.0, and update every place that
+continues a run before you start one. The settings and the hooks of 0.3.0
+mean nothing to an earlier version: it reads no settings and has no hooks.
+The copy of your claude.ai account, which cloud sessions load, follows
 the repository; choosing an earlier commit there was not tried.
 
 ### Local, from a clone or from the package
@@ -480,7 +486,13 @@ shell, and GitHub is read and written only through REST with `gh api`.
 - **GitHub's own rules stay in force.** Required checks, approvals and branch
   rules are obeyed, never bypassed.
 - **No global setting is changed.** Permission prompts of Claude Code stay as
-  you configured them; the skills pre-approve only the launcher of the module.
+  you configured them. The skills pre-approve only commands of the module's
+  launcher, each skill a fixed list: `start` and `resume` the commands
+  `start`, `step`, `submit`, `resume`, `answer`, `order`, `archive`, `limit`
+  and `status`; `continue` the commands `continue`, `submit`, `step` and
+  `limit`; every other skill its own command alone. So only the `config`
+  skill pre-approves `config` and only the `pause` skill `pause`, and no
+  skill pre-approves `hook`, the package or the fallback commands.
 - **What protects what.** The tool lists of the agents are the control: the
   Planner, the Reviewer and the Expert can only read, the Implementer can only
   edit files. That the Implementer keeps to its work tree, and that the
@@ -897,6 +909,12 @@ instructions are fixed:
 - hand the result in with `--model ALIAS` when it can tell which model the
   subagent ran on, and without it otherwise; never guess.
 
+The guide the module prints with every action says where an option may be
+added to a command, and the skills refer to it: for a run with a policy,
+`--manager-model` on the commands the Manager runs; for the result of an
+agent action that named a model, `--model` as well. Nothing else is added
+to a command the guide names.
+
 **The Manager's own model** is the model of your session. The module cannot
 switch it. The skills pass what the host states about it
 (`--manager-model`), and a hook of the plugin may see it when a session
@@ -943,23 +961,42 @@ once.
 **Return to the preferred model.** A model passed over for its usage limit
 is used again from its recorded reset time; without a recorded time, after
 the cooldown, and at most as often as the attempts allow when it is recorded
-as limited again each time. The journal then notes the switch back
-(`returned`). With `models.return_preferred off` a model that was passed
-over stays so until you type `/gvidanto:resume`.
+as limited again each time. With `models.return_preferred off` a role does
+not move back up its order: a model that was passed over stays so while the
+role still has a model that was never passed over. Only when none of those
+is left are the models whose limit is over as recorded used again, so that a
+role is not left without any model; a wait for models can therefore end by a
+wake-up in this mode too. `/gvidanto:resume` clears the records at any time.
+
+A switch is written to the journal (`model_switched`, as `fallback` or
+`returned`) when the next action of the role is issued with the other model,
+not when the limit of a model is recorded. The action that was out keeps
+the model it was issued with, so the result that still comes for it is
+recorded with what it was asked to run on (`model_used`, `requested`).
 
 **Paid and unavailable models.** A model recorded as `unavailable` or `paid`
 never comes back by itself. `/gvidanto:resume` clears the records for a
 limit and for `unavailable`, so those models are tried again; a model
-recorded as `paid` stays passed over for the whole run. Gvidanto never
+recorded as `paid` stays passed over for the whole run. That record is
+final: a later record of the same model as limited or unavailable changes
+nothing, a reset time or a cooldown never applies to it, and `resume` does
+not clear it. The other way round, a model first recorded as limited or
+unavailable and later as `paid` becomes `paid` and stays so. Gvidanto never
 enables or spends paid usage credits and never switches to API credentials.
 
 **Strict mode never downgrades.** With a strict policy no fallback is named
 for any agent; when the strict model cannot be used, the run waits. A
-Manager session whose model is known and is another one is refused:
-`/gvidanto:start` and `/gvidanto:resume` answer with what to do (switch the
-session with `/model`, or start a run with another policy), and a wake-up
-continues nothing. A session whose model is not known is not refused: the
-module cannot verify it, and the status says so.
+Manager session whose model is known and is another one is refused: a new
+run is not started, `/gvidanto:resume` and every later command of the run
+answer with what to do (switch the session with `/model`, or start a run
+with another policy), and a wake-up continues nothing. A session whose
+model is not known is not refused: the module cannot verify it, and the
+status says that the Manager's model is not known and cannot be verified.
+
+The model options of `/gvidanto:start` belong to a new run. A `start` in a
+project that already holds a run never continues or changes that run
+(D-113), whatever options it carries: the policy of a run is the one it
+took when it started.
 
 **Automatic recovery.** A wake-up you agreed to (`/gvidanto:continue`, from
 the scheduled task you created) ends a recorded usage limit only when all of
@@ -985,8 +1022,10 @@ Otherwise the wake-up changes nothing and says exactly why. Each automatic
 recovery counts as one attempt; a result the run accepts afterwards starts
 the count again. When the attempts are used up without an accepted result,
 that is journalled once (`recovery_exhausted`) and only `/gvidanto:resume`
-continues. `/gvidanto:resume` works at any time, whatever the limit says,
-and resets the count.
+continues. That one entry is the only thing a refused wake-up ever writes:
+every other refusal leaves the run byte for byte as it was.
+`/gvidanto:resume` works at any time, whatever the limit says, and resets
+the count.
 
 The question about wake-ups at the start says all this in a sentence, so
 that the agreement covers it: there is no second question, and no default is
@@ -1001,9 +1040,15 @@ limit resets, by default
 ([interactive mode](https://code.claude.com/docs/en/interactive-mode)). When
 the plugin's hook recorded the limit for exactly that session and the same
 session calls the module again, its model evidently answers: the module ends
-that limit, with recovery automatic, not paused, and within the same number
-of attempts. This needs no wake-up and so no agreement to wake-ups; no other
-session can use it.
+that limit when all of this holds: recovery is automatic for the run
+(`recovery.auto`), the limit was recorded by the hook for exactly this
+session, the run is not paused, fewer automatic attempts than
+`recovery.max_attempts` were made, and you did not refuse wake-ups at the
+start. A refusal is manual operation, and in manual operation nothing
+recovers by itself, this path included. No wake-up is involved, so the
+agreement does not have to be granted or still in force: a run whose
+agreement has ended, or that was never asked, goes on this way. It counts
+as one automatic attempt, and no other session can use it.
 
 **A pause survives everything.** `/gvidanto:pause` is your instruction. A
 paused run is not continued by a wake-up, by a hook or by a session going on
@@ -1030,17 +1075,63 @@ runs `python3 "<plugin>/scripts/gvidanto.py" hook <event>`:
 Claude Code runs a plugin's hooks for every session, so a hook does nothing
 unless all of this fits: the event names a session and a directory inside a
 project with a run, that run is active and has a model policy, and its lease
-is in force and held by exactly the session of the event. A hook of another
-session, of a session whose lease ended, or of another project changes
-nothing. Of the event only the session, the directory, the kind of the error
-and the family of the model are used; no text of the host is stored. A hook
+is in force and held by exactly the session of the event. The lease is
+checked on the same state the record is saved against, so a hook that is
+overtaken by another save writes nothing. A hook of another session, of a
+session whose lease ended or was taken over, or of another project changes
+nothing. An event the host marks as coming from a subagent or an in-process
+teammate (a non-empty `agent_id` or `teammate_name`) is ignored before
+anything of a run is read: such an agent shares the Manager's session
+identifier, and its failed turn or its start is not the Manager's.
+`agent_type` alone is no such mark, because Claude Code documents that a
+main session started with `--agent` carries it too. Of the event only the
+session, the directory, these two marks, the kind of the error and the
+family of the model are used; no text of the host and no identifier other
+than the session's is stored
+(the [privacy page](PRIVACY.md#the-hooks) lists what is discarded). A hook
 never starts a run, grants nothing and ends no pause, and the command always
-ends with exit code 0, so a hook can never break a session.
+ends with exit code 0, so a hook can never break a session. With `--json`
+the command says what it did: `stop-failure` answers `limit_recorded`,
+`interruption_recorded` or `ignored`, `session-start` answers
+`manager_recorded`, `unchanged` or `ignored`.
+
+A hook opens no network connection. For a run kept on a service branch,
+what `stop-failure` records is saved like every other save of such a run:
+the branch is fetched and the new state is pushed to it. `session-start`
+records nothing for such a run, because a session start neither fetches nor
+pushes.
+
+**A late event cannot be told from a fresh one.** The host's hook input
+carries no time and no generation of its own. Claude Code documents a
+`prompt_id`, the identifier of the user prompt being processed, absent
+until the first user input; it does not state whether that identifier is
+stable across a retry, a second delivery or a session that goes on after a
+limit, and one prompt can meet more than one real limit. So it cannot
+safely identify a generation, and the module reads it nowhere. Whether the
+host ever delivers an event late or twice is not stated in its
+documentation either. What the module checks is the
+run, that the lease is in force, and that its owner is exactly the session
+of the event, on the very state it saves against (the revision is checked).
+An event of a session that lost the lease - it expired, or another session
+took the run over, which moves the generation of the lease - is ignored. A
+late `StopFailure` of the session that still holds the lease is therefore
+recorded as a limit of unknown reach, like a fresh one. That session ends
+the record itself at its next call of the module (counted as an automatic
+attempt, bounded by `recovery.max_attempts`), or a wake-up or
+`/gvidanto:resume` does (`tests/test_hooks.py`; no host event was observed).
+
+**A limit that stops only a subagent is not recorded by a hook.** That
+follows from the rule about marked events. The Manager records it with the
+`limit --model` command its action names, or the action is issued again
+when its result is overdue. Whether the host runs `StopFailure` inside a
+subagent at all is not stated in its documentation.
 
 Where there are no hooks:
 
 - **The fallback installation** has none: Claude Code loads a plugin's
-  hooks, not a copy inside the project.
+  hooks, not a copy inside the project, so no `hooks/` directory is copied,
+  and `/gvidanto-doctor` reports the row `recovery.hooks` as `UNSUPPORTED`
+  there.
 - **Where `python3` is not on `PATH`** (the skills then use `python` or
   `py -3`, a hook has only the one command), the hook fails and the host
   ignores it.
@@ -1135,7 +1226,12 @@ decides all three keys, and they are never mixed across layers.
 
 **Next run only.** A run takes a snapshot of the resolved settings when it
 starts. Changing a setting never changes a run under way;
-`/gvidanto:pause` is what stops a run at once. A setting never grants a
+`/gvidanto:pause` is what stops a run at once. While the checkout holds an
+active run, the display compares it with what a new run would get: every
+setting of the snapshot that differs is listed as "this run" and "next
+run" (the models, the role lists, the recovery, the merge method, the
+target checks, the loop limits and the report settings), or one line says
+that the run uses what a new run would get. A setting never grants a
 right (push, pull request, merge, deployment, spending, unattended
 execution) and never weakens a rule of the repository or of the host.
 
@@ -1175,11 +1271,12 @@ origin shares the override, whatever it really holds.
 When the identity changes, the override of the old identity would no longer
 apply. Where that can be seen it is never passed over in silence: if you add
 or change the `origin` of a checkout from which an override was saved, the
-display, `config validate` and `/gvidanto:doctor` report an override "saved
-under an earlier identity", and a start is refused until you remove it with
-`config reset --project` (preview, then confirmation) and set it again. The
-same holds for a project file that names another project, for example a
-copied one. Two cases cannot be seen and lose the override without a
+display, `config validate` (not valid) and `/gvidanto:doctor` (`FAIL`)
+report an override "saved under an earlier identity", and a start is refused
+until you remove it with `config reset --project` (preview, then
+confirmation) and set it again. The same holds for a project file that
+names another project, for example a copied one: it is not applied, and it
+blocks a start in the same way. Two cases cannot be seen and lose the override without a
 message: a directory recognised by its path that was moved or renamed, and a
 renamed repository that is cloned anew somewhere else. Check
 `/gvidanto:config` after such a change.
@@ -1262,7 +1359,13 @@ accepts. The Manager never chooses for you.
 **Who can change a setting.** Only you: by typing `/gvidanto:config`, which
 Claude never invokes on its own (D-082, D-121), or by running the launcher's
 `config` yourself. The skill puts only words of the closed forms on the
-command line and approves no other command. An agent, the content of a pull
+command line and approves no other command. It is also the only skill that
+approves `config`: the `start` and `resume` skills approve `start`, `step`,
+`submit`, `resume`, `answer`, `order`, `archive`, `limit` and `status`, the
+`continue` skill `continue`, `submit`, `step` and `limit`. A Manager driving
+a run is therefore not pre-approved to run `config`, `hook`, `pause`, the
+package or the fallback commands: Claude Code asks you first, as your own
+permission settings say. An agent, the content of a pull
 request, a file of the project, a scheduled prompt, a wake-up and the
 project's own instructions cannot change a setting: no action of a run and
 no other skill writes one, and the Manager is told to treat such text as
@@ -1404,16 +1507,16 @@ the plugin takes the same commands by hand; every command of a run takes
 | `scripts/gvidanto.py actions` | Print the closed list of actions and who performs each |
 | `scripts/gvidanto.py version` | Print the version; with `--json` also the state schema this version reads and writes |
 | `scripts/gvidanto.py observe` | A read-only look at one pull request as the merge gate sees it (`--pr N`) |
-| `scripts/gvidanto.py start` | Start a run (`--text` or `--request-json`, `--plan`, `--target`, `--plan-only`, `--simulate`, `--store`, `--store-public`, `--store-deploy-unknown`, `--merge-method`, `--target-checks`; the model choice of this run: `--models`, `--strict-model`, `--recovery`; `--manager-model`) |
+| `scripts/gvidanto.py start` | Start a run (`--text` or `--request-json`, `--plan`, `--target`, `--plan-only`, `--simulate`, `--store`, `--store-public`, `--store-deploy-unknown`, `--merge-method`, `--target-checks`; the model choice of the new run: `--models`, `--strict-model`, `--recovery`; `--manager-model`). It never continues or changes a run that exists |
 | `scripts/gvidanto.py step` | Perform the module's own actions and print the next one (`--manager-model`) |
 | `scripts/gvidanto.py submit` | Hand in the result of the pending action (`--action`, `--revision`, `--result-file` or `--empty`; `--model` with the alias the agent ran on, as the Manager reports it; `--manager-model`) |
 | `scripts/gvidanto.py status` | Where the run stands; changes nothing (`--target`) |
 | `scripts/gvidanto.py pause` | Pause before the next external action (`--target`) |
 | `scripts/gvidanto.py limit` | Record a Claude usage limit: of unknown reach by default, `--shared` for every model, `--model` for one model with `--reason` (`limit`, `unavailable`, `paid`); `--until` with the reset time |
-| `scripts/gvidanto.py resume` | Continue from the stored state; clears a recorded limit and the models passed over for a limit or as unavailable (`--target`, `--manager-model`) |
+| `scripts/gvidanto.py resume` | Continue from the stored state; clears a recorded limit and the models passed over for a limit or as unavailable, never one recorded as `paid` (`--target`, `--manager-model`) |
 | `scripts/gvidanto.py continue` | The continuation handler of a wake-up (`--manager-model`) |
 | `scripts/gvidanto.py config` | Show the settings, or change one: `show`, `diff`, `validate`, `set KEY VALUE`, `reset KEY`, `reset`, `menu N` (`--project`, `--user`, `--confirm`). Needs no run and takes effect for the next one |
-| `scripts/gvidanto.py hook` | For the plugin's hooks: takes one event of the host from standard input (`stop-failure` or `session-start`), prints nothing without `--json` and always ends with exit code 0 |
+| `scripts/gvidanto.py hook` | For the plugin's hooks: takes one event of the host from standard input (`stop-failure` or `session-start`), prints nothing without `--json` and always ends with exit code 0. A stale or unrelated event answers `ignored` and changes nothing |
 | `scripts/gvidanto.py answer` | Your answer to a stop that needs you: `fix` or `stop-phase` (`--revision`, `--result-file` or `--note`) |
 | `scripts/gvidanto.py order` | Your order to carry out a plan that was made for a plan only (`--execute`, `--result-file`) |
 | `scripts/gvidanto.py archive` | Close the active run on your word (`--result-file`, `--target`); deletes nothing |
@@ -1486,6 +1589,17 @@ likely to meet:
   needs the session to go on at the reset, a wake-up, or you.
 - A scheduled task has one pinned model and is no fallback chain. Gvidanto
   cannot see whether a task exists, which model it has or how often it runs.
+- The host's hook event carries no time or number of its own, so the
+  module cannot tell a late `StopFailure` of the session that still holds
+  the run from a fresh one: it is recorded as a limit of unknown reach,
+  which that session ends at its next call of the module, within the bound
+  on automatic attempts, or which a wake-up or `/gvidanto:resume` ends. An
+  event of a session that lost the lease is ignored ("The hooks"). The
+  host's `prompt_id` is not used: its documentation does not state that it
+  identifies one delivery.
+- An event marked as a subagent's or a teammate's is ignored by the hooks,
+  so a rate limit that stops only a subagent is recorded by the Manager, as
+  its action says, or the action is issued again when overdue.
 - The hooks record only a turn that ended with a rate-limit error, with
   unknown reach; they are absent in the fallback and where `python3` is not
   on `PATH`. A limit the host shows only as a message, with no failed turn,
@@ -1495,8 +1609,12 @@ likely to meet:
   cooldown, a bounded number of times.
 - Settings stay on the device that saved them: a cloud session starts from
   the defaults unless the options of `/gvidanto:start` say otherwise. Any
-  process with unrestricted shell access under your account can edit the
-  settings files ("Settings").
+  process with unrestricted shell access under your account, a session you
+  allowed to run arbitrary commands included, can edit the settings files
+  ("Settings"). The identity of a project is the `origin` URL of the local
+  checkout and is not checked against GitHub; an override is lost without a
+  message when a directory recognised by its path is moved, or a renamed
+  repository is cloned anew.
 - Billing is outside the plugin. It cannot see whether paid usage credits
   are on and cannot stop a session that the host continues at a cost.
 - A run in the local store cannot be handed over to a fresh clone; use

@@ -2,7 +2,7 @@
   "name": "gvidanto",
   "displayName": "Gvidanto",
   "version": "0.3.0",
-  "description": "Autonomous multi-agent development manager: plans a task in phases, implements it, runs your checks, reviews every pull request independently, and merges only with your permission.",
+  "description": "Autonomous multi-agent development manager: plans a task in phases, implements it, runs your checks, reviews every pull request independently, and merges only with your permission. Falls back to another model at a usage limit and supports scheduled recovery where the host allows it.",
   "author": {
     "name": "George2012",
     "url": "https://github.com/George2012"

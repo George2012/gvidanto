@@ -23,8 +23,9 @@ marks of an agent, the kind of the error and the family of the model are
 used: no text and no identifier of the host is stored beyond the session
 that already holds the lease. The event carries no generation: a late copy
 of an event of the session that holds the run again cannot be told from a
-new one (the identifier of the prompt does not change when a session goes
-on after a limit, so it does not tell them apart either). Whatever happens, the caller ends with exit code 0: the host
+new one. The identifier of the prompt is not used for that: the host does
+not say whether it stays the same when an event is delivered again or a
+session goes on after a limit, and one prompt can meet more than one limit. Whatever happens, the caller ends with exit code 0: the host
 ignores the output, and a hook must never break a session.
 """
 

@@ -429,6 +429,103 @@ class CapabilityStatusTest(unittest.TestCase):
                         self.assertNotRegex(note, r"^(?:Simulated|Offline only)|\bOffline only\b")
 
 
+class HooksAndSettingsDisclosureTest(unittest.TestCase):
+    """P10, D-120, D-121: the public pages say what the hooks, the settings and the skills really do."""
+
+    PAGES = ("docs/PRIVACY.md", "SECURITY.md", "README.md", "docs/GUIDE.md")
+
+    def test_no_public_page_says_the_plugin_has_no_hooks_or_approves_the_whole_launcher(self) -> None:
+        """Sentences that were true before version 0.3.0 and are false since."""
+        retired = (
+            "ships no hooks",
+            "has no hooks and",
+            "pre-approves only its own launcher",
+            "pre-approve only the launcher of the module",
+            "pre-approve the commands of the module's own launcher",
+            "The usage limit is not noticed by the module",
+        )
+        for name in self.PAGES:
+            flat = " ".join(text_of(name).split())
+            for phrase in retired:
+                with self.subTest(page=name, phrase=phrase):
+                    self.assertNotIn(phrase, flat)
+
+    def test_the_privacy_page_names_both_hooks_what_they_use_and_what_they_never_store(self) -> None:
+        import json
+
+        declared = sorted(json.loads((ROOT / "hooks" / "hooks.json").read_text(encoding="utf-8"))["hooks"])
+        self.assertEqual(declared, ["SessionStart", "StopFailure"])
+        privacy = text_of("docs/PRIVACY.md")
+        self.assertIn("## The hooks", privacy)
+        flat = " ".join(privacy.split())
+        for event in declared:
+            self.assertIn(f"`{event}`", flat)
+        # The marks of a subagent or teammate are read and never stored; the text of an event is not read.
+        from gvidanto import hooks
+
+        for field in (*hooks.AGENT_FIELDS, "session_id", "cwd", "error_details", "last_assistant_message",
+                      "transcript_path", "prompt_id"):
+            with self.subTest(field=field):
+                self.assertIn(f"`{field}`", flat)
+        for needed in ("hooks/hooks.json", "service branch", "GVIDANTO_CONFIG_HOME", "lease"):
+            with self.subTest(needed=needed):
+                self.assertIn(needed, flat)
+
+    def test_the_hook_reads_only_the_fields_the_privacy_page_says_it_uses(self) -> None:
+        """Every key the handler takes from an event, by its source: nothing else of the host is read."""
+        import re
+
+        source = (ROOT / "gvidanto" / "hooks.py").read_text(encoding="utf-8")
+        read = set(re.findall(r'event\.get\("([a-z_]+)"\)', source))
+        self.assertEqual(read, {"hook_event_name", "session_id", "cwd", "error", "model"})
+        self.assertIn("event.get(field)", source)  # the marks of an agent, from hooks.AGENT_FIELDS
+        self.assertEqual(source.count("event.get("), len(read) + 1)
+        self.assertNotIn("event[", source)
+
+    def test_the_pages_say_where_the_settings_are_kept_and_how_to_remove_them(self) -> None:
+        for name in ("docs/PRIVACY.md", "docs/GUIDE.md"):
+            flat = " ".join(text_of(name).split())
+            for needed in ("GVIDANTO_CONFIG_HOME", "config reset --user", "config reset --project"):
+                with self.subTest(page=name, needed=needed):
+                    self.assertIn(needed, flat)
+
+    def test_the_skills_approve_what_the_privacy_page_lists(self) -> None:
+        """The page names the commands start and resume approve; the frontmatter is the fact."""
+        flat = " ".join(text_of("docs/PRIVACY.md").split())
+        for name, absent in (("start", ("config", "hook", "pause")), ("resume", ("config", "hook", "pause")),
+                             ("continue", ("config", "hook", "resume", "start"))):
+            front = text_of(f"skills/{name}/SKILL.md").split("---")[1]
+            approved = sorted(set(re_commands(front)))
+            for command in approved:
+                with self.subTest(skill=name, command=command):
+                    self.assertIn(f"`{command}`", flat)
+            for command in absent:
+                with self.subTest(skill=name, absent=command):
+                    self.assertNotIn(command, approved)
+
+    def test_both_manifests_carry_one_description_that_names_fallback_and_recovery_without_a_promise(self) -> None:
+        import json
+
+        plugin = json.loads((ROOT / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8"))
+        market = json.loads((ROOT / ".claude-plugin" / "marketplace.json").read_text(encoding="utf-8"))
+        (entry,) = market["plugins"]
+        self.assertEqual(plugin["description"], entry["description"])
+        text = plugin["description"]
+        self.assertIn("Autonomous multi-agent development manager", text)  # the positioning of D-111 stays
+        self.assertIn("another model at a usage limit", text)
+        self.assertIn("scheduled recovery where the host allows it", text)
+        for promise in ("guarantee", "unlimited", "always", "unattended"):
+            self.assertNotIn(promise, text.lower())
+        self.assertIn("/gvidanto:config", text_of("README.md").split("## ")[0])
+
+
+def re_commands(front: str) -> list[str]:
+    """The launcher subcommands a skill's frontmatter approves."""
+    import re
+
+    return re.findall(r'scripts/gvidanto\.py" ([a-z-]+) \*\)', front)
+
+
 class RetiredWordingTest(unittest.TestCase):
     """Review round 5 of P4, F3: ``owner_extends`` is named only where old states are refused and in history."""
 
