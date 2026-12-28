@@ -1081,7 +1081,7 @@ def upgrade(value: Any) -> Any:
             # Nothing is added to a run under way: it names no model and recovers from no limit by itself.
             value["policy"] = None
             value["recovery"] = {key: item for key, item in models.new_recovery().items()
-                                 if key not in ("since", "step", "issue")}  # those came with schema 9
+                                 if key not in ("since", "step", "issue", "waited")}  # those came with schema 9
             if limit is not None:
                 value["limit"] = {**limit, "scope": "unknown", "source": "owner", "session": None}
     if isinstance(value, dict) and value.get("schema") == 7:
@@ -1120,7 +1120,7 @@ def _to_schema_9(value: dict[str, Any]) -> dict[str, Any]:
     rules = policy.get("recovery") if isinstance(policy, dict) else None
     added = {"intervals", "long_interval_minutes", "max_wait_days", "reset_margin_minutes"}
     if isinstance(rules, dict) and added & set(rules) or isinstance(recovery, dict) and (
-        {"since", "step", "issue"} & set(recovery)
+        {"since", "step", "issue", "waited"} & set(recovery)
     ):
         return value
     if isinstance(policy, dict) and isinstance(rules, dict):
@@ -1134,11 +1134,11 @@ def _to_schema_9(value: dict[str, Any]) -> dict[str, Any]:
         skipped = recovery.get("skipped")
         if isinstance(skipped, dict):
             skipped = {
-                key: {**item, "since": None, "began": None, "resets": 0}
-                if isinstance(item, dict) and not {"since", "began", "resets"} & set(item) else item
+                key: {**item, "resets": 0, "began": None, "regular": None, "waited": 0}
+                if isinstance(item, dict) and not {"resets", "began", "regular", "waited"} & set(item) else item
                 for key, item in skipped.items()
             }
-        value = {**value, "recovery": {**recovery, "skipped": skipped, "since": None, "step": 0, "issue": None}}
+        value = {**value, "recovery": {**recovery, "skipped": skipped, "since": None, "step": 0, "issue": None, "waited": 0}}
     return {**value, "schema": 9}
 
 

@@ -18,7 +18,7 @@ from typing import Any, Callable, Iterator
 from gvidanto import actions, proc
 from gvidanto import lease as leases
 from gvidanto.clock import seconds_between
-from gvidanto.errors import GvidantoError, LeaseHeld, WorkStopped
+from gvidanto.errors import GvidantoError, LeaseHeld, StoreUnwritable, WorkStopped
 from gvidanto.recovery import record_hold
 
 
@@ -55,6 +55,11 @@ class Holding:
                 yield
         finally:
             self._beat = None
+        if saved["tried"] is not None:
+            # The last save of the lease was not confirmed and no beat came after it. When it arrived, the
+            # result is saved on top of it; when that cannot be read now, the save of the result finds out.
+            with contextlib.suppress(GvidantoError, OSError):
+                self._arrived(state, saved, self.store.load(state["project_id"]))
 
     def _awake(self, seconds: float) -> None:
         """Sleep, as every wait for remote results does, and keep the lease of the work under way."""
@@ -70,9 +75,10 @@ class Holding:
         stops, and what it computed is not saved. A store that cannot be
         read or written now (a remote that does not answer, a busy lock)
         says neither: the lease is not renewed yet, and the next beat tries
-        again for as long as it is in force. No error of the store itself
-        leaves here, because the caller would take it for one of the program
-        that is running.
+        again for as long as it is in force. When the lease ends meanwhile,
+        :class:`StoreUnwritable` carries the last error of the store to the
+        engine, which raises that: on its own it would be taken for an error
+        of the program that is running.
         """
         now = self.clock()
         held = {"lease": saved["lease"]}
@@ -90,16 +96,12 @@ class Holding:
             on_record = saved["lease"] or {}
             last = on_record if on_record.get("generation") == leases.generation(state) else state["lease"]
             if leases.status({"lease": last}, self.owner, self.clock()) != leases.MINE:
-                raise WorkStopped(
-                    "the lease of the run ended and could not be renewed; the work is not recorded and is done again"
-                ) from error
+                # Going on would record nothing and doing the work again would end here again.
+                raise StoreUnwritable(error) from error
 
     def _save_lease(self, state: dict[str, Any], saved: dict[str, Any], now: str) -> None:
         fresh = self.store.load(state["project_id"])
-        if saved["tried"] is not None and fresh["revision"] == state["revision"] + 1 and (
-            _content(fresh) == _content(saved["tried"])
-        ):
-            self._follow(state, saved, fresh)  # the save before arrived; only its answer was lost
+        if self._arrived(state, saved, fresh):
             return
         if fresh["revision"] != state["revision"] or self.store.active_project() != state["project_id"]:
             raise WorkStopped(
@@ -114,6 +116,15 @@ class Holding:
         saved["tried"] = copy.deepcopy(new)
         self.store.save(new, expected_revision=fresh["revision"])
         self._follow(state, saved, new)
+
+    def _arrived(self, state: dict[str, Any], saved: dict[str, Any], fresh: dict[str, Any]) -> bool:
+        """Whether ``fresh`` is the save of the lease whose answer was lost; ``state`` then follows it."""
+        if saved["tried"] is None or fresh["revision"] != state["revision"] + 1 or (
+            _content(fresh) != _content(saved["tried"])
+        ):
+            return False
+        self._follow(state, saved, fresh)
+        return True
 
     @staticmethod
     def _follow(state: dict[str, Any], saved: dict[str, Any], new: dict[str, Any]) -> None:

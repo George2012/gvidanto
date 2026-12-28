@@ -199,7 +199,7 @@ class SelectionMatrixTest(unittest.TestCase):
                     chosen["recovery"].update(intervals=None, reset_margin_minutes=0)  # exactly at the reset
                     order = order_of(chosen, level, *([author] if author else []))
                     recovery = models.new_recovery()
-                    recovery["skipped"] = {item: {"reason": reason, "at": T0, "until": until, "tries": 0, "since": None, "began": None, "resets": 0}
+                    recovery["skipped"] = {item: {"reason": reason, "at": T0, "until": until, "tries": 0, "resets": 0, "began": None, "regular": None, "waited": 0}
                                            for item in over}
                     self.assertEqual(models.eligible(chosen, recovery, "reviewer", T1, order=order), usable)
                     choice = models.choose(chosen, recovery, "reviewer", T1, order=order)
@@ -213,7 +213,7 @@ class SelectionMatrixTest(unittest.TestCase):
     def test_strict_and_haiku(self) -> None:
         strict, recovery = policy(models__strict=O), models.new_recovery()
         strict["recovery"]["reset_margin_minutes"] = 0
-        recovery["skipped"] = {O: {"reason": "limit", "at": T0, "until": T5H, "tries": 0, "since": None, "began": None, "resets": 0}}
+        recovery["skipped"] = {O: {"reason": "limit", "at": T0, "until": T5H, "tries": 0, "resets": 0, "began": None, "regular": None, "waited": 0}}
         order = order_of(strict, "sensitive", O)
         self.assertEqual(models.choose(strict, recovery, "reviewer", T1, order=order),
                          {"model": None, "fallbacks": [], "preferred": O, "reason": "none_eligible"})
@@ -273,7 +273,7 @@ class SecondReviewTest(unittest.TestCase):
         self.assertEqual(self.second(policy(roles__reviewer=[O]), used), [O])
         chosen = policy()
         recovery = models.new_recovery()
-        recovery["skipped"] = {name: {"reason": "limit", "at": T0, "until": T5H, "tries": 0, "since": None, "began": None, "resets": 0} for name in (F, S)}
+        recovery["skipped"] = {name: {"reason": "limit", "at": T0, "until": T5H, "tries": 0, "resets": 0, "began": None, "regular": None, "waited": 0} for name in (F, S)}
         choice = models.choose(chosen, recovery, "reviewer", T1, order=self.second(chosen, used))
         self.assertEqual((choice["model"], choice["fallbacks"]), (O, []))
 

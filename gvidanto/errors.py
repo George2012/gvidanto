@@ -132,12 +132,24 @@ class StoreConflict(StateError):
 
 
 class WorkStopped(StoreConflict):
-    """The run moved, or its lease ended, while the module worked on it: the work ends and is not recorded.
+    """The run moved while the module worked on it: the work ends, and the run is read again.
 
     Raised from the beat of a running program (``gvidanto.holding``). No
     check and no request to GitHub catches it, so it is never read as a
     failure of the program it stopped.
     """
+
+
+class StoreUnwritable(Exception):
+    """The lease ended because the store refused every save meanwhile; ``error`` is what the store said.
+
+    It only carries that error past the running program, and is no expected
+    failure itself: the engine raises ``error`` in its place.
+    """
+
+    def __init__(self, error: BaseException) -> None:
+        super().__init__(str(error))
+        self.error = error
 
 
 class LeaseHeld(StateError):

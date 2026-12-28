@@ -104,6 +104,12 @@ _SKIP_TEXT = {
 }
 
 
+def _wait_over(new: dict[str, Any], now: str) -> None:
+    """End the recorded limit of ``new``; how long the run stood at it is added to the time it waited."""
+    new["recovery"]["waited"] = models.waited_seconds(new["recovery"], new["limit"], now)
+    new["limit"] = None
+
+
 def _agent_roles(waited: str) -> list[str]:
     """The roles whose models the run needs for what comes next: the role of an agent action, otherwise none.
 
@@ -496,7 +502,7 @@ class Recovery:
         skipped = new["recovery"]["skipped"]
         roles = _agent_roles(self.next_action(new, ignore_pause=True).name)
         if all(any(name not in skipped for name in routing.order_for(new, role)) for role in roles):
-            new["limit"] = None
+            _wait_over(new, now)
             return [{"event": "model_wait_ended"}]
         limit["until"] = recorded_reset(new)
         return self._note_used_up(new)
@@ -583,7 +589,7 @@ class Recovery:
         if limit["scope"] != "model" and limit["until"] is None:
             recovery["step"] += 1  # the next record without a reset time waits for the next interval
         recovery["issue"] = None  # what goes on is handed out anew, also with the same model
-        new["limit"] = None
+        _wait_over(new, now)
         if new["wait"] is not None and new["wait"]["state"] == "WAIT_LIMIT":
             new["wait"] = None
         return [{
@@ -678,9 +684,12 @@ class Recovery:
                 recovery["since"] = models.extended_since(
                     state["policy"]["recovery"], step=recovery["step"], since=recovery["since"], now=now)
         issued = new["counters"].get("held_from")
+        begun = earlier["at"] if earlier is not None and (until is not None or state["policy"] is None) else now
+        if state["policy"] is not None and begun == now:
+            _wait_over(new, now)
         new["limit"] = {
             # Without a reset time the waiting time counts from this record, not from an older one.
-            "at": earlier["at"] if earlier is not None and (until is not None or state["policy"] is None) else now,
+            "at": begun,
             "until": until,
             "revision": issued if isinstance(issued, int) else state["revision"],
             "scope": scope,
@@ -821,7 +830,7 @@ class Recovery:
             return self._after_record()  # recorded already: nothing changes
         entry = skipped[alias] = models.new_skip(
             policy, known, reason=reason, until=until, now=now, over=over, anew=by == "owner" and until is not None,
-            attempt=state["recovery"]["last_attempt_at"],
+            waited=models.waited_seconds(state["recovery"], state["limit"], now),
         )
         events: list[dict[str, Any]] = [
             {"event": "model_skipped", "model": alias, "reason": reason, "until": until, "tries": entry["tries"],

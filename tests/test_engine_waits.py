@@ -163,7 +163,7 @@ class UnknownResetTest(Waits):
                 self.assertIsNone(role)
                 self.note(self.engine().limit(model="opus"))
                 skip = self.recovery()["skipped"]["opus"]
-                self.assertEqual((skip["tries"], skip["began"]), (0, self.clock()))
+                self.assertEqual((skip["tries"], skip["began"]), (0, 0))
                 self.clock.advance(30 * MINUTE - 1)
                 self.assertNotEqual(self.step().action["inputs"]["model"], "opus")
                 self.clock.advance(1)
@@ -224,6 +224,58 @@ class UnknownResetTest(Waits):
                     self.implemented(on_fable if of == "fable" else first, session=None, model=named)
                     self.assertIn("opus", self.recovery()["skipped"])
                     self.assertEqual(self.events("model_recovered"), [])
+
+    def test_a_result_from_before_the_end_of_the_limit_ends_no_row_at_the_current_revision(self) -> None:
+        """Issued on fable while opus was limited, and handed in after opus was due: the issue is what is dated."""
+        self.to_implement()
+        result = self.note(self.engine().limit(model="opus"))
+        self.assertEqual(result.action["inputs"]["model"], "fable")
+        self.clock.advance(31 * MINUTE)
+        # A record that leaves the work alone is saved after opus was due, at a later revision.
+        store = self.store()
+        state = store.load("demo-1")
+        recovery = state["recovery"]
+        self.assertEqual((recovery["issue"]["model"], recovery["issue"]["at"]), ("fable", "2030-01-01T00:00:00Z"))
+        recovery["manager"] = {"model": "sonnet", "source": "reported", "session": None, "at": self.clock()}
+        store.save(state, expected_revision=state["revision"])
+        write(Path(result.action["inputs"]["worktree"]) / "app.py", APP + BYE)
+        done = self.note(self.engine().submit("IMPLEMENT", self.state()["revision"], json.dumps({"summary": "bye"}),
+                                              model="opus"))  # the Manager names a model it was not issued with
+        self.assertEqual(done.action["action"], "REVIEW")
+        self.assertIn("opus", self.recovery()["skipped"])
+        self.assertEqual(self.events("model_recovered"), [])
+
+    def test_a_reported_reset_while_the_run_works_on_counts_no_days(self) -> None:
+        """Four days each time, the run working on with fable: opus is tried again after every one of them."""
+        result = self.answer(self.submit(self.start(), survey_payload()))
+        self.submit(self.submit(result, plan_payload()), {})
+        self.clock.advance(leases_module.AGENT_SECONDS)
+        result = self.note(self.engine(session=WAKE).step())
+        for resets in range(5):
+            self.assertEqual(result.action["inputs"]["model"], "opus")
+            result = self.engine(session=WAKE).model_report(
+                "IMPLEMENT", result.action["expected_revision"], "opus", "limit", shifted(self.clock(), 4 * DAY))
+            self.assertEqual(result.action["inputs"]["model"], "fable")
+            skip = self.recovery()["skipped"]["opus"]
+            self.assertEqual((skip["resets"], skip["waited"]), (resets, 0))
+            self.clock.advance(4 * DAY + 2 * MINUTE)
+            result = self.note(self.engine(session=WAKE).step())
+        self.assertEqual(self.events("model_given_up"), [])
+
+    def test_the_time_a_run_waits_is_counted_once_however_the_wait_ends(self) -> None:
+        self.settings = FakeSettings({"models.strict": "opus"})
+        self.to_implement()
+        self.note(self.engine().limit(model="opus"))
+        self.clock.at(self.next_try())
+        self.wake()
+        self.assertEqual(self.recovery()["waited"], 30 * MINUTE)
+        self.clock.advance(HOUR)  # work
+        self.note(self.engine(session=WAKE).limit())
+        self.clock.advance(10 * MINUTE)
+        self.note(self.engine(session=WAKE).limit("2030-01-02T00:00:00Z"))
+        self.clock.advance(5 * MINUTE)
+        self.note(self.engine().resume())
+        self.assertEqual((self.recovery()["waited"], self.state()["limit"]), (45 * MINUTE, None))
 
     def test_a_strict_model_starts_a_new_row_after_its_own_success(self) -> None:
         self.settings = FakeSettings({"models.strict": "opus"})
@@ -663,31 +715,71 @@ class LongWorkTest(MergeScenario):
                     result = self.prepared()
                     self.clock.advance(leases_module.AGENT_SECONDS)
                     engine = self.flaky(error, 2, arrives=arrives)
+                    runs = self.counted(engine)
                     done = self.note(engine.submit("IMPLEMENT", result.action["expected_revision"],
                                                    json.dumps({"summary": "x"})))
                     self.assertTrue(self.failed)
                     self.assertEqual(done.action["action"], "REVIEW", done.action)
                     self.assertEqual([item["status"] for item in self.events("verified")], ["PASS"])
+                    self.assertEqual(len(runs), 1)
 
-    def test_a_lease_that_ends_while_the_store_does_not_answer_stops_the_work(self) -> None:
+    @staticmethod
+    def counted(engine: Any) -> list[bool]:
+        """One entry for every time ``engine`` runs the checks of the phase."""
+        runs, real = [], engine._verify
+
+        def verified(*args: Any) -> Any:
+            runs.append(True)
+            return real(*args)
+
+        engine._verify = verified
+        return runs
+
+    def test_a_lost_answer_at_the_last_beat_does_not_repeat_the_check(self) -> None:
         result = self.prepared()
         self.clock.advance(leases_module.AGENT_SECONDS)
-        engine = self.flaky(self.ERRORS["no answer"], 10**6, minutes=6)
-        real, stopped = engine._renew, []
-
-        def renew(state: dict[str, Any], saved: dict[str, Any]) -> None:
-            try:
-                real(state, saved)
-            except WorkStopped:
-                stopped.append(True)
-                engine._save_lease = lambda *args: None  # the remote is back for the second go
-                engine._renew = lambda *args: None
-                raise
-
-        engine._renew = renew  # type: ignore[method-assign]
+        engine = self.flaky(self.ERRORS["no answer"], 1, arrives=True)
+        renew = engine._renew
+        engine._renew = lambda *args: None if self.failed else renew(*args)  # no beat comes after the lost one
+        runs = self.counted(engine)
         done = self.note(engine.submit("IMPLEMENT", result.action["expected_revision"], json.dumps({"summary": "x"})))
-        self.assertEqual((stopped, done.action["action"]), ([True], "REVIEW"))
-        self.assertEqual([item["status"] for item in self.events("verified")], ["PASS"])
+        self.assertEqual((done.action["action"], len(self.failed), len(runs)), ("REVIEW", 1, 1))
+
+    def test_a_store_that_stays_unwritable_ends_the_work_with_its_own_error(self) -> None:
+        """Reads answer and every save of the lease is refused until it ends: one run of the check, no second."""
+        for name, error in self.ERRORS.items():
+            with self.subTest(error=name):
+                self.setUp()
+                result = self.prepared()
+                self.clock.advance(leases_module.AGENT_SECONDS)
+                engine = self.flaky(error, 10**6, minutes=6)
+                runs = self.counted(engine)
+                with self.assertRaises(type(error())) as caught:
+                    engine.submit("IMPLEMENT", result.action["expected_revision"], json.dumps({"summary": "x"}))
+                self.assertEqual(str(caught.exception), str(error()))
+                self.assertIs(type(caught.exception), type(error()))
+                self.assertEqual(len(runs), 1)
+                self.assertEqual((self.events("verified"), self.record()["stage"], self.pulls()), ([], "VERIFY", []))
+                # The store takes saves again: the same check is made once more, and the run goes on.
+                again = self.engine(session="session-one")
+                runs = self.counted(again)
+                self.assertEqual((self.note(again.step()).action["action"], len(runs)), ("REVIEW", 1))
+
+    def test_a_lock_that_stays_busy_at_the_end_does_not_repeat_the_check(self) -> None:
+        result = self.prepared()
+        engine = self.engine(session="session-one")
+        runs, real = self.counted(engine), engine.store.save
+
+        def save(state: dict[str, Any], **options: Any) -> Any:
+            if runs:
+                raise StoreConflict("the store is busy")
+            return real(state, **options)
+
+        self.clock.advance(leases_module.AGENT_SECONDS)
+        engine.store.save = save  # type: ignore[method-assign]
+        with self.assertRaises(StoreConflict):
+            engine.submit("IMPLEMENT", result.action["expected_revision"], json.dumps({"summary": "x"}))
+        self.assertEqual(len(runs), 1)
 
     def test_a_stale_generation_is_refused_also_at_the_right_revision(self) -> None:
         self.to_implement()
@@ -772,8 +864,29 @@ class LongWorkOnABranchTest(LongWorkTest):
     def test_the_result_of_an_agent_stays_acceptable_when_its_check_was_interrupted(self) -> None:
         self.skipTest("the comparison is the one of the local store")
 
-    def test_a_lease_that_ends_while_the_store_does_not_answer_stops_the_work(self) -> None:
-        self.skipTest("the comparison is the one of the local store")
+    def test_a_push_that_is_declined_ends_the_work_with_its_own_error(self) -> None:
+        """The real push of the service branch, refused by the remote from the first check on."""
+        result = self.prepared()
+        self.clock.advance(leases_module.AGENT_SECONDS)
+        engine = self.beating(6, session="session-one")
+        runs = self.counted(engine)
+        hook = self.origin / "hooks" / "update"
+        hook.parent.mkdir(exist_ok=True)
+        real = engine._verify
+
+        def verified(*args: Any) -> Any:
+            hook.write_text('#!/bin/sh\ncase "$1" in *_state*) echo "push declined" >&2; exit 1;; esac\n',
+                            encoding="utf-8", newline="\n")
+            hook.chmod(0o755)
+            return real(*args)
+
+        engine._verify = verified
+        with self.assertRaises(GitError) as caught:
+            engine.submit("IMPLEMENT", result.action["expected_revision"], json.dumps({"summary": "x"}))
+        self.assertIn("declined", str(caught.exception) + str(caught.exception.detail))
+        self.assertEqual((len(runs), self.events("verified"), self.pulls()), (1, [], []))
+        hook.unlink()
+        self.assertEqual(self.note(self.engine(session="session-one").step()).action["action"], "REVIEW")
 
     def test_a_short_check_saves_no_extra_commit(self) -> None:
         result = self.prepared()

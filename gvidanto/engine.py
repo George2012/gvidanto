@@ -73,6 +73,7 @@ from gvidanto.errors import (
     StateError,
     StateTracked,
     StoreConflict,
+    StoreUnwritable,
     UsageError,
     ValidationError,
 )
@@ -1097,6 +1098,8 @@ class Engine(recovering.Recovery, Holding, Merging, Rounds):
                 )
             lease_events = self._take_lease(new, now)
             events = lease_events + handler(new, pending, obj, now)
+        except StoreUnwritable as stopped:
+            raise stopped.error
         except ValidationError as error:
             if actions.spec_for(action_name).actor == actions.ACTOR_AGENT:
                 self._result_refused(state, pending, error, now)
@@ -1309,8 +1312,10 @@ class Engine(recovering.Recovery, Holding, Merging, Rounds):
             new["pause_requested"] = False
             events.append({"event": "resumed"})
         if new["limit"] is not None:
+            if new["policy"] is not None:
+                new["recovery"]["waited"] = models.waited_seconds(new["recovery"], new["limit"], now)
+                new["recovery"]["issue"] = None  # what goes on is handed out anew
             new["limit"] = None
-            new["recovery"]["issue"] = None  # what goes on is handed out anew
             events.append({"event": "limit_cleared"})
         if new["policy"] is not None:
             # The owner says: try again. Models passed over for a limit or as unavailable are tried
@@ -1993,9 +1998,17 @@ class Engine(recovering.Recovery, Holding, Merging, Rounds):
             # A performer may have stored the intent of an external write on the way:
             # ``new`` then carries the revision of that save.
             self.store.save(new, expected_revision=new["revision"], events=events)
-        except (_NotSent, StoreConflict):
-            # Somebody changed the run since it was read, a pause for example.
-            # Nothing that was not sent is sent now; the loop reads the run again.
+        except StoreUnwritable as stopped:
+            # The run did not move: it cannot be saved. Nothing was sent, and the store's own words are the answer.
+            raise stopped.error
+        except _NotSent:
+            return  # the run changed since it was read, a pause for example: the loop reads it again
+        except StoreConflict:
+            # Somebody saved first: nothing that was not sent is sent now, and the loop reads the run again.
+            # A run that did not move could not be saved for another reason (a lock that stays busy):
+            # doing the same work again would end the same way.
+            if self._stands(new):
+                raise
             return
         if pending.name == "MERGE_CHECK":
             record = new["execution"]["phases"][str(pending.phase_id)]
@@ -2004,6 +2017,13 @@ class Engine(recovering.Recovery, Holding, Merging, Rounds):
                 # merge that follows at once in this step, on exactly this saved
                 # run, may be sent on it.
                 self._decided = (new["project_id"], str(pending.phase_id), record["merge"]["head"], new["revision"])
+
+    def _stands(self, state: dict[str, Any]) -> bool:
+        """Whether the stored run is still the active one at the revision of ``state``."""
+        project_id = state["project_id"]
+        return self.store.active_project() == project_id and (
+            self.store.load(project_id)["revision"] == state["revision"]
+        )
 
     def _intend(self, state: dict[str, Any], key: str, kind: str, phase_id: str, intent: dict[str, Any], now: str) -> None:
         """Store the intent of an external write before it is sent (R-STORE-4).

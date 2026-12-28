@@ -1086,11 +1086,14 @@ you name a later end; then only you continue. The status names no next try
 that would come after it. A limit that covers every model or whose reach is not
 known, and the limit of one model, count their tries apart. The count, its
 beginning and the settings are stored with the run: a restart or another
-session finds the same moments. A reset time you record starts a new row. Reset
-times the Manager reports again and again without a result in between end
-after the same number of days. While the run works on with another model, the
-days of the limited one stand still; when it is given up, the journal says
-so and `/gvidanto:resume` brings it back.
+session finds the same moments. A reset time you record starts a new row. For
+one model only the time counts in which the run itself waited at a limit:
+while it works on with another model the days stand still, and only the
+number of tries (37 with the defaults) ends the row. Reset times the Manager
+reports again and again without a result in between are bounded the same
+way; each is waited for however far away it is, and from the third in a row
+on the days count. When a model is given up, the journal says so and
+`/gvidanto:resume` brings it back.
 
 Settings of an earlier version keep their meaning: when you set
 `recovery.max_attempts` or `recovery.cooldown_minutes`, an unknown reset is
