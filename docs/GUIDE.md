@@ -570,6 +570,26 @@ shell, and GitHub is read and written only through REST with `gh api`.
    runs the agreed checks on the target as fetched.
 9. Only then does the next phase start, from the updated target.
 
+**Which remote results count.** The gate and the check after the merge read
+the results of one commit the same way:
+
+- Every result counts, required or not. Two workflows that both call a job
+  `test` give two results, and a green one never hides a red one.
+- A re-run replaces the earlier result when GitHub shows that it is a new
+  attempt of the same job of the same workflow run ("Re-run jobs" on GitHub
+  does that). When a check failed and passed on one commit and GitHub shows no
+  such proof - other CI services publish none - the run stops and says so
+  instead of guessing (`ci_ambiguous`): push a new commit, or merge yourself.
+- The results are complete only when every workflow run of the commit has
+  finished. A job that waits for the build is not there yet while the build
+  runs; the run waits for it.
+- The module reads the triggers in the files under `.github/workflows/`. A
+  workflow that starts for this commit has to appear before the results count.
+  One that starts only for tags, on a schedule or by hand is not waited for:
+  when no workflow applies, your agreed local checks decide. Triggers written
+  in a way the module does not understand in full prove nothing, and a change
+  that removes a trigger does not remove the check for itself.
+
 **The checks of the target branch after a merge.** A green pull request says
 nothing about the commit the merge made: it is another commit. So after a
 merge the module reads the check runs and statuses of exactly the merge commit
@@ -582,13 +602,15 @@ later commit on the target:
 | Checks are running | The run waits (`WAIT_CHECKS`), up to 24 hours; `/gvidanto:resume` or an agreed wake-up reads them again, in any session |
 | A check failed or was cancelled | The run stops; the next phase does not start. Repair the target or run the check again on GitHub, then `/gvidanto:resume` |
 | The results could not be read (no answer, a rate limit, no access) | The run stops and names what was not read; unread results never count as passed |
-| Nothing was reported | By default the phase goes on and the journal says that no result was reported. With `--target-checks required` the run waits for a result and never takes silence for a pass |
+| A check failed and passed, without proof of a re-run | The run stops; look at both results, run the failed workflow again on GitHub, then `/gvidanto:resume` |
+| A workflow that a push to the target starts has not appeared | The run waits for it, as for a running check |
+| Nothing was reported, and no workflow is known to start for it | By default the phase goes on and the journal says that no result was reported. With `--target-checks required` the run waits for a result and never takes silence for a pass |
 
-"A result" means the results reported when the commit is read. The module
-does not know which checks your repository starts for a commit of the target:
-with `--target-checks required`, a first check that has already passed
-counts, also when a slower one has not been created yet. A check that is
-running or queued is waited for, and a failed one stops the run.
+The module knows only the workflows of GitHub Actions and what their files
+say. Of another CI service it sees what has been reported when the commit is
+read: with `--target-checks required`, a first check that has already passed
+counts, also when a slower one of that service has not been created yet. A
+check that is running or queued is waited for, and a failed one stops the run.
 
 Use `/gvidanto:start --target-checks required ...` when your repository runs
 its checks on the target branch after a merge and you want every phase to

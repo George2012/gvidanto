@@ -23,6 +23,7 @@ from gvidanto.errors import GitHubError
 from gvidanto.github import Automation, BranchRules, GitHub, PullRequest, RepoFacts, Review
 from gvidanto.grants import Permit
 from gvidanto.textutil import quoted_names
+from gvidanto.triggers import Scope
 
 # -- reasons for a refusal ------------------------------------------------------
 LEASE = "lease"
@@ -49,6 +50,7 @@ NO_CHECKS = "no_checks"
 CI_STALE = "ci_stale"
 CI_NOT_REPORTED = "ci_not_reported"
 CI_REQUIRED_MISSING = "ci_required_missing"
+CI_AMBIGUOUS = "ci_ambiguous"
 CI_PENDING = "ci_pending"
 CI_FAILURE = "ci_failure"
 CI_DENIED = "ci_denied"
@@ -308,11 +310,13 @@ def decide(expected: Expected, observed: Observed) -> Decision:
             refuse(CI_STALE, "the remote results belong to another commit")
         elif outcome == ciwait.SUCCESS:
             notes.append(f"remote results: {results.reason}")
-        elif outcome == ciwait.NO_CI:
+        elif outcome in (ciwait.NO_CI, ciwait.NOT_APPLICABLE):
+            why = "no remote CI" if outcome == ciwait.NO_CI else results.reason
             if local_ok:
-                notes.append("no remote CI; the agreed local checks passed on this commit")
+                notes.append(f"{why}; the agreed local checks passed on this commit")
             elif not expected.local_checks_agreed:
-                refuse(NO_CHECKS, "there is no remote CI and no agreed set of local checks")
+                refuse(NO_CHECKS, f"there is no agreed set of local checks, and {why}" if outcome != ciwait.NO_CI
+                       else "there is no remote CI and no agreed set of local checks")
         elif outcome == ciwait.NOT_REPORTED:
             if observed.automation is None:
                 pass  # nobody knows whether workflows exist; the unread fact is already a refusal
@@ -322,6 +326,8 @@ def decide(expected: Expected, observed: Observed) -> Decision:
                 refuse(CI_NOT_REPORTED, results.reason)
         elif outcome == ciwait.REQUIRED_MISSING:
             refuse(CI_REQUIRED_MISSING, results.reason)
+        elif outcome == ciwait.AMBIGUOUS:
+            refuse(CI_AMBIGUOUS, results.reason)
         elif outcome == ciwait.PENDING:
             refuse(CI_PENDING, results.reason)
         elif outcome == ciwait.FAILURE:
@@ -395,11 +401,14 @@ def observe(
     expected: Expected,
     *,
     results: Callable[..., ciwait.Results] = ciwait.read_once,
+    scope: Callable[[Automation, PullRequest], Scope] | None = None,
 ) -> Observed:
     """Read everything the decision needs, now. A read that fails becomes a line in ``errors``.
 
     ``results`` reads the remote results of the head commit; the default
     reads once and never sleeps. Pass :func:`gvidanto.ciwait.wait` to wait.
+    ``scope`` says which workflows can report for that commit; without it
+    every active workflow may.
     """
     errors: list[str] = []
     found: dict[str, Any] = {}
@@ -423,11 +432,14 @@ def observe(
     reviews = read("reviews", lambda: tuple(github.list_reviews(expected.pr_number)))
     outcome = None
     if pull is not None:
+        workflows: Any = True
+        if automation is not None:
+            workflows = scope(automation, pull) if scope is not None else bool(automation.workflows)
         outcome = results(
             github,
             pull.head_sha,
             required=rules.required_checks if rules is not None else (),
-            workflows=bool(automation.workflows) if automation is not None else True,
+            workflows=workflows,
         )
     return Observed(
         pull=pull,
@@ -446,9 +458,10 @@ def check(
     expected: Expected,
     *,
     results: Callable[..., ciwait.Results] = ciwait.read_once,
+    scope: Callable[[Automation, PullRequest], Scope] | None = None,
 ) -> tuple[Decision, Observed]:
     """Read fresh facts and decide."""
-    observed = observe(github, expected, results=results)
+    observed = observe(github, expected, results=results, scope=scope)
     return decide(expected, observed), observed
 
 

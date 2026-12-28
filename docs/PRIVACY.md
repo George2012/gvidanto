@@ -192,7 +192,7 @@ limit is recorded by the Manager or by you.
 - `gh api` sends REST requests to the GitHub host named by the URL of your
   remote `origin`: github.com, or your GitHub Enterprise host. It reads the
   repository, its branches and their rules, pull requests, reviews, checks,
-  workflows, deployments and environments, and for `/gvidanto:doctor` the
+  workflows with their runs and jobs, deployments and environments, and for `/gvidanto:doctor` the
   login you are signed in with. It writes only what the next section lists.
 - Your checks and your commit hooks can use the network like any program you
   run; what they send is up to them.

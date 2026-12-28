@@ -386,6 +386,7 @@ class Hub:
         self.values: dict[str, Any] = dict(
             get_pull=pull(), branch_rules=BranchRules(branch="main"), automation=Automation(),
             repo_facts=RepoFacts(REPO, "main", private=False), list_reviews=[], list_check_runs=[], list_statuses=[],
+            list_workflow_runs=[], list_jobs=[],
             list_comments=[Comment(1, "APPROVED, merge it")],
         )
         self.values.update(values)

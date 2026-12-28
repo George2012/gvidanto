@@ -195,6 +195,14 @@ BLOCKS: Mapping[str, Block] = {
         "results of the merge commit again.",
         "Do you want to repair the target branch, or run the check again?",
     ),
+    "target_checks_unclear": Block(
+        "the checks of the target branch disagree on the merge commit",
+        "The merge is on the target branch. A check of the merge commit failed and passed, and GitHub does not show "
+        "that the later result is a new attempt of the same job, so neither is taken for the answer. The next phase "
+        "does not start. Look at both results on GitHub; when the target branch is in order, run the failed workflow "
+        "again there, then resume: the results of the merge commit are read again.",
+        "Do you want to look at the two results on GitHub?",
+    ),
     "wait_expired": Block(
         "a wait outside the run reached its deadline",
         "Nothing changed in time. Look at the pull request on GitHub: what the run waited for is named with what "

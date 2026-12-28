@@ -47,6 +47,7 @@ A Claude Code plugin. The repository root is the plugin root.
 | `briefs.py`, `guide.py` | Texts for the agents and for the Manager. |
 | `workspace.py`, `verify.py` | The allowed Git writes, the phase work tree, clean checkouts; running the agreed checks. |
 | `github.py`, `ghrest.py`, `sim.py`, `ghapi.py` | The GitHub interface, its REST implementation through `gh api`, its simulator (which merges for real into its local origin, in a clone of its own), the REST transport and read-only reader. |
+| `triggers.py` | Which workflows can report on a commit, from the triggers in their files; what is not understood in full proves nothing (D-129). |
 | `gate.py`, `ciwait.py`, `grants.py`, `journal.py`, `lease.py`, `observe.py` | The merge gate, waiting for remote results, rights with scope and expiry, the journal of external writes, the lease of a run, the read-only look at a pull request. |
 | `gitio.py`, `proc.py`, `paths.py` | Read-only Git, starting programs, locating the plugin and the project. |
 | `scripted.py`, `demo.py`, `handover.py` | Scripted stand-ins for the roles, the offline demo of two merged phases, and the handover of a run to a fresh clone and a new session. |

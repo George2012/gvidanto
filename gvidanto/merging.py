@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
-from gvidanto import ciwait, gate, journal, routing, verify, workspace
+from gvidanto import ciwait, gate, journal, routing, triggers, verify, workspace
 from gvidanto import grants as rights
 from gvidanto import lease as leases
 from gvidanto.blocks import _block, _short
@@ -286,13 +286,17 @@ class Merging:
 
         read: list[ciwait.Results] = []
 
-        def results(github: Any, sha: str, *, required: Any, workflows: bool) -> ciwait.Results:
+        def results(github: Any, sha: str, *, required: Any, workflows: Any) -> ciwait.Results:
             found = ciwait.wait(github, sha, required=required, workflows=workflows, limit=self.wait_limit,
                                 sleep=self._sleep)
             read.append(found)
             return found
 
-        decision, observed = gate.check(hub, expected, results=results)
+        def scope(automation: Any, pull: Any) -> triggers.Scope:
+            return self._workflow_scope(automation, head=pull.head_sha, branch=record["branch"],
+                                        base=record["base_sha"], target=state["repo"]["target"])
+
+        decision, observed = gate.check(hub, expected, results=results, scope=scope)
         earlier: list[dict[str, Any]] = []
         if self.wait_limit > 0 and {item.code for item in decision.refusals if item.right is None} == {
             gate.GITHUB_BLOCKED
@@ -306,7 +310,7 @@ class Merging:
             earlier.append({"event": "gate_checked", "phase": phase_id, "pr": record["pr"], **decision.to_dict()})
             self._sleep(min(self.wait_limit, BLOCKED_SETTLE_SECONDS))
             read.clear()
-            decision, observed = gate.check(hub, expected, results=results)
+            decision, observed = gate.check(hub, expected, results=results, scope=scope)
         self._linear = bool(observed.rules is not None and observed.rules.linear_history)
         event = {"event": "gate_checked", "phase": phase_id, "pr": record["pr"], **decision.to_dict()}
         reasons = "; ".join(f"{item.code}: {item.text}" for item in decision.refusals)
@@ -378,15 +382,43 @@ class Merging:
             advice = _RIGHT_ADVICE if state["repo"]["push"] else _SIMULATION_ADVICE
         return [*earlier, event, _block(state, "gate_refused", now=now, detail=reasons, recheck=True, advice=advice)]
 
-    def _target_results(self, hub: Any, merge_sha: str) -> ciwait.Results:
+    def _workflow_scope(
+        self, automation: Any, *, head: str, branch: str, base: str | None = None, target: str | None = None
+    ) -> triggers.Scope:
+        """Which active workflows can report for ``head``, by their files at the commit (``gvidanto.triggers``).
+
+        The files are read from Git, never from the checkout. A file that
+        cannot be read leaves its workflow possible.
+        """
+        git = Git(str(self.project), runner=self.runner)
+        listed: dict[str, set[str] | None] = {}
+
+        def read_file(commit: str, path: str) -> str | None:
+            if commit not in listed:
+                done = git.read_raw(["ls-tree", "-r", "--name-only", commit, "--", ".github/workflows"])
+                listed[commit] = set(done.stdout.splitlines()) if done.ok else None
+            names = listed[commit]
+            if names is None:
+                return None
+            if path not in names:
+                return ""
+            done = git.read_raw(["cat-file", "-p", f"{commit}:{path}"])
+            return done.stdout if done.ok and done.stdout else None
+
+        names, places = automation.workflows, automation.workflow_paths
+        known = places if len(places) == len(names) else ("",) * len(names)
+        return triggers.scope(list(zip(names, known)), read_file, head=head, branch=branch, base=base, target=target)
+
+    def _target_results(self, hub: Any, merge_sha: str, target: str) -> ciwait.Results:
         """The remote results of one commit of the target, read with the bounds of every wait for results.
 
-        Whether the repository has workflows decides only how "nothing was
-        reported" is named; when that cannot be read, workflows are assumed,
-        as the merge gate assumes them.
+        A workflow that a push to the target starts has to report; when the
+        workflows cannot be read, they are assumed, as the merge gate assumes
+        them.
         """
+        workflows: Any
         try:
-            workflows = bool(hub.automation().workflows)
+            workflows = self._workflow_scope(hub.automation(), head=merge_sha, branch=target)
         except GitHubError:
             workflows = True
         return ciwait.wait(hub, merge_sha, required=(), workflows=workflows, limit=self.wait_limit, sleep=self._sleep)
@@ -669,7 +701,7 @@ class Merging:
         # The remote checks of the target are those of the merge commit itself: results of the
         # pull request's head belong to another commit, and so do those of a later commit (P8-AC3).
         waited, record["waiting"] = record["waiting"], None
-        results = self._target_results(hub, merge_sha)
+        results = self._target_results(hub, merge_sha, target)
         required = state["request"]["target_checks"] == "required"
         where = f"merge commit {_short(merge_sha)} of pull request #{number}"
         if results.outcome in (ciwait.UNAVAILABLE, ciwait.ACCESS_DENIED):
@@ -679,6 +711,8 @@ class Merging:
             return unknown(detail, waited)
         if results.outcome == ciwait.FAILURE:
             return [_block(state, "target_checks_failed", now=now, detail=f"{where}: {results.reason}", recheck=True)]
+        if results.outcome == ciwait.AMBIGUOUS:
+            return [_block(state, "target_checks_unclear", now=now, detail=f"{where}: {results.reason}", recheck=True)]
         silent = results.outcome != ciwait.SUCCESS and results.outcome != ciwait.PENDING
         if results.outcome == ciwait.PENDING or (silent and required):
             seen = f"no result was reported, and the owner asked for one ({results.reason})" if silent else results.reason

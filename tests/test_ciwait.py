@@ -119,6 +119,14 @@ class Hub:
             raise found
         return found
 
+    def list_workflow_runs(self, sha: str) -> list[Any]:
+        found = self._current()
+        return list(found[2]) if len(found) > 2 else []
+
+    def list_jobs(self, run_id: int) -> list[Any]:
+        found = self.polls[min(self.reads, len(self.polls) - 1)]
+        return [job for job in found[3] if job.run_id == run_id] if len(found) > 3 else []
+
     def list_check_runs(self, sha: str) -> list[CheckRun]:
         assert sha == SHA
         return list(self._current()[0])

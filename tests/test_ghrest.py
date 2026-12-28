@@ -347,15 +347,17 @@ def run_json(run_id: int, name: str, status: str = "completed", conclusion: str 
 
 
 class ResultsTest(unittest.TestCase):
-    def test_the_latest_run_of_a_check_wins(self) -> None:
+    def test_every_run_of_a_check_is_a_result_of_its_own(self) -> None:
         runs = [run_json(10, "tests", conclusion="failure"), run_json(12, "tests"), run_json(11, "lint", status="in_progress", conclusion=None),
                 run_json(13, "tests", conclusion="failure", app=99)]
         server = Server().add("GET", f"commits/{HEAD_SHA}/check-runs", gh_reply(200, {"total_count": 4, "check_runs": runs}))
         found = server.github.list_check_runs(HEAD_SHA)
         self.assertEqual([(run.name, run.id, run.status, run.conclusion, run.app_id) for run in found], [
-            ("lint", 11, "in_progress", None, 15368), ("tests", 12, "completed", "success", 15368),
+            ("lint", 11, "in_progress", None, 15368), ("tests", 10, "completed", "failure", 15368), ("tests", 12, "completed", "success", 15368),
             ("tests", 13, "completed", "failure", 99),
         ])
+        # Without the filter GitHub leaves out runs it takes for replaced.
+        self.assertEqual(gh_query(server.runner.calls[0].argv)["filter"], "all")
 
     def test_a_run_of_another_commit_or_a_short_list_is_not_a_result(self) -> None:
         cases = {

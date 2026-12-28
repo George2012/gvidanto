@@ -268,11 +268,9 @@ class NewRunAdviceTest(unittest.TestCase):
     """D-113, D-109 (6): `start` never continues or replaces a run, so no stop sends the owner to one unprepared."""
 
     def test_every_stop_that_advises_a_new_run_says_to_close_this_one_first(self) -> None:
-        from gvidanto import engine
-
         texts = {name: f"{block.recommendation} {block.question}" for name, block in BLOCKS.items()}
-        texts.update({name: getattr(engine, name) for name in ("_RIGHT_ADVICE", "_SIMULATION_ADVICE",
-                                                               "_LOST_COMMIT_ADVICE")})
+        texts.update({"_RIGHT_ADVICE": merging._RIGHT_ADVICE, "_SIMULATION_ADVICE": merging._SIMULATION_ADVICE,
+                      "_LOST_COMMIT_ADVICE": engine_module._LOST_COMMIT_ADVICE})
         advising = {name for name, text in texts.items()
                     if any(part in text for part in ("new run", "new one", "start one", "start again"))}
         for name in ("merge_without_push", "simulation_end", "merge_right", "right_refused", "right_undecided",
