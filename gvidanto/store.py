@@ -23,7 +23,7 @@ from typing import Any, Iterable, Iterator
 
 from gvidanto import render
 from gvidanto.clock import Clock, compact, is_time, seconds_between, utc_now
-from gvidanto.errors import NoActiveRun, StoreConflict, ValidationError
+from gvidanto.errors import NoActiveRun, RunClosed, StoreConflict, ValidationError
 from gvidanto.state import MAX_SEQ, VIEW_NAMES, is_phase_id, is_project_id, upgrade, validate_state
 from gvidanto.textutil import dump_json, redact, sha256_bytes, sha256_text, write_text_atomic
 from gvidanto.workspace import REMOTE_TIMEOUT
@@ -256,6 +256,10 @@ class LocalStore:
             raise ValidationError(f"{INDEX_NAME} is not valid", problems=problems)
         return value
 
+    def is_closed(self, project_id: str) -> bool:
+        """Whether the run was closed, by the files read last: right after ``load`` that is now."""
+        return project_id in self._parse_index(_read_bytes(self.root / INDEX_NAME))["archived"]
+
     def active_project(self) -> str | None:
         return self.read_index()["active"]
 
@@ -398,6 +402,7 @@ class LocalStore:
         *,
         expected_revision: int,
         events: Iterable[dict[str, Any]] = (),
+        closed: bool = False,
     ) -> dict[str, Any]:
         """Store ``state`` as the successor of revision ``expected_revision``.
 
@@ -406,6 +411,9 @@ class LocalStore:
         no file is touched. On success ``state`` itself gets the new
         revision, time and view hashes and is returned; after a failure it
         is unchanged.
+
+        A closed run goes no further: :class:`RunClosed`. Only the record of
+        what was sent before it was closed is stored with ``closed``.
         """
         if not isinstance(state, dict):
             raise ValidationError("the state is not an object", problems=["expected an object"])
@@ -418,6 +426,8 @@ class LocalStore:
         records = self._event_records(events)
         with self._locked() as now:
             stored = self.load(project_id)
+            if not closed and self.is_closed(project_id):
+                raise RunClosed(f"the run {project_id!r} was closed; nothing more is stored for it")
             if stored["revision"] != expected_revision:
                 raise StoreConflict(
                     f"the stored state is at revision {stored['revision']}, not {expected_revision}",

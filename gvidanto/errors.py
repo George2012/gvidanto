@@ -131,6 +131,12 @@ class StoreConflict(StateError):
     code = "STORE_CONFLICT"
 
 
+class RunClosed(StoreConflict):
+    """The run was closed since it was read: nothing more is stored for its next step."""
+
+    code = "RUN_CLOSED"
+
+
 class LeaseHeld(StateError):
     """Another manager holds the lock of the run and it has not expired."""
 

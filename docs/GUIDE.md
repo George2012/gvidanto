@@ -712,7 +712,10 @@ task without `--store-branch`. Such a run lives in `.gvidanto/` of this checkout
   To continue the run, use `/gvidanto:resume`: a real run then acts with the
   rights it was given. To start something new, close the active run with
   `/gvidanto:start` and say in your own words that it is to be closed; the
-  Manager then runs `archive`. Closing deletes nothing.
+  Manager then runs `archive`. Closing deletes nothing. It takes effect at
+  once, also while another session works on the run: nothing new is pushed,
+  opened or merged. A write that was already sent cannot be called back; the
+  records of the closed run say what became of it, or that it is not known.
 - Each task says itself where it is kept (D-115). A checkout that holds the
   runs of a service branch takes a new task only with `--store-branch`, and
   refuses a local one, a simulation included, before writing anything: start

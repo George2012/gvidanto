@@ -56,6 +56,7 @@ from gvidanto.blocks import (  # noqa: F401 - part of the engine's interface
     is_stop,
 )
 from gvidanto.branchstore import MARKER_NAME, BranchStore
+from gvidanto.closing import Closing
 from gvidanto.clock import Clock, seconds_between, shifted, utc_now
 from gvidanto.errors import (
     ActionMismatch,
@@ -179,6 +180,12 @@ class Pending:
 
 class _NotSent(Exception):
     """An external write was not sent: the stored run changed since it was decided on."""
+
+    not_sent = True
+
+    def __init__(self, why: str, key: str | None = None) -> None:
+        super().__init__(why)
+        self.key = key
 
 
 @dataclass(frozen=True)
@@ -611,7 +618,7 @@ def _tracked_error(found: list[str], unknown: str | None = None) -> StateTracked
     )
 
 
-class Engine(recovering.Recovery, Merging, Rounds):
+class Engine(recovering.Recovery, Merging, Closing, Rounds):
     """One project directory and the run stored in it."""
 
     def __init__(
@@ -1883,7 +1890,9 @@ class Engine(recovering.Recovery, Merging, Rounds):
 
         Nothing is deleted: the branches, the work trees and the records of
         the run stay where they are. A payload is the owner's order in their
-        own words; it is kept in the journal of the run.
+        own words; it is kept in the journal of the run. Nothing new is sent
+        from then on; a write whose result was not stored yet is looked up
+        and recorded as it happened (``gvidanto.closing``).
         """
         event: dict[str, Any] = {"event": "archived"}
         if payload is not None:
@@ -1898,8 +1907,13 @@ class Engine(recovering.Recovery, Merging, Rounds):
         # The owner's order reaches a run on a service branch from any checkout, as ``resume`` does.
         with self._found_store(target=target):
             active = self._active()
+            open_writes = [entry["key"] for entry in journal.open_operations(self.store.load(active))]
+            if open_writes:
+                event["open_operations"] = open_writes
             self.store.append_event(active, event)
             self.store.archive(active)
+            if open_writes:
+                self._look_up_open(active)
         return active
 
     # -- the loop ---------------------------------------------------------------
@@ -1907,13 +1921,17 @@ class Engine(recovering.Recovery, Merging, Rounds):
     def _active(self) -> str:
         active = self.store.active_project()
         if active is None:
-            raise NoActiveRun(f"{NO_RUN_REASON}; start one with /gvidanto:start")
+            closed = self.store.read_index()["archived"][-1:]
+            last = f" (the last one, {closed[0]!r}, was closed; /gvidanto:report shows it)" if closed else ""
+            raise NoActiveRun(f"{NO_RUN_REASON}{last}; start one with /gvidanto:start")
         return active
 
     def _step(self, extra: dict[str, Any]) -> Result:
         active = self._active()
         for _ in range(64):
             state = self.store.load(active)
+            if self.store.is_closed(active):
+                return self._closed_result(state)
             # Issuing an action changes nothing, so the lease is taken only by
             # a save; but no action is shown while another manager holds the run.
             seen = self.clock()
@@ -1976,6 +1994,7 @@ class Engine(recovering.Recovery, Merging, Rounds):
             raise StateError(f"the module action {pending.name} is not part of this version")
         new = copy.deepcopy(state)
         now = self.clock()
+        events: list[dict[str, Any]] = []
         try:
             events = self._take_lease(new, now)
             events += performer(new, pending, now)
@@ -1984,9 +2003,15 @@ class Engine(recovering.Recovery, Merging, Rounds):
             # A performer may have stored the intent of an external write on the way:
             # ``new`` then carries the revision of that save.
             self.store.save(new, expected_revision=new["revision"], events=events)
-        except (_NotSent, StoreConflict):
+        except (_NotSent, StoreConflict) as error:
             # Somebody changed the run since it was read, a pause for example.
             # Nothing that was not sent is sent now; the loop reads the run again.
+            # When the run was closed, what this action did send is recorded first.
+            self._stopped_by_close(new, error=error, events=events)
+            return
+        except GvidantoError as error:
+            if not self._stopped_by_close(new, error=error, events=events):
+                raise
             return
         if pending.name == "MERGE_CHECK":
             record = new["execution"]["phases"][str(pending.phase_id)]
@@ -2008,15 +2033,22 @@ class Engine(recovering.Recovery, Merging, Rounds):
         self._take_lease(state, now)
         event = {"event": "write_intended", "key": key, "attempt": entry["attempts"]}
         self.store.save(state, expected_revision=state["revision"], events=[event])
-        self._before_send(state, now)
+        self._before_send(state, key)
 
-    def _before_send(self, state: dict[str, Any], now: str) -> None:
-        """Stop an external write unless the stored run is still the one this write was decided on."""
+    def _before_send(self, state: dict[str, Any], key: str) -> None:
+        """Stop an external write unless the stored run is still the one this write was decided on.
+
+        A run that was closed sends nothing, whatever its state says: closing
+        changes the list of runs and not the state.
+        """
+        now = self.clock()
         fresh = self.store.load(state["project_id"])
+        if self.store.is_closed(state["project_id"]):
+            raise _NotSent("the run was closed", key)
         if fresh["pause_requested"]:
-            raise _NotSent("a pause was requested")
+            raise _NotSent("a pause was requested", key)
         if fresh["revision"] != state["revision"]:
-            raise _NotSent("the run changed since it was read")
+            raise _NotSent("the run changed since it was read", key)
         leases.confirm(fresh, self.owner, leases.generation(state), now)
 
     def _handlers(self) -> dict[str, Callable[[dict[str, Any], Pending, dict[str, Any], str], list[dict[str, Any]]]]:

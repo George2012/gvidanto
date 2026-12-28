@@ -18,7 +18,7 @@ a real usage limit or Windows.
 | F14 | Workflows that run on tags only, missing required checks, unreported and unreadable results are told apart; CI proven not to apply passes with agreed local verification | DONE | `tests/test_triggers.py`, `tests/test_results_identity.py` (`DelayedTest`), `tests/test_engine_checks.py` (`ScopeAtTheGateTest`) | D-129. Simulated: workflow files in a local repository, results from the simulator |
 | F15 | A pending workflow and the delayed jobs that follow a build are awaited before the results count as green | DONE | `tests/test_results_identity.py` (`DelayedTest`), `tests/test_engine_checks.py` | D-128, D-129. Reproduced: a green build counted while its workflow went on. Simulated. Jobs of a workflow started by `workflow_run` are seen only when they report on the same commit |
 | F25 | The merge method is chosen from the intersection of ruleset, repository and owner; no setting switches a mandatory protection off | OPEN | - | - |
-| ARCH | A run archived while an action is under way: nothing new is sent, what was sent is reconciled as it happened | OPEN | - | - |
+| ARCH | A run archived while an action is under way: nothing new is sent, what was sent is reconciled as it happened | DONE | `tests/test_engine_closing.py` (`ClosedUnderWayTest`, `ClosedOnBranchTest`) | D-133. Reproduced: a merge was sent, and the next phase begun, after the run was closed. Simulated with a local origin, for the local store and a service branch closed from another clone |
 
 ## 2. Continuing after outside changes
 
