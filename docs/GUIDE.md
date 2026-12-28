@@ -337,7 +337,15 @@ every row is one, also a row that only has a name such as "User testing".
 
 When a place may be a phase and may be text, for example a section "Launch"
 beside "Phase 1" and "Phase 2", Gvidanto keeps it and asks you once whether it
-is a phase. It never drops it silently.
+is a phase. The same holds for a number in an unusual form ("Phases 2 and 3",
+"Phase 4/5") and for a defect report that numbers its steps without saying that
+they reproduce the defect. A line among your acceptance criteria that is not
+understood, for example a paragraph or a quote, is handed on by name: the plan
+has to answer it and the check of the plan has to find the answer.
+
+These rules know words and forms, not meaning. A phase you name in a way they do
+not know, beside phases they do, is found by the check of the plan or not at
+all: look at the phases when the plan is shown.
 
 ### `GOAL`: a goal in your own words
 
@@ -426,13 +434,15 @@ of a plan; `/gvidanto:config set plan.review off` switches it off.
 Tell the Manager what shall change. It hands the changed plan to the module
 (`replan`), and the module compares both:
 
-- **Taken at once:** more checks, technical subtasks, another order of
+- **Taken at once:** more checks, technical subtasks (steps inside a phase,
+  which never widen it), another order of
   independent phases of a plan Gvidanto made. A new command is asked about
   before it runs for the first time.
 - **Needs you:** a phase, a check or a criterion removed, a changed scope or
-  criterion, a new assumption, one more right, another order of your own plan.
+  criterion, a requirement proven in another way, a new merge condition or
+  assumption, one more right, another order of your own plan.
   You see every line of the impact, and your words count for exactly that
-  change and no other.
+  change, once, while the run stands where it stood.
 - **Never:** a change of a phase that is merged, or the removal of one that has
   work.
 
@@ -626,9 +636,9 @@ calls the phase:
 
 | Changed files | What is needed |
 | --- | --- |
-| Code, settings, build files, anything of an unknown kind | A command you agreed to that ran on the commit. Without one the run stops before it publishes anything, unless the repository reports remote checks: then one that succeeded is needed before the merge |
+| Code, settings, build files, anything of an unknown kind | A command you agreed to that ran on the commit. Without one the run stops before it publishes anything, unless the repository has remote checks: then a check run of a workflow or a required check must have run and succeeded before the merge. A skipped run or a bare commit status does not count |
 | Documents | The module checks that they can be read, that code blocks are closed and that links lead to files and headings of the repository |
-| Translations (`.json`, `.properties`, `.po`, `.strings`, `.arb`) | Every text of the reference language and the same placeholders |
+| Translations (`.json`, `.properties`, `.po`, `.strings`, `.arb`) | Every text of the reference language and the same placeholders. A file counts as a translation when its name or its directory is a language (`locales/de.json`); a text you add to the reference is missing until its translations have it |
 | Images | The format the name says and a width and a height |
 
 The review judges every criterion with evidence in each case. A phase with

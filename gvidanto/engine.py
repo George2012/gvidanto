@@ -77,7 +77,7 @@ from gvidanto.errors import (
     ValidationError,
 )
 from gvidanto.gitio import Git, is_branch_name
-from gvidanto import planflow
+from gvidanto import planflow, planreview
 from gvidanto.evidence import Evidence
 from gvidanto.planflow import PlanFlow
 from gvidanto.merging import CHECKS_WAIT_SECONDS, REVIEW_WAIT_SECONDS, Merging, _names  # noqa: F401 - part of the interface
@@ -3061,7 +3061,8 @@ class Engine(recovering.Recovery, PlanFlow, Evidence, Merging, Rounds):
                 if item["kind"] == "product" and item["status"] == "resolved" and item["id"] not in own
             ]
             if name != "PLAN":
-                inputs.update(plan=copy.deepcopy(state["plan"]), plan_version=state["plan_version"],
+                inputs.update(requirements=planreview.wanted(state), plan=copy.deepcopy(state["plan"]),
+                              plan_version=state["plan_version"],
                               project_id=project_id)
             if state["planning"]["gaps"]:
                 inputs["gaps"] = copy.deepcopy(state["planning"]["gaps"])

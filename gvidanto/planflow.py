@@ -50,12 +50,14 @@ def choose(found: intake.Detection, mode: str, *, explicit: bool) -> intake.Dete
     """The input mode of a run under the plan mode of its settings (``auto``, ``fixed``, ``generated``)."""
     if mode == "generated" and found.mode == "PLAN":
         return dataclasses.replace(
-            found, mode="GOAL", ambiguous=[], alternative=[],
+            found, mode="GOAL", stages=found.alternative or found.stages, ambiguous=[], alternative=[],
+            unread=found.alternative_unread if found.alternative else found.unread, alternative_unread=[],
             evidence=["plan mode generated: the supplied stages are the input of the plan, not its order",
                       *found.evidence],
         )
     if mode == "generated":
-        return dataclasses.replace(found, ambiguous=[], alternative=[])
+        return dataclasses.replace(found, stages=found.alternative, ambiguous=[], alternative=[],
+                                   unread=found.alternative_unread, alternative_unread=[])
     if mode == "fixed" and explicit and not found.stages and not found.alternative:
         raise ValidationError(
             "the plan mode fixed keeps the stages of a supplied plan, and this request marks none; nothing was started",
@@ -81,7 +83,7 @@ def stage_question(state: dict[str, Any]) -> dict[str, Any] | None:
             {"id": "text", "text": "No, they are text",
              "consequence": "They stay part of the text and no phase is made of them."},
         ],
-        "recommended": "phases", "material": True,
+        "recommended": state["detection"].get("recommended", "phases"), "material": True,
         "reason": "the text marks these places in another form than its phases, so the rules do not decide it",
     }
     return survey.new_questions([question], round=state["counters"]["survey_rounds"])[0]
@@ -240,8 +242,9 @@ class PlanFlow:
                 found = state["detection"]
                 if choice == "phases":
                     found["stages"], found["mode"] = found["alternative"], "PLAN"
+                    found["unread"] = found.get("alternative_unread") or []
                     state["mode"] = "PLAN"
-                found["ambiguous"], found["alternative"] = [], []
+                found["ambiguous"], found["alternative"], found["alternative_unread"] = [], [], []
                 events.append({"event": "stages_decided", "choice": choice, "mode": state["mode"],
                                "stages": [stage["id"] for stage in found["stages"]]})
             elif choice == "accept":
@@ -278,7 +281,8 @@ class PlanFlow:
         ``payload`` holds ``reason`` and the whole changed ``plan``. The
         module compares it with the plan of the run. A change of how the
         work is done is taken as it is. Anything else is refused with its
-        impact and the identity of the changed plan; it is taken only when
+        impact and the identity of this change (the run, the revision, both
+        plans and the impact); it is taken only when
         the payload repeats that identity (``approves``) with the owner's own
         words (``quote``), for the revision it was shown at. A phase that is
         merged, being merged or stopped never changes, and a phase with work
@@ -321,7 +325,7 @@ class PlanFlow:
         if not impact:
             raise ValidationError("the plan is unchanged; nothing was recorded", problems=["change.plan: no difference"])
         self._refuse_closed(state, after, impact)
-        identity = planchange.digest(after)
+        identity = planchange.identity(state["project_id"], revision, state["plan"], after, impact)
         quote = payload.get("quote")
         for_owner = [item for item in impact if item["owner"]]
         if for_owner and (not _is_text(quote) or payload.get("approves") != identity):

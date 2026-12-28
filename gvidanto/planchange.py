@@ -20,7 +20,8 @@ CODES: Mapping[str, str] = {
     "dependency_added": "a phase depends on one more phase",
     "phases_reordered": "independent phases change their order",
     "coverage_details": "the map of requirements changes and covers what it covered",
-    "condition_added": "a merge condition or a check after the merge is added",
+    "check_after_added": "something to check after the merge is added",
+    "condition_added": "a merge condition is added",
     "permission_removed": "a phase no longer names a right",
     "order_changed": "the order of a supplied plan changes",
     "phase_added": "a phase is added",
@@ -39,11 +40,13 @@ CODES: Mapping[str, str] = {
     "condition_removed": "a merge condition or a check after the merge is removed",
     "merge_method": "the merge method of a phase changes",
     "coverage_removed": "a requirement is no longer mapped",
+    "coverage_changed": "a requirement is proven by other criteria or in another phase",
+    "origin_changed": "a criterion is marked as coming from the source, or no longer",
 }
 #: Changes of how the work is done: no decision of the owner.
 FREE = frozenset({
     "check_added", "check_details", "subtasks", "dependency_added", "phases_reordered", "coverage_details",
-    "condition_added", "permission_removed",
+    "check_after_added", "permission_removed",
 })
 #: Changes after which the work of a started phase has to be done again, not only checked again.
 _NEW_WORK = frozenset({"scope", "criterion_added", "criterion_changed", "goal", "type_changed", "assumptions"})
@@ -52,12 +55,27 @@ CLOSED_STAGES = ("MERGING", "POST_MERGE", "DONE", "STOPPED")
 
 
 def digest(plan: Mapping[str, Any]) -> str:
-    """The identity of a plan, by which an approval names it."""
+    """The digest of the content of a plan."""
     return sha256_text(dump_json(plan))
 
 
 def _by_id(items: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
     return {item["id"]: item for item in items}
+
+
+def identity(project_id: str, revision: int, before: Mapping[str, Any], after: Mapping[str, Any],
+             impact: list[dict[str, Any]]) -> str:
+    """What an approval names: this change of this run at this revision, as it was shown, and nothing else."""
+    return sha256_text(dump_json({"project_id": project_id, "revision": revision, "before": digest(before),
+                                  "after": digest(after), "impact": impact}))
+
+
+def _proofs(coverage: list[dict[str, Any]]) -> dict[str, set[tuple[str, str]]]:
+    """For every requirement the criteria that prove it, each with its phase."""
+    found: dict[str, set[tuple[str, str]]] = {}
+    for item in coverage:
+        found.setdefault(squeeze(item["requirement"]), set()).update((item["phase"], name) for name in item["criteria"])
+    return found
 
 
 def _phase(before: dict[str, Any], after: dict[str, Any]) -> list[tuple[str, str]]:
@@ -72,6 +90,8 @@ def _phase(before: dict[str, Any], after: dict[str, Any]) -> list[tuple[str, str
         if name in new:
             if squeeze(old[name]["text"]) != squeeze(new[name]["text"]):
                 found.append(("criterion_changed", name))
+            if old[name]["origin"] != new[name]["origin"]:
+                found.append(("origin_changed", name))
             if old[name]["mandatory"] and not new[name]["mandatory"]:
                 found.append(("criterion_weaker", name))
             elif new[name]["mandatory"] and not old[name]["mandatory"]:
@@ -85,7 +105,7 @@ def _phase(before: dict[str, Any], after: dict[str, Any]) -> list[tuple[str, str
         ("depends_on", "dependency_added", "dependency_removed"),
         ("permissions", "permission_added", "permission_removed"),
         ("merge_conditions", "condition_added", "condition_removed"),
-        ("post_merge", "condition_added", "condition_removed"),
+        ("post_merge", "check_after_added", "condition_removed"),
     ):
         found += [(added, item) for item in after[key] if item not in before[key]]
         found += [(removed, item) for item in before[key] if item not in after[key]]
@@ -117,9 +137,10 @@ def compare(before: dict[str, Any], after: dict[str, Any], *, fixed: bool) -> li
         if name in new:
             found += [(code, name, what) for code, what in _phase(old[name], new[name])]
     if before["coverage"] != after["coverage"]:
-        kept = {squeeze(item["requirement"]) for item in after["coverage"]}
-        lost = [item["requirement"] for item in before["coverage"] if squeeze(item["requirement"]) not in kept]
-        found += [("coverage_removed", None, squeeze(item)) for item in lost] or [("coverage_details", None, "")]
+        proofs = _proofs(before["coverage"]), _proofs(after["coverage"])
+        lost = [("coverage_changed" if name in proofs[1] else "coverage_removed", None, name)
+                for name, proof in proofs[0].items() if not proof <= proofs[1].get(name, set())]
+        found += lost or [("coverage_details", None, "")]
     return [{"code": code, "phase": phase, "what": what, "owner": code not in FREE} for code, phase, what in found]
 
 
@@ -145,4 +166,4 @@ def new_work(impact: list[dict[str, Any]], phase_id: str) -> bool:
     return any(item["code"] in _NEW_WORK and item["phase"] in (None, phase_id) for item in impact)
 
 
-__all__ = ["CLOSED_STAGES", "CODES", "FREE", "compare", "dependents", "digest", "lines", "new_work"]
+__all__ = ["CLOSED_STAGES", "CODES", "FREE", "compare", "dependents", "digest", "identity", "lines", "new_work"]

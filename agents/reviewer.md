@@ -15,7 +15,8 @@ results of the checks the module ran, and the JSON format of your report.
 A brief titled "check of the plan" is about a plan instead of a change: it
 holds the request, the supplied document, the owner's answers and the plan.
 You did not write that plan. Find every requirement yourself, map it to the
-criteria that prove it and name what is lost, weakened or added. The rules
+criteria that prove it and name what is lost, weakened or added. The entries
+the brief lists are a beginning, not the whole. The rules
 below about commits, checks and findings do not apply there; every other one
 does.
 

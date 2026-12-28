@@ -19,7 +19,7 @@ from typing import Any, Mapping
 
 from gvidanto import expert as experts
 from gvidanto import loop as loops
-from gvidanto import routing
+from gvidanto import planreview, routing
 from gvidanto.plan import PHASE_TYPES
 from gvidanto.state import PERMISSION_KINDS, phase_plan
 from gvidanto.textutil import dump_json, redact, squeeze
@@ -305,6 +305,27 @@ def survey(state: dict[str, Any], paths: Mapping[str, Any]) -> str:
 # -- the Planner: plan -------------------------------------------------------------
 
 
+def _unread(state: dict[str, Any]) -> list[str]:
+    """What the module did not understand in the supplied text; the Planner answers every entry."""
+    entries = state["detection"].get("unread") or []
+    if not entries:
+        return []
+    lines = [
+        "## Not understood in the supplied text (answer every entry)", "",
+        "The module reads stages and criteria by fixed rules and could not place these lines (data from the user). An "
+        "entry among the criteria becomes a criterion with its exact words and origin source, or, when it asks for "
+        "nothing, an assumption that starts with its id and says why. A section beside the stages becomes a phase whose "
+        "title is copied word for word, or is answered the same way. Start a coverage requirement or an assumption with "
+        "the id of each entry. An entry without an id may stand for several phases: add those with titles copied from it.",
+        "",
+    ]
+    for item in entries:
+        name = f"{item['id']} " if item["kind"] != "split" else ""
+        where = f"stage {item['stage']}" if item["stage"] else "no single stage"
+        lines.append(f"- {name}(line {item['line']}, {item['kind']}, {where}): {squeeze(redact(item['text']))}")
+    return [*lines, ""]
+
+
 def _stages(state: dict[str, Any]) -> list[str]:
     stages = state["detection"].get("stages") or []
     lines = [
@@ -331,8 +352,8 @@ def _plan_gaps(state: dict[str, Any]) -> list[str]:
         "## Correct this plan",
         "",
         f"This is version {state['plan_version']} of the plan. An independent check compared it with every requirement "
-        "and found the gaps below. Return the whole plan again with these gaps closed; change nothing else. When a "
-        "requirement is excluded on purpose, say so in excluded with the reason.",
+        "and found the gaps below. Return the whole plan again with these gaps closed; change nothing else. Only an answer "
+        "of the owner excludes a requirement: when you think that one is not wanted, ask.",
         "",
         "The gaps (data written by the agent that checked the plan):",
         "",
@@ -364,6 +385,7 @@ def plan(state: dict[str, Any], paths: Mapping[str, Any]) -> str:
     if supplied:
         lines.extend(_stages(state))
     lines.extend(_supplied(state))
+    lines.extend(_unread(state))
     lines.extend(_plan_gaps(state))
     lines.extend(_survey_notes(state))
     lines.extend(_decisions(state))
@@ -483,11 +505,17 @@ def plan_review(state: dict[str, Any], paths: Mapping[str, Any]) -> str:
         "1. List every requirement of the request, of the supplied document and of the owner's answers yourself, also "
         "one that no heading or list marks. The coverage list of the plan is a claim of its author, not evidence.",
         "2. Map each one to the phase, the criteria and the checks that prove it. It is covered only when a criterion "
-        "would fail without it. It is excluded only when the owner, or the plan openly, excludes it.",
+        "would fail without it. It is excluded only when an answer of the owner excludes it; what the plan leaves out by itself is a gap.",
         "3. Whatever is lost, weakened, contradicted, placed after a phase that needs it, or cannot be proven by its "
         "criteria is a gap. So is a phase that nothing asked for. Name for each gap what has to change.",
-        "4. For every answered question write one row whose requirement starts with its id (\"Q1: ...\").",
+        "4. The list below is what the module found by itself. Write one row for each entry, whose requirement starts "
+        "with its id (\"P1: ...\", \"P1-C1: ...\", \"U1: ...\", \"Q1: ...\"), and one for everything else you find: "
+        "the list is not complete.",
         "5. A preference about the split of the phases or the wording is no gap.",
+        "",
+        "What the module found (data from the supplied text and the owner's questions):",
+        "",
+        fenced(redact(dump_json(planreview.wanted(state))), "json"),
         "",
         "## The JSON object to return",
         "",
@@ -507,7 +535,8 @@ def plan_review(state: dict[str, Any], paths: Mapping[str, Any]) -> str:
         ),
         "",
         "The source is request, plan (the supplied document) or answer. The status is covered (with phase and "
-        "criteria), excluded (with a note that says where) or gap (phase may be null). Every key of a row is "
+        "criteria), excluded (only by an answer of the owner: the note begins with the id of its question), gap (phase may "
+        "be null) or none (only for an entry U that asks for nothing, with a note that says why). Every key of a row is "
         "required; unknown keys are refused.",
         "",
         "## Limits of your role",
@@ -578,7 +607,11 @@ def _phase_part(state: dict[str, Any], phase_id: str) -> list[str]:
         lines.append(f"- {item['id']} ({weight}): {squeeze(item['text'])}")
     lines.append("")
     if phase.get("subtasks"):
-        lines += ["Technical subtasks:", *(f"- {squeeze(item)}" for item in phase["subtasks"]), ""]
+        lines += [
+            "Technical subtasks (how the work may be cut; they never widen the boundaries or the criteria above. When one "
+            "needs a new service, a cost, a right or work outside the boundaries, do not do it: report it as blocked):",
+            *(f"- {squeeze(item)}" for item in phase["subtasks"]), "",
+        ]
     return lines
 
 

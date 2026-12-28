@@ -582,7 +582,8 @@ class CriteriaTest(unittest.TestCase):
         self.assertEqual(self.criteria("Done when: the page loads\nAcceptance criteria:\n- a"), ["the page loads", "a"])
 
     def test_the_block_ends_at_other_text(self) -> None:
-        self.assertEqual(self.criteria("Criteria:\n- One\nA closing remark.\n- Not a criterion"), ["One"])
+        self.assertEqual(self.criteria("Criteria:\n- One\n\nA closing remark.\n\n- Not a criterion"), ["One"])
+        self.assertEqual(self.criteria("Criteria:\n- One\n\nTasks:\n- Not a criterion"), ["One"])
 
     def test_a_list_without_a_label_holds_no_criteria(self) -> None:
         self.assertEqual(self.criteria("Tasks:\n- Write the generator\n- Write the tests"), [])
@@ -613,7 +614,7 @@ class CriteriaTest(unittest.TestCase):
 
     def test_a_continuation_line_needs_only_one_space(self) -> None:
         self.assertEqual(self.criteria("Criteria:\n- The file has\n a header"), ["The file has a header"])
-        self.assertEqual(self.criteria("Criteria:\n- The file has\na header\n- Not a criterion"), ["The file has"])
+        self.assertEqual(self.criteria("Criteria:\n- The file has\na header\n- Two"), ["The file has a header", "Two"])
 
     def test_a_label_inside_a_list_takes_only_its_nested_items(self) -> None:
         body = "- Tasks:\n  - Write code\n- Criteria:\n  - The header is kept\n  - Rows are filtered\n- Later"
@@ -889,6 +890,114 @@ class LostStagesTest(unittest.TestCase):
         both = cases[0] + "\n## Phase 1: Fix the export\n## Phase 2: Add a test\n"
         self.assertEqual(self.ids(both), ["P1", "P2"])
         self.assertEqual(self.ids("Step 1: write the code\nStep 2: write the tests"), ["P1", "P2"])
+
+
+class NothingLostTest(unittest.TestCase):
+    """The safety net: what the rules cannot read is a question or an entry a plan has to answer."""
+
+    def asked(self, text: str) -> list[str]:
+        return [item["label"] for item in intake.detect(text).ambiguous]
+
+    def test_numbers_in_forms_no_rule_reads_are_asked_about(self) -> None:
+        for line, label, stage in (
+            ("## Phases 2 and 3: Publish", "Phases 2 and 3", "Phases-2-and-3"), ("## Phase 2-3: B", "Phase 2-3", "Phase-2-3"),
+            ("## Phase 3, C", "Phase 3", "P3"), ("## Phase 4/5: K", "Phase 4/5", "Phase-4-5"),
+            ("## Phase 6→ F", "Phase 6", "P6"), ("## Phase-9: I", "Phase-9", "P9"), ("- Phase 7 → G", "Phase 7", "P7"),
+            ("## Phase 3+: later", "Phase 3+", "P3"), ("**Phase Thirteen: X**", "Phase Thirteen", "Phase-Thirteen"),
+            ("## Stage 3: other word", "Stage 3", "P3"),
+        ):
+            with self.subTest(line=line):
+                found = intake.detect(f"## Phase 1: A\na\n\n{line}\nb\n")
+                self.assertEqual([item["label"] for item in found.ambiguous], [label])
+                self.assertEqual([item.id for item in found.alternative], ["P1", stage])
+
+    def test_common_forms_are_read_as_they_are(self) -> None:
+        for text, expected in (
+            ("## 🚀 Phase 1: A\n## ✅ Phase 2: B\n", ["A", "B"]), ("## 1. Phase 1: A\n## 2. Phase 2: B\n", ["A", "B"]),
+            ("- Phase 1: A\n- Phase 2 (optional): B\n", ["A", "B (optional)"]),
+            ("Phase Nine: C\n\nPhase Ten: D\n", ["C", "D"]), ("第十一阶段：调研\n第十二阶段：设计\n", ["调研", "设计"]),
+        ):
+            with self.subTest(text=text):
+                found = intake.detect(text)
+                self.assertEqual(([stage.title for stage in found.stages], found.ambiguous), (expected, []))
+
+    def test_what_speaks_about_a_stage_or_numbers_its_steps_is_not_asked_about(self) -> None:
+        for text in (
+            "## Phase 1: A\nPhase 1 comes before Phase 2.\n### Step 1: x\n### Step 2: y\n## Phase 2: B\nPhases 1 and 2 are small.\n",
+            "The phase 2 trial is over and phase 3 begins.",
+        ):
+            self.assertEqual(self.asked(text), [])
+
+    def test_the_sections_between_and_beside_belong_to_the_question(self) -> None:
+        found = intake.detect(
+            "## Discovery\na\n## Design\nb\n## Content migration\nc\n## Launch\nd\n## Party\ne\n## Risks\nr\n")
+        self.assertEqual([item.id for item in found.alternative], ["Discovery", "Design", "Content-migration", "Launch"])
+        self.assertEqual([(item["id"], item["text"]) for item in found.alternative_unread if item["kind"] == "stage"],
+                         [("U5", "Party")])
+
+    def test_steps_of_a_plan_about_a_defect(self) -> None:
+        for text, titles in (
+            ("## Step 1: Reproduce the bug\nSteps to reproduce:\n- a\n## Step 2: Fix\n## Step 3: Release\n",
+             ["Reproduce the bug", "Fix", "Release"]),
+            ("# Bug\n## Steps to reproduce\n1. open\n2. click\n\nExpected: ok\nActual: crash\n\n## Step 1: Add a test\n"
+             "## Step 2: Fix\n", ["Add a test", "Fix"]),
+            ("Steps to reproduce:\nStep 1: open\nStep 2: click\n\n## Stage 1: Fix\n## Stage 2: Release\n", ["Fix", "Release"]),
+            ("Steps to reproduce:\nStep 1: open\nStep 2: click\n\nStep 1: Fix\nStep 2: Release\n", ["Fix", "Release"]),
+        ):
+            with self.subTest(text=text):
+                self.assertEqual([stage.title for stage in intake.detect(text).stages], titles)
+        found = intake.detect("When I export, it fails:\nStep 1: open the app\nStep 2: click export\nStep 3: see an empty file\n")
+        self.assertEqual((found.mode, found.stages, len(found.alternative), found.recommended), ("GOAL", [], 3, "text"))
+        self.assertEqual(len(found.ambiguous), 3)
+
+    def test_code_blocks_hide_no_stage(self) -> None:
+        for block in ("````\n```\nx\n````", "```\n~~~\n```", "```\nnever closed"):
+            with self.subTest(block=block):
+                found = intake.detect(f"## Phase 1: A\n{block}\n## Phase 2: B\n## Phase 3: C\n")
+                self.assertEqual([stage.id for stage in found.stages], ["P1", "P2", "P3"])
+
+    def test_the_same_name_later_in_a_table_is_another_stage(self) -> None:
+        found = intake.detect("| Phase | Acceptance |\n|---|---|\n| Build | a |\n| Build | b |\n| Test | c |\n| Build | d |\n")
+        self.assertEqual([(stage.id, stage.criteria) for stage in found.stages],
+                         [("Build", ["a", "b"]), ("Test", ["c"]), ("Build-2", ["d"])])
+        self.assertEqual(self.asked("## Phase 1: A\n## Phase 1: B\n## Phase 2: C\n"), ["Phase 1"])
+
+
+class UnreadCriteriaTest(unittest.TestCase):
+    """What stands among the criteria is a criterion or an entry of its own, never nothing."""
+
+    def read(self, body: str) -> tuple[list[str], list[str]]:
+        found = intake.detect(f"## Phase 1: A\n{body}\n## Phase 2: B\n")
+        return found.stages[0].criteria, [item["text"] for item in found.unread]
+
+    def test_everything_under_a_heading_of_criteria_belongs_to_them(self) -> None:
+        self.assertEqual(self.read("### Acceptance criteria\n#### Functional\n- f1\n\n#### Speed\n- s1\n\nSecurity:\n- x"),
+                         (["f1", "s1", "x"], []))
+        self.assertEqual(self.read("### Acceptance criteria\n| # | Criterion |\n|---|---|\n| 1 | one |\n| 2 | two |"),
+                         (["one", "two"], []))
+        self.assertEqual(self.read("### Acceptance criteria\nThe page loads.\n\nThe button works."),
+                         ([], ["The page loads.", "The button works."]))
+
+    def test_what_stands_between_and_after_the_items(self) -> None:
+        self.assertEqual(
+            self.read("Done when:\n\nThe following must hold.\n\n- a\n  ```\n  curl x\n  ```\n- b\n\n> said\n\n- c\nwrapped"),
+            (["a", "b", "c wrapped"], ["The following must hold.", "code: curl x", "said"]))
+        self.assertEqual(self.read("Done when:\n- a\n\nPerformance:\n- fast"), (["a"], ["Performance: fast"]))
+        self.assertEqual(self.read("Done when:\n- a\n\nTasks:\n- code it"), (["a"], []))
+        long = "Things the team wants as acceptance criteria for the whole release"
+        self.assertEqual(self.read(f"{long}\n- a"), ([], [f"{long}: a"]))
+
+    def test_criteria_that_several_stages_share(self) -> None:
+        found = intake.detect("## Phase 1: A\n## Phase 2: B\n## Acceptance criteria\n- all of it works\n### Phase 1\n- a1\n"
+                              "### Phase 2\n- b1\n")
+        self.assertEqual([stage.criteria for stage in found.stages], [["a1"], ["b1"]])
+        self.assertEqual([(item["id"], item["stage"], item["text"]) for item in found.unread],
+                         [("U1", None, "all of it works")])
+
+    def test_more_words(self) -> None:
+        for word in ("Abnahme", "DoD", "Готово когда", "Condiciones de aceptación", "Acceptatiecriteria", "Умови приймання"):
+            with self.subTest(word=word):
+                self.assertEqual(self.read(f"{word}:\n- a")[0], ["a"])
 
 
 class AmbiguousStagesTest(unittest.TestCase):

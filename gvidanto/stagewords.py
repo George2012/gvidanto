@@ -1,8 +1,10 @@
 """The words :mod:`gvidanto.intake` knows a stage, its order, its name and its criteria by, in many languages.
 
-The lists are closed and only recognise. A word that is missing here never
-drops a stage silently where the text marks others: what looks like a stage
-and is not certain is asked (R-ZERO-4).
+The lists are closed and only recognise. Where the text marks stages, a line
+that begins with a stage word and a number in a form the rules do not read is
+asked about, and so is a section beside one that may be a stage (R-ZERO-4). A
+stage named only by a word that is not listed here, in a text that marks its
+other stages, is not noticed by these rules: the check of the plan looks for it.
 """
 
 from __future__ import annotations
@@ -18,6 +20,7 @@ STAGE_WORDS: dict[str, tuple[str, ...]] = {
     "milestone": ("milestones",),
     "iteration": ("iterations", "iterationen"),
     "part": ("parts",),
+    "sprint": ("sprints",),
     # Russian and Ukrainian
     "этап": ("этапы",),
     "фаза": ("фазы", "фази"),
@@ -86,13 +89,32 @@ _ORDINAL_FORMS: dict[int, str] = {
        "siebter siebtes siódmy siódma siete sete sette sept sieben siedem",
     8: "eighth eight восьмой восьмая восьмий восьма octava octavo oitava oitavo ottava ottavo huitième achte achter "
        "achtes ósmy ósma ocho oito otto huit acht osiem",
+    9: "ninth nine девятый девятая дев'ятий дев'ята noveno novena nono nona neuvième neunte neunter neuntes "
+       "dziewiąty dziewiąta nueve nove neuf neun dziewięć",
+    10: "tenth ten десятый десятая десятий десята décimo décima decimo decima dixième zehnte zehnter zehntes "
+        "dziesiąty dziesiąta diez dez dieci dix zehn dziesięć",
+    11: "eleventh eleven одиннадцатый одиннадцатая undécimo undicesimo onzième elfte elfter once onze undici elf",
+    12: "twelfth twelve двенадцатый двенадцатая duodécimo dodicesimo douzième zwölfte zwölfter doce doze dodici "
+        "douze zwölf",
     LAST: "final last closing последний последняя финальный финальная заключительный заключительная завершающий "
           "завершающая останній остання фінальний фінальна завершальний завершальна última último ultima ultimo "
           "finale dernière dernier letzte letzter letztes finaler finales abschließende ostatni ostatnia końcowy "
-          "końcowa",
+          "końcowa laatste",
 }
 ORDINALS: dict[str, int] = {word: number for number, words in _ORDINAL_FORMS.items() for word in words.split()}
 CJK_NUMBERS: dict[str, int] = {sign: number for number, sign in enumerate("一二三四五六七八九十", start=1)}
+
+
+def cjk_number(signs: str) -> int:
+    """``十二`` as 12, up to 99; 0 for what is no number."""
+    head, ten, tail = signs.partition("十")
+    if not ten:
+        return CJK_NUMBERS.get(signs, 0)
+    if any(part and part not in CJK_NUMBERS for part in (head, tail)):
+        return 0
+    return (CJK_NUMBERS[head] if head else 1) * 10 + (CJK_NUMBERS[tail] if tail else 0)
+
+
 CJK_LAST = ("最终", "最後の", "最终的", "最后", "最後", "最終")
 
 #: Names stages often have when nothing numbers them. A strong name is hardly the title of an ordinary section;
@@ -128,9 +150,30 @@ CRITERIA_WORDS = (
     "definition of done", "how to check", "done when", "acceptance", "criteria",
     "готово, когда", "как проверить", "критерии", "приёмка", "приемка", "приёмки", "приемки",
     "критерії", "як перевірити", "готово, коли", "приймання",
+    "condiciones de aceptación", "condições de aceitação", "condizioni di accettazione",
+    "conditions d'acceptation", "warunki akceptacji", "условия приёмки", "условия приемки", "умови приймання",
+    "готово когда", "готово коли", "abnahme", "abnahmebedingungen", "acceptatiecriteria", "acceptatie", "dod",
     "criterios", "critérios", "criteri", "critères", "définition de terminé",
     "kriterien", "akzeptanzkriterien", "abnahmekriterien", "fertig, wenn",
     "kryteria", "验收标准", "驗收標準", "受け入れ基準", "受入基準", "完了条件",
+)
+
+#: Labels and sections that are certainly about something else than criteria or a stage of the work.
+NEUTRAL = frozenset({
+    "note", "notes", "task", "tasks", "to do", "todo", "deliverables", "deliverable", "output", "outputs", "owner",
+    "owners", "duration", "estimate", "timeline", "schedule", "budget", "dependencies", "depends on", "risk", "risks",
+    "out of scope", "scope", "non-goals", "goals", "goal", "overview", "summary", "introduction", "background",
+    "context", "references", "links", "appendix", "glossary", "open questions", "questions", "assumptions", "team",
+    "contents", "table of contents", "changelog", "stakeholders", "задачи", "примечание", "примечания", "риски",
+    "введение", "обзор", "задачі", "примітка", "примітки", "ризики", "notas", "nota", "tareas", "riesgos", "resumen",
+    "tarefas", "riscos", "resumo", "attività", "rischi", "tâches", "risques", "remarque", "aufgaben", "hinweis",
+    "risiken", "überblick", "zadania", "uwagi", "ryzyka",
+})
+#: Words of a report about a defect.
+DEFECT = re.compile(
+    r"(?i)(?<!\w)(?:bugs?|crash(?:es|ed)?|defects?|errors?|fail(?:s|ed|ing)?|broken|exception|stack ?trace|regression|"
+    r"баг|ошибк\w*|падает|сломал\w*|помилк\w*|error(?:es)?|falla|erros?|errore|erreur|plante|fehler|absturz|stürzt|"
+    r"błąd|awaria)(?!\w)|错误|崩溃|エラー|バグ"
 )
 
 #: What introduces the steps that reproduce a defect.
@@ -154,6 +197,6 @@ ACTUAL = re.compile(
 )
 
 __all__ = [
-    "ACTUAL", "CJK_LAST", "CJK_NUMBERS", "CJK_WORDS", "CRITERIA_WORDS", "EXPECTED", "LAST", "NO_NAMES", "ORDINALS",
-    "REPRODUCE", "STAGE_WORDS", "STEP_WORDS", "STRONG_NAMES", "WEAK_NAMES",
+    "ACTUAL", "CJK_LAST", "CJK_NUMBERS", "CJK_WORDS", "CRITERIA_WORDS", "DEFECT", "EXPECTED", "LAST", "NEUTRAL", "NO_NAMES", "ORDINALS",
+    "REPRODUCE", "STAGE_WORDS", "STEP_WORDS", "STRONG_NAMES", "WEAK_NAMES", "cjk_number",
 ]

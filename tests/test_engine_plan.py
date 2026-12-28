@@ -145,7 +145,7 @@ class CheckTest(PlanScenario):
             (lambda found: found["coverage"][0].update(criteria=["P1-AC9"]), "is not a criterion"),
             (lambda found: found["coverage"].pop(0), "the answer to Q1 is missing"),
             (lambda found: found.update(extra=1), "expected exactly"),
-            (lambda found: found["coverage"][0].update(status="excluded", note=None), "excludes this requirement"),
+            (lambda found: found["coverage"][0].update(status="excluded", note=None), "only an answer of the owner excludes"),
         ):
             with self.subTest(part=part):
                 odd = copy.deepcopy(good)
@@ -196,6 +196,47 @@ class ReadingTest(PlanScenario):
         result = self.answer(self.start("Carry out the plan", plan_file="docs/plan.md"), {"M-stages": "text"})
         self.assertEqual([stage["id"] for stage in result.action["inputs"]["stages"]], ["P1", "P2"])
         self.assertIn("the page is online", result.action["inputs"]["stages"][1]["criteria"])
+
+    def test_what_the_module_could_not_read_is_answered_by_the_plan_and_by_its_check(self) -> None:
+        self.commit_plan(PLAN_FILE.replace("- greet still works\n", "- greet still works\n\nPerformance:\n- it is fast\n"))
+        result = self.start("Carry out the plan", plan_file="docs/plan.md")
+        with open(result.action["inputs"]["brief_file"], encoding="utf-8") as handle:
+            self.assertIn("U1 (line 12, criteria, stage P1): Performance: it is fast", handle.read())
+        self.assert_refused(ValidationError, lambda: self.submit(result, source_plan_payload()), "(U1) is not answered")
+        plan = source_plan_payload()
+        plan["phases"][0]["criteria"].append({"id": "P1-AC3", "text": "it is fast", "origin": "source"})
+        plan["coverage"] = [{"requirement": "U1: speed", "phase": "P1", "criteria": ["P1-AC3"]}]
+        invented = copy.deepcopy(plan)
+        invented["phases"][0]["criteria"][-1]["text"] = "it is very fast"
+        self.assert_refused(ValidationError, lambda: self.submit(result, invented), "has origin source")
+        checked = self.submit(result, plan)
+        inputs = checked.action["inputs"]
+        self.assertEqual([item["id"] for item in inputs["requirements"]], ["P1", "P1-C1", "P1-C2", "P2", "P2-C1", "U1"])
+        whole = scripted.plan_review(inputs)
+        for name in ("P1", "P2-C1", "U1"):
+            odd = {**whole, "coverage": [row for row in whole["coverage"] if not row["requirement"].startswith(f"{name}:")]}
+            self.assert_refused(ValidationError, lambda: self.submit(checked, odd), f"the requirement {name} is missing")
+        odd = copy.deepcopy(whole)
+        odd["coverage"][1].update(status="excluded", note="the plan says so", phase=None, criteria=[], checks=[])
+        self.assert_refused(ValidationError, lambda: self.submit(checked, odd), "only an answer of the owner excludes")
+        odd["coverage"][1].update(status="none")
+        self.assert_refused(ValidationError, lambda: self.submit(checked, odd), "the status none is for an entry")
+        whole["coverage"][5].update(status="none", note="it asks for nothing", phase=None, criteria=[], checks=[])
+        self.assertEqual(self.submit(checked, whole).action["action"], "SHOW_PLAN")
+
+    def test_a_stage_that_names_several_may_be_split_word_for_word(self) -> None:
+        self.commit_plan(PLAN_FILE.replace("## Phase 2: Publish the notes", "## Phases 2 and 3: Publish the notes, Launch"))
+        result = self.answer(self.start("Carry out the plan", plan_file="docs/plan.md"), {"M-stages": "phases"})
+        self.assertEqual([stage["id"] for stage in result.action["inputs"]["stages"]], ["P1", "Phases-2-and-3"])
+        plan = source_plan_payload()
+        plan["phases"][1].update(id="Phases-2-and-3", criteria=[
+            {"id": "Phases-2-and-3-AC1", "text": "the notes name the new function", "origin": "source"}])
+        plan["phases"].append({"id": "P3", "title": "Launch", "result": "it is online", "boundaries": "none",
+                               "criteria": [{"id": "P3-AC1", "text": "it is online"}]})
+        other = copy.deepcopy(plan)
+        other["phases"][2]["title"] = "Party"
+        self.assert_refused(ValidationError, lambda: self.submit(result, other), "stage P3: the supplied plan has no such")
+        self.assertEqual(self.submit(result, plan).action["action"], "PLAN_REVIEW")
 
     def test_a_goal_asks_it_in_its_one_survey(self) -> None:
         text = "Build a site.\n\n| Activity | Output |\n|---|---|\n| Discovery | Notes |\n| Design | Mock |\n| Launch | Page |\n"
@@ -306,6 +347,9 @@ class ChangeTest(PlanScenario):
             (lambda plan: plan["phases"][1]["permissions"].append("paid"), ["permission_added"]),
             (lambda plan: plan["phases"][1]["depends_on"].clear(), ["dependency_removed"]),
             (lambda plan: plan["assumptions"].append("another architecture"), ["assumptions"]),
+            (lambda plan: plan["phases"][0]["merge_conditions"].append("also when P1-AC1 is not met"), ["condition_added"]),
+            (lambda plan: plan["phases"][0]["criteria"][0].update(origin="source"), ["origin_changed"]),
+            (lambda plan: plan["coverage"][0].update(phase="P2", criteria=["P2-AC1"]), ["coverage_changed"]),
         )
         for edit, codes in cases:
             with self.subTest(codes=codes):
@@ -325,6 +369,26 @@ class ChangeTest(PlanScenario):
         entry = self.state()["planning"]["versions"][-1]
         self.assertEqual((entry["actor"], entry["approval"]), ("owner", "Yes, change it so"))
 
+    def test_an_approval_is_good_for_one_change_at_one_revision(self) -> None:
+        """An approval was good for the changed plan whenever it was handed in, also as another change and again."""
+        self.to_work()
+        weak = self.plan()
+        weak["phases"][0]["criteria"][0]["text"] = "less"
+        with self.assertRaises(ApprovalNeeded) as shown:
+            self.change(weak)
+        approval = {"quote": "Yes, change it so", "approves": shown.exception.detail["approves"]}
+        base = self.plan()
+        more = copy.deepcopy(base)
+        more["phases"][0]["subtasks"] = ["one step first"]
+        self.change(more)
+        with self.assertRaises(ApprovalNeeded):  # the plan moved on: what was shown is not what would happen
+            self.change(weak, **approval)
+        self.approved(weak)
+        self.approved(base)
+        with self.assertRaises(ApprovalNeeded):  # the words of the first time are not used again
+            self.change(weak, **approval)
+        self.assertEqual(self.plan(), base)
+
     def test_the_order_is_free_in_a_generated_plan_and_the_owners_in_a_supplied_one(self) -> None:
         plan = two_phase_plan()
         plan["phases"][1]["depends_on"] = []
@@ -343,9 +407,7 @@ class ChangeTest(PlanScenario):
         self.assertEqual((result.action["action"], result.action["inputs"]["round"]), ("REVIEW", 1))
         old, head = result, self.state()["execution"]["phases"]["P1"]["head_sha"]
         plan = self.plan()
-        plan["phases"][0]["criteria"].append({"id": "P1-AC2", "text": "optional", "mandatory": False, "origin": "added"})
-        plan["phases"][0]["criteria"].pop()
-        plan["phases"][0]["merge_conditions"] = ["the owner looked at it"]
+        plan["phases"][0]["post_merge"] = ["the example still runs"]
         result = self.change(plan)
         self.assertEqual((result.action["action"], result.action["inputs"]["round"]), ("REVIEW", 2))
         self.assertEqual(self.state()["execution"]["phases"]["P1"]["head_sha"], head)
@@ -468,9 +530,69 @@ class EvidenceTest(PlanScenario):
         inputs = result.action["inputs"]
         result = self.submit(result, report(inputs))
         self.assertEqual(result.action["action"], "ESCALATE")  # the workflow reported nothing
-        sim.set_check_runs(inputs["head_sha"], [{"name": "tests"}])
+        for runs, statuses in (
+            ([{"name": "tests", "conclusion": "skipped", "app_slug": "github-actions"}], []),
+            ([{"name": "tests", "conclusion": "neutral", "app_slug": "github-actions"}], []),
+            ([], [{"context": "license/cla", "state": "success"}]),
+        ):
+            sim.set_check_runs(inputs["head_sha"], runs)
+            sim.set_statuses(inputs["head_sha"], statuses)
+            self.assertEqual(self.note(self.engine().resume()).action["action"], "ESCALATE")
+            self.assertFalse(self.pulls()[0]["merged"])
+        sim.set_check_runs(inputs["head_sha"], [{"name": "tests", "app_slug": "github-actions"}])
         result = self.note(self.engine().resume())
         self.assertEqual(self.pulls()[0]["merged"], True, result.action)
+
+    def test_a_manifest_among_translations_is_no_translation(self) -> None:
+        plan = plan_payload(checks=())
+        plan["phases"][0]["type"] = "translation"
+        result = self.submit(self.submit(self.to_plan(), plan), {})
+        result = self.implement(result, {"packages/i18n/package.json": '{"scripts": {"postinstall": "node x.js"}}\n'})
+        self.assertIn("nothing checks them", result.action["reason"])
+
+    def test_a_file_that_breaks_its_reader_goes_back_to_the_implementer(self) -> None:
+        plan = plan_payload(checks=())
+        plan["phases"][0]["type"] = "translation"
+        result = self.submit(self.submit(self.to_plan(), plan), {})
+        result = self.implement(result, {"locales/de.json": '{"a":' * 3000 + '"x"' + "}" * 3000})
+        self.assertEqual((result.action["action"], result.action["inputs"]["kind"]), ("IMPLEMENT", "fix"))
+
+    def test_a_run_of_an_earlier_version_is_taken_over_in_the_middle_of_its_merge(self) -> None:
+        """Schema 8 with a pull request that waits at the gate, then with a merge whose target checks are awaited."""
+        from gvidanto.sim import SimGitHub
+
+        def as_schema_8() -> None:
+            path = self.root / "projects" / "demo-1" / "state.json"
+            stored = json.loads(path.read_text(encoding="utf-8"))
+            stored["schema"] = 8
+            del stored["planning"]
+            for item in stored["execution"]["phases"].values():
+                for entry in item["verifications"]:
+                    entry.pop("kinds", None)
+                    entry.pop("remote_needed", None)
+            path.write_text(json.dumps(stored), encoding="utf-8")
+
+        sim = SimGitHub(self.root / "sim" / "pulls.json", self.project, self.runner)
+        result = self.answer(self.submit(self.start(target_checks="required"),
+                                         survey_payload(permissions=("push", "pull_request", "merge"))))
+        result = self.submit(self.submit(result, two_phase_plan()), {})
+        result = self.implement(result, {"app.py": APP + BYE, "tests/test_bye.py": BYE_TEST})
+        head = result.action["inputs"]["head_sha"]
+        sim.set_check_runs(head, [{"name": "tests", "status": "in_progress", "conclusion": None}])
+        while result.action["action"] == "REVIEW":
+            result = self.submit(result, report(result.action["inputs"]))
+        self.assertEqual(result.state["wait"], "WAIT_CHECKS")
+        as_schema_8()
+        sim.set_check_runs(head, [{"name": "tests"}])
+        result = self.note(self.engine().resume())
+        state = self.state()
+        self.assertEqual((state["execution"]["phases"]["P1"]["stage"], result.state["wait"]), ("POST_MERGE", "WAIT_CHECKS"))
+        self.assertEqual((state["planning"]["ordered"], state["planning"]["evidence"]), (True, False))
+        as_schema_8()
+        sim.set_check_runs(state["execution"]["phases"]["P1"]["merge"]["merge_sha"], [{"name": "tests"}])
+        result = self.note(self.engine().resume())
+        self.assertEqual((result.action["action"], result.action["phase_id"]), ("IMPLEMENT", "P2"))
+        self.assertEqual([entry["attempts"] for entry in self.state()["operations"] if entry["kind"] == "merge"], [1])
 
     def test_a_phase_that_says_code_names_a_command(self) -> None:
         plan = plan_payload(checks=())

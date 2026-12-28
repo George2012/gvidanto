@@ -14,10 +14,11 @@ import re
 from typing import Any
 
 from gvidanto.errors import ValidationError
+from gvidanto import plan as planning
 from gvidanto.expert import OUTCOMES
 
 VERDICTS = ("PASS", "GAPS")
-STATUSES = ("covered", "excluded", "gap")
+STATUSES = ("covered", "excluded", "gap", "none")
 SOURCES = ("request", "plan", "answer")
 #: Corrections by the Planner before the Expert is asked, and the Expert before the owner.
 MAX_CORRECTIONS = 2
@@ -68,6 +69,26 @@ def answered(state: dict[str, Any]) -> list[str]:
     ]
 
 
+def wanted(state: dict[str, Any]) -> list[dict[str, str]]:
+    """What the module itself knows a plan has to cover: ``id``, ``source`` and ``text``, in the order of the text.
+
+    The supplied stages (``P1``) and their criteria (``P1-C1``), what was not
+    understood in the supplied text (``U1``) and the owner's answers (``Q1``).
+    """
+    found: list[dict[str, str]] = []
+    for stage in state["detection"].get("stages") or []:
+        found.append({"id": stage["id"], "source": "plan", "text": stage["title"] or stage["label"]})
+        found += [{"id": f"{stage['id']}-C{number}", "source": "plan", "text": text}
+                  for number, text in enumerate(stage["criteria"], start=1)]
+    found += [{"id": item["id"], "source": "plan", "text": item["text"]} for item in planning.unread(state)]
+    questions = {item["id"]: item["text"] for item in state["questions"]}
+    return [*found, *({"id": name, "source": "answer", "text": questions[name]} for name in answered(state))]
+
+
+def _begins(text: str, identifier: str) -> bool:
+    return planning._starts_with_id(text, identifier)
+
+
 def validate_review(obj: Any, *, state: dict[str, Any]) -> dict[str, Any]:
     """The report of the Reviewer in a normal form, or every problem at once."""
     problems: list[str] = []
@@ -77,6 +98,7 @@ def validate_review(obj: Any, *, state: dict[str, Any]) -> dict[str, Any]:
     if obj["verdict"] not in VERDICTS:
         problems.append(f"report.verdict: expected {' or '.join(VERDICTS)}")
     phases = {phase["id"]: phase for phase in state["plan"]["phases"]}
+    decided, unclear = answered(state), [item["id"] for item in planning.unread(state)]
     rows: list[dict[str, Any]] = []
     raw = obj["coverage"]
     if not isinstance(raw, list) or not raw or len(raw) > MAX_ROWS:
@@ -104,14 +126,19 @@ def validate_review(obj: Any, *, state: dict[str, Any]) -> dict[str, Any]:
                         {entry["id"] for entry in phase["checks"]} if phase else set(), "check")
         if item["status"] == "covered" and (phase is None or not criteria):
             problems.append(f"{where}: a covered requirement names its phase and at least one criterion")
-        if item["status"] == "excluded" and not _is_text(item["note"]):
-            problems.append(f"{where}.note: say where the owner or the plan excludes this requirement")
+        said = str(item["requirement"])
+        if item["status"] == "excluded" and not any(_begins(str(item["note"] or ""), name) for name in decided):
+            problems.append(f"{where}: only an answer of the owner excludes a requirement; begin the note with the id of "
+                            "that question, or report a gap")
+        if item["status"] == "none" and not (_is_text(item["note"]) and any(_begins(said, name) for name in unclear)):
+            problems.append(f"{where}: the status none is for an entry of the supplied text (U and a number) that asks for "
+                            "nothing, with a note that says why")
         if len(problems) == before:
             rows.append({**item, "requirement": item["requirement"].strip(), "criteria": criteria, "checks": checks})
-    for identifier in answered(state):
-        if not any(re.match(rf"\s*{re.escape(identifier)}(?![0-9A-Za-z_])", row["requirement"]) for row in rows):
-            problems.append(f"report.coverage: the answer to {identifier} is missing; start its requirement with "
-                            f"{identifier}")
+    for item in wanted(state):
+        if not any(_begins(row["requirement"], item["id"]) for row in rows):
+            what = "answer to" if item["source"] == "answer" else "requirement"
+            problems.append(f"report.coverage: the {what} {item['id']} is missing; start its row with {item['id']}")
     gaps = _gaps(problems, obj["gaps"])
     marked = sum(1 for row in rows if row["status"] == "gap")
     if obj["verdict"] == "PASS" and (gaps or marked):
@@ -172,4 +199,5 @@ def validate_settlement(obj: Any, *, state: dict[str, Any]) -> list[dict[str, st
     return found
 
 
-__all__ = ["MAX_CORRECTIONS", "SOURCES", "STATUSES", "VERDICTS", "answered", "validate_review", "validate_settlement"]
+__all__ = ["MAX_CORRECTIONS", "SOURCES", "STATUSES", "VERDICTS", "answered", "validate_review", "validate_settlement",
+           "wanted"]
