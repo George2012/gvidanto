@@ -1318,8 +1318,8 @@ it is a fresh context of the same model. Its brief says that there is another
 reviewer and that it judges alone, and never what the other one found. Both
 reviews are made even when the first one asks for changes, so that one fix
 gets the findings of both, named `P1-R1`, `P2-R1` and so on. A defect that
-both of them name (the same place and the same expectation) is one finding
-with both opinions and the graver severity. The exception is
+both of them name (the same place, expectation and impact) is one finding
+with both opinions and the graver severity; in doubt it stays two. The exception is
 a first review that could not judge the change at all (`BLOCKED`): the run
 then stops for you ("When a review does not come about" below). The merge gate needs both to pass on the current head and
 base; one passing review never covers a missing or a failing one.
@@ -1339,7 +1339,9 @@ data. Another Reviewer, on another permitted model where there is one, then
 makes the same review of the same round with new files. A Reviewer that does
 not answer in time is replaced by itself, twice; after that the run stops
 (`reviewer_unavailable`), and resuming asks once more. None of this, and no
-usage limit, uses up a review round.
+usage limit, uses up a review round. A blocking finding of the Reviewer that
+was replaced is not lost: the stop names it, the next Reviewer has to answer
+it, and it stands (as `E1-R1`) until it is fixed or experts reject it.
 
 **What it costs.** A sensitive round starts two reviewers instead of one, on
 your plan's usage. With the defaults a phase takes at most four rounds, so at
@@ -1475,7 +1477,7 @@ followed.
 | `expert.effort` | `inherit`, `low`, `medium`, `high`, `xhigh`, `max`: a request, passed on where the host lets the Manager choose the effort of a subagent | `max` |
 | `expert.specialization` | `auto`, `off`: whether an expert is told which field the change belongs to | `auto` |
 | `expert.prefer_different` | `on`, `off`: another comparable model than the author's, and than the first expert's | `on` |
-| `expert.max_per_dispute` | 1 or 2 experts for one finding in the same code | 2 |
+| `expert.max_per_dispute` | 1 or 2 experts for one finding in the same code; with 1, a critical finding or one about security, rights or lost data that the expert rejects goes to you | 2 |
 | `expert.experiments` | `on`, `off`: whether an expert may ask for an experiment | `on` |
 | `expert.experiment_minutes` | 1 to 15 | 15 |
 | `reports.detail` | `brief`, `standard`, `detailed` | `standard` |

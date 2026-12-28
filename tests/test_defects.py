@@ -20,7 +20,7 @@ def finding(**changes: Any) -> dict[str, Any]:
 def decision(item: dict[str, Any], outcome: str = "rejected", **changes: Any) -> dict[str, Any]:
     return {"n": 1, "agent": "expert-1", "finding": item["id"], "fingerprint": review.finding_fingerprint(item),
             "outcome": outcome, "path": item["path"], "line": item["line"], "code": defects.code_of(CODE, item["line"]),
-            "also": [], "evidence_keys": [defects.evidence_key("the old note")], **changes}
+            "also": [], "expected": item["expected"], "impact": item["impact"], "evidence_keys": [defects.evidence_key("the old note")], **changes}
 
 
 class DecisionTest(unittest.TestCase):
@@ -31,12 +31,15 @@ class DecisionTest(unittest.TestCase):
     def test_the_same_defect_in_the_same_code_is_found_whatever_its_words(self) -> None:
         self.assertEqual(self.on(finding()), 1)
         self.assertEqual(self.on(finding(id="R9", line=22, expected="other words")), 1)
-        self.assertEqual(self.on(finding(line=0, expected="other words")), 1)
         self.assertEqual(self.on(finding(path="SRC\\app.py", expected="other words")), 1)
 
     def test_another_defect_is_another_question(self) -> None:
         self.assertEqual(self.on(finding(line=30, expected="other words")), 0)
         self.assertEqual(self.on(finding(path="src/other.py", expected="other words")), 0)
+        # Beside it, or about the file as a whole, but another fault: the place alone decides nothing.
+        self.assertEqual(self.on(finding(line=21, expected="the name is escaped", impact="an injection")), 0)
+        self.assertEqual(self.on(finding(line=0, expected="the name is escaped")), 0)
+        self.assertEqual(self.on(finding(line=0)), 1)  # the same words: its own identity
 
     def test_only_a_change_of_the_affected_code_opens_it_again(self) -> None:
         lines = CODE.splitlines(keepends=True)

@@ -1263,6 +1263,9 @@ def _phase_status(state: dict[str, Any], phase_id: Any, title: Any) -> list[str]
     if tried:
         ran = sum(1 for item in tried if item.get("status") == "ran")
         lines.append(f"- Experiments of experts: {ran} run in an isolated copy, {len(tried) - ran} refused")
+        left = sum(1 for item in tried if item.get("left_behind"))
+        if left:
+            lines.append(f"- Copies of experiments that could not be removed from .gvidanto/run/: {left}")
     commits = ", ".join(_commit_text(item) for item in _list(record.get("commits")))
     lines.append(f"- Commits: {commits or 'none'}")
     lines.append(f"- Merge: {_merge_line(record.get('merge'))}")

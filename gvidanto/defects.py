@@ -65,11 +65,11 @@ def same_issue(finding: Mapping[str, Any], marks: Sequence[str], decision: Mappi
         return True
     if "path" not in decision:
         return False
-    path, line = _place(finding)
-    if path != review.plain_path(decision):
+    (path, line), other = _place(finding), decision["line"]
+    if path != review.plain_path(decision) or not line or not other or abs(line - other) > NEAR_LINES:
         return False
-    other = decision["line"]
-    return not line or not other or abs(line - other) <= NEAR_LINES
+    # The same place is not enough: another fault can stand beside a decided one.
+    return review.same_words(dict(finding), dict(decision), 0.5) or review.same_impact(dict(finding), dict(decision))
 
 
 def decisions_on(

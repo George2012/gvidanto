@@ -429,9 +429,14 @@ def _finding_lines(finding: dict[str, Any]) -> list[str]:
         both = [f"  - both reviewers of the round found it ({said}); it is one finding, answered and decided once"]
         if other is not None:
             both += [f"  - the other reviewer's impact: {squeeze(str(other.get('impact', '')))}",
-                     f"  - the other reviewer's way to reproduce: {squeeze(str(other.get('reproduce', '')))}"]
+                     f"  - the other reviewer's way to reproduce: {squeeze(str(other.get('reproduce', '')))}",
+                     f"  - what the other reviewer expects: {squeeze(str(other.get('expected', '')))}"]
     else:
         both = []
+    checked = finding.get("checked")
+    if checked:
+        both.append(f"  - the next Reviewer says that it {'holds' if checked['holds'] else 'does not hold'}: "
+                    f"{squeeze(str(checked['evidence']))}")
     return [
         head,
         f"  - impact: {squeeze(str(finding.get('impact', '')))}",
@@ -1060,6 +1065,20 @@ def review(state: dict[str, Any], phase_id: str, paths: Mapping[str, Any]) -> st
             fenced(redact(given)),
             "",
         ]
+    standing = routing.carried(record, turn=turn) if routed is not None else []
+    if standing:
+        lines += [
+            "## Findings of the Reviewer before you",
+            "",
+            "That Reviewer could not judge the whole commit, but found these blocking faults. They stand until they are "
+            "fixed or an expert decides them. Check each one yourself and answer each in `carried`: whether it holds, "
+            "with your evidence. You cannot pass the commit with one that holds, and what you say against one goes to "
+            "the Implementer and the experts; it does not remove it.",
+            "",
+        ]
+        for finding in standing:
+            lines.extend(_finding_lines(finding))
+        lines.append("")
     operations = [commit["file_operations"] for commit in record["commits"] if commit.get("file_operations")]
     if operations:
         lines += ["## Files the module renamed or deleted for the author", ""]
@@ -1070,7 +1089,7 @@ def review(state: dict[str, Any], phase_id: str, paths: Mapping[str, Any]) -> st
                 lines.append(f"- places that still name an old path ({found['mentions_total']}): "
                              + "; ".join(found["mentions"]))
         lines += ["", "Judge whether each of them belongs to the phase, and whether something still needs the old file.", ""]
-    earlier = [entry for entry in record["reviews"] if entry["round"] < number and not entry.get("replaced")]
+    earlier = [entry for entry in record["reviews"] if entry["round"] < number]
     if earlier:
         lines += [
             "## Findings of earlier rounds",
@@ -1083,9 +1102,15 @@ def review(state: dict[str, Any], phase_id: str, paths: Mapping[str, Any]) -> st
             of = (entry.get("routing") or {}).get("passes", 1)
             which = f", review {entry['pass']} of {of}," if of > 1 else ""
             lines.append(f"Round {entry['round']}{which} on commit {entry['head_sha']}:")
+            before = ""
+            if entry.get("replaced"):
+                lines[-1] += " (this review could not judge the whole commit, and another one was made)"
+                alike = [one for one in earlier if one.get("replaced") and one["round"] == entry["round"]]
+                before = f"E{next(place for place, one in enumerate(alike, start=1) if one is entry)}-"
             for finding in entry["findings"]:
                 # With two reviews in the round the finding has the name the fix and a dispute gave it.
-                name = f"P{entry['pass']}-{finding['id']}" if of > 1 else finding["id"]
+                name = before + finding["id"] if before else (
+                    f"P{entry['pass']}-{finding['id']}" if of > 1 else finding["id"])
                 lines.extend(_finding_lines({**finding, "id": name}))
             if not entry["findings"]:
                 lines.append("- no finding")
@@ -1171,7 +1196,10 @@ def review(state: dict[str, Any], phase_id: str, paths: Mapping[str, Any]) -> st
             + "         may be empty; never empty for BLOCKED\n"
             + ('  "needs": [                     only for BLOCKED: what would let a Reviewer judge this commit\n'
                '    {"kind": "evidence", "what": "..."}   kind: ' + ", ".join(reviews.NEED_KINDS) + "\n"
-               "  ]\n" if routed is not None else "")
+               "  ]" + (",\n" if standing else "\n") if routed is not None else "")
+            + ('  "carried": [                   one entry for every finding of the Reviewer before you\n'
+               f'    {{"id": "{standing[0]["id"]}", "holds": true, "evidence": "..."}}\n'
+               "  ]\n" if standing else "")
             + "}",
             "",
         ),

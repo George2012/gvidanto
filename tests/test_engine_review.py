@@ -406,6 +406,25 @@ class SensitivePairTest(Reviews):
                 self.assertEqual([item["finding"] for item in self.record()["disputes"]["contested"]], names[:1])
                 self.assertEqual(self.record()["round"], 1)
 
+    def test_a_rejected_security_finding_covers_no_other_one_with_two_experts_either(self) -> None:
+        """The same with a grave category: both experts are asked about the one finding, and the other is fixed."""
+        one = dict(FINDING, category="security", line=10, impact="role is put into the SQL", expected="it is a parameter")
+        two = dict(one, line=90, impact="the name of a user is put into the SQL")
+        for findings, names in (([[one, dict(two, id="R2")], []], ["P1-R1", "P1-R2"]), ([[one], [two]], ["P1-R1", "P2-R1"])):
+            with self.subTest(names=names):
+                self.setUp()
+                result = self.reviewed(self.to_pair(), "CHANGES_REQUESTED",
+                                       "CHANGES_REQUESTED" if findings[1] else "PASS", findings=findings)
+                result = self.submit(result, {"summary": "x", "findings": [
+                    {"id": names[0], "resolution": "disputed", "note": "role is a constant"},
+                    {"id": names[1], "resolution": "fixed"}]})
+                for _ in range(2):
+                    self.assertEqual((result.action["action"], result.action["inputs"]["findings"]), ("DISPUTE", names[:1]))
+                    result = self.submit(result, expert_report(result.action["inputs"], "rejected"))
+                self.assertEqual((result.action["action"], result.action["inputs"]["kind"]), ("IMPLEMENT", "fix"))
+                self.assertEqual([item["id"] for item in result.action["inputs"]["findings"]], names[1:])
+                self.assertEqual([item["finding"] for item in self.record()["disputes"]["contested"]], names[:1])
+
     def test_a_change_git_cannot_read_in_time_is_sensitive(self) -> None:
         real = engine_module.workspace.diff_text
 

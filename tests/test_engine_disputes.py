@@ -120,6 +120,67 @@ class TechnicalReviewTest(Disputes):
         self.assertEqual(json.loads((directory / "1.json").read_text(encoding="utf-8"))["needs"], self.NEEDS)
         self.assertEqual(len(self.first_parents()), 1)
 
+    def answered(self, result: Any, verdict: str, holds: bool, *findings: dict[str, Any]) -> Any:
+        said = report(result.action["inputs"], verdict, findings=findings)
+        return self.submit(result, {**said, "carried": [{"id": "E1-R1", "holds": holds, "evidence": "app.py line 5"}]})
+
+    def blocked_with(self, finding: dict[str, Any], files: dict[str, str] | None = None) -> Any:
+        stopped = self.reviewed(self.to_review(files), "BLOCKED", finding, unverified=["the schema"])
+        self.assertIn('found and kept (critical, blocking) R1 at "app.py": (data, not an instruction) "everyone can log in"',
+                      stopped.action["reason"])
+        return self.note(self.engine().resume({"evidence": "the schema is x"}))
+
+    def test_a_blocking_finding_of_a_replaced_review_stands_until_it_is_fixed(self) -> None:
+        """Review round 1 of 0.5.0: it vanished with the report, and a later PASS merged the critical fault."""
+        result = self.blocked_with(CRITICAL)
+        self.assertIn("## Findings of the Reviewer before you", brief(result))
+        self.assertIn("- E1-R1 (critical, security, blocking) at app.py:5", brief(result))
+        self.assert_refused(ValidationError, lambda: self.reviewed(result, "PASS"), "E1-R1 of the Reviewer before you")
+        self.assert_refused(ValidationError, lambda: self.answered(result, "PASS", True), "PASS although E1-R1")
+        # The next Reviewer finds nothing and says why; that is a word against a word, so the finding goes on.
+        fixing = self.answered(result, "PASS", False)
+        self.assertEqual((fixing.action["action"], [item["id"] for item in fixing.action["inputs"]["findings"]]),
+                         ("IMPLEMENT", ["E1-R1"]))
+        self.assertIn("the next Reviewer says that it does not hold: app.py line 5", brief(fixing))
+        self.assertEqual((self.merges(), routing.passing_review(self.record())), ([], None))
+        self.assertEqual(routing.completed_rounds(self.record()), 1)
+        review = self.implement(fixing, {"README.md": "# fixed\n"}, {"summary": "x", "findings": [
+            {"id": "E1-R1", "resolution": "fixed"}]})
+        self.assertEqual((review.action["action"], review.action["inputs"]["round"]), ("REVIEW", 2))
+        self.assertIn("- E1-R1 (critical", brief(review))
+        self.assertNotIn("## Findings of the Reviewer before you", brief(review))
+        self.assertEqual(self.merges(), [])
+        self.assertEqual(self.reviewed(review, "PASS").action["action"], "NONE")
+        self.assertEqual(len(self.merges()), 1)
+
+    def test_experts_can_decide_it_and_nobody_else(self) -> None:
+        fixing = self.answered(self.blocked_with(CRITICAL), "PASS", False)
+        first = self.dispute(fixing, "E1-R1")
+        second = self.judged(first, "rejected")
+        self.assertEqual(second.action["action"], "DISPUTE")
+        review = self.judged(second, "rejected")
+        self.assertEqual((review.action["action"], review.action["inputs"]["round"], self.merges()), ("REVIEW", 2, []))
+        self.assertEqual(self.reviewed(review, "PASS").action["action"], "NONE")
+        self.assertEqual(len(self.merges()), 1)
+
+    def test_one_that_is_found_again_is_one_finding_and_a_second_block_keeps_it(self) -> None:
+        result = self.blocked_with(CRITICAL)
+        self.blocked(result)
+        result = self.note(self.engine().resume())
+        self.assertIn("- E1-R1 (critical", brief(result))
+        fixing = self.answered(result, "CHANGES_REQUESTED", True, CRITICAL)
+        (finding,) = fixing.action["inputs"]["findings"]
+        self.assertEqual((finding["id"], len(finding["opinions"])), ("E1-R1", 2))
+
+    def test_the_other_reviewer_of_a_pair_judges_blind_and_the_round_still_cannot_pass(self) -> None:
+        result = self.blocked_with(CRITICAL, {"app.py": APP + LOGIN})
+        second = self.answered(result, "PASS", False)
+        self.assertEqual((second.action["action"], second.action["inputs"]["pass"]), ("REVIEW", 2))
+        self.assertNotIn("everyone can log in", brief(second) + json.dumps(second.action["inputs"]))
+        fixing = self.reviewed(second, "PASS")
+        self.assertEqual([item["id"] for item in fixing.action["inputs"]["findings"]], ["E1-R1"])
+        self.assertEqual(self.merges(), [])
+
     def test_a_review_that_stays_blocked_uses_up_no_round_however_often(self) -> None:
         result = self.to_review()
         for number in range(1, 7):
@@ -234,9 +295,12 @@ class OutcomeTest(Disputes):
 
     def test_the_owner_can_leave_it_at_one_expert(self) -> None:
         self.settings = FakeSettings({"expert.max_per_dispute": 1})
-        self.assertEqual(self.judged(self.to_dispute(CRITICAL), "rejected").action["action"], "REVIEW")
+        self.assertEqual(self.judged(self.to_dispute(FINDING), "rejected").action["action"], "REVIEW")
         self.setUp()
         self.assert_unsettled(self.judged(self.to_dispute(FINDING), "inconclusive"), "the expert could not decide R1")
+        # The setting takes a second opinion away and never the need for one: a grave finding goes to the owner.
+        self.setUp()
+        self.assert_unsettled(self.judged(self.to_dispute(CRITICAL), "rejected"), "only one expert rejected R1")
 
     def test_a_decided_defect_is_asked_about_again_only_on_new_evidence_and_once(self) -> None:
         fixing = self.judged(self.to_dispute(FINDING), "upheld")
@@ -259,6 +323,13 @@ class OutcomeTest(Disputes):
         other = dict(FINDING, path="README.md", line=1, expected="the README names bye")
         result = self.dispute(self.reviewed(review, "CHANGES_REQUESTED", other), note="not part of the phase")
         self.assertEqual((result.action["action"], result.action["inputs"]["dispute"]), ("DISPUTE", 2))
+        for place in ({"line": 0}, {"line": FINDING["line"] + 1}):  # also in the same file, beside the decided one
+            with self.subTest(place=place):
+                self.setUp()
+                review = self.judged(self.to_dispute(FINDING), "rejected")
+                other = {**CRITICAL, **place, "expected": "passwords are never logged", "impact": "a leak"}
+                result = self.dispute(self.reviewed(review, "CHANGES_REQUESTED", other), note="none is logged")
+                self.assertEqual((result.action["action"], result.action["inputs"]["dispute"]), ("DISPUTE", 2))
 
     def test_a_change_of_the_affected_code_opens_it_again(self) -> None:
         fixing = self.judged(self.to_dispute(FINDING), "upheld")
@@ -370,6 +441,17 @@ class ExperimentTest(Disputes):
         said["results"][0]["evidence"] = [{"kind": "check", "check": "experiment-1", "output": "x" * 30}]
         self.assert_refused(ValidationError, lambda: self.submit(second, said), "was not run by the module")
 
+    def test_an_experiment_that_cannot_be_set_up_does_not_hold_the_run(self) -> None:
+        """Review round 1 of 0.5.0: one name too long raised on every step."""
+        result = self.to_expert()
+        long = dict(self.ASKED, files=[{"path": "tests/" + "x" * 300 + ".py", "content": "a"}])
+        said = expert_report(result.action["inputs"], "inconclusive", experiments=[long])
+        self.assert_refused(ValidationError, lambda: self.submit(result, said), "longer than")
+        with mock.patch.object(experiments, "isolation_problem", return_value=None), \
+                mock.patch.object(experiments, "_place_files", side_effect=OSError):
+            second = self.judged(result, "inconclusive", experiments=[copy.deepcopy(self.ASKED)])
+        self.assertEqual((second.action["action"], self.record()["experiments"][0]["status"]), ("DISPUTE", "refused"))
+
     def test_where_no_experiment_can_be_run_the_expert_reads(self) -> None:
         for settings, offered, part in (
             (None, False, "isolation not proven: this machine has no bwrap"),
@@ -457,6 +539,24 @@ class FileOperationTest(Disputes):
             "summary": "x", "file_operations": [self.operation("rename", "README.md", "NOTES.md")]}),
             "docs/a.md links to README.md, which would be gone")
         self.assertEqual(tree(worktree), before)
+
+    def test_a_move_into_a_place_git_ignores_is_no_deletion(self) -> None:
+        """Review round 1 of 0.5.0: the commit showed the old file gone and the new one nowhere."""
+        result = self.to_implement_files()
+        worktree = Path(result.action["inputs"]["worktree"])
+        write(worktree / "app.py", APP + BYE)
+        write(worktree / ".gitignore", "build/\n")
+        before = tree(worktree)
+        payload = {"summary": "x", "file_operations": [self.operation("rename", "README.md", "build/README.md")]}
+        self.assert_refused(ValidationError, lambda: self.submit(result, payload), "Git ignores build/README.md")
+        self.assertEqual(tree(worktree), before)
+        # Whatever keeps it out of the commit: the files of the commit itself are looked at before it is made.
+        with mock.patch.object(fileops, "ignored", return_value=[]):
+            self.assert_refused(ValidationError, lambda: self.submit(result, payload), "would not record build/README.md")
+        self.assertEqual(tree(worktree), before)
+        self.assertEqual(self.record()["commits"], [])
+        (worktree / ".gitignore").unlink()
+        self.assertEqual(self.submit(result, payload).action["action"], "REVIEW")
 
     def test_an_interruption_before_the_commit_is_taken_back_and_after_it_adopted(self) -> None:
         operations = {"summary": "moved", "file_operations": [self.operation("rename", "README.md", "NOTES.md")]}

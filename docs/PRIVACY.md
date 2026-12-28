@@ -59,8 +59,12 @@ session runs.
 - **An experiment of an Expert.** In a dispute an Expert may ask the module to
   run one of those agreed checks with a new test file it wrote. That runs only
   on Linux with `bwrap`, in a throw-away copy of the commit without a network,
-  without your environment and without your files, for at most 15 minutes, and
-  only after a probe showed that the copy is cut off. Where that is not shown,
+  without your files, for at most 15 minutes, and only after a probe showed
+  that the copy is cut off. The sandbox program is started with two fixed
+  variables and nothing of your environment, and the copy holds neither the
+  address of your remote nor Git's logs. It does hold the history of the
+  repository, and the system's own table of mounts inside names the directory
+  the copy lies in. Where that is not shown,
   nothing runs. It is switched off with `expert.experiments off`. The purpose,
   the names and hashes of the files, the exit code and the end of the output
   are kept with the run, and the output is read by the next Expert.

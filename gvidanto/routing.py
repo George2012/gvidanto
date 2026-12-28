@@ -76,6 +76,21 @@ def round_reviews(record: Mapping[str, Any]) -> list[dict[str, Any]]:
     return [entry for entry in record["reviews"] if entry["round"] == record["round"] and not entry.get("replaced")]
 
 
+def carried(record: Mapping[str, Any], *, turn: int | None = None) -> list[dict[str, Any]]:
+    """The blocking findings of reports of this round that could not judge the change and were replaced.
+
+    They stand until they are fixed or experts decide them: the round cannot
+    pass with one. ``turn`` keeps those of one review of the round, for the Reviewer
+    that makes it again; the other one judges blind (R-ROUTE-4).
+    """
+    entries = [entry for entry in record["reviews"] if entry["round"] == record["round"] and entry.get("replaced")]
+    found = review.carried_from(entries)
+    if turn is None:
+        return found
+    mine = {f"E{number}" for number, entry in enumerate(entries, start=1) if entry.get("pass", 1) == turn}
+    return [item for item in found if item["id"].split("-")[0] in mine]
+
+
 #: How many replacements in a row may fail for one review before the owner is asked (F08).
 TECHNICAL_RETRIES = 2
 
@@ -137,7 +152,7 @@ def passing_review(record: Mapping[str, Any]) -> dict[str, Any] | None:
     covered by the other one.
     """
     entries = round_reviews(record)
-    if not entries or len(entries) != passes(record):
+    if not entries or len(entries) != passes(record) or carried(record):
         return None
     first = entries[0]
     same = ("pr", "head_sha", "base_sha", "round")
@@ -349,7 +364,7 @@ def explain(state: Mapping[str, Any], record: Mapping[str, Any], *, name: Any = 
 
 
 __all__ = [
-    "STRONG", "TECHNICAL_RETRIES", "authors", "completed_rounds", "current_record", "expert_order", "expert_policy", "explain", "left_open", "next_pass", "order_for", "passes",
+    "STRONG", "TECHNICAL_RETRIES", "authors", "carried", "completed_rounds", "current_record", "expert_order", "expert_policy", "explain", "left_open", "next_pass", "order_for", "passes",
     "passing_review", "plan_round", "reason_text", "review_policy", "reviewer_order", "round_limit", "round_reviews",
     "rounds_used_up", "technical",
 ]

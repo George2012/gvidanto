@@ -90,6 +90,7 @@ def _about(item: dict[str, Any]) -> dict[str, Any]:
         "path": str(finding.get("path") or ""), "line": finding.get("line") or 0, "code": item["code"],
         "also": defects.fingerprints(finding)[1:],
         "evidence_keys": [defects.evidence_key(text) for text in (item["note"], item.get("new_evidence")) if text],
+        "expected": str(finding.get("expected") or ""), "impact": str(finding.get("impact") or ""),
         "claim": defects.evidence_key(f"{finding.get('reproduce')}\n{finding.get('impact')}"),
     }
 
@@ -175,6 +176,7 @@ class Rounds:
             round=record["round"],
             criteria=phase["criteria"],
             review_pass=routing.next_pass(record) if routed else None,
+            carried=[item["id"] for item in routing.carried(record, turn=routing.next_pass(record))] if routed else (),
         )
         # The report is about one commit. It counts only while the pull
         # request still points at that commit.
@@ -234,12 +236,19 @@ class Rounds:
                 # so that one fix gets the findings of both. Nothing is decided before.
                 record["review_run"] = self._ids()
                 return events
-            found = review.combine(entries)
+            found = review.combine(entries, routing.carried(record))
             mandatory = {item["id"] for item in phase["criteria"] if item["mandatory"]}
             found["criteria"] = [item for item in found["criteria"] if item["id"] in mandatory]
             verdict = found["verdict"]
             limits = routing.review_policy(state) or {}
             given = review.to_fix(found["findings"], with_minor=record["round"] <= limits["minor_rounds"])
+        elif routing.carried(record):
+            found = review.combine([entry], routing.carried(record))
+            verdict, given = found["verdict"], found["findings"]
+        said = {item["id"]: item for one in routing.round_reviews(record) for item in one.get("carried") or []}
+        for item in given:
+            if item["id"] in said:
+                item["checked"] = {key: said[item["id"]][key] for key in ("holds", "evidence")}
         # The evidence an expert found against a finding was given to this
         # review; the report decides, and the evidence is not given again.
         # When the review keeps changes requested on the head an expert's
@@ -276,7 +285,10 @@ class Rounds:
             # The Reviewer wrote these lines: the Manager reads them as data (review round 4 of P3, F4).
             needs = [f"needs {item['kind']}: {_data(item['what'])}" for item in entry.get("needs") or []]
             events.append(_block(state, "review_blocked", now=now, recheck=True,
-                                 detail="; ".join([*needs, *(_data(item) for item in found["unverified"])])))
+                                 detail="; ".join([*needs, *(_data(item) for item in found["unverified"]), *(
+                                     f"found and kept ({item['severity']}, blocking) {item['id']} at "
+                                     f"{_quoted(item.get('path') or 'no file')}: {_data(item['impact'])}"
+                                     for item in found["findings"] if item.get("blocking") is True)])))
         return events
 
     # -- a review that did not come about (F08) ----------------------------------------------
@@ -711,7 +723,7 @@ class Rounds:
             said = [one["outcome"] for one in disputes["results"]
                     if one["n"] == open_dispute["n"] and one["fingerprint"] == entry["fingerprint"]
                     and one["finding"] == entry["finding"]]
-            state_of = _settled(said, second=chosen is not None and most > 1 and defects.grave(item["finding"]))
+            state_of = _settled(said, second=chosen is not None and defects.grave(item["finding"]))
             if state_of is None:
                 open_dispute["decided"].append(entry)
             elif state_of.startswith("experts disagree") or _experts(item, disputes["results"], open_dispute["n"]) >= most:
