@@ -45,11 +45,11 @@ a real usage limit or Windows.
 
 | ID | Requirement | State | Tests | Evidence |
 | --- | --- | --- | --- | --- |
-| F16 | The count of retries in a row starts again after an accepted success, for that model only; four separate unknown-reset events, shared and known controls | OPEN | - | - |
+| F16 | The count of retries in a row starts again after an accepted success, for that model only; four separate unknown-reset events, shared and known controls | DONE | `tests/test_engine_waits.py` (`UnknownResetTest`: four unknown resets with a success after each, the control with a result of another model, the shared limit; `KnownResetTest`: four known resets), `tests/test_models.py` (`WaitingTimesTest`) | Simulated clock. The defect was real: the count of a model was never reset, so the fourth separate event was the last. D-149 |
 | F23 | The lease is renewed during checks longer than 15 minutes; one winner of a concurrent recovery; a stale writer is fenced | OPEN | - | - |
-| F29 | Times are normalised to UTC; input without leading zeros; date boundaries | OPEN | - | - |
-| F43 | Eligibility of a retry and de-duplication agree at the exact second (tested one second before and after) | OPEN | - | - |
-| LIMITS | Role fallback, return to the preferred model, known reset plus two minutes, unknown intervals 30, 60, 90, 130 minutes, then every 5 hours for 7 days, then the owner; configurable; no phantom schedule; host billing warned about | OPEN | - | - |
+| F29 | Times are normalised to UTC; input without leading zeros; date boundaries | DONE | `tests/test_clock.py`, `tests/test_engine_waits.py` (`KnownResetTest`) | The defect was real: a time without leading zeros was stored as typed and compared as text. Midnight, month, leap day, year end and a clock change are covered. D-152 |
+| F43 | Eligibility of a retry and de-duplication agree at the exact second (tested one second before and after) | DONE | `tests/test_engine_waits.py` (`ExactSecondTest`: one second before, at and after, for a wake-up, a repeated record, a model that comes back, the session that goes on by itself, an overdue action, a lease and a right) | The defect was real for a repeated record: at the exact second a wake-up could try the limit while the record still counted as old. D-150 |
+| LIMITS | Role fallback, return to the preferred model, known reset plus two minutes, unknown intervals 30, 60, 90, 130 minutes, then every 5 hours for 7 days, then the owner; configurable; no phantom schedule; host billing warned about | DONE | `tests/test_engine_waits.py` (`UnknownResetTest`, `KnownResetTest`, `PendingPassTest`: the second review of a round goes on once after two wake-ups), `tests/test_models.py`, `tests/test_config.py`, `tests/test_state.py`, `tests/test_engine_recovery.py` (the earlier rule for runs under way), `tests/test_doctor.py` | Every limit, reset and wake-up is simulated; no usage limit was reached and no schedule ran. The model orders of 0.4.0 are unchanged. D-147, D-148 |
 
 ## 5. Reviews and disputes
 

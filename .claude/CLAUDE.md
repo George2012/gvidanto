@@ -98,9 +98,10 @@ into `tests/test_engine_prepare.py`, `test_engine_execute.py`,
 with `test_engine_modes.py`, `test_engine_storage.py` and
 `test_engine_concurrency.py` for what a second `start` may do, where a task
 is kept and what two sessions of one checkout leave to each other,
-`test_engine_recovery.py` for models, limits and recovery, and
+`test_engine_recovery.py` for models, limits and recovery,
+`test_engine_waits.py` for the times a limit is tried again, and
 `test_engine_review.py` for the choice of the reviewer, two reviews in a
-round and the ceiling of rounds (`-p "test_engine_*.py"` runs all ten);
+round and the ceiling of rounds (`-p "test_engine_*.py"` runs all eleven);
 their scenarios and doubles are in `tests/_engine_support.py`. The model
 rules are tested in `tests/test_models.py`, the risk of a change in `tests/test_risk.py`, the
 rules of review rounds in `tests/test_routing.py`, the settings in

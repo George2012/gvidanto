@@ -1277,7 +1277,8 @@ class StartTest(Scenario):
                 "review": None,
                 # No agreement to wake-ups is recorded yet: nothing recovers by itself.
                 "recovery": {"mode": "manual", "reason": "no agreement to wake-ups is recorded", "attempts": 0,
-                             "max_attempts": 3, "exhausted": False},
+                             "max_attempts": None, "exhausted": False, "next_try_at": None,
+                             "gives_up_at": None},
                 "limit_scope": None,
             },
         })

@@ -15,7 +15,7 @@ import re
 import shlex
 from typing import Any, Iterable
 
-from gvidanto.clock import is_time, parse_time, shifted
+from gvidanto.clock import is_time, reached, read_time, shifted
 from gvidanto.errors import StateError, ValidationError
 from gvidanto.state import MODES, PERMISSION_KINDS, grant_for
 from gvidanto.textutil import looks_secret, redact, secret_excerpt, squeeze
@@ -633,9 +633,12 @@ def apply_answers(
             problems.append(f"{place}.delegated: expected true or false")
         expires = answer.get("expires_at")
         if expires is not None:
-            if not is_time(expires):
-                problems.append(f"{place}.expires_at: expected a time such as 2030-01-01T00:00:00Z, or null")
-            elif parse_time(expires) <= parse_time(now):
+            try:
+                expires = read_time(expires)
+            except ValueError as error:
+                problems.append(f"{place}.expires_at: expected a time such as 2030-01-01T00:00:00Z, or null: {error}")
+                continue
+            if reached(expires, now):
                 problems.append(f"{place}.expires_at: the time has already passed")
             elif question is not None and (question["kind"] != "permission" or choice != GRANT):
                 problems.append(f"{place}.expires_at: only a granted right can expire")

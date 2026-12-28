@@ -283,7 +283,8 @@ class SettingsTest(unittest.TestCase):
                               "sonnet, reviewer fable > opus > sonnet, expert fable > opus > sonnet", policy.detail)
                 self.assertIn("reviews: adaptive by risk (simple sonnet > opus > fable; normal opus > fable > sonnet; "
                               "complex fable > opus > sonnet; sensitive fable > opus > sonnet)", policy.detail)
-                self.assertIn("automatic recovery on (3 attempts, 60 min apart)", policy.detail)
+                self.assertIn("automatic recovery on (with no reset time after 30, 60, 90, 130 min, then every 300 min "
+                              "for at most 7 days; 2 min after a recorded reset)", policy.detail)
                 self.assertIn("cannot select or verify the model of a session", policy.detail)
                 self.assertIn("records what the Manager or a hook reports", policy.detail)
                 self.assertEqual(policy.data, {"mode": "auto", "priority": ["fable", "opus", "sonnet"],
@@ -551,6 +552,7 @@ class RecoveryMeansTest(unittest.TestCase):
         self.assertNotIn("recovery.hooks_fired", ids)
         self.assertNotIn("recovery.python3", ids)
         self.assertEqual(cap(report, "recovery.usage_credits").status, doctor.NOT_RUN)
+        self.assertIn("the host itself may go on past a limit at a cost", cap(report, "recovery.usage_credits").detail)
         manual = cap(report, "recovery.manual")
         self.assertEqual(manual.status, doctor.PASS)
         self.assertIn("a wake-up continues nothing in a fallback installation", manual.detail)

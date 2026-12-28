@@ -223,7 +223,8 @@ def build_parser() -> argparse.ArgumentParser:
     cmd.add_argument(
         "--until",
         metavar="TIME",
-        help="when the limit resets, as a UTC time such as 2030-01-31T18:00:00Z; leave it out when it is unknown",
+        help="when the limit resets, with its time zone: 2030-01-31T18:00:00Z or 2030-01-31T19:00+01:00; leave it out "
+        "when it is unknown",
     )
     scope = cmd.add_mutually_exclusive_group()
     scope.add_argument(

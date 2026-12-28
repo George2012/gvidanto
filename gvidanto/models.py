@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from typing import Any, Mapping, Sequence
 
-from gvidanto.clock import is_time, seconds_between, shifted
+from gvidanto.clock import is_time, parse_time, reached, seconds_between, shifted
 from gvidanto.errors import ValidationError
 from gvidanto.risk import RISKS
 
@@ -56,8 +56,21 @@ SKIP_REASONS = ("limit", "unavailable", "paid")
 #: What a recorded limit covers: not known, every model of the account, or one model.
 LIMIT_SCOPES = ("unknown", "shared", "model")
 LIMIT_SOURCES = ("owner", "hook")
-RECOVERY_DEFAULTS: dict[str, Any] = {"auto": True, "max_attempts": 3, "cooldown_minutes": 60}
-RECOVERY_BOUNDS = {"max_attempts": (1, 10), "cooldown_minutes": (15, 1440)}
+#: When a usage limit is tried again. With a recorded reset time: ``reset_margin_minutes`` after it. With none:
+#: after each of ``intervals`` in turn, then every ``long_interval_minutes``, until ``max_wait_days`` after the
+#: first such record; then the owner decides. ``max_attempts`` and ``cooldown_minutes`` are the fixed rule of
+#: the versions before 0.5.0: it holds where ``intervals`` is null (:func:`fixed_rule`).
+RECOVERY_DEFAULTS: dict[str, Any] = {
+    "auto": True, "max_attempts": 3, "cooldown_minutes": 60, "intervals": [30, 60, 90, 130],
+    "long_interval_minutes": 300, "max_wait_days": 7, "reset_margin_minutes": 2,
+}
+RECOVERY_BOUNDS = {
+    "max_attempts": (1, 10), "cooldown_minutes": (15, 1440), "long_interval_minutes": (15, 1440),
+    "max_wait_days": (1, 14), "reset_margin_minutes": (0, 60),
+}
+#: The bounds of one interval in minutes, and how many a list may have.
+INTERVAL_BOUNDS = (15, 1440)
+INTERVALS_MOST = 12
 REPORT_DETAILS = ("brief", "standard", "detailed")
 REPORT_DEFAULTS: dict[str, Any] = {"detail": "standard", "model_switches": True, "recovery_time": True}
 #: A model identifier of the host that belongs to none of the families above.
@@ -67,8 +80,8 @@ MANAGER_SOURCES = ("hook", "reported")
 _POLICY_KEYS = {"models", "roles", "recovery", "reports", "review"}
 _REVIEW_KEYS = {*REVIEW_DEFAULTS, "tiers", "basis"}
 _MODELS_KEYS = {"mode", "priority", "return_preferred"}
-_RECOVERY_KEYS = {"skipped", "attempts", "last_attempt_at", "exhausted", "manager", "last_models"}
-_SKIP_KEYS = {"reason", "at", "until", "tries"}
+_RECOVERY_KEYS = {"skipped", "attempts", "last_attempt_at", "exhausted", "manager", "last_models", "since", "step"}
+_SKIP_KEYS = {"reason", "at", "until", "tries", "since"}
 _MANAGER_KEYS = {"model", "source", "session", "at"}
 
 
@@ -111,7 +124,7 @@ def default_policy() -> dict[str, Any]:
     return {
         "models": {"mode": "auto", "priority": list(BUILTIN_PRIORITY), "return_preferred": True},
         "roles": {role: list(ROLE_DEFAULTS[role]) for role in ROLES},
-        "recovery": dict(RECOVERY_DEFAULTS),
+        "recovery": {**RECOVERY_DEFAULTS, "intervals": list(RECOVERY_DEFAULTS["intervals"])},
         "reports": dict(REPORT_DEFAULTS),
         "review": default_review(),
     }
@@ -131,7 +144,107 @@ def new_recovery() -> dict[str, Any]:
     return {
         "skipped": {}, "attempts": 0, "last_attempt_at": None, "exhausted": False, "manager": None,
         "last_models": {},
+        # The row of limits without a reset time since the last accepted result: when it began, and how
+        # many of its tries were used.
+        "since": None, "step": 0,
     }
+
+
+def fixed_rule(bounds: Mapping[str, Any]) -> bool:
+    """Whether a policy tries an unknown reset the old way: one cooldown, a fixed number of times."""
+    return bounds["intervals"] is None
+
+
+def _interval(bounds: Mapping[str, Any], step: int) -> int:
+    intervals = bounds["intervals"]
+    return intervals[step] if step < len(intervals) else bounds["long_interval_minutes"]
+
+
+def most_tries(bounds: Mapping[str, Any]) -> int:
+    """How many tries of an unknown reset fit into the longest wait."""
+    minutes, count, most = 0, 0, bounds["max_wait_days"] * 24 * 60
+    while minutes + _interval(bounds, count) <= most:
+        minutes += _interval(bounds, count)
+        count += 1
+    return count
+
+
+def next_try(
+    bounds: Mapping[str, Any], *, at: str, until: str | None, step: int, since: str | None
+) -> tuple[str, str] | None:
+    """What a limit recorded at ``at`` waits for and when it may be tried: (``reset`` or ``cooldown``, time).
+
+    ``step`` tries of a row that began at ``since`` were used up already.
+    ``None`` when the row may not be longer. The time is computed from
+    recorded facts and the snapshot of the policy alone, so every session
+    and every restart finds the same one.
+    """
+    if until is not None:
+        return "reset", shifted(until, bounds["reset_margin_minutes"] * 60)
+    if fixed_rule(bounds):
+        return ("cooldown", shifted(at, bounds["cooldown_minutes"] * 60)) if step < bounds["max_attempts"] else None
+    if step >= most_tries(bounds):
+        return None
+    again = shifted(at, _interval(bounds, step) * 60)
+    if seconds_between(since if since is not None else at, again) > bounds["max_wait_days"] * 86400:
+        return None
+    return "cooldown", again
+
+
+def skip_try(policy: Mapping[str, Any], skip: Mapping[str, Any]) -> tuple[str, str] | None:
+    """When a model passed over for its limit may be used again; ``None`` when nothing on record brings it back."""
+    if skip["reason"] != "limit":
+        return None
+    return next_try(policy["recovery"], at=skip["at"], until=skip["until"], step=skip["tries"], since=skip["since"])
+
+
+def new_skip(
+    policy: Mapping[str, Any], known: Mapping[str, Any] | None, *, reason: str, until: str | None, now: str,
+    over: bool = False, anew: bool = False,
+) -> dict[str, Any]:
+    """The record of a model that is passed over, after ``known``, the one there was.
+
+    ``over``: the model was tried again since ``known`` and does not answer
+    still, which uses up one try. ``anew``: the owner named a reset time, so
+    a row of unknown ones ends. Every record of an unknown reset waits from
+    itself: from an older one, made for another reason or with a time, its
+    waiting time could be over already.
+    """
+    if reason == "paid":
+        return {"reason": "paid", "at": known["at"] if known is not None else now, "until": None,
+                "tries": known["tries"] if known is not None else 0, "since": None}
+    unknown = reason == "limit" and until is None
+    if known is None or (anew and not fixed_rule(policy["recovery"])):
+        return {"reason": reason, "at": now, "until": until, "tries": 0, "since": now if unknown else None}
+    tries, since = known["tries"], known["since"]
+    if fixed_rule(policy["recovery"]):
+        tries += 1 if over else 0
+    elif over and known["reason"] == "limit" and known["until"] is None and since is not None:
+        tries += 1
+    if unknown and since is None:
+        since = now
+    return {"reason": reason, "at": now if over or unknown else known["at"], "until": until, "tries": tries,
+            "since": since}
+
+
+def after_success(policy: Mapping[str, Any], recovery: dict[str, Any], model: str | None, now: str) -> bool:
+    """A result of ``model`` was accepted: its row of failed tries is over. Whether anything changed.
+
+    Only a model whose limit is over as recorded: a result that was out when
+    the limit was recorded says nothing about the time after it. Other
+    models keep their rows. Where the owner switched the return to the
+    preferred model off, the model stays marked as passed over, with a new
+    row, because a role must not move back up its order for it.
+    """
+    skip = recovery["skipped"].get(model)
+    if skip is None or not reset_over(policy, skip, now):
+        return False
+    if policy["models"]["return_preferred"]:
+        del recovery["skipped"][model]
+        return True
+    changed = (skip["tries"], skip["since"]) != (0, None)
+    skip.update(tries=0, since=None)
+    return changed
 
 
 def effective_priority(policy: Mapping[str, Any], role: str) -> list[str]:
@@ -146,18 +259,13 @@ def effective_priority(policy: Mapping[str, Any], role: str) -> list[str]:
 def reset_over(policy: Mapping[str, Any], skip: Mapping[str, Any], now: str) -> bool:
     """Whether the usage limit of a passed-over model is over as far as it is recorded.
 
-    At the recorded reset time; without one, after the cooldown, a bounded
-    number of times. A model that is unavailable or needs paid credits never
-    comes back by itself. A recorded time is when to try again, not proof.
+    At the time of :func:`next_try`: after the recorded reset time, or after
+    a waiting time, for a bounded while. A model that is unavailable or needs
+    paid credits never comes back by itself. A recorded time is when to try
+    again, not proof.
     """
-    if skip["reason"] != "limit":
-        return False
-    if skip["until"] is not None:
-        return seconds_between(skip["until"], now) >= 0
-    recovery = policy["recovery"]
-    if skip["tries"] >= recovery["max_attempts"]:
-        return False
-    return seconds_between(shifted(skip["at"], recovery["cooldown_minutes"] * 60), now) >= 0
+    found = skip_try(policy, skip)
+    return found is not None and reached(found[1], now)
 
 
 def skip_over(policy: Mapping[str, Any], skip: Mapping[str, Any], now: str) -> bool:
@@ -238,9 +346,9 @@ def retry(
 ) -> tuple[str, str | None]:
     """What brings a model back to a role whose models are all passed over, from recorded facts alone.
 
-    ``reset``: the earliest time is a reset time somebody recorded.
-    ``cooldown``: no reset time is known there, and the time is only when the
-    module tries again; it is never shown as a reset. ``paid``: every model
+    ``reset``: the earliest time follows a reset time somebody recorded, by
+    the margin of the policy. ``cooldown``: no reset time is known there, and
+    the time is only when the module tries again; it is never shown as a reset. ``paid``: every model
     needs paid credits, so nothing in this run brings one back. ``none``:
     nothing on record does, and the owner's ``resume`` clears what is not
     ``paid``.
@@ -251,18 +359,14 @@ def retry(
     if all(recovery["skipped"].get(name, {}).get("reason") == "paid" for name in order):
         return "paid", None
     times: list[tuple[str, str]] = []
-    bounds = policy["recovery"]
     for name in order:
         skip = recovery["skipped"].get(name)
-        if skip is None or skip["reason"] != "limit":
-            continue
-        if skip["until"] is not None:
-            times.append((skip["until"], "reset"))
-        elif skip["tries"] < bounds["max_attempts"]:
-            times.append((shifted(skip["at"], bounds["cooldown_minutes"] * 60), "cooldown"))
+        found = skip_try(policy, skip) if skip is not None else None
+        if found is not None:
+            times.append((found[1], found[0]))
     if not times:
         return "none", None
-    at, kind = min(times)
+    at, kind = min(times, key=lambda item: (parse_time(item[0]), item[1]))
     return kind, at
 
 
@@ -275,6 +379,14 @@ def _aliases(value: Any) -> bool:
 
 def _whole(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
+
+
+def is_intervals(value: Any) -> bool:
+    """Whether ``value`` is a list of waiting times in minutes, inside the bounds."""
+    low, high = INTERVAL_BOUNDS
+    return isinstance(value, list) and 1 <= len(value) <= INTERVALS_MOST and all(
+        _whole(item) and low <= item <= high for item in value
+    )
 
 
 def policy_problems(value: Any, where: str = "policy") -> list[str]:
@@ -312,6 +424,11 @@ def policy_problems(value: Any, where: str = "policy") -> list[str]:
         for key, (low, high) in RECOVERY_BOUNDS.items():
             if not _whole(recovery[key]) or not low <= recovery[key] <= high:
                 problems.append(f"{where}.recovery.{key}: expected a whole number from {low} to {high}")
+        if recovery["intervals"] is not None and not is_intervals(recovery["intervals"]):
+            problems.append(
+                f"{where}.recovery.intervals: expected null or 1 to {INTERVALS_MOST} whole numbers from "
+                f"{INTERVAL_BOUNDS[0]} to {INTERVAL_BOUNDS[1]}"
+            )
     reports = value["reports"]
     if not isinstance(reports, dict) or set(reports) != set(REPORT_DEFAULTS):
         problems.append(f"{where}.reports: expected exactly {', '.join(sorted(REPORT_DEFAULTS))}")
@@ -372,10 +489,16 @@ def recovery_problems(value: Any, where: str = "recovery") -> list[str]:
                 problems.append(f"{place}.until: expected a UTC time or null")
             if not _whole(skip["tries"]) or skip["tries"] < 0:
                 problems.append(f"{place}.tries: expected a whole number from 0")
+            if skip["since"] is not None and not is_time(skip["since"]):
+                problems.append(f"{place}.since: expected a UTC time or null")
     if not _whole(value["attempts"]) or value["attempts"] < 0:
         problems.append(f"{where}.attempts: expected a whole number from 0")
     if value["last_attempt_at"] is not None and not is_time(value["last_attempt_at"]):
         problems.append(f"{where}.last_attempt_at: expected a UTC time or null")
+    if value["since"] is not None and not is_time(value["since"]):
+        problems.append(f"{where}.since: expected a UTC time or null")
+    if not _whole(value["step"]) or value["step"] < 0:
+        problems.append(f"{where}.step: expected a whole number from 0")
     if not isinstance(value["exhausted"], bool):
         problems.append(f"{where}.exhausted: expected true or false")
     manager = value["manager"]
@@ -398,9 +521,11 @@ def recovery_problems(value: Any, where: str = "recovery") -> list[str]:
 
 
 __all__ = [
-    "ALIASES", "BUILTIN_PRIORITY", "LIMIT_SCOPES", "LIMIT_SOURCES", "MANAGER_SOURCES", "MODES", "OTHER",
+    "ALIASES", "BUILTIN_PRIORITY", "INTERVALS_MOST", "INTERVAL_BOUNDS", "LIMIT_SCOPES", "LIMIT_SOURCES", "MANAGER_SOURCES", "MODES", "OTHER",
     "RECOVERY_BOUNDS", "RECOVERY_DEFAULTS", "REPORT_DEFAULTS", "REPORT_DETAILS", "REVIEW_BOUNDS", "REVIEW_DEFAULTS",
     "ROLES", "ROLE_DEFAULTS", "ROUTINGS", "SKIP_REASONS", "STYLE_WORDS", "SUGGESTION_WORDS", "TIER_BASES",
-    "TIER_DEFAULTS", "choose", "default_policy", "default_review", "review_problems", "effective_priority", "eligible", "family_of", "new_recovery", "next_eligible_at",
-    "parse_models", "retry", "policy_problems", "recovery_problems", "reset_over", "skip_over",
+    "TIER_DEFAULTS", "after_success", "choose", "default_policy", "default_review", "effective_priority", "eligible",
+    "family_of", "fixed_rule", "is_intervals", "most_tries", "new_recovery", "new_skip", "next_eligible_at", "next_try",
+    "parse_models", "retry", "policy_problems", "recovery_problems", "reset_over", "review_problems",
+    "skip_over", "skip_try",
 ]

@@ -262,6 +262,12 @@ class FakeResolved:
         return {name: self.values.get(f"limits.{name}", default) for name, default in LOOP_DEFAULTS.items()}
 
 
+#: When a run of 0.4.0 tried a limit again: one waiting time, a fixed number of times, and exactly at a recorded
+#: reset. The scenarios about everything else keep this rule, which runs under way and settings saved for it
+#: still have; the waiting times of 0.5.0 have scenarios of their own (``test_engine_waits.py``).
+FIXED_RULE = {"recovery.max_attempts": 3, "recovery.cooldown_minutes": 60, "recovery.reset_margin_minutes": 0}
+
+
 class FakeSettings:
     """Stands in for ``gvidanto.config.resolve``: saved settings under the options of one start.
 
@@ -278,7 +284,9 @@ class FakeSettings:
         self.calls.append((Path(project), copy.deepcopy(explicit)))
         if self.error is not None:
             raise self.error
-        origins = {**{key: self.origin for key in self.saved}, **{key: "run" for key in explicit}}
+        # The rule every scenario shares is no choice a test made: it is not named among the origins.
+        origins = {**{key: self.origin for key in self.saved if self.saved[key] != FIXED_RULE.get(key)},
+                   **{key: "run" for key in explicit}}
         return FakeResolved({**copy.deepcopy(self.saved), **copy.deepcopy(explicit)}, origins)
 
 
@@ -287,6 +295,14 @@ class FakeSettings:
 
 def before_schema_9(stored: dict[str, Any]) -> dict[str, Any]:
     """A stored state without what schema 9 added, as schema 8 left it."""
+    if isinstance(stored.get("policy"), dict) and isinstance(stored["policy"].get("recovery"), dict):
+        for key in ("intervals", "long_interval_minutes", "max_wait_days", "reset_margin_minutes"):
+            stored["policy"]["recovery"].pop(key, None)
+    if isinstance(stored.get("recovery"), dict):
+        stored["recovery"].pop("since", None)
+        stored["recovery"].pop("step", None)
+        for skip in stored["recovery"].get("skipped", {}).values():
+            skip.pop("since", None)
     return stored
 
 

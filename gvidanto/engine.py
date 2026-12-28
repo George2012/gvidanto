@@ -56,7 +56,7 @@ from gvidanto.blocks import (  # noqa: F401 - part of the engine's interface
     is_stop,
 )
 from gvidanto.branchstore import MARKER_NAME, BranchStore
-from gvidanto.clock import Clock, seconds_between, shifted, utc_now
+from gvidanto.clock import Clock, reached, seconds_between, shifted, utc_now
 from gvidanto.errors import (
     ActionMismatch,
     Conflict,
@@ -113,7 +113,7 @@ from gvidanto.state import (
     phase_plan,
     set_wait,
 )
-from gvidanto.recovery import MODEL_TEXT, held_from, limit_observation, model_wait, still_taken
+from gvidanto.recovery import MODEL_TEXT, held_from, limit_observation, limit_state, model_wait, still_taken
 from gvidanto.recovery import record_hold as _record_hold
 from gvidanto.store import INDEX_NAME, LocalStore
 from gvidanto.textutil import (
@@ -547,7 +547,7 @@ def settle(state: dict[str, Any], now: str) -> None:
     elif pending.name == "NONE" and pending.reason == LIMIT_REASON:
         set_wait(
             state,
-            "WAIT_LIMIT",
+            limit_state(state),
             now=now,
             observation=limit_observation(state),
             next_step=render.limit_next(state),
@@ -812,14 +812,14 @@ class Engine(recovering.Recovery, Merging, Rounds):
                 "deadline": deadline, "count": 1,
             }
             return []
-        if seconds_between(issued["deadline"], now) < 0:
+        if not reached(issued["deadline"], now):
             return []
         issued.update(last_at=now, deadline=deadline, count=issued["count"] + 1)
         return [{"event": "action_reissued", "id": key, "action": waited.name, "count": issued["count"]}]
 
     def _overdue(self, state: dict[str, Any], now: str) -> bool:
         issued = state["issued"]
-        return issued is not None and seconds_between(issued["deadline"], now) >= 0
+        return issued is not None and reached(issued["deadline"], now)
 
     # -- public calls ---------------------------------------------------------
 
@@ -1101,7 +1101,7 @@ class Engine(recovering.Recovery, Merging, Rounds):
             events.append({"event": "result_repaired", "action": action_name, "notes": notes})
         if by_agent and new["policy"] is not None:
             # An agent answered: the run made progress, so a later limit starts a new row of attempts.
-            new["recovery"].update(attempts=0, exhausted=False)
+            events += self._note_success(new, role, model, now)
             if model is not None:
                 events.append({
                     "event": "model_used", "id": action_key(state, pending) or action_name, "action": action_name,
@@ -1312,7 +1312,7 @@ class Engine(recovering.Recovery, Merging, Rounds):
             cleared = sorted(name for name, skip in recovery["skipped"].items() if skip["reason"] != "paid")
             for name in cleared:
                 del recovery["skipped"][name]
-            recovery.update(attempts=0, last_attempt_at=None, exhausted=False)
+            recovery.update(attempts=0, last_attempt_at=None, exhausted=False, since=None, step=0)
             if cleared:
                 events.append({"event": "skips_cleared", "models": cleared})
             events += self._apply_manager(new, now)

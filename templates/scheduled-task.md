@@ -30,10 +30,12 @@ module command, `gvidanto.py continue`, which checks its authority first:
   recovers automatically (the default of a run started with 0.3.0 or later;
   off with `--recovery manual` or the setting `recovery.auto`), the owner's
   agreement to wake-ups is in force, and the limit may be tried again as
-  recorded: the recorded reset time has passed, or, with none recorded, the
-  cooldown (60 minutes by default). This is tried a bounded number of times
-  in a row (3 by default); after that only the owner continues, with
-  `/gvidanto:resume`. A run started with an earlier version is never
+  recorded: 2 minutes after the recorded reset time, or, with none recorded,
+  after waiting times of 30, 60, 90 and 130 minutes in turn and then every 5
+  hours, for at most 7 days (all of them settings); after that only the owner
+  continues, with `/gvidanto:resume`. These are the earliest moments: this
+  task runs on its own hours, so with an hourly schedule the try comes up to
+  an hour later, and a wake-up before the moment does nothing. A run started with an earlier version is never
   continued at a limit;
 - no other session holds the run (its lease is free or expired);
 - the session of the wake-up is not known to run on a model outside the
