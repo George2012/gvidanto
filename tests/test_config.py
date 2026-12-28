@@ -765,10 +765,10 @@ class DamagedTest(ConfigCase):
                                  text if isinstance(text, bytes) else text.encode("utf-8"))
 
     def test_a_later_schema_is_refused_with_the_remedy(self) -> None:
-        self.assertEqual(config.SCHEMA, 2)
-        self.damaged(self.layer(schema=3, settings={"models.future": "x"}))
+        self.assertEqual(config.SCHEMA, 3)
+        self.damaged(self.layer(schema=4, settings={"models.future": "x"}))
         error = self.refused(config.UNREADABLE, self.resolve)
-        self.assertIn("later version of Gvidanto (schema 3; this version reads schema 2)", error.problems[0])
+        self.assertIn("later version of Gvidanto (schema 4; this version reads schema 3)", error.problems[0])
         self.assertIn("update the plugin, or reset the layer", error.problems[0])
         self.assertEqual(self.resolve(tolerant=True).values, config.DEFAULTS)
 

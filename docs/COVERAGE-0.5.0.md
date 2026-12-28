@@ -1,0 +1,93 @@
+# Coverage of version 0.5.0
+
+Every approved finding and requirement of the 0.5.0 candidate, with its state and
+evidence. The rows without an F number are requirements of the same order that
+have none. A state is one of `OPEN`, `IN PROGRESS`, `DONE` (implemented, with the
+tests named, run and passed) and `PARTIAL` (the evidence says what is missing).
+Evidence is simulated (a local Git remote, the simulator, recorded answers)
+unless a row says otherwise: nothing here ran against a live GitHub repository,
+a real usage limit or Windows.
+
+## 1. Merge safety
+
+| ID | Requirement | State | Tests | Evidence |
+| --- | --- | --- | --- | --- |
+| F01 | Independent check runs of one app with one name on one commit are all counted; only a proven re-run (workflow, run, job, attempt) replaces an earlier result; ambiguity fails closed; real adapter fixtures, the simulator and the check after the merge | OPEN | - | - |
+| F02 | The actual tip of the target is compared apart from the base the pull request names, and the pair of head and base with the reviewed pair, before CI, after CI and right before the request; CI (new optional failures too), approvals, rules, ownership, pause and the active state are read again; a stale PASS is void; the head is bound; the remaining race on the base is documented | OPEN | - | - |
+| F03 | Every right a write needs (push, pull request, deployment, paid CI, merge) is checked again right before that write; an expiry during CI stops; a renewal is scoped and followed by a new check | OPEN | - | - |
+| F14 | Workflows that run on tags only, missing required checks, unreported and unreadable results are told apart; CI proven not to apply passes with agreed local verification | OPEN | - | - |
+| F15 | A pending workflow and the delayed jobs that follow a build are awaited before the results count as green | OPEN | - | - |
+| F25 | The merge method is chosen from the intersection of ruleset, repository and owner; no setting switches a mandatory protection off | OPEN | - | - |
+| ARCH | A run archived while an action is under way: nothing new is sent, what was sent is reconciled as it happened | OPEN | - | - |
+
+## 2. Continuing after outside changes
+
+| ID | Requirement | State | Tests | Evidence |
+| --- | --- | --- | --- | --- |
+| F04 | `resume` goes on from fresh facts after a moved base, an owner's fix to the head, a resolved conflict and a CI re-run; no stop absorbs the run; repeated `resume` is idempotent; unexpected scope goes to the owner; the module's own pull-request branches are brought up to date (rebase by default, merge as an option) with an exact lease; conflicts go to the Implementer, the Expert, then the owner | OPEN | - | - |
+| F05 | A shallow clone after a merge is completed by fetching the commit, deepening, then unshallowing; the merge is never repeated | OPEN | - | - |
+| F06 | The checks of a phase follow its type; code and critical configuration need automated checks, other material an independent review with evidence for each criterion; an empty command list is never an implicit success | OPEN | - | - |
+| F09 | A CI failure after the merge: a re-run of the same commit and a verified successor fix are told apart, with ancestry and result proven | OPEN | - | - |
+| F24 | A merge from outside during the review is reconciled with the reviewed commit and its actor, or stops; a pull request closed without a merge is explained; at most three technical recoveries in a row for each cause | OPEN | - | - |
+
+## 3. Plans
+
+| ID | Requirement | State | Tests | Evidence |
+| --- | --- | --- | --- | --- |
+| F07 | Every supplied phase is kept: tables (Discovery, Design, User testing, Launch), `Final phase: Launch`, headings in other languages, and ambiguity is asked | OPEN | - | - |
+| F10 | Plans have versions with reason, actor, approval, impact and the dependent checks; an explicitly approved change is possible | OPEN | - | - |
+| F11 | Reproduction steps 1 to 3 are not phases | OPEN | - | - |
+| F12 | The file of `--plan`, an unmarked specification too, is read before the survey | OPEN | - | - |
+| F28 | Criteria after blank lines and in nested lists are kept | OPEN | - | - |
+| PLANS | Plan modes `auto`, `fixed` and `generated` by setting and start option; an independent review of plan coverage with two corrections, then the Expert, then the owner; automatic start when clear and authorised; what needs the owner | OPEN | - | - |
+
+## 4. Models, limits, lease and time
+
+| ID | Requirement | State | Tests | Evidence |
+| --- | --- | --- | --- | --- |
+| F16 | The count of retries in a row starts again after an accepted success, for that model only; four separate unknown-reset events, shared and known controls | OPEN | - | - |
+| F23 | The lease is renewed during checks longer than 15 minutes; one winner of a concurrent recovery; a stale writer is fenced | OPEN | - | - |
+| F29 | Times are normalised to UTC; input without leading zeros; date boundaries | OPEN | - | - |
+| F43 | Eligibility of a retry and de-duplication agree at the exact second (tested one second before and after) | OPEN | - | - |
+| LIMITS | Role fallback, return to the preferred model, known reset plus two minutes, unknown intervals 30, 60, 90, 130 minutes, then every 5 hours for 7 days, then the owner; configurable; no phantom schedule; host billing warned about | OPEN | - | - |
+
+## 5. Reviews and disputes
+
+| ID | Requirement | State | Tests | Evidence |
+| --- | --- | --- | --- | --- |
+| F08 | A `BLOCKED` review recovers once the missing evidence or access is there; an unavailable reviewer is replaced, and escalated after two failed technical retries; technical and limit retries use up no review round | OPEN | - | - |
+| F13 | Structured rename and delete inside the scope of the phase, made by the engine with checks of paths, links and data, or a stated capability stop | OPEN | - | - |
+| F41 | One proven defect named by two reviewers is one finding with both opinions and the highest severity until one verdict; only optional rest forces no fix | OPEN | - | - |
+| F42 | Distinct outcomes are kept by issue, code and evidence; reopened only by new evidence or changed code; a second independent expert for a justified critical disagreement; unresolved goes to the owner | OPEN | - | - |
+| EXPERT | Expert settings: strongest supported reasoning with an honest fallback, specialisation, a comparable different model, evidence or inconclusive, two experts a dispute, 15 minutes an experiment; experiments only through the engine in a proven isolated copy; no authority to merge | OPEN | - | - |
+
+## 6. Workspace, installation and settings
+
+| ID | Requirement | State | Tests | Evidence |
+| --- | --- | --- | --- | --- |
+| F17 | A partial work tree after an interrupted checkout is detected with and without `index.lock`; only a proven, owned, incomplete copy without user edits is rebuilt | OPEN | - | - |
+| F18 | Dead, live and remote locks are told apart, also when a process number was used again | OPEN | - | - |
+| F19 | The upgrade of the fallback installation is a transaction with a roll-back, tested with crashes | OPEN | - | - |
+| F20 | LF and CRLF are treated alike for known text only, with a byte order mark; binary files exactly; clean upgrade and removal with `core.autocrlf` true and false; real edits are protected | OPEN | - | - |
+| F21 | The demo does not read the owner's settings | OPEN | - | - |
+| F38 | The reset of an orphaned override leaves the one of another clone intact | OPEN | - | - |
+| F39 | The global settings can be used from the home directory | OPEN | - | - |
+| F40 | The check of the Python command really runs it | OPEN | - | - |
+| DOCTOR | The effective source of a setting is shown; `doctor` reads only; `doctor --fix` and the start repair only safe, proven, reversible issues and log them | OPEN | - | - |
+
+## 7. Reports and history
+
+| ID | Requirement | State | Tests | Evidence |
+| --- | --- | --- | --- | --- |
+| F22 | The report counts a silence that is still going on | OPEN | - | - |
+| F26 | The process tree the module started is ended on cancellation | OPEN | - | - |
+| F27 | A background process that keeps the output pipe open is told apart from a command that ran out of time | OPEN | - | - |
+| F30 | Agent launches, repeated launches, accepted results and rounds are counted apart | OPEN | - | - |
+| F31 | Stopped, paused, blocked and failed are different outcomes | OPEN | - | - |
+| F32 | Control characters are removed and output is escaped | OPEN | - | - |
+| F33 | Who acts next is right while CI runs | OPEN | - | - |
+| F34 | The final table of phases: pull request links, verified SHAs, tests, rounds, limitations, documents, next actions | OPEN | - | - |
+| F35 | Times in the user's time zone, else local, then UTC; the date is shown when it changes | OPEN | - | - |
+| F36 | The help of `--models` names the defaults | OPEN | - | - |
+| F37 | A missing repository name is handled | OPEN | - | - |
+| HISTORY | `/gvidanto:history` with `--last` and `--run`; `.gvidanto/HISTORY.md` and `history/<date>_<run-id>/`; the service branch only with `--store-branch` and with consent for a public repository; atomic index, migration, no write on a read, 90 days for completed runs only | OPEN | - | - |

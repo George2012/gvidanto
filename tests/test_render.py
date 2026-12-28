@@ -25,7 +25,7 @@ SHA_TWO = "3333333ccccccccccccccccccccccccccccccccc"
 
 def base():
     return {
-        "schema": 8, "project_id": "reports-export", "revision": 0, "created_at": T0, "updated_at": T0,
+        "schema": 9, "project_id": "reports-export", "revision": 0, "created_at": T0, "updated_at": T0,
         "language": None, "timezone": None,
         "repo": {"host": None, "slug": None, "target": "main", "backend": "none", "push": False},
         "request": {"text": "Add report export", "plan_source": None, "plan_only": False, "requester": None,

@@ -865,7 +865,7 @@ class EarlierPauseTest(Scenario):
         taken = self.implement(result, {"app.py": APP + BYE})
         self.assertEqual((taken.action["action"], taken.state["wait"]), ("NONE", "PAUSED"))
         state = self.state()
-        self.assertEqual(state["schema"], 8)
+        self.assertEqual(state["schema"], 9)
         self.assertNotIn("paused_from", state["counters"])
         self.assertEqual(len(state["execution"]["phases"]["P1"]["commits"]), 1)
         # Once only: the same result again, or another one, is refused.

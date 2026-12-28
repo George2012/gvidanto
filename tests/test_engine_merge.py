@@ -37,6 +37,7 @@ from gvidanto import lease as leases_module
 from gvidanto.errors import LeaseHeld, NotContinued, ValidationError
 from gvidanto import errors as errors_module
 from gvidanto import engine as engine_module
+from gvidanto import merging
 from gvidanto.engine import BLOCKS, Engine
 from gvidanto.errors import ActionMismatch, StaleRevision
 from gvidanto.store import LocalStore
@@ -1520,7 +1521,7 @@ class OutsideWaitTest(MergeScenario):
             slept.append(seconds)
             self.sim().set_check_runs(head, [{"name": "tests"}])
 
-        with mock.patch.object(engine_module, "BLOCKED_SETTLE_SECONDS", 7.5):  # a pause no other wait uses
+        with mock.patch.object(merging, "BLOCKED_SETTLE_SECONDS", 7.5):  # a pause no other wait uses
             result = self.note(self.engine(wait_limit=240.0, sleep=passes).resume())
         self.assertEqual(result.action["action"], "NONE", result.action)
         self.assertTrue(self.pulls()[0]["merged"])
@@ -1539,7 +1540,7 @@ class OutsideWaitTest(MergeScenario):
         slept: list[float] = []
         self.to_gate(hold=blocked)
         before = len(self.events("gate_checked"))
-        with mock.patch.object(engine_module, "BLOCKED_SETTLE_SECONDS", 7.5):  # a pause no other wait uses
+        with mock.patch.object(merging, "BLOCKED_SETTLE_SECONDS", 7.5):  # a pause no other wait uses
             result = self.note(self.engine(wait_limit=240.0, sleep=slept.append).resume())
         reason = result.action["reason"]
         self.assertTrue(reason.startswith(BLOCKS["gate_refused"].reason), reason)
@@ -1883,7 +1884,7 @@ class OutsideWaitTest(MergeScenario):
                           "observation": earlier.reason + observation[len(BLOCKS["checks_wait"].reason):]}
         path.write_text(json.dumps(stored), encoding="utf-8")
         loaded = self.state()
-        self.assertEqual((loaded["schema"], loaded["wait"]["state"], loaded["wait"]["actor"]), (8, "BLOCKED", "owner"))
+        self.assertEqual((loaded["schema"], loaded["wait"]["state"], loaded["wait"]["actor"]), (9, "BLOCKED", "owner"))
         self.assertIsNone(loaded["execution"]["phases"]["P1"]["waiting"])
         # A wake-up reads the earlier stop again, as it always did, and records the wait in today's terms.
         woken = self.wake()

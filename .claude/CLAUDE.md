@@ -24,6 +24,7 @@ A Claude Code plugin. The repository root is the plugin root.
 | `docs/PLAN.md` | The phases and their acceptance criteria (`P<n>-AC<m>`). |
 | `docs/STATUS.md` | What is implemented and verified. |
 | `docs/DECISIONS.md` | Decisions and their reasons. |
+| `docs/COVERAGE-0.5.0.md` | The requirements of the 0.5.0 candidate (F01 to F43 and the rest) with their state, tests and evidence. |
 | `docs/CAPABILITIES.md` | Verified capabilities, Local and Cloud. |
 | `docs/VERIFICATION.md` | The verification report: live checks, simulations and scenarios not run of P4 in separate tables, and a section for each later phase. |
 
@@ -33,6 +34,7 @@ A Claude Code plugin. The repository root is the plugin root.
 | --- | --- |
 | `cli.py` | Commands: `doctor`, `actions`, `version`, `start`, `step`, `submit`, `status`, `pause`, `limit`, `model-report`, `resume`, `continue`, `answer`, `order`, `archive`, `report`, `demo`, `observe`, `package`, `acceptance`, `install-fallback`, `uninstall-fallback`, `config`, `hook`. `start` takes `--merge-method`, `--store-public`, `--store-deploy-unknown`, `--models`, `--strict-model` and `--recovery` among its options; `limit` takes `--until`, `--shared`, `--model` and `--reason`; `submit` takes `--model`; `start`, `step`, `submit`, `resume` and `continue` take `--manager-model`; `demo --handover` runs the handover scenario. |
 | `engine.py` | The pure rule `next_action`, the handlers of submissions, the module's own actions (push, pull request, merge gate, merge, check after the merge), the lease, pause, the usage limit, the identifiers of issued actions and recovery. |
+| `merging.py` | The part of the engine around the merge: the gate on fresh facts, the one merge request, waits outside the run, the check after the merge (mixed into `Engine`). |
 | `submissions.py`, `blocks.py` | The validators of a start request and of the Implementer's result; the stops of a run with their texts. Both moved out of `engine.py` to keep it under the size limit. |
 | `rounds.py` | The part of the engine that takes reviews, disputes and analyses, begins a review round and decides what follows a failure (mixed into `Engine`). |
 | `risk.py`, `routing.py` | Pure rules: how risky a change is, from what Git reports and from nothing an agent wrote; who reviews it, how many reviews a round needs, when a round passed and when the rounds of a phase are used up (D-124 to D-126). A new reason is a code in `risk.REASONS`. |
@@ -40,7 +42,7 @@ A Claude Code plugin. The repository root is the plugin root.
 | `config.py`, `configcli.py` | The owner's settings: the closed list of keys and values, the layers (defaults, user, project, run options), the private store outside the project and the plugin, and the snapshot a start takes; the `config` command (D-121, D-127). |
 | `loop.py`, `expert.py` | Loop protection: failures with their fingerprints, diagnostic methods, the counters and what follows them; validation of the expert's dispute and analysis reports. |
 | `actions.py` | The closed list of actions and who performs each. |
-| `state.py`, `store.py`, `branchstore.py`, `render.py` | State schema (8 since 0.4.0); the local store under `<project>/.gvidanto/`; the store on a service branch; the generated `PLAN.md`, `DECISIONS.md`, `STATUS.md`. |
+| `state.py`, `store.py`, `branchstore.py`, `render.py` | State schema (9 since 0.5.0); the local store under `<project>/.gvidanto/`; the store on a service branch; the generated `PLAN.md`, `DECISIONS.md`, `STATUS.md`. |
 | `intake.py`, `survey.py`, `plan.py`, `review.py`, `agentio.py` | Mode detection; questions, answers and rights; plan and review-report validation; reading an agent's result. |
 | `briefs.py`, `guide.py` | Texts for the agents and for the Manager. |
 | `workspace.py`, `verify.py` | The allowed Git writes, the phase work tree, clean checkouts; running the agreed checks. |

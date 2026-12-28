@@ -1479,7 +1479,8 @@ class CommitAllTest(RepositoryCase):
 
     def test_the_engine_reads_a_phase_work_tree_only_through_the_reduced_environment(self) -> None:
         """The engine has no reader of its own for a work tree: it would hand a filter the session's credentials."""
-        source = (_support.ROOT / "gvidanto" / "engine.py").read_text(encoding="utf-8")
+        source = "".join((_support.ROOT / "gvidanto" / name).read_text(encoding="utf-8")
+                         for name in ("engine.py", "merging.py", "rounds.py"))
         self.assertEqual(source.count("workspace.tree_reader("), 2)
         for line in source.splitlines():
             if "Git(" in line and "worktree" in line:

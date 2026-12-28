@@ -19,7 +19,7 @@ SHA_B = "2" * 40
 def minimal() -> dict:
     """A valid state written out by hand, so that it does not depend on ``new_state``."""
     return {
-        "schema": 8,
+        "schema": 9,
         "project_id": "reports-export",
         "revision": 0,
         "created_at": NOW,
@@ -242,7 +242,7 @@ class ValidFormsTest(Base):
             state.validate_state(value)
 
     def test_the_constants_are_the_documented_lists(self):
-        self.assertEqual(state.SCHEMA, 8)
+        self.assertEqual(state.SCHEMA, 9)
         self.assertEqual(
             state.PERMISSION_KINDS,
             ("state_write", "push", "pull_request", "merge", "comment", "deploy", "paid", "background", "run_checks"),
@@ -363,7 +363,7 @@ class TopLevelTest(Base):
         self.assertEqual(len(found), 3)
 
     def test_another_schema_is_refused(self):
-        for schema in (0, 1, 2, 3, 4, 5, 6, 7, 9):
+        for schema in (0, 1, 2, 3, 4, 5, 6, 7, 8, 10):
             with self.subTest(schema=schema):
                 value = minimal()
                 value["schema"] = schema
@@ -1241,8 +1241,14 @@ class IdentifierTest(unittest.TestCase):
 EARLIER_LIMITS = {"same_error": 2, "fix_rounds": 3, "after_analysis": 1}
 
 
+def before_schema_9(value: dict) -> dict:
+    """``value`` without the fields schema 9 added."""
+    return value
+
+
 def before_schema_8(value: dict) -> dict:
-    """``value`` without the fields schema 8 added: how reviews are routed, and the rounds the owner granted."""
+    """``value`` without the fields schemas 8 and 9 added: how reviews are routed, and the rounds the owner granted."""
+    before_schema_9(value)
     if isinstance(value.get("policy"), dict):
         value["policy"].pop("review", None)
     phases = value.get("execution", {}).get("phases", {}) if isinstance(value.get("execution"), dict) else {}
@@ -1413,7 +1419,7 @@ class OperationsAndLeaseTest(Base):
         before = copy.deepcopy(old)
         new = state.upgrade(old)
         self.assertEqual(old, before)  # the value that was read is left as it is
-        self.assertEqual((new["schema"], new["operations"], new["lease"]), (8, [], None))
+        self.assertEqual((new["schema"], new["operations"], new["lease"]), (9, [], None))
         self.assertEqual(state.validate_state(new), {**migrated(minimal()), "loop_limits": EARLIER_LIMITS})
 
     def test_a_state_of_the_second_schema_gets_an_empty_merge_record(self):
@@ -1954,7 +1960,7 @@ class OperationsAndLeaseTest(Base):
         del old["operations"], old["lease"], old["request"]["merge_method"]
         del old["loop_limits"], old["issued"], old["limit"]
         new = state.validate_state(state.upgrade(old))
-        self.assertEqual((new["schema"], new["policy"], new["recovery"]), (8, None, models.new_recovery()))
+        self.assertEqual((new["schema"], new["policy"], new["recovery"]), (9, None, models.new_recovery()))
 
     def test_a_new_run_stores_the_policy_it_was_started_with(self):
         detection = {"mode": "GOAL", "stages": [], "evidence": [], "ambiguous_order": False}
@@ -2101,7 +2107,7 @@ class OperationsAndLeaseTest(Base):
         detection = {"mode": "GOAL", "stages": [], "evidence": [], "ambiguous_order": False}
         value = state.new_state(project_id="reports-export", request_text="Add report export", mode="GOAL",
                                 detection=detection, target="main", now=NOW)
-        self.assertEqual((value["schema"], value["operations"], value["lease"]), (8, [], None))
+        self.assertEqual((value["schema"], value["operations"], value["lease"]), (9, [], None))
         self.assertEqual(value["wakeups"], {"observed": 0, "last_at": None, "complete": True})
         self.assertEqual(value["loop_limits"], state.LOOP_DEFAULTS)
         self.assertIsNone(value["issued"])

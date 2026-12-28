@@ -15,7 +15,7 @@ from gvidanto import models, risk
 from gvidanto.clock import compact, is_time, parse_time, seconds_between
 from gvidanto.errors import StateError, ValidationError
 
-SCHEMA = 8
+SCHEMA = 9
 #: The highest number the store gives a journal entry (``seq``); a larger one was not written by the store.
 MAX_SEQ = 2**53
 
@@ -1100,7 +1100,22 @@ def upgrade(value: Any) -> Any:
                 **execution,
                 "phases": {key: {**item, "routing": None, "review_limit": None} for key, item in phases.items()},
             }
+    if isinstance(value, dict) and value.get("schema") == 8:
+        value = _to_schema_9(value)
     return value
+
+
+def _to_schema_9(value: dict[str, Any]) -> dict[str, Any]:
+    """A run of version 0.4.0 as version 0.5.0 reads it. A run under way gets no new behaviour it did not ask for.
+
+    A state that already holds a field of schema 9, or is damaged, is
+    returned as it is: the validation then says what is wrong.
+    """
+    execution = value.get("execution")
+    phases = execution.get("phases") if isinstance(execution, dict) else None
+    if not isinstance(phases, dict) or not all(isinstance(item, dict) for item in phases.values()):
+        return value
+    return {**value, "schema": 9}
 
 
 def validate_state(value: Any) -> dict[str, Any]:

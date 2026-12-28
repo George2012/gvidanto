@@ -285,8 +285,14 @@ class FakeSettings:
 # -- the doubles of the roles ------------------------------------------------------
 
 
+def before_schema_9(stored: dict[str, Any]) -> dict[str, Any]:
+    """A stored state without what schema 9 added, as schema 8 left it."""
+    return stored
+
+
 def before_schema_8(stored: dict[str, Any]) -> dict[str, Any]:
     """A stored state without what schema 8 added, as schema 7 left it: nothing routed, no limit of review rounds."""
+    before_schema_9(stored)
     if stored.get("policy") is not None:
         stored["policy"].pop("review", None)
     for item in stored["execution"]["phases"].values():

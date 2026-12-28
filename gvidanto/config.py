@@ -38,7 +38,7 @@ from gvidanto.textutil import dump_json, replace_file, sha256_bytes, sha256_text
 
 #: The newest schema of a layer file this version reads. A file is written in the oldest schema that has all its
 #: keys, so settings an earlier version knows stay readable for it.
-SCHEMA = 2
+SCHEMA = 3
 USER_FILE = "config.json"
 PROJECTS_DIR = "projects"
 LOCK_NAME = "config.lock"
@@ -128,6 +128,8 @@ SPEC: dict[str, tuple[str, Any]] = {
 }
 KEYS = tuple(SPEC)
 REVIEW_KEYS = tuple(key for key in KEYS if key.startswith("review."))
+#: The keys version 0.5.0 added: a layer that sets one of them is written in schema 3.
+KEYS_SINCE_3: frozenset[str] = frozenset()
 
 #: The value of every key when no layer sets it. ``None``: not set (no strict model). The role lists hold in
 #: the automatic mode only: with an order of the owner a role without a list of its own inherits that order.
@@ -1044,6 +1046,13 @@ def _open_layer(
         yield _peek(name, project, config_home, runner, plugin_root)
 
 
+def _oldest_schema(settings: Mapping[str, Any]) -> int:
+    """The oldest schema that has every key of ``settings``."""
+    if any(key in KEYS_SINCE_3 for key in settings):
+        return 3
+    return 2 if any(key in REVIEW_KEYS for key in settings) else 1
+
+
 def _store(write: _Write, settings: dict[str, Any], clock: Clock) -> int:
     """Save the settings of the layer; an empty layer has no file. Returns the new revision."""
     problems = _settings_problems(settings)
@@ -1057,8 +1066,8 @@ def _store(write: _Write, settings: dict[str, Any], clock: Clock) -> int:
         return 0
     revision = write.layer.revision + 1
     value: dict[str, Any] = {
-        "schema": SCHEMA if any(key in REVIEW_KEYS for key in settings) else 1, "revision": revision, "updated_at": clock(), "settings": {key: settings[key] for key in KEYS
-                                                                                  if key in settings},
+        "schema": _oldest_schema(settings), "revision": revision, "updated_at": clock(),
+        "settings": {key: settings[key] for key in KEYS if key in settings},
     }
     if write.name == "project":
         value["identity"] = dict(write.place.identity or {})

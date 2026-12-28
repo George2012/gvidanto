@@ -1340,7 +1340,7 @@ class EarlierRunTest(Runs):
         self.downgrade()
         result = self.step()
         state = self.state()
-        self.assertEqual((state["schema"], state["policy"], state["recovery"]), (8, None, models.new_recovery()))
+        self.assertEqual((state["schema"], state["policy"], state["recovery"]), (9, None, models.new_recovery()))
         inputs = result.action["inputs"]
         self.assertEqual(MODEL_KEYS & set(inputs), set())
         self.assertEqual(set(with_policy.action["inputs"]) - set(inputs), MODEL_KEYS)
