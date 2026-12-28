@@ -219,7 +219,9 @@ Only with a right you gave for the run, and an unanswered right counts as
 refused:
 
 - **Branches** named `gvidanto/<run>/<phase>`, with the right `push`. Never a
-  forced push, and never a push to your target branch.
+  push to your target branch. A branch of this kind is replaced only after a
+  rebase, only with the right `rewrite`, and only from exactly the commit read
+  there (`--force-with-lease` with its full SHA); no other branch ever is.
 - **Pull requests**, one per phase, created and updated, with the right
   `pull_request`. The text holds the result and the criteria of the phase,
   the commits, and the check commands with their exit codes.

@@ -982,12 +982,14 @@ class ReviewRoundFourTest(RecordsCase):
         snapshot = self.snapshot()
         state = json.loads(snapshot["files"]["state.json"])
         state["schema"] = 3
-        for key in ("loop_limits", "issued", "limit", "answers", "wakeups", "policy", "recovery"):
+        for key in ("loop_limits", "issued", "limit", "answers", "wakeups", "policy", "recovery", "workflow",
+                    "technical"):
             state.pop(key, None)
         state["request"].pop("target_checks", None)
         for key in ("actor", "deadline"):
             (state["wait"] or {}).pop(key, None)
         for record in state["execution"]["phases"].values():
+            record.pop("updates")
             record.pop("loop")
             record.pop("disputes")
             record.pop("waiting")
@@ -1127,9 +1129,9 @@ class RoutedReviewsTest(RecordsCase):
         """Schema 7: one review a round, no routing, no model beside a review and nothing left open."""
         def change(state: dict) -> None:
             state["schema"] = 7
-            del state["policy"]["review"]
+            del state["policy"]["review"], state["workflow"], state["technical"]
             for record in state["execution"]["phases"].values():
-                del record["routing"], record["review_limit"]
+                del record["routing"], record["review_limit"], record["updates"]
                 record["reviews"] = [item for item in record["reviews"] if item["pass"] == 1]
                 for item in record["reviews"]:
                     for key in ("pass", "routing", "model"):
@@ -1176,12 +1178,14 @@ class ReviewRoundFiveTest(RecordsCase):
         snapshot = self.snapshot()
         state = json.loads(snapshot["files"]["state.json"])
         state["schema"] = 3
-        for key in ("loop_limits", "issued", "limit", "answers", "wakeups", "policy", "recovery"):
+        for key in ("loop_limits", "issued", "limit", "answers", "wakeups", "policy", "recovery", "workflow",
+                    "technical"):
             state.pop(key, None)
         state["request"].pop("target_checks", None)
         for key in ("actor", "deadline"):
             (state["wait"] or {}).pop(key, None)
         for record in state["execution"]["phases"].values():
+            record.pop("updates")
             record.pop("loop")
             record.pop("disputes")
             record.pop("waiting")

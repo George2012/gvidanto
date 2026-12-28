@@ -34,7 +34,7 @@ from gvidanto.branchstore import BranchStore
 from gvidanto.errors import GvidantoError, StateError
 from gvidanto import engine as engine_module
 from gvidanto.engine import Engine
-from gvidanto.state import LOOP_DEFAULTS, new_phase_exec, new_state, validate_state
+from gvidanto.state import LOOP_DEFAULTS, WORKFLOW_DEFAULTS, new_phase_exec, new_state, validate_state
 from gvidanto.store import LocalStore
 
 #: Git settings that keep the user's and the machine's configuration out of a test.
@@ -258,6 +258,9 @@ class FakeResolved:
     def target_checks(self) -> str:
         return self.values.get("workflow.target_checks", "auto")
 
+    def workflow(self) -> dict[str, Any]:
+        return {name: self.values.get(f"workflow.{name}", default) for name, default in WORKFLOW_DEFAULTS.items()}
+
     def loop(self) -> dict[str, int]:
         return {name: self.values.get(f"limits.{name}", default) for name, default in LOOP_DEFAULTS.items()}
 
@@ -287,6 +290,10 @@ class FakeSettings:
 
 def before_schema_9(stored: dict[str, Any]) -> dict[str, Any]:
     """A stored state without what schema 9 added, as schema 8 left it."""
+    stored.pop("workflow", None)
+    stored.pop("technical", None)
+    for item in stored["execution"]["phases"].values():
+        item.pop("updates", None)
     return stored
 
 

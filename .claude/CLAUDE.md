@@ -37,6 +37,7 @@ A Claude Code plugin. The repository root is the plugin root.
 | `merging.py` | The part of the engine around the merge: the gate on fresh facts, the one merge request, waits outside the run, the check after the merge (mixed into `Engine`). |
 | `closing.py` | What happens when the owner closes a run whose action is under way: nothing new is sent, what was sent is recorded (mixed into `Engine`, D-133). |
 | `renewing.py` | The owner gives a right again that ended (`renew`): for the same run, repository and branch only (mixed into `Engine`, D-131). |
+| `updating.py`, `gitupdate.py` | The part of the engine for what changes outside a run: updates of a phase branch, conflicts, commits and merges by somebody else, repaired checks after a merge, bounded technical attempts (mixed into `Engine`); the Git side of it and the completion of a shallow history. |
 | `submissions.py`, `blocks.py` | The validators of a start request and of the Implementer's result; the stops of a run with their texts. Both moved out of `engine.py` to keep it under the size limit. |
 | `rounds.py` | The part of the engine that takes reviews, disputes and analyses, begins a review round and decides what follows a failure (mixed into `Engine`). |
 | `risk.py`, `routing.py` | Pure rules: how risky a change is, from what Git reports and from nothing an agent wrote; who reviews it, how many reviews a round needs, when a round passed and when the rounds of a phase are used up (D-124 to D-126). A new reason is a code in `risk.REASONS`. |

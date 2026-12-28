@@ -1243,6 +1243,11 @@ EARLIER_LIMITS = {"same_error": 2, "fix_rounds": 3, "after_analysis": 1}
 
 def before_schema_9(value: dict) -> dict:
     """``value`` without the fields schema 9 added."""
+    value.pop("workflow", None)
+    value.pop("technical", None)
+    phases = value.get("execution", {}).get("phases", {}) if isinstance(value.get("execution"), dict) else {}
+    for item in phases.values():
+        item.pop("updates", None)
     return value
 
 

@@ -115,6 +115,15 @@ _RIGHTS: dict[str, tuple[str, str, str]] = {
         "These commands are run and their results are recorded as the verification of a phase.",
         "No check is run; the verification of a phase is recorded as absent.",
     ),
+    "rewrite": (
+        "When {branch} moves while a phase waits, may Gvidanto put the phase on top of it and replace its own "
+        "published branch ({prefix}...) in {repo}? The branch is replaced only from exactly the commit Gvidanto read "
+        "there, so a commit of somebody else is never overwritten.",
+        "The commits of a branch named {prefix}<phase> may be replaced by rebased ones; {branch} and every other "
+        "branch are never rewritten.",
+        "No published branch is rewritten: when {branch} moved, the run stops and you bring the phase branch up to "
+        "date yourself.",
+    ),
 }
 
 

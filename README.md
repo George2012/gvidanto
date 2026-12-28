@@ -412,6 +412,7 @@ the project's tests pass there. On GitHub every write waits for a right:
 | Records, work trees and local branches under `.gvidanto/` and `gvidanto/...` | Starting a run |
 | Running a check command of your project | Your agreement to that exact command |
 | Pushing the branch of a phase | The right to push |
+| Replacing that branch by a rebased one when the target moved | A right of its own; without it you update the branch |
 | Opening and updating the pull request of a phase | The right to open pull requests |
 | Merging it into the target branch | The right to merge, a passed review and a passed merge gate |
 | A push or merge that may start paid builds or a deployment | A separate right for each, asked when the signs are found |
@@ -814,6 +815,7 @@ lists them all.
 | The run stopped and waits for you | `/gvidanto:status` says why and what comes next. Answer what it asks, then `/gvidanto:resume` |
 | `/gvidanto:resume` answers that another session holds the run | The session that ended while an agent worked keeps the run for at most two hours after its last save; the message names the time. Resume then, or in the old session |
 | The run stopped after its last review round | The limit of rounds is reached, and reaching it approves nothing. Read the open findings with `/gvidanto:status`, then answer `fix` for one more round or `stop-phase` |
+| The run says that the target branch moved, that somebody changed the phase branch, or that the pull request was merged or closed | The run goes on by itself where it can. Otherwise the stop names the commit and what you can answer: see "When something changes outside the run" in the [guide](docs/GUIDE.md) |
 | The pull request is ready but the run has no right to merge | A right you did not give is never added to a run under way. Merge the pull request yourself on GitHub at the reviewed commit, then `/gvidanto:resume`. A right that you gave and that ended you can give again: `/gvidanto:resume` shows the stop, and you say so |
 | A start is refused: "the default branch of origin could not be read" | The remote did not answer or names no default branch. Name the branch: `/gvidanto:start --target main` and your goal |
 | A start shows a run that already exists, or is refused with `RUN_CONFLICT` | `start` never continues a run. The message names the run and, for the refusal, what differs (real or simulated, plan only or implementation). Say that the run is to be closed, or continue it with `/gvidanto:resume` |

@@ -89,6 +89,7 @@ _PULL_EXTRAS = {
     "merged_head": (str, type(None)),
     # Who opened the pull request, and the repository of its head: a fork or a stranger for tests.
     "author": (str,),
+    "merged_by": (str, type(None)),
     "head_repo": (str,),
     # The base commit the pull request names, when GitHub has not moved it with the branch.
     "base_sha": (str,),
@@ -231,6 +232,7 @@ class SimGitHub:
             ),
             merge_commit_sha=extras.get("merge_commit_sha"),
             author=extras.get("author", "gvidanto-sim"),
+            merged_by=extras.get("merged_by") if record["merged"] else None,
         )
 
     def _merge_state(self, record: dict[str, Any], head_sha: str, facts: dict[str, Any]) -> str:

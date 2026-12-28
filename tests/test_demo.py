@@ -443,7 +443,7 @@ class AnswersTest(unittest.TestCase):
                 self.assertEqual((product[name]["answer"]["choice"], product[name]["answer"]["quote"]), (choice, words))
                 self.assertEqual(product[name]["status"], "resolved")
             rights = sorted(item["permission"] for item in state["questions"] if item["kind"] == "permission")
-            self.assertEqual(rights, ["background", "merge", "pull_request", "push", "run_checks"])
+            self.assertEqual(rights, ["background", "merge", "pull_request", "push", "rewrite", "run_checks"])
             # The scripted owner runs the demonstration in one go: manual operation, in so many words (D-098).
             decided = {item["kind"]: (item["decision"], item["expires_at"]) for item in state["grants"]}
             self.assertEqual(decided["background"], ("refused", None))

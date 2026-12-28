@@ -130,7 +130,8 @@ class Rounds:
         # The report is about one commit. It counts only while the pull
         # request still points at that commit.
         pull = self._hub(state).get_pull(record["pr"])
-        if pull.head_sha != record["head_sha"] or pull.state != "open" or pull.merged:
+        merged = pull.merged and pull.head_sha == record["head_sha"]
+        if not merged and (pull.head_sha != record["head_sha"] or pull.state != "open" or pull.merged):
             # Nothing of the report is recorded. The run stops with the fact,
             # and ``resume`` looks again.
             detail = (
@@ -191,6 +192,16 @@ class Rounds:
         # When the review keeps changes requested on the head an expert's
         # rejection was about, the rejection settled nothing: that is an
         # unsuccessful round (D-063, D-066).
+        if merged and verdict != "PASS":
+            # Somebody merged it while it was reviewed, and the review does not pass: no fix can follow in this
+            # pull request, and the phase is not done (D-137).
+            record["open_findings"] = given
+            record["updates"].update(
+                merged_by=pull.merged_by,
+                foreign={"sha": pull.head_sha, "merged": True, "why": f"the review of it says {verdict}"},
+            )
+            detail = f"pull request #{record['pr']} was merged at {_short(pull.head_sha)}, and its review says {verdict}"
+            return [*events, _block(state, "merged_unreviewed", now=now, detail=detail)]
         after_rejection = any(item["sha"] == record["head_sha"] for item in record["disputes"]["contested"])
         record["disputes"]["contested"] = []
         if verdict == "PASS":
@@ -280,7 +291,8 @@ class Rounds:
             # pass a further fix. Only an analysis the owner wants for themselves, with no fix after it, still comes.
             decision = loops.OUTCOME_STOP
         if decision == loops.OUTCOME_ANALYZE:
-            loop["analysis"] = {"n": len(loop["analyses"]) + 1, "agent": self._ids(), "sha": head, "at": now}
+            number = len(loop["analyses"]) + len(record["updates"]["analyses"]) + 1
+            loop["analysis"] = {"n": number, "agent": self._ids(), "sha": head, "at": now}
             record["stage"] = "ANALYZE"
             events.append(
                 {"event": "analysis_requested", "phase": phase_id, "sha": head, "unsuccessful": loop["unsuccessful"]}
@@ -556,6 +568,8 @@ class Rounds:
             )
         entry = dict(report)
         entry["at"] = now
+        if record["updates"]["asked"] is not None:
+            return self._on_update_analysis(state, phase_id, entry, now)
         loop["analyses"].append(entry)
         loop["analysis"] = None
         loop["since_analysis"] = 0

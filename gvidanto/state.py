@@ -30,6 +30,8 @@ PERMISSION_KINDS = (
     "paid",
     "background",
     "run_checks",
+    # Replacing the run's own published phase branch after a rebase (D-135). Nothing else is ever replaced.
+    "rewrite",
 )
 
 MODES = ("GOAL", "PLAN")
@@ -84,6 +86,15 @@ MERGE_METHODS = ("merge", "squash", "rebase")
 #: ``required`` waits for one and never takes silence for a pass (P8-AC3).
 TARGET_CHECKS = ("auto", "required")
 #: ``intended``: the write may or may not have happened; ``unknown``: it was sent and no answer came.
+#: How a phase is brought up to date and how often a technical fault is tried again (D-134, D-139).
+WORKFLOW_DEFAULTS: dict[str, Any] = {
+    "auto_update": True, "update_method": "rebase", "max_updates": 3, "auto_recover": True, "max_recoveries": 3,
+}
+UPDATE_METHODS = ("rebase", "merge")
+#: Technical faults: the stop each one is recorded as. The attempts are counted for each of them alone.
+TECHNICAL_CAUSES = ("gate_wait", "merge_unknown", "post_merge_unknown", "costs_unknown", "target_unread")
+WORKFLOW_BOUNDS = {"max_updates": (1, 3), "max_recoveries": (1, 3)}
+
 OPERATION_STATUSES = ("intended", "done", "failed", "unknown")
 GRANT_DECISIONS = ("granted", "refused")
 
@@ -133,6 +144,8 @@ _TOP_LEVEL = {
     "wakeups": dict,
     "policy": (dict, type(None)),
     "recovery": dict,
+    "workflow": (dict, type(None)),
+    "technical": dict,
 }
 
 #: Loop protection (R-WAIT-9): the defaults and the bounds of each counter.
@@ -182,6 +195,15 @@ _PHASE_EXEC_KEYS = {
     "waiting",
     "routing",
     "review_limit",
+    "updates",
+}
+#: What a phase keeps of changes from outside (``gvidanto.updating``): ``count`` of updates in a row, the update
+#: under way (``active``), the published commit a rebased branch has to replace (``published``), the last pair of
+#: head and base that passed its review when only documents came in since (``unchanged``), what an expert was asked
+#: about (``asked``) and said (``analyses``), a commit from outside that needs the owner (``foreign``), who merged
+#: the pull request (``merged_by``) and the checks that failed on the merge commit (``target_failed``).
+_UPDATES_KEYS = {
+    "count", "active", "published", "unchanged", "asked", "analyses", "foreign", "merged_by", "target_failed",
 }
 #: Why the current review round is reviewed as it is (``gvidanto.routing``): the risk of the change with its
 #: reasons, how many reports the round needs, and which model families wrote the change.
@@ -204,8 +226,16 @@ _LOOP_KEYS = {
 #: An answer is recorded and applied in one save: it is never kept for later.
 _OWNER_ANSWER_KEYS = {"n", "phase", "stop", "choice", "quote", "observation", "revision", "at"}
 #: The stops an answer of the owner fits, and what the owner can answer.
-ANSWER_STOPS = ("loop", "dispute_unsettled")
-ANSWER_CHOICES = ("fix", "stop-phase")
+ANSWER_STOPS = ("loop", "dispute_unsettled", "update_conflict", "head_unexpected", "merged_unreviewed")
+ANSWER_CHOICES = ("fix", "stop-phase", "accept")
+#: What the owner can answer at each stop. ``accept`` is about exactly one commit somebody else made.
+ANSWER_OFFERS = {
+    "loop": ("fix", "stop-phase"),
+    "dispute_unsettled": ("fix", "stop-phase"),
+    "update_conflict": ("fix", "stop-phase"),
+    "head_unexpected": ("accept", "stop-phase"),
+    "merged_unreviewed": ("accept", "stop-phase"),
+}
 #: What a phase keeps of its disputes: the open one, the settled results, and the
 #: findings an expert rejected that wait for an updated verdict.
 _DISPUTE_KEYS = {"pending", "results", "contested", "count"}
@@ -277,7 +307,14 @@ def new_phase_exec() -> dict[str, Any]:
         "routing": None,
         # The completed review rounds the owner's last "fix" allows, when that is more than the run's own limit.
         "review_limit": None,
+        "updates": new_updates(),
     }
+
+
+def new_updates() -> dict[str, Any]:
+    """The record of a phase nothing outside the run has changed yet."""
+    return {"count": 0, "active": None, "published": None, "unchanged": None, "asked": None, "analyses": [],
+            "foreign": None, "merged_by": None, "target_failed": []}
 
 
 def new_loop() -> dict[str, Any]:
@@ -299,6 +336,22 @@ def new_loop() -> dict[str, Any]:
 
 def new_disputes() -> dict[str, Any]:
     return {"pending": None, "results": [], "contested": [], "count": 0}
+
+
+def workflow_problems(value: Any) -> list[str]:
+    """What is wrong with how a run updates its branches; nothing for ``None``, a run that does not."""
+    if value is None:
+        return []
+    if not isinstance(value, dict) or set(value) != set(WORKFLOW_DEFAULTS):
+        return ["workflow: expected exactly " + ", ".join(sorted(WORKFLOW_DEFAULTS))]
+    problems = [f"workflow.{key}: expected true or false" for key in ("auto_update", "auto_recover")
+                if not isinstance(value[key], bool)]
+    if value["update_method"] not in UPDATE_METHODS:
+        problems.append(f"workflow.update_method: expected {' or '.join(UPDATE_METHODS)}")
+    for key, (low, high) in WORKFLOW_BOUNDS.items():
+        if not _is(value[key], int) or not low <= value[key] <= high:
+            problems.append(f"workflow.{key}: expected a number from {low} to {high}")
+    return problems
 
 
 def loop_limits(value: Any = None) -> dict[str, int]:
@@ -352,8 +405,12 @@ def new_state(
     loop: dict[str, Any] | None = None,
     target_checks: str = "auto",
     policy: dict[str, Any] | None = None,
+    workflow: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """The state of a run that has just been started.
+
+    ``workflow`` says how a phase is brought up to date and how often a
+    technical fault is tried again; without it neither happens by itself.
 
     ``policy`` is the snapshot of the settings the run was started with
     (``gvidanto.models``); without one the run gets the built-in policy.
@@ -399,6 +456,8 @@ def new_state(
         "wakeups": {"observed": 0, "last_at": None, "complete": True},
         "policy": copy.deepcopy(policy) if policy is not None else models.default_policy(),
         "recovery": models.new_recovery(),
+        "workflow": dict(workflow) if workflow is not None else None,
+        "technical": {},
     }
     return validate_state(state)
 
@@ -711,6 +770,25 @@ def _check_phase_exec(problems: list[str], where: str, item: Any) -> None:
     _check_routing(problems, f"{where}.routing", item["routing"])
     if item["review_limit"] is not None and (not _is(item["review_limit"], int) or item["review_limit"] < 1):
         problems.append(f"{where}.review_limit: expected null or a number from 1")
+    updates = item["updates"]
+    if not isinstance(updates, dict):
+        problems.append(f"{where}.updates: expected an object")
+    elif _keys(problems, f"{where}.updates", updates, _UPDATES_KEYS):
+        if not _is(updates["count"], int) or updates["count"] < 0:
+            problems.append(f"{where}.updates.count: expected a number from 0")
+        for key in ("active", "unchanged", "foreign"):
+            if updates[key] is not None and not isinstance(updates[key], dict):
+                problems.append(f"{where}.updates.{key}: expected an object or null")
+        for key in ("published", "merged_by"):
+            _optional_text(problems, f"{where}.updates.{key}", updates[key])
+        if updates["asked"] not in (None, "conflict", "updates"):
+            problems.append(f"{where}.updates.asked: expected conflict, updates or null")
+        if not isinstance(updates["analyses"], list) or not all(isinstance(one, dict) for one in updates["analyses"]):
+            problems.append(f"{where}.updates.analyses: expected a list of objects")
+        if not isinstance(updates["target_failed"], list) or not all(
+            isinstance(one, str) for one in updates["target_failed"]
+        ):
+            problems.append(f"{where}.updates.target_failed: expected a list of names")
     if item["stage"] == "DISPUTE" and not (isinstance(item["disputes"], dict) and item["disputes"].get("pending")):
         problems.append(f"{where}: a phase in DISPUTE records the open dispute")
     if item["stage"] == "ANALYZE" and not (isinstance(item["loop"], dict) and item["loop"].get("analysis")):
@@ -1113,9 +1191,17 @@ def _to_schema_9(value: dict[str, Any]) -> dict[str, Any]:
     """
     execution = value.get("execution")
     phases = execution.get("phases") if isinstance(execution, dict) else None
-    if not isinstance(phases, dict) or not all(isinstance(item, dict) for item in phases.values()):
+    if (
+        not isinstance(phases, dict) or {"workflow", "technical"} & set(value)
+        or not all(isinstance(item, dict) and "updates" not in item for item in phases.values())
+    ):
         return value
-    return {**value, "schema": 9}
+    return {
+        **value, "schema": 9,
+        # No branch is updated and no fault is tried again by itself: the owner was not asked.
+        "workflow": None, "technical": {},
+        "execution": {**execution, "phases": {key: {**item, "updates": new_updates()} for key, item in phases.items()}},
+    }
 
 
 def validate_state(value: Any) -> dict[str, Any]:
@@ -1187,6 +1273,11 @@ def validate_state(value: Any) -> dict[str, Any]:
         if not isinstance(request["plan_only"], bool):
             problems.append("request.plan_only: expected true or false")
         _optional_text(problems, "request.requester", request["requester"])
+
+    problems.extend(workflow_problems(value["workflow"]))
+    for cause, count in value["technical"].items():
+        if cause not in TECHNICAL_CAUSES or not _is(count, int) or count < 1:
+            problems.append("technical: expected a number from 1 for a known cause")
 
     seen: set[str] = set()
     for index, item in enumerate(value["questions"]):

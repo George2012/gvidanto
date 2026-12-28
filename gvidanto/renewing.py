@@ -26,7 +26,7 @@ from gvidanto.textutil import redact
 
 #: The stops a renewed right may end. The facts are read again afterwards, so a stop with another
 #: reason beside the right comes back with that reason.
-RENEWED_STOPS = ("right_ended", "merge_right", "gate_right", "gate_refused", "paid_push", "deploy_push")
+RENEWED_STOPS = ("right_ended", "merge_right", "gate_right", "gate_refused", "paid_push", "deploy_push", "update_right")
 
 
 def ended_rights(state: dict[str, Any], now: str) -> list[str]:

@@ -33,7 +33,8 @@ from gvidanto import models, paths, proc
 from gvidanto.clock import Clock, is_time, parse_time, utc_now
 from gvidanto.risk import RISKS
 from gvidanto.errors import GvidantoError, ToolMissing, ToolTimeout, UsageError, ValidationError
-from gvidanto.state import LOOP_BOUNDS, LOOP_DEFAULTS, MERGE_METHODS, TARGET_CHECKS
+from gvidanto.state import LOOP_BOUNDS, LOOP_DEFAULTS, MERGE_METHODS, TARGET_CHECKS, UPDATE_METHODS
+from gvidanto.state import WORKFLOW_BOUNDS, WORKFLOW_DEFAULTS, workflow_problems
 from gvidanto.textutil import dump_json, replace_file, sha256_bytes, sha256_text
 
 #: The newest schema of a layer file this version reads. A file is written in the oldest schema that has all its
@@ -113,6 +114,11 @@ SPEC: dict[str, tuple[str, Any]] = {
     "recovery.cooldown_minutes": ("number", models.RECOVERY_BOUNDS["cooldown_minutes"]),
     "workflow.merge_method": ("choice", _MERGE),
     "workflow.target_checks": ("choice", TARGET_CHECKS),
+    "workflow.auto_update": ("switch", None),
+    "workflow.update_method": ("choice", UPDATE_METHODS),
+    "workflow.max_updates": ("number", WORKFLOW_BOUNDS["max_updates"]),
+    "workflow.auto_recover": ("switch", None),
+    "workflow.max_recoveries": ("number", WORKFLOW_BOUNDS["max_recoveries"]),
     **{f"limits.{name}": ("number", bounds) for name, bounds in LOOP_BOUNDS.items()},
     "review.routing": ("choice", models.ROUTINGS),
     "review.prefer_different": ("switch", None),
@@ -129,7 +135,7 @@ SPEC: dict[str, tuple[str, Any]] = {
 KEYS = tuple(SPEC)
 REVIEW_KEYS = tuple(key for key in KEYS if key.startswith("review."))
 #: The keys version 0.5.0 added: a layer that sets one of them is written in schema 3.
-KEYS_SINCE_3: frozenset[str] = frozenset()
+KEYS_SINCE_3: frozenset[str] = frozenset(f"workflow.{name}" for name in WORKFLOW_DEFAULTS)
 
 #: The value of every key when no layer sets it. ``None``: not set (no strict model). The role lists hold in
 #: the automatic mode only: with an order of the owner a role without a list of its own inherits that order.
@@ -144,6 +150,7 @@ DEFAULTS: dict[str, Any] = {
     "recovery.cooldown_minutes": models.RECOVERY_DEFAULTS["cooldown_minutes"],
     "workflow.merge_method": AUTO,
     "workflow.target_checks": TARGET_CHECKS[0],
+    **{f"workflow.{name}": value for name, value in WORKFLOW_DEFAULTS.items()},
     **{f"limits.{name}": value for name, value in LOOP_DEFAULTS.items()},
     **{f"review.{name}": value for name, value in models.REVIEW_DEFAULTS.items()},
     **{key: list(models.TIER_DEFAULTS[name]) for name, key in TIER_KEYS.items()},
@@ -172,7 +179,8 @@ ADVANCED_KEYS = tuple(
 
 ADVANCED_SUMMARY = (
     "roles.<role> (" + ", ".join(models.ROLES) + "), models.return_preferred, recovery.max_attempts, "
-    "recovery.cooldown_minutes, workflow.target_checks, limits.same_error, limits.fix_rounds, "
+    "recovery.cooldown_minutes, workflow.target_checks, "
+    + ", ".join(f"workflow.{name}" for name in WORKFLOW_DEFAULTS) + ", limits.same_error, limits.fix_rounds, "
     "limits.after_analysis, " + ", ".join(REVIEW_KEYS) + ", reports.model_switches, reports.recovery_time"
 )
 
@@ -726,6 +734,10 @@ class Resolved:
     def target_checks(self) -> str:
         return self.values["workflow.target_checks"]
 
+    def workflow(self) -> dict[str, Any]:
+        """How a new run updates its phase branches and tries a technical fault again (``state["workflow"]``)."""
+        return {name: self.values[f"workflow.{name}"] for name in WORKFLOW_DEFAULTS}
+
     def loop(self) -> dict[str, int]:
         return {name: self.values[f"limits.{name}"] for name in LOOP_DEFAULTS}
 
@@ -1130,6 +1142,9 @@ def _warnings(key: str, name: str, after: Resolved, changed: Mapping[str, Any]) 
         found.append("a sensitive change gets one review instead of two independent ones")
     if key in changed and (key in REVIEW_KEYS or key.startswith("limits.")):
         found += coherence(values, after.origins)
+    if key == "workflow.update_method" and changed.get(key) == "merge":
+        found.append("this is how a phase branch gets the changes of the target; the method of the final merge is "
+                     "workflow.merge_method")
     if key == "recovery.auto" and changed.get(key) is False:
         found.append("after a usage limit the run waits for your /gvidanto:resume")
     if name == "user":
@@ -1372,6 +1387,14 @@ def policy_line(policy: Mapping[str, Any]) -> str:
     return text
 
 
+def workflow_text(workflow: Mapping[str, Any]) -> str:
+    """How a run updates its phase branches and tries a technical fault again, in words."""
+    text = "off" if not workflow["auto_update"] else (
+        f"on, by {workflow['update_method']}, {workflow['max_updates']} in a row before an expert looks")
+    again = "off" if not workflow["auto_recover"] else f"on, {workflow['max_recoveries']} attempts in a row"
+    return f"automatic update of a phase branch {text}; technical recovery {again}"
+
+
 def _loop_text(limits: Mapping[str, Any]) -> str:
     return ", ".join(f"{name.replace('_', ' ')} {limits[name]}" for name in LOOP_DEFAULTS)
 
@@ -1435,6 +1458,11 @@ def _differences(state: Mapping[str, Any], resolved: Resolved) -> list[dict[str,
     checks = request.get("target_checks")
     add("target checks", (checks, checks) if checks in TARGET_CHECKS else None,
         (resolved.target_checks(),) * 2)
+    updates = state.get("workflow")
+    if updates is None:
+        updates = {**WORKFLOW_DEFAULTS, "auto_update": False, "auto_recover": False}
+    add("updates", None if workflow_problems(updates) else (dict(updates), workflow_text(updates)),
+        (resolved.workflow(), workflow_text(resolved.workflow())))
     limits = state.get("loop_limits")
     good = isinstance(limits, dict) and set(limits) == set(LOOP_DEFAULTS) and all(
         isinstance(limits[name], int) and not isinstance(limits[name], bool)
@@ -1534,6 +1562,8 @@ def _group_lines(resolved: Resolved) -> list[str]:
         + _tag(resolved, "workflow.merge_method") + "; target checks: " + values["workflow.target_checks"] + " "
         + _tag(resolved, "workflow.target_checks")
     )
+    keys = [f"workflow.{name}" for name in WORKFLOW_DEFAULTS]
+    lines.append("Updates          " + workflow_text(resolved.workflow()) + " " + _tag(resolved, *keys))
     limits = [f"limits.{name}" for name in LOOP_DEFAULTS]
     lines.append(
         "Loop protection  " + ", ".join(f"{key.split('.')[1].replace('_', ' ')} {values[key]}" for key in limits)

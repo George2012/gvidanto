@@ -23,7 +23,7 @@ from typing import Any, Callable, Sequence
 
 from gvidanto import __version__, actions, configcli, doctor, models, paths
 from gvidanto.errors import GvidantoError, ProjectError, SourceMissing, UsageError, ValidationError
-from gvidanto.state import PERMISSION_KINDS
+from gvidanto.state import ANSWER_CHOICES, PERMISSION_KINDS
 
 EXIT_OK = 0
 EXIT_BLOCKED = 1
@@ -291,11 +291,11 @@ def build_parser() -> argparse.ArgumentParser:
         commands,
         "answer",
         "record the owner's answer to a stop that needs the owner",
-        "For a run stopped by loop protection or by a dispute that could not be settled. fix gives the "
-        "Implementer one more fix round for what is open; stop-phase ends the phase without a merge and leaves "
-        "its pull request open. No answer approves a change, allows a merge, drops a finding or grants a right.",
+        "For a run stopped by loop protection, by a dispute or a conflict that could not be settled, or by a commit "
+        "somebody else made. fix gives the Implementer one more fix round for what is open; stop-phase ends the "
+        "phase and leaves its pull request as it is; accept goes on from exactly the commit the stop names. No answer approves a change, allows a merge, drops a finding or grants a right.",
     )
-    cmd.add_argument("choice", choices=("fix", "stop-phase"), help="what the owner decided")
+    cmd.add_argument("choice", choices=ANSWER_CHOICES, help="what the owner decided")
     cmd.add_argument("--revision", metavar="N", required=True, type=_revision, help="the revision of the stop")
     words = cmd.add_mutually_exclusive_group(required=True)
     words.add_argument(

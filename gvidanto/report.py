@@ -111,6 +111,7 @@ OBSERVATIONS = {
 #: Every journal entry the module writes. A name outside this list is shown as ``other``: the
 #: journal is data, and a name somebody wrote into it is never repeated.
 EVENT_NAMES = frozenset({
+    "branch_rebased", "branch_updated", "head_taken_over", "technical_retry", "update_conflict", "update_started",
     "action_issued", "action_reissued", "action_resolved", "analysis_recorded", "analysis_requested",
     "answers_recorded", "archived", "block_rechecked", "blocked", "continued", "diagnostic_method_assigned",
     "dispute_decided", "dispute_opened", "dispute_retried", "execution_ordered", "failure_recorded",
