@@ -621,8 +621,16 @@ def changed_paths(
     return [path for path in out.split("\0") if path]
 
 
-def diff_text(repo: os.PathLike[str] | str, base: str, head: str, *, runner: proc.Runner = proc.run) -> str:
+#: More lines than a file has: a patch with this much context shows every changed file as a whole.
+WHOLE_FILES = 10_000_000
+
+
+def diff_text(
+    repo: os.PathLike[str] | str, base: str, head: str, *, runner: proc.Runner = proc.run, context: int | None = None
+) -> str:
     """The patch from ``base`` to ``head``, without external diff programs.
+
+    ``context`` is how many unchanged lines are shown around a change; Git's own number without it.
 
     Its line ends are the ones of the files: read as text, a carriage return
     inside a line would become a line break and the counts of a hunk would
@@ -630,6 +638,8 @@ def diff_text(repo: os.PathLike[str] | str, base: str, head: str, *, runner: pro
     """
     base, head = _require_sha(base, "base"), _require_sha(head, "head")
     args = ["diff", "--patch", "--no-color", "--full-index", "--no-renames", _SUBMODULES, base, head, "--"]
+    if context is not None:
+        args.insert(1, f"--unified={context}")
     return _reader(repo, runner).read_bytes(args).decode("utf-8", errors="replace")
 
 

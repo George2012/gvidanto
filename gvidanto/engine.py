@@ -77,7 +77,7 @@ from gvidanto.errors import (
     ValidationError,
 )
 from gvidanto.gitio import Git, is_branch_name
-from gvidanto.rounds import Rounds, _to_answer
+from gvidanto.rounds import Rounds, _to_answer, contest
 from gvidanto.sim import SimGitHub
 from gvidanto.submissions import (  # noqa: F401 - part of the engine's interface
     _CONTROL,
@@ -1973,11 +1973,7 @@ class Engine(recovering.Recovery, Rounds):
                 decided = disputes["pending"]["decided"] if disputes["pending"] else []
                 for item in decided:
                     if item["outcome"] == "rejected":
-                        disputes["contested"].append(
-                            {key: copy.deepcopy(item[key])
-                             for key in ("finding", "fingerprint", "n", "round", "sha", "explanation", "evidence",
-                                         "agent")}
-                        )
+                        contest(record, item)
                 upheld = [item["finding"] for item in decided if item["outcome"] == "upheld"]
                 if upheld:
                     fix["upheld"] = [*fix.get("upheld", []), *(name for name in upheld

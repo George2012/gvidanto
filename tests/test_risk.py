@@ -9,6 +9,7 @@ from __future__ import annotations
 import os
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from typing import Any
@@ -181,11 +182,11 @@ class HighestRiskTest(unittest.TestCase):
 
     def test_of_the_context_only_the_function_a_change_is_in_counts(self) -> None:
         for name, hunk, wanted in (
-            ("near lines", "@@ -1,3 +1,3 @@ def total(rows):\n password = 1\n-a\n+b\n secret = 2\n", "normal"),
-            ("the head of the hunk", "@@ -9,3 +9,3 @@ def login(user):\n x = 1\n-a\n+b\n y = 2\n", "sensitive"),
-            ("a definition above", "@@ -1,3 +1,3 @@\n def login(user):\n-a\n+b\n y = 2\n", "sensitive"),
+            ("near lines", "@@ -1,3 +1,3 @@ def total(rows):\n     password = 1\n-    a\n+    b\n     secret = 2\n", "normal"),
+            ("the head of the hunk", "@@ -9,3 +9,3 @@ def login(user):\n     x = 1\n-    a\n+    b\n     y = 2\n", "sensitive"),
+            ("a definition above", "@@ -1,3 +1,3 @@\n def login(user):\n-    a\n+    b\n     y = 2\n", "sensitive"),
             ("a definition below", "@@ -1,3 +1,3 @@\n x = 1\n-a\n+b\n def login(user):\n", "normal"),
-            ("another one between", "@@ -1,4 +1,4 @@ def login(user):\n x = 1\n def total(rows):\n-a\n+b\n y\n", "normal"),
+            ("another one between", "@@ -1,4 +1,4 @@ def login(user):\n     x = 1\n def total(rows):\n-    a\n+    b\n     y\n", "normal"),
         ):
             with self.subTest(case=name):
                 found = risk.of_change(raw_entry("src/app.py"), section("src/app.py", hunk))
@@ -355,7 +356,10 @@ class RealRepositoryTest(unittest.TestCase):
 
     def read(self, head: str, base: str | None = None) -> tuple[str, str]:
         base = base or self.base
-        return workspace.raw_changes(self.repo, base, head), workspace.diff_text(self.repo, base, head)
+        return (
+            workspace.raw_changes(self.repo, base, head),
+            workspace.diff_text(self.repo, base, head, context=workspace.WHOLE_FILES),
+        )
 
     def found(self, head: str, base: str | None = None) -> dict[str, Any]:
         return risk.of_change(*self.read(head, base))
@@ -371,6 +375,45 @@ class RealRepositoryTest(unittest.TestCase):
         self.assertEqual(self.found(head)["risk"], "normal")
         head = self.commit({}, delete=("src/login.py",))
         self.assertEqual(self.found(head)["reasons"], [{"code": "security_path", "files": ["src/login.py"], "count": 1}])
+
+    def test_a_change_deep_inside_a_function_is_about_that_function(self) -> None:
+        """Git heads a hunk with the class or with nothing; the whole file shows the method (review round 2)."""
+        filler = "".join(f"        step_{number}()\n" for number in range(12))
+        cases = {
+            "python method": ("a.py", f"class Users:\n    def login(\n        self, name,\n    ) -> bool:\n{filler}"
+                                      "        return OLD\n"),
+            "python after another": ("b.py", f"class Users:\n    def total(self):\n        pass\n\n"
+                                             f"    async def reset_password(self):\n{filler}\n        return OLD\n"),
+            "text without indentation": ("c.py", f"def login(user):\n    text = \"\"\"\nnot indented\n\"\"\"\n{filler}"
+                                                 "    return OLD\n"),
+            "javascript method": ("d.js", f"class Users {{\n    login(a) {{\n{filler}        return OLD;\n    }}\n}}\n"),
+            "javascript arrow": ("e.js", f"const login = async (a) => {{\n{filler}    return OLD;\n}};\n"),
+            "a route": ("f.js", f"router.post('/login', (req, res) => {{\n{filler}    return OLD;\n}});\n"),
+            "java": ("G.java", f"class U {{\n    public boolean login(String a)\n    {{\n{filler}        return OLD;\n"
+                               "    }\n}\n"),
+            "go": ("h.go", f"func (u *User) Login(a string) bool {{\n{filler}    return OLD\n}}\n"),
+            "nested": ("i.py", f"def refund(order):\n    def inner():\n        pass\n    if order:\n{filler}"
+                               "        return OLD\n"),
+        }
+        others = {
+            "the next method": ("j.py", f"class Users:\n    def login(self):\n        pass\n\n    def total(self):\n"
+                                        f"{filler}        return OLD\n"),
+            "after the closing brace": ("k.js", f"function login(a) {{\n    x();\n}}\n{{\n{filler}    OLD;\n}}\n"),
+        }
+        for wanted, group in (("sensitive", cases), ("normal", others)):
+            for name, (path, text) in group.items():
+                with self.subTest(case=name):
+                    base = self.commit({path: text})
+                    head = self.commit({path: text.replace("OLD", "True")})
+                    found = self.found(head, base)
+                    self.assertEqual((found["risk"], found["lines"]), (wanted, 2))
+
+    def test_long_lines_and_many_brackets_take_no_time(self) -> None:
+        text = "\n".join(["(" * 390, "a(" * 190 + "{", "x " * 180 + "= (", "const a = (" + "b" * 380] * 500)
+        base = self.commit({"big.js": text})
+        started = time.monotonic()
+        self.found(self.commit({"big.js": text + "\ny"}), base)
+        self.assertLess(time.monotonic() - started, 20)
 
     def test_a_rename_keeps_the_old_path_in_sight(self) -> None:
         content = self.BEFORE["src/login.py"]
@@ -511,11 +554,19 @@ class ReviewFindingsTest(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertEqual(self.risk_of(path, "sphinx"), "complex")
 
+    def test_a_name_in_a_path_is_read_like_the_word_in_a_line(self) -> None:
+        for path in ("src/auth2.py", "src/payments2.py", "src/apikey.py", "src/api_keys.py", "src/private_key.py",
+                     "src/admins.py", "login1/x.py", "src/logins.py", "src/hmac.py", "src/authorize.py", "lib/iban.py",
+                     "src/refunds2.py", "db/migrations2/x.py", "prod.env", ".gitlab-ci.yaml", ".github/dependabot.yaml"):
+            with self.subTest(path=path):
+                self.assertEqual(self.risk_of(path, "return True"), "sensitive")
+
     def test_common_spellings_of_sensitive_lines(self) -> None:
         for line in ("API_KEYS = load()", "ACCESS_TOKENS = []", "private_keys = []", "credit_cards = []", "apikey = x",
                      "password2 = x", "auth = request.headers.get('X')", "if user.role == 'admin':",
                      "verify_signature(x)", "fs.rm(p, {recursive: true})", "UPDATE accounts SET balance = 0",
-                     "charge(amount)"):
+                     "charge(amount)", "UPDATE users u SET x = 1", "fsPromises.rm(p)", "rm --recursive x",
+                     "window.eval(x)"):
             with self.subTest(line=line):
                 self.assertEqual(self.risk_of("app.py", line), "sensitive")
         self.assertEqual(self.risk_of("app.py", "return True"), "normal")

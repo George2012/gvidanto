@@ -37,6 +37,25 @@ def _to_answer(record: dict[str, Any]) -> list[dict[str, Any]]:
     return [item for item in record["open_findings"] if wanted is None or item["id"] in wanted]
 
 
+def contest(record: dict[str, Any], item: dict[str, Any]) -> None:
+    """Keep the evidence of an expert who rejected a finding for the next review; the finding stays open until then.
+
+    The two reviews of a round may name the same fault. What was decided
+    holds for the fault: a twin the Implementer did not dispute is not
+    ordered to be fixed against the expert's evidence.
+    """
+    disputes = record["disputes"]
+    keys = ("finding", "fingerprint", "n", "round", "sha", "explanation", "evidence", "agent")
+    kept = {key: copy.deepcopy(item[key]) for key in keys}
+    known = {entry["finding"] for entry in disputes["contested"]}
+    own = {entry["finding"] for entry in disputes["results"] if entry["n"] == item["n"]}
+    if item["finding"] not in known:
+        disputes["contested"].append(kept)
+    for finding in record["open_findings"]:
+        if finding["id"] not in known | own and review.finding_fingerprint(finding) == item["fingerprint"]:
+            disputes["contested"].append({**copy.deepcopy(kept), "finding": finding["id"]})
+
+
 class Rounds:
     """What :class:`gvidanto.engine.Engine` does with reviews and failures (see the module text)."""
 
@@ -67,7 +86,8 @@ class Rounds:
         try:
             found = risk.of_change(
                 workspace.raw_changes(self.project, base, head, runner=self.runner),
-                workspace.diff_text(self.project, base, head, runner=self.runner),
+                # The whole of every changed file, so that the definitions a line stands in are seen.
+                workspace.diff_text(self.project, base, head, runner=self.runner, context=workspace.WHOLE_FILES),
             )
         except GitError:
             found = risk.unreadable()
@@ -469,12 +489,9 @@ class Rounds:
         upheld = [item for item in open_dispute["decided"] if item["outcome"] == "upheld"]
         rejected = [item for item in open_dispute["decided"] if item["outcome"] == "rejected"]
         for item in rejected:
-            disputes["contested"].append(
-                {key: copy.deepcopy(item[key])
-                 for key in ("finding", "fingerprint", "n", "round", "sha", "explanation", "evidence", "agent")}
-            )
+            contest(record, item)
         disputes["pending"] = None
-        rejected_ids = {item["finding"] for item in rejected}
+        rejected_ids = {item["finding"] for item in disputes["contested"]}
         rest = [item for item in record["open_findings"] if item["id"] not in rejected_ids]
         if not upheld and routing.review_policy(state) is not None and any(item.get("blocking") for item in rest):
             # Another finding has to be fixed in any case: a review of the same commit now would only name it

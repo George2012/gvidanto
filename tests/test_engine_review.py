@@ -363,6 +363,22 @@ class SensitivePairTest(Reviews):
         self.reviewed(second, "PASS")
         self.assertEqual(self.record()["disputes"]["contested"], [])
 
+    def test_what_an_expert_rejected_holds_for_the_same_fault_of_the_other_review(self) -> None:
+        for dispute_both in (False, True):
+            with self.subTest(both=dispute_both):
+                self.setUp()
+                result = self.reviewed(self.to_pair(), "CHANGES_REQUESTED", "CHANGES_REQUESTED")
+                names = ["P1-R1", "P2-R1"]
+                result = self.submit(result, {"summary": "wrong", "findings": [
+                    {"id": name, "resolution": "disputed" if name == "P1-R1" or dispute_both else "fixed",
+                     "note": "tests/test_bye.py calls bye"} for name in names]})
+                result = self.submit(result, expert_report(result.action["inputs"], "rejected"))
+                # Nothing is left to fix: the same commit is reviewed again, and both reviewers see the evidence.
+                self.assertEqual((result.action["action"], result.action["inputs"]["round"]), ("REVIEW", 2))
+                self.assertEqual([item["finding"] for item in self.record()["disputes"]["contested"]], names)
+                self.assertEqual([item["id"] for item in self.record()["open_findings"]], names)
+                self.assertEqual(self.reviewed(result, "PASS", "PASS").action["action"], "NONE")
+
     def test_the_same_fault_named_by_both_reviews_is_one_question_for_two_experts(self) -> None:
         result = self.reviewed(self.to_pair(), "CHANGES_REQUESTED", "CHANGES_REQUESTED")
         result = self.submit(result, {"summary": "wrong", "findings": [
@@ -586,10 +602,10 @@ class FindingWeightTest(Reviews):
         self.assertEqual([item["id"] for item in routing.left_open(self.state(), self.record())], ["R2"])
 
     def test_a_minor_finding_nobody_settled_stays_in_the_report(self) -> None:
-        for fixed, wanted in ((["R1"], [("R2", 1)]), (["R1", "R2"], [])):
+        for fixed, wanted in ((["R1"], [("R2", 1), ("R3", 1)]), (["R1", "R2"], [("R3", 1)])):
             with self.subTest(fixed=fixed):
                 self.setUp()
-                result = self.reviewed(self.to_first_review(), "CHANGES_REQUESTED", findings=[[FINDING, MINOR]])
+                result = self.reviewed(self.to_first_review(), "CHANGES_REQUESTED", findings=[[FINDING, MINOR, SUGGESTION, STYLE]])
                 result = self.implement(result, {"README.md": "# fix\n"}, {"summary": "x", "findings": [
                     {"id": name, "resolution": "fixed"} for name in fixed]})
                 self.assertEqual(self.reviewed(result, "PASS").action["action"], "NONE")

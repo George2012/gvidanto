@@ -35,9 +35,9 @@ REASONS: Mapping[str, tuple[str, str]] = {
     "file_mode": ("complex", "a link, a submodule or an executable file changed"),
     "concurrency": ("complex", "code for work in parallel changed"),
     "security_path": ("sensitive", "the path names access, secrets or security"),
-    "security_content": ("sensitive", "changed lines, or the function they are in, are about access, secrets or security"),
+    "security_content": ("sensitive", "changed lines, or what they are part of, are about access, secrets or security"),
     "payment_path": ("sensitive", "the path names payments"),
-    "payment_content": ("sensitive", "changed lines, or the function they are in, are about payments"),
+    "payment_content": ("sensitive", "changed lines, or what they are part of, are about payments"),
     "data_path": ("sensitive", "the path names a migration, a backup or a deletion"),
     "data_content": ("sensitive", "changed lines delete or replace stored data"),
     "execution": ("sensitive", "changed lines start programs or run text as code"),
@@ -114,8 +114,8 @@ _SECURITY_WORDS = frozenset({
     "authorize", "authorized", "authorization", "authorise", "authorised", "authorisation", "authenticate",
     "authenticated", "authentication", "permission", "permissions", "privilege", "privileges", "csrf", "xsrf", "jwt",
     "oauth", "saml", "hmac", "encrypt", "encrypted", "encryption", "decrypt", "decrypted", "decryption", "cipher",
-    "bcrypt", "scrypt", "argon2", "pbkdf2", "chmod", "chown", "setuid", "sudo", "cors", "login", "logins", "auth",
-    "authn", "authz", "apikey", "apikeys", "signature", "signatures", "admin", "admins", "administrator", "rbac",
+    "bcrypt", "scrypt", "argon2", "pbkdf2", "chmod", "chown", "setuid", "sudo", "cors", "login", "logout", "signin", "signup", "auth",
+    "authn", "authz", "apikey", "signature", "admin", "administrator", "rbac",
 })
 _SECURITY_PHRASES = (
     "api key", "private key", "access key", "access token", "auth token", "refresh token", "session token", "api token",
@@ -132,20 +132,31 @@ _CONCURRENCY_WORDS = frozenset({
 _DATA_LINE = re.compile(
     r"\b(?:drop\s+(?:table|database|schema|column|index)|truncate\s+(?:table\s+)?\w|delete\s+from|alter\s+table|"
     r"rmtree|rmdir|removedirs|unlink|unlinksync|rmsync|mkfs)\b"
-    r"|\bos\.remove\b|\brm\s+-\w*[rf]|\b(?:deletemany|delete_many|drop_all|dropdatabase|flushall)\b"
-    r"|--force\b|\.delete\s*\(|\bfs(?:\.promises)?\.rm\b|\bupdate\s+\S+\s+set\b",
+    r"|\bos\.remove\b|\brm\s+(?:-\w*[rf]|--(?:recursive|force))|\b(?:deletemany|delete_many|drop_all|dropdatabase|flushall)\b"
+    r"|--force\b|\.delete\s*\(|\bfs(?:\.?promises)?\.rm\b|\bupdate\s+\S+(?:\s+(?:as\s+)?\w+)?\s+set\b",
     re.IGNORECASE,
 )
 _EXECUTION_LINE = re.compile(
-    r"(?<![.\w])(?:eval|exec)\s*\(|\bos\.(?:system|popen|exec\w+|spawn\w+)\b|\bsubprocess\b|\bshell\s*=\s*true\b"
+    r"(?:(?<![.\w])|\b(?:window|globalthis|global|self)\.)(?:eval|exec)\s*\(|\bos\.(?:system|popen|exec\w+|spawn\w+)\b|\bsubprocess\b|\bshell\s*=\s*true\b"
     r"|\bchild_process\b|\bpickle\.loads?\b|\byaml\.(?:unsafe_)?load\s*\(|\binnerhtml\b|\bdangerouslysetinnerhtml\b"
     r"|\bverify\s*=\s*false\b|\brejectunauthorized\b|\b__import__\b|\bnew\s+function\s*\(",
     re.IGNORECASE,
 )
+#: How a function, a method or a class begins in the common languages, on its first line.
 _DEFINITION = re.compile(
-    r"^\s*(?:(?:export|default|public|private|protected|internal|static|final|abstract|async|override|pub)\s+)*"
-    r"(?:def|function|func|fn|fun|class|struct|interface|sub|module|procedure)\b"
+    r"^\s*(?:"
+    r"(?:(?:export|default|public|private|protected|internal|static|final|abstract|async|override|pub)\s+)*"
+    r"(?:def|function|func|fn|fun|class|struct|interface|impl|trait|sub|module|procedure|object|enum)\b"
+    r"|(?:public|private|protected|internal|static)\s[^;=]*\([^;]*$"
+    r"|(?:(?:export|const|let|var|this\.|static|async)\s*)*[\w$.]+\s*[:=]\s*(?:async\s*)?"
+    r"(?:function\b|\([^)]*\)[^=]*=>|\w+\s*=>))"
 )
+#: What begins a block with a brace and defines nothing.
+_CONTROL = re.compile(
+    r"^[}\s]*(?:if|else|elif|for|foreach|while|switch|catch|do|try|finally|return|with|using|lock|synchronized)\b"
+)
+#: A longer line begins no definition a person wrote.
+_LONGEST_DEFINITION = 400
 _CAMEL = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
 _NO_WORD = re.compile(r"[^A-Za-z0-9]+")
 _HUNK = re.compile(r"^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@")
@@ -179,6 +190,42 @@ def _words(text: str) -> list[str]:
     return [word for word in _NO_WORD.sub(" ", _CAMEL.sub(" ", text)).lower().split(" ") if word]
 
 
+def _depth(line: str) -> int:
+    line = line.expandtabs(4)
+    return len(line) - len(line.lstrip())
+
+
+def _begins(line: str) -> bool:
+    """Whether a line begins a definition: by its first words, or as a method or a callback that opens a block."""
+    if len(line) > _LONGEST_DEFINITION:
+        return False
+    if _DEFINITION.match(line):
+        return True
+    text = line.strip()
+    if not text.endswith("{") or ";" in text or _CONTROL.match(text):
+        return False
+    return text[:-1].rstrip().endswith("=>") or 0 < text.find("(") < text.rfind(")")
+
+
+def _follow(inside: list[tuple[int, str]], line: str) -> None:
+    """Keep the open definitions while the lines of a file go by, by their indentation.
+
+    A definition ends where another one begins at its depth or above, or at
+    a closing brace. Other lines at its depth do not end it: a text that is
+    not indented, inside a function, would hide what the rest belongs to.
+    """
+    text = line.strip()
+    if not text:
+        return
+    begins = _begins(line)
+    if begins or text.startswith("}"):
+        depth = _depth(line)
+        while inside and inside[-1][0] >= depth:
+            inside.pop()
+        if begins:
+            inside.append((depth, text))
+
+
 def parse(raw: str, patch: str) -> list[ChangedFile]:
     """The changed files with their changed lines, from ``diff --raw -z`` and ``diff --patch`` of the same commits.
 
@@ -204,14 +251,14 @@ def parse(raw: str, patch: str) -> list[ChangedFile]:
     position = -1
     old = new = 0
     header = False
-    definition = ""
+    inside: list[tuple[int, str]] = []  # the definitions that are open, each with its indentation
     for line in patch.split("\n"):
         if old > 0 or new > 0:
             mark = line[:1]
-            if _DEFINITION.match(line[1:]):
-                definition = line[1:]
-            if mark in "+-" and mark and definition and sections[position].inside[-1:] != [definition]:
-                sections[position].inside.append(definition)
+            _follow(inside, line[1:])
+            if mark in ("+", "-") and line[1:].strip():
+                known = sections[position].inside
+                known += [text for depth, text in inside if depth < _depth(line[1:]) and text not in known]
             if mark == "+":
                 new -= 1
                 sections[position].lines.append(line[1:])
@@ -236,7 +283,8 @@ def parse(raw: str, patch: str) -> list[ChangedFile]:
                 raise Unreadable("the patch begins with a hunk")
             old, new = (int(count) if count is not None else 1 for count in hunk.groups())
             header = False
-            definition = line[hunk.end():].strip()  # the definition Git names for the hunk, or nothing
+            # Without the whole file Git's own guess heads the hunk: the nearest line that is not indented.
+            inside = [(0, line[hunk.end():].strip())] if line[hunk.end():].strip() else []
         elif not header and line not in ("", "\\ No newline at end of file"):
             # After its hunks a file has nothing more to say: this line is content the counts did not cover.
             raise Unreadable("the patch holds a line outside its hunks")
@@ -266,20 +314,26 @@ def _dependencies(parts: list[str], name: str) -> bool:
 
 
 def _subjects(line: str) -> tuple[set[str], set[str]]:
-    """Whether a line is about access or payments, and its words. A number at the end of a word does not count."""
-    words = [word.rstrip("0123456789") or word for word in _words(line)]
-    spaced = " " + " ".join(words) + " "
-    there = set(words) | set(_words(line))
-
-    def names(phrases: tuple[str, ...]) -> bool:
-        return any(f" {phrase} " in spaced or f" {phrase}s " in spaced for phrase in phrases)
-
+    """Whether a line is about access or payments, and its words."""
+    there, spaced = _known(line)
     found = set()
-    if there & _SECURITY_WORDS or names(_SECURITY_PHRASES):
+    if there & _SECURITY_WORDS or _names(_SECURITY_PHRASES, spaced):
         found.add("security_content")
-    if there & _PAYMENT_WORDS or names(_PAYMENT_PHRASES):
+    if there & _PAYMENT_WORDS or _names(_PAYMENT_PHRASES, spaced):
         found.add("payment_content")
     return found, there
+
+
+def _known(text: str) -> tuple[set[str], str]:
+    """The words of a line or a path, also without a number at their end and without a plural s, and as one text."""
+    words = _words(text)
+    bare = [word.rstrip("0123456789") or word for word in words]
+    single = {word[:-1] for word in bare if len(word) > 3 and word.endswith("s")}
+    return {*words, *bare, *single}, " " + " ".join(bare) + " "
+
+
+def _names(phrases: tuple[str, ...], spaced: str) -> bool:
+    return any(f" {phrase} " in spaced or f" {phrase}s " in spaced for phrase in phrases)
 
 
 def _of_file(item: ChangedFile) -> set[str]:
@@ -299,18 +353,19 @@ def _of_file(item: ChangedFile) -> set[str]:
     found: set[str] = {"instructions" if prose or name in _INSTRUCTION_NAMES else "code"}
     if special:
         found.add("file_mode")
-    words = set(_words(path))
-    if words & _SECURITY_PATH:
+    # A name in a path says at least as much as the same word in a line.
+    words, spaced = _known(path)
+    if words & (_SECURITY_PATH | _SECURITY_WORDS) or _names(_SECURITY_PHRASES, spaced):
         found.add("security_path")
-    if words & _PAYMENT_PATH:
+    if words & (_PAYMENT_PATH | _PAYMENT_WORDS) or _names(_PAYMENT_PHRASES, spaced):
         found.add("payment_path")
     if words & _DATA_PATH or name.endswith(".sql"):
         found.add("data_path")
-    if name in _PIPELINE_NAMES or any(place in "/" + lower for place in ("/" + known for known in _PIPELINE_PLACES)):
+    if name.replace(".yaml", ".yml") in _PIPELINE_NAMES or any(place in "/" + lower for place in ("/" + known for known in _PIPELINE_PLACES)):
         found.add("pipeline")
     if name.endswith(_INFRASTRUCTURE_SUFFIXES) or words & _INFRASTRUCTURE_WORDS:
         found.add("infrastructure")
-    if name.endswith(_SECRET_SUFFIXES) or name in _SECRET_NAMES or name == ".env" or name.startswith(".env."):
+    if name.endswith(_SECRET_SUFFIXES) or name in _SECRET_NAMES or name.endswith(".env") or name.startswith(".env."):
         found.add("secret_file")
     if _dependencies(parts, name):
         found.add("dependencies")

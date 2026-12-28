@@ -1251,7 +1251,7 @@ message takes part.
 | `simple` | Only documentation changed: Markdown and similar texts; a readme, licence or changelog without a suffix at the top or in a documentation folder; pictures there. A file that can be started is never documentation, whatever its name |
 | `normal` | Any other code, tests or settings. Prose that instructs a program or an agent counts here and not as documentation: `CLAUDE.md`, `AGENTS.md`, `SKILL.md`, and files in folders such as `agents/`, `skills/`, `commands/`, `prompts/` or `templates/` |
 | `complex` | More than 400 changed lines or more than 12 files, documentation not counted; a file of dependencies; the description of an interface (OpenAPI, GraphQL and similar); a build file; a link, a submodule or a file made executable; code for work in parallel |
-| `sensitive` | A path or a changed line that names access, secrets or security, payments, or a deletion, migration or backup of data; lines that start programs or run text as code; a pipeline of the repository, infrastructure, a file that usually holds secrets; a change that cannot be read as text. For access and payments the function a changed line stands in counts too, as far as the patch shows it |
+| `sensitive` | A path or a changed line that names access, secrets or security, payments, or a deletion, migration or backup of data; lines that start programs or run text as code; a pipeline of the repository, infrastructure, a file that usually holds secrets; a change that cannot be read as text. For access and payments the functions and classes a changed line stands in count too, read from the whole file by its indentation |
 
 A phase that was sensitive in one round stays sensitive. The rule looks at
 words, so it can see a risk where there is none (the file `tokens.py` of a
@@ -1395,7 +1395,7 @@ safe. It starts no round by itself: when nothing blocks, the round passes.
 From round 3 on, and in a round that passes, minor findings are only reported
 ("Left open" in `STATUS.md` and in the run report). One of an earlier round
 that the Implementer did not answer as fixed and that no later review named
-stays in that list as "not confirmed as fixed". `review.minor_rounds`
+(a suggestion as well) stays in that list as "not confirmed as fixed". `review.minor_rounds`
 sets the last such round, and 0 only reports them. A minor finding cannot be
 disputed, because nobody has to fix it. Suggestions are reported
 (`review.suggestions ignore` leaves them out), style is left out
