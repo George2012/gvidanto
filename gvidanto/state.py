@@ -1081,7 +1081,7 @@ def upgrade(value: Any) -> Any:
             # Nothing is added to a run under way: it names no model and recovers from no limit by itself.
             value["policy"] = None
             value["recovery"] = {key: item for key, item in models.new_recovery().items()
-                                 if key not in ("since", "step")}  # those came with schema 9
+                                 if key not in ("since", "step", "issue")}  # those came with schema 9
             if limit is not None:
                 value["limit"] = {**limit, "scope": "unknown", "source": "owner", "session": None}
     if isinstance(value, dict) and value.get("schema") == 7:
@@ -1119,7 +1119,9 @@ def _to_schema_9(value: dict[str, Any]) -> dict[str, Any]:
     policy, recovery = value.get("policy"), value.get("recovery")
     rules = policy.get("recovery") if isinstance(policy, dict) else None
     added = {"intervals", "long_interval_minutes", "max_wait_days", "reset_margin_minutes"}
-    if isinstance(rules, dict) and added & set(rules) or isinstance(recovery, dict) and {"since", "step"} & set(recovery):
+    if isinstance(rules, dict) and added & set(rules) or isinstance(recovery, dict) and (
+        {"since", "step", "issue"} & set(recovery)
+    ):
         return value
     if isinstance(policy, dict) and isinstance(rules, dict):
         # A run under way keeps when it tries a limit again: one waiting time, a fixed number of times.
@@ -1131,9 +1133,12 @@ def _to_schema_9(value: dict[str, Any]) -> dict[str, Any]:
     if isinstance(recovery, dict):
         skipped = recovery.get("skipped")
         if isinstance(skipped, dict):
-            skipped = {key: {**item, "since": None} if isinstance(item, dict) and "since" not in item else item
-                       for key, item in skipped.items()}
-        value = {**value, "recovery": {**recovery, "skipped": skipped, "since": None, "step": 0}}
+            skipped = {
+                key: {**item, "since": None, "began": None, "resets": 0}
+                if isinstance(item, dict) and not {"since", "began", "resets"} & set(item) else item
+                for key, item in skipped.items()
+            }
+        value = {**value, "recovery": {**recovery, "skipped": skipped, "since": None, "step": 0, "issue": None}}
     return {**value, "schema": 9}
 
 

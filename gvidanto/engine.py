@@ -1104,7 +1104,7 @@ class Engine(recovering.Recovery, Holding, Merging, Rounds):
             events.append({"event": "result_repaired", "action": action_name, "notes": notes})
         if by_agent and new["policy"] is not None:
             # An agent answered: the run made progress, so a later limit starts a new row of attempts.
-            events += self._note_success(new, role, model, now)
+            events += self._note_success(new, model, expected_revision)
             if model is not None:
                 events.append({
                     "event": "model_used", "id": action_key(state, pending) or action_name, "action": action_name,
@@ -1308,6 +1308,7 @@ class Engine(recovering.Recovery, Holding, Merging, Rounds):
             events.append({"event": "resumed"})
         if new["limit"] is not None:
             new["limit"] = None
+            new["recovery"]["issue"] = None  # what goes on is handed out anew
             events.append({"event": "limit_cleared"})
         if new["policy"] is not None:
             # The owner says: try again. Models passed over for a limit or as unavailable are tried

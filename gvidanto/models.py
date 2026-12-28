@@ -57,8 +57,8 @@ SKIP_REASONS = ("limit", "unavailable", "paid")
 LIMIT_SCOPES = ("unknown", "shared", "model")
 LIMIT_SOURCES = ("owner", "hook")
 #: When a usage limit is tried again. With a recorded reset time: ``reset_margin_minutes`` after it. With none:
-#: after each of ``intervals`` in turn, then every ``long_interval_minutes``, until ``max_wait_days`` after the
-#: first such record; then the owner decides. ``max_attempts`` and ``cooldown_minutes`` are the fixed rule of
+#: after each of ``intervals`` in turn, then every ``long_interval_minutes``, until ``max_wait_days`` after
+#: those regular tries began; then the owner decides. ``max_attempts`` and ``cooldown_minutes`` are the fixed rule of
 #: the versions before 0.5.0: it holds where ``intervals`` is null (:func:`fixed_rule`).
 RECOVERY_DEFAULTS: dict[str, Any] = {
     "auto": True, "max_attempts": 3, "cooldown_minutes": 60, "intervals": [30, 60, 90, 130],
@@ -80,8 +80,10 @@ MANAGER_SOURCES = ("hook", "reported")
 _POLICY_KEYS = {"models", "roles", "recovery", "reports", "review"}
 _REVIEW_KEYS = {*REVIEW_DEFAULTS, "tiers", "basis"}
 _MODELS_KEYS = {"mode", "priority", "return_preferred"}
-_RECOVERY_KEYS = {"skipped", "attempts", "last_attempt_at", "exhausted", "manager", "last_models", "since", "step"}
-_SKIP_KEYS = {"reason", "at", "until", "tries", "since"}
+_RECOVERY_KEYS = {"skipped", "attempts", "last_attempt_at", "exhausted", "manager", "last_models", "since", "step",
+                  "issue"}
+_SKIP_KEYS = {"reason", "at", "until", "tries", "since", "began", "resets"}
+_ISSUE_KEYS = {"id", "count", "model", "at", "revision"}
 _MANAGER_KEYS = {"model", "source", "session", "at"}
 
 
@@ -144,9 +146,11 @@ def new_recovery() -> dict[str, Any]:
     return {
         "skipped": {}, "attempts": 0, "last_attempt_at": None, "exhausted": False, "manager": None,
         "last_models": {},
-        # The row of limits without a reset time since the last accepted result: when it began, and how
-        # many of its tries were used.
+        # The row of limits of the whole run without a reset time since the last accepted result: how many
+        # of its tries were used, and when its regular tries began, after the listed intervals.
         "since": None, "step": 0,
+        # The agent action that is out as it was handed out last: with which model, when, and at which revision.
+        "issue": None,
     }
 
 
@@ -161,12 +165,15 @@ def _interval(bounds: Mapping[str, Any], step: int) -> int:
 
 
 def most_tries(bounds: Mapping[str, Any]) -> int:
-    """How many tries of an unknown reset fit into the longest wait."""
-    minutes, count, most = 0, 0, bounds["max_wait_days"] * 24 * 60
-    while minutes + _interval(bounds, count) <= most:
-        minutes += _interval(bounds, count)
-        count += 1
-    return count
+    """How many tries of an unknown reset a row has at most: the listed ones, and the regular ones that fit."""
+    return len(bounds["intervals"]) + bounds["max_wait_days"] * 24 * 60 // bounds["long_interval_minutes"]
+
+
+def extended_since(bounds: Mapping[str, Any], *, step: int, since: str | None, now: str) -> str | None:
+    """When the regular tries of a row began: with the record at which the listed intervals are used up."""
+    if since is not None or fixed_rule(bounds) or step < len(bounds["intervals"]):
+        return since
+    return now
 
 
 def next_try(
@@ -174,8 +181,9 @@ def next_try(
 ) -> tuple[str, str] | None:
     """What a limit recorded at ``at`` waits for and when it may be tried: (``reset`` or ``cooldown``, time).
 
-    ``step`` tries of a row that began at ``since`` were used up already.
-    ``None`` when the row may not be longer. The time is computed from
+    ``step`` tries of the row were used up already, and its regular tries
+    began at ``since`` (:func:`extended_since`): the days are counted from
+    there. ``None`` when the row may not be longer. The time is computed from
     recorded facts and the snapshot of the policy alone, so every session
     and every restart finds the same one.
     """
@@ -186,64 +194,94 @@ def next_try(
     if step >= most_tries(bounds):
         return None
     again = shifted(at, _interval(bounds, step) * 60)
-    if seconds_between(since if since is not None else at, again) > bounds["max_wait_days"] * 86400:
+    if since is not None and seconds_between(since, again) > bounds["max_wait_days"] * 86400:
         return None
     return "cooldown", again
 
 
 def skip_try(policy: Mapping[str, Any], skip: Mapping[str, Any]) -> tuple[str, str] | None:
-    """When a model passed over for its limit may be used again; ``None`` when nothing on record brings it back."""
+    """When a model passed over for its limit may be used again; ``None`` when nothing on record brings it back.
+
+    Reset times the Manager reports one after the other, with no accepted
+    result in between, are bounded as well: in number, and by the days since
+    the row began. A time recorded inside those days is waited for, however
+    far away it is.
+    """
     if skip["reason"] != "limit":
         return None
-    return next_try(policy["recovery"], at=skip["at"], until=skip["until"], step=skip["tries"], since=skip["since"])
+    bounds = policy["recovery"]
+    if skip["until"] is not None and not fixed_rule(bounds) and (
+        skip["resets"] >= most_tries(bounds)
+        or skip["began"] is not None and seconds_between(skip["began"], skip["at"]) > bounds["max_wait_days"] * 86400
+    ):
+        return None
+    return next_try(bounds, at=skip["at"], until=skip["until"], step=skip["tries"], since=skip["since"])
 
 
 def new_skip(
     policy: Mapping[str, Any], known: Mapping[str, Any] | None, *, reason: str, until: str | None, now: str,
-    over: bool = False, anew: bool = False,
+    over: bool = False, anew: bool = False, attempt: str | None = None,
 ) -> dict[str, Any]:
     """The record of a model that is passed over, after ``known``, the one there was.
 
     ``over``: the model was tried again since ``known`` and does not answer
     still, which uses up one try. ``anew``: the owner named a reset time, so
-    a row of unknown ones ends. Every record of an unknown reset waits from
-    itself: from an older one, made for another reason or with a time, its
-    waiting time could be over already.
+    the row ends. Every record of an unknown reset waits from itself: from
+    an older one, made for another reason or with a time, its waiting time
+    could be over already.
+
+    Only waiting counts for the days of a row. ``attempt`` is when a wait of
+    the run was last ended; from then on, or from the moment the model was
+    due when no wait was in the way, the run worked on with another model
+    until this record, and the row is moved by that time.
     """
+    bounds = policy["recovery"]
     if reason == "paid":
         return {"reason": "paid", "at": known["at"] if known is not None else now, "until": None,
-                "tries": known["tries"] if known is not None else 0, "since": None}
+                "tries": known["tries"] if known is not None else 0, "since": None, "began": None, "resets": 0}
     unknown = reason == "limit" and until is None
-    if known is None or (anew and not fixed_rule(policy["recovery"])):
-        return {"reason": reason, "at": now, "until": until, "tries": 0, "since": now if unknown else None}
-    tries, since = known["tries"], known["since"]
-    if fixed_rule(policy["recovery"]):
-        tries += 1 if over else 0
-    elif over and known["reason"] == "limit" and known["until"] is None and since is not None:
-        tries += 1
-    if unknown and since is None:
-        since = now
-    return {"reason": reason, "at": now if over or unknown else known["at"], "until": until, "tries": tries,
-            "since": since}
+    fresh = {"reason": reason, "at": now, "until": until, "tries": 0, "since": None, "began": now, "resets": 0}
+    if known is None or (anew and not fixed_rule(bounds)):
+        return fresh
+    entry = {**fresh, "at": now if over or unknown else known["at"],
+             **{key: known[key] for key in ("tries", "since", "began", "resets")}}
+    if fixed_rule(bounds):
+        entry["tries"] += 1 if over else 0
+        return entry
+    if entry["began"] is None:
+        return {**entry, "tries": 0, "since": None, "began": now, "resets": 0}  # its row ended with a success
+    due = skip_try(policy, known)
+    if over and known["reason"] == "limit":
+        entry["tries" if known["until"] is None else "resets"] += 1
+        if due is not None:
+            free = due[1] if attempt is None or seconds_between(due[1], attempt) < 0 else attempt
+            worked = max(0.0, seconds_between(free, now))
+            for key in ("since", "began"):
+                if entry[key] is not None:
+                    entry[key] = shifted(entry[key], worked)
+    if unknown:
+        entry["since"] = extended_since(bounds, step=entry["tries"], since=entry["since"], now=now)
+    return entry
 
 
-def after_success(policy: Mapping[str, Any], recovery: dict[str, Any], model: str | None, now: str) -> bool:
-    """A result of ``model`` was accepted: its row of failed tries is over. Whether anything changed.
+def after_success(policy: Mapping[str, Any], recovery: dict[str, Any], model: str | None, issued_at: str) -> bool:
+    """A result of ``model``, issued at ``issued_at``, was accepted: its row is over. Whether anything changed.
 
-    Only a model whose limit is over as recorded: a result that was out when
-    the limit was recorded says nothing about the time after it. Other
-    models keep their rows. Where the owner switched the return to the
-    preferred model off, the model stays marked as passed over, with a new
-    row, because a role must not move back up its order for it.
+    Only when the model was issued after its limit was over as recorded: a
+    result of an earlier issue says nothing about the time after the limit,
+    whenever it comes in. Other models keep their rows. Where the owner
+    switched the return to the preferred model off, the model stays marked
+    as passed over, with a new row, because a role must not move back up its
+    order for it.
     """
     skip = recovery["skipped"].get(model)
-    if skip is None or not reset_over(policy, skip, now):
+    if skip is None or not reset_over(policy, skip, issued_at):
         return False
     if policy["models"]["return_preferred"]:
         del recovery["skipped"][model]
         return True
-    changed = (skip["tries"], skip["since"]) != (0, None)
-    skip.update(tries=0, since=None)
+    changed = skip["began"] is not None
+    skip.update(tries=0, since=None, began=None, resets=0)
     return changed
 
 
@@ -489,8 +527,11 @@ def recovery_problems(value: Any, where: str = "recovery") -> list[str]:
                 problems.append(f"{place}.until: expected a UTC time or null")
             if not _whole(skip["tries"]) or skip["tries"] < 0:
                 problems.append(f"{place}.tries: expected a whole number from 0")
-            if skip["since"] is not None and not is_time(skip["since"]):
-                problems.append(f"{place}.since: expected a UTC time or null")
+            for key in ("since", "began"):
+                if skip[key] is not None and not is_time(skip[key]):
+                    problems.append(f"{place}.{key}: expected a UTC time or null")
+            if not _whole(skip["resets"]) or skip["resets"] < 0:
+                problems.append(f"{place}.resets: expected a whole number from 0")
     if not _whole(value["attempts"]) or value["attempts"] < 0:
         problems.append(f"{where}.attempts: expected a whole number from 0")
     if value["last_attempt_at"] is not None and not is_time(value["last_attempt_at"]):
@@ -499,6 +540,13 @@ def recovery_problems(value: Any, where: str = "recovery") -> list[str]:
         problems.append(f"{where}.since: expected a UTC time or null")
     if not _whole(value["step"]) or value["step"] < 0:
         problems.append(f"{where}.step: expected a whole number from 0")
+    issue = value["issue"]
+    if issue is not None and (
+        not isinstance(issue, dict) or set(issue) != _ISSUE_KEYS or issue["model"] not in ALIASES
+        or not isinstance(issue["id"], str) or not is_time(issue["at"])
+        or not all(_whole(issue[key]) and issue[key] >= 0 for key in ("count", "revision"))
+    ):
+        problems.append(f"{where}.issue: expected null or exactly {', '.join(sorted(_ISSUE_KEYS))}")
     if not isinstance(value["exhausted"], bool):
         problems.append(f"{where}.exhausted: expected true or false")
     manager = value["manager"]
@@ -525,7 +573,7 @@ __all__ = [
     "RECOVERY_BOUNDS", "RECOVERY_DEFAULTS", "REPORT_DEFAULTS", "REPORT_DETAILS", "REVIEW_BOUNDS", "REVIEW_DEFAULTS",
     "ROLES", "ROLE_DEFAULTS", "ROUTINGS", "SKIP_REASONS", "STYLE_WORDS", "SUGGESTION_WORDS", "TIER_BASES",
     "TIER_DEFAULTS", "after_success", "choose", "default_policy", "default_review", "effective_priority", "eligible",
-    "family_of", "fixed_rule", "is_intervals", "most_tries", "new_recovery", "new_skip", "next_eligible_at", "next_try",
+    "extended_since", "family_of", "fixed_rule", "is_intervals", "most_tries", "new_recovery", "new_skip", "next_eligible_at", "next_try",
     "parse_models", "retry", "policy_problems", "recovery_problems", "reset_over", "review_problems",
     "skip_over", "skip_try",
 ]

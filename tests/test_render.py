@@ -41,7 +41,7 @@ def base():
         "wakeups": {"observed": 0, "last_at": None, "complete": True},
         "policy": None,
         "recovery": {"skipped": {}, "attempts": 0, "last_attempt_at": None, "exhausted": False, "manager": None,
-                     "last_models": {}, "since": None, "step": 0},
+                     "last_models": {}, "since": None, "step": 0, "issue": None},
     }
 
 
@@ -1927,10 +1927,10 @@ class ModelStatusTest(unittest.TestCase):
     def test_models_passed_over_and_the_manager_s_model_are_shown_as_recorded(self):
         value = self.an_earlier_run()
         value["recovery"].update(
-            skipped={"fable": {"reason": "limit", "at": T0, "until": T5, "tries": 0, "since": None},
-                     "opus": {"reason": "limit", "at": T0, "until": None, "tries": 1, "since": None},
-                     "sonnet": {"reason": "paid", "at": T0, "until": None, "tries": 0, "since": None},
-                     "haiku": {"reason": "unavailable", "at": T0, "until": None, "tries": 0, "since": None}},
+            skipped={"fable": {"reason": "limit", "at": T0, "until": T5, "tries": 0, "since": None, "began": None, "resets": 0},
+                     "opus": {"reason": "limit", "at": T0, "until": None, "tries": 1, "since": None, "began": None, "resets": 0},
+                     "sonnet": {"reason": "paid", "at": T0, "until": None, "tries": 0, "since": None, "began": None, "resets": 0},
+                     "haiku": {"reason": "unavailable", "at": T0, "until": None, "tries": 0, "since": None, "began": None, "resets": 0}},
             manager={"model": "opus", "source": "hook", "session": "session-0001", "at": T0},
         )
         (line,) = [item for item in self.lines(value) if item.startswith("Models:")]
@@ -1997,7 +1997,7 @@ class ModelStatusTest(unittest.TestCase):
         self.assertIn(f"The limit covers: every model of the account. It can end by: {resume}; or a wake-up of the "
                       "scheduled task you created once the recorded time has passed.", dated)
         # The time of a wait for models is read from the models that were passed over, not from the limit alone.
-        passed = {name: {"reason": "limit", "at": T0, "until": T5, "tries": 0, "since": None} for name in ("fable", "opus", "sonnet")}
+        passed = {name: {"reason": "limit", "at": T0, "until": T5, "tries": 0, "since": None, "began": None, "resets": 0} for name in ("fable", "opus", "sonnet")}
         models_limited = self.limited(self.a_run(), scope="model", until=T5)
         models_limited["recovery"]["skipped"] = passed
         models_only = self.lines(models_limited)

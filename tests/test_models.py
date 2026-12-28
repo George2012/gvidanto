@@ -8,6 +8,7 @@ import unittest
 import _support  # noqa: F401
 
 from gvidanto import models
+from gvidanto.clock import shifted
 from gvidanto.errors import ValidationError
 
 T0 = "2030-01-01T00:00:00Z"
@@ -38,7 +39,8 @@ def recovery(**skipped) -> dict:
     """An empty runtime record with models passed over: ``name=(reason, at, until, tries)``."""
     found = models.new_recovery()
     for name, (reason, at, until, tries) in skipped.items():
-        found["skipped"][name] = {"reason": reason, "at": at, "until": until, "tries": tries, "since": None}
+        found["skipped"][name] = {"reason": reason, "at": at, "until": until, "tries": tries, "since": None,
+                                  "began": None, "resets": 0}
     return found
 
 
@@ -224,10 +226,10 @@ class ChoiceTest(unittest.TestCase):
     def test_reset_over_is_the_recorded_rule_whatever_the_policy_says_about_returning(self) -> None:
         for flag in (True, False):
             chosen = policy(return_preferred=flag)
-            self.assertTrue(models.reset_over(chosen, {"reason": "limit", "at": T0, "until": T5H, "tries": 0, "since": None}, T5H))
-            self.assertFalse(models.reset_over(chosen, {"reason": "limit", "at": T0, "until": T5H, "tries": 0, "since": None}, T30))
-            self.assertFalse(models.reset_over(chosen, {"reason": "paid", "at": T0, "until": None, "tries": 0, "since": None}, T6H))
-            self.assertEqual(models.skip_over(chosen, {"reason": "limit", "at": T0, "until": T5H, "tries": 0, "since": None}, T5H), flag)
+            self.assertTrue(models.reset_over(chosen, {"reason": "limit", "at": T0, "until": T5H, "tries": 0, "since": None, "began": None, "resets": 0}, T5H))
+            self.assertFalse(models.reset_over(chosen, {"reason": "limit", "at": T0, "until": T5H, "tries": 0, "since": None, "began": None, "resets": 0}, T30))
+            self.assertFalse(models.reset_over(chosen, {"reason": "paid", "at": T0, "until": None, "tries": 0, "since": None, "began": None, "resets": 0}, T6H))
+            self.assertEqual(models.skip_over(chosen, {"reason": "limit", "at": T0, "until": T5H, "tries": 0, "since": None, "began": None, "resets": 0}, T5H), flag)
 
     def test_an_unknown_reset_is_tried_after_the_cooldown_a_bounded_number_of_times(self) -> None:
         chosen = policy(cooldown_minutes=60, max_attempts=2)
@@ -298,22 +300,62 @@ class WaitingTimesTest(unittest.TestCase):
 
     def test_the_row_of_an_unknown_reset(self) -> None:
         bounds = self.policy["recovery"]
-        at = T0
-        found = []
+        at, since, found = T0, None, []
         for step in range(6):
-            kind, again = models.next_try(bounds, at=at, until=None, step=step, since=T0)
+            since = models.extended_since(bounds, step=step, since=since, now=at)
+            kind, again = models.next_try(bounds, at=at, until=None, step=step, since=since)
             self.assertEqual(kind, "cooldown")
             found.append(again)
             at = again
         self.assertEqual(found, ["2030-01-01T00:30:00Z", "2030-01-01T01:30:00Z", "2030-01-01T03:00:00Z",
                                  "2030-01-01T05:10:00Z", "2030-01-01T10:10:00Z", "2030-01-01T15:10:00Z"])
-        # The last try is not later than seven days after the row began, to the second.
-        self.assertIsNotNone(models.next_try(bounds, at="2030-01-07T19:00:00Z", until=None, step=9, since=T0))
-        self.assertIsNone(models.next_try(bounds, at="2030-01-07T19:00:01Z", until=None, step=9, since=T0))
+        # The seven days begin with the regular tries, not with the first record.
+        self.assertEqual(since, "2030-01-01T05:10:00Z")
+        for at, good in (("2030-01-08T00:10:00Z", True), ("2030-01-08T00:10:01Z", False)):
+            self.assertEqual(models.next_try(bounds, at=at, until=None, step=9, since=since) is not None, good)
         # Tries that did not wait (a session that went on by itself) are bounded as well.
         most = models.most_tries(bounds)
-        self.assertEqual(most, 36)
+        self.assertEqual(most, 4 + 33)
+        self.assertIsNotNone(models.next_try(bounds, at=T0, until=None, step=most - 1, since=T0))
         self.assertIsNone(models.next_try(bounds, at=T0, until=None, step=most, since=T0))
+
+    def test_reset_times_the_manager_reports_are_bounded_by_days_and_by_number(self) -> None:
+        skip, at, tries = None, T0, 0
+        while skip is None or models.skip_try(self.policy, skip) is not None:
+            skip = models.new_skip(self.policy, skip, reason="limit", until=shifted(at, 3600), now=at,
+                                   over=skip is not None, attempt=at)
+            at = shifted(at, 3600 + 120)
+            tries += 1
+            self.assertLess(tries, 100)
+        self.assertEqual((tries, skip["resets"], skip["began"]), (38, 37, T0))
+        # A weekly reset is waited for once more when it was reported within the days, and then no more.
+        skip, at, days = None, T0, 6 * 86400
+        kept = []
+        for _ in range(3):
+            skip = models.new_skip(self.policy, skip, reason="limit", until=shifted(at, days), now=at,
+                                   over=skip is not None, attempt=at)
+            kept.append(models.skip_try(self.policy, skip) is not None)
+            at = shifted(at, days + 120)
+        self.assertEqual(kept, [True, True, False])
+
+    def test_only_waiting_counts_for_the_days_of_a_model(self) -> None:
+        """The run works on with another model for eight days: one refusal then does not give the model up."""
+        for until in (None, T30):
+            skip = models.new_skip(self.policy, None, reason="limit", until=until, now=T0)
+            at = T0
+            for _ in range(5):
+                due = models.skip_try(self.policy, skip)[1]
+                at = due
+                again = None if until is None else shifted(at, 1800)
+                skip = models.new_skip(self.policy, skip, reason="limit", until=again, now=at, over=True, attempt=at)
+            later = shifted(models.skip_try(self.policy, skip)[1], 8 * 86400)
+            again = None if until is None else shifted(later, 1800)
+            after = models.new_skip(self.policy, skip, reason="limit", until=again, now=later, over=True, attempt=T30)
+            self.assertIsNotNone(models.skip_try(self.policy, after), until)
+            # The control: when the run waited all that time, the days are over.
+            waited = models.new_skip(self.policy, skip, reason="limit", until=again, now=later, over=True,
+                                     attempt=later)
+            self.assertIsNone(models.skip_try(self.policy, waited), until)
 
     def test_a_recorded_reset_waits_for_the_margin_whatever_was_tried_before(self) -> None:
         self.assertEqual(models.next_try(self.policy["recovery"], at=T0, until=T5H, step=99, since=T0),
@@ -326,13 +368,14 @@ class WaitingTimesTest(unittest.TestCase):
 
     def test_records_of_a_model(self) -> None:
         first = models.new_skip(self.policy, None, reason="limit", until=None, now=T0)
-        self.assertEqual(first, {"reason": "limit", "at": T0, "until": None, "tries": 0, "since": T0})
+        self.assertEqual(first, {"reason": "limit", "at": T0, "until": None, "tries": 0, "since": None, "began": T0,
+                                 "resets": 0})
         second = models.new_skip(self.policy, first, reason="limit", until=None, now=T30, over=True)
-        self.assertEqual((second["tries"], second["at"], second["since"]), (1, T30, T0))
+        self.assertEqual((second["tries"], second["at"], second["began"]), (1, T30, T0))
         known = models.new_skip(self.policy, second, reason="limit", until=T5H, now=T60)
-        self.assertEqual((known["tries"], known["since"]), (1, T0))  # the Manager's report keeps the row bounded
+        self.assertEqual((known["tries"], known["began"]), (1, T0))  # the Manager's report keeps the row bounded
         owner = models.new_skip(self.policy, second, reason="limit", until=T5H, now=T60, anew=True)
-        self.assertEqual((owner["tries"], owner["since"]), (0, None))
+        self.assertEqual((owner["tries"], owner["began"]), (0, T60))
         paid = models.new_skip(self.policy, second, reason="paid", until=None, now=T60, over=True)
         self.assertEqual((paid["reason"], paid["until"], paid["since"]), ("paid", None, None))
 
@@ -341,7 +384,8 @@ class WaitingTimesTest(unittest.TestCase):
             self.policy["models"]["return_preferred"] = back
             record = models.new_recovery()
             for name in ("fable", "opus"):
-                record["skipped"][name] = {"reason": "limit", "at": T0, "until": None, "tries": 2, "since": T0}
+                record["skipped"][name] = {"reason": "limit", "at": T0, "until": None, "tries": 2, "since": None,
+                                              "began": T0, "resets": 0}
             self.assertFalse(models.after_success(self.policy, record, "fable", T30))  # its wait is not over
             self.assertFalse(models.after_success(self.policy, record, "sonnet", T6H))
             self.assertFalse(models.after_success(self.policy, record, None, T6H))
@@ -350,7 +394,10 @@ class WaitingTimesTest(unittest.TestCase):
             if back:
                 self.assertNotIn("fable", record["skipped"])
             else:
-                self.assertEqual((record["skipped"]["fable"]["tries"], record["skipped"]["fable"]["since"]), (0, None))
+                self.assertEqual((record["skipped"]["fable"]["tries"], record["skipped"]["fable"]["began"]), (0, None))
+                again = models.new_skip(self.policy, record["skipped"]["fable"], reason="limit", until=None, now=T6H,
+                                        over=True)
+                self.assertEqual((again["tries"], again["began"]), (0, T6H))
                 self.assertEqual(models.eligible(self.policy, record, "planner", T6H), ["sonnet"])
 
 
@@ -401,8 +448,8 @@ class ProblemsTest(unittest.TestCase):
             self.assertEqual(len(models.recovery_problems(bad)), 1, bad)
         full = models.new_recovery()
         full.update(
-            skipped={"fable": {"reason": "limit", "at": T0, "until": T5H, "tries": 1, "since": None},
-                     "haiku": {"reason": "paid", "at": T0, "until": None, "tries": 0, "since": None}},
+            skipped={"fable": {"reason": "limit", "at": T0, "until": T5H, "tries": 1, "since": None, "began": None, "resets": 0},
+                     "haiku": {"reason": "paid", "at": T0, "until": None, "tries": 0, "since": None, "began": None, "resets": 0}},
             attempts=2, last_attempt_at=T30, exhausted=True,
             manager={"model": "other", "source": "hook", "session": "session-0001", "at": T0},
             last_models={"planner": "opus", "manager": "fable"},

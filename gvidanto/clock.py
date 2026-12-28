@@ -20,6 +20,9 @@ _GIVEN = re.compile(
     r"(?: ?([Zz]|UTC|utc)| ?([+-])(\d{1,2})(?::?(\d{2}))?)?\Z", re.ASCII
 )
 
+#: The years a typed time may name. Beyond them it is a slip, and adding a wait to it could leave the calendar.
+_YEARS = (2000, 2199)
+
 
 def format_time(moment: datetime) -> str:
     return moment.astimezone(timezone.utc).strftime(_FORMAT)
@@ -71,6 +74,8 @@ def read_time(text: object, zone: tzinfo | None = None) -> str:
         given = zone
     else:
         raise ValueError("the time names no time zone: end it with Z for UTC, or with an offset such as +02:00")
+    if not _YEARS[0] <= year <= _YEARS[1]:
+        raise ValueError(f"the year is out of range: expected {_YEARS[0]} to {_YEARS[1]}")
     moment = datetime(year, month, day, hour, minute, second, tzinfo=given)
     try:
         if given.utcoffset(moment) != given.utcoffset(moment.replace(fold=1)):

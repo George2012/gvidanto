@@ -459,7 +459,7 @@ class ModelDirectiveTest(Runs):
         self.assertEqual(self.recovery()["skipped"]["opus"],
                          {"reason": "limit", "at": first.state["waiting"]["models"]["skipped"]["opus"]["at"],
                           "until": "2030-01-01T06:00:00Z", "tries": 0,
-                          "since": None})
+                          "since": None, "began": "2030-01-01T00:00:43Z", "resets": 0})
         # A model tried again after its reset that still does not answer counts one more try.
         self.clock.advance(7 * HOUR)
         self.limit(model="opus")
@@ -1958,6 +1958,6 @@ class NoPaidContinuationTest(Runs):
                          ["auto", "cooldown_minutes", "intervals", "long_interval_minutes", "max_attempts",
                           "max_wait_days", "reset_margin_minutes"])
         self.assertEqual(sorted(models.new_recovery()),
-                         ["attempts", "exhausted", "last_attempt_at", "last_models", "manager", "since", "skipped",
+                         ["attempts", "exhausted", "issue", "last_attempt_at", "last_models", "manager", "since", "skipped",
                           "step"])
         self.assertEqual(recovery_module.INTERRUPTION_KINDS.count("billing_error"), 1)

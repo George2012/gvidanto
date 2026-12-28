@@ -257,14 +257,11 @@ def used_up_text(state: dict[str, Any]) -> str:
     recovery, policy = state["recovery"], state["policy"]
     if models.fixed_rule(policy["recovery"]):
         return f"automatic recovery was tried {recovery['attempts']} times without an accepted result"
-    since = recovery["since"] or min(
-        (skip["since"] for skip in recovery["skipped"].values() if skip["since"] is not None), key=parse_time,
-        default=None,
-    )
+    bounds = policy["recovery"]
     return (
-        f"automatic recovery is used up for this wait ({recovery['attempts']} attempts"
-        + (f" since {since}" if since is not None else "")
-        + f", at most {policy['recovery']['max_wait_days']} days) without an accepted result"
+        f"automatic recovery is used up for this wait ({recovery['attempts']} attempts; at most "
+        f"{len(bounds['intervals'])} waiting times and {bounds['max_wait_days']} days of regular tries) without an "
+        "accepted result"
     )
 
 
@@ -342,6 +339,13 @@ class Recovery:
         role, choice = found
         last = state["recovery"]["last_models"]
         before, model = last.get(role), choice["model"]
+        issued, issue = state["issued"], state["recovery"]["issue"]
+        if issued is not None and (issue is None or (issue["id"], issue["count"], issue["model"]) != (
+            issued["id"], issued["count"], model
+        )):
+            # Handed out anew: results made for an earlier revision are those of an earlier agent.
+            state["recovery"]["issue"] = {"id": issued["id"], "count": issued["count"], "model": model, "at": now,
+                                          "revision": state["revision"] + 1}
         if before == model:
             return []
         last[role] = model
@@ -505,21 +509,29 @@ class Recovery:
         new["recovery"]["exhausted"] = True
         return [{"event": "recovery_exhausted", "attempts": new["recovery"]["attempts"]}]
 
-    def _note_success(self, new: dict[str, Any], role: str | None, model: str | None, now: str) -> list[dict[str, Any]]:
+    @staticmethod
+    def _note_success(new: dict[str, Any], model: str | None, revision: int) -> list[dict[str, Any]]:
         """An agent's result was accepted: the rows of failed tries it disproves end.
 
         What was counted for the whole run (a limit that is shared or of
         unknown reach) starts anew with any result. What was counted for one
-        model starts anew only with a result of that model: the one the
-        Manager reported, else the one the module named for the role.
+        model starts anew only with a result of that model (the one the
+        Manager reported, else the one the module named) made for the action
+        as it was handed out last: a result of an earlier agent, still taken
+        because only records were made since, may come from another model or
+        from before the limit.
         """
         recovery = new["recovery"]
         recovery.update(attempts=0, exhausted=False, step=0, since=None)
         limit = new["limit"]
         if limit is not None and limit["scope"] != "model" and limit["until"] is None:
-            recovery["since"] = limit["at"]  # the wait that goes on is the first of a new row
-        used = model if model is not None else recovery["last_models"].get(role)
-        if models.after_success(new["policy"], recovery, used, now):
+            recovery["since"] = models.extended_since(  # the wait that goes on is the first of a new row
+                new["policy"]["recovery"], step=0, since=None, now=limit["at"])
+        issue = recovery["issue"]
+        if issue is None or revision < issue["revision"]:
+            return []
+        used = model if model is not None else issue["model"]
+        if models.after_success(new["policy"], recovery, used, issue["at"]):
             return [{"event": "model_recovered", "model": used}]
         return []
 
@@ -570,6 +582,7 @@ class Recovery:
         recovery["last_attempt_at"] = now
         if limit["scope"] != "model" and limit["until"] is None:
             recovery["step"] += 1  # the next record without a reset time waits for the next interval
+        recovery["issue"] = None  # what goes on is handed out anew, also with the same model
         new["limit"] = None
         if new["wait"] is not None and new["wait"]["state"] == "WAIT_LIMIT":
             new["wait"] = None
@@ -662,7 +675,8 @@ class Recovery:
             else:
                 if due and earlier is not None and earlier["scope"] != "model" and earlier["until"] is None:
                     recovery["step"] += 1
-                recovery["since"] = recovery["since"] or now
+                recovery["since"] = models.extended_since(
+                    state["policy"]["recovery"], step=recovery["step"], since=recovery["since"], now=now)
         issued = new["counters"].get("held_from")
         new["limit"] = {
             # Without a reset time the waiting time counts from this record, not from an older one.
@@ -807,11 +821,17 @@ class Recovery:
             return self._after_record()  # recorded already: nothing changes
         entry = skipped[alias] = models.new_skip(
             policy, known, reason=reason, until=until, now=now, over=over, anew=by == "owner" and until is not None,
+            attempt=state["recovery"]["last_attempt_at"],
         )
         events: list[dict[str, Any]] = [
             {"event": "model_skipped", "model": alias, "reason": reason, "until": until, "tries": entry["tries"],
              "by": by}
         ]
+        if reason == "limit" and models.skip_try(policy, entry) is None and (
+            known is None or known["reason"] != "limit" or models.skip_try(policy, known) is not None
+        ):
+            # Said also when the run goes on with another model: this one comes back only by the owner's resume.
+            events.append({"event": "model_given_up", "model": alias, "tries": entry["tries"] + entry["resets"]})
         record_hold(new, state)
         ready, _ = self._models_ready(new, now)
         again = recorded_reset(new)

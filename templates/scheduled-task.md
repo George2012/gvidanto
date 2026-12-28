@@ -32,7 +32,8 @@ module command, `gvidanto.py continue`, which checks its authority first:
   agreement to wake-ups is in force, and the limit may be tried again as
   recorded: 2 minutes after the recorded reset time, or, with none recorded,
   after waiting times of 30, 60, 90 and 130 minutes in turn and then every 5
-  hours, for at most 7 days (all of them settings); after that only the owner
+  hours for at most 7 days more (all of them settings), and never after the
+  end of the agreement; after that only the owner
   continues, with `/gvidanto:resume`. These are the earliest moments: this
   task runs on its own hours, so with an hourly schedule the try comes up to
   an hour later, and a wake-up before the moment does nothing. A run started with an earlier version is never

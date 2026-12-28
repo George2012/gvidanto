@@ -30,10 +30,18 @@ from _engine_support import (  # noqa: F401  (setUpModule is called by unittest)
     write,
 )
 
-from gvidanto import grants, models, proc, render
+from gvidanto import ciwait, ghapi, grants, models, proc, render, verify
 from gvidanto import lease as leases_module
 from gvidanto.clock import format_time, parse_time, shifted
-from gvidanto.errors import LeaseHeld, NotContinued, StoreConflict
+from gvidanto.errors import (
+    GitError,
+    LeaseHeld,
+    NotContinued,
+    StoreConflict,
+    ToolMissing,
+    ToolTimeout,
+    WorkStopped,
+)
 from gvidanto.state import is_granted
 
 MINUTE, HOUR, DAY = 60, 3600, 86400
@@ -91,7 +99,7 @@ class Waits(MergeScenario):
         self.assertIsNotNone(found)
         return found
 
-    def implemented(self, result: Any, session: str = WAKE, model: str | None = None, text: str = BYE) -> Any:
+    def implemented(self, result: Any, session: str | None = WAKE, model: str | None = None, text: str = BYE) -> Any:
         write(Path(result.action["inputs"]["worktree"]) / "app.py", APP + text)
         return self.note(self.engine(session=session).submit(
             "IMPLEMENT", result.action["expected_revision"], json.dumps({"summary": "bye"}), model=model))
@@ -104,8 +112,9 @@ class UnknownResetTest(Waits):
         began = self.clock()
         limited = self.note(self.engine().limit())
         self.assertIn("created from 2030-01-01 00:30 UTC (a waiting time and no reset time; a wake-up before it does "
-                      "nothing), and after further waiting times until 2030-01-08 00:00 UTC", limited.text)
-        self.assertEqual(limited.state["waiting"]["recovery"]["gives_up_at"], "2030-01-08T00:00:00Z")
+                      "nothing), and after further waiting times until 2030-01-31 00:00 UTC; from then on only "
+                      "/gvidanto:resume continues", limited.text)
+        self.assertEqual(limited.state["waiting"]["recovery"]["gives_up_at"], "2030-01-31T00:00:00Z")
         waited, tries = [], 0
         while self.state()["wait"]["state"] == "WAIT_LIMIT":
             before, again = self.clock(), self.next_try()
@@ -115,14 +124,17 @@ class UnknownResetTest(Waits):
             self.clock.advance(1)
             self.assertEqual(self.wake().action["action"], "IMPLEMENT")
             tries += 1
-            self.assertEqual((self.recovery()["step"], self.recovery()["since"]), (tries, began))
+            self.assertEqual(self.recovery()["step"], tries)
             self.note(self.engine(session=WAKE).limit())  # no result came: the limit is still there
             self.assertLess(tries, 60)
         self.assertEqual(waited[:4], [30, 60, 90, 130])
         self.assertEqual(set(waited[4:]), {300})
         self.assertEqual(tries, models.most_tries(models.default_policy()["recovery"]))
-        self.assertLessEqual(parse_time(self.clock()) - parse_time(began), timedelta(days=7))
-        self.assertGreater(parse_time(self.clock()) - parse_time(began), timedelta(days=7, hours=-5))
+        # Seven days from the moment the regular tries began, which is after the listed ones.
+        extended = shifted(began, (30 + 60 + 90 + 130) * MINUTE)
+        self.assertEqual(self.recovery()["since"], extended)
+        self.assertLessEqual(parse_time(self.clock()) - parse_time(extended), timedelta(days=7))
+        self.assertGreater(parse_time(self.clock()) - parse_time(extended), timedelta(days=7, hours=-5))
         state = self.state()
         self.assertEqual((state["wait"]["state"], state["wait"]["actor"], state["recovery"]["exhausted"]),
                          ("NEEDS_OWNER", "owner", True))
@@ -151,7 +163,7 @@ class UnknownResetTest(Waits):
                 self.assertIsNone(role)
                 self.note(self.engine().limit(model="opus"))
                 skip = self.recovery()["skipped"]["opus"]
-                self.assertEqual((skip["tries"], skip["since"]), (0, self.clock()))
+                self.assertEqual((skip["tries"], skip["began"]), (0, self.clock()))
                 self.clock.advance(30 * MINUTE - 1)
                 self.assertNotEqual(self.step().action["inputs"]["model"], "opus")
                 self.clock.advance(1)
@@ -184,19 +196,101 @@ class UnknownResetTest(Waits):
         return {"summary": "bye", "findings": found} if found else {"summary": "bye"}
 
     def test_a_result_of_another_model_leaves_the_row_of_the_limited_one(self) -> None:
-        """The control of F16: only its own success ends the row of a model."""
+        """The control of F16: only its own success ends the row of a model, also while that model is due."""
         self.to_implement()
         self.agreed_for(30)
         for tries, minutes in enumerate((30, 60, 90)):
             self.note(self.engine().limit(model="opus"))
             self.assertEqual(self.recovery()["skipped"]["opus"]["tries"], tries)
             self.clock.advance(minutes * MINUTE)
-            self.assertEqual(self.step().action["inputs"]["model"], "opus")
-        self.note(self.engine().limit(model="opus"))
-        result = self.implement(self.step(), {"app.py": APP + BYE})  # fable wrote it
-        self.assertEqual(result.action["action"], "REVIEW")
-        self.assertEqual(self.recovery()["skipped"]["opus"]["tries"], 3)
+            back = self.step()
+            self.assertEqual(back.action["inputs"]["model"], "opus")
+        # Opus is due and was handed the action, but the Manager says that fable made the result.
+        self.assertEqual(self.implemented(back, session=None, model="fable").action["action"], "REVIEW")
+        self.assertEqual(self.recovery()["skipped"]["opus"]["tries"], 2)
         self.assertEqual(self.events("model_recovered"), [])
+
+    def test_the_result_of_an_earlier_agent_ends_no_row(self) -> None:
+        """Opus is limited, fable works, opus is handed the action again when due: fable's result comes first."""
+        for named in (None, "fable", "opus"):
+            for of in ("fable", "opus"):
+                with self.subTest(named=named, of=of):
+                    self.setUp()
+                    first = self.to_implement()
+                    on_fable = self.note(self.engine().limit(model="opus"))
+                    self.assertEqual(on_fable.action["inputs"]["model"], "fable")
+                    self.clock.advance(31 * MINUTE)
+                    self.assertEqual(self.step().action["inputs"]["model"], "opus")
+                    self.implemented(on_fable if of == "fable" else first, session=None, model=named)
+                    self.assertIn("opus", self.recovery()["skipped"])
+                    self.assertEqual(self.events("model_recovered"), [])
+
+    def test_a_strict_model_starts_a_new_row_after_its_own_success(self) -> None:
+        self.settings = FakeSettings({"models.strict": "opus"})
+        self.to_implement()
+        for minutes in (30, 60):
+            self.note(self.engine().limit(model="opus"))
+            self.clock.at(self.next_try())
+            woken = self.wake()
+        self.assertEqual(self.recovery()["skipped"]["opus"]["tries"], 1)
+        self.implemented(woken)
+        self.assertNotIn("opus", self.recovery()["skipped"])
+
+    def test_a_model_that_is_given_up_while_the_run_goes_on_is_journalled(self) -> None:
+        self.settings = FakeSettings({"recovery.intervals": [15], "recovery.long_interval_minutes": 1440,
+                                      "recovery.max_wait_days": 1})
+        self.to_implement()
+        for _ in range(3):
+            result = self.note(self.engine().limit(model="opus"))
+            self.assertEqual(result.action["inputs"]["model"], "fable")
+            self.clock.advance(DAY)
+            self.step()
+        self.assertEqual([(item["model"], item["tries"]) for item in self.events("model_given_up")], [("opus", 2)])
+        self.assertEqual(self.step().action["inputs"]["model"], "fable")
+        self.assertEqual(self.events("recovery_exhausted"), [])
+
+    def test_no_time_of_a_try_is_shown_when_only_the_owner_continues(self) -> None:
+        def shown() -> tuple[Any, Any]:
+            found = self.engine().status().state["waiting"]["recovery"]
+            return found["next_try_at"], found["gives_up_at"]
+
+        self.to_implement()
+        self.note(self.engine().limit())
+        self.assertEqual(shown(), ("2030-01-01T00:30:00Z", "2030-01-08T00:00:00Z"))  # the end of the agreement
+        self.engine().pause()
+        self.assertEqual(shown(), (None, None))
+        self.note(self.engine().resume())
+        # A reset after the end of the agreement: no wake-up may try it.
+        for until, times in (("2030-01-07T23:57:59Z", ("2030-01-07T23:59:59Z", "2030-01-08T00:00:00Z")),
+                             ("2030-01-07T23:58:00Z", (None, None))):
+            status = self.note(self.engine().limit(until))
+            self.assertEqual(shown(), times, until)
+        self.assertIn("the agreement to wake-ups ends before the next try", status.text)
+        self.assertNotIn("a wake-up of the scheduled task", status.text)
+        self.setUp()
+        self.settings = FakeSettings({"recovery.auto": False})
+        self.to_implement()
+        self.note(self.engine().limit())
+        self.assertEqual(shown(), (None, None))
+
+    def test_reset_times_reported_by_the_manager_end_with_the_owner(self) -> None:
+        """One refusal after the other, each with a reset time an hour ahead and no result: not for ever."""
+        self.settings = FakeSettings({"models.strict": "opus"})
+        result = self.answer(self.submit(self.start(), survey_payload()))
+        self.submit(self.submit(result, plan_payload()), {})
+        self.agreed_for(30)
+        self.clock.advance(leases_module.AGENT_SECONDS)
+        woken, count = self.wake(), 0
+        while self.state()["wait"] is None or self.state()["wait"]["state"] == "WAIT_LIMIT":
+            self.engine(session=WAKE).model_report("IMPLEMENT", woken.action["expected_revision"], "opus", "limit",
+                                                   shifted(self.clock(), HOUR))
+            count += 1
+            self.assertLess(count, 60)
+            if self.state()["wait"]["state"] == "WAIT_LIMIT":
+                self.clock.at(self.next_try())
+                woken = self.wake()
+        self.assertEqual((count, self.state()["wait"]["state"], self.recovery()["exhausted"]),
+                         (1 + models.most_tries(self.state()["policy"]["recovery"]), "NEEDS_OWNER", True))
 
     def test_a_shared_limit_starts_a_new_row_after_any_accepted_result(self) -> None:
         self.to_implement()
@@ -233,7 +327,11 @@ class UnknownResetTest(Waits):
         self.clock.advance(15 * MINUTE)
         self.wake()
         self.note(self.engine(session=WAKE).limit())
-        self.assertEqual(self.state()["wait"]["state"], "NEEDS_OWNER")  # the next one would be past the day
+        self.assertEqual(self.next_try(), "2030-01-02T00:15:00Z")  # the one regular try the day has room for
+        self.clock.advance(DAY)
+        self.wake()
+        self.note(self.engine(session=WAKE).limit())
+        self.assertEqual(self.state()["wait"]["state"], "NEEDS_OWNER")
 
     def test_settings_saved_for_an_earlier_version_keep_the_one_waiting_time(self) -> None:
         self.settings = FakeSettings({**FIXED_RULE, "recovery.cooldown_minutes": 45})
@@ -416,6 +514,23 @@ SLOW = {"id": "slow", "title": "A long check",
         "argv": [sys.executable, "-c", "import time; time.sleep(1.5); print('Ran 1 test')"]}
 
 
+class StoppedWorkTest(unittest.TestCase):
+    def test_what_stops_the_work_is_read_as_no_result_by_anybody(self) -> None:
+        """Neither a check nor a request to GitHub nor a wait for results takes it for an answer of its own."""
+        def stopped(*args: Any, **options: Any) -> Any:
+            raise WorkStopped("the run moved")
+
+        with self.assertRaises(WorkStopped):
+            verify._run_one({"id": "x", "title": "x", "argv": ["x"], "cwd": ".", "timeout": 5}, Path.cwd(), "1" * 40, {},
+                            {}, stopped, StillClock(), time.monotonic)
+        transport = ghapi.GhTransport("github.com", runner=stopped)
+        with self.assertRaises(WorkStopped):
+            transport.request("GET", "repos/example/reports")
+        github = mock.Mock(list_check_runs=stopped)
+        with self.assertRaises(WorkStopped):
+            ciwait.read_once(github, "1" * 40)
+
+
 class LongWorkTest(MergeScenario):
     """F23: the lease is kept while the module runs checks that last longer than it."""
 
@@ -508,6 +623,72 @@ class LongWorkTest(MergeScenario):
         self.assertEqual(state["lease"]["owner"], "session-two")
         self.assertEqual(len(self.events("verified")), 1)  # the one of the manager that holds the run
 
+    def flaky(self, error: Callable[[], BaseException], times: int, *, arrives: bool = False,
+              minutes: float = 2) -> Any:
+        """An engine whose first ``times`` saves of the lease fail; ``arrives``: what is lost is only the answer."""
+        engine = self.beating(minutes, session="session-one")
+        real, failed, inside = engine.store.save, [], []
+        renew = engine._save_lease
+
+        def save_lease(*args: Any) -> None:
+            inside.append(True)
+            try:
+                renew(*args)
+            finally:
+                inside.pop()
+
+        def save(state: dict[str, Any], **options: Any) -> Any:
+            if inside and len(failed) < times:
+                failed.append(True)
+                if arrives:
+                    real(json.loads(json.dumps(state)), **options)
+                raise error()
+            return real(state, **options)
+
+        engine._save_lease, engine.store.save = save_lease, save  # type: ignore[method-assign]
+        self.failed = failed
+        return engine
+
+    ERRORS: dict[str, Callable[[], BaseException]] = {
+        "no answer": lambda: ToolTimeout("git push did not finish"), "no program": lambda: ToolMissing("no git"),
+        "refused": lambda: GitError("the remote hung up"), "busy lock": lambda: StoreConflict("the store is busy"),
+        "disk": lambda: PermissionError("a scanner holds the file"),
+    }
+
+    def test_a_store_that_does_not_answer_is_no_failure_of_the_check(self) -> None:
+        for name, error in self.ERRORS.items():
+            for arrives in (False, True):
+                with self.subTest(error=name, arrives=arrives):
+                    self.setUp()
+                    result = self.prepared()
+                    self.clock.advance(leases_module.AGENT_SECONDS)
+                    engine = self.flaky(error, 2, arrives=arrives)
+                    done = self.note(engine.submit("IMPLEMENT", result.action["expected_revision"],
+                                                   json.dumps({"summary": "x"})))
+                    self.assertTrue(self.failed)
+                    self.assertEqual(done.action["action"], "REVIEW", done.action)
+                    self.assertEqual([item["status"] for item in self.events("verified")], ["PASS"])
+
+    def test_a_lease_that_ends_while_the_store_does_not_answer_stops_the_work(self) -> None:
+        result = self.prepared()
+        self.clock.advance(leases_module.AGENT_SECONDS)
+        engine = self.flaky(self.ERRORS["no answer"], 10**6, minutes=6)
+        real, stopped = engine._renew, []
+
+        def renew(state: dict[str, Any], saved: dict[str, Any]) -> None:
+            try:
+                real(state, saved)
+            except WorkStopped:
+                stopped.append(True)
+                engine._save_lease = lambda *args: None  # the remote is back for the second go
+                engine._renew = lambda *args: None
+                raise
+
+        engine._renew = renew  # type: ignore[method-assign]
+        done = self.note(engine.submit("IMPLEMENT", result.action["expected_revision"], json.dumps({"summary": "x"})))
+        self.assertEqual((stopped, done.action["action"]), ([True], "REVIEW"))
+        self.assertEqual([item["status"] for item in self.events("verified")], ["PASS"])
+
     def test_a_stale_generation_is_refused_also_at_the_right_revision(self) -> None:
         self.to_implement()
         store = self.store()
@@ -555,6 +736,25 @@ class LongWorkTest(MergeScenario):
         return self.note(self.engine().submit("IMPLEMENT", self.out, self.PAYLOAD))
 
 
+class LongWorkAfterAMergeTest(LongWorkTest):
+    """The checks after a merge keep the lease the same way, and an answer that is lost does not fail them."""
+
+    push = True
+
+    def test_a_store_that_does_not_answer_is_no_failure_of_the_check(self) -> None:
+        result = self.answer(self.submit(self.start(), survey_payload(permissions=self.rights, checks=[SLOW])))
+        result = self.submit(self.submit(result, plan_payload(permissions=self.rights, checks=[SLOW])), {})
+        result = self.implement(result, {"app.py": APP + BYE})
+        self.assertEqual(result.action["action"], "REVIEW", result.action)
+        self.clock.advance(leases_module.AGENT_SECONDS)
+        engine = self.flaky(self.ERRORS["no answer"], 3)
+        done = self.note(engine.submit("REVIEW", result.action["expected_revision"],
+                                       json.dumps(report(result.action["inputs"], "PASS"))))
+        self.assertTrue(self.failed)
+        self.assertEqual(done.action["reason"], "every phase is done")
+        self.assertEqual([item["status"] for item in self.events("post_merge_checked")], ["PASS"])
+
+
 class LongWorkOnABranchTest(LongWorkTest):
     """The same on a service branch, where every save is a commit: the lease is saved at its half, not more often."""
 
@@ -570,6 +770,9 @@ class LongWorkOnABranchTest(LongWorkTest):
         self.skipTest("the comparison is the one of the local store")
 
     def test_the_result_of_an_agent_stays_acceptable_when_its_check_was_interrupted(self) -> None:
+        self.skipTest("the comparison is the one of the local store")
+
+    def test_a_lease_that_ends_while_the_store_does_not_answer_stops_the_work(self) -> None:
         self.skipTest("the comparison is the one of the local store")
 
     def test_a_short_check_saves_no_extra_commit(self) -> None:

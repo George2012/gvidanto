@@ -596,6 +596,12 @@ def manual_recovery(state: dict[str, Any], now: str | None = None) -> str | None
     if _model_wait(state)[0] in ("none", "paid"):
         # Nothing on record can end this wait: no reset time, and no retry that is still allowed.
         return "no model the next step may use has a time at which it is tried again"
+    if isinstance(state.get("limit"), dict) and is_time(end):
+        from gvidanto.recovery import limit_retry  # the recovery module writes with this one
+
+        at = limit_retry(state)[1]
+        if at is not None and parse_time(at) >= parse_time(end):
+            return "the agreement to wake-ups ends before the next try"
     return None
 
 
@@ -780,10 +786,11 @@ def _limit_lines(state: dict[str, Any], now: str | None) -> list[str]:
                 + (f" by {_plural(margin, 'minute')}" if margin else "")
             )
         elif not model_rules.fixed_rule(policy["recovery"]):
-            at, end = _tries(state)
+            at, end = _tries(state, now)
             ways.append(
                 f"a wake-up of the scheduled task you created from {_when(at)} (a waiting time and no reset time; "
-                f"a wake-up before it does nothing), and after further waiting times until {_when(end)}"
+                "a wake-up before it does nothing), and after further waiting times"
+                + (f" until {_when(end)}; from then on only {RESUME_COMMAND} continues" if end is not None else "")
             )
         else:
             ways.append(
@@ -805,17 +812,23 @@ def _limit_recovers(state: dict[str, Any], now: str | None = None) -> bool:
     return _limited(state) and _policy(state) is not None and manual_recovery(state, now) is None
 
 
-def _tries(state: dict[str, Any]) -> tuple[str | None, str | None]:
-    """From when a wake-up may try the recorded limit again, and when the row of such tries ends at the latest."""
+def _tries(state: dict[str, Any], now: str | None) -> tuple[str | None, str | None]:
+    """From when a wake-up may try the recorded limit again, and from when none does any more.
+
+    Both ``None`` while only the owner continues. The second one is the end
+    of the regular tries once they began, and never later than the end of
+    the agreement to wake-ups.
+    """
     policy, limit = _policy(state), state.get("limit")
-    if policy is None or not isinstance(limit, dict) or _dict(state.get("recovery")).get("exhausted"):
+    if policy is None or not isinstance(limit, dict) or manual_recovery(state, now) is not None:
         return None, None
     from gvidanto.recovery import limit_retry  # the recovery module writes with this one
 
     at, since = limit_retry(state)[1], _dict(state.get("recovery")).get("since")
-    if model_rules.fixed_rule(policy["recovery"]) or not is_time(since):
-        return at, None
-    return at, shifted(since, policy["recovery"]["max_wait_days"] * 86400)
+    ends = [_agreement_end(state)]
+    if not model_rules.fixed_rule(policy["recovery"]) and is_time(since):
+        ends.append(shifted(since, policy["recovery"]["max_wait_days"] * 86400))
+    return at, min((item for item in ends if item is not None), key=parse_time, default=None)
 
 
 def _models_data(state: dict[str, Any], now: str | None) -> dict[str, Any]:
@@ -844,8 +857,8 @@ def _models_data(state: dict[str, Any], now: str | None) -> dict[str, Any]:
             "max_attempts": (policy["recovery"]["max_attempts"] if model_rules.fixed_rule(policy["recovery"])
                              else None),
             "exhausted": bool(recovery.get("exhausted")),
-            "next_try_at": _tries(state)[0],
-            "gives_up_at": _tries(state)[1],
+            "next_try_at": _tries(state, now)[0],
+            "gives_up_at": _tries(state, now)[1],
         },
         "limit_scope": limit.get("scope") if isinstance(limit, dict) else None,
     }

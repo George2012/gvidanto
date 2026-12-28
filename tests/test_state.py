@@ -67,7 +67,7 @@ def minimal() -> dict:
             },
         },
         "recovery": {"skipped": {}, "attempts": 0, "last_attempt_at": None, "exhausted": False, "manager": None,
-                     "last_models": {}, "since": None, "step": 0},
+                     "last_models": {}, "since": None, "step": 0, "issue": None},
     }
 
 
@@ -1250,8 +1250,10 @@ def before_schema_9(value: dict) -> dict:
     if isinstance(value.get("recovery"), dict):
         value["recovery"].pop("since", None)
         value["recovery"].pop("step", None)
+        value["recovery"].pop("issue", None)
         for skip in value["recovery"].get("skipped", {}).values():
-            skip.pop("since", None)
+            for key in ("since", "began", "resets"):
+                skip.pop(key, None)
     return value
 
 
@@ -1305,7 +1307,7 @@ def without_policy(value: dict) -> dict:
     value = copy.deepcopy(value)
     value["policy"] = None
     value["recovery"] = {"skipped": {}, "attempts": 0, "last_attempt_at": None, "exhausted": False,
-                         "manager": None, "last_models": {}, "since": None, "step": 0}
+                         "manager": None, "last_models": {}, "since": None, "step": 0, "issue": None}
     return value
 
 
@@ -2033,9 +2035,9 @@ class OperationsAndLeaseTest(Base):
             (lambda v: v["recovery"].update(last_attempt_at="soon"), "recovery.last_attempt_at:"),
             (lambda v: v["recovery"].update(skipped={"gpt": {}}), "recovery.skipped.gpt:"),
             (lambda v: v["recovery"].update(skipped={"opus": {"reason": "tired", "at": NOW, "until": None,
-                                                              "tries": 0, "since": None}}), "recovery.skipped.opus.reason:"),
+                                                              "tries": 0, "since": None, "began": None, "resets": 0}}), "recovery.skipped.opus.reason:"),
             (lambda v: v["recovery"].update(skipped={"opus": {"reason": "limit", "at": NOW, "until": "x",
-                                                              "tries": 0, "since": None}}), "recovery.skipped.opus.until:"),
+                                                              "tries": 0, "since": None, "began": None, "resets": 0}}), "recovery.skipped.opus.until:"),
             (lambda v: v["recovery"].update(manager={"model": "gpt", "source": "hook", "session": None, "at": NOW}),
              "recovery.manager.model:"),
             (lambda v: v["recovery"].update(manager={"model": "opus", "source": "guess", "session": None,

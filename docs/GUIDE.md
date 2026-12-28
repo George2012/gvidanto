@@ -1074,18 +1074,23 @@ it only decides from which moment the run may be tried again.
 | --- | --- |
 | A reset time | 2 minutes after it (`recovery.reset_margin_minutes`) |
 | No reset time | 30 minutes after the record; when the limit is recorded again without an accepted result in between, 60, then 90, then 130 minutes after that record (`recovery.intervals`), then every 5 hours (`recovery.long_interval_minutes`) |
-| No reset time, and the next try would be later than 7 days after the first such record (`recovery.max_wait_days`) | Not by itself: the run waits for you (`NEEDS_OWNER`), and `/gvidanto:resume` continues it |
+| No reset time, and the next try would be later than 7 days after the 5-hour tries began (`recovery.max_wait_days`) | Not by itself: the run waits for you (`NEEDS_OWNER`), and `/gvidanto:resume` continues it |
 
 These are the earliest moments, not appointments. Gvidanto creates no
 schedule and watches nothing, so the try happens at the first wake-up of
 your scheduled task after the moment, or when you type `/gvidanto:resume`: with an
 hourly task up to an hour later. A wake-up that comes too early does nothing
 and changes nothing. The agreement to wake-ups lasts 7 days unless you named
-another end, counted from your answer, so it can end before the tries do;
-then only you continue. A limit that covers every model or whose reach is not
+another end, counted from your answer, so it ends before the tries do unless
+you name a later end; then only you continue. The status names no next try
+that would come after it. A limit that covers every model or whose reach is not
 known, and the limit of one model, count their tries apart. The count, its
 beginning and the settings are stored with the run: a restart or another
-session finds the same moments. A reset time you record starts a new row.
+session finds the same moments. A reset time you record starts a new row. Reset
+times the Manager reports again and again without a result in between end
+after the same number of days. While the run works on with another model, the
+days of the limited one stand still; when it is given up, the journal says
+so and `/gvidanto:resume` brings it back.
 
 Settings of an earlier version keep their meaning: when you set
 `recovery.max_attempts` or `recovery.cooldown_minutes`, an unknown reset is
@@ -1475,7 +1480,7 @@ followed.
 | `recovery.auto` | `on`, `off` | `on` |
 | `recovery.intervals` | 1 to 12 whole numbers from 15 to 1440, written `30,60,90,130`: the minutes before each next try of a limit without a reset time | `30,60,90,130` |
 | `recovery.long_interval_minutes` | 15 to 1440: the minutes between the tries after those | 300 |
-| `recovery.max_wait_days` | 1 to 14: after that many days without an accepted result you decide | 7 |
+| `recovery.max_wait_days` | 1 to 14: after that many days of the regular tries without an accepted result you decide | 7 |
 | `recovery.reset_margin_minutes` | 0 to 60: the minutes a try waits after a recorded reset time | 2 |
 | `recovery.max_attempts` | 1 to 10. The rule before 0.5.0: once you set this or the next one, it takes the place of the three intervals above | not in use |
 | `recovery.cooldown_minutes` | 15 to 1440. See the line above | not in use |
