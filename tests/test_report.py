@@ -380,7 +380,7 @@ class ModelsAndRecoveryTest(RecordsCase):
         self.assertEqual(section["skipped"], {"limit": 1, "unavailable": 0, "paid": 0})
         self.assertEqual(section["limits"], {"recorded": 2, "by_scope": {"unknown": 1, "shared": 1, "model": 0},
                                              "by_source": {"owner": 1, "hook": 1, "derived": 0}})
-        self.assertEqual(section["recoveries"], {"wake_up": 1, "native": 0, "owner_resume": 1})
+        self.assertEqual(section["recoveries"], {"wake_up": 1, "native": 0, "owner_resume": 1, "result": 0})
         self.assertEqual((section["recovery_attempts"], section["exhausted"]), (1, False))
         self.assertEqual(section["limit_wait"], {"seconds": 4200, "basis": "recoveries"})
         self.assertEqual(section["interruptions"], {"total": 1, "by_kind": {"server_error": 1}})
@@ -455,6 +455,18 @@ class ModelsAndRecoveryTest(RecordsCase):
         self.assertEqual(section["limits"]["by_source"], {"owner": 0, "hook": 0, "derived": 0})
         self.assertEqual(section["owner"]["manual_limit_records"], 1)
 
+    def test_a_wait_for_models_that_a_result_ended_is_shown_as_ended(self) -> None:
+        events = ({"event": "limit_recorded", "until": None, "scope": "model", "source": "owner"},
+                  {"event": "model_wait_ended"})
+        snapshot = self.with_events(events, detail="detailed")
+        section = self.run_of(snapshot)["models"]
+        self.assertEqual(section["recoveries"], {"wake_up": 0, "native": 0, "owner_resume": 0, "result": 1})
+        self.assertEqual(section["owner"]["resumes_ending_limit"], 0)
+        text = self.text(snapshot)
+        self.assertIn("the result that was out 1;", text)
+        self.assertIn("usage limit ended by the result that was out.", text)
+        self.assertIn("1 usage limit(s) recorded, 1 ended", self.text(self.with_events(events, detail="brief")))
+
     def test_a_wait_the_module_derived_is_no_record_of_the_owner(self) -> None:
         derived = {"event": "limit_recorded", "until": None, "scope": "model", "source": "owner", "derived": True}
         section = self.run_of(self.with_events((derived,)))["models"]
@@ -470,7 +482,8 @@ class ModelsAndRecoveryTest(RecordsCase):
                       "usage limit, 0 as unavailable, 0 as needing paid credits. Reported as used: implementer "
                       "opus (1). Manager session: opus (reported).", text)
         self.assertIn("- Usage limits: 2 recorded (scope: 1 unknown, 1 shared, 0 model; recorded by: 1 owner, "
-                      "1 hook, 0 derived); ended by: a wake-up 1, the session itself 0, the owner's resume 1; 1 automatic "
+                      "1 hook, 0 derived); ended by: a wake-up 1, the session itself 0, the owner's resume 1, "
+                      "the result that was out 0; 1 automatic "
                       "attempt(s), automatic recovery not given up. Waited at usage limits: 1 h 10 min.", text)
         self.assertIn("- Interruptions noted: 1 server_error.", text)
         self.assertNotIn("Model and recovery events", text)
@@ -572,7 +585,7 @@ class ModelsAndRecoveryTest(RecordsCase):
         self.assertEqual(section["switches"], {"fallback": 0, "returned": 0})
         self.assertEqual(section["skipped"]["limit"], 1)
         self.assertEqual(section["limits"]["by_scope"], {"unknown": 0, "shared": 0, "model": 0})
-        self.assertEqual(section["recoveries"], {"wake_up": 0, "native": 0, "owner_resume": 0})
+        self.assertEqual(section["recoveries"], {"wake_up": 0, "native": 0, "owner_resume": 0, "result": 0})
         self.assertEqual(section["interruptions"], {"total": 0, "by_kind": {}})
         self.assertEqual((section["used"]["by_role"], section["used"]["reports"]), ([], 2))
         self.assertEqual(section["limit_wait"]["seconds"], 0)
@@ -610,7 +623,7 @@ class ModelsAndRecoveryTest(RecordsCase):
             "skipped": {"limit": 1, "unavailable": 0, "paid": 0},
             "limits": {"recorded": 2, "by_scope": {"unknown": 1, "shared": 1, "model": 0},
                        "by_source": {"owner": 1, "hook": 1, "derived": 0}},
-            "recoveries": {"wake_up": 1, "native": 0, "owner_resume": 1},
+            "recoveries": {"wake_up": 1, "native": 0, "owner_resume": 1, "result": 0},
             "recovery_attempts": 1,
             "exhausted": False,
             "limit_wait": "1-6 h",

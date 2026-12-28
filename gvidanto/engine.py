@@ -2285,6 +2285,7 @@ class Engine(recovering.Recovery):
                 problems=["order: expected exactly quote, with the owner's own words"],
             )
         state = self.store.load(self._active())
+        self._refuse_strict(state)
         if state["prep"] != "ORDER":
             raise StateError("no plan of this run waits for an order to execute; nothing was recorded")
         new = copy.deepcopy(state)
@@ -2325,6 +2326,7 @@ class Engine(recovering.Recovery):
                 problems=["answer: expected exactly quote, with the owner's own words"],
             )
         state = self.store.load(self._active())
+        self._refuse_strict(state)
         now = self.clock()
         self._lease_free(state, now)  # refused while another manager holds the run
         if state["pause_requested"] or state["limit"] is not None:

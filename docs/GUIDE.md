@@ -1012,7 +1012,8 @@ run is not started, `/gvidanto:resume` and every later command of the run
 answer with what to do (switch the session with `/model` and type `/gvidanto:resume`, or start a run
 with another policy), and a wake-up continues nothing. The model stated with
 your `/gvidanto:resume` replaces what a hook saw earlier in that session,
-because a switch need not start the session again. A session whose
+because a switch need not start the session again. When the session does not state its
+model there, resume in a new session. A session whose
 model is not known is not refused: the module cannot verify it, and the
 status says that the Manager's model is not known and cannot be verified.
 

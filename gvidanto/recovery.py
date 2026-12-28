@@ -267,7 +267,8 @@ class Recovery:
             f"the policy of this run is strict: only the model {strict} is used, and this session runs on {named}; "
             f"nothing was {'changed' if started else 'started'}. Gvidanto cannot switch the model of a session: "
             f"switch it yourself with /model {strict} and "
-            + (f"run {render.RESUME_COMMAND}" if started else "start again")
+            + (f"run {render.RESUME_COMMAND}; when the refusal comes again because the session does not state its new "
+               "model, resume in a new session" if started else "start again")
             + ", or start a run with another model policy"
         )
 

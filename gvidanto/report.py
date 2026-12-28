@@ -136,7 +136,7 @@ SWITCH_REASONS = ("fallback", "returned")
 #: How a recorded limit ended, as field names: a wake-up, the session itself (native continuation of
 #: the host), or the owner's resume.
 RECOVERY_PATHS = {"wake-up": "wake_up", "native": "native"}
-RECOVERY_ENDS = ("wake_up", "native", "owner_resume")
+RECOVERY_ENDS = ("wake_up", "native", "owner_resume", "result")
 #: The kinds of interruption a hook may note (``gvidanto.recovery.INTERRUPTION_KINDS``).
 INTERRUPTION_KINDS = (
     "rate_limit", "authentication_failed", "oauth_org_not_allowed", "account_on_hold", "billing_error",
@@ -148,7 +148,7 @@ MODEL_EVIDENCE = "reported"
 #: The most model and recovery events one run lists; the counts cover every event.
 MAX_MODEL_EVENTS = 200
 _MODEL_EVENTS = ("model_switched", "model_skipped", "limit_recorded", "limit_recovered", "limit_cleared",
-                 "recovery_exhausted", "interruption_recorded")
+                 "model_wait_ended", "recovery_exhausted", "interruption_recorded")
 
 _SHA = re.compile(r"^[0-9a-f]{40}(?:[0-9a-f]{24})?\Z")
 _PROJECT = re.compile(r"^[a-z0-9][a-z0-9-]{0,47}\Z")
@@ -571,6 +571,8 @@ def _model_event(entry: dict[str, Any]) -> dict[str, Any]:
                     waited_seconds=waited if waited is not None and waited >= 0 else None)
     elif name == "limit_cleared":
         item.update(path="owner_resume")
+    elif name == "model_wait_ended":
+        item.update(path="result")
     elif name == "recovery_exhausted":
         item.update(attempts=_int(entry.get("attempts")))
     elif name == "interruption_recorded":
@@ -618,6 +620,7 @@ def _models(
         if path is not None:
             ends[path] += 1
     ends["owner_resume"] = len(resumed)
+    ends["result"] = len(_events_of(entries, "model_wait_ended"))
     # The time at usage limits: the waits of the journal measure it (a limit the owner ended too); only
     # where they show none is the time the recoveries recorded used. Never both: they overlap.
     measured = timing["waits"].get("WAIT_LIMIT")
@@ -914,7 +917,8 @@ def _count(value: int | None) -> str:
     return "unknown" if value is None else str(value)
 
 
-_END_WORDS = {"wake_up": "a wake-up", "native": "the session itself", "owner_resume": "the owner's resume"}
+_END_WORDS = {"wake_up": "a wake-up", "native": "the session itself", "owner_resume": "the owner's resume",
+              "result": "the result that was out"}
 _SKIP_WORDS = {"limit": "for a usage limit", "unavailable": "as unavailable", "paid": "as needing paid credits"}
 
 
@@ -1050,8 +1054,8 @@ def _model_events(run: dict[str, Any]) -> list[str]:
                 text += f", scope {item['scope']}"
             if display["recovery_time"] and item["waited_seconds"] is not None:
                 text += f", after {_duration(item['waited_seconds'])}"
-        elif name == "limit_cleared":
-            text = "usage limit ended by the owner's resume"
+        elif name in ("limit_cleared", "model_wait_ended"):
+            text = f"usage limit ended by {_END_WORDS[item['path']]}"
         elif name == "recovery_exhausted":
             text = f"automatic recovery given up after {_count(item['attempts'])} attempt(s)"
         else:

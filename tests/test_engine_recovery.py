@@ -626,6 +626,37 @@ class ManagerModelTest(Runs):
         # What was recorded for this session stays known when the option is left out.
         self.assertIn("The Manager's model: opus, reported by the session, not verified.", fresh.text)
 
+    def test_every_command_that_moves_a_strict_run_is_refused_before_it_writes(self) -> None:
+        """The refusal says that nothing was changed, so it comes before the first save, whatever the command."""
+        self.settings = FakeSettings({"models.strict": "opus"})
+        one = "session-one"
+        result = self.note(self.engine(session=one).start(
+            {"text": "Add a farewell function", "simulate": True, "project": "demo-1", "plan_only": True}))
+        for payload in (survey_payload(), None, plan_payload(), {}):
+            if payload is None:
+                payload = {"answers": [{"id": item["id"], "choice": "grant" if item["kind"] == "permission" else "short",
+                                        "quote": "yes"} for item in result.action["inputs"]["questions"]]}
+            result = self.note(self.engine(session=one).submit(
+                result.action["action"], result.action["expected_revision"], json.dumps(payload)))
+        self.assertEqual(self.state()["prep"], "ORDER")
+        self.assertEqual(self.engine(session=one).hook_session_start("claude-sonnet-5-6"), "manager_recorded")
+        revision = self.state()["revision"]
+        quote = json.dumps({"quote": "go"})
+        for name, call in {
+            "order": lambda: self.engine(session=one).order_execute(quote),
+            "answer": lambda: self.engine(session=one).answer("fix", revision, quote),
+            "step": lambda: self.engine(session=one).step(),
+            "submit": lambda: self.engine(session=one).submit("SURVEY", revision, survey_payload()),
+            "resume": lambda: self.engine(session=one).resume(),
+        }.items():
+            with self.subTest(command=name):
+                self.assert_refused(StateError, call, "nothing was changed", "/model opus", "in a new session")
+        self.assertEqual(self.state()["prep"], "ORDER")
+        # The remedy works for the order as well: resume with the model stated anew, then order.
+        self.engine(session=one, manager_model="opus").resume()
+        self.engine(session=one).order_execute(quote)
+        self.assertNotEqual(self.state()["prep"], "ORDER")
+
     def test_a_wake_up_on_a_model_the_run_does_not_list_continues_nothing(self) -> None:
         self.settings = FakeSettings({"models.priority": ["opus", "sonnet"]})
         result = self.to_implement()
