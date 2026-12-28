@@ -41,6 +41,11 @@ class FormTest(unittest.TestCase):
             ([asked(files=[dict(NEW, path="../x")])], "relative to the copy"),
             ([asked(files=[dict(NEW, path=".git/hooks/x")])], "files of Git"),
             ([asked(files=[dict(NEW, content="x" * 70000)])], "at most"), ([asked(files=[NEW, NEW])], "written twice"),
+            ([asked(files=[dict(NEW, path="tests/" + "x" * 300 + ".py")])], "longer than"),
+            ([asked(files=[dict(NEW, content="\ud800")])], "UTF-8 can hold"),
+            ([asked(files=[dict(NEW, path="\ud800.py")])], "UTF-8 cannot"), ([asked(purpose="\ud800")], "say what"),
+            ([asked(files=[dict(NEW, path=".git /hooks/x")])], "another name"),
+            ([asked(files=[dict(NEW, path="git~1/hooks/x")])], "another name"),
             ([asked(files=[NEW] * 6)], "at most 5"), ([asked(files=[dict(NEW, mode="x")])], "expected exactly path"),
         ):
             with self.subTest(part=part):
@@ -66,6 +71,9 @@ class ProofTest(Isolated):
     def problem(self, stdout: str = "", code: int = 0, stderr: str = "", mark: bool = True) -> str | None:
         def runner(argv: Any, *, cwd: str, env: Any, timeout: float) -> proc.Completed:
             self.argv = list(argv)
+            # Only whether it is the fixed one and the names the module made up: nothing of the real one is kept.
+            self.made_up = [name for name in env if name.startswith("GVIDANTO_PROBE_")]
+            self.fixed = set(env) - set(self.made_up) == {"PATH", "LANG"}
             if mark:
                 (Path(argv[argv.index("--bind") + 1]) / "gvidanto-probe").write_text("", encoding="utf-8")
             return proc.Completed(tuple(argv), code, stdout, stderr)
@@ -73,7 +81,8 @@ class ProofTest(Isolated):
         with mock.patch.object(experiments, "offered", return_value=True):
             return experiments.isolation_problem(self.work, runner=runner)
 
-    GOOD = {"canary": False, "env": False, "network": False, "system": False, "work": True}
+    GOOD = {"canary": False, "env": False, "network": False, "system": False, "work": True,
+            "others": False, "limits": True}
 
     def test_every_probe_has_to_hold(self) -> None:
         self.assertIsNone(self.problem(json.dumps(self.GOOD)))
@@ -92,6 +101,43 @@ class ProofTest(Isolated):
         self.assertIn(os.readlink("/proc/self/ns/net"), self.argv)
         self.assertIn('os.readlink("/proc/self/ns/net") == network', experiments._PROBE)
 
+    def test_the_sandbox_program_itself_is_started_with_nothing_of_this_session(self) -> None:
+        """Review round 1 of 0.5.0: what clears the environment inside does not clear that of the program around it."""
+        with mock.patch.dict(os.environ, {"GVIDANTO_MADE_UP": "1"}):
+            self.problem(json.dumps(self.GOOD))
+            self.assertEqual((self.fixed, len(self.made_up)), (True, 1))
+            seen: list[bool] = []
+
+            def runner(argv: Any, *, env: Any = None, **options: Any) -> proc.Completed:
+                if argv[0] != "bwrap":
+                    return proc.run(argv, env=env, **options)
+                seen.append(set(env) == {"PATH", "LANG"})
+                return proc.Completed(tuple(argv), 0, "", "")
+
+            repo = self.base / "repo"
+            repo.mkdir()
+            real_git(repo, "init", "--quiet")
+            real_git(repo, "commit", "--quiet", "--allow-empty", "-m", "one")
+            experiments.run(repo, real_git(repo, "rev-parse", "HEAD").strip(), CHECK, [], minutes=1, workdir=self.work,
+                            runner=runner)
+        self.assertEqual(seen, [True])
+
+    def test_what_an_expert_wrote_never_raises(self) -> None:
+        """Whatever passes the form and fails in the file system is a refused record, so that the run goes on."""
+        with mock.patch.object(experiments.workspace, "clean_checkout", side_effect=lambda *a, **k: self.base), \
+                mock.patch.object(experiments, "_forget_origin"):
+            for item in ({"path": "x" * 300, "content": "a"}, {"path": "a.py", "content": "\ud800"}):
+                found = experiments.run(self.base, "a" * 40, CHECK, [item], minutes=1, workdir=self.work, runner=self.fail)
+                self.assertEqual(found["status"], "refused")
+                self.assertIn("could not be set up", found["reason"])
+
+    def test_a_copy_that_stays_behind_is_named(self) -> None:
+        with mock.patch.object(experiments.verify, "remove", return_value="busy"):
+            self.assertIn("could not be removed", str(self.problem(json.dumps(self.GOOD))))
+            with mock.patch.object(experiments.workspace, "clean_checkout", side_effect=OSError):
+                found = experiments.run(self.base, "a" * 40, CHECK, [], minutes=1, workdir=self.work, runner=self.fail)
+            self.assertTrue(found["left_behind"])
+
     def test_a_machine_without_the_program_or_another_system(self) -> None:
         for name in ("win32", "darwin"):
             self.assertFalse(experiments.offered(name))
@@ -103,9 +149,10 @@ class ProofTest(Isolated):
     def test_the_command_line(self) -> None:
         line = experiments.sandbox_argv(self.base, "sub", ["prog", "--unshare-all"])
         cut = line.index("--")
-        self.assertEqual(line[cut + 1:], ["prog", "--unshare-all"])
+        self.assertEqual(line[cut + 1:][-3:], ["--", "prog", "--unshare-all"])
+        self.assertEqual(line[cut + 1], "prlimit")
         own = line[:cut]
-        for part in ("--unshare-all", "--die-with-parent", "--new-session", "--clearenv"):
+        for part in ("--unshare-all", "--as-pid-1", "--die-with-parent", "--new-session", "--clearenv"):
             self.assertIn(part, own)
         # One place can be written to; nothing else of the user is there at all.
         self.assertEqual([own[at + 1:at + 3] for at, part in enumerate(own) if part == "--bind"], [[str(self.base), "/work"]])
@@ -167,6 +214,45 @@ class RealSandboxTest(Isolated):
         for part in ("file False env False", "net False", "system False"):
             self.assertIn(part, found["excerpt"])
         self.assertNotIn("'home'", found["excerpt"])
+
+    def test_no_process_inside_shows_where_it_was_started(self) -> None:
+        """Only a made-up variable is looked for, in the environment of a sandbox started for this test alone."""
+        code = (
+            "import glob\n"
+            "def holds(kind, text):\n    found = False\n    for name in glob.glob('/proc/[0-9]*/' + kind):\n"
+            "        try:\n            found = found or text in open(name, 'rb').read()\n        except OSError:\n"
+            "            pass\n    return found\n"
+            "print('marker', holds('environ', b'MADE' + b'UPMARKER'), 'path', holds('cmdline', b'gvidanto ' + b'experiment'))\n"
+            "import subprocess\n"
+            "print('git', b'gvidanto ' + b'experiment' in b''.join(open(n, 'rb').read() for n in glob.glob('.git/*') if n[5:] "
+            "in ('config', 'HEAD', 'packed-refs')), 'logs', bool(glob.glob('.git/logs/*')))\n"
+            "print('works', subprocess.run(['git', 'status', '--porcelain'], capture_output=True).returncode)\n"
+        )
+
+        def marked(argv: Any, **options: Any) -> proc.Completed:
+            if argv[0] == "bwrap":
+                self.assertTrue(set(options["env"]) == {"PATH", "LANG"}, "not the fixed environment")
+                options["env"] = {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8", "MADEUPMARKER": "1"}
+            return proc.run(argv, **options)
+
+        found = self.run_it(code, runner=marked)
+        for part in ("marker False path False", "git False logs False", "works 0"):
+            self.assertIn(part, found["excerpt"])
+
+    def test_the_proof_notices_a_process_that_shows_the_start(self) -> None:
+        """The control: with the sandbox program inside as the first process, its start is there to be read."""
+        def runner(argv: Any, **options: Any) -> proc.Completed:
+            self.assertTrue(len(options["env"]) == 3, "not the fixed environment and the made-up variable")
+            return proc.run([part for part in argv if part != "--as-pid-1"], **options)
+
+        found = str(experiments.isolation_problem(self.work, runner=runner))
+        self.assertIn("others", found)
+        self.assertIn("env", found)
+
+    def test_a_file_that_grows_without_end_is_stopped(self) -> None:
+        with mock.patch.dict(experiments.LIMITS, {"fsize": 1000}):
+            found = self.run_it("open('big', 'wb').write(b'x' * 5000)\n")
+        self.assertIn("File too large", found["excerpt"])
 
     def test_the_proof_notices_what_is_shared(self) -> None:
         """The control: with one wall missing the probe says so, so that a proof means something."""
