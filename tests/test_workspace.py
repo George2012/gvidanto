@@ -1908,9 +1908,26 @@ class ReadHelpersTest(RepositoryCase):
         for args in self.runner.git():
             self.assertEqual(args[:3], ["diff", "--no-ext-diff", "--no-textconv"])
 
+    def test_raw_changes(self) -> None:
+        """P11: the files with their modes and status, in the order of the patch; a rename is two files."""
+        parts = workspace.raw_changes(self.project, self.first, self.second, runner=self.runner).split("\0")
+        self.assertEqual(parts.pop(), "")
+        entries = {name: meta.split(" ") for meta, name in zip(parts[::2], parts[1::2])}
+        self.assertEqual({name: (meta[0], meta[1], meta[4]) for name, meta in entries.items()}, {
+            "README.md": (":100644", "100644", "M"), "data файл.txt": (":000000", "100644", "A"),
+            "src/old.py": (":100644", "000000", "D"), "src/renamed.py": (":000000", "100644", "A"),
+        })
+        patch = workspace.diff_text(self.project, self.first, self.second, runner=self.runner)
+        self.assertEqual(patch.count("diff --git "), len(entries))
+        self.assertEqual(workspace.raw_changes(self.project, self.second, self.second, runner=self.runner), "")
+        self.assertEqual(self.runner.writes(), [])
+        for args in self.runner.git():
+            self.assertEqual(args[:3], ["diff", "--no-ext-diff", "--no-textconv"])
+            self.assertIn("--no-renames", args)
+
     def test_only_full_commit_names_are_compared(self) -> None:
         runner = FakeRunner()
-        for function in (workspace.changed_paths, workspace.diff_text):
+        for function in (workspace.changed_paths, workspace.diff_text, workspace.raw_changes):
             for base, head in (("main", self.second), (self.first, "HEAD"), ("--output=x", self.second),
                                (self.first[:10], self.second), (self.first, None)):
                 with self.subTest(function=function.__name__, base=base, head=head):

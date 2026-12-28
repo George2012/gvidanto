@@ -607,19 +607,49 @@ def head_sha(directory: os.PathLike[str] | str, *, runner: proc.Runner = proc.ru
     return str(found)
 
 
+#: A repository can ask Git to leave its submodules out of a comparison (``ignore`` in ``.gitmodules``).
+#: What a change holds is never up to the change.
+_SUBMODULES = "--ignore-submodules=none"
+
+
 def changed_paths(
     repo: os.PathLike[str] | str, base: str, head: str, *, runner: proc.Runner = proc.run
 ) -> list[str]:
     """Paths that differ between two commits; a rename counts as both names."""
     base, head = _require_sha(base, "base"), _require_sha(head, "head")
-    out = _reader(repo, runner).read(["diff", "--name-only", "-z", "--no-renames", base, head, "--"])
+    out = _reader(repo, runner).read(["diff", "--name-only", "-z", "--no-renames", _SUBMODULES, base, head, "--"])
     return [path for path in out.split("\0") if path]
 
 
-def diff_text(repo: os.PathLike[str] | str, base: str, head: str, *, runner: proc.Runner = proc.run) -> str:
-    """The patch from ``base`` to ``head``, without external diff programs."""
+#: More lines than a file has: a patch with this much context shows every changed file as a whole.
+WHOLE_FILES = 10_000_000
+
+
+def diff_text(
+    repo: os.PathLike[str] | str, base: str, head: str, *, runner: proc.Runner = proc.run, context: int | None = None
+) -> str:
+    """The patch from ``base`` to ``head``, without external diff programs.
+
+    ``context`` is how many unchanged lines are shown around a change; Git's own number without it.
+
+    Its line ends are the ones of the files: read as text, a carriage return
+    inside a line would become a line break and the counts of a hunk would
+    no longer fit.
+    """
     base, head = _require_sha(base, "base"), _require_sha(head, "head")
-    return _reader(repo, runner).read(["diff", "--patch", "--no-color", "--full-index", "--no-renames", base, head, "--"])
+    args = ["diff", "--patch", "--no-color", "--full-index", "--no-renames", _SUBMODULES, base, head, "--"]
+    if context is not None:
+        args.insert(1, f"--unified={context}")
+    return _reader(repo, runner).read_bytes(args).decode("utf-8", errors="replace")
+
+
+def raw_changes(repo: os.PathLike[str] | str, base: str, head: str, *, runner: proc.Runner = proc.run) -> str:
+    """The changed files from ``base`` to ``head`` with their modes and status, each ended by a NUL.
+
+    In the order of :func:`diff_text`; a rename is one removed and one added file there and here.
+    """
+    base, head = _require_sha(base, "base"), _require_sha(head, "head")
+    return _reader(repo, runner).read(["diff", "--raw", "-z", "--full-index", "--no-renames", _SUBMODULES, base, head, "--"])
 
 
 # -- the run directory and the phase work tree --------------------------------

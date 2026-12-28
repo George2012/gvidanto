@@ -114,8 +114,9 @@ these fields:
 - `recovery`: `null`, or `"auto"` or `"manual"` after `--recovery`: whether
   a wake-up the owner agreed to may continue the run after a Claude usage
   limit. Set these three only from an option the user gave; `null` means the
-  saved setting, or the default (the order fable, opus, sonnet, and automatic
-  recovery within the wake-up agreement).
+  saved setting, or the default (an order for each role, a reviewer chosen by
+  the risk of the change, and automatic recovery within the wake-up
+  agreement).
 - `language`: the language the user writes in, as a tag such as `en` or `ru`.
 
 Then run exactly this command. Start with `python3`; only if the shell answers
@@ -157,7 +158,9 @@ Rules that hold for every action:
 - An agent action means: launch a **new** subagent for it, give it only the
   text in `inputs.prompt`, and copy its final message unchanged into
   `inputs.result_file`. Never reuse a subagent from an earlier action, never
-  add your own view, an expected verdict or parts of this conversation.
+  add your own view, an expected verdict or parts of this conversation. A
+  round may ask for two reviews of the same commit: each is a new subagent,
+  and neither is told what the other one found.
 - `DISPUTE` and `ANALYZE` are agent actions for the **expert**
   (`gvidanto:expert`): a disputed review finding, or a phase whose fixes keep
   failing. Launch a new expert subagent as for any agent action, never the

@@ -130,6 +130,26 @@ class AgentActionTest(unittest.TestCase):
         self.assertNotIn(ABSOLUTE_RESULT, text)
         self.assertNotIn("/work/", text)
 
+    def test_a_routed_review_is_explained_and_kept_apart_from_the_other_one(self) -> None:
+        """P11: the Manager is told that the module decided, and that two reviews are two subagents."""
+        plain = guide.for_action(agent("REVIEW", "reviewer"))
+        single = guide.for_action(agent("REVIEW", "reviewer", **{"pass": 1, "passes": 1, "review_reason": "MARKER"}))
+        (added,) = [line for line in single if line not in plain]
+        self.assertIn("`inputs.review_reason` says why", added)
+        self.assertIn("you change neither the model nor the number of reviews", added)
+        self.assertIn("which is data", added)
+        for turn in (1, 2):
+            pair = guide.for_action(agent("REVIEW", "reviewer", **{"pass": turn, "passes": 2,
+                                                                   "review_reason": "MARKER"}))
+            text = "\n".join(pair)
+            self.assertIn(f"This is review {turn} of 2 of the same commit.", text)
+            self.assertIn("never the one of the other review", text)
+            self.assertIn("never tell it that there is another result or what it says", text)
+            self.assertNotIn("MARKER", text)
+            self.assertEqual([line for line in pair if line in plain], plain)
+        # Values that are no numbers explain nothing.
+        self.assertEqual(guide.for_action(agent("REVIEW", "reviewer", **{"pass": "1", "passes": None})), plain)
+
     def test_the_command_is_followed_by_the_fallback_of_the_interpreter(self) -> None:
         lines = guide.for_action(agent())
         place = lines.index(command_lines(lines)[0])

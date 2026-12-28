@@ -19,6 +19,7 @@ from typing import Any, Mapping
 
 from gvidanto import expert as experts
 from gvidanto import loop as loops
+from gvidanto import routing
 from gvidanto.state import PERMISSION_KINDS, phase_plan
 from gvidanto.textutil import redact, squeeze
 
@@ -416,6 +417,8 @@ def _finding_lines(finding: dict[str, Any]) -> list[str]:
     if place and finding.get("line"):
         place = f"{place}:{finding['line']}"
     weight = "blocking" if finding.get("blocking") else "not blocking"
+    if finding.get("category"):
+        weight = f"{finding['category']}, {weight}"
     head = f"- {finding.get('id')} ({finding.get('severity')}, {weight})" + (f" at {place}" if place else "")
     return [
         head,
@@ -472,6 +475,13 @@ def implement(state: dict[str, Any], phase_id: str, paths: Mapping[str, Any]) ->
         for finding in answer:
             lines.extend(_finding_lines(finding))
         lines.append("")
+        if routing.review_policy(state) is not None and any(item.get("blocking") is not True for item in answer):
+            lines += [
+                "The findings that do not block may be fixed along with the others where that is small and safe. You "
+                "need not answer them, and you do not dispute them: what is left is named in the report of the run "
+                "and starts no further round.",
+                "",
+            ]
         upheld = fix.get("upheld") or []
         if upheld:
             lines += [
@@ -626,6 +636,10 @@ def _loop_part(state: dict[str, Any], record: dict[str, Any]) -> list[str]:
         else:
             left = max(limits["fix_rounds"] - loop["unsuccessful"], 0)
             after = "an independent expert analyses the failures"
+            limit = routing.round_limit(state, record)
+            if limit is not None and limit - routing.completed_rounds(record) <= left:
+                # The review rounds of the phase end first.
+                left, after = limit - routing.completed_rounds(record), "the run stops and the owner decides"
         lines += [
             f"Unsuccessful fix rounds in this phase so far: {loop['unsuccessful']}. If {left} more fail, {after}.",
             "",
@@ -824,6 +838,44 @@ def analyze(state: dict[str, Any], phase_id: str, paths: Mapping[str, Any]) -> s
 # -- the Reviewer ---------------------------------------------------------------------
 
 
+def _weight_part(policy: Mapping[str, Any], number: int) -> list[str]:
+    """How findings are weighed in a run that routes its reviews (``review.validate_report`` checks the same)."""
+    minor = (
+        "It goes along with the blocking ones when this round asks for changes."
+        if number <= policy["minor_rounds"] else
+        "In this round it is only named in the report of the run: it is not given to the Implementer any more."
+    )
+    lines = [
+        "## How findings are weighed",
+        "",
+        "The module refuses a report whose severity, category and `blocking` do not fit together:",
+        "",
+        "- A `critical` or `major` finding always blocks.",
+        "- A finding of the category `criterion` (a mandatory criterion or a written requirement of the project is "
+        "not met), `security`, `rights` (something is done without the right to it) or `data_loss` always blocks, "
+        "whatever its severity. Never lower such a finding to get a phase done.",
+        "- A failed mandatory criterion is also written as a blocking finding, so that the Implementer knows what to "
+        "fix.",
+        f"- A `minor` finding of the category `defect` is real but small and does not block. {minor}",
+    ]
+    if policy["suggestions"] == "report":
+        lines.append("- A `suggestion` is an idea worth telling the owner. It never blocks and is never fixed in the "
+                     "run.")
+    else:
+        lines.append("- Suggestions are switched off for this run: leave them out.")
+    if policy["style"] == "report":
+        lines.append("- Style alone is a `suggestion` of the category `style`.")
+    else:
+        lines.append("- Leave style out, unless it breaks a written requirement of the project: then the category is "
+                     "`criterion`.")
+    lines += [
+        "- A small fault you would accept in a merge is no reason for another round. A fault you would not accept is "
+        "`major`.",
+        "",
+    ]
+    return lines
+
+
 def review(state: dict[str, Any], phase_id: str, paths: Mapping[str, Any]) -> str:
     """The brief of the Reviewer: the plan, the commit and the recorded facts.
 
@@ -832,8 +884,10 @@ def review(state: dict[str, Any], phase_id: str, paths: Mapping[str, Any]) -> st
     phase = phase_plan(state, phase_id)
     record = state["execution"]["phases"][phase_id]
     number = record["round"]
+    routed = routing.review_policy(state) if record["routing"] is not None else None
+    turn, turns = routing.next_pass(record), routing.passes(record)
     lines = [
-        f"# Brief: review phase {phase_id}, round {number}",
+        f"# Brief: review phase {phase_id}, round {number}" + (f", review {turn} of {turns}" if turns > 1 else ""),
         "",
         "You are the Reviewer of Gvidanto. Judge one commit against the criteria of its phase, from the "
         "files and the recorded check results alone.",
@@ -847,7 +901,13 @@ def review(state: dict[str, Any], phase_id: str, paths: Mapping[str, Any]) -> st
         f"- Base commit: {record['base_sha']}",
         f"- Head commit: {record['head_sha']}",
         f"- Round: {number}",
+        *([f"- Review of this round: {turn} of {turns}"] if routed is not None else []),
         "",
+        *([
+            "The change is sensitive, so two reviewers judge this commit independently of each other. Judge it alone: "
+            "do not look for another report about this round, and do not rely on one. Your report counts on its own.",
+            "",
+        ] if turns > 1 else []),
         "## What you read",
         "",
         f"- The files of the head commit: {paths['tree']}",
@@ -868,9 +928,13 @@ def review(state: dict[str, Any], phase_id: str, paths: Mapping[str, Any]) -> st
             "",
         ]
         for entry in earlier:
-            lines.append(f"Round {entry['round']} on commit {entry['head_sha']}:")
+            of = (entry.get("routing") or {}).get("passes", 1)
+            which = f", review {entry['pass']} of {of}," if of > 1 else ""
+            lines.append(f"Round {entry['round']}{which} on commit {entry['head_sha']}:")
             for finding in entry["findings"]:
-                lines.extend(_finding_lines(finding))
+                # With two reviews in the round the finding has the name the fix and a dispute gave it.
+                name = f"P{entry['pass']}-{finding['id']}" if of > 1 else finding["id"]
+                lines.extend(_finding_lines({**finding, "id": name}))
             if not entry["findings"]:
                 lines.append("- no finding")
         lines.append("")
@@ -902,6 +966,9 @@ def review(state: dict[str, Any], phase_id: str, paths: Mapping[str, Any]) -> st
             )
             lines += _expert_text("\n".join(written))
         lines.append("")
+    if routed is not None:
+        lines += _weight_part(routed, number)
+    asks = "a finding is blocking" if routed is not None else "a finding is blocking or a criterion failed"
     lines += [
         "## Your task",
         "",
@@ -911,15 +978,15 @@ def review(state: dict[str, Any], phase_id: str, paths: Mapping[str, Any]) -> st
         "finding is blocking when the change must not be merged with it.",
         "3. List in unverified everything you could not check, and say why.",
         "4. Give the verdict that follows from your own report: PASS only when no mandatory criterion "
-        "failed or stayed unverified and no finding is blocking; CHANGES_REQUESTED when a finding is "
-        "blocking or a criterion failed; BLOCKED when you could not check what the verdict depends on.",
+        f"failed or stayed unverified and no finding is blocking; CHANGES_REQUESTED when {asks}; BLOCKED when you "
+        "could not check what the verdict depends on.",
         "",
         _language(state),
         "",
         "## The JSON object to return",
         "",
-        "Copy the first five values exactly as they are written here; a report about anything else is "
-        "refused.",
+        f"Copy the first {'six' if routed is not None else 'five'} values exactly as they are written here; a report "
+        "about anything else is refused.",
         "",
         fenced(
             "{\n"
@@ -928,6 +995,7 @@ def review(state: dict[str, Any], phase_id: str, paths: Mapping[str, Any]) -> st
             f'  "base_sha": "{record["base_sha"]}",\n'
             f'  "head_sha": "{record["head_sha"]}",\n'
             f'  "round": {number},\n'
+            + (f'  "pass": {turn},\n' if routed is not None else "") +
             '  "verdict": "...",              PASS, CHANGES_REQUESTED or BLOCKED: the one your report supports\n'
             '  "criteria": [                  exactly one entry for every criterion of the phase\n'
             '    {"id": "' + phase["criteria"][0]["id"] + '", "result": "...", "evidence": "..."}\n'
@@ -935,7 +1003,10 @@ def review(state: dict[str, Any], phase_id: str, paths: Mapping[str, Any]) -> st
             '  "findings": [                  may be empty\n'
             "    {\n"
             '      "id": "R1",                R and a number\n'
-            '      "severity": "major",       critical, major or minor\n'
+            + ('      "severity": "major",       critical, major, minor or suggestion\n'
+               '      "category": "defect",      criterion, security, rights, data_loss, defect or style\n'
+               if routed is not None else
+               '      "severity": "major",       critical, major or minor\n') +
             '      "blocking": true,\n'
             '      "path": "src/example.py",  the file, or "" when the finding has no file\n'
             '      "line": 12,                the line, or 0\n'

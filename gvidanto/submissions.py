@@ -22,6 +22,7 @@ from gvidanto.state import (
     loop_limit_problems,
 )
 from gvidanto.state import loop_limits as state_loop_limits
+from gvidanto.textutil import looks_secret, redact, secret_excerpt
 
 _REQUEST_KEYS = {
     "text", "plan_file", "target", "project", "language", "plan_only", "simulate", "grants", "store", "store_public",
@@ -43,6 +44,28 @@ _CONTROL = re.compile(r"[\x00-\x1f\x7f]")
 
 def _is_text(value: Any) -> bool:
     return isinstance(value, str) and bool(value.strip())
+
+
+def _clean(value: Any) -> Any:
+    """A copy of ``value`` with token-like text masked in every string."""
+    if isinstance(value, str):
+        return redact(value)
+    if isinstance(value, dict):
+        return {key: _clean(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_clean(item) for item in value]
+    return value
+
+
+def _secret_places(value: Any, where: str) -> list[str]:
+    """Every text inside ``value`` that holds something credential-shaped, as a problem line."""
+    if isinstance(value, str):
+        return [f"{where}: looks like a credential near {secret_excerpt(value)!r}"] if looks_secret(value) else []
+    if isinstance(value, dict):
+        return [line for key, item in value.items() for line in _secret_places(item, f"{where}.{key}")]
+    if isinstance(value, list):
+        return [line for index, item in enumerate(value) for line in _secret_places(item, f"{where}[{index}]")]
+    return []
 
 
 def validate_request(request: Any) -> dict[str, Any]:
@@ -172,6 +195,7 @@ def validate_implementation(
     *,
     criteria_ids: list[str],
     findings: list[dict[str, Any]],
+    dispute_minor: bool = True,
 ) -> dict[str, Any]:
     """A normalised copy of the Implementer's result, or every problem at once.
 
@@ -179,6 +203,8 @@ def validate_implementation(
     empty for a first implementation and for a fix of failed checks. A
     result may report a block instead of a change (``blocked``): what stops
     the work inside the phase, and what would have to change outside it.
+    Without ``dispute_minor`` only a blocking finding can be disputed: one
+    that need not be fixed is no matter for an expert.
     """
     if not isinstance(obj, dict):
         raise ValidationError("the result is not a JSON object", problems=["result: expected an object"])
@@ -239,6 +265,10 @@ def validate_implementation(
         resolution = item["resolution"]
         if resolution not in _RESOLUTIONS:
             problems.append(f"{place}.resolution: expected one of {', '.join(_RESOLUTIONS)}")
+        elif resolution == "disputed" and not dispute_minor and isinstance(identifier, str) and known.get(
+            identifier, {"blocking": True}
+        ).get("blocking") is not True:
+            problems.append(f"{place}.resolution: {identifier} does not block; leave it out instead of disputing it")
         test = item.get("regression_test")
         if test is not None and _relative_file(test) is None:
             problems.append(f"{place}.regression_test: expected a file path relative to the work tree, or null")

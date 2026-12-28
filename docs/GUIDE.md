@@ -4,8 +4,8 @@ This guide is for the owner of a project who wants Gvidanto to carry a task
 through phases, pull requests and independent reviews. It covers installation,
 both ways of giving a task, the first survey, how the plugin is built, what it
 may and may not do on its own, how it recovers, how it waits, how it chooses
-models and leaves a usage limit, the optional settings, and how to turn
-everything off again.
+models and leaves a usage limit, how changes are reviewed, the optional
+settings, and how to turn everything off again.
 
 Requirement IDs (`R-…`) refer to [SPEC.md](SPEC.md), decisions (`D-…`) to
 [DECISIONS.md](DECISIONS.md). What was really run, what was simulated and
@@ -24,12 +24,13 @@ Contents:
 8. [Isolation between tasks](#isolation-between-tasks)
 9. [Waiting states and wake-ups](#waiting-states-and-wake-ups)
 10. [Models, usage limits and recovery](#models-usage-limits-and-recovery)
-11. [Settings: `/gvidanto:config`](#settings-gvidantoconfig)
-12. [Loop protection, disputes and the owner's answer](#loop-protection-disputes-and-the-owners-answer)
-13. [Run reports](#run-reports)
-14. [Command reference](#command-reference)
-15. [Known limitations](#known-limitations)
-16. [Disabling and removal](#disabling-and-removal)
+11. [Reviews: who reviews, how often, and what blocks](#reviews-who-reviews-how-often-and-what-blocks)
+12. [Settings: `/gvidanto:config`](#settings-gvidantoconfig)
+13. [Loop protection, disputes and the owner's answer](#loop-protection-disputes-and-the-owners-answer)
+14. [Run reports](#run-reports)
+15. [Command reference](#command-reference)
+16. [Known limitations](#known-limitations)
+17. [Disabling and removal](#disabling-and-removal)
 
 ## Installation
 
@@ -117,10 +118,40 @@ version refuses a run that a later state schema saved. Versions 0.1.3, 0.1.4,
 directions; 0.1.2 and earlier cannot read a run that 0.1.3 or a later version
 saved. Version 0.3.0 has state schema 7: a run it starts or saves is refused
 by 0.2.0 and every earlier version, and a run of schema 6 is brought forward
-when 0.3.0 saves it and is then no longer readable by them either. Finish or
-close your runs before you roll back from 0.3.0, and update every place that
-continues a run before you start one. The settings and the hooks of 0.3.0
-mean nothing to an earlier version: it reads no settings and has no hooks.
+when 0.3.0 saves it and is then no longer readable by them either. Version
+0.4.0 has state schema 8, and the same holds one step further: a run it
+starts or saves is refused by 0.3.0 and every earlier version. Finish or
+close your runs before you roll back from 0.4.0 or 0.3.0, and update every
+place that continues a run before you start one. The settings and the hooks
+of 0.3.0 mean nothing to 0.2.0 and earlier: they read no settings and have
+no hooks.
+
+**The settings on a roll-back to 0.3.0.** A settings file that holds a
+`review.*` key is written in its schema 2, which 0.3.0 does not read: it
+refuses a start with `CONFIG_UNREADABLE` rather than guess. Reset those
+keys with 0.4.0 before you roll back (`/gvidanto:config diff` lists them,
+`/gvidanto:config reset KEY` removes one); without them the file is written
+in schema 1 again, which 0.3.0 reads.
+
+**Updating from 0.3.0.** Nothing has to be done. Your saved settings keep
+their meaning, and a run under way keeps what it was started with: the order
+of its Reviewer, one review a round, the old report format, its loop limits
+and no ceiling of review rounds. What a new run does differently when you
+set nothing:
+
+- every role has a default order of its own; the Implementer now starts with
+  `opus`, the Manager is expected on `opus`;
+- the reviewer is chosen by the risk of the change, and a sensitive change
+  gets two reviews;
+- an Expert analyses after two unsuccessful fixes, not three, and a phase
+  ends after four completed review rounds;
+- a minor finding that breaks no requirement no longer blocks.
+
+An order you saved with `models.priority`, a strict model, and a list for
+the Reviewer hold as before and are not reordered by the risk. To have the
+earlier behaviour for one order and one review, set
+`review.routing fixed`, `review.second_pass off` and `limits.fix_rounds 3`.
+
 The copy of your claude.ai account, which cloud sessions load, follows
 the repository; choosing an earlier commit there was not tried.
 
@@ -430,7 +461,7 @@ you  <->  Manager (the main Claude Code session, driven by a skill)
 | Control module | Decides every step from the stored state: one action at a time, from a closed list (`scripts/gvidanto.py actions` prints it). It runs the agreed checks, pushes, opens pull requests, decides at the merge gate and merges, each through controlled operations. |
 | Planner | Read-only. Asks the questions of the survey, then builds or validates the plan. |
 | Implementer | Edits files in the work tree of the current phase only; has no shell. |
-| Reviewer | Read-only, a new context for every round. Gets a prepared snapshot of the diff and the files of the commit under review, never the Implementer's conversation or an expected verdict. |
+| Reviewer | Read-only, a new context for every review, two of them for a sensitive change. Gets a prepared snapshot of the diff and the files of the commit under review, never the Implementer's conversation or an expected verdict. |
 | Expert | Read-only, a new context every time. Settles a disputed finding from evidence, or analyses failures that keep coming back. |
 
 The state of a run lives in `.gvidanto/` in the project (kept out of Git
@@ -438,7 +469,8 @@ through the repository's own `info/exclude`), or, when you ask for it with
 `--store-branch`, on a service branch `gvidanto/_state/<target>` of the
 repository (D-047). From the state the module writes `PLAN.md`,
 `DECISIONS.md` and `STATUS.md` of the run, the review reports under
-`reviews/<phase>/<head>/<round>.json` and a journal `events.jsonl`.
+`reviews/<phase>/<head>/<round>.json` (with two reviews in a round
+`<round>-p1.json` and `<round>-p2.json`) and a journal `events.jsonl`.
 
 What you write reaches the module in files, never as part of a command line
 (D-021). External programs are started with argument vectors, never through a
@@ -523,8 +555,10 @@ shell, and GitHub is read and written only through REST with `gh api`.
 3. The module commits, then runs the agreed checks on that exact commit in a
    clean checkout, and records command, exit code, test counts and an excerpt.
 4. It pushes the verified commit and opens the pull request (or updates it).
-5. A fresh Reviewer reviews the head. A blocking finding goes back to the
-   Implementer; the fix lands in the same pull request and gets a new review.
+5. The module reads how risky the change is, and a fresh Reviewer reviews
+   the head; a sensitive change gets a second, independent one. A blocking
+   finding goes back to the Implementer; the fix lands in the same pull
+   request and gets a new review, up to the limit of rounds ("Reviews").
 6. The merge gate reads every fact again: the head and the base, conflicts,
    branch rules, remote checks and statuses, approvals, your rights. It
    refuses on a new commit after the passing review, a base change, a failing
@@ -849,7 +883,8 @@ the model of the agent action that is out. It does not approve `limit`.
 
 Everything in this section works without configuration; the defaults are in
 the first table. Nothing of it was run against a real usage limit: the
-evidence is simulated ([VERIFICATION.md](VERIFICATION.md), section 12).
+evidence is simulated ([VERIFICATION.md](VERIFICATION.md), sections 12 and
+13).
 
 **What the module can and cannot do.** Claude Code names model families by
 alias: `fable`, `opus`, `sonnet`, `haiku`
@@ -870,7 +905,11 @@ changes billing.
 
 | What | Default | Setting |
 | --- | --- | --- |
-| Model order for the agents | `fable`, `opus`, `sonnet`; `haiku` only when you name it | `models.priority`, `models.strict`, `roles.<role>` |
+| Planner, Expert | `fable`, `opus`, `sonnet` | `roles.planner`, `roles.expert` |
+| Implementer | `opus`, `fable`, `sonnet` | `roles.implementer` |
+| Reviewer | By the risk of the change (the next section); without that `fable`, `opus`, `sonnet` | `review.*`, `roles.reviewer` |
+| Manager, as a preference only | `opus`, `sonnet`, `fable` | `roles.manager` |
+| `haiku` | Only when you name it | |
 | Back to the preferred model after a recorded reset | on | `models.return_preferred` |
 | Recovery after a usage limit | automatic, inside the agreement to wake-ups | `recovery.auto` |
 | Automatic attempts in a row | 3 | `recovery.max_attempts` (1 to 10) |
@@ -880,16 +919,17 @@ changes billing.
 keeps it to its end; a later change of the settings is for the next run.
 There are three modes:
 
-- *automatic* (the default): the built-in order `fable`, `opus`, `sonnet`.
-  `haiku` is never selected unless you name it;
+- *automatic* (the default): every role has its built-in order (the table
+  above). `haiku` is never selected unless you name it;
 - *custom*: your own order (`--models opus,sonnet` at the start, or the
-  setting `models.priority`);
+  setting `models.priority`) for every role you gave no list of its own;
 - *strict*: one model and never another (`--strict-model opus`, or
   `models.strict`). See "Strict mode" below.
 
 A role (`planner`, `implementer`, `reviewer`, `expert`) may have a list of
-its own (`roles.<role>`); without one it uses the order of the run. A role
-with its own list uses nothing outside it. A strict policy overrides every
+its own (`roles.<role>`); without one it uses its built-in order, or in the
+mode *custom* the order of the run. A role with a list uses nothing outside
+it. A strict policy overrides every
 role list. `/gvidanto:status` shows the policy, the models passed over and
 what the run knows about the Manager's model.
 
@@ -939,10 +979,10 @@ the run and start a new one.
 **The Manager's own model** is the model of your session. The module cannot
 switch it. The skills pass what the host states about it
 (`--manager-model`), and a hook of the plugin may see it when a session
-starts. When it is not the model the run prefers for the Manager, you are
-told once, and the run continues; you can switch with `/model` in an
+starts. When it is not the model the run prefers for the Manager (`opus` by
+default), you are told once, and the run continues; you can switch with `/model` in an
 interactive session. `roles.manager` only changes which model that notice
-and the check of a wake-up compare against.
+and the check of a wake-up compare against: it switches nothing.
 
 **Reported, seen by a hook, never verified.**
 
@@ -1038,7 +1078,7 @@ this holds:
   decision of yours;
 - no other session holds the run;
 - the session of the wake-up is not known to run on a model outside the
-  run's lists (for a strict run: on another model than the strict one);
+  run's order for the Manager (for a strict run: on another model than the strict one);
 - the limit may be tried again as recorded: the recorded reset time has
   passed; or, with no recorded time, the cooldown has passed since the limit
   or since the last attempt; and in every case a model of the role that acts
@@ -1190,8 +1230,176 @@ paths was run live for this version.
 | An interactive session (terminal or desktop application) | The model of each subagent, by the policy. The record of a limit by the hook, and the session going on at the reset where the host continues it | The Manager's own model: switch it with `/model <alias>`, then `/gvidanto:resume`. After a limit that nothing recovers: `/gvidanto:resume` |
 | A background session on your machine | The same, while the machine is awake and the session runs | The same; a machine that sleeps or shuts down continues nothing |
 | A cloud session (Claude Code on the web) | The model of each subagent, as far as the host accepts the alias | Give the model choice with `/gvidanto:start`, because settings saved on a device are not there. When the session stops at a limit, a new session and `/gvidanto:resume`, or a scheduled task |
-| A scheduled task in the cloud | A wake-up ends an eligible limit of a run on a service branch | You create the task and pin its one model. A task is not a fallback chain: while its pinned model is at its own limit, no wake-up of that task works. Pin a model of the run's order (a wake-up on another one is refused; a strict run needs the strict model), and change the task's model yourself when needed |
+| A scheduled task in the cloud | A wake-up ends an eligible limit of a run on a service branch | You create the task and pin its one model. A task is not a fallback chain: while its pinned model is at its own limit, no wake-up of that task works. Pin a model of the run's order for the Manager (a wake-up on another one is refused; a strict run needs the strict model), and change the task's model yourself when needed |
 | A local scheduled task | The same for a run in that checkout, while the machine is awake | The same. A run in the local store is invisible to a cloud task |
+
+## Reviews: who reviews, how often, and what blocks
+
+New in version 0.4.0, on by default, and simulated so far: no live run used
+it ([VERIFICATION.md](VERIFICATION.md), section 13). A run that an earlier
+version started reviews as it did.
+
+**The risk of a change.** When a review round begins, the module reads the
+whole change between the base and the head from Git: the changed files,
+their modes and the added and removed lines. Every file gets a risk, and the
+change has the highest one, so a harmless file never hides a sensitive one.
+Nothing an agent says and no text of the plan, the pull request or a commit
+message takes part.
+
+| Risk | What gives it |
+| --- | --- |
+| `simple` | Only documentation changed: Markdown and similar texts; a readme, licence or changelog without a suffix at the top or in a documentation folder; pictures there. A file that can be started is never documentation, whatever its name |
+| `normal` | Any other code, tests or settings. Prose that instructs a program or an agent counts here and not as documentation: `CLAUDE.md`, `AGENTS.md`, `SKILL.md`, and files in folders such as `agents/`, `skills/`, `commands/`, `prompts/` or `templates/` |
+| `complex` | More than 400 changed lines or more than 12 files, documentation not counted; a file of dependencies; the description of an interface (OpenAPI, GraphQL and similar); a build file; a link, a submodule or a file made executable; code for work in parallel |
+| `sensitive` | A path or a changed line that names access, secrets or security, payments, or a deletion, migration or backup of data; lines that start programs or run text as code; a pipeline of the repository, infrastructure, a file that usually holds secrets; a change that cannot be read as text. For access and payments the functions and classes a changed line stands in count too, read from the whole file by its indentation |
+
+A phase that was sensitive in one round stays sensitive. The rule looks at
+words, so it can see a risk where there is none (the file `tokens.py` of a
+text parser) and it can miss one. That is why it only chooses who
+reviews and how often: **every review reads the whole change**, whatever its
+risk. `/gvidanto:status` says which risk was found, from which files, and
+which order follows from it.
+
+**Which model reviews.**
+
+| Risk | Order |
+| --- | --- |
+| `simple` | `sonnet`, `opus`, `fable` |
+| `normal` | `opus`, `fable`, `sonnet` |
+| `complex`, `sensitive` | `fable`, `opus`, `sonnet` |
+
+With `review.prefer_different` on (the default) the author of the change
+moves this order for `normal` and `complex`, and for `sensitive` when it
+gets one review only. Fable and Opus count as comparable, and the one that
+did not write the change comes first:
+
+| Written by | The review of ordinary or complex code starts with |
+| --- | --- |
+| Opus | `fable`, then `opus`, then `sonnet` |
+| Fable | `opus`, then `fable`, then `sonnet` |
+| Sonnet | `fable`, then `opus`, then `sonnet` |
+| Both Opus and Fable | The one of the two that did not make the latest commit |
+| Not known | The order of the risk |
+
+Sonnet is never moved ahead of the two only to get another model: when Fable
+is at its limit and Opus wrote the change, a fresh Opus reviews it. The
+author is every model that made a commit of the phase, as the Manager
+reported it, or else as the module named it; the status says which of the two
+it is, because a named model is an assumption. A model that is at its limit
+or not offered is passed over as in the section before, and a strict run
+uses its one model for every review. Whatever the model, a review is a new
+agent with a new context, never the one that wrote the change.
+
+**Where the order comes from.** The first of these that applies decides:
+
+1. a strict model (`--strict-model`, `models.strict`);
+2. your list for the Reviewer (`roles.reviewer`), used as it is for every
+   risk;
+3. `review.routing fixed`: the Reviewer's order for every risk, which is your
+   `models.priority` when you set one, else `fable`, `opus`, `sonnet`;
+4. your order for the risk (`review.simple`, `review.normal`,
+   `review.complex`, `review.sensitive`);
+5. your order of the run (`--models`, `models.priority`);
+6. the built-in order of the risk.
+
+The model of the author reorders only the cases 4 and 6. (The second review
+of a sensitive change moves the model of the first one to the end of
+whatever order applies; see below.) In your own order it
+moves only Fable and Opus among the places they have, and it adds no model
+you did not list. In every case the risk is still read, and a sensitive
+change still gets two reviews. `/gvidanto:config` shows the order of every
+risk with its origin and names a setting that has no effect beside another.
+
+**Two reviews of a sensitive change.** With `review.second_pass` on (the
+default) two new agents review the same head and base commit, one after the
+other, in one round. The second one prefers another model than the first ran
+on (as long as `review.prefer_different` is on); when only one can be used,
+it is a fresh context of the same model. Its brief says that there is another
+reviewer and that it judges alone, and never what the other one found. Both
+reviews are made even when the first one asks for changes, so that one fix
+gets the findings of both, named `P1-R1`, `P2-R1` and so on. The exception is
+a first review that could not judge the change at all (`BLOCKED`): the run
+then stops for you. The merge gate needs both to pass on the current head and
+base; one passing review never covers a missing or a failing one.
+
+Independence rests on new contexts and on what the briefs hold. The module
+gives the two reviews different identifiers and refuses one report for both,
+but it cannot see whether the Manager really launched a second agent, and
+the records of the run lie in the project folder, where an agent with
+reading tools could open them against its instructions.
+
+**What it costs.** A sensitive round starts two reviewers instead of one, on
+your plan's usage. With the defaults a phase takes at most four rounds, so at
+most eight reviews, or four when the change is not sensitive; an agent whose
+result was refused, or that was issued again, comes on top. The run report
+counts rounds, reports and separate reviewer runs apart.
+`review.second_pass off` keeps one review for a sensitive change, on the
+order `review.sensitive`.
+
+**How many rounds.** A round is complete when all its reviews are in. Two
+reviews of a sensitive change are one round, and a further review of the same
+commit, after a dispute for example, is a round of its own. With the
+defaults:
+
+| Step | What happens | Completed rounds |
+| --- | --- | --- |
+| 1 | The first review asks for changes | 1 |
+| 2 | First fix, then a review that still asks for changes | 2 |
+| 3 | Second fix, then a review that still asks for changes | 3 |
+| 4 | A fresh Expert analyses why the fixes fail | 3 |
+| 5 | The last fix with that analysis, then the last review | 4 |
+| 6 | It passes: the merge gate decides. It does not: the run stops for you | |
+
+At the ceiling the run stops with `NEEDS_OWNER`. The pull request stays open,
+nothing is approved and nothing is merged. You answer `fix` for exactly one
+more fix and one more review, or `stop-phase` (the section "Loop
+protection"). A pause, `/gvidanto:resume`, a usage limit or a new session
+does not start the count again.
+
+The steps differ where a check fails: a fix whose checks fail is an
+unsuccessful fix without a review, so the Expert can come after fewer
+reviews. A finding the Implementer disputes goes to an Expert at once,
+whatever the round. A finding the Expert upholds is then fixed, and that
+alone is no unsuccessful fix. When the Expert rejects it and another finding
+still has to be fixed, that one is fixed first and the next review gets the
+Expert's evidence. When nothing else is open, the same commit is reviewed
+again, which is a round, and an unsuccessful one when the review still asks
+for changes.
+
+Three settings make up the sequence: `limits.fix_rounds` (2: the unsuccessful
+fixes before the Expert), `limits.after_analysis` (1: the fixes after it) and
+`review.max_rounds` (4: the ceiling). When you set one of the first two and
+not the ceiling, the ceiling follows them (the first review plus both
+numbers, shown as `[derived]`). When you set the ceiling lower, it ends the
+phase first; `/gvidanto:config` says so in a note.
+
+**What blocks.** In a new run a finding has a severity (`critical`, `major`,
+`minor`, `suggestion`) and a category, and the module refuses a report in
+which they do not fit together:
+
+| Finding | Blocks |
+| --- | --- |
+| `critical` or `major`, of any category | Always |
+| Category `criterion` (a required criterion or a written requirement of the project is not met), `security`, `rights` or `data_loss`, of any severity | Always |
+| `minor`, category `defect` | Never |
+| `suggestion` (an idea) | Never |
+| Category `style` | Never; it can only be a suggestion. Style that breaks a written requirement is a `criterion` |
+
+A report that asks for changes must hold a blocking finding, and a report
+that passes must hold none and no required criterion that failed or was not
+checked. No setting changes this table.
+
+**Minor findings.** In rounds 1 and 2 a minor finding goes to the
+Implementer beside the blocking ones, who may fix it where that is small and
+safe. It starts no round by itself: when nothing blocks, the round passes.
+From round 3 on, and in a round that passes, minor findings are only reported
+("Left open" in `STATUS.md` and in the run report). One of an earlier round
+that the Implementer did not answer as fixed and that no later review named
+(a suggestion as well) stays in that list as "not confirmed as fixed". `review.minor_rounds`
+sets the last such round, and 0 only reports them. A minor finding cannot be
+disputed, because nobody has to fix it. Suggestions are reported
+(`review.suggestions ignore` leaves them out), style is left out
+(`review.style report` shows it as suggestions).
 
 ## Settings: `/gvidanto:config`
 
@@ -1225,23 +1433,60 @@ followed.
 | Key | Values | Default |
 | --- | --- | --- |
 | `models.mode` | `auto`, `strict`, `custom` | `auto` |
-| `models.priority` | A list of `fable`, `opus`, `sonnet`, `haiku`, written `opus,sonnet`; setting it selects the mode `custom` | `fable,opus,sonnet` |
+| `models.priority` | A list of `fable`, `opus`, `sonnet`, `haiku`, written `opus,sonnet`; setting it selects the mode `custom`, and every role without a list of its own then uses it | not set by you: every role has its built-in order |
 | `models.strict` | One alias; setting it selects the mode `strict` | not set |
 | `models.return_preferred` | `on`, `off` | `on` |
-| `roles.manager`, `roles.planner`, `roles.implementer`, `roles.reviewer`, `roles.expert` | A list of aliases; not set means the order of the run | not set |
+| `roles.manager` | A list of aliases. A preference only: nothing switches the model of your session | `opus,sonnet,fable` |
+| `roles.planner`, `roles.expert` | A list of aliases | `fable,opus,sonnet` |
+| `roles.implementer` | A list of aliases | `opus,fable,sonnet` |
+| `roles.reviewer` | A list of aliases; once you set it, it is used as it is for every risk | `fable,opus,sonnet` |
 | `recovery.auto` | `on`, `off` | `on` |
 | `recovery.max_attempts` | 1 to 10 | 3 |
 | `recovery.cooldown_minutes` | 15 to 1440 | 60 |
 | `workflow.merge_method` | `auto`, `merge`, `squash`, `rebase` | `auto`: the first of squash, merge, rebase the repository allows |
 | `workflow.target_checks` | `auto`, `required` | `auto` |
 | `limits.same_error` | 2 to 10 | 2 |
-| `limits.fix_rounds` | 1 to 20 | 3 |
-| `limits.after_analysis` | 0 to 10 | 1 |
+| `limits.fix_rounds` | 1 to 20: unsuccessful fixes before the Expert analyses | 2 |
+| `limits.after_analysis` | 0 to 10: fixes after that analysis | 1 |
+| `review.routing` | `adaptive` (the order follows the risk of the change), `fixed` (the Reviewer's order for every risk) | `adaptive` |
+| `review.prefer_different` | `on`, `off`: prefer another model than the author's, and than the first of two reviews | `on` |
+| `review.second_pass` | `on`, `off`: a second independent review of a sensitive change | `on` |
+| `review.simple` | A list of aliases | `sonnet,opus,fable` |
+| `review.normal` | A list of aliases | `opus,fable,sonnet` |
+| `review.complex` | A list of aliases | `fable,opus,sonnet` |
+| `review.sensitive` | A list of aliases | `fable,opus,sonnet` |
+| `review.max_rounds` | 1 to 31: completed review rounds of a phase | 4; follows the two limits above when you set one of them and not this one |
+| `review.minor_rounds` | 0 to 31: the last round whose minor findings go along with a fix | 2 |
+| `review.suggestions` | `report`, `ignore` | `report` |
+| `review.style` | `ignore`, `report` | `ignore` |
 | `reports.detail` | `brief`, `standard`, `detailed` | `standard` |
 | `reports.model_switches` | `on`, `off` | `on` |
 | `reports.recovery_time` | `on`, `off` | `on` |
 
-`models.mode auto` restores the built-in order. `models.mode strict` or
+The keys for reviews are explained in the section before. They are reached
+like every other one, or through entry 7 of the menu:
+
+```
+/gvidanto:config set review.normal fable,opus
+/gvidanto:config set review.second_pass off --project
+/gvidanto:config set review.max_rounds 3
+/gvidanto:config set review.minor_rounds 0
+/gvidanto:config 7 review.style report
+/gvidanto:config reset review.max_rounds
+```
+
+A combination in which one setting leaves another without effect is valid and
+is named: by `set` when you make it, and by `validate` at any time. With the
+limits at their defaults, for example:
+
+```text
+review.max_rounds: not set -> 3
+Scope: user layer (your preference for every project)
+Takes effect: next run. An active run keeps what it started with.
+Note: review.max_rounds 3 ends a phase before the expert's analysis, which comes after 2 unsuccessful fixes that were reviewed: raise it to 4 or more, or lower limits.fix_rounds
+```
+
+`models.mode auto` restores the built-in order of every role. `models.mode strict` or
 `custom` alone is refused with the command to use instead, because the mode
 needs its models. A value is one word of letters, digits, `_` and commas; a
 list has no spaces. There is no setting for a schedule: Gvidanto creates and
@@ -1255,22 +1500,24 @@ controls none.
 3. your override for one project (`--project`);
 4. the options of one run, given to `/gvidanto:start`: `--models`,
    `--strict-model`, `--recovery`, `--merge-method`, `--target-checks`,
-   `--same-error`, `--fix-rounds`, `--after-analysis`.
+   `--same-error`, `--fix-rounds`, `--after-analysis`. The `review.*` keys
+   have no option of a run: save them for the project.
 
 The policies of the host, of your account and of your organisation apply on
 top of all of them. The model choice (`models.mode` with `models.priority`
 or `models.strict`) is one unit: the highest layer that makes a choice
 decides all three keys, and they are never mixed across layers.
 A list saved for a role is a setting of its own: `--models` of a run replaces
-the order and not that list (a strict model overrides every list).
+the order and not that list (a strict model overrides every list). The same
+holds for an order you saved for a risk (`review.normal` and the others).
 
 **Next run only.** A run takes a snapshot of the resolved settings when it
 starts. Changing a setting never changes a run under way;
 `/gvidanto:pause` is what stops a run at once. While the checkout holds an
 active run, the display compares it with what a new run would get: every
 setting of the snapshot that differs is listed as "this run" and "next
-run" (the models, the role lists, the recovery, the merge method, the
-target checks, the loop limits and the report settings), or one line says
+run" (the models, the role lists, the reviews, the recovery, the merge
+method, the target checks, the loop limits and the report settings), or one line says
 that the run uses what a new run would get. A setting never grants a
 right (push, pull request, merge, deployment, spending, unattended
 execution) and never weakens a rule of the repository or of the host.
@@ -1298,7 +1545,8 @@ paths were exercised; the Windows and macOS branches were not run.
 **Not in a cloud session.** A cloud session runs on another machine and
 finds no settings of yours, so it starts from the defaults. Give the choice
 with the run there: `--models`, `--strict-model` and `--recovery` of
-`/gvidanto:start`.
+`/gvidanto:start`. The `review.*` settings cannot be given there: the run
+takes their defaults.
 
 **The identity of a project.** A repository whose `origin` is on GitHub is
 recognised by host, owner and name, so every clone of it on your machine
@@ -1359,18 +1607,30 @@ with no settings and no run (the paths are shortened here):
 Gvidanto settings - what the next run of this project would use
 (in brackets where a value comes from: default, user = your preference, project = your override here)
 
-Models           automatic order fable > opus > sonnet [default]; return to the preferred model: on [default]
+Models           automatic: every role has an order of its own [default]; return to the preferred model: on [default]
+                 roles.manager: opus > sonnet > fable [default]
+                 roles.planner: fable > opus > sonnet [default]
+                 roles.implementer: opus > fable > sonnet [default]
+                 roles.reviewer: fable > opus > sonnet [default]
+                 roles.expert: fable > opus > sonnet [default]
 Recovery         automatic after a usage limit: on [default]
 Workflow         merge method: auto [default]; target checks: auto [default]
-Loop protection  same error 2, fix rounds 3, after analysis 1 [default]
+Loop protection  same error 2, fix rounds 2, after analysis 1 [default]
+Reviews          adaptive: the order follows the risk of the change [default]; another model than the author's: on [default]; second review of a sensitive change: on [default]
+                 simple: sonnet > opus > fable [default]
+                 normal: opus > fable > sonnet [default]
+                 complex: fable > opus > sonnet [default]
+                 sensitive: fable > opus > sonnet [default]
+                 at most 4 completed review rounds a phase [default]; minor findings go along with a fix up to round 2 [default]; suggestions: report [default]; style: ignore [default]
 Reports          detail: standard [default]
 
-Built-in automatic order: fable, then opus, then sonnet. haiku is used only when you name it.
+Built-in orders: manager opus > sonnet > fable; planner fable > opus > sonnet; implementer opus > fable > sonnet; reviewer fable > opus > sonnet; expert fable > opus > sonnet. haiku is used only when you name it.
+The risk of a change is read from the changed files and lines, never from what an agent says. It chooses who reviews; every review reads the whole change. No setting lets a critical, major, security, rights, data-loss or required-criterion finding pass, and reaching a limit never approves anything.
 
 Active run: no run visible in this checkout
 
 Menu - /gvidanto:config N [VALUE]; add --project to keep the choice for this project only
-  1  Automatic model order                   no value: fable > opus > sonnet
+  1  Automatic model order                   no value: every role has its built-in order
   2  Your own model order                    VALUE: aliases in order, such as opus,sonnet
   3  One model only (strict)                 VALUE: fable | opus | sonnet | haiku
   4  Automatic recovery after a usage limit  VALUE: on | off
@@ -1378,7 +1638,7 @@ Menu - /gvidanto:config N [VALUE]; add --project to keep the choice for this pro
   6  Report detail                           VALUE: brief | standard | detailed
   7  Advanced                                KEY VALUE; without them the list of the other settings
   8  Reset                                   KEY; without it what can be reset
-  Advanced holds: roles.<role> (manager, planner, implementer, reviewer, expert), models.return_preferred, recovery.max_attempts, recovery.cooldown_minutes, workflow.target_checks, limits.same_error, limits.fix_rounds, limits.after_analysis, reports.model_switches, reports.recovery_time
+  Advanced holds: roles.<role> (manager, planner, implementer, reviewer, expert), models.return_preferred, recovery.max_attempts, recovery.cooldown_minutes, workflow.target_checks, limits.same_error, limits.fix_rounds, limits.after_analysis, review.routing, review.prefer_different, review.second_pass, review.simple, review.normal, review.complex, review.sensitive, review.max_rounds, review.minor_rounds, review.suggestions, review.style, reports.model_switches, reports.recovery_time
 
 Files (private to you, outside the project):
   user: <settings directory>/config.json (not created yet)
@@ -1390,7 +1650,7 @@ Diagnostics (read-only): /gvidanto:doctor
 ```
 
 **The menu.** A number is a shortcut and ends in the same checked functions
-as `set` and `reset`: `/gvidanto:config 1` restores the automatic order,
+as `set` and `reset`: `/gvidanto:config 1` restores the automatic orders,
 `/gvidanto:config 2 opus,sonnet` sets your own, `/gvidanto:config 7` lists
 the other settings and `/gvidanto:config 8` what can be reset. A number
 that needs a value and gets none changes nothing and says what the entry
@@ -1423,15 +1683,19 @@ four aliases.
 ## Loop protection, disputes and the owner's answer
 
 - When the same error comes back twice, the next fix gets another diagnostic
-  method. After three unsuccessful fix rounds a fresh Expert analyses the
-  failures; after one more round the phase stops for you with the evidence,
-  a recommendation and one question (R-WAIT-9). The counters can be set per
+  method. After two unsuccessful fixes a fresh Expert analyses the
+  failures; after one more fix the phase stops for you with the evidence,
+  a recommendation and one question (R-WAIT-9). It also stops when its
+  review rounds are used up, four by default, whatever failed in them
+  ("Reviews" above has the whole sequence). The counters can be set per
   run: `/gvidanto:start --same-error 3 --fix-rounds 5 --after-analysis 2 …`,
   or as settings for the next runs (`limits.same_error`, `limits.fix_rounds`,
-  `limits.after_analysis`); they stay inside fixed bounds.
+  `limits.after_analysis`); they stay inside fixed bounds, and the ceiling
+  of review rounds follows them unless you set `review.max_rounds`.
 - A finding the Implementer disputes is settled by a fresh Expert from
   evidence; only an updated review can drop it (R-REVIEW-3). A dispute the
-  Expert cannot settle goes to you.
+  Expert cannot settle goes to you. In a run started with 0.4.0 or later
+  only a finding that blocks can be disputed.
 - No limit ever approves a change.
 - A result of an agent that the module refuses (not the JSON object the
   brief asks for, an unknown field, an Implementer that changed nothing) is
@@ -1458,7 +1722,7 @@ records your words and runs `answer`:
 
 | Choice | What happens |
 | --- | --- |
-| `fix` | Exactly one more fix round for the open findings or the failed checks, as the Reviewer described them; the Implementer may not dispute in it. The findings stay open until a review passes. If that round fails as well (a check fails, the review still requests changes, or the Implementer disputes), the run stops for you again, whatever the limits say, and you answer again. |
+| `fix` | Exactly one more fix round for the open findings or the failed checks, as the Reviewer described them; the Implementer may not dispute in it. The findings stay open until a review passes. If that round fails as well (a check fails, the review still requests changes, or the Implementer disputes), the run stops for you again, whatever the limits say, and you answer again. When the review rounds are used up, the answer adds exactly one. |
 | `stop-phase` | The phase stops; nothing of it is merged, and its pull request stays open. Archive the run and start a new one when you want to go on. |
 
 By hand: `python "<plugin>/scripts/gvidanto.py" answer fix --repo "<project>"
@@ -1493,6 +1757,14 @@ What it counts:
   the run is counted apart; a result that is not recorded stays unknown.
 - A review that requested changes on a commit whose checks had passed is
   counted: that is the review doing its work.
+- Review rounds, the reports in them and the separate reviewer runs are three
+  numbers: a sensitive round has two reports, and a run whose result was
+  refused or that was issued again cost usage as well. For every review the
+  report says why it was asked for as it was: the risk with its reasons, the
+  model the module named and the one the Manager reported.
+- What the reviews of a phase left open on purpose (minor findings,
+  suggestions) is listed with the file and the Reviewer's words. It waits for
+  nobody. The summary of `--share` holds only the number.
 - A finding the reviews raised on more than one commit is counted as a
   finding that came back after a fix.
 - Your interventions after the intake (answers to a stop, and pauses: a
@@ -1621,6 +1893,16 @@ likely to meet:
   by a wake-up, the hooks and the session that goes on by itself. The plugin
   met no real limit, no host fired a hook, and no schedule was created for
   it. The settings paths ran on Linux only.
+- Everything about reviews that is new in 0.4.0 is simulated so far: the
+  risk, the choice of the reviewer, two reviews in a round, the ceiling of
+  rounds and the weight of findings. No real agent wrote a report in the new
+  format in a run, and no cost of a second review was measured.
+- The risk of a change is read from words of paths and lines. It can miss a
+  sensitive change, which then gets one review, and it can overstate one.
+  Give a project that needs it `review.normal fable,opus`, or read what
+  `/gvidanto:status` found.
+- Whether two reviews are really two agents rests on the Manager's
+  instructions, as for every agent of a run; the module sees only results.
 - The module cannot see your usage, select a model or verify one. A limit is
   a record made by the Manager, a hook or you; the model of an agent and of
   the Manager is what was reported. Where an organisation blocks a model, the

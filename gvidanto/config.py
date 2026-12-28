@@ -31,12 +31,14 @@ from typing import Any, Iterator, Mapping
 
 from gvidanto import models, paths, proc
 from gvidanto.clock import Clock, is_time, parse_time, utc_now
+from gvidanto.risk import RISKS
 from gvidanto.errors import GvidantoError, ToolMissing, ToolTimeout, UsageError, ValidationError
 from gvidanto.state import LOOP_BOUNDS, LOOP_DEFAULTS, MERGE_METHODS, TARGET_CHECKS
 from gvidanto.textutil import dump_json, replace_file, sha256_bytes, sha256_text
 
-#: The schema of a layer file this version reads and writes.
-SCHEMA = 1
+#: The newest schema of a layer file this version reads. A file is written in the oldest schema that has all its
+#: keys, so settings an earlier version knows stay readable for it.
+SCHEMA = 2
 USER_FILE = "config.json"
 PROJECTS_DIR = "projects"
 LOCK_NAME = "config.lock"
@@ -51,7 +53,8 @@ LOCK_STALE_SECONDS = 60.0
 LOCK_WAIT_SECONDS = 15.0
 
 LAYERS = ("user", "project")
-ORIGINS = ("default", "user", "project", "run")
+#: ``derived``: the value follows from other settings, because nobody set it.
+ORIGINS = ("default", "user", "project", "run", "derived")
 AUTO = "auto"
 
 UNREADABLE = "CONFIG_UNREADABLE"
@@ -90,6 +93,9 @@ class ConfigError(GvidantoError):
 #: The three keys that together say which models a run uses. A layer sets them as one choice.
 MODEL_CHOICE = ("models.mode", "models.priority", "models.strict")
 ROLE_KEYS = tuple(f"roles.{role}" for role in models.ROLES)
+#: The order of the Reviewer's models for each risk of a change.
+TIER_KEYS = {name: f"review.{name}" for name in RISKS}
+MAX_ROUNDS = "review.max_rounds"
 
 _SWITCH = ("on", "off")
 _MERGE = (AUTO, *MERGE_METHODS)
@@ -108,25 +114,37 @@ SPEC: dict[str, tuple[str, Any]] = {
     "workflow.merge_method": ("choice", _MERGE),
     "workflow.target_checks": ("choice", TARGET_CHECKS),
     **{f"limits.{name}": ("number", bounds) for name, bounds in LOOP_BOUNDS.items()},
+    "review.routing": ("choice", models.ROUTINGS),
+    "review.prefer_different": ("switch", None),
+    "review.second_pass": ("switch", None),
+    **{key: ("models", None) for key in TIER_KEYS.values()},
+    MAX_ROUNDS: ("number", models.REVIEW_BOUNDS["max_rounds"]),
+    "review.minor_rounds": ("number", models.REVIEW_BOUNDS["minor_rounds"]),
+    "review.suggestions": ("choice", models.SUGGESTION_WORDS),
+    "review.style": ("choice", models.STYLE_WORDS),
     "reports.detail": ("choice", models.REPORT_DETAILS),
     "reports.model_switches": ("switch", None),
     "reports.recovery_time": ("switch", None),
 }
 KEYS = tuple(SPEC)
+REVIEW_KEYS = tuple(key for key in KEYS if key.startswith("review."))
 
-#: The value of every key when no layer sets it. ``None``: not set (a role inherits; no strict model).
+#: The value of every key when no layer sets it. ``None``: not set (no strict model). The role lists hold in
+#: the automatic mode only: with an order of the owner a role without a list of its own inherits that order.
 DEFAULTS: dict[str, Any] = {
     "models.mode": AUTO,
     "models.priority": list(models.BUILTIN_PRIORITY),
     "models.strict": None,
     "models.return_preferred": True,
-    **{key: None for key in ROLE_KEYS},
+    **{f"roles.{role}": list(models.ROLE_DEFAULTS[role]) for role in models.ROLES},
     "recovery.auto": models.RECOVERY_DEFAULTS["auto"],
     "recovery.max_attempts": models.RECOVERY_DEFAULTS["max_attempts"],
     "recovery.cooldown_minutes": models.RECOVERY_DEFAULTS["cooldown_minutes"],
     "workflow.merge_method": AUTO,
     "workflow.target_checks": TARGET_CHECKS[0],
     **{f"limits.{name}": value for name, value in LOOP_DEFAULTS.items()},
+    **{f"review.{name}": value for name, value in models.REVIEW_DEFAULTS.items()},
+    **{key: list(models.TIER_DEFAULTS[name]) for name, key in TIER_KEYS.items()},
     "reports.detail": models.REPORT_DEFAULTS["detail"],
     "reports.model_switches": models.REPORT_DEFAULTS["model_switches"],
     "reports.recovery_time": models.REPORT_DEFAULTS["recovery_time"],
@@ -134,7 +152,7 @@ DEFAULTS: dict[str, Any] = {
 
 #: The numbered menu of the first screen: number -> (title, key, fixed value or None, hint).
 MENU: dict[int, tuple[str, str | None, str | None, str]] = {
-    1: ("Automatic model order", "models.mode", AUTO, "no value: " + " > ".join(models.BUILTIN_PRIORITY)),
+    1: ("Automatic model order", "models.mode", AUTO, "no value: every role has its built-in order"),
     2: ("Your own model order", "models.priority", None, "VALUE: aliases in order, such as opus,sonnet"),
     3: ("One model only (strict)", "models.strict", None, "VALUE: " + " | ".join(models.ALIASES)),
     4: ("Automatic recovery after a usage limit", "recovery.auto", None, "VALUE: on | off"),
@@ -153,7 +171,7 @@ ADVANCED_KEYS = tuple(
 ADVANCED_SUMMARY = (
     "roles.<role> (" + ", ".join(models.ROLES) + "), models.return_preferred, recovery.max_attempts, "
     "recovery.cooldown_minutes, workflow.target_checks, limits.same_error, limits.fix_rounds, "
-    "limits.after_analysis, reports.model_switches, reports.recovery_time"
+    "limits.after_analysis, " + ", ".join(REVIEW_KEYS) + ", reports.model_switches, reports.recovery_time"
 )
 
 _RIGHTS_NOTE = (
@@ -169,7 +187,14 @@ _SCHEDULE_NOTE = (
     "templates/scheduled-task.md only recommends hourly checks; you create and remove the task."
 )
 _ORDER_NOTE = (
-    "Built-in automatic order: " + ", then ".join(models.BUILTIN_PRIORITY) + ". haiku is used only when you name it."
+    "Built-in orders: "
+    + "; ".join(f"{role} {' > '.join(order)}" for role, order in models.ROLE_DEFAULTS.items())
+    + ". haiku is used only when you name it."
+)
+_REVIEW_NOTE = (
+    "The risk of a change is read from the changed files and lines, never from what an agent says. It chooses who "
+    "reviews; every review reads the whole change. No setting lets a critical, major, security, rights, data-loss or "
+    "required-criterion finding pass, and reaching a limit never approves anything."
 )
 _MANAGER_NOTE = (
     "roles.manager: Gvidanto cannot switch the model of the Manager's session; the list is used to tell you when "
@@ -642,6 +667,7 @@ class Resolved:
         values = self.values
         strict = values["models.mode"] == "strict"
         return {
+            "review": self.review(),
             "models": {
                 "mode": values["models.mode"],
                 "priority": list(values["models.priority"]),
@@ -653,6 +679,42 @@ class Resolved:
             },
             "recovery": {name: values[f"recovery.{name}"] for name in models.RECOVERY_DEFAULTS},
             "reports": {name: values[f"reports.{name}"] for name in models.REPORT_DEFAULTS},
+        }
+
+    def tier_orders(self) -> dict[str, tuple[list[str], str]]:
+        """The order of the Reviewer for each risk, with where it comes from (``models.TIER_BASES``).
+
+        The owner's more specific word wins: a list for the Reviewer before
+        a list for a risk, and both before the order of the run. Strict
+        overrides everything, and fixed routing keeps one order for all.
+        """
+        values, origins = self.values, self.origins
+        run_order = list(values["models.priority"])
+        own = origins["roles.reviewer"] not in ("default", "derived")
+        reviewer = list(values["roles.reviewer"] or run_order)
+        found: dict[str, tuple[list[str], str]] = {}
+        for name, key in TIER_KEYS.items():
+            if values["models.mode"] == "strict":
+                found[name] = run_order, "strict"
+            elif own:
+                found[name] = reviewer, "reviewer_list"
+            elif values["review.routing"] == "fixed":
+                found[name] = reviewer, "fixed"
+            elif origins[key] != "default":
+                found[name] = list(values[key]), "owner"
+            elif values["models.mode"] == "custom":
+                found[name] = run_order, "run_order"
+            else:
+                found[name] = list(values[key]), "default"
+        return found
+
+    def review(self) -> dict[str, Any]:
+        """How a new run reviews (``state["policy"]["review"]``)."""
+        orders = self.tier_orders()
+        return {
+            **{name: self.values[f"review.{name}"] for name in models.REVIEW_DEFAULTS},
+            "tiers": {name: list(order) for name, (order, _) in orders.items()},
+            "basis": {name: basis for name, (_, basis) in orders.items()},
         }
 
     def merge_method(self) -> str | None:
@@ -766,7 +828,50 @@ def resolve(
         if layers[name].applied:
             _apply(values, origins, layers[name].settings, name)
     _apply(values, origins, run_options, "run")
+    _derive(values, origins)
     return Resolved(values, origins, problems, layers)
+
+
+def _derive(values: dict[str, Any], origins: dict[str, str]) -> None:
+    """The values that follow from what the owner did set, where they set nothing."""
+    if values["models.mode"] != AUTO:
+        for key in ROLE_KEYS:
+            if origins[key] == "default":
+                values[key] = None  # the owner's order of the run holds for the role
+    needed = 1 + values["limits.fix_rounds"] + values["limits.after_analysis"]
+    if origins[MAX_ROUNDS] == "default" and needed != values[MAX_ROUNDS]:
+        # The first review, the fixes before the expert and the ones after: limits the owner chose for them,
+        # also in an earlier version, stay reachable.
+        values[MAX_ROUNDS], origins[MAX_ROUNDS] = needed, "derived"
+
+
+def coherence(values: Mapping[str, Any], origins: Mapping[str, str]) -> list[str]:
+    """What the review settings mean together where one of them leaves another without effect."""
+    found: list[str] = []
+    most, fixes, after = values[MAX_ROUNDS], values["limits.fix_rounds"], values["limits.after_analysis"]
+    if most <= fixes or most == fixes + 1 and after:
+        # The review after the last fix before the analysis is the last one allowed: no fix could follow the expert.
+        found.append(
+            f"{MAX_ROUNDS} {most} ends a phase before the expert's analysis, which comes after {fixes} unsuccessful "
+            f"fixes that were reviewed: raise it to {fixes + 1 + min(after, 1)} or more, or lower limits.fix_rounds"
+        )
+    elif most < 1 + fixes + after:
+        found.append(f"{MAX_ROUNDS} {most} leaves fewer reviews after the analysis than limits.after_analysis {after}")
+    elif most > 1 + fixes + after:
+        found.append(
+            f"limits.fix_rounds {fixes} and limits.after_analysis {after} usually end a phase after "
+            f"{1 + fixes + after} review rounds, before {MAX_ROUNDS} {most}"
+        )
+    set_tiers = [key for key in TIER_KEYS.values() if origins[key] != "default"]
+    if set_tiers:
+        why = (
+            "strict uses one model" if values["models.mode"] == "strict"
+            else "roles.reviewer is set and comes first" if origins["roles.reviewer"] != "default"
+            else "review.routing is fixed" if values["review.routing"] == "fixed" else None
+        )
+        if why is not None:
+            found.append("without effect: " + ", ".join(set_tiers) + f" ({why})")
+    return found
 
 
 # -- writing ---------------------------------------------------------------------------------
@@ -952,7 +1057,7 @@ def _store(write: _Write, settings: dict[str, Any], clock: Clock) -> int:
         return 0
     revision = write.layer.revision + 1
     value: dict[str, Any] = {
-        "schema": SCHEMA, "revision": revision, "updated_at": clock(), "settings": {key: settings[key] for key in KEYS
+        "schema": SCHEMA if any(key in REVIEW_KEYS for key in settings) else 1, "revision": revision, "updated_at": clock(), "settings": {key: settings[key] for key in KEYS
                                                                                   if key in settings},
     }
     if write.name == "project":
@@ -991,7 +1096,7 @@ def _warnings(key: str, name: str, after: Resolved, changed: Mapping[str, Any]) 
     found: list[str] = []
     values = after.values
     strict = values["models.mode"] == "strict"
-    set_roles = [role for role in models.ROLES if values[f"roles.{role}"] is not None]
+    set_roles = [role for role in models.ROLES if after.origins[f"roles.{role}"] != "default"]
     if key == "roles.manager" and key in changed:
         found.append(_MANAGER_NOTE)
     if key in ROLE_KEYS and key in changed and strict:
@@ -1005,6 +1110,17 @@ def _warnings(key: str, name: str, after: Resolved, changed: Mapping[str, Any]) 
     named = changed.get(key)
     if key in changed and (named == "haiku" or isinstance(named, list) and "haiku" in named):
         found.append("haiku is used because you named it; the automatic order never selects it")
+    if key == "roles.reviewer" and key in changed and not strict and values["review.routing"] == "adaptive":
+        found.append(
+            "your list for the Reviewer is used as it is for every risk: the risk no longer reorders it (the second "
+            "review of a sensitive change still prefers another model of the list)"
+        )
+    if key == "models.priority" and key in changed:
+        found.append("roles without a list of their own use this order, the Reviewer included, whatever the risk")
+    if key == "review.second_pass" and changed.get(key) is False:
+        found.append("a sensitive change gets one review instead of two independent ones")
+    if key in changed and (key in REVIEW_KEYS or key.startswith("limits.")):
+        found += coherence(values, after.origins)
     if key == "recovery.auto" and changed.get(key) is False:
         found.append("after a usage limit the run waits for your /gvidanto:resume")
     if name == "user":
@@ -1199,6 +1315,33 @@ def reset_layer(
 # -- the run of this checkout, read for the display ---------------------------------------
 
 
+def _order_text(policy: Mapping[str, Any]) -> str:
+    """The order of the run in words. An automatic run in which every role has a list uses no order of the run."""
+    order = " > ".join(policy["models"]["priority"])
+    if policy["models"]["mode"] != AUTO:
+        return "your order " + order
+    return "automatic, by role" if all(policy["roles"].values()) else "automatic order " + order
+
+
+def review_text(review: Mapping[str, Any]) -> str:
+    """The review part of a policy snapshot in one line of the closed vocabulary."""
+    bases = set(review["basis"].values())
+    if bases <= {"default", "owner"}:
+        text = "adaptive by risk (" + "; ".join(f"{name} {' > '.join(review['tiers'][name])}" for name in RISKS) + ")"
+        text += ", another model than the author's " + format_value(review["prefer_different"])
+    else:
+        words = {"reviewer_list": "your list for the Reviewer", "run_order": "your order of the run", "strict": "strict",
+                 "fixed": "fixed order", "owner": "your order for the risk", "default": "built-in order for the risk"}
+        shown = {name: f"{' > '.join(review['tiers'][name])} ({words[review['basis'][name]]})" for name in RISKS}
+        same = len(set(shown.values())) == 1
+        text = shown[RISKS[0]] if same else "; ".join(f"{name} {shown[name]}" for name in RISKS)
+    text += ", second review of a sensitive change " + format_value(review["second_pass"])
+    return text + (
+        f", at most {review['max_rounds']} review rounds, minor findings fixed along up to round "
+        f"{review['minor_rounds']}, suggestions: {review['suggestions']}, style: {review['style']}"
+    )
+
+
 def policy_line(policy: Mapping[str, Any]) -> str:
     """One line for a policy snapshot. Every part is of the closed vocabulary."""
     chosen = policy["models"]
@@ -1206,11 +1349,13 @@ def policy_line(policy: Mapping[str, Any]) -> str:
     if chosen["mode"] == "strict":
         text = f"strict: {order} only"
     else:
-        text = ("automatic order " if chosen["mode"] == AUTO else "your order ") + order
+        text = _order_text(policy)
         text += "; return to the preferred model " + format_value(chosen["return_preferred"])
     roles = [f"{role} {' > '.join(found)}" for role, found in policy["roles"].items() if found]
     if roles:
         text += "; roles: " + ", ".join(roles)
+    if policy.get("review") is not None:
+        text += "; reviews: " + review_text(policy["review"])
     recovery = policy["recovery"]
     text += "; automatic recovery " + format_value(recovery["auto"])
     if recovery["auto"]:
@@ -1224,12 +1369,11 @@ def _loop_text(limits: Mapping[str, Any]) -> str:
 
 def _policy_parts(policy: Mapping[str, Any]) -> dict[str, tuple[Any, str]]:
     """The parts of a policy snapshot, each as the value that is compared and the words that show it."""
-    chosen, recovery, reports = policy["models"], policy["recovery"], policy["reports"]
-    order = " > ".join(chosen["priority"])
+    chosen, recovery, reports, review = policy["models"], policy["recovery"], policy["reports"], policy["review"]
     if chosen["mode"] == "strict":
-        text = f"strict: {order} only"
+        text = f"strict: {' > '.join(chosen['priority'])} only"
     else:
-        text = ("automatic order " if chosen["mode"] == AUTO else "your order ") + order
+        text = _order_text(policy)
     text += "; return to the preferred model " + format_value(chosen["return_preferred"])
     roles = [f"{role} {' > '.join(found)}" for role, found in policy["roles"].items() if found]
     return {
@@ -1240,6 +1384,8 @@ def _policy_parts(policy: Mapping[str, Any]) -> dict[str, tuple[Any, str]]:
         "reports": (reports, f"detail {reports['detail']}; model switches "
                              f"{format_value(reports['model_switches'])}; recovery time "
                              f"{format_value(reports['recovery_time'])}"),
+        "reviews": (review, review_text(review) if review is not None
+                    else "as before 0.4.0: the Reviewer's order, one review a round, no limit of rounds of its own"),
     }
 
 
@@ -1359,7 +1505,8 @@ def _group_lines(resolved: Resolved) -> list[str]:
     if mode == "strict":
         head = f"strict: {order} only, never another model {_tag(resolved, 'models.mode')}"
     else:
-        head = ("automatic order " if mode == AUTO else "your order ") + order + " " + _tag(resolved, "models.mode")
+        head = ("automatic: every role has an order of its own" if mode == AUTO else "your order " + order)
+        head += " " + _tag(resolved, "models.mode")
         head += "; return to the preferred model: " + format_value(values["models.return_preferred"])
         head += " " + _tag(resolved, "models.return_preferred")
     lines = ["Models           " + head]
@@ -1383,11 +1530,42 @@ def _group_lines(resolved: Resolved) -> list[str]:
         "Loop protection  " + ", ".join(f"{key.split('.')[1].replace('_', ' ')} {values[key]}" for key in limits)
         + " " + _tag(resolved, *limits)
     )
+    lines += _review_lines(resolved)
     reports = "detail: " + values["reports.detail"] + " " + _tag(resolved, "reports.detail")
     for key, label in (("reports.model_switches", "model switches"), ("reports.recovery_time", "recovery time")):
         if resolved.origins[key] != "default":
             reports += f"; {label}: {format_value(values[key])} {_tag(resolved, key)}"
     lines.append("Reports          " + reports)
+    return lines
+
+
+def _review_lines(resolved: Resolved) -> list[str]:
+    values, orders = resolved.values, resolved.tier_orders()
+    adaptive = values["review.routing"] == "adaptive"
+    head = "adaptive: the order follows the risk of the change" if adaptive else "fixed: the Reviewer's order"
+    lines = [
+        f"Reviews          {head} {_tag(resolved, 'review.routing')}; another model than the author's: "
+        f"{format_value(values['review.prefer_different'])} {_tag(resolved, 'review.prefer_different')}; second "
+        f"review of a sensitive change: {format_value(values['review.second_pass'])} "
+        f"{_tag(resolved, 'review.second_pass')}"
+    ]
+    why = {"reviewer_list": "from roles.reviewer, which the risk does not reorder",
+           "run_order": "from models.priority, which the risk does not reorder", "strict": "strict",
+           "fixed": "fixed routing"}
+    if len({(tuple(order), basis) for order, basis in orders.values()}) == 1 and next(iter(orders.values()))[1] in why:
+        order, basis = next(iter(orders.values()))
+        lines.append(f"                 every risk: {' > '.join(order)} ({why[basis]})")
+    else:
+        for name, (order, basis) in orders.items():
+            note = f"({why[basis]})" if basis in why else _tag(resolved, TIER_KEYS[name])
+            lines.append(f"                 {name}: {' > '.join(order)} {note}")
+    lines.append(
+        f"                 at most {values[MAX_ROUNDS]} completed review rounds a phase {_tag(resolved, MAX_ROUNDS)}; "
+        f"minor findings go along with a fix up to round {values['review.minor_rounds']} "
+        f"{_tag(resolved, 'review.minor_rounds')}; suggestions: {values['review.suggestions']} "
+        f"{_tag(resolved, 'review.suggestions')}; style: {values['review.style']} {_tag(resolved, 'review.style')}"
+    )
+    lines += [f"                 note: {item}" for item in coherence(values, resolved.origins)]
     return lines
 
 
@@ -1431,6 +1609,7 @@ def render_show(found: Mapping[str, Any], *, menu: bool) -> str:
         *_group_lines(resolved),
         "",
         _ORDER_NOTE,
+        _REVIEW_NOTE,
     ]
     if resolved.problems:
         lines += ["", "PROBLEMS - a new run is refused until they are solved:"]
@@ -1497,7 +1676,9 @@ def diff(
             lines.append(f"  {key} = {format_value(value)}   (default: {format_value(DEFAULTS[key])})")
         for key in same:
             lines.append(f"  {key} = {format_value(layer.settings[key])}   (equals the default; still decides the key)")
-    effective = {key: resolved.values[key] for key in KEYS if resolved.values[key] != DEFAULTS[key]}
+    # A role without a list beside an order of the owner inherits it: that is no setting of its own.
+    effective = {key: resolved.values[key] for key in KEYS
+                 if resolved.values[key] != DEFAULTS[key] and not (key in ROLE_KEYS and resolved.values[key] is None)}
     lines.append("In effect for the next run: " + (
         ", ".join(f"{key} = {format_value(value)}" for key, value in effective.items()) or "the defaults"
     ))
@@ -1520,9 +1701,14 @@ def validate(
         lines += [f"    - {problem}" for problem in layer.problems]
         if layer.blocking:
             lines.append("    What to do: " + (layer.remedy or _reset_remedy(name)))
+    notes: list[str] = []
+    if not problems:
+        resolved = resolve(Path(project), home=home, runner=runner, plugin_root=plugin_root, tolerant=True)
+        notes = coherence(resolved.values, resolved.origins)
+        lines += [f"  note: {item}" for item in notes]
     lines.append("Result: " + ("valid" if not problems else "not valid; a new run is refused until this is solved"))
     return {"ok": not problems, "action": "validate", "layers": {name: layers[name].to_dict() for name in LAYERS},
-            "problems": problems, "text": "\n".join(lines) + "\n"}
+            "problems": problems, "notes": notes, "text": "\n".join(lines) + "\n"}
 
 
 def advanced(
@@ -1539,7 +1725,11 @@ def advanced(
         f"  {item['key']:<28}{format_value(item['value'])} [{item['origin']}]   accepts {item['expected']}"
         for item in entries
     ]
-    lines += ["A role without a list inherits the order of the run. " + _MANAGER_NOTE + ".", _NEXT_RUN_NOTE]
+    lines += [
+        "With an order of your own (models.priority) a role without a list inherits it. " + _MANAGER_NOTE + ".",
+        *(f"Note: {item}" for item in coherence(resolved.values, resolved.origins)),
+        _REVIEW_NOTE, _NEXT_RUN_NOTE,
+    ]
     return {"ok": True, "action": "advanced", "settings": entries, "text": "\n".join(lines) + "\n"}
 
 
@@ -1608,7 +1798,8 @@ def render_reset(result: Mapping[str, Any]) -> str:
 
 
 __all__ = [
-    "ADVANCED_KEYS", "ConfigError", "DEFAULTS", "KEYS", "LAYERS", "Layer", "MENU", "Resolved", "SCHEMA", "SPEC",
+    "ADVANCED_KEYS", "ConfigError", "DEFAULTS", "KEYS", "LAYERS", "Layer", "MENU", "REVIEW_KEYS", "Resolved", "SCHEMA",
+    "SPEC", "TIER_KEYS", "coherence", "review_text",
     "advanced", "diff", "expected", "format_value", "home", "parse_value", "policy_line", "project_file",
     "project_identity", "read_layers", "reset_key", "reset_layer", "resettable", "resolve", "run_view", "set_value",
     "show", "validate",

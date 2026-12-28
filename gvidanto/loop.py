@@ -26,8 +26,11 @@ review), when an expert upholds a finding the Implementer disputed, or when
 an expert rejected a finding and the updated review of the same commit
 still requests changes: the dispute settled nothing. Any other failure on a
 head that already failed (an updated review of the same commit) is not a
-new attempt and is not counted again. No limit ever approves anything:
-every outcome here is "fix", "analyse" or "stop".
+new attempt and is not counted again. In a run that limits its review rounds
+(``gvidanto.routing``, P11) an upheld dispute is not counted: nothing was
+fixed and nothing was reviewed again, a finding is disputed once and a commit
+once, and every further commit uses up a round. No limit ever approves
+anything: every outcome here is "fix", "analyse" or "stop".
 
 Every function is pure: it changes the record it is given and returns what
 happened, so that the engine can save it in the same change set.
@@ -93,11 +96,12 @@ def record_failure(
     now: str,
     round: int | None = None,
     after_rejection: bool = False,
+    dispute_counts: bool = True,
 ) -> tuple[dict[str, Any], dict[str, Any] | None]:
     """Record one failure in ``loop``; the history entry and a newly assigned method, if any.
 
     ``fix`` says whether the failing head was made by a fix round. A dispute
-    that was upheld is always an unsuccessful round and never a new head.
+    that was upheld is an unsuccessful round when ``dispute_counts`` and never a new head.
     ``after_rejection`` says that an expert rejected a finding on this head
     and the updated review still requests changes: that round is counted
     too, although the head is not new.
@@ -106,7 +110,7 @@ def record_failure(
         raise ValueError(f"unknown source of a failure: {source!r}")
     previous = _previous(loop)
     new_head = previous is None or previous["sha"] != sha
-    counted = True if source == "dispute" or after_rejection else (fix and new_head)
+    counted = dispute_counts if source == "dispute" else after_rejection or (fix and new_head)
     entry = {
         "n": len(loop["failures"]) + 1,
         "source": source,

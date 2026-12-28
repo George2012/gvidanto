@@ -277,7 +277,7 @@ module keeps out of Git through a line in `.git/info/exclude`:
 
 | Place | Content |
 | --- | --- |
-| `.gvidanto/gvidanto.json` and `.gvidanto/projects/<run>/` | The state of the run: your request, your answers in your own words, the rights you gave, the plan, the journal of what was done, the review reports, and the results of checks with parts of their output |
+| `.gvidanto/gvidanto.json` and `.gvidanto/projects/<run>/` | The state of the run: your request, your answers in your own words, the rights you gave, the plan, the journal of what was done, the review reports, why each review was asked for as it was (below), and the results of checks with parts of their output |
 | `.gvidanto/run/<run>/` | Working files: the briefs for the agents and their answers, a copy of the source of the target branch for the Planner, and for each review a copy of the source, the diff and the check results |
 | `.gvidanto/work/<run>/<phase>` | The Git work tree in which the Implementer changes files |
 | `.gvidanto/sim/` | Simulated pull requests of a run started with `--simulate` |
@@ -287,6 +287,16 @@ module keeps out of Git through a line in `.git/info/exclude`:
 Your own checkout, its index and the branch you are on are never changed.
 The fallback installation, when you use it, writes the plugin's files into
 `.claude/` of the project and records what it wrote.
+
+Since version 0.4.0 the module reads the whole change of a phase with `git
+diff` on your machine before each review round, to tell how risky it is. Of
+that it stores: the risk as one word, the reasons as fixed codes with up to
+three file names each and a count, how many files and lines changed, and for
+every commit and review of the phase the model alias that was named for the
+agent and the one the Manager reported. No changed line is stored for this.
+Nothing about it is sent anywhere by itself: it is part of the state of the
+run and goes where that goes, so with `--store-branch` to the service branch
+of your repository.
 
 **The settings** are the one thing stored outside the project, and only
 when you save one with `/gvidanto:config` (or the launcher's `config`):
@@ -318,7 +328,7 @@ still contain some, because they describe your work:
   usage limit or a model family that a hook recorded for that session;
 - what the run recorded about models, as fixed words: the model policy it
   took at its start (the mode, the order of aliases, a list per role, the
-  recovery and report settings), the aliases named for agents and reported
+  recovery, review and report settings), the aliases named for agents and reported
   back by the Manager, the family of the Manager's model as reported or as
   seen by a hook, the models passed over with the reason, recorded limits
   with their reach and reset time, and the kind of an error that ended a
@@ -340,8 +350,9 @@ a run and never pushed.
 `/gvidanto:report --share` prints a summary built only from counts, codes,
 the version, the kind of system (the operating system family and the
 version of Python) and rounded durations; about models and recovery it
-holds counts and fixed words only. It sends nothing, and sharing it is up to
-you.
+holds counts and fixed words only. The report without that option shows more:
+the Reviewer's words and the file names of findings that were left open. It
+sends nothing, and sharing it is up to you.
 
 ## How long it is kept, and how to remove it
 

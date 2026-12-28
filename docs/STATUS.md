@@ -26,6 +26,7 @@ listed separately in the [verification report](VERIFICATION.md).
 | P8 Hardening | Implemented, with regressions; the live re-check of the affected P6 and P7 scenarios made with version 0.1.3 (section 9, with what it did not show); the Linux run made on the commit of version 0.1.4 (section 10) | Waits for checks and for a review with deadlines, the owner's decision about wake-ups at the start, the checks of the merge commit, the Planner on the target as fetched, refused results and a blocked Implementer recorded, a usage limit that ends the lease, two stops that name the ways on, state schema 6; version 0.1.3. Version 0.1.4 adds the skill `version` and three corrections of the waits (D-104) |
 | P9 Release and directory submission | Release part implemented (version 0.2.0, on top of the fixes of version 0.1.5). The submission to the directory has not been made: it needs the owner's fresh, explicit approval (D-112) | The source passes the local checks of the plugin directory in the strict profile; the listing data, the privacy and the security page; the README as the listing with three examples run live, and version 0.2.0 with the upgrade and the roll-back checked, both on commits of the phase made before its rebase onto version 0.1.5; the texts and the one stop that said something untrue corrected (D-109); the acceptance and the verdicts, on the tree before the rebase (`docs/VERIFICATION.md`, section 11) |
 | P10 Model recovery and configuration (version 0.3.0) | Implemented, simulated; live checks not run (`docs/VERIFICATION.md`, section 12) | A model policy per run with the default order `fable`, `opus`, `sonnet`, a model named for every agent action, limits recorded by their reach, a wait only when no permitted model is left, automatic recovery by a wake-up inside the owner's agreement and bounded, hooks that record a rate limit and the session's model, optional settings with `/gvidanto:config`, state schema 7 |
+| P11 Adaptive reviews and bounded rounds (version 0.4.0) | Implemented, simulated; live checks not run (`docs/VERIFICATION.md`, section 13) | A default model order per role, the risk of a change read from Git, a reviewer chosen by that risk and by who wrote the change, two independent reviews of a sensitive change, at most four completed review rounds with an expert after two unsuccessful fixes, findings weighed by the module, eleven `review.*` settings, state schema 8 |
 
 ## P0 criteria
 
@@ -239,6 +240,27 @@ steps for each live check).
 | P10-AC5 | Done (Linux; the Windows and macOS locations were not run; the skill was not invoked in a session) | D-121. `gvidanto/config.py`, `gvidanto/configcli.py`, `skills/config/SKILL.md`; `tests/test_config.py`, `tests/test_configcli.py`, `tests/test_engine_recovery.py` (`StartSettingsTest`), `tests/test_definitions.py`; `tests/_support.py` sets `GVIDANTO_CONFIG_HOME`, so no test reads the developer's own settings. Only the skill `config` approves the command `config`: the skills `start` and `resume` approve `start`, `step`, `submit`, `resume`, `answer`, `order`, `archive`, `model-report` and `status`, the skill `continue` approves `continue`, `submit`, `step` and `model-report`. Not prevented, and said so in the guide: a session the owner allowed to run arbitrary shell commands, or any process under the owner's account, can edit the settings files |
 | P10-AC6 | Done (simulated; the documents) | D-122, D-123. `gvidanto/report.py`, `gvidanto/doctor.py`, `gvidanto/render.py` (`model_lines`); `tests/test_report.py`, `tests/test_doctor.py`, `tests/test_render.py`, `tests/test_engine_recovery.py` (`NoPaidContinuationTest`); `README.md`, `docs/GUIDE.md` ("Models, usage limits and recovery", "Settings"), `templates/scheduled-task.md`, `docs/VERIFICATION.md` (section 12), checked by `tests/test_docs.py` |
 
+## P11 criteria
+
+**Every row is simulated**: scripted roles, a fake clock, the simulator of
+GitHub and local origins. No run of this version was driven by a real
+Manager, no real agent wrote a report in the new format in a run, and no
+host was given two models for one round (`docs/VERIFICATION.md`, section 13,
+with the steps for each live check). The number of tests and the result on
+the final commit: 2358 tests, OK, 3 skipped (section 13).
+
+| ID | State | Evidence |
+| --- | --- | --- |
+| P11-AC1 | Done (simulated) | D-124. `gvidanto/models.py` (`ROLE_DEFAULTS`), `gvidanto/config.py` (`_derive`, `policy`); `tests/test_models.py`, `tests/test_config.py`, `tests/test_engine_recovery.py`. Not shown: which model a host really ran |
+| P11-AC2 | Done (simulated) | D-124. `gvidanto/risk.py`, `gvidanto/rounds.py` (`_begin_round`); `tests/test_risk.py`. The rule is a heuristic over words: it can miss and overstate |
+| P11-AC3 | Done (simulated) | D-124. `gvidanto/routing.py` (`reviewer_order`, `explain`), `gvidanto/config.py` (`tier_orders`), `gvidanto/render.py`, `gvidanto/report.py`; `tests/test_routing.py`, `tests/test_config.py`, `tests/test_engine_review.py` |
+| P11-AC4 | Done (simulated) | D-125. `gvidanto/rounds.py` (`_on_review`), `gvidanto/review.py` (`combine`), `gvidanto/routing.py` (`passing_review`); `tests/test_routing.py`, `tests/test_engine_review.py`. That the Manager launches two agents rests on the skills' instruction |
+| P11-AC5 | Done (simulated) | D-126. `gvidanto/routing.py` (`completed_rounds`, `round_limit`), `gvidanto/rounds.py` (`_failed`, `_loop_stop`), `gvidanto/engine.py` (`answer`), `gvidanto/loop.py`; `tests/test_engine_review.py`, `tests/test_engine_loop.py`, `tests/test_loop.py` |
+| P11-AC6 | Done (simulated) | D-126. `gvidanto/review.py` (`validate_report`, `to_fix`, `left_open`), `gvidanto/briefs.py`, `gvidanto/submissions.py`; `tests/test_review.py`, `tests/test_engine_review.py`, `tests/test_briefs.py` |
+| P11-AC7 | Done (Linux; the skill was not invoked in a session) | D-127. `gvidanto/config.py` (`REVIEW_KEYS`, `coherence`), `gvidanto/configcli.py`, `skills/config/SKILL.md`; `tests/test_config.py`, `tests/test_configcli.py`, `tests/test_definitions.py`; the examples of the guide were run by hand with the launcher (section 13) |
+| P11-AC8 | Done (simulated) | D-127. `gvidanto/state.py` (schema 8, `upgrade`); `tests/test_state.py`, `tests/test_engine_review.py`, `tests/test_engine_store.py` |
+| P11-AC9 | Done (the documents) | `README.md`, `docs/GUIDE.md` ("Reviews: who reviews, how often, and what blocks", "Settings", "Rolling back"), `docs/SPEC.md` (section 7.3), `docs/PRIVACY.md`, `docs/VERIFICATION.md` (section 13); `tests/test_docs.py` |
+
 ## Known gaps
 
 - macOS was not available. Linux and Python 3.11 ran in one cloud session
@@ -312,6 +334,20 @@ steps for each live check).
   as reported or as seen by a hook. Where an organisation blocks a model the
   host may use another one without the module knowing. The Manager's own
   model is switched only by the owner.
+- The risk of a change (0.4.0) is read from words of paths and lines. A
+  sensitive change that uses none of them gets one review; a harmless one
+  that uses one gets two. The rule was not measured against real projects.
+- Reviews (0.4.0): that a comparable model reviews better than the author's
+  is an assumption of the default order, not a measurement. Who wrote a
+  change is the model the Manager reported or, without a report, the one the
+  module named; both are shown as what they are. Two reviews are independent
+  as far as their contexts and briefs go: the records of the run lie in the
+  project folder, where an agent with reading tools could open them against
+  its instructions, and the module cannot see whether two agents ran.
+- The ceiling of review rounds (0.4.0) counts completed rounds. An agent
+  whose result is refused, or that is issued again, costs usage without
+  completing one; refusals are bounded by the stop after the third in a
+  row. Runs started before 0.4.0 have no ceiling beyond their loop limits.
 - Automatic recovery (0.3.0) depends on a scheduled task the owner creates
   and the module cannot see; a task has one pinned model. Recovery from a
   usage limit by a real schedule, the hooks fired by a host, and a session
@@ -573,6 +609,11 @@ steps for each live check).
   loading the rest. Not checked in a cloud session.
 
 ## Next step
+
+Version 0.4.0 (P11) adds adaptive reviews and the ceiling of review rounds;
+its evidence is simulated, and its live checks are listed in
+`docs/VERIFICATION.md`, section 13, for the owner to run or to leave. The
+first worth running is one supervised run whose change is sensitive.
 
 Version 0.3.0 (P10) adds the model policy, recovery after a usage limit and
 the optional settings; its evidence is simulated, and its live checks are

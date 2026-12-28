@@ -9,7 +9,7 @@ from typing import Any
 
 import _support  # noqa: F401
 
-from gvidanto import ciwait, errors, gate, grants
+from gvidanto import ciwait, errors, gate, grants, routing
 from gvidanto.github import (
     Automation,
     BranchRules,
@@ -151,6 +151,25 @@ class DecideTest(unittest.TestCase):
         self.assertEqual(self.codes(expected(review=review(head=NEWER))), [gate.HEAD_MOVED])
         self.assertEqual(self.codes(expected(review=review(base=NEWER))), [gate.BASE_MOVED])
         self.assertEqual(self.codes(expected(review=review(blocking=1))), [gate.BLOCKING_FINDING])
+
+    def test_a_round_of_two_reviews_reaches_the_gate_only_as_a_whole(self) -> None:
+        """P11: what the gate is offered is the round (``routing.passing_review``), and one report is not one."""
+        def offered(*verdicts: str, head: str = HEAD) -> gate.ReviewFact | None:
+            plan = {"round": 2, "base_sha": BASE, "head_sha": HEAD, "risk": "sensitive", "passes": 2}
+            reviews = [{"pr": 7, "head_sha": head, "base_sha": BASE, "round": 2, "verdict": verdict, "pass": number,
+                        "review_run": f"run-{number}", "findings": []} for number, verdict in enumerate(verdicts, 1)]
+            found = routing.passing_review({"round": 2, "routing": plan, "reviews": reviews})
+            if found is None:
+                return None
+            return gate.ReviewFact(verdict=found["verdict"], pr=found["pr"], head=found["head_sha"],
+                                   base=found["base_sha"], round=found["round"], blocking=found["blocking"])
+
+        self.assertEqual(self.codes(expected(review=offered("PASS", "PASS"))), [])
+        for verdicts in ((), ("PASS",), ("PASS", "CHANGES_REQUESTED"), ("CHANGES_REQUESTED", "PASS"),
+                         ("PASS", "BLOCKED")):
+            with self.subTest(verdicts=verdicts):
+                self.assertEqual(self.codes(expected(review=offered(*verdicts))), [gate.NO_PASS])
+        self.assertEqual(self.codes(expected(review=offered("PASS", "PASS", head=NEWER))), [gate.NO_PASS])
 
     def test_the_pull_request_must_be_the_open_one_of_this_phase(self) -> None:
         cases: dict[str, tuple[PullRequest | None, list[str]]] = {

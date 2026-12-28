@@ -34,7 +34,7 @@ PROJECT = "reports-export"
 def new_state(project_id: str = PROJECT, target: str = "main") -> dict:
     """A valid state written out by hand; the request is not ASCII on purpose."""
     return {
-        "schema": 7,
+        "schema": 8,
         "project_id": project_id,
         "revision": 0,
         "created_at": T0,
@@ -1081,6 +1081,26 @@ class ReviewTest(StoreCase):
         self.assertEqual(third_path, self.project / "reviews" / "M2.b" / long_sha / "1.json")
         self.assertEqual(json.loads(first_path.read_text(encoding="utf-8"))["verdict"], "CHANGES_REQUESTED")
         self.assertEqual(json.loads(second_path.read_text(encoding="utf-8"))["verdict"], "PASS")
+
+    def test_the_two_reviews_of_one_round_are_kept_beside_each_other(self):
+        """P11: a sensitive change is reviewed twice in its round; neither report takes the place of the other."""
+        self.created()
+        first, second = dict(self.REPORT, **{"pass": 1}), dict(self.REPORT, verdict="PASS", **{"pass": 2})
+        paths = [self.store.write_review(PROJECT, "P1", SHA_A, 1, first, 1),
+                 self.store.write_review(PROJECT, "P1", SHA_A, 1, second, 2)]
+        folder = self.project / "reviews" / "P1" / SHA_A
+        self.assertEqual(paths, [folder / "1-p1.json", folder / "1-p2.json"])
+        self.assertEqual([json.loads(path.read_text(encoding="utf-8")) for path in paths], [first, second])
+        before = snapshot(self.base)
+        self.assertEqual(self.store.write_review(PROJECT, "P1", SHA_A, 1, copy.deepcopy(first), 1), paths[0])
+        for report, number, error in (
+            (dict(first, verdict="PASS"), 1, StoreConflict),  # evidence is never replaced
+            (first, 2, ValidationError),  # nor filed under the other review
+            (second, 1, ValidationError),
+            (first, 0, ValidationError), (first, True, ValidationError), (first, "1", ValidationError),
+        ):
+            with self.subTest(number=number, error=error.__name__):
+                self.assert_unchanged(before, error, self.store.write_review, PROJECT, "P1", SHA_A, 1, report, number)
 
     def test_a_stored_report_is_never_replaced(self):
         self.created()

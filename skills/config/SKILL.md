@@ -1,6 +1,6 @@
 ---
 name: config
-description: Show or change the optional Gvidanto settings - the model order, recovery after a usage limit, the merge method, loop protection and report detail. Runs only when the user types /gvidanto:config; a change takes effect for the next run and never grants a right.
+description: Show or change the optional Gvidanto settings - the model order, recovery after a usage limit, the merge method, loop protection, reviews and report detail. Runs only when the user types /gvidanto:config; a change takes effect for the next run and never grants a right.
 disable-model-invocation: true
 argument-hint: "[N [VALUE] | show | diff | validate | set KEY VALUE | reset [KEY]] [--project | --user] [--confirm TOKEN]"
 allowed-tools:
@@ -62,12 +62,17 @@ reset
   `roles.implementer`, `roles.reviewer`, `roles.expert`, `recovery.auto`,
   `recovery.max_attempts`, `recovery.cooldown_minutes`,
   `workflow.merge_method`, `workflow.target_checks`, `limits.same_error`,
-  `limits.fix_rounds`, `limits.after_analysis`, `reports.detail`,
+  `limits.fix_rounds`, `limits.after_analysis`, `review.routing`,
+  `review.prefer_different`, `review.second_pass`, `review.simple`,
+  `review.normal`, `review.complex`, `review.sensitive`,
+  `review.max_rounds`, `review.minor_rounds`, `review.suggestions`,
+  `review.style`, `reports.detail`,
   `reports.model_switches`, `reports.recovery_time`.
 - `VALUE` is one word made only of small letters, digits, `_` and commas:
   model aliases (`fable`, `opus`, `sonnet`, `haiku`; a list is written
   `opus,sonnet` without spaces), `on` or `off`, `auto`, `strict`, `custom`,
-  `merge`, `squash`, `rebase`, `required`, `brief`, `standard`, `detailed`,
+  `merge`, `squash`, `rebase`, `required`, `adaptive`, `fixed`, `report`,
+  `ignore`, `brief`, `standard`, `detailed`,
   or a whole number.
 - `N` is a number of the menu, `TOKEN` sixteen characters of `0-9a-f`.
 

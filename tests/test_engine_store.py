@@ -444,7 +444,7 @@ class EarlierSchemaTest(Scenario):
         result = self.implement(again, {"app.py": APP + BYE})
         self.assertEqual(result.action["action"], "REVIEW")
         state = self.state()
-        self.assertEqual(state["schema"], 7)
+        self.assertEqual(state["schema"], 8)
         # Nothing is guessed about the time before: no wake-up counted, and the count marked as partial.
         self.assertEqual(state["wakeups"], {"observed": 0, "last_at": None, "complete": False})
         self.assertIsNone(state["execution"]["phases"]["P1"]["waiting"])
@@ -460,7 +460,7 @@ class EarlierSchemaTest(Scenario):
         resumed = self.note(self.engine().resume())
         self.assertEqual((resumed.action["action"], resumed.action["expected_revision"] > result.action["expected_revision"]),
                          ("IMPLEMENT", True))
-        self.assertEqual(self.state()["schema"], 7)
+        self.assertEqual(self.state()["schema"], 8)
 
 
 class LeaseTest(Scenario):

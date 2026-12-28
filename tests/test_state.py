@@ -19,7 +19,7 @@ SHA_B = "2" * 40
 def minimal() -> dict:
     """A valid state written out by hand, so that it does not depend on ``new_state``."""
     return {
-        "schema": 7,
+        "schema": 8,
         "project_id": "reports-export",
         "revision": 0,
         "created_at": NOW,
@@ -45,16 +45,25 @@ def minimal() -> dict:
         "pause_requested": False,
         "counters": {"survey_rounds": 0, "actions": 0},
         "views": {},
-        "loop_limits": {"same_error": 2, "fix_rounds": 3, "after_analysis": 1},
+        "loop_limits": {"same_error": 2, "fix_rounds": 2, "after_analysis": 1},
         "issued": None,
         "limit": None,
         "answers": [],
         "wakeups": {"observed": 0, "last_at": None, "complete": True},
         "policy": {
             "models": {"mode": "auto", "priority": ["fable", "opus", "sonnet"], "return_preferred": True},
-            "roles": {"manager": None, "planner": None, "implementer": None, "reviewer": None, "expert": None},
+            "roles": {"manager": ["opus", "sonnet", "fable"], "planner": ["fable", "opus", "sonnet"],
+                      "implementer": ["opus", "fable", "sonnet"], "reviewer": ["fable", "opus", "sonnet"],
+                      "expert": ["fable", "opus", "sonnet"]},
             "recovery": {"auto": True, "max_attempts": 3, "cooldown_minutes": 60},
             "reports": {"detail": "standard", "model_switches": True, "recovery_time": True},
+            "review": {
+                "routing": "adaptive", "prefer_different": True, "second_pass": True, "max_rounds": 4,
+                "minor_rounds": 2, "suggestions": "report", "style": "ignore",
+                "tiers": {"simple": ["sonnet", "opus", "fable"], "normal": ["opus", "fable", "sonnet"],
+                          "complex": ["fable", "opus", "sonnet"], "sensitive": ["fable", "opus", "sonnet"]},
+                "basis": {"simple": "default", "normal": "default", "complex": "default", "sensitive": "default"},
+            },
         },
         "recovery": {"skipped": {}, "attempts": 0, "last_attempt_at": None, "exhausted": False, "manager": None,
                      "last_models": {}},
@@ -140,6 +149,17 @@ def phase_record(stage: str = "READY") -> dict:
                  "analysis": None, "analyses": [], "owner_rounds": 0, "owner_since": None},
         "disputes": {"pending": None, "results": [], "contested": [], "count": 0},
         "waiting": None,
+        "routing": None,
+        "review_limit": None,
+    }
+
+
+def routing_record(**changes) -> dict:
+    """Why a review round is reviewed as it is, with values the validator accepts."""
+    return {
+        "round": 1, "base_sha": SHA_A, "head_sha": SHA_B, "risk": "sensitive",
+        "reasons": [{"code": "security_path", "files": ["src/auth.py"], "count": 1}], "files": 2, "lines": 14,
+        "passes": 2, "authors": [{"model": "opus", "basis": "named"}], **changes,
     }
 
 
@@ -222,7 +242,7 @@ class ValidFormsTest(Base):
             state.validate_state(value)
 
     def test_the_constants_are_the_documented_lists(self):
-        self.assertEqual(state.SCHEMA, 7)
+        self.assertEqual(state.SCHEMA, 8)
         self.assertEqual(
             state.PERMISSION_KINDS,
             ("state_write", "push", "pull_request", "merge", "comment", "deploy", "paid", "background", "run_checks"),
@@ -343,7 +363,7 @@ class TopLevelTest(Base):
         self.assertEqual(len(found), 3)
 
     def test_another_schema_is_refused(self):
-        for schema in (0, 1, 2, 3, 4, 5, 6, 8):
+        for schema in (0, 1, 2, 3, 4, 5, 6, 7, 9):
             with self.subTest(schema=schema):
                 value = minimal()
                 value["schema"] = schema
@@ -710,6 +730,8 @@ class ExecutionTest(Base):
             ("open_findings", 0, ".open_findings:"),
             ("pending_fix", "review", ".pending_fix:"),
             ("pending_fix", [], ".pending_fix:"),
+            ("routing", "simple", ".routing:"),
+            ("review_limit", 0, ".review_limit:"),
         )
         for key, bad, fragment in cases:
             with self.subTest(key=key, bad=bad):
@@ -1215,8 +1237,24 @@ class IdentifierTest(unittest.TestCase):
         self.assertNotEqual(first, second)
 
 
+#: The loop limits a run of schema 1 to 3 gets, which stored none: the defaults of that time and not today's.
+EARLIER_LIMITS = {"same_error": 2, "fix_rounds": 3, "after_analysis": 1}
+
+
+def before_schema_8(value: dict) -> dict:
+    """``value`` without the fields schema 8 added: how reviews are routed, and the rounds the owner granted."""
+    if isinstance(value.get("policy"), dict):
+        value["policy"].pop("review", None)
+    phases = value.get("execution", {}).get("phases", {}) if isinstance(value.get("execution"), dict) else {}
+    for item in phases.values():
+        item.pop("routing", None)
+        item.pop("review_limit", None)
+    return value
+
+
 def before_schema_7(value: dict) -> dict:
-    """``value`` without the fields schema 7 added: the model policy, the runtime record, what a limit covers."""
+    """``value`` without the fields schemas 7 and 8 added: the policy, the runtime record, what a limit covers."""
+    before_schema_8(value)
     value.pop("policy", None)
     value.pop("recovery", None)
     if isinstance(value.get("limit"), dict):
@@ -1375,8 +1413,8 @@ class OperationsAndLeaseTest(Base):
         before = copy.deepcopy(old)
         new = state.upgrade(old)
         self.assertEqual(old, before)  # the value that was read is left as it is
-        self.assertEqual((new["schema"], new["operations"], new["lease"]), (7, [], None))
-        self.assertEqual(state.validate_state(new), migrated(minimal()))
+        self.assertEqual((new["schema"], new["operations"], new["lease"]), (8, [], None))
+        self.assertEqual(state.validate_state(new), {**migrated(minimal()), "loop_limits": EARLIER_LIMITS})
 
     def test_a_state_of_the_second_schema_gets_an_empty_merge_record(self):
         """P3: schema 2 had no merge; every phase record gets an empty one."""
@@ -1394,7 +1432,7 @@ class OperationsAndLeaseTest(Base):
         before = copy.deepcopy(old)
         new = state.upgrade(old)
         self.assertEqual(old, before)
-        self.assertEqual(state.validate_state(new), migrated(current))
+        self.assertEqual(state.validate_state(new), {**migrated(current), "loop_limits": EARLIER_LIMITS})
         # A schema-2 state that already has a field of schema 3 is not guessed at.
         odd = copy.deepcopy(before)
         odd["execution"]["phases"]["P1"]["merge"] = None
@@ -1505,10 +1543,10 @@ class OperationsAndLeaseTest(Base):
         before = copy.deepcopy(old)
         new = state.upgrade(old)
         self.assertEqual(old, before)
-        self.assertEqual(state.validate_state(new), migrated(current))
+        self.assertEqual(state.validate_state(new), {**migrated(current), "loop_limits": EARLIER_LIMITS})
         # The counters of loop protection start from nothing: earlier fix rounds are not guessed at.
         self.assertEqual(new["execution"]["phases"]["P1"]["loop"]["unsuccessful"], 0)
-        self.assertEqual(new["loop_limits"], {"same_error": 2, "fix_rounds": 3, "after_analysis": 1})
+        self.assertEqual(new["loop_limits"], EARLIER_LIMITS)
         # A schema-3 state that already has a field of schema 4 is not guessed at.
         for key in ("loop_limits", "issued", "limit"):
             odd = copy.deepcopy(before)
@@ -1778,6 +1816,137 @@ class OperationsAndLeaseTest(Base):
             with self.assertRaises(ValidationError):
                 state.validate_state(odd)
 
+    def seventh(self, *, policy: bool = True) -> tuple[dict, dict]:
+        """A run of schema 7 under way, and what it has to become."""
+        current = minimal()
+        current["prep"] = "EXEC"
+        current["plan"] = two_phase_plan()
+        record = phase_record("FIX")
+        # Settings of 0.3.0 that differ from every default, and more reviews than the new limit would allow.
+        record.update({"round": 6, "fix_rounds": 5, "reviews": [{"round": n, "verdict": "CHANGES_REQUESTED"}
+                                                               for n in range(1, 7)]})
+        current["execution"] = {"current": "P1", "phases": {"P1": record, "P2": phase_record()}}
+        current["loop_limits"] = {"same_error": 3, "fix_rounds": 9, "after_analysis": 4}
+        current["policy"]["models"] = {"mode": "auto", "priority": ["fable", "opus", "sonnet"],
+                                       "return_preferred": False}
+        current["policy"]["roles"] = {"manager": None, "planner": None, "implementer": ["sonnet"], "reviewer": None,
+                                      "expert": None}
+        current["policy"]["review"] = None
+        if not policy:
+            current = without_policy(current)
+        old = before_schema_8(copy.deepcopy(current))
+        old["schema"] = 7
+        return old, current
+
+    def test_a_state_of_the_seventh_schema_keeps_how_it_reviews(self):
+        """P11: a run under way gets no routing, no limit of review rounds and none of the new defaults."""
+        for policy in (True, False):
+            with self.subTest(policy=policy):
+                old, expected = self.seventh(policy=policy)
+                before = copy.deepcopy(old)
+                new = state.upgrade(old)
+                self.assertEqual(old, before)  # the value that was read is left as it is
+                self.assertEqual(state.validate_state(new), expected)
+                self.assertEqual(new["loop_limits"], {"same_error": 3, "fix_rounds": 9, "after_analysis": 4})
+                for record in new["execution"]["phases"].values():
+                    self.assertEqual((record["routing"], record["review_limit"]), (None, None))
+                self.assertIs(state.upgrade(new), new)
+        old, _ = self.seventh()
+        new = state.upgrade(old)
+        self.assertIsNone(new["policy"]["review"])
+        # The roles without a list go on with the order of the run, not with the new orders of the roles.
+        self.assertEqual(models.effective_priority(new["policy"], "manager"), ["fable", "opus", "sonnet"])
+        self.assertEqual(models.effective_priority(new["policy"], "implementer"), ["sonnet"])
+
+    def test_a_damaged_state_of_the_seventh_schema_is_not_guessed_at(self):
+        plain, _ = self.seventh()
+        for name, change in (
+            ("review", lambda odd: odd["policy"].update(review=None)),
+            ("routing", lambda odd: odd["execution"]["phases"]["P2"].update(routing=None)),
+            ("review_limit", lambda odd: odd["execution"]["phases"]["P1"].update(review_limit=None)),
+            ("phase", lambda odd: odd["execution"]["phases"].update(P2="READY")),
+            ("phases", lambda odd: odd["execution"].update(phases=[])),
+            ("execution", lambda odd: odd.update(execution=None)),
+            ("policy", lambda odd: odd.update(policy="auto")),
+        ):
+            with self.subTest(damage=name):
+                odd = copy.deepcopy(plain)
+                change(odd)
+                self.assertIs(state.upgrade(odd), odd)
+                with self.assertRaises(ValidationError):
+                    state.validate_state(odd)
+        # What the upgrade does not look at is still refused by the validation behind it.
+        odd = copy.deepcopy(plain)
+        odd["policy"]["roles"]["reviewer"] = ["gpt"]
+        with self.assertRaises(ValidationError) as caught:
+            state.validate_state(state.upgrade(odd))
+        self.assertEqual(len(caught.exception.problems), 1, caught.exception.problems)
+        self.assertIn("policy.roles.reviewer:", caught.exception.problems[0])
+
+    def with_routing(self, plan, **changes) -> dict:
+        value = minimal()
+        value["prep"] = "EXEC"
+        value["plan"] = two_phase_plan()
+        record = phase_record("REVIEW")
+        record.update({"routing": plan, **changes})
+        value["execution"] = {"current": "P1", "phases": {"P1": record}}
+        return value
+
+    def test_the_record_of_a_review_round_is_checked(self):
+        for good in (
+            routing_record(),
+            routing_record(risk="simple", passes=1, authors=[], files=0, lines=0),
+            routing_record(authors=[{"model": "haiku", "basis": "reported"}, {"model": "fable", "basis": "named"}]),
+            routing_record(reasons=[{"code": "unreadable", "files": [], "count": 0}]),
+            routing_record(reasons=[{"code": "code", "files": ["a", "b", "c"], "count": 40}]),
+        ):
+            state.validate_state(self.with_routing(good))
+        reason = {"code": "code", "files": ["a"], "count": 1}
+        cases = (
+            ("text", ":"),
+            ([], ":"),
+            ({key: item for key, item in routing_record().items() if key != "authors"}, ": missing authors"),
+            (routing_record(approved=True), ": unknown approved"),
+            (routing_record(risk="harmless"), ".risk:"),
+            (routing_record(risk=None), ".risk:"),
+            (routing_record(risk=["simple"]), ".risk:"),
+            (routing_record(round=0), ".round:"),
+            (routing_record(round=True), ".round:"),
+            (routing_record(passes=0), ".passes:"),
+            (routing_record(passes=3), ".passes:"),
+            (routing_record(passes=True), ".passes:"),
+            (routing_record(files=-1), ".files:"),
+            (routing_record(lines="14"), ".lines:"),
+            (routing_record(base_sha=""), ".base_sha:"),
+            (routing_record(head_sha=None), ".head_sha:"),
+            (routing_record(reasons=[]), ".reasons:"),
+            (routing_record(reasons="code"), ".reasons:"),
+            (routing_record(reasons=["code"]), ".reasons:"),
+            (routing_record(reasons=[{**reason, "code": "the change is harmless"}]), ".reasons:"),
+            (routing_record(reasons=[{**reason, "code": ["code"]}]), ".reasons:"),
+            (routing_record(reasons=[{**reason, "files": "a"}]), ".reasons:"),
+            (routing_record(reasons=[{**reason, "files": [1]}]), ".reasons:"),
+            (routing_record(reasons=[{**reason, "files": ["a", "b"]}]), ".reasons:"),  # fewer than are named
+            (routing_record(reasons=[{**reason, "count": True}]), ".reasons:"),
+            (routing_record(reasons=[{**reason, "note": "x"}]), ".reasons:"),
+            (routing_record(authors=None), ".authors:"),
+            (routing_record(authors=["opus"]), ".authors:"),
+            (routing_record(authors=[{"model": "gpt", "basis": "named"}]), ".authors:"),
+            (routing_record(authors=[{"model": "opus", "basis": "verified"}]), ".authors:"),
+            (routing_record(authors=[{"model": "opus"}]), ".authors:"),
+        )
+        for plan, fragment in cases:
+            with self.subTest(plan=plan):
+                self.assert_one_problem(self.with_routing(plan), "execution.phases[P1].routing" + fragment)
+
+    def test_the_rounds_the_owner_granted_are_a_number_from_one(self):
+        for good in (None, 1, 5, 40):
+            state.validate_state(self.with_routing(routing_record(), review_limit=good))
+        for bad in (0, -1, True, "5", 1.5):
+            with self.subTest(bad=bad):
+                self.assert_one_problem(self.with_routing(None, review_limit=bad),
+                                        "execution.phases[P1].review_limit:")
+
     def test_every_earlier_schema_arrives_without_a_policy(self):
         old = minimal()
         old["schema"] = 1
@@ -1785,7 +1954,7 @@ class OperationsAndLeaseTest(Base):
         del old["operations"], old["lease"], old["request"]["merge_method"]
         del old["loop_limits"], old["issued"], old["limit"]
         new = state.validate_state(state.upgrade(old))
-        self.assertEqual((new["schema"], new["policy"], new["recovery"]), (7, None, models.new_recovery()))
+        self.assertEqual((new["schema"], new["policy"], new["recovery"]), (8, None, models.new_recovery()))
 
     def test_a_new_run_stores_the_policy_it_was_started_with(self):
         detection = {"mode": "GOAL", "stages": [], "evidence": [], "ambiguous_order": False}
@@ -1826,6 +1995,23 @@ class OperationsAndLeaseTest(Base):
             (lambda v: v["policy"]["recovery"].update(auto="on"), "policy.recovery.auto:"),
             (lambda v: v["policy"]["reports"].update(detail="long"), "policy.reports.detail:"),
             (lambda v: v["policy"].update(billing={}), "policy:"),
+            (lambda v: v["policy"].pop("review"), "policy:"),
+            (lambda v: v["policy"].update(review="adaptive"), "policy.review:"),
+            (lambda v: v["policy"]["review"].pop("basis"), "policy.review:"),
+            (lambda v: v["policy"]["review"].update(approve=True), "policy.review:"),
+            (lambda v: v["policy"]["review"].update(routing="random"), "policy.review.routing:"),
+            (lambda v: v["policy"]["review"].update(prefer_different="on"), "policy.review.prefer_different:"),
+            (lambda v: v["policy"]["review"].update(second_pass=1), "policy.review.second_pass:"),
+            (lambda v: v["policy"]["review"].update(max_rounds=0), "policy.review.max_rounds:"),
+            (lambda v: v["policy"]["review"].update(max_rounds=32), "policy.review.max_rounds:"),
+            (lambda v: v["policy"]["review"].update(minor_rounds=-1), "policy.review.minor_rounds:"),
+            (lambda v: v["policy"]["review"].update(suggestions="fix"), "policy.review.suggestions:"),
+            (lambda v: v["policy"]["review"].update(style="block"), "policy.review.style:"),
+            (lambda v: v["policy"]["review"]["tiers"].pop("sensitive"), "policy.review.tiers:"),
+            (lambda v: v["policy"]["review"]["tiers"].update(sensitive=[]), "policy.review.tiers:"),
+            (lambda v: v["policy"]["review"]["tiers"].update(simple=["gpt"]), "policy.review.tiers:"),
+            (lambda v: v["policy"]["review"]["basis"].update(simple="agent"), "policy.review.basis:"),
+            (lambda v: v["policy"]["review"]["basis"].update(simple=["default"]), "policy.review.basis:"),
             (lambda v: v["recovery"].update(attempts=-1), "recovery.attempts:"),
             (lambda v: v["recovery"].update(exhausted=0), "recovery.exhausted:"),
             (lambda v: v["recovery"].update(last_attempt_at="soon"), "recovery.last_attempt_at:"),
@@ -1915,7 +2101,7 @@ class OperationsAndLeaseTest(Base):
         detection = {"mode": "GOAL", "stages": [], "evidence": [], "ambiguous_order": False}
         value = state.new_state(project_id="reports-export", request_text="Add report export", mode="GOAL",
                                 detection=detection, target="main", now=NOW)
-        self.assertEqual((value["schema"], value["operations"], value["lease"]), (7, [], None))
+        self.assertEqual((value["schema"], value["operations"], value["lease"]), (8, [], None))
         self.assertEqual(value["wakeups"], {"observed": 0, "last_at": None, "complete": True})
         self.assertEqual(value["loop_limits"], state.LOOP_DEFAULTS)
         self.assertIsNone(value["issued"])

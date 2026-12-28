@@ -278,13 +278,18 @@ class SettingsTest(unittest.TestCase):
                     self.assertIn("built-in defaults", layer.detail)
                 policy = cap(report, "models.policy")
                 self.assertEqual(policy.status, doctor.PASS)
-                self.assertIn("automatic order fable > opus > sonnet", policy.detail)
+                self.assertIn("automatic, by role", policy.detail)
+                self.assertIn("manager opus > sonnet > fable, planner fable > opus > sonnet, implementer opus > fable > "
+                              "sonnet, reviewer fable > opus > sonnet, expert fable > opus > sonnet", policy.detail)
+                self.assertIn("reviews: adaptive by risk (simple sonnet > opus > fable; normal opus > fable > sonnet; "
+                              "complex fable > opus > sonnet; sensitive fable > opus > sonnet)", policy.detail)
                 self.assertIn("automatic recovery on (3 attempts, 60 min apart)", policy.detail)
                 self.assertIn("cannot select or verify the model of a session", policy.detail)
                 self.assertIn("records what the Manager or a hook reports", policy.detail)
                 self.assertEqual(policy.data, {"mode": "auto", "priority": ["fable", "opus", "sonnet"],
                                                "return_preferred": True, "recovery": "auto", "ignored_roles": [],
-                                               "unenforced_roles": [], "origins": {}})
+                                               "unenforced_roles": ["manager"], "origins": {}})
+                self.assertIn("the model list of the manager cannot be enforced", policy.detail)
                 self.assertEqual(report.blocking, [])
                 self.assertTrue(set(NEW_IDS) <= {item.id for item in report.capabilities})
 

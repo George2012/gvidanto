@@ -56,7 +56,23 @@ class VocabularyTest(unittest.TestCase):
         self.assertEqual(models.policy_problems(first), [])
         self.assertEqual(first["models"], {"mode": "auto", "priority": ["fable", "opus", "sonnet"],
                                            "return_preferred": True})
-        self.assertEqual(first["roles"], {role: None for role in models.ROLES})
+        self.assertEqual(first["roles"], {
+            "manager": ["opus", "sonnet", "fable"], "planner": ["fable", "opus", "sonnet"],
+            "implementer": ["opus", "fable", "sonnet"], "reviewer": ["fable", "opus", "sonnet"],
+            "expert": ["fable", "opus", "sonnet"],
+        })
+        self.assertEqual(first["review"], {
+            "routing": "adaptive", "prefer_different": True, "second_pass": True, "max_rounds": 4, "minor_rounds": 2,
+            "suggestions": "report", "style": "ignore",
+            "tiers": {"simple": ["sonnet", "opus", "fable"], "normal": ["opus", "fable", "sonnet"],
+                      "complex": ["fable", "opus", "sonnet"], "sensitive": ["fable", "opus", "sonnet"]},
+            "basis": {name: "default" for name in ("simple", "normal", "complex", "sensitive")},
+        })
+        for order in (*models.ROLE_DEFAULTS.values(), *models.TIER_DEFAULTS.values()):
+            self.assertEqual(sorted(order), ["fable", "opus", "sonnet"])  # haiku only when the owner names it
+        first["roles"]["reviewer"].append("haiku")
+        first["review"]["tiers"]["simple"].clear()
+        first["review"]["basis"]["simple"] = "owner"
         first["models"]["priority"].append("haiku")
         first["recovery"]["auto"] = False
         self.assertEqual(second, models.default_policy())  # no shared list or object
@@ -88,10 +104,38 @@ class VocabularyTest(unittest.TestCase):
 
 class PriorityTest(unittest.TestCase):
     def test_a_role_uses_its_own_list_else_the_order_of_the_run(self) -> None:
-        chosen = policy(mode="custom", priority=["opus", "sonnet"], reviewer=["fable", "opus"])
+        # What the settings store for an order of the owner: a role without a list of its own has none.
+        chosen = policy(mode="custom", priority=["opus", "sonnet"], reviewer=["fable", "opus"], implementer=None,
+                        manager=None)
         self.assertEqual(models.effective_priority(chosen, "reviewer"), ["fable", "opus"])
         self.assertEqual(models.effective_priority(chosen, "implementer"), ["opus", "sonnet"])
         self.assertEqual(models.effective_priority(chosen, "manager"), ["opus", "sonnet"])
+
+    def test_the_built_in_orders_of_the_roles(self) -> None:
+        for role, first in (("manager", "opus"), ("planner", "fable"), ("implementer", "opus"), ("reviewer", "fable"),
+                            ("expert", "fable")):
+            self.assertEqual(models.choose(policy(), models.new_recovery(), role, T0)["model"], first, role)
+
+    def test_an_order_for_one_action_takes_the_place_of_the_role_s(self) -> None:
+        """A review has an order by the risk of its change; what is passed over counts for it all the same."""
+        chosen, order = policy(), ["sonnet", "opus", "fable"]
+        self.assertEqual(models.choose(chosen, recovery(), "reviewer", T0, order=order),
+                         {"model": "sonnet", "fallbacks": ["opus", "fable"], "preferred": "sonnet",
+                          "reason": "preferred"})
+        record = recovery(sonnet=("limit", T0, T5H, 0), opus=("paid", T0, None, 0))
+        self.assertEqual(models.eligible(chosen, record, "reviewer", T30, order=order), ["fable"])
+        self.assertEqual(models.choose(chosen, record, "reviewer", T30, order=order),
+                         {"model": "fable", "fallbacks": [], "preferred": "sonnet", "reason": "fallback"})
+        self.assertEqual(models.eligible(chosen, record, "reviewer", T5H, order=order), ["sonnet", "fable"])
+        gone = recovery(sonnet=("limit", T0, T5H, 0))
+        self.assertEqual(models.next_eligible_at(chosen, gone, "reviewer", T30, order=["sonnet"]), T5H)
+        self.assertEqual(models.retry(chosen, gone, "reviewer", order=["sonnet"]), ("reset", T5H))
+        self.assertEqual(models.retry(chosen, recovery(opus=("paid", T0, None, 0)), "reviewer", order=["opus"]),
+                         ("paid", None))
+        stays = policy(return_preferred=False)
+        self.assertEqual(models.eligible(stays, gone, "reviewer", T6H, order=order), ["opus", "fable"])
+        self.assertEqual(models.retry(stays, gone, "reviewer", order=order), ("none", None))
+        self.assertEqual(order, ["sonnet", "opus", "fable"])
 
     def test_strict_overrides_every_role_list(self) -> None:
         chosen = policy(mode="strict", priority=["opus"], reviewer=["fable", "sonnet"], manager=["haiku"])
@@ -110,17 +154,17 @@ class PriorityTest(unittest.TestCase):
 class ChoiceTest(unittest.TestCase):
     def test_fable_then_opus_then_sonnet(self) -> None:
         chosen = policy()
-        self.assertEqual(models.choose(chosen, recovery(), "implementer", T0),
+        self.assertEqual(models.choose(chosen, recovery(), "planner", T0),
                          {"model": "fable", "fallbacks": ["opus", "sonnet"], "preferred": "fable",
                           "reason": "preferred"})
         one = recovery(fable=("limit", T0, T5H, 0))
-        self.assertEqual(models.choose(chosen, one, "implementer", T30),
+        self.assertEqual(models.choose(chosen, one, "planner", T30),
                          {"model": "opus", "fallbacks": ["sonnet"], "preferred": "fable", "reason": "fallback"})
         two = recovery(fable=("limit", T0, T5H, 0), opus=("unavailable", T0, None, 0))
-        self.assertEqual(models.choose(chosen, two, "implementer", T30),
+        self.assertEqual(models.choose(chosen, two, "planner", T30),
                          {"model": "sonnet", "fallbacks": [], "preferred": "fable", "reason": "fallback"})
         three = recovery(fable=("limit", T0, T5H, 0), opus=("unavailable", T0, None, 0), sonnet=("paid", T0, None, 0))
-        self.assertEqual(models.choose(chosen, three, "implementer", T30),
+        self.assertEqual(models.choose(chosen, three, "planner", T30),
                          {"model": None, "fallbacks": [], "preferred": "fable", "reason": "none_eligible"})
 
     def test_the_preferred_model_returns_when_its_recorded_reset_passed(self) -> None:
@@ -219,7 +263,8 @@ class ChoiceTest(unittest.TestCase):
         self.assertEqual(models.choose(chosen, record, "reviewer", T30)["model"], None)
         self.assertEqual(models.choose(chosen, record, "implementer", T30)["model"], "fable")
         self.assertEqual(models.next_eligible_at(chosen, record, "reviewer", T30), T5H)
-        self.assertEqual(models.eligible(chosen, record, "manager", T30), ["fable", "sonnet"])
+        self.assertEqual(models.eligible(chosen, record, "manager", T30), ["sonnet", "fable"])
+        self.assertEqual(models.eligible(policy(manager=None), record, "manager", T30), ["fable", "sonnet"])
 
     def test_the_earliest_known_time_of_several(self) -> None:
         chosen = policy()
@@ -261,6 +306,24 @@ class ProblemsTest(unittest.TestCase):
                 chosen = models.default_policy()
                 chosen["recovery"][key] = bad
                 self.assertEqual(len(models.policy_problems(chosen)), 1, (key, bad))
+
+    def test_the_review_part_of_a_policy(self) -> None:
+        """Every value is of a closed list; a run of an earlier version has no such part."""
+        self.assertEqual(models.policy_problems({**models.default_policy(), "review": None}), [])
+        self.assertEqual(models.review_problems(models.default_review()), [])
+        for key, (low, high) in models.REVIEW_BOUNDS.items():
+            for value, wrong in ((low, 0), (high, 0), (low - 1, 1), (high + 1, 1), (True, 1), ("3", 1), (2.0, 1)):
+                found = {**models.default_review(), key: value}
+                self.assertEqual(len(models.review_problems(found)), wrong, (key, value))
+        for key, value in (("routing", "off"), ("suggestions", "fix"), ("style", True), ("prefer_different", None),
+                           ("second_pass", "on"), ("tiers", []), ("basis", {"simple": "default"}),
+                           ("tiers", {name: ["opus", "opus"] for name in models.TIER_DEFAULTS}),
+                           ("basis", {name: "agent" for name in models.TIER_DEFAULTS})):
+            problems = models.review_problems({**models.default_review(), key: value}, "p")
+            self.assertEqual(len(problems), 1, (key, value))
+            self.assertTrue(problems[0].startswith(f"p.{key}:"), problems)
+        for bad in (None, [], {}, {**models.default_review(), "approve": True}):
+            self.assertEqual(len(models.review_problems(bad)), 1, bad)
 
     def test_a_record_names_every_part(self) -> None:
         for bad in (None, [], {}, {**models.new_recovery(), "credits": 1}):

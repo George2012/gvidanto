@@ -36,15 +36,27 @@ from typing import Any, Callable, Iterator, Mapping
 
 from gvidanto import actions, agentio, briefs, ciwait, gate, ghapi, ghrest, guide, intake, journal, models, paths, proc
 from gvidanto import render
-from gvidanto import expert
 from gvidanto import grants as rights
 from gvidanto import lease as leases
 from gvidanto import loop as loops
 from gvidanto import plan as planning
 from gvidanto import recovery as recovering
-from gvidanto import review, survey, verify, workspace
+from gvidanto import review, routing, survey, verify, workspace
+from gvidanto.blocks import (  # noqa: F401 - part of the engine's interface
+    _GENERIC_BLOCK,
+    BLOCKS,
+    DATA_LABEL,
+    REFUSED_RESULTS,
+    Block,
+    _block,
+    _data,
+    _quoted,
+    _short,
+    block_for,
+    is_stop,
+)
 from gvidanto.branchstore import MARKER_NAME, BranchStore
-from gvidanto.clock import Clock, parse_time, seconds_between, shifted, utc_now
+from gvidanto.clock import Clock, seconds_between, shifted, utc_now
 from gvidanto.errors import (
     ActionMismatch,
     Conflict,
@@ -65,6 +77,7 @@ from gvidanto.errors import (
     ValidationError,
 )
 from gvidanto.gitio import Git, is_branch_name
+from gvidanto.rounds import Rounds, _to_answer, contest
 from gvidanto.sim import SimGitHub
 from gvidanto.submissions import (  # noqa: F401 - part of the engine's interface
     _CONTROL,
@@ -72,7 +85,9 @@ from gvidanto.submissions import (  # noqa: F401 - part of the engine's interfac
     _REQUEST_KEYS,
     RECOVERY_MODES,
     STORE_KINDS,
+    _clean,
     _is_text,
+    _secret_places,
     validate_implementation,
     validate_request,
 )
@@ -106,7 +121,6 @@ from gvidanto.textutil import (
     quoted_names,
     read_json,
     redact,
-    secret_excerpt,
     squeeze,
     write_text_atomic,
 )
@@ -138,10 +152,6 @@ AGENT_FALLBACK_PREFIX = "gvidanto-"
 PAUSED_REASON = "the run is paused; nothing new is issued until it is resumed"
 LIMIT_REASON = "the Claude usage limit was reached; nothing new is issued until the run is resumed"
 
-#: How many results of one agent action may be refused in a row. The last of
-#: them stops the run for the owner: the same action is not asked for without
-#: end (P8-AC7).
-REFUSED_RESULTS = 3
 #: The longest reason of a refused result that is kept in the journal, in characters.
 REFUSAL_TEXT = 600
 ORDER_REASON = "the plan is ready; execution was not ordered"
@@ -175,27 +185,6 @@ class _NotSent(Exception):
     """An external write was not sent: the stored run changed since it was decided on."""
 
 
-@dataclass(frozen=True)
-class Block:
-    """Why a run cannot go on by itself, and what the owner can do.
-
-    ``wait_state`` is the wait state the stop is recorded as: ``BLOCKED``, or
-    ``NEEDS_OWNER`` when the module exhausted its own ways and one decision
-    of the owner is needed (R-WAIT-9, R-REVIEW-3). ``wake`` says what can
-    continue the run: ``manual`` (the owner acts) or ``none`` (an outside
-    fact, which nothing in this environment watches: only ``resume`` looks
-    again, and a wake-up the owner agreed to). ``actor`` names who acts next
-    when that is not the one the wait state implies (``state.WAIT_ACTORS``).
-    """
-
-    reason: str
-    recommendation: str
-    question: str
-    wait_state: str = "BLOCKED"
-    wake: str = "manual"
-    actor: str | None = None
-
-
 #: How long a phase waits for the checks of its pull request, and for a review
 #: on GitHub, before the wait becomes a stop for the owner (R-WAIT-2: a bounded
 #: wait has a deadline). Nothing runs in between: the facts are read again on
@@ -210,338 +199,6 @@ _WAIT_NAMES = {
     "review": "a review on GitHub",
     "target_checks": "the checks of the target branch",
 }
-
-
-#: Every way this version stops a run. The reason starts the stored
-#: observation, so that the advice can be found again from the state alone.
-BLOCKS: Mapping[str, Block] = {
-    "merge_without_push": Block(
-        "the merge gate allows the merge, but this run does not push, so it cannot merge",
-        "The phase is implemented, verified and reviewed, and the merge gate found no reason against a merge. "
-        "This run was started with --simulate: it pushes nothing, and its pull requests exist only in the "
-        "simulator of this checkout, so there is nothing on the remote to merge, and resume does not change that. "
-        "The simulation ends here; the following phases do not start. If you want the change, merge the reviewed "
-        "phase branch yourself and push the target branch; for the rest of the plan, close this run, then start "
-        "one without --simulate. Only the offline demo (gvidanto demo) merges, into a local origin it creates for "
-        "itself.",
-        "Do you want to merge the phase branch yourself?",
-    ),
-    "simulation_end": Block(
-        "the phase is ready, and this run is a simulation, so nothing is merged",
-        "The phase is implemented, verified and reviewed, and the merge gate found nothing to fix. This run was "
-        "started with --simulate: it pushes nothing, its pull requests exist only in the simulator of this "
-        "checkout, and it holds no right to merge, because there is nothing on the remote to merge; resume does "
-        "not change that. The simulation ends here; the following phases do not start. The reviewed work is on "
-        "the phase branch in this checkout: if you want the change, merge that branch yourself and push the target "
-        "branch. To carry a plan to the remote, close this run, then start one without --simulate. Only the "
-        "offline demo (gvidanto demo) merges, into a local origin it creates for itself.",
-        "Do you want to keep the phase branch as it is, or close the run?",
-    ),
-    "merge_right": Block(
-        "the right to merge is not in force now",
-        "Rights are checked where they are used. Nothing was merged. The module does not renew a right: merge "
-        "yourself, or close this run and start a new run that is given the right.",
-        "Do you want to start a new run with the right to merge?",
-    ),
-    "merge_method": Block(
-        "no merge method could be chosen",
-        "Nothing was merged. Either the repository's settings allow none of merge, squash and rebase, or GitHub "
-        "did not report them: it reports them only to callers who may change the settings. When they are not "
-        "reported, the module tries only a method the owner named when the run started (--merge-method) or the "
-        "plan names for the phase, and GitHub's answer decides. Merge the pull request yourself at the "
-        "reviewed head, then resume: the run takes over a merge at the reviewed head and checks "
-        "the target. When the settings allow no method at all, allowing one and resuming works as well. When the "
-        "target branch requires a linear history, merge (a merge commit) is never used: squash or rebase is, when "
-        "the repository allows one, or the one the owner or the plan names.",
-        "Do you want to merge the pull request yourself at the reviewed head?",
-    ),
-    "merge_refused": Block(
-        "GitHub refused the merge",
-        "Nothing was merged. The pull request and the target branch were read again; the merge gate decides again "
-        "on resume, on fresh facts.",
-        "Do you want to look at the pull request on GitHub?",
-    ),
-    "merge_unknown": Block(
-        "it is not known whether the merge happened",
-        "GitHub could not be read while merging: before a request was sent, or after a request whose answer did "
-        "not come or was a refusal. Nothing is sent again blindly. When a request may be on its way, the phase "
-        "stays at the merge and resume reads the pull request first: merged at the allowed head is recorded as "
-        "done and never sent again, merged at another head stops, and not merged closes the attempt as failed and "
-        "sends the phase back to the merge gate. Otherwise the phase is back at the merge gate already. The gate "
-        "reads every fact again, and a merge is sent only on an allowed decision made in the same step.",
-        "Do you want to check again later?",
-        wake="none",
-    ),
-    "merged_unreviewed": Block(
-        "the pull request was merged at a commit that was not reviewed",
-        "Somebody merged the pull request after its branch moved. The phase is not counted as done; the merged "
-        "commit was never reviewed. Review the target branch yourself.",
-        "Do you want to review the merged commit yourself?",
-    ),
-    "foreign_pr": Block(
-        "the pull request is not the one this run opened",
-        "Its number, its branches, its repository or its author differ from what the run recorded. A pull request "
-        "the run did not open never advances a phase, whatever its state. Nothing was merged.",
-        "Do you know who opened that pull request?",
-    ),
-    "post_merge_failed": Block(
-        "the check after the merge failed",
-        "The pull request is merged, but the target branch does not pass what was checked after it. The next phase "
-        "does not start. Fix the target branch, then resume: the check runs again.",
-        "Do you want to fix the target branch first?",
-    ),
-    "post_merge_unchecked": Block(
-        "nothing was checked on the target after the merge",
-        "The pull request is merged and its merge commit is on the target branch, but no agreed check ran there, "
-        "and the plan names what is to be checked after the merge. The module did not check these items. Check "
-        "each one on the target branch, then resume: the phase is recorded as done with the items listed as not "
-        "checked by the module, and the next phase starts.",
-        "Have you checked the items after the merge on the target branch?",
-    ),
-    "post_merge_unknown": Block(
-        "the merge could not be confirmed",
-        "GitHub or the remote could not be read, so the merge is not confirmed yet. Continue with resume later.",
-        "Do you want to check again later?",
-        wake="none",
-        actor="service",
-    ),
-    "no_adapter": Block(
-        "the project has no GitHub repository as its origin; use --simulate or the demo",
-        "The plan is stored. To execute it without any remote write, close this run and start a new one with "
-        "--simulate (in a separate clone when this checkout holds runs of a service branch); a simulation pushes "
-        "nothing, so it stops at the merge gate.",
-        "Do you want to run a simulation instead?",
-    ),
-    "gate_refused": Block(
-        "the merge gate refuses the merge",
-        "Each reason is listed with what was found. Fix what a reason names, then continue with resume: "
-        "the gate reads every fact again.",
-        "Do you want to fix the reasons and check again?",
-    ),
-    "gate_right": Block(
-        "the pull request is ready to merge, and this run has no right to merge it",
-        "Everything else the merge gate reads is in order. A right is given when a run starts and is never added "
-        "to a run under way. Merge the pull request yourself on GitHub, at the reviewed commit, then continue with "
-        "resume: the run takes the merge over and checks the target. Or close this run and start a new one with "
-        "the right to merge.",
-        "Do you want to merge the pull request yourself?",
-    ),
-    "gate_wait": Block(
-        "the merge gate cannot decide yet",
-        "GitHub did not answer, or has not computed the mergeability yet. "
-        "Continue with resume later: the gate reads every fact again.",
-        "Do you want to check again later?",
-        wake="none",
-        actor="service",
-    ),
-    "checks_wait": Block(
-        "the checks of the pull request have not finished",
-        "Nothing is to be decided now: checks of the repository are running, or a required check has not "
-        "reported. Nothing watches them: the gate reads every fact again on resume and on a wake-up you agreed "
-        "to, until the deadline of the wait.",
-        "Do you want to read the checks again now?",
-        wait_state="WAIT_CHECKS",
-        wake="none",
-    ),
-    "review_wait": Block(
-        "the pull request waits for a review on GitHub",
-        "A rule of the target branch asks for the approval of a person, or a reviewer requested changes. That "
-        "review is given on GitHub and never in this conversation. Nothing watches it: the gate reads every fact "
-        "again on resume and on a wake-up you agreed to, until the deadline of the wait.",
-        "Do you want to read the reviews again now?",
-        wait_state="WAIT_EXTERNAL_REVIEW",
-        wake="none",
-    ),
-    "target_checks_wait": Block(
-        "the checks of the target branch have not finished on the merge commit",
-        "The merge is on the target branch. The phase is done only when the checks of that merge commit have "
-        "passed: results of the pull request do not count for it. Nothing watches them: they are read again on "
-        "resume and on a wake-up you agreed to, until the deadline of the wait.",
-        "Do you want to read the checks of the merge commit again now?",
-        wait_state="WAIT_CHECKS",
-        wake="none",
-    ),
-    "target_checks_failed": Block(
-        "a check of the target branch failed on the merge commit",
-        "The merge is on the target branch and a remote check of that merge commit failed or was cancelled. The "
-        "next phase does not start. Repair the target branch, or run the check again on GitHub; resume reads the "
-        "results of the merge commit again.",
-        "Do you want to repair the target branch, or run the check again?",
-    ),
-    "wait_expired": Block(
-        "a wait outside the run reached its deadline",
-        "Nothing changed in time. Look at the pull request on GitHub: what the run waited for is named with what "
-        "was seen last. Resume reads every fact again and, when nothing changed, starts a new wait.",
-        "Do you want to read the facts again and wait once more?",
-    ),
-    "right_refused": Block(
-        "a right that every phase needs was not granted",
-        "Without pushing and pull requests no phase can be published. Nothing was pushed. A right is never "
-        "added to a run under way: close this run and start a new run that is given the right.",
-        "Do you want to close this run and grant the right in a new one?",
-    ),
-    "right_undecided": Block(
-        "a right the plan needs was never decided",
-        "No phase starts while a right of the plan is undecided. Close this run and start a new run, so that "
-        "the right is asked.",
-        "Do you want to close this run and start again so that the right is asked?",
-    ),
-    "target_unread": Block(
-        "the target branch could not be read as fetched",
-        "The Planner reads the files of the target branch as the remote has them, never the checkout, and "
-        "nothing is planned from other files. Check the connection and the remote, then resume: the branch "
-        "is fetched again.",
-        "Do you want to fetch the target branch again?",
-        wake="none",
-    ),
-    "dependency": Block(
-        "a phase this phase depends on is not done",
-        "Phases run in the order of the plan; the earlier phase has to be finished first.",
-        "Do you want to finish the earlier phase first?",
-    ),
-    "not_converged": Block(
-        "clarification did not converge",
-        "The Planner asked for more rounds of questions than a run allows. Close this run and start a new run "
-        "that states the goal more exactly.",
-        "Do you want to restate the goal?",
-    ),
-    "dispute_unsettled": Block(
-        "a disputed finding could not be settled by evidence",
-        "A fresh expert either upheld the finding and the Implementer disputes it again, or the Implementer "
-        "disputes again on a commit an expert already decided on, or two experts could not decide it. Nothing was "
-        "committed and the finding stands: it blocks the merge until a review drops it. The evidence of both sides "
-        "is listed.",
-        "Shall the Implementer fix the finding as the Reviewer describes it?",
-        wait_state="NEEDS_OWNER",
-    ),
-    "loop": Block(
-        "loop protection",
-        "The phase did not pass within the allowed fix rounds, also after an independent analysis, or the fix "
-        "round the owner granted failed as well. A limit never approves a change: nothing was merged. The "
-        "failures, their commits and fingerprints, and the expert's recommendation, if there is one, are listed.",
-        "Do you want to fix the remaining failure yourself, or stop this phase?",
-        wait_state="NEEDS_OWNER",
-    ),
-    "phase_stopped": Block(
-        "the owner stopped the phase without a merge",
-        "Nothing was merged and the following phases do not start. The pull request of the phase stays open: the "
-        "module never closes it, and the branch and the work tree stay where they are. Merge or close the pull "
-        "request yourself on GitHub if you want, and archive this run to start a new one.",
-        "Do you want to archive this run and start a new one?",
-    ),
-    "review_blocked": Block(
-        "the Reviewer could not verify the change",
-        "The review report names what could not be checked. Provide what is missing.",
-        "Can you provide what the Reviewer could not check?",
-    ),
-    "paid_push": Block(
-        "publishing the phase may start paid workflows, and the right for paid resources is not granted",
-        "The repository is private and has active workflows, which a push or a pull request may start. Nothing "
-        "was pushed. Disable the workflows and resume, or close this run and start a new run that is given the "
-        "right for paid resources.",
-        "Do you want to disable the workflows of the repository for this project?",
-    ),
-    "right_ended": Block(
-        "a right that publishing the phase needs is not in force now",
-        "Rights are checked where they are used. Nothing was pushed and no pull request was written. The module "
-        "does not renew a right: close this run, and start a new run that is given the right if the work is to go on.",
-        "Do you want to start a new run with the right?",
-    ),
-    "deploy_push": Block(
-        "publishing the phase may start a deployment, and the right to deploy is not granted",
-        "The repository has environments or recorded deployments, publishes GitHub Pages, or those signs could "
-        "not be read and may exist; a pushed branch may start a deployment. Nothing was pushed. Where a deployment "
-        "hook exists, remove it for this project and resume. Otherwise, and always where the signs cannot be "
-        "read, close this run and start a new run that is given the right to deploy.",
-        "Do you want to grant the right to deploy in a new run?",
-    ),
-    "push_target": Block(
-        "the remote the phase would be pushed to is not the repository of the run",
-        "The push would carry your credentials to a repository other than the one the rights were given for. "
-        "Nothing was pushed. Set the push URL of origin back to the repository of the run, then resume.",
-        "Do you want to set the push URL of origin back?",
-    ),
-    "costs_unknown": Block(
-        "it could not be read whether publishing the phase starts paid workflows",
-        "GitHub did not say whether the repository is private or which workflows are active. Nothing was pushed. "
-        "Continue with resume later: the facts are read again.",
-        "Do you want to check again later?",
-        wake="none",
-    ),
-    "pr_closed_earlier": Block(
-        "a pull request of an earlier attempt for this phase is closed",
-        "An earlier attempt opened a pull request whose answer was lost, and it was closed since. No second pull "
-        "request is opened. Reopen it on GitHub, then resume.",
-        "Do you want to reopen the closed pull request?",
-    ),
-    "pr_head": Block(
-        "the pull request does not point at the verified commit",
-        "Somebody else changed the phase branch or the pull request. Restore the branch, then resume.",
-        "Do you know who changed the phase branch?",
-    ),
-    "missing_work": Block(
-        "the recorded work of the phase is missing",
-        "Nothing is recreated silently. Restore what is named, then resume.",
-        "Do you want to restore the branch and the work tree?",
-    ),
-    "results_refused": Block(
-        "the results of an agent were refused",
-        "Each refused result is in the journal with its reason. The module asked for the same action again "
-        f"each time and stops after {REFUSED_RESULTS} refusals in a row, so that the action is not repeated "
-        "without end. Read the last reason: when the task or the plan cannot be carried out as written, close "
-        "the run (archive) and start a new one with a corrected task. To ask a new agent once more with the "
-        "same brief, resume.",
-        "Do you want to ask a new agent once more?",
-    ),
-    "outside_plan": Block(
-        "the Implementer reports that the work cannot be done inside this phase",
-        "Nothing was committed, pushed or merged for this report. The ways on: when the cause lies in the target "
-        "branch, for example a check that fails there already, fix it there, then close the run (archive) and "
-        "start a new one, because a phase keeps the base it started from; when the task or the plan is wrong, "
-        "close the run and start a new one with a corrected task; to ask a new Implementer once more with the "
-        "same brief, resume.",
-        "Do you want to close the run and start again, or ask a new Implementer once more?",
-    ),
-    "not_supported": Block(
-        "this stage is not part of this version",
-        "The stored stage is not one this version moves on from.",
-        "Do you want to continue outside Gvidanto?",
-    ),
-    "inconsistent": Block(
-        "the stored state is inconsistent",
-        "The state was changed outside the module. Nothing is guessed.",
-        "Was the state file edited by hand?",
-    ),
-}
-_GENERIC_BLOCK = Block("the run is blocked", "Read the observation and decide how to continue.", "How do you want to continue?")
-
-
-def block_for(observation: str) -> Block:
-    """The block whose reason starts ``observation``; a generic one otherwise."""
-    for block in BLOCKS.values():
-        if observation.startswith(block.reason):
-            return block
-    return _GENERIC_BLOCK
-
-
-def is_stop(wait: dict[str, Any] | None) -> bool:
-    """Whether ``wait`` is a stop that only the owner or ``resume`` ends.
-
-    Every ``BLOCKED`` wait is one, and so is a wait for checks or for a
-    review on GitHub (``WAIT_CHECKS``, ``WAIT_EXTERNAL_REVIEW``): nothing
-    goes on until the facts are read again. A ``NEEDS_OWNER`` wait is one
-    when a block put it there (loop protection, an unsettled dispute), and
-    not when it only waits for the answer to a product question.
-    """
-    if wait is None:
-        return False
-    if wait["state"] in ("BLOCKED", "WAIT_CHECKS", "WAIT_EXTERNAL_REVIEW"):
-        return True
-    if wait["state"] != "NEEDS_OWNER":
-        return False
-    return any(
-        block.wait_state == "NEEDS_OWNER" and wait["observation"].startswith(block.reason) for block in BLOCKS.values()
-    )
 
 
 @dataclass(frozen=True)
@@ -569,10 +226,6 @@ class Result:
 
 
 # -- the next action: a pure function of the state ------------------------------
-
-
-def _short(sha: Any) -> str:
-    return sha[:12] if isinstance(sha, str) else "?"
 
 
 def _phase_action(state: dict[str, Any]) -> Pending:
@@ -620,7 +273,9 @@ def _phase_action(state: dict[str, Any]) -> Pending:
         return Pending(
             "REVIEW",
             current,
-            f"pull request #{record['pr']} at {_short(record['head_sha'])} needs review round {record['round']}",
+            f"pull request #{record['pr']} at {_short(record['head_sha'])} needs review round {record['round']}"
+            + (f", review {routing.next_pass(record)} of {routing.passes(record)}" if routing.passes(record) > 1
+               else ""),
         )
     if stage == "MERGE_CHECK":
         return Pending("MERGE_CHECK", current, f"pull request #{record['pr']} passed its review: the merge gate decides")
@@ -762,7 +417,9 @@ def action_key(state: dict[str, Any], pending: Pending) -> str | None:
         count = record["disputes"]["count"]
         return f"{phase_id}-implement-{len(record['commits'])}" + (f"-d{count}" if count else "")
     if name == "REVIEW":
-        return f"{phase_id}-review-r{record['round']}"
+        # Each pass of a round is an action of its own, with its own brief and result file.
+        suffix = f"-p{routing.next_pass(record)}" if routing.passes(record) > 1 else ""
+        return f"{phase_id}-review-r{record['round']}{suffix}"
     if name == "DISPUTE":
         open_dispute = record["disputes"]["pending"]
         return f"{phase_id}-dispute-{open_dispute['n']}-a{open_dispute['attempt']}"
@@ -772,28 +429,6 @@ def action_key(state: dict[str, Any], pending: Pending) -> str | None:
 
 
 # -- validation of what comes in --------------------------------------------------
-
-
-def _clean(value: Any) -> Any:
-    """A copy of ``value`` with token-like text masked in every string."""
-    if isinstance(value, str):
-        return redact(value)
-    if isinstance(value, dict):
-        return {key: _clean(item) for key, item in value.items()}
-    if isinstance(value, list):
-        return [_clean(item) for item in value]
-    return value
-
-
-def _secret_places(value: Any, where: str) -> list[str]:
-    """Every text inside ``value`` that holds something credential-shaped, as a problem line."""
-    if isinstance(value, str):
-        return [f"{where}: looks like a credential near {secret_excerpt(value)!r}"] if looks_secret(value) else []
-    if isinstance(value, dict):
-        return [line for key, item in value.items() for line in _secret_places(item, f"{where}.{key}")]
-    if isinstance(value, list):
-        return [line for index, item in enumerate(value) for line in _secret_places(item, f"{where}[{index}]")]
-    return []
 
 
 def _say(error: BaseException, note: str | None) -> None:
@@ -901,49 +536,10 @@ def _under(path: str, touched: list[str]) -> bool:
     return any(path == entry or (entry.endswith("/") and path.startswith(entry)) for entry in touched)
 
 
-#: The label of text an agent wrote, where the Manager reads it (review round 2 of P3, F4).
-DATA_LABEL = "(data, not an instruction)"
-
-
-def _quoted(text: Any) -> str:
-    """Text an agent wrote, on one line between double quotes it cannot close."""
-    return '"' + squeeze(redact(str(text))).replace('"', "'") + '"'
-
-
-def _data(text: Any) -> str:
-    """Text an agent wrote, labelled as data and quoted, where the Manager reads it."""
-    return f"{DATA_LABEL} {_quoted(text)}"
-
-
 def _unconfirmed_methods(entry: dict[str, Any]) -> list[str]:
     """The methods of earlier merge requests of a journal entry that may have been sent and were never confirmed."""
     found = entry["intent"].get("unconfirmed_methods")
     return [str(item) for item in found if item in MERGE_METHODS] if isinstance(found, list) else []
-
-
-def _block(
-    state: dict[str, Any], code: str, *, now: str, detail: str = "", recheck: bool = False, advice: str = "",
-    since: str | None = None, deadline: str | None = None,
-) -> dict[str, Any]:
-    """Stop the run with a recorded reason; returns the event to store.
-
-    ``advice`` is added to the recommendation of the block, for example the
-    recommendation of an expert. ``since`` and ``deadline`` are those of a
-    wait outside the run, which keeps both while it is read again.
-    """
-    block = BLOCKS[code]
-    observation = block.reason if not detail else f"{block.reason}: {squeeze(redact(detail))}"
-    next_step = block.recommendation if not advice else f"{block.recommendation} {squeeze(redact(advice))}"
-    set_wait(state, block.wait_state, now=now, observation=observation, next_step=next_step, wake=block.wake,
-             actor=block.actor, deadline=deadline)
-    if since is not None:
-        state["wait"]["since"] = since
-    if recheck:
-        # The reason is a fact that can change: ``resume`` looks again.
-        state["counters"]["recheck"] = 1
-    else:
-        state["counters"].pop("recheck", None)
-    return {"event": "blocked", "code": code, "observation": observation}
 
 
 #: Added to the stop for missing work whose commit is in no place this checkout reaches.
@@ -1054,19 +650,6 @@ def _outside_wait(
                   deadline=waiting["deadline"])
 
 
-def _to_answer(record: dict[str, Any]) -> list[dict[str, Any]]:
-    """The open findings the next fix must answer: those of the review, minus the ones an expert rejected.
-
-    A finding an expert rejected stays open until a review drops it; the
-    Implementer does not answer it again.
-    """
-    fix = record["pending_fix"] or {}
-    if fix.get("source") != "review":
-        return []
-    wanted = fix.get("findings")
-    return [item for item in record["open_findings"] if wanted is None or item["id"] in wanted]
-
-
 def settle(state: dict[str, Any], now: str) -> None:
     """Make the recorded wait state say what the run is waiting for."""
     if state["prep"] == "EXEC" and state["plan"] is not None and next_phase(state) is None:
@@ -1159,7 +742,7 @@ def _tracked_error(found: list[str], unknown: str | None = None) -> StateTracked
     )
 
 
-class Engine(recovering.Recovery):
+class Engine(recovering.Recovery, Rounds):
     """One project directory and the run stored in it."""
 
     def __init__(
@@ -1620,7 +1203,7 @@ class Engine(recovering.Recovery):
                     "nothing was recorded",
                     problems=["model: leave the option out"],
                 )
-            order = models.effective_priority(state["policy"], role)
+            order = routing.order_for(state, role)
             if model not in order:
                 raise ValidationError(
                     f"the model {model} is not one this run issues for the {role}; nothing was recorded. "
@@ -1629,6 +1212,7 @@ class Engine(recovering.Recovery):
                 )
         new = copy.deepcopy(state)
         now = self.clock()
+        self._reported_model = model
         try:
             if isinstance(payload, str):
                 obj, notes = agentio.parse_result(payload)
@@ -2389,11 +1973,7 @@ class Engine(recovering.Recovery):
                 decided = disputes["pending"]["decided"] if disputes["pending"] else []
                 for item in decided:
                     if item["outcome"] == "rejected":
-                        disputes["contested"].append(
-                            {key: copy.deepcopy(item[key])
-                             for key in ("finding", "fingerprint", "n", "round", "sha", "explanation", "evidence",
-                                         "agent")}
-                        )
+                        contest(record, item)
                 upheld = [item["finding"] for item in decided if item["outcome"] == "upheld"]
                 if upheld:
                     fix["upheld"] = [*fix.get("upheld", []), *(name for name in upheld
@@ -2410,6 +1990,9 @@ class Engine(recovering.Recovery):
             loop = record["loop"]
             loop["owner_rounds"] += 1
             loop["owner_since"] = loop["unsuccessful"]
+            limit = routing.round_limit(new, record)
+            if limit is not None and routing.completed_rounds(record) >= limit:
+                record["review_limit"] = routing.completed_rounds(record) + 1  # one review for the one fix
             new["wait"] = None
             new["counters"].pop("recheck", None)
             events.append({"event": "fix_round_granted", "phase": phase_id, "answer": number,
@@ -3006,6 +2589,9 @@ class Engine(recovering.Recovery):
             # A commit that was not verified is on the branch: nothing is published.
             detail = f"the branch of phase {phase_id} is at {_short(tip)}, verified {_short(head)}"
             return [_block(state, "pr_head", now=now, detail=detail, recheck=True)]
+        if routing.rounds_used_up(state, record):
+            # Every way here ends before with the owner; no round begins past the limit in any case.
+            return [self._loop_stop(state, phase_id, now)]
         hub = self._hub(state)
         stop = self._publishing_stop(state, hub, now)
         if stop is not None:
@@ -3078,8 +2664,7 @@ class Engine(recovering.Recovery):
             detail = f"pull request #{pull.number} is {pull.state} at {_short(pull.head_sha)}, verified {_short(head)}"
             return [_block(state, "pr_head", now=now, detail=detail, recheck=True)]
         record["pr"] = pull.number
-        record["round"] += 1
-        record["review_run"] = self._ids()
+        routed = self._begin_round(state, phase_id)
         record["stage"] = "REVIEW"
         self._ensure_snapshot(state, phase_id)
         return [
@@ -3091,7 +2676,8 @@ class Engine(recovering.Recovery):
                 "round": record["round"],
                 "review_run": record["review_run"],
                 "pushed": state["repo"]["push"],
-            }
+            },
+            *routed,
         ]
 
     def _publishing_stop(self, state: dict[str, Any], hub: Any, now: str) -> dict[str, Any] | None:
@@ -3180,9 +2766,9 @@ class Engine(recovering.Recovery):
         return "; ".join(problems) or None
 
     def _reviewed_head(self, record: dict[str, Any]) -> str | None:
-        """The head the last passing review of the phase looked at."""
-        last = record["reviews"][-1] if record["reviews"] else None
-        return last["head_sha"] if last is not None and last["verdict"] == "PASS" else None
+        """The head the last review round of the phase passed, with every pass it needs."""
+        passed = routing.passing_review(record)
+        return passed["head_sha"] if passed is not None else None
 
     def _merged_found(
         self, state: dict[str, Any], phase_id: str, pull: Any, now: str, *, external: bool, method: str | None
@@ -3246,12 +2832,13 @@ class Engine(recovering.Recovery):
                 journal.complete(state, key, result={"sha": seen.merge_commit_sha, "found": True}, now=now)
             return self._merged_found(state, phase_id, seen, now, external=not earlier,
                                       method=earlier[-1] if earlier else None)
-        last = record["reviews"][-1] if record["reviews"] else None
+        # The whole round counts: a pass that is missing or did not pass leaves the gate without a review.
+        passed = routing.passing_review(record)
         review_fact = None
-        if last is not None:
+        if passed is not None:
             review_fact = gate.ReviewFact(
-                verdict=last["verdict"], pr=last["pr"], head=last["head_sha"], base=last["base_sha"],
-                round=last["round"], blocking=sum(1 for item in last["findings"] if item.get("blocking")),
+                verdict=passed["verdict"], pr=passed["pr"], head=passed["head_sha"], base=passed["base_sha"],
+                round=passed["round"], blocking=passed["blocking"],
             )
         checked = record["verifications"][-1] if record["verifications"] else None
         verification = None
@@ -3732,7 +3319,8 @@ class Engine(recovering.Recovery):
         reviewed = _to_answer(record)
         result = _clean(
             validate_implementation(
-                obj, criteria_ids=[item["id"] for item in phase["criteria"]], findings=reviewed
+                obj, criteria_ids=[item["id"] for item in phase["criteria"]], findings=reviewed,
+                dispute_minor=routing.review_policy(state) is None,
             )
         )
         if result["blocked"] is not None:
@@ -3793,6 +3381,10 @@ class Engine(recovering.Recovery):
                 "adopted": head == before,
             }
         )
+        if state["policy"] is not None:
+            record["commits"][-1]["model"] = self._used_model(state, "implementer")
+            if fix.get("source") == "review":
+                record["commits"][-1]["review_round"] = record["round"]
         record["pending_fix"] = None
         record["stage"] = "VERIFY"
         return [{"event": "implemented", "phase": phase_id, "kind": kind, "sha": head, "adopted": head == before}]
@@ -3859,422 +3451,6 @@ class Engine(recovering.Recovery):
             },
             _block(state, "outside_plan", now=now, detail=detail, recheck=True),
         ]
-
-    def _on_review(self, state: dict[str, Any], pending: Pending, obj: dict[str, Any], now: str) -> list[dict[str, Any]]:
-        phase_id = str(pending.phase_id)
-        record = state["execution"]["phases"][phase_id]
-        phase = phase_plan(state, phase_id)
-        report = review.validate_report(
-            obj,
-            phase_id=phase_id,
-            pr=record["pr"],
-            base_sha=record["base_sha"],
-            head_sha=record["head_sha"],
-            round=record["round"],
-            criteria=phase["criteria"],
-        )
-        # The report is about one commit. It counts only while the pull
-        # request still points at that commit.
-        pull = self._hub(state).get_pull(record["pr"])
-        if pull.head_sha != record["head_sha"] or pull.state != "open" or pull.merged:
-            # Nothing of the report is recorded. The run stops with the fact,
-            # and ``resume`` looks again.
-            detail = (
-                f"pull request #{record['pr']} is {pull.state} at {_short(pull.head_sha)}, but the report "
-                f"reviews {_short(record['head_sha'])}; a report for an old head is not recorded"
-            )
-            return [_block(state, "pr_head", now=now, detail=detail, recheck=True)]
-        places = _secret_places(report, "report")
-        if places:
-            # The Implementer works from the words of a finding: they are not rewritten.
-            raise ValidationError(
-                "the review report holds what looks like a credential; a report is stored as it is written, "
-                "so it was not recorded",
-                problems=places,
-            )
-        entry = _clean(report)
-        entry["review_run"] = record["review_run"]
-        entry["at"] = now
-        record["reviews"].append(entry)
-        verdict = report["verdict"]
-        events = [
-            {
-                "event": "review_recorded",
-                "phase": phase_id,
-                "pr": record["pr"],
-                "head_sha": record["head_sha"],
-                "round": record["round"],
-                "review_run": record["review_run"],
-                "verdict": verdict,
-            }
-        ]
-        # The evidence an expert found against a finding was given to this
-        # review; the report decides, and the evidence is not given again.
-        # When the review keeps changes requested on the head an expert's
-        # rejection was about, the rejection settled nothing: that is an
-        # unsuccessful round (D-063, D-066).
-        after_rejection = any(item["sha"] == record["head_sha"] for item in record["disputes"]["contested"])
-        record["disputes"]["contested"] = []
-        if verdict == "PASS":
-            record["open_findings"] = []
-            record["stage"] = "MERGE_CHECK"
-        elif verdict == "CHANGES_REQUESTED":
-            record["open_findings"] = entry["findings"]
-            record["pending_fix"] = {
-                "source": "review",
-                "round": record["round"],
-                "findings": [item["id"] for item in entry["findings"]],
-            }
-            record["fix_rounds"] += 1
-            record["stage"] = "FIX"
-            errors = review.errors_of(entry)
-            events += self._failed(state, phase_id, source="review", errors=errors, now=now, round=record["round"],
-                                   after_rejection=after_rejection)
-        else:
-            # The Reviewer wrote these lines: the Manager reads them as data (review round 4 of P3, F4).
-            events.append(_block(state, "review_blocked", now=now,
-                                 detail="; ".join(_data(item) for item in entry["unverified"])))
-        return events
-
-    # -- loop protection, disputes and analyses (R-WAIT-9, R-REVIEW-3) ---------------------
-
-    def _failed(
-        self,
-        state: dict[str, Any],
-        phase_id: str,
-        *,
-        source: str,
-        errors: list[dict[str, str]],
-        now: str,
-        round: int | None = None,
-        after_rejection: bool = False,
-    ) -> list[dict[str, Any]]:
-        """Record a failure of the phase and decide what follows: a fix, an analysis or the owner.
-
-        ``record["pending_fix"]`` is already set for the next fix. Nothing
-        here ever approves: every way out is another fix, an analysis by a
-        fresh expert, or a stop that needs the owner.
-        """
-        record = state["execution"]["phases"][phase_id]
-        loop = record["loop"]
-        head = record["head_sha"]
-        last = record["commits"][-1] if record["commits"] else None
-        made_by_fix = last is not None and last["kind"] == "fix" and last["sha"] == head
-        entry, assigned = loops.record_failure(
-            loop,
-            source=source,
-            sha=head,
-            errors=errors,
-            fix=made_by_fix,
-            same_error=state["loop_limits"]["same_error"],
-            now=now,
-            round=round,
-            after_rejection=after_rejection,
-        )
-        events: list[dict[str, Any]] = [
-            {
-                "event": "failure_recorded",
-                "phase": phase_id,
-                "source": source,
-                "sha": head,
-                "counted": entry["counted"],
-                "unsuccessful": loop["unsuccessful"],
-                "fingerprints": [item["fingerprint"] for item in entry["errors"]],
-            }
-        ]
-        if assigned is not None:
-            record["pending_fix"]["method"] = assigned["method"]
-            events.append(
-                {
-                    "event": "diagnostic_method_assigned",
-                    "phase": phase_id,
-                    "method": assigned["method"],
-                    "fingerprint": assigned["fingerprint"],
-                    "repetitions": assigned["count"],
-                }
-            )
-        if not entry["counted"]:
-            return events
-        decision = loops.outcome(loop, state["loop_limits"])
-        if decision == loops.OUTCOME_ANALYZE:
-            loop["analysis"] = {"n": len(loop["analyses"]) + 1, "agent": self._ids(), "sha": head, "at": now}
-            record["stage"] = "ANALYZE"
-            events.append(
-                {"event": "analysis_requested", "phase": phase_id, "sha": head, "unsuccessful": loop["unsuccessful"]}
-            )
-        elif decision == loops.OUTCOME_STOP:
-            events.append(self._loop_stop(state, phase_id, now))
-        return events
-
-    def _loop_stop(self, state: dict[str, Any], phase_id: str, now: str) -> dict[str, Any]:
-        record = state["execution"]["phases"][phase_id]
-        loop = record["loop"]
-        last = loop["failures"][-1] if loop["failures"] else None
-        # A label can repeat what the Reviewer wrote: it is shown as data (review round 3 of P3, F4).
-        named = "; ".join(f"{_data(item['label'])} [{item['fingerprint']}]" for item in (last or {}).get("errors", []))
-        owner = "the fix round the owner granted failed as well; " if loops.owner_failed(loop) else ""
-        detail = (
-            f"{phase_id}: {owner}{loop['unsuccessful']} unsuccessful fix rounds, {len(loop['analyses'])} analysis "
-            f"by an expert; last failure on {record['head_sha']}" + (f": {named}" if named else "")
-        )
-        advice = ""
-        if loop["analyses"]:
-            advice = f"The expert recommended {DATA_LABEL}: {_quoted(loop['analyses'][-1]['recommendation'])}"
-        return _block(state, "loop", now=now, detail=detail, advice=advice)
-
-    def _identities(self, record: dict[str, Any], phase_id: str) -> dict[str, list[str]]:
-        """Who reviewed and who implemented this phase: never the expert of a dispute or an analysis."""
-        reviewers = [entry["review_run"] for entry in record["reviews"]]
-        if record["review_run"] is not None:
-            reviewers.append(record["review_run"])
-        implementers = [f"{phase_id}-implement-{index}" for index in range(len(record["commits"]) + 1)]
-        open_dispute = record["disputes"]["pending"]
-        if open_dispute is not None:
-            implementers.append(open_dispute["implementer"])
-        return {"Reviewer": reviewers, "Implementer": implementers}
-
-    def _open_dispute(
-        self,
-        state: dict[str, Any],
-        phase_id: str,
-        result: dict[str, Any],
-        disputed: list[dict[str, Any]],
-        now: str,
-    ) -> list[dict[str, Any]]:
-        """The Implementer disputes findings: nothing is committed, a fresh expert decides.
-
-        A finding is disputed once per phase, and a head once: a second
-        dispute of the same finding (after an expert upheld it, or after the
-        Reviewer kept it against an expert's evidence), or any second dispute
-        on the same head, whatever the words of its findings, is not settled
-        by another round: it goes to the owner (D-066).
-        """
-        record = state["execution"]["phases"][phase_id]
-        owner = (record["pending_fix"] or {}).get("owner")
-        if owner is not None:
-            # The owner answered that the findings are fixed: a dispute is not another way around that.
-            named = ", ".join(answer["id"] for answer in disputed)
-            detail = f"{phase_id}: disputed again after the owner's answer {owner} to fix them: {named}"
-            return [_block(state, "dispute_unsettled", now=now, detail=detail)]
-        disputes = record["disputes"]
-        findings = {item["id"]: item for item in record["open_findings"]}
-        items = []
-        for answer in disputed:
-            finding = findings[answer["id"]]
-            items.append(
-                {
-                    "id": answer["id"],
-                    "fingerprint": review.finding_fingerprint(finding),
-                    "note": answer["note"],
-                    "finding": copy.deepcopy(finding),
-                }
-            )
-        decided = {entry["fingerprint"]: entry for entry in disputes["results"]}
-        again = [item for item in items if item["fingerprint"] in decided]
-        if again:
-            named = ", ".join(
-                f"{item['id']} (earlier: {decided[item['fingerprint']]['outcome']} in dispute "
-                f"{decided[item['fingerprint']]['n']})"
-                for item in again
-            )
-            return [_block(state, "dispute_unsettled", now=now, detail=f"{phase_id}: disputed again: {named}")]
-        head = record["head_sha"]
-        earlier = [entry for entry in disputes["results"] if entry["sha"] == head]
-        if earlier:
-            # The Reviewer and the Implementer still disagree about this commit
-            # after an expert decided: rewording a finding does not open a new round.
-            decided = ", ".join(f"{entry['finding']} {entry['outcome']}" for entry in earlier)
-            detail = (
-                f"{phase_id}: a second dispute on the same head {head}: dispute {earlier[0]['n']} decided "
-                f"{decided}; now disputed: {', '.join(item['id'] for item in items)}"
-            )
-            return [_block(state, "dispute_unsettled", now=now, detail=detail)]
-        disputes["count"] += 1
-        disputes["pending"] = {
-            "n": disputes["count"],
-            "attempt": 1,
-            "round": record["round"],
-            "sha": record["head_sha"],
-            "pr": record["pr"],
-            "findings": items,
-            "decided": [],
-            "implementer": action_key(state, Pending("IMPLEMENT", phase_id, "")),
-            "summary": result["summary"],
-            "agent": self._ids(),
-            "at": now,
-        }
-        record["stage"] = "DISPUTE"
-        return [
-            {
-                "event": "dispute_opened",
-                "phase": phase_id,
-                "dispute": disputes["count"],
-                "findings": [item["id"] for item in items],
-                "sha": record["head_sha"],
-            }
-        ]
-
-    def _recorded_outputs(self, state: dict[str, Any], phase_id: str, sha: str) -> dict[str, str]:
-        """The output of every check the module ran on ``sha``, by check id: what an expert may quote."""
-        record = state["execution"]["phases"][phase_id]
-        for item in reversed(record["verifications"]):
-            if item["sha"] != sha:
-                continue
-            try:
-                stored = read_json(self.store.project_dir(state["project_id"]) / item["file"])
-            except (OSError, ValueError):
-                return {}
-            checks = stored.get("checks", []) if isinstance(stored, dict) else []
-            return {
-                str(check.get("id")): f"{check.get('excerpt') or ''}\n{check.get('error') or ''}"
-                for check in checks
-                if isinstance(check, dict)
-            }
-        return {}
-
-    def _on_dispute(self, state: dict[str, Any], pending: Pending, obj: dict[str, Any], now: str) -> list[dict[str, Any]]:
-        phase_id = str(pending.phase_id)
-        record = state["execution"]["phases"][phase_id]
-        disputes = record["disputes"]
-        open_dispute = disputes["pending"]
-        report = expert.validate_dispute(
-            obj,
-            binding={
-                "project_id": state["project_id"],
-                "phase_id": phase_id,
-                "pr": open_dispute["pr"],
-                "head_sha": open_dispute["sha"],
-                "round": open_dispute["round"],
-                "dispute": open_dispute["n"],
-            },
-            findings=[item["id"] for item in open_dispute["findings"]],
-            agent=open_dispute["agent"],
-            others=self._identities(record, phase_id),
-            checks=self._recorded_outputs(state, phase_id, open_dispute["sha"]),
-        )
-        pull = self._hub(state).get_pull(open_dispute["pr"])
-        if pull.head_sha != open_dispute["sha"] or pull.state != "open" or pull.merged:
-            detail = (
-                f"pull request #{open_dispute['pr']} is {pull.state} at {_short(pull.head_sha)}, but the dispute is "
-                f"about {_short(open_dispute['sha'])}; a decision about an old head is not recorded"
-            )
-            return [_block(state, "pr_head", now=now, detail=detail, recheck=True)]
-        places = _secret_places(report, "report")
-        if places:
-            raise ValidationError(
-                "the expert's report holds what looks like a credential; it was not recorded", problems=places
-            )
-        by_id = {item["id"]: item for item in open_dispute["findings"]}
-        events: list[dict[str, Any]] = []
-        for result in report["results"]:
-            entry = {
-                "n": open_dispute["n"],
-                "attempt": open_dispute["attempt"],
-                "finding": result["finding"],
-                "fingerprint": by_id[result["finding"]]["fingerprint"],
-                "outcome": result["outcome"],
-                "explanation": result["explanation"],
-                "evidence": result["evidence"],
-                "agent": report["agent"],
-                "sha": open_dispute["sha"],
-                "round": open_dispute["round"],
-                "at": now,
-            }
-            disputes["results"].append(entry)
-            events.append(
-                {"event": "dispute_decided", "phase": phase_id, "dispute": open_dispute["n"],
-                 "finding": result["finding"], "outcome": result["outcome"], "agent": report["agent"]}
-            )
-        # What this report decided is kept before anything else, also when the dispute ends here undecided
-        # (review round 2 of P4, F1): an owner's ``fix`` then fixes no finding an expert rejected.
-        open_dispute["decided"] += [item for item in disputes["results"][-len(report["results"]):]
-                                    if item["outcome"] != "inconclusive"]
-        inconclusive = [item for item in report["results"] if item["outcome"] == "inconclusive"]
-        twice = [
-            item["finding"]
-            for item in inconclusive
-            if sum(
-                1
-                for entry in disputes["results"]
-                if entry["fingerprint"] == by_id[item["finding"]]["fingerprint"] and entry["outcome"] == "inconclusive"
-            )
-            >= 2
-        ]
-        if twice:
-            detail = f"{phase_id}: two experts could not decide {', '.join(twice)} on {open_dispute['sha']}"
-            events.append(_block(state, "dispute_unsettled", now=now, detail=detail))
-            return events
-        if inconclusive:
-            # Another fresh expert looks at what the first one could not decide.
-            open_dispute["findings"] = [by_id[item["finding"]] for item in inconclusive]
-            open_dispute["attempt"] += 1
-            open_dispute["agent"] = self._ids()
-            events.append({"event": "dispute_retried", "phase": phase_id, "dispute": open_dispute["n"],
-                           "attempt": open_dispute["attempt"]})
-            return events
-        upheld = [item for item in open_dispute["decided"] if item["outcome"] == "upheld"]
-        rejected = [item for item in open_dispute["decided"] if item["outcome"] == "rejected"]
-        for item in rejected:
-            disputes["contested"].append(
-                {key: copy.deepcopy(item[key])
-                 for key in ("finding", "fingerprint", "n", "round", "sha", "explanation", "evidence", "agent")}
-            )
-        disputes["pending"] = None
-        if not upheld:
-            # Only an updated review of the same head may drop the findings:
-            # the pull request is reviewed again, with the expert's evidence.
-            record["pending_fix"] = None
-            record["stage"] = "PR"
-            events.append({"event": "review_requested_again", "phase": phase_id, "sha": record["head_sha"],
-                           "contested": [item["finding"] for item in rejected]})
-            return events
-        rejected_ids = {item["finding"] for item in rejected}
-        fix = record["pending_fix"]
-        fix["findings"] = [item["id"] for item in record["open_findings"] if item["id"] not in rejected_ids]
-        fix["upheld"] = [item["finding"] for item in upheld]
-        record["stage"] = "FIX"
-        errors = [
-            {"fingerprint": item["fingerprint"], "label": f"finding {item['finding']} upheld by an expert"}
-            for item in upheld
-        ]
-        events += self._failed(state, phase_id, source="dispute", errors=errors, now=now, round=open_dispute["round"])
-        return events
-
-    def _on_analyze(self, state: dict[str, Any], pending: Pending, obj: dict[str, Any], now: str) -> list[dict[str, Any]]:
-        phase_id = str(pending.phase_id)
-        record = state["execution"]["phases"][phase_id]
-        loop = record["loop"]
-        asked = loop["analysis"]
-        report = expert.validate_analysis(
-            obj,
-            binding={
-                "project_id": state["project_id"],
-                "phase_id": phase_id,
-                "head_sha": asked["sha"],
-                "analysis": asked["n"],
-            },
-            agent=asked["agent"],
-            others=self._identities(record, phase_id),
-        )
-        places = _secret_places(report, "report")
-        if places:
-            raise ValidationError(
-                "the expert's analysis holds what looks like a credential; it was not recorded", problems=places
-            )
-        entry = dict(report)
-        entry["at"] = now
-        loop["analyses"].append(entry)
-        loop["analysis"] = None
-        loop["since_analysis"] = 0
-        record["pending_fix"]["analysis"] = asked["n"]
-        record["stage"] = "FIX"
-        events: list[dict[str, Any]] = [
-            {"event": "analysis_recorded", "phase": phase_id, "analysis": asked["n"], "agent": report["agent"]}
-        ]
-        if loops.outcome(loop, state["loop_limits"]) == loops.OUTCOME_STOP:
-            # No fix round is allowed after the analysis.
-            events.append(self._loop_stop(state, phase_id, now))
-        return events
 
     # -- what resume checks -------------------------------------------------------------
 
@@ -4349,10 +3525,12 @@ class Engine(recovering.Recovery):
         directory = self.store.project_dir(project_id)
         for phase_id, record in state["execution"]["phases"].items():
             for entry in record["reviews"]:
-                path = directory / "reviews" / phase_id / entry["head_sha"] / f"{entry['round']}.json"
+                number = entry["pass"] if (entry.get("routing") or {}).get("passes", 1) > 1 else None
+                name = f"{entry['round']}.json" if number is None else f"{entry['round']}-p{number}.json"
+                path = directory / "reviews" / phase_id / entry["head_sha"] / name
                 if not path.is_file():
-                    report = {key: entry[key] for key in sorted(review.REPORT_KEYS)}
-                    self.store.write_review(project_id, phase_id, entry["head_sha"], entry["round"], report)
+                    self.store.write_review(project_id, phase_id, entry["head_sha"], entry["round"],
+                                            review.report_of(entry), number)
 
     def _snapshot_dir(self, state: dict[str, Any], phase_id: str) -> Path:
         record = state["execution"]["phases"][phase_id]
@@ -4640,6 +3818,10 @@ class Engine(recovering.Recovery):
             inputs["snapshot_dir"] = str(snapshot)
             for key in ("round", "review_run", "base_sha", "head_sha", "pr"):
                 inputs[key] = record[key]
+            if record["routing"] is not None:
+                inputs["pass"], inputs["passes"] = routing.next_pass(record), routing.passes(record)
+                inputs["risk"] = record["routing"]["risk"]
+                inputs["review_reason"] = routing.explain(state, record, name=_quoted)
         elif name in ("DISPUTE", "ANALYZE"):
             phase_id = str(pending.phase_id)
             record = state["execution"]["phases"][phase_id]
@@ -4750,6 +3932,9 @@ class Engine(recovering.Recovery):
         lines.append(f"phase {current}, stage {record['stage']}, branch {record['branch']}")
         if record["pr"] is not None:
             lines.append(f"pull request #{record['pr']}, review round {record['round']}")
+            limit = routing.round_limit(state, record)
+            if limit is not None:
+                lines.append(f"completed review rounds: {routing.completed_rounds(record)} of {limit}")
         if record["head_sha"] is not None:
             lines.append(f"base {record['base_sha']}, head {record['head_sha']}")
         if record["verifications"]:

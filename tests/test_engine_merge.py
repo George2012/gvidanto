@@ -1883,7 +1883,7 @@ class OutsideWaitTest(MergeScenario):
                           "observation": earlier.reason + observation[len(BLOCKS["checks_wait"].reason):]}
         path.write_text(json.dumps(stored), encoding="utf-8")
         loaded = self.state()
-        self.assertEqual((loaded["schema"], loaded["wait"]["state"], loaded["wait"]["actor"]), (7, "BLOCKED", "owner"))
+        self.assertEqual((loaded["schema"], loaded["wait"]["state"], loaded["wait"]["actor"]), (8, "BLOCKED", "owner"))
         self.assertIsNone(loaded["execution"]["phases"]["P1"]["waiting"])
         # A wake-up reads the earlier stop again, as it always did, and records the wait in today's terms.
         woken = self.wake()

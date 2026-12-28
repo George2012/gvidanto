@@ -20,7 +20,7 @@ import re
 from dataclasses import replace
 from typing import Any, Mapping
 
-from gvidanto import actions, guide, models, render
+from gvidanto import actions, guide, models, render, routing
 from gvidanto import lease as leases
 from gvidanto.branchstore import BranchStore
 from gvidanto.clock import is_time, seconds_between, shifted
@@ -132,19 +132,23 @@ def models_ready(state: dict[str, Any], waited: str, now: str) -> tuple[bool, st
     policy, recovery = state["policy"], state["recovery"]
     if policy is None:
         return True, None
-    waiting = [role for role in _agent_roles(waited) if not models.eligible(policy, recovery, role, now)]
+    waiting = [
+        role for role in _agent_roles(waited)
+        if not models.eligible(policy, recovery, role, now, order=routing.order_for(state, role))
+    ]
     if not waiting:
         return True, None
-    times = [models.next_eligible_at(policy, recovery, role, now) for role in waiting]
+    times = [models.next_eligible_at(policy, recovery, role, now, order=routing.order_for(state, role))
+             for role in waiting]
     return False, (max(times) if all(item is not None for item in times) else None)  # type: ignore[type-var]
 
 
 def _passed_over(state: dict[str, Any], roles: list[str]) -> str:
     """The models these roles may use that are passed over, each with why, from recorded facts alone."""
-    policy, skipped = state["policy"], state["recovery"]["skipped"]
+    skipped = state["recovery"]["skipped"]
     order: list[str] = []
     for role in roles:
-        order += [name for name in models.effective_priority(policy, role) if name not in order]
+        order += [name for name in routing.order_for(state, role) if name not in order]
     parts = []
     for name in order:
         skip = skipped.get(name)
@@ -171,7 +175,9 @@ def model_wait(state: dict[str, Any]) -> tuple[str, str | None]:
     time the module chose itself is never taken for a reset time.
     """
     roles = _waited_roles(state)
-    return models.retry(state["policy"], state["recovery"], roles[0]) if roles else ("free", None)
+    if not roles:
+        return "free", None
+    return models.retry(state["policy"], state["recovery"], roles[0], order=routing.order_for(state, roles[0]))
 
 
 def limit_retry(state: dict[str, Any]) -> tuple[str, str | None]:
@@ -195,7 +201,7 @@ def limit_retry(state: dict[str, Any]) -> tuple[str, str | None]:
             since = last
         whole = ("cooldown", shifted(since, policy["recovery"]["cooldown_minutes"] * 60))
     roles = _waited_roles(state)
-    if not roles or any(name not in recovery["skipped"] for name in models.effective_priority(policy, roles[0])):
+    if not roles or any(name not in recovery["skipped"] for name in routing.order_for(state, roles[0])):
         return whole  # a model is there for what comes next
     if waited[1] is None:
         return waited
@@ -207,8 +213,8 @@ def models_back(state: dict[str, Any], now: str | None) -> tuple[bool, str | Non
 
     Without ``now`` a time on record is taken as still ahead.
     """
-    policy, skipped, roles = state["policy"], state["recovery"]["skipped"], _waited_roles(state)
-    if not roles or any(name not in skipped for name in models.effective_priority(policy, roles[0])):
+    skipped, roles = state["recovery"]["skipped"], _waited_roles(state)
+    if not roles or any(name not in skipped for name in routing.order_for(state, roles[0])):
         return True, None
     at = model_wait(state)[1]
     return (at is not None and now is not None and seconds_between(at, now) >= 0), at
@@ -266,7 +272,8 @@ class Recovery:
         spec = actions.spec_for(pending.name)
         if state["policy"] is None or spec.actor != actions.ACTOR_AGENT or spec.role is None:
             return None
-        return spec.role, models.choose(state["policy"], state["recovery"], spec.role, now)
+        order = routing.order_for(state, spec.role)
+        return spec.role, models.choose(state["policy"], state["recovery"], spec.role, now, order=order)
 
     def _note_model(self, state: dict[str, Any], now: str) -> list[dict[str, Any]]:
         """Before a save: keep which model the agent action that comes next is issued with (``last_models``).
@@ -287,6 +294,13 @@ class Recovery:
         last[role] = model
         if before is None and model == choice["preferred"]:
             return []
+        if role == "reviewer" and routing.review_policy(state) is not None:
+            # Each review has an order of its own by the change it looks at: another model than for the last
+            # one is no switch, only one the order did not prefer is.
+            if model == choice["preferred"]:
+                return []
+            return [{"event": "model_switched", "role": role, "from": choice["preferred"], "to": model,
+                     "reason": "fallback"}]
         order = models.effective_priority(state["policy"], role)
         was = before if before is not None else choice["preferred"]
         returned = was not in order or order.index(model) < order.index(was)
@@ -422,9 +436,9 @@ class Recovery:
         limit = new["limit"]
         if limit is None or limit["scope"] != "model":
             return []
-        policy, skipped = new["policy"], new["recovery"]["skipped"]
+        skipped = new["recovery"]["skipped"]
         roles = _agent_roles(self.next_action(new, ignore_pause=True).name)
-        if all(any(name not in skipped for name in models.effective_priority(policy, role)) for role in roles):
+        if all(any(name not in skipped for name in routing.order_for(new, role)) for role in roles):
             new["limit"] = None
             return [{"event": "model_wait_ended"}]
         limit["until"] = recorded_reset(new)
@@ -679,7 +693,8 @@ class Recovery:
             return self._after_record()
         # Whether the model was in use again: its limit was over as recorded and a role could select it.
         over = known is not None and (
-            any(alias in models.eligible(policy, state["recovery"], role, now) for role in models.ROLES)
+            any(alias in models.eligible(policy, state["recovery"], role, now, order=routing.order_for(state, role))
+                for role in models.ROLES)
             # Its waiting time is over but the owner switched the return off: the same record made now is
             # news as well, and not the old one that would bring the model back at once.
             or (known["until"] is None and models.reset_over(policy, known, now))

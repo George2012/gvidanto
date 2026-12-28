@@ -27,6 +27,7 @@ class ReadOnlyListTest(unittest.TestCase):
             ["show", "HEAD:README.md"],
             ["log", "-1"],
             ["diff", "a..b"],
+            ["diff", "--raw", "-z", "--ignore-submodules=none", "a", "b", "--"],
         ]
         for args in allowed:
             with self.subTest(args=args):

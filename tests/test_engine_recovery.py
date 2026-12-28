@@ -110,56 +110,60 @@ class ModelDirectiveTest(Runs):
         again = self.step()
         self.assertEqual((again.action["expected_revision"], again.action["inputs"]), (0, inputs))
 
-    def test_fable_then_opus_then_sonnet_and_back_to_fable_after_the_recorded_reset(self) -> None:
+    def test_opus_then_fable_then_sonnet_and_back_to_opus_after_the_recorded_reset(self) -> None:
         result = self.to_implement()
         action_id = result.action["inputs"]["action_id"]
-        self.assertEqual(self.models_of(result), ("fable", ["opus", "sonnet"]))
+        self.assertEqual(self.models_of(result), ("opus", ["fable", "sonnet"]))
         revision = result.action["expected_revision"]
 
-        on_opus = self.limit(T5, model="fable")
-        self.assertEqual((on_opus.action["action"], on_opus.action["inputs"]["action_id"]), ("IMPLEMENT", action_id))
-        self.assertEqual(self.models_of(on_opus), ("opus", ["sonnet"]))
+        on_fable = self.limit(T5, model="opus")
+        self.assertEqual((on_fable.action["action"], on_fable.action["inputs"]["action_id"]), ("IMPLEMENT", action_id))
+        self.assertEqual(self.models_of(on_fable), ("fable", ["sonnet"]))
         # Two saves: the record of the model, and the action issued with the next one (the switch).
-        self.assertEqual(on_opus.action["expected_revision"], revision + 2)
-        self.assertIsNone(on_opus.state["wait"])
-        self.assertEqual(on_opus.action["inputs"]["model_report_args"]["limit"][:7],
-                         ["model-report", "--action", "IMPLEMENT", "--revision", str(revision + 2), "--model", "opus"])
+        self.assertEqual(on_fable.action["expected_revision"], revision + 2)
+        self.assertIsNone(on_fable.state["wait"])
+        self.assertEqual(on_fable.action["inputs"]["model_report_args"]["limit"][:7],
+                         ["model-report", "--action", "IMPLEMENT", "--revision", str(revision + 2), "--model", "fable"])
 
-        on_sonnet = self.limit(model="opus", reason="unavailable")
+        on_sonnet = self.limit(model="fable", reason="unavailable")
         self.assertEqual(self.models_of(on_sonnet), ("sonnet", []))
         self.assertIn("No other model of the policy can be used now", "\n".join(on_sonnet.guide))
         self.assertEqual(self.names("model_skipped"), [
-            {"model": "fable", "reason": "limit", "until": T5, "tries": 0, "by": "owner"},
-            {"model": "opus", "reason": "unavailable", "until": None, "tries": 0, "by": "owner"},
+            {"model": "opus", "reason": "limit", "until": T5, "tries": 0, "by": "owner"},
+            {"model": "fable", "reason": "unavailable", "until": None, "tries": 0, "by": "owner"},
         ])
         self.assertEqual(self.names("model_switched"), [
-            {"role": "implementer", "from": "fable", "to": "opus", "reason": "fallback"},
-            {"role": "implementer", "from": "opus", "to": "sonnet", "reason": "fallback"},
+            {"role": "implementer", "from": "opus", "to": "fable", "reason": "fallback"},
+            {"role": "implementer", "from": "fable", "to": "sonnet", "reason": "fallback"},
         ])
         self.assertEqual(self.names("limit_recorded"), [])  # the run never waited
         status = self.engine().status().text
-        self.assertIn("Models: automatic order fable, opus, sonnet. Passed over: fable (usage limit, reset "
-                      "2030-01-01 05:00 UTC as recorded; recorded 2030-01-01 00:00 UTC); opus (not available here; "
-                      "recorded 2030-01-01 00:00 UTC).", status)
+        self.assertIn("Models: automatic, an order for each role: manager opus, sonnet, fable; planner fable, opus, "
+                      "sonnet; implementer opus, fable, sonnet;", status)
+        self.assertIn("Passed over: fable (not available here; recorded 2030-01-01 00:00 UTC); opus (usage limit, "
+                      "reset 2030-01-01 05:00 UTC as recorded; recorded 2030-01-01 00:00 UTC).", status)
 
-        # The recorded reset of fable passed: it is issued again, journalled as a return. Nothing proves
+        # The recorded reset of opus passed: it is issued again, journalled as a return. Nothing proves
         # that it answers; the record only says when to try.
         self.clock.advance(5 * HOUR)
         back = self.step()
-        self.assertEqual(self.models_of(back), ("fable", ["sonnet"]))
+        self.assertEqual(self.models_of(back), ("opus", ["sonnet"]))
         self.assertEqual(back.action["inputs"]["action_id"], action_id)
         self.assertEqual(self.names("model_switched")[-1],
-                         {"role": "implementer", "from": "sonnet", "to": "fable", "reason": "returned"})
+                         {"role": "implementer", "from": "sonnet", "to": "opus", "reason": "returned"})
         self.assertEqual(self.step().action["expected_revision"], back.action["expected_revision"])
         done = self.note(self.engine().submit("IMPLEMENT", back.action["expected_revision"],
-                                              self.implemented(back), model="fable"))
+                                              self.implemented(back), model="opus"))
         self.assertEqual(done.action["action"], "REVIEW")
         self.assertEqual(self.names("model_used"), [
-            {"id": action_id, "action": "IMPLEMENT", "role": "implementer", "requested": "fable", "model": "fable",
+            {"id": action_id, "action": "IMPLEMENT", "role": "implementer", "requested": "opus", "model": "opus",
              "source": "reported"},
         ])
-        # The Reviewer starts on the model that can be used now, with no switch to journal.
-        self.assertEqual(self.models_of(done), ("fable", ["sonnet"]))
+        # Opus wrote the change, so the Reviewer is preferred on fable. It is passed over: opus reviews in a
+        # fresh context, and the fallback is journalled.
+        self.assertEqual(self.models_of(done), ("opus", ["sonnet"]))
+        self.assertEqual(self.names("model_switched")[-1],
+                         {"role": "reviewer", "from": "fable", "to": "opus", "reason": "fallback"})
 
     def implemented(self, result: Any) -> str:
         write(Path(result.action["inputs"]["worktree"]) / "app.py", APP + BYE)
@@ -169,15 +173,15 @@ class ModelDirectiveTest(Runs):
         self.settings = FakeSettings({"models.return_preferred": False})
         result = self.to_implement()
         self.assertEqual(self.names("policy_recorded")[0]["origins"], {"models.return_preferred": "user"})
-        on_opus = self.limit(T5, model="fable")
-        self.assertEqual(self.models_of(on_opus), ("opus", ["sonnet"]))
+        on_fable = self.limit(T5, model="opus")
+        self.assertEqual(self.models_of(on_fable), ("fable", ["sonnet"]))
         self.clock.advance(48 * HOUR)
         later = self.step()
-        self.assertEqual(self.models_of(later), ("opus", ["sonnet"]))
+        self.assertEqual(self.models_of(later), ("fable", ["sonnet"]))
         self.assertEqual(len(self.names("model_switched")), 1)
         # The owner's resume says: try again.
-        self.assertEqual(self.models_of(self.note(self.engine().resume())), ("fable", ["opus", "sonnet"]))
-        self.assertEqual(self.names("skips_cleared"), [{"models": ["fable"]}])
+        self.assertEqual(self.models_of(self.note(self.engine().resume())), ("opus", ["fable", "sonnet"]))
+        self.assertEqual(self.names("skips_cleared"), [{"models": ["opus"]}])
         self.assertEqual(result.action["inputs"]["action_id"], later.action["inputs"]["action_id"])
 
     def test_with_return_preferred_off_a_strict_run_recovers_at_the_recorded_reset(self) -> None:
@@ -198,25 +202,25 @@ class ModelDirectiveTest(Runs):
     def test_with_return_preferred_off_every_model_at_its_limit_recovers_and_a_fallback_that_remains_is_kept(self) -> None:
         self.settings = FakeSettings({"models.return_preferred": False})
         self.to_implement()
-        self.limit(T5, model="fable")
-        on_sonnet = self.limit("2030-01-01T07:00:00Z", model="opus")
+        self.limit(T5, model="opus")
+        on_sonnet = self.limit("2030-01-01T07:00:00Z", model="fable")
         self.assertEqual(self.models_of(on_sonnet), ("sonnet", []))
         # A fallback remains: the run stays on it whatever resets, and nothing waits.
         self.clock.advance(30 * HOUR)
         self.assertEqual(self.models_of(self.step()), ("sonnet", []))
         self.assertEqual(len(self.names("model_switched")), 2)
-        # The last one goes as well. Fable and opus are past their recorded resets: with nothing else left
+        # The last one goes as well. Opus and fable are past their recorded resets: with nothing else left
         # they count again, so the run goes on at once instead of waiting for ever.
         back = self.limit(model="sonnet")
-        self.assertEqual((back.action["action"], self.models_of(back)), ("IMPLEMENT", ("fable", ["opus"])))
+        self.assertEqual((back.action["action"], self.models_of(back)), ("IMPLEMENT", ("opus", ["fable"])))
         self.assertEqual(self.names("model_switched")[-1],
-                         {"role": "implementer", "from": "sonnet", "to": "fable", "reason": "returned"})
+                         {"role": "implementer", "from": "sonnet", "to": "opus", "reason": "returned"})
         self.assertEqual(self.names("limit_recorded"), [])
         # All three at their limit until the same time: the run waits, and a wake-up after it recovers.
         self.setUp()
         self.settings = FakeSettings({"models.return_preferred": False})
         result = self.to_implement()
-        for name in ("fable", "opus", "sonnet"):
+        for name in ("opus", "fable", "sonnet"):
             waiting = self.limit(T5, model=name)
         self.assertEqual((waiting.action["action"], waiting.state["wait"]), ("NONE", "WAIT_LIMIT"))
         self.assertEqual((self.state()["limit"]["scope"], self.state()["limit"]["until"]), ("model", T5))
@@ -225,7 +229,7 @@ class ModelDirectiveTest(Runs):
         self.clock.advance(30 * HOUR)
         woken = self.wake()
         self.assertEqual((woken.action["inputs"]["action_id"], self.models_of(woken)),
-                         (result.action["inputs"]["action_id"], ("fable", ["opus", "sonnet"])))
+                         (result.action["inputs"]["action_id"], ("opus", ["fable", "sonnet"])))
 
     def test_a_wait_for_models_that_nothing_on_record_can_end_names_only_resume(self) -> None:
         self.settings = FakeSettings({"models.strict": "opus"})
@@ -342,12 +346,14 @@ class ModelDirectiveTest(Runs):
         self.assertEqual(self.names("policy_recorded")[0]["origins"],
                          {"roles.planner": "project", "roles.reviewer": "project"})
         result = self.submit(self.submit(self.answer(self.submit(result, survey_payload())), plan_payload()), {})
-        self.assertEqual(self.models_of(result), ("fable", ["opus", "sonnet"]))  # the Implementer: the run's order
+        self.assertEqual(self.models_of(result), ("opus", ["fable", "sonnet"]))  # the Implementer: its built-in order
         review = self.implement(result, {"app.py": APP + BYE})
         self.assertEqual(self.models_of(review), ("opus", ["haiku"]))
-        self.assertIn("Own lists: planner sonnet; reviewer opus, haiku.", review.text)
+        self.assertIn("planner sonnet; implementer opus, fable, sonnet; reviewer opus, haiku;", review.text)
+        # The owner's list for the Reviewer is used as it is, though opus wrote the change.
+        self.assertIn("from your list for the Reviewer, which the risk does not reorder", review.text)
         self.assertEqual(self.recovery()["last_models"],
-                         {"planner": "sonnet", "implementer": "fable", "reviewer": "opus"})
+                         {"planner": "sonnet", "implementer": "opus", "reviewer": "opus"})
         # The same saved lists under a strict run: only the strict model, for every role.
         self.setUp()
         self.settings = FakeSettings({"roles.reviewer": ["opus", "haiku"], "roles.planner": ["sonnet"]}, "project")
@@ -598,26 +604,26 @@ class HeldResultTest(Runs):
 
     def test_the_waiting_time_counts_from_the_record_that_has_no_reset_time(self) -> None:
         """An older record of the model, for another reason or with a time, does not make the wait over at once."""
-        for name, first in (("unavailable", ((), {"model": "fable", "reason": "unavailable"})),
-                            ("another time", (("2030-01-02T00:00:00Z",), {"model": "fable"}))):
+        for name, first in (("unavailable", ((), {"model": "opus", "reason": "unavailable"})),
+                            ("another time", (("2030-01-02T00:00:00Z",), {"model": "opus"}))):
             with self.subTest(before=name):
                 self.setUp()
                 self.to_implement()
                 self.limit(*first[0], **first[1])
                 self.clock.advance(HOUR + 600)  # past the waiting time of the older record, inside the lease
-                self.assertEqual(self.models_of(self.limit(model="fable"))[0], "opus")
-                self.assertEqual(self.models_of(self.step())[0], "opus")
-                self.clock.advance(HOUR + 60)
+                self.assertEqual(self.models_of(self.limit(model="opus"))[0], "fable")
                 self.assertEqual(self.models_of(self.step())[0], "fable")
+                self.clock.advance(HOUR + 60)
+                self.assertEqual(self.models_of(self.step())[0], "opus")
         # The same record again after its waiting time, in a run that does not return by itself: it counts anew.
         self.setUp()
         self.settings = FakeSettings({"models.return_preferred": False})
         self.to_implement()
-        self.limit(model="fable")
+        self.limit(model="opus")
         self.clock.advance(2 * HOUR)
-        self.limit(model="fable")
-        self.assertEqual(self.recovery()["skipped"]["fable"]["tries"], 1)
-        for other in ("opus", "sonnet"):
+        self.limit(model="opus")
+        self.assertEqual(self.recovery()["skipped"]["opus"]["tries"], 1)
+        for other in ("fable", "sonnet"):
             waits = self.limit(model=other, reason="unavailable")
         self.assertEqual(waits.state["wait"], "WAIT_LIMIT")
         self.refused_wake("no reset time is known")
@@ -743,32 +749,32 @@ class ManagerModelTest(Runs):
     """The model of the Manager's session: recorded as reported, said once, and binding only for a strict run."""
 
     def test_the_model_is_recorded_once_and_the_notice_is_not_repeated(self) -> None:
-        result = self.note(self.engine(session="session-one", manager_model="claude-opus-5-6").start(
+        result = self.note(self.engine(session="session-one", manager_model="claude-fable-5-2").start(
             {"text": "Add bye", "simulate": True, "project": "demo-1"}))
         self.assertEqual(result.action["inputs"]["model_notice"],
-                         "This session runs on opus; the run prefers fable for the Manager. Gvidanto cannot switch "
-                         "the model of a session: the owner can, with /model fable. The run continues on opus.")
+                         "This session runs on fable; the run prefers opus for the Manager. Gvidanto cannot switch "
+                         "the model of a session: the owner can, with /model opus. The run continues on fable.")
         self.assertIn("Tell the user what `inputs.model_notice` says, once.", result.guide[0])
         manager = self.recovery()["manager"]
-        self.assertEqual((manager["model"], manager["source"], manager["session"]), ("opus", "reported", "session-one"))
+        self.assertEqual((manager["model"], manager["source"], manager["session"]), ("fable", "reported", "session-one"))
         self.assertEqual(self.names("manager_model"),
-                         [{"model": "opus", "source": "reported", "preferred": "fable", "applied": False}])
+                         [{"model": "fable", "source": "reported", "preferred": "opus", "applied": False}])
         revision = self.state()["revision"]
-        again = self.note(self.engine(session="session-one", manager_model="opus[1m]").step())
+        again = self.note(self.engine(session="session-one", manager_model="fable[1m]").step())
         self.assertNotIn("model_notice", again.action["inputs"])
         self.assertEqual((self.state()["revision"], len(self.names("manager_model"))), (revision, 1))
-        self.assertIn("The Manager's model: opus, reported by the session, not verified.", again.text)
+        self.assertIn("The Manager's model: fable, reported by the session, not verified.", again.text)
         # The session changes its model: one more record, and no notice for the preferred one.
-        changed = self.note(self.engine(session="session-one", manager_model="claude-fable-5-2").step())
+        changed = self.note(self.engine(session="session-one", manager_model="claude-opus-5-6").step())
         self.assertNotIn("model_notice", changed.action["inputs"])
         self.assertEqual(self.names("manager_model")[-1],
-                         {"model": "fable", "source": "reported", "preferred": "fable", "applied": True})
+                         {"model": "opus", "source": "reported", "preferred": "opus", "applied": True})
         # The result that was out when the record moved the revision is still taken.
         self.note(self.engine(session="session-one").submit(
             "SURVEY", result.action["expected_revision"], json.dumps(survey_payload())))
         self.assertEqual(self.state()["prep"], "ASK")
         # A session that says nothing leaves the record as it is; the status says what is known.
-        self.assertEqual(self.recovery()["manager"]["model"], "fable")
+        self.assertEqual(self.recovery()["manager"]["model"], "opus")
 
     def test_what_is_not_an_identifier_of_a_model_is_refused_and_an_unknown_one_is_other(self) -> None:
         for bad in ("", "opus; rm -rf", "a" * 81, "the big model", "$(model)"):
@@ -1051,14 +1057,14 @@ class ModelWaitTextTest(Runs):
 
     def test_a_record_made_after_a_reset_passed_does_not_hide_that_a_wake_up_goes_on(self) -> None:
         self.to_implement()
-        for name in ("fable", "opus", "sonnet"):
+        for name in ("opus", "fable", "sonnet"):
             self.limit(T5, model=name)
         self.clock.advance(6 * HOUR)
         self.limit(model="sonnet", reason="unavailable")
         text = self.engine().status().text
         self.assertIn("Recovery after a usage limit: automatic within the wake-up agreement.", text)
         self.assertIn("The usage limit resets: 2030-01-01 05:00 UTC (as recorded).", text)
-        self.assertEqual(self.models_of(self.wake())[0], "fable")
+        self.assertEqual(self.models_of(self.wake())[0], "opus")
 
     def test_an_agreement_that_ends_takes_the_time_of_the_next_try_with_it(self) -> None:
         self.to_implement()
@@ -1206,7 +1212,7 @@ class ModelReportTest(Runs):
         woken = self.note(self.engine(session="wake-up-session").continue_run())
         self.assertEqual(woken.action["action"], "IMPLEMENT")
         after = self.note(self.report(woken, session="wake-up-session"))
-        self.assertEqual((after.action["action"], after.action["inputs"]["model"]), ("IMPLEMENT", "opus"))
+        self.assertEqual((after.action["action"], after.action["inputs"]["model"]), ("IMPLEMENT", "fable"))
 
     def test_everything_that_does_not_fit_what_is_out_is_refused_and_changes_no_byte(self) -> None:
         first = self.started_as()
@@ -1334,7 +1340,7 @@ class EarlierRunTest(Runs):
         self.downgrade()
         result = self.step()
         state = self.state()
-        self.assertEqual((state["schema"], state["policy"], state["recovery"]), (7, None, models.new_recovery()))
+        self.assertEqual((state["schema"], state["policy"], state["recovery"]), (8, None, models.new_recovery()))
         inputs = result.action["inputs"]
         self.assertEqual(MODEL_KEYS & set(inputs), set())
         self.assertEqual(set(with_policy.action["inputs"]) - set(inputs), MODEL_KEYS)
@@ -1418,7 +1424,7 @@ class StartSettingsTest(Runs):
         self.start()
         state = self.state()
         self.assertEqual((state["policy"], state["request"]["target_checks"], state["loop_limits"]),
-                         (models.default_policy(), "auto", {"same_error": 2, "fix_rounds": 3, "after_analysis": 1}))
+                         (models.default_policy(), "auto", {"same_error": 2, "fix_rounds": 2, "after_analysis": 1}))
 
     def test_settings_that_cannot_be_read_refuse_the_start_before_anything_is_written(self) -> None:
         class Unreadable(GvidantoError):
@@ -1749,7 +1755,7 @@ class FreshCloneTest(Runs):
         woken = self.note(wake(manager_model="sonnet").continue_run())
         self.assertEqual((woken.action["action"], woken.action["inputs"]["action_id"]),
                          ("REVIEW", result.action["inputs"]["action_id"]))
-        self.assertIn("This session runs on sonnet; the run prefers fable for the Manager.",
+        self.assertIn("This session runs on sonnet; the run prefers opus for the Manager.",
                       woken.action["inputs"]["model_notice"])
         self.assertEqual(woken.action["inputs"]["model"], "fable")  # the Reviewer's model follows the policy
         stored = self.engine().store.load(project_id)

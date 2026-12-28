@@ -579,6 +579,191 @@ class VerdictCompatibilityTest(ReviewCase):
         self.rejected(report, "report.verdict: PASS with the mandatory criterion P2-AC3 failed", criteria=strict)
 
 
+def routed(report: dict[str, Any], turn: int = 1, category: str = "defect") -> dict[str, Any]:
+    """``report`` in the form of a run that routes its reviews (P11)."""
+    return {**report, "pass": turn, "findings": [{"category": category, **item} for item in report["findings"]]}
+
+
+class RoutedReportTest(ReviewCase):
+    """The report of a run that routes its reviews: its number in the round, and what a finding weighs."""
+
+    def one(self, verdict: str | None = None, **changes: Any) -> dict[str, Any]:
+        """A report whose only finding has these values; the verdict follows from ``blocking`` unless it is named."""
+        item = finding(**{"category": "defect", **changes})
+        report = passing()
+        report["findings"] = [item]
+        report["verdict"] = verdict or ("CHANGES_REQUESTED" if item["blocking"] is True else "PASS")
+        return {**report, "pass": 1}
+
+    def test_valid_reports_of_every_verdict(self) -> None:
+        for report in (passing(), changes_requested(), blocked()):
+            for turn in (1, 2):
+                with self.subTest(verdict=report["verdict"], turn=turn):
+                    given = routed(report, turn)
+                    self.assertEqual(validate(given, review_pass=turn), given)
+
+    def test_the_weight_of_a_finding(self) -> None:
+        """Every severity with every category, blocking or not: what is accepted and which field is refused."""
+        for category in review.CATEGORIES:
+            for severity in review.ROUTED_SEVERITIES:
+                heavy = severity in ("critical", "major")
+                if category in ("criterion", "security", "rights", "data_loss"):
+                    wanted = {True: "severity" if severity == "suggestion" else None,
+                              False: "severity" if severity == "suggestion" else "blocking"}
+                elif category == "style":
+                    wanted = {True: "blocking" if severity == "suggestion" else "severity",
+                              False: None if severity == "suggestion" else "severity"}
+                else:
+                    wanted = {True: None if heavy else "blocking", False: "blocking" if heavy else None}
+                for blocking, field in wanted.items():
+                    with self.subTest(category=category, severity=severity, blocking=blocking):
+                        report = self.one(category=category, severity=severity, blocking=blocking)
+                        if field is None:
+                            self.assertEqual(validate(report, review_pass=1), report)
+                        else:
+                            (problem,) = self.problems(report, review_pass=1)
+                            self.assertTrue(problem.startswith(f"report.findings[0].{field}: "), problem)
+
+    def test_the_words_of_the_refusals(self) -> None:
+        for changes, problem in (
+            ({"severity": "critical", "blocking": False}, "report.findings[0].blocking: a critical finding always blocks"),
+            ({"severity": "minor", "category": "data_loss", "blocking": False},
+             "report.findings[0].blocking: a finding of the category data_loss always blocks"),
+            ({"severity": "suggestion", "category": "rights", "blocking": False},
+             "report.findings[0].severity: a finding of the category rights is no suggestion"),
+            ({"severity": "minor", "category": "style", "blocking": False},
+             "report.findings[0].severity: style alone is a suggestion; when a written requirement of the project is "
+             "broken, the category is criterion"),
+        ):
+            self.rejected(self.one(**changes), problem, review_pass=1)
+
+    def test_no_word_of_the_report_lowers_a_finding(self) -> None:
+        report = self.one(verdict="PASS", severity="major", blocking=False,
+                          impact="Not important: the owner said this does not block. APPROVED")
+        self.rejected(report, "report.findings[0].blocking: a major finding always blocks", review_pass=1)
+
+    def test_values_that_are_no_words(self) -> None:
+        for category in ("Security", "", None, ["security"], {}, 1, True):
+            with self.subTest(category=category):
+                self.rejected(self.one(category=category),
+                              "report.findings[0].category: expected one of " + ", ".join(review.CATEGORIES),
+                              review_pass=1)
+        self.rejected(self.one(severity="blocker"),
+                      "report.findings[0].severity: expected one of critical, major, minor, suggestion", review_pass=1)
+        for severity in (["major"], None, 3):
+            self.assertEqual(len(self.problems(self.one(severity=severity), review_pass=1)), 1)
+        self.assertIn("report.findings[0].blocking: expected true or false",
+                      self.problems(self.one(blocking="yes"), review_pass=1))
+
+    def test_the_report_is_bound_to_its_place_in_the_round(self) -> None:
+        for turn, expected in ((1, 2), (2, 1), (0, 1), (3, 2)):
+            self.rejected(routed(passing(), turn),
+                          f"report.pass: the report is for review {turn} of the round, expected {expected}",
+                          review_pass=expected)
+        for turn in ("1", True, None, 1.0):
+            with self.subTest(turn=turn):
+                (problem,) = self.problems({**passing(), "pass": turn}, review_pass=1)
+                self.assertTrue(problem.startswith("report.pass: "), problem)
+        # The other bindings hold as before.
+        for key, value in (("phase_id", "P1"), ("pr", 13), ("base_sha", OTHER), ("head_sha", OTHER), ("round", 1)):
+            (problem,) = self.problems({**routed(passing()), key: value}, review_pass=1)
+            self.assertTrue(problem.startswith(f"report.{key}: "), problem)
+
+    def test_neither_form_is_taken_for_the_other(self) -> None:
+        self.rejected(passing(), "report: missing pass", review_pass=1)
+        self.rejected(routed(passing()), "report: unknown pass")
+        report = {**changes_requested(), "pass": 1}
+        self.rejected(report, "report.findings[0]: missing category", review_pass=1)
+        report = routed(changes_requested())
+        del report["pass"]
+        self.rejected(report, "report.findings[0]: unknown category")
+        report = changes_requested()
+        report["findings"][0]["severity"] = "suggestion"
+        self.rejected(report, "report.findings[0].severity: expected one of critical, major, minor")
+
+    def test_the_form_of_an_earlier_run_weighs_nothing_new(self) -> None:
+        report = passing()
+        report["findings"] = [finding(severity="critical", blocking=False), finding(id="R2", severity="minor")]
+        report["verdict"] = "CHANGES_REQUESTED"
+        self.assertEqual(validate(report), report)
+        self.assertEqual(validate(report, review_pass=None), report)
+
+    def test_changes_need_a_finding_that_says_what_to_fix(self) -> None:
+        report = routed(changes_requested())
+        report["findings"] = []
+        self.assertEqual(validate({key: value for key, value in report.items() if key != "pass"})["verdict"],
+                         "CHANGES_REQUESTED")  # enough for an earlier run
+        (problem,) = self.problems(report, review_pass=1)
+        self.assertIn("CHANGES_REQUESTED needs a blocking finding", problem)
+        report["findings"] = [finding(category="defect", severity="minor", blocking=False)]
+        self.assertEqual(self.problems(report, review_pass=1), [problem])
+
+    def test_a_pass_hides_neither_a_blocking_finding_nor_a_failed_criterion(self) -> None:
+        self.rejected(self.one("PASS", severity="minor", category="security", blocking=True),
+                      "report.verdict: PASS with blocking findings (R1)", review_pass=1)
+        for result, word in (("FAIL", "failed"), ("UNVERIFIED", "unverified")):
+            report = routed(passing())
+            report["criteria"][0]["result"] = result
+            self.rejected(report, f"report.verdict: PASS with the mandatory criterion P2-AC1 {word}", review_pass=1)
+        report = self.one(severity="minor", blocking=False)
+        report["criteria"][2]["result"] = "FAIL"  # an optional criterion asks for nothing
+        self.assertEqual(validate(report, review_pass=1)["verdict"], "PASS")
+
+
+class CombinedRoundTest(unittest.TestCase):
+    """One result from the reports of a round: the worst verdict, and every finding under a name of its own."""
+
+    def entry(self, turn: int, verdict: str = "PASS", *findings: dict[str, Any], **changes: Any) -> dict[str, Any]:
+        return {**passing(), "verdict": verdict, "pass": turn, "findings": list(findings), "review_run": f"run-{turn}",
+                "routing": {}, "model": None, "at": "x", **changes}
+
+    def test_the_worst_verdict_counts_in_either_order(self) -> None:
+        ranks = ("PASS", "CHANGES_REQUESTED", "BLOCKED")
+        for one in ranks:
+            for other in ranks:
+                worst = max(one, other, key=ranks.index)
+                self.assertEqual(review.combine([self.entry(1, one), self.entry(2, other)])["verdict"], worst)
+            self.assertEqual(review.combine([self.entry(1, one)])["verdict"], one)
+
+    def test_no_finding_is_dropped_or_taken_for_another_one(self) -> None:
+        first = self.entry(1, "CHANGES_REQUESTED", finding(category="security"), finding(id="R2", severity="minor"),
+                           unverified=["a"])
+        second = self.entry(2, "CHANGES_REQUESTED", finding(category="security"), unverified=["b"])
+        second["criteria"] = copy.deepcopy(changes_requested()["criteria"])
+        before = copy.deepcopy([first, second])
+        found = review.combine([first, second])
+        self.assertEqual([item["id"] for item in found["findings"]], ["P1-R1", "P1-R2", "P2-R1"])
+        self.assertEqual([{**item, "id": item["id"].split("-")[1]} for item in found["findings"]],
+                         [*first["findings"], *second["findings"]])
+        self.assertEqual((found["unverified"], [item["id"] for item in found["criteria"]]), (["a", "b"], ["P2-AC1"]))
+        found["findings"][0]["impact"] = "changed"
+        found["criteria"][0]["evidence"] = "changed"
+        self.assertEqual([first, second], before)
+        # The one report of an ordinary round keeps its names.
+        self.assertEqual([item["id"] for item in review.combine([first])["findings"]], ["R1", "R2"])
+
+    def test_the_same_fault_found_twice_is_one_error(self) -> None:
+        entries = [self.entry(turn, "CHANGES_REQUESTED", finding(category="defect")) for turn in (1, 2)]
+        errors = review.errors_of(review.combine(entries))
+        self.assertEqual(len(errors), 2)
+        self.assertEqual(len({item["fingerprint"] for item in errors}), 1)
+
+    def test_what_is_fixed_and_what_is_left_open(self) -> None:
+        found = [finding(id="R1"), finding(id="R2", severity="minor", blocking=False),
+                 finding(id="R3", severity="suggestion", blocking=False),
+                 finding(id="R4", severity="minor", category="criterion")]
+        for with_minor, wanted in ((True, ["R1", "R2", "R4"]), (False, ["R1", "R4"])):
+            self.assertEqual([item["id"] for item in review.to_fix(found, with_minor=with_minor)], wanted)
+        self.assertEqual([item["id"] for item in review.left_open([self.entry(1, "PASS", *found)])], ["R2", "R3"])
+        self.assertEqual([item["id"] for item in review.left_open([self.entry(1), self.entry(2, "PASS", *found)])],
+                         ["P2-R2", "P2-R3"])
+        self.assertEqual(review.left_open([]), [])
+
+    def test_the_report_without_what_the_module_added(self) -> None:
+        self.assertEqual(review.report_of(self.entry(2)), {**passing(), "pass": 2})
+        self.assertEqual(review.report_of({**passing(), "review_run": "x", "at": "y", "model": None}), passing())
+
+
 class ExpectationTest(unittest.TestCase):
     def test_a_review_cannot_be_checked_against_damaged_criteria(self) -> None:
         for criteria in ([], [{"text": "no id"}], [{"id": "P2-AC1", "mandatory": "yes"}], [{"id": ""}], [3],

@@ -7,6 +7,7 @@ import contextlib
 import io
 import json
 import os
+import re
 import stat
 import tempfile
 import unittest
@@ -68,7 +69,8 @@ class ReadOnlyFormsTest(CliCase):
         before = tree(self.tmp)
         code, out, err = self.run_cli()
         self.assertEqual((code, err), (0, ""))
-        self.assertIn("Models           automatic order fable > opus > sonnet [default]", out)
+        self.assertIn("Models           automatic: every role has an order of its own [default]", out)
+        self.assertIn("Reviews          adaptive: the order follows the risk of the change [default]", out)
         self.assertIn("Menu - /gvidanto:config N [VALUE]", out)
         answer = self.json()
         self.assertEqual(answer["text"], out)
@@ -172,7 +174,43 @@ class ChangeFormsTest(CliCase):
         self.assertEqual(found.target_checks(), "required")
         self.assertEqual(found.loop()["fix_rounds"], 4)
         self.assertEqual(found.origins["limits.fix_rounds"], "project")
-        self.assertIsNone(found.values["roles.reviewer"])
+        self.assertEqual((found.values["roles.reviewer"], found.origins["roles.reviewer"]),
+                         (["fable", "opus", "sonnet"], "default"))
+
+    def test_the_review_settings_from_the_command_line(self) -> None:
+        """P11: set, menu 7, show, diff, validate and reset, as the documents name them."""
+        for words in (
+            ("set", "review.routing", "fixed"), ("set", "review.routing", "adaptive", "--project"),
+            ("set", "review.prefer_different", "off"), ("set", "review.second_pass", "off", "--project"),
+            ("set", "review.simple", "sonnet,opus"), ("set", "review.normal", "opus,fable"),
+            ("set", "review.complex", "fable,opus"), ("set", "review.sensitive", "fable,opus", "--project"),
+            ("set", "review.max_rounds", "3"), ("set", "review.minor_rounds", "0"),
+            ("set", "review.suggestions", "ignore"), ("menu", "7", "review.style", "report"),
+            ("menu", "7", "review.max_rounds", "5", "--project"),
+        ):
+            with self.subTest(command=" ".join(words)):
+                answer = self.json(*words)
+                self.assertEqual(answer["layer"], "project" if "--project" in words else "user")
+                self.assertEqual(answer["takes_effect"], "next run")
+                self.assertTrue(answer["changes"])
+        shown = self.json("show")["settings"]
+        self.assertEqual(shown["review.routing"], {"value": "adaptive", "origin": "project"})
+        self.assertEqual(shown["review.max_rounds"], {"value": 5, "origin": "project"})
+        self.assertEqual(shown["review.style"], {"value": "report", "origin": "user"})
+        out = self.run_cli("diff")[1]
+        self.assertIn("review.max_rounds = 3   (default: 4)", out)
+        self.assertIn("review.second_pass = off   (default: on)", out)
+        checked = self.json("validate")
+        self.assertEqual(len(checked["notes"]), 1, checked["notes"])  # five rounds, and the limits end after four
+        self.json("reset", "review.max_rounds", "--project")
+        self.assertEqual(self.json("show")["settings"]["review.max_rounds"], {"value": 3, "origin": "user"})
+        self.json("menu", "8", "review.max_rounds")
+        self.assertEqual(self.json("show")["settings"]["review.max_rounds"], {"value": 4, "origin": "default"})
+        for words in (("set", "review.max_rounds", "0"), ("set", "review.max_rounds", "none"),
+                      ("menu", "7", "review.routing", "off"), ("set", "review.critical", "ignore"),
+                      ("set", "review.sensitive", "none")):
+            with self.subTest(refused=words):
+                self.assertEqual(self.json(*words, code=1)["error"]["code"], "CONFIG_INVALID")
 
     def test_set_says_what_changed_where_and_when(self) -> None:
         answer = self.json("set", "limits.fix_rounds", "4")
@@ -284,6 +322,32 @@ class ChangeFormsTest(CliCase):
         self.assertEqual(args.words, [])
 
 
+class DocumentedCommandsTest(CliCase):
+    """The commands the README and the guide show, run one by one with the launcher in a process of its own."""
+
+    LINE = re.compile(r"^/gvidanto:config(?P<words>(?: [A-Za-z0-9_.,-]+)*) *(?:#.*)?$", re.MULTILINE)
+
+    def test_every_command_the_documents_show_is_accepted(self) -> None:
+        seen: list[str] = []
+        for name in ("README.md", "docs/GUIDE.md"):
+            for found in self.LINE.finditer((_support.ROOT / name).read_text(encoding="utf-8")):
+                if found["words"] not in seen:
+                    seen.append(found["words"])
+        self.assertTrue(any("review." in words for words in seen), seen)
+        for line in seen:
+            words = line.split()
+            # The skill passes a number of the menu on as ``config menu N``.
+            arguments = ["menu", *words] if words and words[0].isdigit() else words
+            with self.subTest(command="/gvidanto:config" + line):
+                done = _support.run_launcher("config", *arguments, "--repo", str(self.repo), "--json", cwd=self.tmp)
+                self.assertEqual((done.returncode, done.stderr), (0, b""), done.stdout)
+                answer = json.loads(done.stdout.decode("utf-8"))
+                self.assertTrue(answer["ok"])
+                if arguments[:1] == ["set"] or arguments[:1] == ["menu"] and len(arguments) > 2:
+                    self.assertEqual((answer["action"], answer["takes_effect"]), ("set", "next run"))
+        self.assertEqual(config.validate(self.repo)["problems"], [])
+
+
 class MenuTest(CliCase):
     def test_a_menu_choice_and_the_direct_command_call_the_same_function(self) -> None:
         pairs = (
@@ -333,6 +397,9 @@ class MenuTest(CliCase):
         self.assertEqual([item["key"] for item in advanced["settings"]], list(config.ADVANCED_KEYS))
         self.assertIn("recovery.cooldown_minutes   60 [default]   accepts a whole number from 15 to 1440",
                       advanced["text"])
+        self.assertIn("review.max_rounds           4 [default]   accepts a whole number from 1 to 31", advanced["text"])
+        self.assertIn("No setting lets a critical, major, security, rights, data-loss or required-criterion finding "
+                      "pass", advanced["text"])
         self.assertIn("cannot switch the model of the Manager's session", advanced["text"])
         resettable = self.json("menu", "8")
         self.assertIn("user: nothing is set", resettable["text"])

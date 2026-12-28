@@ -6,7 +6,7 @@ import copy
 import unittest
 
 import _support  # noqa: F401
-from gvidanto import expert, review, state, verify
+from gvidanto import expert, models, review, state, verify
 from gvidanto import loop as loops
 from gvidanto.errors import ValidationError
 from gvidanto.textutil import normalize_output
@@ -198,6 +198,19 @@ class LoopTest(unittest.TestCase):
         self.assertIsNone(assigned)
         self.assertEqual(loop["unsuccessful"], 1)
 
+    def test_an_upheld_dispute_is_not_counted_where_the_review_rounds_are_limited(self):
+        """P11: nothing was fixed and nothing reviewed again; the failure is still recorded."""
+        loop = fresh()
+        self.failure(loop, SHA_A, fix=False, source="review")
+        entry, assigned = loops.record_failure(loop, source="dispute", sha=SHA_A, errors=[error()], fix=False,
+                                               same_error=2, now=NOW, dispute_counts=False)
+        self.assertEqual((entry["counted"], assigned, loop["unsuccessful"]), (False, None, 0))
+        self.assertEqual([item["source"] for item in loop["failures"]], ["review", "dispute"])
+        # Only a dispute is exempt: a fix that failed counts whatever the caller says about disputes.
+        entry, _ = loops.record_failure(loop, source="review", sha=SHA_B, errors=[error()], fix=True, same_error=2,
+                                        now=NOW, dispute_counts=False)
+        self.assertEqual((entry["counted"], loop["unsuccessful"]), (True, 1))
+
     def test_fix_rounds_lead_to_an_analysis_then_after_analysis_to_the_owner(self):
         loop = fresh()
         self.failure(loop, SHA_A, fix=False)
@@ -219,6 +232,18 @@ class LoopTest(unittest.TestCase):
         """What the owner's answer "fix" records (``Engine.answer``)."""
         loop["owner_rounds"] += 1
         loop["owner_since"] = loop["unsuccessful"]
+
+    def test_by_default_the_expert_comes_after_two_unsuccessful_fixes(self):
+        """P11: first review, two fixes, the expert, one last fix, then the owner."""
+        loop, seen = state.new_loop(), []
+        for number in range(1, 5):
+            loops.record_failure(loop, source="review", sha=str(number) * 40, fix=number > 1, same_error=2, now=NOW,
+                                 round=number, errors=[{"fingerprint": f"{number:016d}", "label": f"error {number}"}])
+            seen.append(loops.outcome(loop, state.LOOP_DEFAULTS))
+            if seen[-1] == loops.OUTCOME_ANALYZE:
+                loop["analyses"].append({"n": 1})
+                loop["since_analysis"] = 0
+        self.assertEqual(seen, [loops.OUTCOME_FIX, loops.OUTCOME_FIX, loops.OUTCOME_ANALYZE, loops.OUTCOME_STOP])
 
     def test_a_round_the_owner_granted_is_one_round_and_the_stop_comes_back(self):
         """P4-AC9: the owner's answer "fix" grants one round; when it fails, the run stops again."""
@@ -338,9 +363,12 @@ class LoopTest(unittest.TestCase):
 
 class LimitsTest(unittest.TestCase):
     def test_defaults_and_overrides(self):
-        self.assertEqual(state.loop_limits(), {"same_error": 2, "fix_rounds": 3, "after_analysis": 1})
+        self.assertEqual(state.loop_limits(), {"same_error": 2, "fix_rounds": 2, "after_analysis": 1})
         self.assertEqual(state.loop_limits({"fix_rounds": 5}), {"same_error": 2, "fix_rounds": 5, "after_analysis": 1})
         self.assertEqual(state.loop_limits({"after_analysis": 0})["after_analysis"], 0)
+        # The first review, the fixes and the one after the analysis are the review rounds a run has by default.
+        limits = state.loop_limits()
+        self.assertEqual(1 + limits["fix_rounds"] + limits["after_analysis"], models.REVIEW_DEFAULTS["max_rounds"])
 
     def test_bad_limits_are_refused_with_every_problem(self):
         cases = (
