@@ -1537,7 +1537,8 @@ class Engine(recovering.Recovery, Merging, Rounds):
                 moved = self._moved_head(new)
                 if moved is not None:
                     events.append(_block(new, "pr_head", now=now, detail=moved, recheck=True))
-                elif self._overdue(new, now):
+                elif not limited and self._overdue(new, now):
+                    # A Reviewer the usage limit stopped did not fail: the same review goes on.
                     events += self._review_overdue(new, now)
         settle(new, now)
         lease_events = self._take_lease(new, now)

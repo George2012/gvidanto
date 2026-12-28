@@ -186,6 +186,7 @@ class TechnicalReviewTest(Disputes):
     def test_a_limit_between_costs_no_round_and_no_retry(self) -> None:
         result = self.to_review()
         self.engine().limit()
+        self.clock.advance(3 * lease.AGENT_SECONDS)
         again = self.note(self.engine().resume())
         self.assertEqual(again.action["inputs"]["action_id"], result.action["inputs"]["action_id"])
         self.assertIsNone(self.record()["technical"])
