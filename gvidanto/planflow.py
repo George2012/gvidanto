@@ -48,6 +48,9 @@ def read_plan(text: str, plan_text: str | None) -> intake.Detection:
 
 def choose(found: intake.Detection, mode: str, *, explicit: bool) -> intake.Detection:
     """The input mode of a run under the plan mode of its settings (``auto``, ``fixed``, ``generated``)."""
+    if mode == "generated" and found.recommended == "text":
+        # Steps that most likely reproduce a defect are no input of a plan as stages; they stay in the request.
+        return dataclasses.replace(found, ambiguous=[], alternative=[], alternative_unread=[])
     if mode == "generated" and found.mode == "PLAN":
         return dataclasses.replace(
             found, mode="GOAL", stages=found.alternative or found.stages, ambiguous=[], alternative=[],

@@ -191,6 +191,23 @@ class ReadingTest(PlanScenario):
         self.assertEqual(planned.action["inputs"]["answers"], [])  # no requirement of the product
         self.assert_refused(ValidationError, lambda: self.submit(planned, source_plan_payload()), "stage P3")
 
+    def test_a_plan_of_many_criteria_can_be_checked(self) -> None:
+        text = "".join(f"## Phase {n}: S{n}\nCriteria:\n" + "".join(f"- c{n}.{m}\n" for m in range(15)) for n in range(1, 41))
+        self.commit_plan(text)
+        result = self.start("Carry out the plan", plan_file="docs/plan.md")
+        phases = [{"id": stage["id"], "title": stage["title"], "result": "r", "boundaries": "b", "criteria": [
+            {"id": f"{stage['id']}-AC{number}", "text": text, "origin": "source"}
+            for number, text in enumerate(stage["criteria"], start=1)]} for stage in result.action["inputs"]["stages"]]
+        checked = self.submit(result, {"goal": "g", "phases": phases})
+        self.assertEqual(len(checked.action["inputs"]["requirements"]), 640)
+        self.assertEqual(self.submit(checked, scripted.plan_review(checked.action["inputs"])).action["action"], "SHOW_PLAN")
+
+    def test_the_steps_of_a_defect_are_no_input_of_a_generated_plan(self) -> None:
+        self.commit_plan("When I export, it fails:\n\nStep 1: open the app\nStep 2: click export\nStep 3: see an empty file\n")
+        result = self.start("Fix it", plan_file="docs/plan.md", plan_mode="generated")
+        detection = self.state()["detection"]
+        self.assertEqual((result.action["action"], detection["stages"], detection.get("unread", [])), ("SURVEY", [], []))
+
     def test_the_owner_may_say_that_it_is_text(self) -> None:
         self.commit_plan(UNSURE)
         result = self.answer(self.start("Carry out the plan", plan_file="docs/plan.md"), {"M-stages": "text"})

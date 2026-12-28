@@ -22,7 +22,7 @@ STATUSES = ("covered", "excluded", "gap", "none")
 SOURCES = ("request", "plan", "answer")
 #: Corrections by the Planner before the Expert is asked, and the Expert before the owner.
 MAX_CORRECTIONS = 2
-#: Entries of one report. A longer list is no check a person could follow.
+#: Entries of one report beside three times the ones the module demands: a long list of its own is no check anybody follows.
 MAX_ROWS = 500
 
 _REPORT_KEYS = {"project_id", "plan_version", "verdict", "coverage", "gaps"}
@@ -30,7 +30,7 @@ _ROW_KEYS = {"requirement", "source", "status", "phase", "criteria", "checks", "
 _GAP_KEYS = {"id", "requirement", "problem", "correction"}
 _SETTLED_KEYS = {"project_id", "plan_version", "results"}
 _RESULT_KEYS = {"gap", "outcome", "explanation"}
-_GAP_ID = re.compile(r"^G[1-9][0-9]{0,2}\Z")
+_GAP_ID = re.compile(r"^G[1-9][0-9]{0,4}\Z")
 
 
 def _is_text(value: Any) -> bool:
@@ -98,11 +98,12 @@ def validate_review(obj: Any, *, state: dict[str, Any]) -> dict[str, Any]:
     if obj["verdict"] not in VERDICTS:
         problems.append(f"report.verdict: expected {' or '.join(VERDICTS)}")
     phases = {phase["id"]: phase for phase in state["plan"]["phases"]}
+    limit = MAX_ROWS + 3 * len(wanted(state))
     decided, unclear = answered(state), [item["id"] for item in planning.unread(state)]
     rows: list[dict[str, Any]] = []
     raw = obj["coverage"]
-    if not isinstance(raw, list) or not raw or len(raw) > MAX_ROWS:
-        problems.append(f"report.coverage: expected 1 to {MAX_ROWS} requirements")
+    if not isinstance(raw, list) or not raw or len(raw) > limit:
+        problems.append(f"report.coverage: expected 1 to {limit} requirements")
         raw = []
     for index, item in enumerate(raw):
         where = f"report.coverage[{index}]"
@@ -139,7 +140,7 @@ def validate_review(obj: Any, *, state: dict[str, Any]) -> dict[str, Any]:
         if not any(_begins(row["requirement"], item["id"]) for row in rows):
             what = "answer to" if item["source"] == "answer" else "requirement"
             problems.append(f"report.coverage: the {what} {item['id']} is missing; start its row with {item['id']}")
-    gaps = _gaps(problems, obj["gaps"])
+    gaps = _gaps(problems, obj["gaps"], limit)
     marked = sum(1 for row in rows if row["status"] == "gap")
     if obj["verdict"] == "PASS" and (gaps or marked):
         problems.append("report.verdict: PASS does not go with a gap")
@@ -150,10 +151,10 @@ def validate_review(obj: Any, *, state: dict[str, Any]) -> dict[str, Any]:
     return {"verdict": obj["verdict"], "coverage": rows, "gaps": gaps}
 
 
-def _gaps(problems: list[str], raw: Any) -> list[dict[str, str]]:
+def _gaps(problems: list[str], raw: Any, limit: int) -> list[dict[str, str]]:
     found: list[dict[str, str]] = []
-    if not isinstance(raw, list) or len(raw) > MAX_ROWS:
-        problems.append("report.gaps: expected a list")
+    if not isinstance(raw, list) or len(raw) > limit:
+        problems.append(f"report.gaps: expected a list of at most {limit}")
         return found
     for index, item in enumerate(raw):
         where = f"report.gaps[{index}]"
