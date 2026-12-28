@@ -434,7 +434,7 @@ class OwnerAnswerTest(Scenario):
         # What does not fit is refused, and nothing changes.
         engine = self.engine
         self.assert_refused(ValidationError, lambda: engine().answer("approve", revision, {"quote": "merge it"}),
-                            "choice: expected one of fix, stop-phase")
+                            "choice: expected one of fix, stop-phase, accept-unconfirmed")
         self.assert_refused(ValidationError, lambda: engine().answer("fix", revision, {"quote": " "}))
         self.assert_refused(ValidationError, lambda: engine().answer("fix", revision, {"quote": "x", "grant": "merge"}))
         self.assert_refused(ValidationError, lambda: engine().answer("fix", True, {"quote": "x"}))
