@@ -771,7 +771,7 @@ lists every key.
 
 | Skill | What it does |
 | --- | --- |
-| `/gvidanto:doctor` | Read-only diagnostics of the environment and the repository; changes nothing |
+| `/gvidanto:doctor` | Read-only diagnostics of the environment and the repository; changes nothing. With `--fix`, typed by you, it first moves aside what interrupted commands left, and logs it |
 | `/gvidanto:start` | Start a run from a goal or a plan. Where the project already holds a run it shows that run, or says why the request does not match it; it never continues it |
 | `/gvidanto:status` | Read-only: where the run stands, what it waits for, what comes next |
 | `/gvidanto:pause` | Pause before the next external action; closes and deletes nothing |

@@ -41,7 +41,11 @@ session runs.
   then `py -3`, when `python3` is not found). It needs Python 3.11 or newer
   and uses the standard library only.
 - **Git and the GitHub CLI.** The module starts `git` and `gh api`, and for
-  `/gvidanto:doctor` also `gh --version` and `claude --version`. Git must be
+  `/gvidanto:doctor` also `gh --version` and `claude --version`, and it runs
+  `python3`, `python` and `py -3` once each with a fixed line that prints the
+  version, to see whether these names start a Python at all. On macOS and
+  other systems without `/proc` the module asks `ps` when a process started.
+  Git must be
   2.32 or newer: an older Git ignores the settings with which the module
   switches hooks and credential helpers off, and `/gvidanto:doctor` fails on
   one. Only the doctor checks the version of Git; a run does not, so run
@@ -281,12 +285,15 @@ module keeps out of Git through a line in `.git/info/exclude`:
 | `.gvidanto/run/<run>/` | Working files: the briefs for the agents and their answers, a copy of the source of the target branch for the Planner, and for each review a copy of the source, the diff and the check results |
 | `.gvidanto/work/<run>/<phase>` | The Git work tree in which the Implementer changes files |
 | `.gvidanto/sim/` | Simulated pull requests of a run started with `--simulate` |
-| `.gvidanto/store.lock` with its guard `.gvidanto/store.lock.break`, and with `--store-branch` `.gvidanto/branch-store.json` and `.gvidanto/branch-copy-claim` | Bookkeeping of the store: which session writes at the moment, which commit of the service branch the folder holds, and which command made that copy. No text of yours |
+| `.gvidanto/store.lock` with its guard `.gvidanto/store.lock.break`, and with `--store-branch` `.gvidanto/branch-store.json` and `.gvidanto/branch-copy-claim` | Bookkeeping of the store: which session writes at the moment, which commit of the service branch the folder holds, and which command made that copy. The lock names its process by number and start time and the machine by a short hash. No text of yours |
+| `.gvidanto/making/`, and `.making-<phase>.json` beside a phase work tree | Which directory a command is filling right now, by which process. No text of yours |
+| `.gvidanto/quarantine/` and `.gvidanto/repairs.jsonl` | What was moved aside because the command that made it was cut off (unfinished copies of your source, old locks), and one line for each repair with the way back. Nothing removes them by itself |
 | Your repository's `.git` | Local branches `gvidanto/...`, the records of the work trees, the fetched commits, and the exclude line |
 
 Your own checkout, its index and the branch you are on are never changed.
 The fallback installation, when you use it, writes the plugin's files into
-`.claude/` of the project and records what it wrote.
+`.claude/` of the project and records what it wrote. While it works, copies
+of the files it replaces lie in `.claude/gvidanto-transaction/`.
 
 Since version 0.4.0 the module reads the whole change of a phase with `git
 diff` on your machine before each review round, to tell how risky it is. Of
@@ -307,7 +314,8 @@ reading and showing them creates no file and no directory.
 | The settings directory: the one `GVIDANTO_CONFIG_HOME` names when it is set; else `%APPDATA%\gvidanto` on Windows, `~/Library/Application Support/gvidanto` on macOS, and `$XDG_CONFIG_HOME/gvidanto` or `~/.config/gvidanto` elsewhere | Created for your user only on POSIX systems. A directory inside the project or the plugin is refused |
 | `config.json` there | Your preferences for every project: keys and values of a closed vocabulary (model aliases, `on` or `off`, a word of a short list, a whole number), a revision and a time. No command, path, address, credential or free text can be stored |
 | `projects/<digest>.json` there | Your override for one project: the same kind of keys and values, the identity of the project (the host, owner and name of its `origin` on GitHub as Git reports it, or else the path of its top level) and the path of the checkout the file was last saved from |
-| `config.lock` there, with its guard `config.lock.break`, while a setting is written | Bookkeeping; no text of yours |
+| `config.lock` there, with its guard `config.lock.break`, while a setting is written | Bookkeeping: the process and a short hash of the machine; no text of yours |
+| `repairs.jsonl` and `quarantine/` there, after a repair | The lock of a process that ended, and a line about it |
 
 The settings are never sent anywhere, never committed (they are not in the
 project), never packaged and not touched by an update of the plugin. The
