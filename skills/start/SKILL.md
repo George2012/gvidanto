@@ -188,7 +188,7 @@ A project has one run at a time, and `start` never continues it (D-113).
   `error.problems`.
 
 In both cases stop there. Do not run `step`, `submit`, `resume`, `continue`,
-`answer`, `order`, `limit` or `archive`, do not start an agent, and do not edit the request to make it fit.
+`answer`, `order`, `limit`, `model-report` or `archive`, do not start an agent, and do not edit the request to make it fit.
 The options of the request, `--models`, `--strict-model` and `--recovery`
 among them, are for a new run: they change nothing of the run that exists.
 The run is continued only when the user then asks for that, with

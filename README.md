@@ -273,8 +273,8 @@ that.
   order. When your limit is reached for every model, or its reach is not
   known, the run keeps its saved state and waits; the action that was cut
   off is issued again after `/gvidanto:resume`, or after a wake-up you
-  agreed to once the limit is over as recorded (simulated only: no session
-  has reached a real limit yet). Gvidanto never enables or spends paid
+  agreed to once the limit is over as recorded (simulated only: the
+  plugin has met no real limit yet). Gvidanto never enables or spends paid
   usage credits to get past a limit.
 - `--plan-only` and `--simulate` start agents too, but write nothing to
   GitHub (a plan-only run started with `--store-branch` does push its

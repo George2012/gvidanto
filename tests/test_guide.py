@@ -439,6 +439,9 @@ class ModelDirectiveTest(unittest.TestCase):
         self.assertEqual(lines.count(guide.REPORT_UNTIL), 1)
         self.assertIn("--reason limit", lines[lines.index(guide.REPORT_UNTIL) - 1])
         self.assertIn("never guess a time", guide.REPORT_UNTIL)
+        (stale,) = [line for line in lines if line.startswith(guide.REPORT_STALE)]
+        self.assertTrue(stale.endswith('gvidanto.py" step --repo "${CLAUDE_PROJECT_DIR}" --session session-one --json'))
+        self.assertNotIn(guide.REPORT_OWNER, lines)
         self.assertIn(guide.NO_PAID_USAGE, lines)
         self.assertIn("The module falls back in this order when a model is recorded: opus, sonnet. The answer "
                       "names the model to use next and the commands that belong to it.", lines)
@@ -452,6 +455,12 @@ class ModelDirectiveTest(unittest.TestCase):
         for word in ("accept the prompt", "enable extra usage to continue", "buy", "upgrade"):
             self.assertNotIn(word, text.lower())
 
+    def test_a_call_without_a_session_is_given_no_command_the_module_would_refuse(self) -> None:
+        lines = guide.for_action(self.directed())
+        self.assertNotIn(" model-report ", "\n".join(lines))
+        self.assertIn(guide.REPORT_OWNER, lines)
+        self.assertIn("Pass `inputs.model` (fable)", lines[1])
+
     def test_a_strict_policy_and_a_last_model_have_no_fallback(self) -> None:
         strict = guide.for_action(self.directed(model="opus", model_fallbacks=[], model_policy="strict",
                                                 model_preferred="opus", model_report_args=self.records("opus")))
@@ -464,7 +473,7 @@ class ModelDirectiveTest(unittest.TestCase):
     def test_a_command_that_cannot_be_trusted_is_not_printed(self) -> None:
         records = self.records("fable")
         records["paid"] = ["model-report", "--model", "fable; rm -rf /", "--json"]
-        lines = guide.for_action(self.directed(model_fallbacks=[], model_report_args=records))
+        lines = guide.for_action(self.directed(model_fallbacks=[], model_report_args=records), session="session-one")
         self.assertEqual(len([line for line in lines if " model-report " in line and "exactly this command" in line]), 2)
         self.assertNotIn("rm -rf", "\n".join(lines))
 

@@ -91,7 +91,8 @@ class ModelDirectiveTest(Runs):
             self.assertEqual(args, ["model-report", "--action", "SURVEY", "--revision", "0", "--model", "fable",
                                     "--reason", reason, "--json"])
             self.assertTrue(all(re.match(r"^[A-Za-z0-9._/-]+\Z", arg) for arg in args))
-        text = "\n".join(result.guide)
+        self.assertIn(guide.REPORT_OWNER, result.guide)  # this call named no session, so it may report nothing
+        text = "\n".join(guide.for_action(result.action, session="session-one", manager_option=True))
         for part in ("Pass `inputs.model` (fable) as the `model` parameter of the agent tool",
                      "do not pick a model yourself", "do not try it again", "model-report --repo", "--model fable --reason limit",
                      "--model fable --reason unavailable", "--model fable --reason paid", guide.NO_PAID_USAGE,
@@ -728,6 +729,15 @@ class ModelReportTest(Runs):
         self.note(self.engine(session="session-two").resume())
         self.assert_refused(LeaseHeld, lambda: self.report(on_opus, revision=self.state()["revision"]))
         self.assertEqual(self.state()["lease"]["owner"], "session-two")
+
+    def test_after_a_save_in_between_one_step_names_the_command_that_is_valid(self) -> None:
+        first = self.started_as()
+        self.assertEqual(self.engine(session="session-one").hook_session_start("claude-opus-5-6"), "manager_recorded")
+        self.assert_refused(StaleRevision, lambda: self.report(first))
+        self.assertIn(guide.REPORT_STALE, "\n".join(first.guide))
+        again = self.note(self.engine(session="session-one").step())
+        self.assertEqual(again.action["inputs"]["model"], "fable")
+        self.assertEqual(self.note(self.report(again)).action["inputs"]["model"], "opus")
 
     def test_a_save_that_slips_in_after_the_check_wins(self) -> None:
         first = self.started_as()

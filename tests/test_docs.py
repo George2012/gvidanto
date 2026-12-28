@@ -489,6 +489,13 @@ class HooksAndSettingsDisclosureTest(unittest.TestCase):
                 with self.subTest(page=name, needed=needed):
                     self.assertIn(needed, flat)
 
+    def test_a_table_of_the_verification_report_is_not_cut_by_an_empty_line(self) -> None:
+        """A row after an empty line renders as plain text: every table starts with its heading and rule."""
+        lines = text_of("docs/VERIFICATION.md").splitlines()
+        for number, line in enumerate(lines[:-1]):
+            if line.startswith("|") and (number == 0 or not lines[number - 1].startswith("|")):
+                self.assertTrue(lines[number + 1].startswith("| ---"), f"line {number + 1}: {line[:60]}")
+
     def test_the_skills_approve_what_the_privacy_page_lists(self) -> None:
         """The page names the commands start and resume approve; the frontmatter is the fact."""
         flat = " ".join(text_of("docs/PRIVACY.md").split())

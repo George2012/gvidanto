@@ -680,8 +680,8 @@ def _models(
         },
         "manager": manager_view,
         "owner": {
-            # ``limit`` typed by the owner or sent by the Manager's session; a record the module derived
-            # itself when the last model of a role was passed over is not one.
+            # ``limit`` of the owner. A wait the module derived, because a report of the Manager or an
+            # earlier record left a role without a model, is not one.
             "manual_limit_records": known(sum(
                 1 for entry in limits if entry.get("source", "owner") == "owner" and entry.get("derived") is not True)),
             "resumes_ending_limit": known(len(resumed)),

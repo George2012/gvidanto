@@ -921,7 +921,9 @@ against: the session holds the lease of the run; the run stands at the revision
 the action was issued at; it waits for exactly that agent action and is neither
 paused nor at a limit; and the model is the one that action was issued with. A
 report of another session, a second or late copy of one, and a report about
-any other model are refused and change nothing. What the report says about the
+any other model are refused and change nothing. When the run was only saved in
+between, as by a session start that a hook noted, the guide has the Manager ask
+for the step once more and report with the command of that answer. What the report says about the
 host is the Manager's word and is not verified; a reset time is added only
 when the host's message states one. `limit` is a separate command, yours: it
 can be recorded from any session or terminal, it ends the lease of whoever

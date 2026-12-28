@@ -75,6 +75,15 @@ _RUN_WITH_MODEL_OR_MANAGER = (
 )
 
 #: What the Manager never does about paid usage, whatever a prompt of the host offers.
+REPORT_STALE = (
+    "When that command answers `STALE_REVISION`, the run was saved in between and nothing was recorded. This is no "
+    "stop: run the following command once and follow its answer, which names the model and the commands that are "
+    "valid now:"
+)
+REPORT_OWNER = (
+    "This call named no session, and only the session that manages the run reports a model. Show the user what the "
+    "host said: the owner records it with the command `limit --model`."
+)
 REPORT_UNTIL = (
     "To that command, and only to that one, you may add `--until <time>` before `--json` when the message of the host "
     "states when the limit of this model resets, with its time zone: the time in UTC, such as 2030-01-31T18:00:00Z. "
@@ -107,21 +116,26 @@ def _model(inputs: Mapping[str, Any], launcher_hint: str, session: str | None) -
         f"Pass `inputs.model` ({model}) as the `model` parameter of the agent tool for this subagent. The module "
         "chose it from the policy of the run: do not pick a model yourself.",
         "If the host refuses that model for this account or organisation, or says that the usage limit of that "
-        "model is reached, do not try it again and do not choose another model yourself: record what happened "
-        "with the matching command below, and follow the answer. It names the model to use next, or says that "
-        "the run waits.",
+        "model is reached, do not try it again and do not choose another model yourself"
+        + (": record what happened with the matching command below, and follow the answer. It names the model to use "
+           "next, or says that the run waits." if session is not None else "."),
     ]
     said = {
         "limit": f"When the usage limit of {model} is reached",
         "unavailable": f"When {model} is not offered to this account, organisation or host",
         "paid": f"When {model} could only be used on paid usage credits",
     }
-    for reason, text in said.items():
+    for reason, text in said.items() if session is not None else ():
         line = command(own.get(reason), launcher_hint=launcher_hint, session=session)
         if line is not None:
             lines.append(f"{text}, run exactly this command: {line}")
             if reason == "limit":
                 lines.append(REPORT_UNTIL)
+    if session is None:
+        lines.append(REPORT_OWNER)  # the module takes a report only from a named session
+    else:
+        again = command(["step", "--json"], launcher_hint=launcher_hint, session=session)
+        lines.append(f"{REPORT_STALE} {again}")
     lines.append(NO_PAID_USAGE)
     fallbacks = inputs.get("model_fallbacks")
     if inputs.get("model_policy") == "strict":
@@ -322,5 +336,6 @@ def for_existing_run() -> list[str]:
     ]
 
 
-__all__ = ["DEFAULT_LAUNCHER", "FALLBACK_LAUNCHER", "MANAGER_OPTION", "NO_PAID_USAGE", "REPORT_UNTIL", "REPO_ARGUMENT",
+__all__ = ["DEFAULT_LAUNCHER", "FALLBACK_LAUNCHER", "MANAGER_OPTION", "NO_PAID_USAGE", "REPORT_OWNER", "REPORT_STALE",
+           "REPORT_UNTIL", "REPO_ARGUMENT",
            "command", "for_action", "for_existing_run", "for_status", "launcher_for"]
