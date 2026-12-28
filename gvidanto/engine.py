@@ -960,6 +960,8 @@ class Engine(recovering.Recovery, Holding, Merging, Rounds):
             lease_events += self._apply_manager(state, now)
             settle(state, now)
             lease_events += self._hold_for_agent(state, now)
+            if state["recovery"]["issue"] is not None:
+                state["recovery"]["issue"]["revision"] = state["revision"]  # creating a run does not count it up
 
             workspace.ensure_excluded(self.project, runner=self.runner)
             first = next_action(state)
