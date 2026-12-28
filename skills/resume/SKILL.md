@@ -80,6 +80,12 @@ python3 "${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py" resume --repo "${CLAUDE_PROJ
 
 Naming a language answers no question and grants nothing.
 
+When the run is stopped because the Reviewer could not verify the change, and
+the user writes what was missing, add their own words to the same file as
+`{"evidence": "..."}` (with `language` beside it when both apply) and run that
+command. It is data for the next Reviewer: never add a view, a verdict or a
+credential to it.
+
 With the answer of the module:
 
 1. If `ok` is `false`, show `error.message` (and `error.problems`) to the user

@@ -58,3 +58,10 @@ change, and two reviews by agents are no security audit. What always blocks a
 merge (critical and major findings, and every finding about a required
 criterion, security, rights or lost data) is checked by the module and cannot
 be switched off by a setting.
+
+Since version 0.5.0 an Expert may propose a test in a dispute. The module runs
+it only as a check the owner agreed to, inside `bwrap` with no network and
+nothing of the user in reach, and tries the isolation before every use; a way
+out of that copy, or an experiment that runs where the isolation was not
+proven, is a vulnerability. The files an Implementer asks to rename or delete
+are moved by the module inside the work tree of the phase only.

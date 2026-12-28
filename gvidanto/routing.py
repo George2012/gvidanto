@@ -72,8 +72,25 @@ def plan_round(state: Mapping[str, Any], record: Mapping[str, Any], found: Mappi
 
 
 def round_reviews(record: Mapping[str, Any]) -> list[dict[str, Any]]:
-    """The reports of the current round, in the order of their passes."""
-    return [entry for entry in record["reviews"] if entry["round"] == record["round"]]
+    """The reports of the current round, in the order of their passes, without the ones that were replaced."""
+    return [entry for entry in record["reviews"] if entry["round"] == record["round"] and not entry.get("replaced")]
+
+
+#: How many replacements in a row may fail for one review before the owner is asked (F08).
+TECHNICAL_RETRIES = 2
+
+
+def technical(record: Mapping[str, Any]) -> dict[str, Any]:
+    """The technical attempts at the review that is due; a fresh record when there was none.
+
+    They belong to one review of one round and are no review round: a
+    Reviewer that could not work judged nothing (R-REVIEW-9).
+    """
+    found = record.get("technical")
+    due = {"round": record["round"], "pass": next_pass(record)}
+    if found is not None and all(found[key] == value for key, value in due.items()):
+        return dict(found, avoid=list(found["avoid"]))
+    return {**due, "asked": 0, "failures": 0, "avoid": [], "evidence": None}
 
 
 def passes(record: Mapping[str, Any]) -> int:
@@ -88,9 +105,14 @@ def next_pass(record: Mapping[str, Any]) -> int:
 
 
 def completed_rounds(record: Mapping[str, Any]) -> int:
-    """The rounds of a phase that have every report. An updated review of the same commit is a round of its own."""
-    earlier = {entry["round"] for entry in record["reviews"] if entry["round"] < record["round"]}
-    return len(earlier) + (1 if record["round"] and len(round_reviews(record)) >= passes(record) else 0)
+    """The rounds of a phase that have every report. An updated review of the same commit is a round of its own.
+
+    A report that could not judge the change (``BLOCKED``) completes nothing.
+    """
+    judged = [entry for entry in record["reviews"] if entry["verdict"] != "BLOCKED"]
+    earlier = {entry["round"] for entry in judged if entry["round"] < record["round"]}
+    now = [entry for entry in judged if entry["round"] == record["round"]]
+    return len(earlier) + (1 if record["round"] and len(now) >= passes(record) else 0)
 
 
 def round_limit(state: Mapping[str, Any], record: Mapping[str, Any]) -> int | None:
@@ -173,6 +195,8 @@ def _unconfirmed(record: Mapping[str, Any]) -> list[dict[str, Any]]:
     }
     by_round: dict[int, list[dict[str, Any]]] = {}
     for entry in record["reviews"]:
+        if entry.get("replaced"):
+            continue
         by_round.setdefault(entry["round"], []).append(entry)
     found: list[dict[str, Any]] = []
     for number in sorted(by_round):
@@ -182,8 +206,8 @@ def _unconfirmed(record: Mapping[str, Any]) -> list[dict[str, Any]]:
         if number == record["round"]:
             break
         for item in items:
-            if item.get("blocking") is not True and (
-                number, item["id"]) not in answered:
+            names = {item["id"], *(one["id"] for one in item.get("opinions") or [])}
+            if item.get("blocking") is not True and not any((number, name) in answered for name in names):
                 found.append({**item, "from_round": number})
     return found
 
@@ -211,6 +235,13 @@ def reviewer_order(state: Mapping[str, Any], record: Mapping[str, Any] | None) -
     plan = record.get("routing") if record is not None else None
     if chosen is None or plan is None:
         return own
+    order = _routed_order(chosen, plan, record)
+    # A model whose review could not be used is asked last: the replacement is another one where there is one.
+    avoid = technical(record)["avoid"]
+    return [name for name in order if name not in avoid] + [name for name in order if name in avoid]
+
+
+def _routed_order(chosen: Mapping[str, Any], plan: Mapping[str, Any], record: Mapping[str, Any]) -> list[str]:
     level, basis = plan["risk"], chosen["basis"][plan["risk"]]
     order = list(chosen["tiers"][level])
     if chosen["prefer_different"]:
@@ -237,9 +268,42 @@ def current_record(state: Mapping[str, Any]) -> dict[str, Any] | None:
 
 def order_for(state: Mapping[str, Any], role: str) -> list[str]:
     """The order a role selects its model from now: the Reviewer's depends on the change it is asked to review."""
+    if role == "expert":
+        return expert_order(state, current_record(state))
     if role != "reviewer":
         return models.effective_priority(state["policy"], role)
     return reviewer_order(state, current_record(state))
+
+
+def expert_policy(state: Mapping[str, Any]) -> dict[str, Any] | None:
+    """How this run asks experts; ``None`` for a run an earlier version started."""
+    policy = state.get("policy")
+    found = policy.get("expert") if isinstance(policy, dict) else None
+    return found if isinstance(found, dict) else None
+
+
+def expert_order(state: Mapping[str, Any], record: Mapping[str, Any] | None) -> list[str]:
+    """The order of models for the expert that is due.
+
+    The first expert comes from a comparable family that did not write the
+    change, when the role has its built-in order. The second one of a dispute
+    comes from another comparable family than the first ran on; a weaker family is never
+    moved ahead for the sake of a difference.
+    """
+    policy = state["policy"]
+    order = models.effective_priority(policy, "expert")
+    chosen = expert_policy(state)
+    if chosen is None or not chosen["prefer_different"] or record is None:
+        return order
+    if policy["models"]["mode"] == "auto" and order == list(models.ROLE_DEFAULTS["expert"]):
+        names = [item["model"] for item in authors(record)]
+        if names:
+            order = _by_author(order, names, "default")
+    pending = record["disputes"]["pending"]
+    ran = [_ran_on(item) for item in record["disputes"]["results"] if pending and item["n"] == pending["n"]]
+    if ran and ran[-1] in STRONG and ran[-1] in order:
+        order = _by_author(order, [ran[-1]], "owner")
+    return order
 
 
 def reason_text(reasons: list[dict[str, Any]], *, name: Any = str) -> str:
@@ -285,7 +349,7 @@ def explain(state: Mapping[str, Any], record: Mapping[str, Any], *, name: Any = 
 
 
 __all__ = [
-    "STRONG", "authors", "completed_rounds", "current_record", "explain", "left_open", "next_pass", "order_for", "passes",
+    "STRONG", "TECHNICAL_RETRIES", "authors", "completed_rounds", "current_record", "expert_order", "expert_policy", "explain", "left_open", "next_pass", "order_for", "passes",
     "passing_review", "plan_round", "reason_text", "review_policy", "reviewer_order", "round_limit", "round_reviews",
-    "rounds_used_up",
+    "rounds_used_up", "technical",
 ]

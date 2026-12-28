@@ -1317,9 +1317,11 @@ on (as long as `review.prefer_different` is on); when only one can be used,
 it is a fresh context of the same model. Its brief says that there is another
 reviewer and that it judges alone, and never what the other one found. Both
 reviews are made even when the first one asks for changes, so that one fix
-gets the findings of both, named `P1-R1`, `P2-R1` and so on. The exception is
+gets the findings of both, named `P1-R1`, `P2-R1` and so on. A defect that
+both of them name (the same place and the same expectation) is one finding
+with both opinions and the graver severity. The exception is
 a first review that could not judge the change at all (`BLOCKED`): the run
-then stops for you. The merge gate needs both to pass on the current head and
+then stops for you ("When a review does not come about" below). The merge gate needs both to pass on the current head and
 base; one passing review never covers a missing or a failing one.
 
 Independence rests on new contexts and on what the briefs hold. The module
@@ -1327,6 +1329,17 @@ gives the two reviews different identifiers and refuses one report for both,
 but it cannot see whether the Manager really launched a second agent, and
 the records of the run lie in the project folder, where an agent with
 reading tools could open them against its instructions.
+
+**When a review does not come about.** A Reviewer that cannot judge the
+change says what it needs (evidence, access, a tool or a decision), and the
+run stops with that (`review_blocked`). Provide it and say
+`/gvidanto:resume`; what you know yourself you can simply write, and the
+Manager hands your words in as evidence, which the next Reviewer reads as
+data. Another Reviewer, on another permitted model where there is one, then
+makes the same review of the same round with new files. A Reviewer that does
+not answer in time is replaced by itself, twice; after that the run stops
+(`reviewer_unavailable`), and resuming asks once more. None of this, and no
+usage limit, uses up a review round.
 
 **What it costs.** A sensitive round starts two reviewers instead of one, on
 your plan's usage. With the defaults a phase takes at most four rounds, so at
@@ -1459,6 +1472,12 @@ followed.
 | `review.minor_rounds` | 0 to 31: the last round whose minor findings go along with a fix | 2 |
 | `review.suggestions` | `report`, `ignore` | `report` |
 | `review.style` | `ignore`, `report` | `ignore` |
+| `expert.effort` | `inherit`, `low`, `medium`, `high`, `xhigh`, `max`: a request, passed on where the host lets the Manager choose the effort of a subagent | `max` |
+| `expert.specialization` | `auto`, `off`: whether an expert is told which field the change belongs to | `auto` |
+| `expert.prefer_different` | `on`, `off`: another comparable model than the author's, and than the first expert's | `on` |
+| `expert.max_per_dispute` | 1 or 2 experts for one finding in the same code | 2 |
+| `expert.experiments` | `on`, `off`: whether an expert may ask for an experiment | `on` |
+| `expert.experiment_minutes` | 1 to 15 | 15 |
 | `reports.detail` | `brief`, `standard`, `detailed` | `standard` |
 | `reports.model_switches` | `on`, `off` | `on` |
 | `reports.recovery_time` | `on`, `off` | `on` |
@@ -1638,7 +1657,7 @@ Menu - /gvidanto:config N [VALUE]; add --project to keep the choice for this pro
   6  Report detail                           VALUE: brief | standard | detailed
   7  Advanced                                KEY VALUE; without them the list of the other settings
   8  Reset                                   KEY; without it what can be reset
-  Advanced holds: roles.<role> (manager, planner, implementer, reviewer, expert), models.return_preferred, recovery.max_attempts, recovery.cooldown_minutes, workflow.target_checks, limits.same_error, limits.fix_rounds, limits.after_analysis, review.routing, review.prefer_different, review.second_pass, review.simple, review.normal, review.complex, review.sensitive, review.max_rounds, review.minor_rounds, review.suggestions, review.style, reports.model_switches, reports.recovery_time
+  Advanced holds: roles.<role> (manager, planner, implementer, reviewer, expert), models.return_preferred, recovery.max_attempts, recovery.cooldown_minutes, workflow.target_checks, limits.same_error, limits.fix_rounds, limits.after_analysis, review.routing, review.prefer_different, review.second_pass, review.simple, review.normal, review.complex, review.sensitive, review.max_rounds, review.minor_rounds, review.suggestions, review.style, expert.effort, expert.specialization, expert.prefer_different, expert.max_per_dispute, expert.experiments, expert.experiment_minutes, reports.model_switches, reports.recovery_time
 
 Files (private to you, outside the project):
   user: <settings directory>/config.json (not created yet)
@@ -1693,9 +1712,26 @@ four aliases.
   `limits.after_analysis`); they stay inside fixed bounds, and the ceiling
   of review rounds follows them unless you set `review.max_rounds`.
 - A finding the Implementer disputes is settled by a fresh Expert from
-  evidence; only an updated review can drop it (R-REVIEW-3). A dispute the
-  Expert cannot settle goes to you. In a run started with 0.4.0 or later
-  only a finding that blocks can be disputed.
+  evidence; only an updated review can drop it (R-REVIEW-3). In a run started
+  with 0.4.0 or later only a finding that blocks can be disputed.
+- In a run started with 0.5.0 or later a second Expert, who is not told of the
+  first, looks when the first cannot decide, and when it rejects a critical
+  finding or one about security, rights or lost data. When the two disagree,
+  or cannot decide, the dispute goes to you and the finding stands. A decision
+  holds for the defect in the code as it was: the same dispute opens again
+  only with evidence nobody gave before or when that code changed.
+- An Expert may propose a test that would settle the question. The module runs
+  it, never the Expert: one of the checks you agreed to, with the new test
+  file, in a throw-away copy of the commit without a network and without your
+  files, for at most 15 minutes. This needs Linux with `bwrap` (bubblewrap),
+  and the module tries every time whether the copy is really cut off. Anywhere
+  else, on Windows and macOS always, no experiment runs, and the Expert decides
+  from what it can read or says that it cannot. No Expert can merge, approve
+  or drop anything.
+- The Implementer cannot rename or delete a file itself. It names the
+  operation and the criterion that asks for it, and the module does it with
+  the commit after checking paths, links and whether the plan speaks of the
+  file; a deletion the plan does not name is refused.
 - No limit ever approves a change.
 - A result of an agent that the module refuses (not the JSON object the
   brief asks for, an unknown field, an Implementer that changed nothing) is

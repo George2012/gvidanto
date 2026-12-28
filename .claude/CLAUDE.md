@@ -40,6 +40,9 @@ A Claude Code plugin. The repository root is the plugin root.
 | `risk.py`, `routing.py` | Pure rules: how risky a change is, from what Git reports and from nothing an agent wrote; who reviews it, how many reviews a round needs, when a round passed and when the rounds of a phase are used up (D-124 to D-126). A new reason is a code in `risk.REASONS`. |
 | `models.py`, `recovery.py`, `hooks.py` | The model policy of a run as pure rules (aliases, the built-in orders of the roles and risks, modes, when a passed-over model is used again); the part of the engine that names a model for an agent action, records limits by scope and recovers from them (mixed into `Engine`); what a hook of the host tells the module. The module never selects or verifies a model and never touches billing (D-117 to D-120, D-123). |
 | `config.py`, `configcli.py` | The owner's settings: the closed list of keys and values, the layers (defaults, user, project, run options), the private store outside the project and the plugin, and the snapshot a start takes; the `config` command (D-121, D-127). |
+| `defects.py` | Pure rules: when a disputed defect was decided before, by the defect, the code and the evidence, and what opens it again (D-156). |
+| `experiments.py` | The proof of isolation and the run of an expert's experiment: an agreed check in `bwrap`, or nothing (D-158). |
+| `fileops.py` | Renaming and deleting files for the Implementer: checks, all or none, undone after an interruption (D-154). |
 | `loop.py`, `expert.py` | Loop protection: failures with their fingerprints, diagnostic methods, the counters and what follows them; validation of the expert's dispute and analysis reports. |
 | `actions.py` | The closed list of actions and who performs each. |
 | `state.py`, `store.py`, `branchstore.py`, `render.py` | State schema (9 since 0.5.0); the local store under `<project>/.gvidanto/`; the store on a service branch; the generated `PLAN.md`, `DECISIONS.md`, `STATUS.md`. |
@@ -103,7 +106,9 @@ is kept and what two sessions of one checkout leave to each other,
 round and the ceiling of rounds (`-p "test_engine_*.py"` runs all ten);
 their scenarios and doubles are in `tests/_engine_support.py`. The model
 rules are tested in `tests/test_models.py`, the risk of a change in `tests/test_risk.py`, the
-rules of review rounds in `tests/test_routing.py`, the settings in
+rules of review rounds in `tests/test_routing.py`, disputes, replaced reviewers
+and file operations in `tests/test_engine_disputes.py`, `tests/test_defects.py`,
+`tests/test_experiments.py` and `tests/test_fileops.py`, the settings in
 `tests/test_config.py` and `tests/test_configcli.py`, the hooks in
 `tests/test_hooks.py`. A new engine
 test goes into the module of its behaviour, and no source file reaches 256 KiB: the plugin directory flags

@@ -30,7 +30,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
-from gvidanto import __version__, config, models, paths, proc, workspace
+from gvidanto import __version__, config, experiments, models, paths, proc, workspace
 from gvidanto.errors import (
     Forbidden,
     GitError,
@@ -257,6 +257,7 @@ class Doctor:
             self._check_settings(report, root or project or os.getcwd())
         self._check_model_access(report)
         self._check_recovery(report)
+        self._check_experts(report)
         if refused:
             self._skip(report, "github.repo", "github", "Repository access", "the target project was refused")
         elif offline:
@@ -562,6 +563,27 @@ class Doctor:
                 found.append(event)
         missing = [event for event in HOOK_EVENTS if event not in found]
         return found, (f"{HOOKS_FILE.as_posix()} does not start the module for " + ", ".join(missing)) if missing else None
+
+    def _check_experts(self, report: Report) -> None:
+        """What an expert can count on here. Nothing is started: the isolation is proven only on use."""
+        title = "Isolated copy for an expert's experiment"
+        if experiments.offered():
+            report.add(Capability(
+                "experts.isolation", "experts", title, NOT_RUN,
+                f"{experiments.SANDBOX} was found and not started; before every experiment a probe has to show that the "
+                "copy is cut off, otherwise nothing runs", unverified=True,
+            ))
+        else:
+            report.add(Capability(
+                "experts.isolation", "experts", title, UNSUPPORTED,
+                f"no {experiments.SANDBOX} on Linux here: an expert's experiment is refused, and experts decide from what "
+                "they can read",
+            ))
+        report.add(Capability(
+            "experts.effort", "experts", "The effort of an expert", NOT_RUN,
+            "the module names the effort of the settings to the Manager and cannot see whether the host offers it for a "
+            "subagent; without that choice an expert runs at the effort of the session", unverified=True,
+        ))
 
     def _check_recovery(self, report: Report) -> None:
         """What recovery after a usage limit can rest on here. Nothing is started and nothing is asked."""
