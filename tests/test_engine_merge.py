@@ -272,8 +272,8 @@ class NewRunAdviceTest(unittest.TestCase):
         from gvidanto import engine
 
         texts = {name: f"{block.recommendation} {block.question}" for name, block in BLOCKS.items()}
-        texts.update({name: getattr(merging, name) for name in ("_RIGHT_ADVICE", "_SIMULATION_ADVICE")})
         texts["_LOST_COMMIT_ADVICE"] = engine._LOST_COMMIT_ADVICE
+        texts.update({name: getattr(merging, name) for name in ("_RIGHT_ADVICE", "_SIMULATION_ADVICE")})
         advising = {name for name, text in texts.items()
                     if any(part in text for part in ("new run", "new one", "start one", "start again"))}
         for name in ("merge_without_push", "simulation_end", "merge_right", "right_refused", "right_undecided",

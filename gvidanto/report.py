@@ -113,7 +113,8 @@ OBSERVATIONS = {
 EVENT_NAMES = frozenset({
     "action_issued", "action_reissued", "action_resolved", "analysis_recorded", "analysis_requested",
     "answers_recorded", "archived", "block_rechecked", "blocked", "continued", "diagnostic_method_assigned",
-    "dispute_decided", "dispute_opened", "dispute_retried", "execution_ordered", "failure_recorded",
+    "dispute_decided", "dispute_opened", "dispute_retried", "execution_ordered", "experiment_recorded", "experiment_requested", "failure_recorded",
+    "files_moved",
     "fix_round_granted", "gate_checked", "implemented", "implementer_blocked", "language_changed",
     "interruption_recorded", "lease_released", "lease_taken", "limit_cleared", "limit_recorded",
     "limit_recovered", "manager_model", "manual_edit_preserved",
@@ -122,7 +123,7 @@ EVENT_NAMES = frozenset({
     "phase_prepared", "plan_changed", "plan_correction_ordered", "plan_gaps_accepted", "plan_recorded",
     "plan_reviewed", "plan_shown", "stages_decided", "policy_recorded", "post_merge_checked", "pr_opened",
     "pr_updated", "questions_asked", "recovery_exhausted", "result_refused", "result_repaired", "resumed",
-    "review_recorded", "review_requested_again", "review_routed", "run_started", "skips_cleared", "survey_recorded",
+    "review_recorded", "review_requested_again", "review_routed", "reviewer_replaced", "run_started", "skips_cleared", "survey_recorded",
     "target_read", "verified",
     "wait_changed",
     "work_not_restored", "work_restored", "write_intended",
@@ -385,8 +386,10 @@ def _phase(phase_id: str, record: dict[str, Any] | None, entries: list[dict[str,
         and post_status == "PASS"
     )
     disputes = record.get("disputes") if isinstance(record.get("disputes"), dict) else {}
-    numbers = list(dict.fromkeys(item["round"] for item in reviews))
-    rounds = [[item for item in reviews if item["round"] == number] for number in numbers]
+    # A report that could not judge and was replaced is no part of a round.
+    counted = [shown for shown, item in zip(reviews, _dicts(record.get("reviews"))) if item.get("replaced") is not True]
+    numbers = list(dict.fromkeys(item["round"] for item in counted))
+    rounds = [[item for item in counted if item["round"] == number] for number in numbers]
     first = verifications[0].get("status") if verifications else None
     return {
         "id": phase_id,

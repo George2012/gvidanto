@@ -292,6 +292,11 @@ class FakeSettings:
 def before_schema_9(stored: dict[str, Any]) -> dict[str, Any]:
     """A stored state without what schema 9 added, as schema 8 left it."""
     stored.pop("planning", None)
+    if stored.get("policy") is not None:
+        stored["policy"].pop("expert", None)
+    for item in stored["execution"]["phases"].values():
+        item.pop("technical", None)
+        item.pop("experiments", None)
     return stored
 
 

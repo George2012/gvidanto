@@ -16,6 +16,7 @@ from _engine_support import (
     PLAN_FILE,
     FakeSettings,
     Scenario,
+    before_schema_9,
     plan_payload,
     real_git,
     report,
@@ -294,8 +295,7 @@ class ReadingTest(PlanScenario):
         self.to_plan()
         path = self.root / "projects" / "demo-1" / "state.json"
         stored = json.loads(path.read_text(encoding="utf-8"))
-        stored["schema"] = 8
-        del stored["planning"]
+        stored = {**before_schema_9(stored), "schema": 8}
         path.write_text(json.dumps(stored), encoding="utf-8")
         result = self.submit(self.step(), plan_payload(checks=()))
         self.assertEqual(result.action["action"], "SHOW_PLAN")
@@ -581,8 +581,7 @@ class EvidenceTest(PlanScenario):
         def as_schema_8() -> None:
             path = self.root / "projects" / "demo-1" / "state.json"
             stored = json.loads(path.read_text(encoding="utf-8"))
-            stored["schema"] = 8
-            del stored["planning"]
+            stored = {**before_schema_9(stored), "schema": 8}
             for item in stored["execution"]["phases"].values():
                 for entry in item["verifications"]:
                     entry.pop("kinds", None)

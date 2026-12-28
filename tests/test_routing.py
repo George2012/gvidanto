@@ -433,7 +433,7 @@ class LeftOpenTest(unittest.TestCase):
         self.assertEqual(self.left(policy(), entry, given=("R4", "R1")), ["R2"])
 
     def test_both_reviews_of_a_round_and_only_a_complete_one(self) -> None:
-        first, second = review(1, findings=self.FOUND), review(2, findings=[finding("R1")])
+        first, second = review(1, findings=self.FOUND), review(2, findings=[finding("R1", line=99)])
         self.assertEqual(self.left(policy(), first, second, level="sensitive"), ["P1-R1", "P1-R2", "P2-R1"])
         self.assertEqual(self.left(policy(), first, second, level="sensitive", given=("P1-R1",)), ["P1-R2", "P2-R1"])
         self.assertEqual(self.left(policy(), first, level="sensitive"), [])

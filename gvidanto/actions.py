@@ -113,6 +113,11 @@ _SPECS = (
         ROLE_EXPERT,
     ),
     _spec(
+        "EXPERIMENT",
+        ACTOR_MODULE,
+        "Run an agreed check with the test an expert proposed, in a proven isolated copy; hand the result back.",
+    ),
+    _spec(
         "ANALYZE",
         ACTOR_AGENT,
         "Analyse a phase that kept failing: a root-cause hypothesis, its evidence and a recommendation.",

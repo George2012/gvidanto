@@ -21,7 +21,7 @@ import time
 from pathlib import Path
 from typing import Any, Iterable, Iterator
 
-from gvidanto import render
+from gvidanto import locks, render
 from gvidanto.clock import Clock, compact, is_time, seconds_between, utc_now
 from gvidanto.errors import NoActiveRun, StoreConflict, ValidationError
 from gvidanto.state import MAX_SEQ, VIEW_NAMES, is_phase_id, is_project_id, upgrade, validate_state
@@ -46,7 +46,7 @@ RECORD_FOLDERS = ("reviews", "verifications")
 #: Keys of a journal entry that only the store sets.
 EVENT_KEYS = ("v", "seq", "revision")
 
-#: A lock older than this was left behind by a writer that died.
+#: A lock whose writer cannot be asked (``gvidanto.locks``) and that is older than this was left behind.
 LOCK_STALE_SECONDS = 60
 #: The same lock may cover two remote Git calls while a branch is copied.
 BRANCH_LOCK_STALE_SECONDS = 2 * REMOTE_TIMEOUT + 300
@@ -96,15 +96,6 @@ def _create_exclusive(path: Path, data: bytes) -> bool:
 def _remove(path: Path) -> None:
     with contextlib.suppress(FileNotFoundError):
         os.unlink(path)
-
-
-def _lock_fields(data: bytes) -> dict[str, Any]:
-    """What a lock file says about its holder; empty when it cannot be read."""
-    try:
-        value = json.loads(data.decode("utf-8"))
-    except (ValueError, RecursionError):
-        return {}
-    return value if isinstance(value, dict) else {}
 
 
 def _redacted(value: Any) -> Any:
@@ -464,11 +455,14 @@ class LocalStore:
         round: int,  # noqa: A002 - the name is part of the shared contract
         report: dict[str, Any],
         number: int | None = None,
+        attempt: int | None = None,
     ) -> Path:
         """Keep a review report under ``reviews/<phase>/<head>/<round>.json``.
 
         ``number`` is the pass of a round that has more than one: its report
-        is kept beside the other one as ``<round>-p<number>.json``.
+        is kept beside the other one as ``<round>-p<number>.json``. ``attempt``
+        numbers the report of a Reviewer that took the place of one that could
+        not judge the change: ``-t<attempt>`` before the suffix.
 
         A stored report is evidence: writing the same report again is
         accepted, a different one for the same round is a conflict.
@@ -483,6 +477,8 @@ class LocalStore:
             problems.append("round: expected a number from 1")
         if number is not None and (isinstance(number, bool) or not isinstance(number, int) or number < 1):
             problems.append("number: expected a number from 1")
+        if attempt is not None and (isinstance(attempt, bool) or not isinstance(attempt, int) or attempt < 1):
+            problems.append("attempt: expected a number from 1")
         if not isinstance(report, dict):
             problems.append("report: expected an object")
         else:
@@ -497,7 +493,7 @@ class LocalStore:
             raise ValidationError("the review report cannot be stored", problems=problems)
         text = _json_text(_redacted(report), "the review report")
         path = directory / "reviews" / phase_id / head_sha / (
-            f"{round}.json" if number is None else f"{round}-p{number}.json"
+            f"{round}" + (f"-p{number}" if number is not None else "") + (f"-t{attempt}" if attempt else "") + ".json"
         )
         with self._locked():
             found = _read_bytes(path)
@@ -701,7 +697,7 @@ class LocalStore:
         path = self.root / LOCK_NAME
         token = secrets.token_hex(8)
         data = dump_json({
-            "created_at": now, "pid": os.getpid(), "token": token, "stale_seconds": self.lock_stale_seconds,
+            **locks.stamp(), "created_at": now, "token": token, "stale_seconds": self.lock_stale_seconds,
         }).encode("utf-8")
         if _create_exclusive(path, data):
             return token
@@ -711,10 +707,12 @@ class LocalStore:
                 return token
             raise StoreConflict("another writer holds the lock of the store")
         if not self._is_stale(path, seen, now):
-            since = _lock_fields(seen).get("created_at")
+            fields = locks.fields_of(seen)
+            since = fields.get("created_at")
             raise StoreConflict(
-                "another writer holds the lock of the store; read the state again and retry",
-                detail={"since": since if is_time(since) else None},
+                "another writer holds the lock of the store; read the state again and retry. It was taken by "
+                + locks.describe(fields),
+                detail={"since": since if is_time(since) else None, "holder": locks.holder(fields)},
             )
         # Only one writer at a time may remove a stale lock, and only the one
         # it examined; otherwise two of them could each remove the other's.
@@ -722,12 +720,15 @@ class LocalStore:
         if not _create_exclusive(guard, data):
             abandoned = _read_bytes(guard)
             if abandoned is not None and self._is_stale(guard, abandoned, now):
-                _remove(guard)
+                locks.remove_if(guard, abandoned)
             raise StoreConflict("another writer is replacing a stale lock; retry")
         try:
-            if _read_bytes(path) != seen:
+            # Another writer may have replaced the stale lock before this one had the guard. Its lock is never
+            # renamed, not even for a moment: a third writer would find the name free.
+            if _read_bytes(path) not in (None, seen):
                 raise StoreConflict("another writer took the lock of the store first")
-            _remove(path)
+            if not locks.remove_if(path, seen) and _read_bytes(path) is not None:
+                raise StoreConflict("another writer took the lock of the store first")
             if not _create_exclusive(path, data):
                 raise StoreConflict("another writer took the lock of the store first")
         finally:
@@ -735,7 +736,8 @@ class LocalStore:
         return token
 
     def _is_stale(self, path: Path, data: bytes, now: str) -> bool:
-        fields = _lock_fields(data)
+        """Whether the writer of the lock is gone: proven, or by the age of a lock nobody here can judge."""
+        fields = locks.fields_of(data)
         created = fields.get("created_at")
         # A local writer can arrive while the first branch copy is still fetching,
         # before any marker exists. Only the holder knows how long it needs.
@@ -743,15 +745,15 @@ class LocalStore:
         if timeout not in (LOCK_STALE_SECONDS, BRANCH_LOCK_STALE_SECONDS):
             timeout = self.lock_stale_seconds  # old or incomplete lock
         if is_time(created):
-            return seconds_between(created, now) > timeout
+            return locks.left_behind(fields, seconds_between(created, now), timeout)
         # No readable time inside: a writer died while creating the file.
         try:
-            return time.time() - path.stat().st_mtime > timeout
+            return locks.left_behind(fields, time.time() - path.stat().st_mtime, timeout)
         except OSError:
             return False
 
     def _release(self, token: str) -> None:
         path = self.root / LOCK_NAME
         data = _read_bytes(path)
-        if data is not None and _lock_fields(data).get("token") == token:
+        if data is not None and locks.fields_of(data).get("token") == token:
             _remove(path)

@@ -308,6 +308,8 @@ def _review_line(item: Any) -> str:
     findings = _findings_text(item.get("findings"))
     if findings:
         text += f", {findings}"
+    if item.get("replaced"):
+        text += ", not counted: another Reviewer was asked"
     return text + _model_note(item.get("model"))
 
 
@@ -462,6 +464,9 @@ def _next(state: dict[str, Any]) -> tuple[str, str]:
         if following is None:
             return "manager", "the Manager reports the result: every phase is done"
         return "module", f"start phase {following}"
+    open_dispute = _dict(_dict(_dict(_records(state).get(_current(state))).get("disputes")).get("pending"))
+    if stage == "DISPUTE" and open_dispute.get("requested"):
+        return "module", "run the experiment an expert asked for, in an isolated copy"
     return _PHASE_NEXT.get(str(stage), ("module", "continue the phase"))
 
 
@@ -1293,6 +1298,13 @@ def _phase_status(state: dict[str, Any], phase_id: Any, title: Any) -> list[str]
             if isinstance(item, dict)
         )
         lines.append(f"- Disputes: {_line(disputes['count'])} ({outcomes or 'open'})")
+    tried = [item for item in _list(record.get("experiments")) if isinstance(item, dict)]
+    if tried:
+        ran = sum(1 for item in tried if item.get("status") == "ran")
+        lines.append(f"- Experiments of experts: {ran} run in an isolated copy, {len(tried) - ran} refused")
+        left = sum(1 for item in tried if item.get("left_behind"))
+        if left:
+            lines.append(f"- Copies of experiments that could not be removed from .gvidanto/run/: {left}")
     commits = ", ".join(_commit_text(item) for item in _list(record.get("commits")))
     lines.append(f"- Commits: {commits or 'none'}")
     lines.append(f"- Merge: {_merge_line(record.get('merge'))}")

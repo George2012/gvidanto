@@ -15,7 +15,7 @@ from unittest import mock
 
 from _support import ROOT, real_git, run_launcher
 
-from gvidanto import cli, fallback, guide, package, paths
+from gvidanto import cli, fallback, guide, locks, package, paths, transaction
 
 #: A project folder with a space and letters outside ASCII.
 AWKWARD = "project ü ж"
@@ -254,6 +254,144 @@ class InstallTest(FallbackCase):
         (self.project / paths.FALLBACK_RECORD).write_text(json.dumps(record), encoding="utf-8")
         outcome = self.install()
         self.assertEqual(sorted(outcome.written), sorted([missing, older]))
+        fallback.uninstall(self.project, root=ROOT)
+        self.assertEqual(snapshot(self.project), {})
+
+
+    def older(self) -> None:
+        """Make the installation look like one of an earlier version: one text differs, one file is no more there."""
+        record_path = self.project / paths.FALLBACK_RECORD
+        record = json.loads(record_path.read_text(encoding="utf-8"))
+        for name in (".claude/gvidanto/README.md", ".claude/gvidanto/gvidanto/retired.py"):
+            (self.project / name).write_bytes(b"older\n")
+            record["files"][name] = fallback._sha(b"older\n")
+        record["version"] = "0.0.1"
+        record_path.write_text(json.dumps(record, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+    def test_a_failed_upgrade_leaves_the_earlier_version_and_a_later_one_succeeds(self) -> None:
+        self.put(FOREIGN)
+        self.install()
+        self.older()
+        before = snapshot(self.project)
+        original, seen = transaction._move, []
+
+        def full(source: Path, target: Path) -> None:
+            if target.name == "README.md":
+                seen.append(target)
+                raise OSError(28, "No space left on device")
+            original(source, target)
+
+        with mock.patch.object(transaction, "_move", full), self.assertRaises(fallback.FallbackRefused) as caught:
+            self.install()
+        self.assertTrue(seen)
+        self.assertIn("rolled back", caught.exception.message)
+        self.assertEqual(snapshot(self.project), before)
+        self.install()
+        self.assertNotIn(".claude/gvidanto/gvidanto/retired.py", snapshot(self.project))
+
+    def test_an_upgrade_that_died_is_rolled_back_by_the_next_command(self) -> None:
+        class Crash(BaseException):
+            pass
+
+        self.put(FOREIGN)
+        self.install()
+        self.older()
+        before = snapshot(self.project)
+        original = transaction._drop
+
+        def died(path: Path) -> None:
+            if path.name == "retired.py":
+                raise Crash()
+            original(path)
+
+        for command in (self.install, lambda: fallback.uninstall(self.project, root=ROOT)):
+            with mock.patch.object(transaction, "_drop", died), self.assertRaises(Crash):
+                self.install()
+            self.assertNotEqual(snapshot(self.project), before)
+            with mock.patch.object(locks, "holder", return_value=locks.DEAD):
+                outcome = command()
+            self.assertIn("rolled the interrupted install-fallback back", outcome.notes[0])
+            if command == self.install:
+                self.older()
+        self.assertEqual(snapshot(self.project), {**{name: text.encode() for name, text in FOREIGN.items()},
+                                                 **{folder: "<dir>" for folder in (
+                                                     ".claude", ".claude/agents", ".claude/skills",
+                                                     ".claude/skills/release")}})
+
+
+class LineEndsTest(FallbackCase):
+    """The project commits the installation and Git rewrites the text files of a checkout (F20)."""
+
+    def committed(self, setting: str) -> Path:
+        """A fresh clone, checked out with ``core.autocrlf`` as given, of a project that holds the fallback."""
+        origin = self.project
+        real_git(origin, "init", "--quiet", "--initial-branch=main")
+        for key, value in (("user.name", "Example Person"), ("user.email", "person@example.invalid"),
+                           ("commit.gpgsign", "false"), ("core.autocrlf", "false")):
+            real_git(origin, "config", "--local", key, value)
+        self.put({"README.md": "# Example project\n"})
+        self.install()
+        self.older()
+        real_git(origin, "add", "-A", "-f")
+        real_git(origin, "commit", "--quiet", "-m", "Keep the fallback in the project")
+        clone = self.tmp / f"clone {setting}"
+        real_git(self.tmp, "-c", f"core.autocrlf={setting}", "clone", "--quiet", str(origin), str(clone))
+        real_git(clone, "config", "--local", "core.autocrlf", setting)
+        shutil.rmtree(origin)
+        origin.mkdir()
+        return clone
+
+    older = InstallTest.older  # type: ignore[assignment]
+
+    def test_upgrade_and_removal_after_a_checkout_by_git(self) -> None:
+        for setting, line_end in (("true", b"\r\n"), ("false", b"\n")):
+            with self.subTest(autocrlf=setting):
+                clone = self.committed(setting)
+                launcher = clone / ".claude" / "gvidanto" / "scripts" / "gvidanto.py"
+                self.assertEqual(b"\r\n" in launcher.read_bytes(), line_end == b"\r\n")
+                first = fallback.install(clone, root=ROOT, user_config=self.config)
+                self.assertEqual(first.written, [".claude/gvidanto/README.md"])
+                self.assertEqual(first.removed, [".claude/gvidanto/gvidanto/retired.py"])
+                self.assertEqual(fallback.install(clone, root=ROOT, user_config=self.config).written, [])
+                changed = real_git(clone, "-c", f"core.autocrlf={setting}", "status", "--porcelain",
+                                   "--untracked-files=all").splitlines()
+                self.assertEqual(sorted(line[3:] for line in changed), [
+                    ".claude/gvidanto/README.md", ".claude/gvidanto/fallback.json",
+                    ".claude/gvidanto/gvidanto/retired.py",
+                ])
+                fallback.uninstall(clone, root=ROOT)
+                self.assertEqual(set(snapshot(clone)), {"README.md"})
+
+    def test_a_real_edit_is_protected_whatever_the_line_ends(self) -> None:
+        clone = self.committed("true")
+        skill = clone / ".claude" / "skills" / "gvidanto-status" / "SKILL.md"
+        kept = skill.read_bytes()
+        icon = clone / ".claude" / "gvidanto" / ".claude-plugin" / "icon.png"
+        picture = icon.read_bytes()
+        for path, data in ((skill, kept + b"mine\r\n"), (icon, picture.replace(b"\r\n", b"\n"))):
+            with self.subTest(path=path.name):
+                before = path.read_bytes()
+                path.write_bytes(data)
+                for call in (lambda: fallback.install(clone, root=ROOT, user_config=self.config),
+                             lambda: fallback.uninstall(clone, root=ROOT)):
+                    with self.assertRaises(fallback.FallbackRefused) as caught:
+                        call()
+                    self.assertEqual(caught.exception.problems, [f"changed: {path.relative_to(clone).as_posix()}"])
+                    self.assertEqual(path.read_bytes(), data)
+                path.write_bytes(before)
+
+    def test_a_byte_order_mark_and_a_record_of_crlf_bytes_are_understood(self) -> None:
+        """An earlier version installed from a copy with CRLF and recorded those bytes."""
+        self.install()
+        record_path = self.project / paths.FALLBACK_RECORD
+        record = json.loads(record_path.read_text(encoding="utf-8"))
+        name = ".claude/gvidanto/LICENSE"
+        lf = (self.project / name).read_bytes()
+        record["files"][name] = fallback._sha(lf.replace(b"\n", b"\r\n"))
+        record_path.write_bytes(b"\xef\xbb\xbf" + json.dumps(record).encode("utf-8"))
+        (self.project / name).write_bytes(b"\xef\xbb\xbf" + lf)
+        self.assertEqual(self.install().written, [])
+        self.assertEqual(json.loads(record_path.read_text(encoding="utf-8"))["files"][name], fallback._sha(lf))
         fallback.uninstall(self.project, root=ROOT)
         self.assertEqual(snapshot(self.project), {})
 

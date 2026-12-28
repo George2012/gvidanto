@@ -29,7 +29,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterator, Mapping
 
-from gvidanto import models, paths, proc
+from gvidanto import locks, models, paths, proc
 from gvidanto.clock import Clock, is_time, parse_time, utc_now
 from gvidanto.risk import RISKS
 from gvidanto.errors import GvidantoError, ToolMissing, ToolTimeout, UsageError, ValidationError
@@ -47,7 +47,7 @@ HOME_VARIABLE = "GVIDANTO_CONFIG_HOME"
 
 #: The largest layer file that is read. A real one is a few hundred bytes.
 MAX_FILE_BYTES = 64 * 1024
-#: A lock older than this was left behind by a writer that died.
+#: A lock whose writer cannot be asked (``gvidanto.locks``) and that is older than this was left behind.
 LOCK_STALE_SECONDS = 60.0
 #: How long a writer waits for another one before it gives up with ``CONFIG_CONFLICT``.
 LOCK_WAIT_SECONDS = 15.0
@@ -124,14 +124,21 @@ SPEC: dict[str, tuple[str, Any]] = {
     "review.minor_rounds": ("number", models.REVIEW_BOUNDS["minor_rounds"]),
     "review.suggestions": ("choice", models.SUGGESTION_WORDS),
     "review.style": ("choice", models.STYLE_WORDS),
+    "expert.effort": ("choice", models.EFFORTS),
+    "expert.specialization": ("choice", models.SPECIALIZATIONS),
+    "expert.prefer_different": ("switch", None),
+    "expert.max_per_dispute": ("number", models.EXPERT_BOUNDS["max_per_dispute"]),
+    "expert.experiments": ("switch", None),
+    "expert.experiment_minutes": ("number", models.EXPERT_BOUNDS["experiment_minutes"]),
     "reports.detail": ("choice", models.REPORT_DETAILS),
     "reports.model_switches": ("switch", None),
     "reports.recovery_time": ("switch", None),
 }
 KEYS = tuple(SPEC)
 REVIEW_KEYS = tuple(key for key in KEYS if key.startswith("review."))
+EXPERT_KEYS = tuple(key for key in KEYS if key.startswith("expert."))
 #: The keys version 0.5.0 added: a layer that sets one of them is written in schema 3.
-KEYS_SINCE_3: frozenset[str] = frozenset({"plan.mode", "plan.review"})
+KEYS_SINCE_3: frozenset[str] = frozenset({"plan.mode", "plan.review", *EXPERT_KEYS})
 
 #: The value of every key when no layer sets it. ``None``: not set (no strict model). The role lists hold in
 #: the automatic mode only: with an order of the owner a role without a list of its own inherits that order.
@@ -151,6 +158,7 @@ DEFAULTS: dict[str, Any] = {
     **{f"limits.{name}": value for name, value in LOOP_DEFAULTS.items()},
     **{f"review.{name}": value for name, value in models.REVIEW_DEFAULTS.items()},
     **{key: list(models.TIER_DEFAULTS[name]) for name, key in TIER_KEYS.items()},
+    **{f"expert.{name}": value for name, value in models.EXPERT_DEFAULTS.items()},
     "reports.detail": models.REPORT_DEFAULTS["detail"],
     "reports.model_switches": models.REPORT_DEFAULTS["model_switches"],
     "reports.recovery_time": models.REPORT_DEFAULTS["recovery_time"],
@@ -177,7 +185,7 @@ ADVANCED_KEYS = tuple(
 ADVANCED_SUMMARY = (
     "roles.<role> (" + ", ".join(models.ROLES) + "), models.return_preferred, recovery.max_attempts, "
     "recovery.cooldown_minutes, plan.mode, plan.review, workflow.target_checks, limits.same_error, limits.fix_rounds, "
-    "limits.after_analysis, " + ", ".join(REVIEW_KEYS) + ", reports.model_switches, reports.recovery_time"
+    "limits.after_analysis, " + ", ".join((*REVIEW_KEYS, *EXPERT_KEYS)) + ", reports.model_switches, reports.recovery_time"
 )
 
 _RIGHTS_NOTE = (
@@ -201,6 +209,11 @@ _REVIEW_NOTE = (
     "The risk of a change is read from the changed files and lines, never from what an agent says. It chooses who "
     "reviews; every review reads the whole change. No setting lets a critical, major, security, rights, data-loss or "
     "required-criterion finding pass, and reaching a limit never approves anything."
+)
+_EXPERT_NOTE = (
+    "expert.effort is a request: the Manager passes it on where the host lets it choose the effort of a subagent, and "
+    "says so where it does not. An expert's experiment runs an agreed check only, in a copy that is proven to be cut "
+    "off from the network and from your files; where that cannot be proven, experts only read."
 )
 _MANAGER_NOTE = (
     "roles.manager: Gvidanto cannot switch the model of the Manager's session; the list is used to tell you when "
@@ -344,6 +357,9 @@ def home(env: Mapping[str, str] | None = None) -> Path:
     return user_home / ".config" / "gvidanto"
 
 
+_NO_REPOSITORY = "not a Git repository"
+
+
 def _git_facts(project: Path, runner: proc.Runner) -> tuple[str | None, dict[str, str] | None, str | None]:
     """The real path of the Git top level, the identity of the project, and why there is none."""
     from gvidanto.ghapi import RepoRef
@@ -358,7 +374,7 @@ def _git_facts(project: Path, runner: proc.Runner) -> tuple[str | None, dict[str
     except (ToolTimeout, GvidantoError, OSError):
         return None, None, "Git could not be asked"
     if not top:
-        return None, None, "not a Git repository"
+        return None, None, _NO_REPOSITORY
     top = os.path.realpath(top)
     if url:
         try:
@@ -407,6 +423,8 @@ class Layer:
     digest: str | None = None
     note: str | None = None
     remedy: str | None = None
+    #: For an orphaned override: whether other clones of the repository it was saved for may still use it.
+    shared: bool = False
 
     @property
     def applied(self) -> bool:
@@ -581,7 +599,7 @@ def _orphan(place: "_Place") -> Layer | None:
                 "origin was added, changed or renamed since); it no longer applies, and the defaults are not "
                 "taken in its place"
             ],
-            remedy=_reset_remedy("project", again=True),
+            remedy=_reset_remedy("project", again=True), shared=value["identity"]["kind"] == "remote",
         )
     return None
 
@@ -615,8 +633,14 @@ def _place(project: Path, config_home: Path | None, runner: proc.Runner, plugin_
         return _Place(None, identity, no_project, "the settings directory must be an absolute path", top, True)
     root = plugin_root if plugin_root is not None else paths.plugin_root()
     refused = None
-    if paths.is_inside(found, top or project) or paths.is_inside(found, project):
-        refused = "the settings directory lies inside the project; settings are kept outside it"
+    # A directory outside Git, such as the home directory, is no project: the owner's own preferences are
+    # looked at and changed from there although they lie below it (F39).
+    around = [item for item in (top, project if no_project != _NO_REPOSITORY else None) if item is not None]
+    if any(paths.is_inside(found, item) for item in around):
+        refused = (
+            "the settings directory lies inside the project; settings are kept outside it. Where the home directory "
+            "itself is a Git repository, run this command from another directory"
+        )
     elif paths.is_inside(found, root):
         refused = "the settings directory lies inside the plugin; settings are kept outside it"
     return _Place(found, identity, no_project, refused, top)
@@ -674,6 +698,7 @@ class Resolved:
         strict = values["models.mode"] == "strict"
         return {
             "review": self.review(),
+            "expert": {name: values[f"expert.{name}"] for name in models.EXPERT_DEFAULTS},
             "models": {
                 "mode": values["models.mode"],
                 "priority": list(values["models.priority"]),
@@ -843,6 +868,20 @@ def resolve(
     return Resolved(values, origins, problems, layers)
 
 
+def builtin(project: Path, explicit: dict[str, Any] | None = None) -> Resolved:
+    """The built-in defaults and the options of one run, without looking for any settings of the owner.
+
+    For the offline demo, which behaves the same on every machine (F21).
+    """
+    values: dict[str, Any] = {key: (list(value) if isinstance(value, list) else value)
+                              for key, value in DEFAULTS.items()}
+    origins = {key: "default" for key in KEYS}
+    _apply(values, origins, _checked_explicit(dict(explicit) if explicit else None), "run")
+    _derive(values, origins)
+    return Resolved(values, origins, [], {name: Layer(name, None, "unavailable", note="not read here")
+                                          for name in LAYERS})
+
+
 def _derive(values: dict[str, Any], origins: dict[str, str]) -> None:
     """The values that follow from what the owner did set, where they set nothing."""
     if values["models.mode"] != AUTO:
@@ -854,6 +893,40 @@ def _derive(values: dict[str, Any], origins: dict[str, str]) -> None:
         # The first review, the fixes before the expert and the ones after: limits the owner chose for them,
         # also in an earlier version, stay reachable.
         values[MAX_ROUNDS], origins[MAX_ROUNDS] = needed, "derived"
+
+
+def without_effect(values: Mapping[str, Any], origins: Mapping[str, str]) -> list[str]:
+    """The settings somebody set that another setting leaves without any effect, each with the reason.
+
+    A value that is only never reached, or that shortens something nobody
+    set, is no conflict: :func:`coherence` notes it.
+    """
+    def chosen(key: str) -> bool:
+        return origins.get(key) in ("user", "project", "run")
+
+    found: list[str] = []
+
+    def add(keys: list[str], why: str) -> None:
+        if keys:
+            found.append(f"without effect: {', '.join(keys)} ({why})")
+
+    strict = values["models.mode"] == "strict"
+    if strict:
+        add([key for key in ROLE_KEYS if chosen(key)], "strict uses one model")
+    tiers = [key for key in TIER_KEYS.values() if chosen(key)]
+    if strict:
+        add(tiers, "strict uses one model")
+    elif chosen("roles.reviewer"):
+        add(tiers, "roles.reviewer is set and comes first")
+    elif values["review.routing"] == "fixed":
+        add(tiers, "review.routing is fixed")
+    most, fixes, after = values[MAX_ROUNDS], values["limits.fix_rounds"], values["limits.after_analysis"]
+    if most <= fixes:
+        add([key for key in ("limits.fix_rounds",) if chosen(key)], f"{MAX_ROUNDS} {most} ends a phase before it")
+    if after and most <= fixes + 1:
+        add([key for key in ("limits.after_analysis",) if chosen(key)],
+            f"{MAX_ROUNDS} {most} ends a phase before the expert's analysis")
+    return found
 
 
 def coherence(values: Mapping[str, Any], origins: Mapping[str, str]) -> list[str]:
@@ -914,8 +987,10 @@ def _bytes_of(path: Path) -> bytes | None:
 
 
 def _stale(path: Path) -> bool:
+    """Whether the writer of a lock is gone: proven, or by the age of a lock nobody here can judge."""
     try:
-        return time.time() - os.lstat(path).st_mtime > LOCK_STALE_SECONDS
+        age = time.time() - os.lstat(path).st_mtime
+        return locks.left_behind(locks.fields_of(_bytes_of(path)), age, LOCK_STALE_SECONDS)
     except OSError:
         return False
 
@@ -948,7 +1023,7 @@ def _locked(config_home: Path) -> Iterator[None]:
     path = config_home / LOCK_NAME
     guard = config_home / LOCK_GUARD_NAME
     token = secrets.token_hex(8)
-    data = json.dumps({"pid": os.getpid(), "token": token}).encode("utf-8")
+    data = json.dumps({**locks.stamp(), "token": token}).encode("utf-8")
     deadline = time.monotonic() + LOCK_WAIT_SECONDS
     pause = 0.01
     while True:
@@ -964,15 +1039,17 @@ def _locked(config_home: Path) -> Iterator[None]:
             if _create_exclusive(guard, data):
                 try:
                     if seen is not None and _bytes_of(path) == seen and _stale(path):
-                        _remove(path)
+                        locks.remove_if(path, seen)
                 finally:
                     _remove(guard)
                 continue
-            if _stale(guard):
-                _remove(guard)
+            left = _bytes_of(guard)
+            if left is not None and _stale(guard):
+                locks.remove_if(guard, left)
         if time.monotonic() >= deadline:
             raise ConfigError(
-                CONFLICT, "another writer holds the lock of the settings; nothing was changed, try again"
+                CONFLICT, "another writer holds the lock of the settings; nothing was changed, try again. It was "
+                "taken by " + locks.describe(locks.fields_of(_bytes_of(path)))
             )
         time.sleep(pause)
         pause = min(pause * 2, 0.2)
@@ -1260,6 +1337,31 @@ def reset_key(
     return _change("reset", key, layer, Path(project), home, runner, plugin_root, clock, change)
 
 
+def _shared(layer: Layer) -> bool:
+    """Whether other checkouts may use this file: an override of a repository this checkout no longer names (F38).
+
+    The file belongs to the repository, not to this checkout: every clone
+    whose origin still names it goes on using it.
+    """
+    return layer.status == "orphaned" and layer.shared
+
+
+def _detach(path: Path, data: bytes) -> None:
+    """Take the name of this checkout out of an override that others may use; its settings stay as they are."""
+    value, problems = _parse_layer("project", data)
+    if value is None:
+        raise ConfigError(CONFLICT, "the settings changed while they were being reset; nothing was changed",
+                          problems=problems)
+    value.pop("checkout", None)
+    value["revision"] += 1
+    try:
+        _write_private(path, dump_json(value))
+    except OSError as error:
+        raise ConfigError(
+            REFUSED, f"the settings file cannot be written ({error.strerror or type(error).__name__})"
+        ) from None
+
+
 def reset_layer(
     *,
     layer: str = "user",
@@ -1307,7 +1409,7 @@ def reset_layer(
     if confirm is None:
         result: dict[str, Any] = {
             "ok": True, "action": "reset-layer", "layer": layer, "path": str(seen.path), "preview": True,
-            "removed": False, "exists": found.digest is not None, "damaged": found.status not in ("ok", "absent"),
+            "removed": False, "detached": _shared(found), "exists": found.digest is not None, "damaged": found.status not in ("ok", "absent"),
             "state": found.status, "settings": dict(found.settings), "problems": list(found.problems),
             "token": found.digest[:16] if found.digest else None, "set_again": again,
         }
@@ -1319,10 +1421,14 @@ def reset_layer(
         data, trouble = _read_file(write.path)
         if trouble is not None or data is None or sha256_bytes(data) != found.digest:
             raise ConfigError(CONFLICT, "the settings changed while they were being removed; nothing was removed")
-        _remove(write.path)
+        detached = _shared(found)
+        if detached:
+            _detach(write.path, data)
+        else:
+            _remove(write.path)
         result = {
             "ok": True, "action": "reset-layer", "layer": layer, "path": str(write.path), "preview": False,
-            "removed": True, "exists": False, "damaged": found.status != "ok", "state": found.status,
+            "removed": not detached, "detached": detached, "exists": detached, "damaged": found.status != "ok", "state": found.status,
             "settings": dict(found.settings), "problems": [], "token": None, "command": None,
             "takes_effect": TAKES_EFFECT, "set_again": again,
         }
@@ -1360,6 +1466,14 @@ def review_text(review: Mapping[str, Any]) -> str:
     )
 
 
+def expert_text(expert: Mapping[str, Any]) -> str:
+    """The expert part of a policy snapshot in one line of the closed vocabulary."""
+    text = (f"effort {expert['effort']} (requested), specialization {expert['specialization']}, another model "
+            f"{format_value(expert['prefer_different'])}, at most {expert['max_per_dispute']} in a dispute, experiments "
+            f"{format_value(expert['experiments'])}")
+    return text + (f" (at most {expert['experiment_minutes']} min each)" if expert["experiments"] else "")
+
+
 def policy_line(policy: Mapping[str, Any]) -> str:
     """One line for a policy snapshot. Every part is of the closed vocabulary."""
     chosen = policy["models"]
@@ -1374,6 +1488,8 @@ def policy_line(policy: Mapping[str, Any]) -> str:
         text += "; roles: " + ", ".join(roles)
     if policy.get("review") is not None:
         text += "; reviews: " + review_text(policy["review"])
+    if policy.get("expert") is not None:
+        text += "; experts: " + expert_text(policy["expert"])
     recovery = policy["recovery"]
     text += "; automatic recovery " + format_value(recovery["auto"])
     if recovery["auto"]:
@@ -1404,6 +1520,8 @@ def _policy_parts(policy: Mapping[str, Any]) -> dict[str, tuple[Any, str]]:
                              f"{format_value(reports['recovery_time'])}"),
         "reviews": (review, review_text(review) if review is not None
                     else "as before 0.4.0: the Reviewer's order, one review a round, no limit of rounds of its own"),
+        "experts": (policy.get("expert"), expert_text(policy["expert"]) if policy.get("expert") is not None
+                    else "as before 0.5.0: one expert, a second one only when the first could not decide"),
     }
 
 
@@ -1454,6 +1572,18 @@ def _differences(state: Mapping[str, Any], resolved: Resolved) -> list[dict[str,
     return found
 
 
+def _sources(store: Any, active: str) -> dict[str, str] | None:
+    """Which settings of the run were not built in, as the journal of its start names them; ``None`` when unknown."""
+    try:
+        event = next((item for item in store.events(active) if item.get("event") == "policy_recorded"), None)
+    except (GvidantoError, OSError):
+        return None
+    origins = event.get("origins") if event is not None else None
+    if not isinstance(origins, dict):
+        return None
+    return {key: origins[key] for key in KEYS if origins.get(key) in ("user", "project", "run")}
+
+
 def run_view(project: Path, resolved: Resolved, *, clock: Clock = utc_now) -> dict[str, Any]:
     """What the active run of this checkout uses, beside what a new run would get. Never fails, reads only."""
     root = Path(project) / ".gvidanto"
@@ -1475,7 +1605,7 @@ def run_view(project: Path, resolved: Resolved, *, clock: Clock = utc_now) -> di
     except Exception as error:  # noqa: BLE001 - the display never fails because of a run
         view["note"] = f"the run of this checkout cannot be read ({type(error).__name__}); see /gvidanto:status"
         return view
-    view = {"visible": True, "note": None}
+    view = {"visible": True, "note": None, "sources": _sources(store, active)}
     view["differences"] = _differences(state, resolved)
     view["differs"] = bool(view["differences"])
     now = clock()
@@ -1549,6 +1679,11 @@ def _group_lines(resolved: Resolved) -> list[str]:
         + " " + _tag(resolved, *limits)
     )
     lines += _review_lines(resolved)
+    if any(resolved.origins[key] != "default" for key in EXPERT_KEYS):  # else the Advanced list shows them
+        lines.append("Experts          " + "; ".join(
+            f"{key.split('.')[1].replace('_', ' ')}: {format_value(values[key])} {_tag(resolved, key)}"
+            for key in EXPERT_KEYS
+        ))
     reports = "detail: " + values["reports.detail"] + " " + _tag(resolved, "reports.detail")
     for key, label in (("reports.model_switches", "model switches"), ("reports.recovery_time", "recovery time")):
         if resolved.origins[key] != "default":
@@ -1602,6 +1737,12 @@ def _run_lines(view: Mapping[str, Any]) -> list[str]:
     if not view["visible"]:
         return ["Active run: " + str(view["note"])]
     lines: list[str] = []
+    if view["sources"] is not None:
+        words = {"run": "the options of its start", "project": "your project override", "user": "your preference"}
+        given = [f"{word}: {', '.join(keys)}" for origin, word in words.items()
+                 if (keys := [key for key in KEYS if view["sources"].get(key) == origin])]
+        lines.append("Active run - where its settings came from: " + "; ".join([*given, "everything else is built in"
+                                                                                if given else "all are built in"]))
     if view["differs"]:
         lines.append("Active run - it keeps what it started with; a new run would differ in:")
         for item in view["differences"]:
@@ -1622,7 +1763,8 @@ def render_show(found: Mapping[str, Any], *, menu: bool) -> str:
     resolved: Resolved = found["resolved"]
     lines = [
         "Gvidanto settings - what the next run of this project would use",
-        "(in brackets where a value comes from: default, user = your preference, project = your override here)",
+        "(in brackets where a value comes from. The first of these that sets it decides: run = an option of the start,",
+        " project = your override here, user = your preference for every project, default = built in)",
         "",
         *_group_lines(resolved),
         "",
@@ -1746,7 +1888,7 @@ def advanced(
     lines += [
         "With an order of your own (models.priority) a role without a list inherits it. " + _MANAGER_NOTE + ".",
         *(f"Note: {item}" for item in coherence(resolved.values, resolved.origins)),
-        _REVIEW_NOTE, _NEXT_RUN_NOTE,
+        _REVIEW_NOTE, _EXPERT_NOTE, _NEXT_RUN_NOTE,
     ]
     return {"ok": True, "action": "advanced", "settings": entries, "text": "\n".join(lines) + "\n"}
 
@@ -1794,6 +1936,13 @@ def render_reset(result: Mapping[str, Any]) -> str:
         f" The override is gone: set it again for the project as it is now (config set KEY VALUE --{name})."
         if result.get("set_again") else ""
     )
+    if result.get("detached") and not result["preview"]:
+        return (
+            f"This checkout no longer refers to the override {result['path']}. The file stays with its settings for "
+            "other clones of the repository it was saved for. Takes effect: next run. No run, no schedule and not "
+            f"the other layer was touched. Set the override again for the project as it is now (config set KEY VALUE "
+            f"--{name}).\n"
+        )
     if result["removed"]:
         return (
             f"Removed the {name} layer ({result['path']}). Takes effect: next run. "
@@ -1802,13 +1951,19 @@ def render_reset(result: Mapping[str, Any]) -> str:
     if not result["exists"]:
         return f"The {name} layer has no file: there is nothing to reset.\n"
     lines = [f"Preview - resetting the {name} layer would remove {result['path']}:"]
+    if result.get("detached"):
+        lines = [
+            f"Preview - the override {result['path']} was saved for a repository this checkout no longer names. Other "
+            "clones of that repository may use it, so its settings stay; the reset only ends the reference of this "
+            "checkout to it:"
+        ]
     if result["damaged"]:
         lines.append("  the file is not applied as it is, and its content is not listed:")
         lines += [f"  - {problem}" for problem in result["problems"]]
     lines += [f"  {key} = {format_value(value)}" for key, value in result["settings"].items()]
     lines += [
         "Nothing was removed. No run, no schedule and not the other layer would be touched.",
-        f"To remove it, the owner confirms with: {result['command']}",
+        f"To {'reset' if result.get('detached') else 'remove'} it, the owner confirms with: {result['command']}",
     ]
     if result.get("set_again"):
         lines.append("Afterwards the override is set again for the project as it is now.")
@@ -1816,8 +1971,8 @@ def render_reset(result: Mapping[str, Any]) -> str:
 
 
 __all__ = [
-    "ADVANCED_KEYS", "ConfigError", "DEFAULTS", "KEYS", "LAYERS", "Layer", "MENU", "REVIEW_KEYS", "Resolved", "SCHEMA",
-    "SPEC", "TIER_KEYS", "coherence", "review_text",
+    "ADVANCED_KEYS", "ConfigError", "DEFAULTS", "EXPERT_KEYS", "KEYS", "LAYERS", "Layer", "MENU", "REVIEW_KEYS",
+    "Resolved", "SCHEMA", "SPEC", "TIER_KEYS", "builtin", "coherence", "without_effect", "review_text",
     "advanced", "diff", "expected", "format_value", "home", "parse_value", "policy_line", "project_file",
     "project_identity", "read_layers", "reset_key", "reset_layer", "resettable", "resolve", "run_view", "set_value",
     "show", "validate",

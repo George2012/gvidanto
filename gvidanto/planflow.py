@@ -392,6 +392,7 @@ class PlanFlow:
             # What was checked and reviewed was measured against the plan before: it counts no more.
             back = "IMPLEMENT" if planchange.new_work(impact, str(current)) else "VERIFY"
             record["stage"], record["waiting"], record["merge"] = back, None, None
+            record["technical"] = None  # attempts at a review of the plan before
             limit = routing.round_limit(state, record)
             if quote is not None and limit is not None and routing.completed_rounds(record) >= limit:
                 record["review_limit"] = routing.completed_rounds(record) + 1  # the round this change needs
