@@ -1026,6 +1026,9 @@ the scheduled task you created) ends a recorded usage limit only when all of
 this holds:
 
 - the run was started with version 0.3.0 or later, so it has a model policy;
+- the run is being carried out: while it is still prepared with you (survey,
+  questions, plan), a wake-up continues nothing, and after a limit there you
+  type `/gvidanto:resume`;
 - recovery is automatic for the run (`recovery.auto`, the default; off with
   `--recovery manual` or the setting);
 - your agreement to wake-ups is recorded and still in force ("Manual

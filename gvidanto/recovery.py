@@ -125,11 +125,11 @@ def models_ready(state: dict[str, Any], waited: str, now: str) -> tuple[bool, st
     return False, (max(times) if all(item is not None for item in times) else None)  # type: ignore[type-var]
 
 
-def _passed_over(state: dict[str, Any]) -> str:
-    """The models of the run's policy that are passed over, each with why, from recorded facts alone."""
+def _passed_over(state: dict[str, Any], roles: list[str]) -> str:
+    """The models these roles may use that are passed over, each with why, from recorded facts alone."""
     policy, skipped = state["policy"], state["recovery"]["skipped"]
     order: list[str] = []
-    for role in ("manager", *actions.ROLES):
+    for role in roles:
         order += [name for name in models.effective_priority(policy, role) if name not in order]
     parts = []
     for name in order:
@@ -143,6 +143,12 @@ def _passed_over(state: dict[str, Any]) -> str:
     return ", ".join(parts) or "none is recorded as passed over"
 
 
+def _waited_roles(state: dict[str, Any]) -> list[str]:
+    from gvidanto.engine import next_action  # the engine is made of this module
+
+    return _agent_roles(next_action(state, ignore_pause=True).name)
+
+
 def model_wait(state: dict[str, Any]) -> tuple[str, str | None]:
     """What ends a wait for models of the role that acts next: the word and time of :func:`models.retry`.
 
@@ -150,9 +156,7 @@ def model_wait(state: dict[str, Any]) -> tuple[str, str | None]:
     about such a wait, and what the journal says of it, comes from here: a
     time the module chose itself is never taken for a reset time.
     """
-    from gvidanto.engine import next_action  # the engine is made of this module
-
-    roles = _agent_roles(next_action(state, ignore_pause=True).name)
+    roles = _waited_roles(state)
     return models.retry(state["policy"], state["recovery"], roles[0]) if roles else ("free", None)
 
 
@@ -169,7 +173,7 @@ def limit_observation(state: dict[str, Any]) -> str:
         strict = state["policy"]["models"]["mode"] == "strict"
         kind, at = model_wait(state)
         return (
-            f"every model the next step may use is passed over: {_passed_over(state)}; "
+            f"every model the next step may use is passed over: {_passed_over(state, _waited_roles(state))}; "
             + ("the policy is strict: no other model is used" if strict
                else "the policy of the run names no other one for it")
             + {"reset": f"; the earliest recorded reset is {at}, as recorded",

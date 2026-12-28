@@ -776,6 +776,65 @@ class ModelWaitTextTest(Runs):
         self.assertIn("The usage limit resets: 2030-01-01 05:00 UTC (as recorded).", text)
         self.assertEqual(self.models_of(self.wake())[0], "fable")
 
+    def test_only_the_models_the_next_step_may_use_are_named_as_its_reason(self) -> None:
+        self.settings = FakeSettings({"roles.implementer": ["opus"]})
+        self.to_implement()
+        self.limit(T5, model="fable")
+        self.limit(model="opus", reason="paid")
+        observation = self.state()["wait"]["observation"]
+        self.assertIn("opus", observation)
+        self.assertNotIn("fable", observation)
+        self.assertNotIn(T5, observation)
+
+    def test_what_the_status_says_of_a_wake_up_is_what_the_wake_up_does(self) -> None:
+        """Every way the text can call a wait automatic or manual, against the continuation handler itself."""
+        def at_stage(stage: str, granted: bool, auto: bool) -> None:
+            self.settings = FakeSettings({} if auto else {"recovery.auto": False})
+            self.wakeups = "grant" if granted else "refuse"
+            if stage == "SURVEY":
+                grant = {"kind": "background", "decision": "granted" if granted else "refused", "quote": "yes"}
+                self.start(grants=[grant])
+            else:
+                (self.to_plan if stage == "PLAN" else self.to_implement)()
+
+        records: dict[str, list[tuple[tuple[Any, ...], dict[str, Any]]]] = {
+            "unknown": [((), {})],
+            "shared until": [((T5,), {"shared": True})],
+            "models until": [((T5,), {"model": name}) for name in ("fable", "opus", "sonnet")],
+            "models no time": [((), {"model": name}) for name in ("fable", "opus", "sonnet")],
+            "unavailable": [((), {"model": name, "reason": "unavailable"}) for name in ("fable", "opus", "sonnet")],
+            "paid": [((), {"model": name, "reason": "paid"}) for name in ("fable", "opus", "sonnet")],
+        }
+        for stage in ("SURVEY", "PLAN", "EXEC"):
+            for granted, auto, paused, used in ((True, True, False, 0), (False, True, False, 0), (True, False, False, 0),
+                                                (True, True, True, 0), (True, True, False, 3), (True, True, False, 2)):
+                for name, made in records.items():
+                    with self.subTest(stage=stage, granted=granted, auto=auto, paused=paused, used=used, record=name):
+                        self.setUp()
+                        at_stage(stage, granted, auto)
+                        for args, options in made:
+                            self.limit(*args, **options)
+                        if paused:
+                            self.engine().pause()
+                        if used:
+                            path = self.root / "projects" / "demo-1" / "state.json"
+                            stored = json.loads(path.read_text(encoding="utf-8"))
+                            stored["recovery"]["attempts"] = used
+                            path.write_text(json.dumps(stored), encoding="utf-8")
+                        self.clock.advance(6 * HOUR)
+                        shown = self.engine().status()
+                        promised = shown.state["waiting"]["recovery"]["mode"] == "automatic"
+                        self.assertEqual("a wake-up of the scheduled task you created" in shown.text, promised)
+                        try:
+                            self.engine(session=WAKE).continue_run()
+                            went_on = True
+                        except NotContinued:
+                            went_on = False
+                        self.assertEqual(went_on, promised, shown.text)
+                        if not promised and name != "paid":
+                            self.engine(session="session-nine").resume()  # the way out the text names works
+                            self.assertIsNone(self.state()["limit"])
+
     def test_a_wait_for_paid_models_alone_names_the_one_way_out(self) -> None:
         first = self.start(model_strict="opus")
         self.limit(model="opus", reason="paid")

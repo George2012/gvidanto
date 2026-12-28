@@ -23,6 +23,8 @@ module command, `gvidanto.py continue`, which checks its authority first:
 
 - a run of Gvidanto is active in this repository (never a new one: the handler
   has no way to start a run, and it never changes a permission);
+- the run is being carried out: while it is still prepared with the owner
+  (survey, questions, plan), only the owner continues it;
 - the run is not archived and not paused by the owner;
 - a run that waits at a Claude usage limit is continued only when it
   recovers automatically (the default of a run started with 0.3.0 or later;

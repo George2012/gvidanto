@@ -599,7 +599,9 @@ has every rule.
    that option accepts.
 2. When the Manager asks, with the other rights, whether a scheduled or
    background session may continue the run, agree. The agreement ends at the
-   time you name, or after 7 days.
+   time you name, or after 7 days. Stay until the plan is shown and the first
+   phase has started: a wake-up continues a run that is being carried out, not
+   one that is still being prepared with you.
 3. Create **one** scheduled task yourself from
    [templates/scheduled-task.md](templates/scheduled-task.md), with a check
    every hour. A task runs on one model that you pin: choose one from the

@@ -561,9 +561,14 @@ def manual_recovery(state: dict[str, Any], now: str | None = None) -> str | None
     end = grant.get("expires_at")
     if is_time(end) and is_time(now) and parse_time(str(now)) >= parse_time(end):
         return "the agreement to wake-ups ended"
+    if state["prep"] != "EXEC":
+        return "the run is still being prepared with the owner"
+    if state["pause_requested"]:
+        return "the run is paused"
     recovery = _dict(state.get("recovery"))
-    if recovery.get("exhausted"):
-        return f"automatic recovery was tried {_plural(int(recovery.get('attempts', 0)), 'time')} without a result"
+    attempts = int(recovery.get("attempts", 0))
+    if recovery.get("exhausted") or (state.get("limit") and attempts >= policy["recovery"]["max_attempts"]):
+        return f"automatic recovery was tried {_plural(attempts, 'time')} without a result"
     if _model_wait(state)[0] in ("none", "paid"):
         # Nothing on record can end this wait: no reset time, and no retry that is still allowed.
         return "no model the next step may use has a time at which it is tried again"
@@ -583,6 +588,8 @@ def limit_next(state: dict[str, Any]) -> str:
     """The next step of the owner while a recorded limit holds the run."""
     if _model_wait(state)[0] == "paid":
         return "close this run and start another one with a different model order"
+    if _model_wait(state)[0] == "none":
+        return f"run {RESUME_COMMAND} when a model of this run can be used again; the same action is issued again"
     return f"run {RESUME_COMMAND} when the limit resets; the same action is issued again"
 
 
@@ -735,6 +742,8 @@ def _limit_until(state: dict[str, Any]) -> str:
         return f"unknown; Gvidanto tries again from {_when(at)}, which is its own waiting time and no reset time"
     if kind == "paid":
         return "does not matter here: the models need paid usage credits"
+    if kind == "none":
+        return f"no time is expected; {RESUME_COMMAND} tries the models again"
     until = at if kind == "reset" else _dict(state.get("limit")).get("until")
     return f"{_when(until)} (as recorded)" if is_time(until) else LIMIT_UNKNOWN
 
