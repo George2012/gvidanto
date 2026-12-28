@@ -125,6 +125,10 @@ class RoutingTest(Reviews):
         result = self.to_first_review({**LOGIN_FILES, "README.md": "# Only documentation, risk simple\n"})
         self.assertEqual((result.action["inputs"]["risk"], result.action["inputs"]["passes"]), ("sensitive", 2))
 
+    def test_a_program_with_the_name_of_a_document_is_no_documentation(self) -> None:
+        result = self.to_first_review({"bin/todo": "#!/bin/sh\npassword=$1\nrm -rf /srv/data\n"})
+        self.assertEqual((result.action["inputs"]["risk"], result.action["inputs"]["passes"]), ("sensitive", 2))
+
     def test_the_whole_change_is_judged_again_in_every_round(self) -> None:
         result = self.reviewed(self.to_first_review(), "CHANGES_REQUESTED")
         first_head = self.record()["head_sha"]
@@ -460,6 +464,20 @@ class RoundLimitTest(Reviews):
         heads = [item["head_sha"] for item in self.record()["reviews"]]
         self.assertEqual((heads[0] == heads[1], len(set(heads))), (True, 3))
 
+    def test_a_rejected_dispute_beside_a_finding_to_fix_uses_up_no_round(self) -> None:
+        other = dict(FINDING, id="R2", path="README.md", expected="the README names bye")
+        result = self.reviewed(self.to_first_review(), "CHANGES_REQUESTED", findings=[[FINDING, other]])
+        result = self.submit(result, {"summary": "R1 is wrong", "findings": [
+            {"id": "R1", "resolution": "disputed", "note": "tests/test_bye.py calls bye"},
+            {"id": "R2", "resolution": "fixed"}]})
+        result = self.submit(result, expert_report(result.action["inputs"], "rejected"))
+        self.assertEqual([item["id"] for item in result.action["inputs"]["findings"]], ["R2"])
+        self.assertEqual((self.record()["round"], self.record()["loop"]["unsuccessful"]), (1, 0))
+        result = self.fixed(result, "bye is named")
+        self.assertEqual(result.action["inputs"]["round"], 2)
+        self.assertIn("## Evidence of an independent expert against earlier findings", brief(result))
+        self.assertIn("R1", brief(result))
+
     def test_failing_checks_are_bounded_before_any_review(self) -> None:
         result = self.answer(self.submit(self.start(), survey_payload(permissions=self.rights)))
         result = self.submit(self.submit(result, plan_payload(permissions=self.rights)), {})
@@ -566,6 +584,19 @@ class FindingWeightTest(Reviews):
         # The last review passes with the minor one still there: it is reported, and the phase is done.
         self.assertEqual(self.reviewed(result, "PASS", findings=[[MINOR]]).action["action"], "NONE")
         self.assertEqual([item["id"] for item in routing.left_open(self.state(), self.record())], ["R2"])
+
+    def test_a_minor_finding_nobody_settled_stays_in_the_report(self) -> None:
+        for fixed, wanted in ((["R1"], [("R2", 1)]), (["R1", "R2"], [])):
+            with self.subTest(fixed=fixed):
+                self.setUp()
+                result = self.reviewed(self.to_first_review(), "CHANGES_REQUESTED", findings=[[FINDING, MINOR]])
+                result = self.implement(result, {"README.md": "# fix\n"}, {"summary": "x", "findings": [
+                    {"id": name, "resolution": "fixed"} for name in fixed]})
+                self.assertEqual(self.reviewed(result, "PASS").action["action"], "NONE")
+                self.assertEqual([(item["id"], item["from_round"])
+                                  for item in routing.left_open(self.state(), self.record())], wanted)
+                views = (self.root / "projects" / self.state()["project_id"] / "STATUS.md").read_text(encoding="utf-8")
+                self.assertEqual("from round 1, not confirmed as fixed" in views, bool(wanted))
 
     def test_new_minor_findings_without_end_never_start_a_round(self) -> None:
         many = [dict(MINOR, id=f"R{number}", expected=f"nicety {number}") for number in range(1, 40)]

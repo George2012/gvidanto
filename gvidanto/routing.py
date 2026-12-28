@@ -137,21 +137,55 @@ def passing_review(record: Mapping[str, Any]) -> dict[str, Any] | None:
 
 
 def left_open(state: Mapping[str, Any], record: Mapping[str, Any]) -> list[dict[str, Any]]:
-    """What the last complete round found and nobody has to fix: minor findings and suggestions.
+    """What the reviews found and nobody has to fix: minor findings and suggestions, for the report of the run.
 
-    They are for the report of the run. Suggestions and style are left out
-    where the owner switched them off, whatever the Reviewer wrote.
+    Those of the last complete round, and before them the minor findings of
+    earlier rounds that the Implementer did not say it fixed and no later
+    review named again: nobody confirmed that they are gone, so they carry
+    ``from_round``. Suggestions and style are left out where the owner
+    switched them off, whatever the Reviewer wrote. For display only: records
+    of an unexpected form name nothing here, so that a status never fails.
     """
+    try:
+        return _left_open(state, record)
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return []
+
+
+def _left_open(state: Mapping[str, Any], record: Mapping[str, Any]) -> list[dict[str, Any]]:
     chosen, entries = review_policy(state), round_reviews(record)
     if chosen is None or not entries or len(entries) < passes(record):
         return []
     given = {item["id"] for item in record["open_findings"]}
-    return [
+    return _unconfirmed(record) + [
         item for item in review.left_open(entries)
         if item["id"] not in given
         and (item["severity"] != "suggestion"
              or chosen["style" if item["category"] == "style" else "suggestions"] == "report")
     ]
+
+
+def _unconfirmed(record: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """The minor findings of earlier rounds that were neither answered as fixed nor named again."""
+    answered = {
+        (commit.get("review_round"), fix.get("id"))
+        for commit in record["commits"] for fix in commit.get("fixes") or [] if fix.get("resolution") == "fixed"
+    }
+    by_round: dict[int, list[dict[str, Any]]] = {}
+    for entry in record["reviews"]:
+        by_round.setdefault(entry["round"], []).append(entry)
+    found: dict[str, dict[str, Any]] = {}
+    for number in sorted(by_round):
+        items = review.combine(by_round[number])["findings"]
+        for item in items:
+            found.pop(review.finding_fingerprint(item), None)  # named again: the later review counts
+        if number == record["round"]:
+            break
+        for item in items:
+            if item.get("severity") == "minor" and item.get("blocking") is not True and (
+                number, item["id"]) not in answered:
+                found[review.finding_fingerprint(item)] = {**item, "from_round": number}
+    return list(found.values())
 
 
 def _by_author(order: list[str], names: list[str], basis: str) -> list[str]:

@@ -35,9 +35,9 @@ REASONS: Mapping[str, tuple[str, str]] = {
     "file_mode": ("complex", "a link, a submodule or an executable file changed"),
     "concurrency": ("complex", "code for work in parallel changed"),
     "security_path": ("sensitive", "the path names access, secrets or security"),
-    "security_content": ("sensitive", "changed lines are about access, secrets or security"),
+    "security_content": ("sensitive", "changed lines, or the function they are in, are about access, secrets or security"),
     "payment_path": ("sensitive", "the path names payments"),
-    "payment_content": ("sensitive", "changed lines are about payments"),
+    "payment_content": ("sensitive", "changed lines, or the function they are in, are about payments"),
     "data_path": ("sensitive", "the path names a migration, a backup or a deletion"),
     "data_content": ("sensitive", "changed lines delete or replace stored data"),
     "execution": ("sensitive", "changed lines start programs or run text as code"),
@@ -55,9 +55,11 @@ MANY_FILES = 12
 NAMED_FILES = 3
 
 _DOC_SUFFIXES = (".md", ".markdown", ".rst", ".adoc")
+#: Names of documents without a suffix or with ``.txt``. They count only where such documents lie, at the top or in
+#: a directory for documentation: elsewhere, and under any more general name, such a file may as well be a program.
 _DOC_NAMES = frozenset({
-    "readme", "license", "licence", "copying", "notice", "changelog", "changes", "authors", "contributors",
-    "contributing", "code_of_conduct", "history", "todo",
+    "readme", "license", "licence", "copying", "notice", "changelog", "authors", "contributors", "contributing",
+    "code_of_conduct",
 })
 _DOC_DIRECTORIES = frozenset({"doc", "docs", "documentation"})
 _IMAGE_SUFFIXES = (".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".avif", ".woff", ".woff2", ".ttf", ".pdf")
@@ -112,7 +114,8 @@ _SECURITY_WORDS = frozenset({
     "authorize", "authorized", "authorization", "authorise", "authorised", "authorisation", "authenticate",
     "authenticated", "authentication", "permission", "permissions", "privilege", "privileges", "csrf", "xsrf", "jwt",
     "oauth", "saml", "hmac", "encrypt", "encrypted", "encryption", "decrypt", "decrypted", "decryption", "cipher",
-    "bcrypt", "scrypt", "argon2", "pbkdf2", "chmod", "chown", "setuid", "sudo", "cors", "login",
+    "bcrypt", "scrypt", "argon2", "pbkdf2", "chmod", "chown", "setuid", "sudo", "cors", "login", "logins", "auth",
+    "authn", "authz", "apikey", "apikeys", "signature", "signatures", "admin", "admins", "administrator", "rbac",
 })
 _SECURITY_PHRASES = (
     "api key", "private key", "access key", "access token", "auth token", "refresh token", "session token", "api token",
@@ -120,7 +123,7 @@ _SECURITY_PHRASES = (
 )
 _PAYMENT_WORDS = frozenset({
     "payment", "payments", "billing", "invoice", "invoices", "refund", "refunds", "payout", "payouts", "stripe",
-    "paypal", "checkout", "iban",
+    "paypal", "checkout", "iban", "charge", "charges",
 })
 _PAYMENT_PHRASES = ("credit card", "card number", "charge customer")
 _CONCURRENCY_WORDS = frozenset({
@@ -130,7 +133,7 @@ _DATA_LINE = re.compile(
     r"\b(?:drop\s+(?:table|database|schema|column|index)|truncate\s+(?:table\s+)?\w|delete\s+from|alter\s+table|"
     r"rmtree|rmdir|removedirs|unlink|unlinksync|rmsync|mkfs)\b"
     r"|\bos\.remove\b|\brm\s+-\w*[rf]|\b(?:deletemany|delete_many|drop_all|dropdatabase|flushall)\b"
-    r"|--force\b|\.delete\s*\(",
+    r"|--force\b|\.delete\s*\(|\bfs(?:\.promises)?\.rm\b|\bupdate\s+\S+\s+set\b",
     re.IGNORECASE,
 )
 _EXECUTION_LINE = re.compile(
@@ -138,6 +141,10 @@ _EXECUTION_LINE = re.compile(
     r"|\bchild_process\b|\bpickle\.loads?\b|\byaml\.(?:unsafe_)?load\s*\(|\binnerhtml\b|\bdangerouslysetinnerhtml\b"
     r"|\bverify\s*=\s*false\b|\brejectunauthorized\b|\b__import__\b|\bnew\s+function\s*\(",
     re.IGNORECASE,
+)
+_DEFINITION = re.compile(
+    r"^\s*(?:(?:export|default|public|private|protected|internal|static|final|abstract|async|override|pub)\s+)*"
+    r"(?:def|function|func|fn|fun|class|struct|interface|sub|module|procedure)\b"
 )
 _CAMEL = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
 _NO_WORD = re.compile(r"[^A-Za-z0-9]+")
@@ -156,10 +163,12 @@ class ChangedFile:
     status: str
     old_mode: str
     new_mode: str
-    #: The added and removed lines without their mark; the context is not part of the change.
+    #: The added and removed lines without their mark.
     lines: list[str] = field(default_factory=list)
     #: Whether Git showed the content of the change as text.
     shown: bool = True
+    #: The definitions (a function, a class) the changed lines stand in, as far as the patch shows them.
+    inside: list[str] = field(default_factory=list)
 
 
 class Unreadable(ValueError):
@@ -195,9 +204,14 @@ def parse(raw: str, patch: str) -> list[ChangedFile]:
     position = -1
     old = new = 0
     header = False
+    definition = ""
     for line in patch.split("\n"):
         if old > 0 or new > 0:
             mark = line[:1]
+            if _DEFINITION.match(line[1:]):
+                definition = line[1:]
+            if mark in "+-" and mark and definition and sections[position].inside[-1:] != [definition]:
+                sections[position].inside.append(definition)
             if mark == "+":
                 new -= 1
                 sections[position].lines.append(line[1:])
@@ -222,6 +236,7 @@ def parse(raw: str, patch: str) -> list[ChangedFile]:
                 raise Unreadable("the patch begins with a hunk")
             old, new = (int(count) if count is not None else 1 for count in hunk.groups())
             header = False
+            definition = line[hunk.end():].strip()  # the definition Git names for the hunk, or nothing
         elif not header and line not in ("", "\\ No newline at end of file"):
             # After its hunks a file has nothing more to say: this line is content the counts did not cover.
             raise Unreadable("the patch holds a line outside its hunks")
@@ -240,8 +255,31 @@ def _documentation(parts: list[str], name: str) -> bool:
         return True
     in_docs = any(part in _DOC_DIRECTORIES for part in parts[:-1])
     if suffix == "txt" and stem:
-        return stem in _DOC_NAMES or in_docs and stem not in ("requirements", "constraints", "cmakelists")
-    return name in _DOC_NAMES or in_docs and name.endswith(_IMAGE_SUFFIXES)
+        return (in_docs or len(parts) == 1 and stem in _DOC_NAMES) and not (
+            _dependencies(parts, name) or name in _BUILD_NAMES)
+    return name in _DOC_NAMES and (in_docs or len(parts) == 1) or in_docs and name.endswith(_IMAGE_SUFFIXES)
+
+
+def _dependencies(parts: list[str], name: str) -> bool:
+    listed = name.startswith(("requirements", "constraints")) or "requirements" in parts[:-1]
+    return name in _DEPENDENCY_NAMES or listed and name.endswith((".txt", ".in"))
+
+
+def _subjects(line: str) -> tuple[set[str], set[str]]:
+    """Whether a line is about access or payments, and its words. A number at the end of a word does not count."""
+    words = [word.rstrip("0123456789") or word for word in _words(line)]
+    spaced = " " + " ".join(words) + " "
+    there = set(words) | set(_words(line))
+
+    def names(phrases: tuple[str, ...]) -> bool:
+        return any(f" {phrase} " in spaced or f" {phrase}s " in spaced for phrase in phrases)
+
+    found = set()
+    if there & _SECURITY_WORDS or names(_SECURITY_PHRASES):
+        found.add("security_content")
+    if there & _PAYMENT_WORDS or names(_PAYMENT_PHRASES):
+        found.add("payment_content")
+    return found, there
 
 
 def _of_file(item: ChangedFile) -> set[str]:
@@ -254,7 +292,8 @@ def _of_file(item: ChangedFile) -> set[str]:
     special = any(mode not in _REGULAR for mode in modes) or (
         item.new_mode == "100755" and item.old_mode != "100755"
     )
-    if not special and _documentation(parts, name):
+    program = "100755" in modes or any(line.startswith("#!") for line in item.lines)
+    if not special and not program and _documentation(parts, name):
         return {"documentation"}
     prose = name.endswith(_DOC_SUFFIXES)
     found: set[str] = {"instructions" if prose or name in _INSTRUCTION_NAMES else "code"}
@@ -273,7 +312,7 @@ def _of_file(item: ChangedFile) -> set[str]:
         found.add("infrastructure")
     if name.endswith(_SECRET_SUFFIXES) or name in _SECRET_NAMES or name == ".env" or name.startswith(".env."):
         found.add("secret_file")
-    if name in _DEPENDENCY_NAMES or name.startswith("requirements") and name.endswith((".txt", ".in")):
+    if _dependencies(parts, name):
         found.add("dependencies")
     if name in _BUILD_NAMES or name.startswith("dockerfile."):
         found.add("build")
@@ -281,13 +320,12 @@ def _of_file(item: ChangedFile) -> set[str]:
         found.add("interface")
     if not item.shown and not name.endswith(_IMAGE_SUFFIXES):
         found.add("unreadable")
+    for line in item.inside:
+        # What a changed line is part of: one word changed in the body of a login is about the login.
+        found |= _subjects(line)[0]
     for line in item.lines:
-        spaced = " " + " ".join(_words(line)) + " "
-        there = set(spaced.split())
-        if there & _SECURITY_WORDS or any(f" {phrase} " in spaced for phrase in _SECURITY_PHRASES):
-            found.add("security_content")
-        if there & _PAYMENT_WORDS or any(f" {phrase} " in spaced for phrase in _PAYMENT_PHRASES):
-            found.add("payment_content")
+        subjects, there = _subjects(line)
+        found |= subjects
         if there & _CONCURRENCY_WORDS:
             found.add("concurrency")
         if _DATA_LINE.search(line):

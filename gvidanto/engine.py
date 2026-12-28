@@ -3387,6 +3387,8 @@ class Engine(recovering.Recovery, Rounds):
         )
         if state["policy"] is not None:
             record["commits"][-1]["model"] = self._used_model(state, "implementer")
+            if fix.get("source") == "review":
+                record["commits"][-1]["review_round"] = record["round"]
         record["pending_fix"] = None
         record["stage"] = "VERIFY"
         return [{"event": "implemented", "phase": phase_id, "kind": kind, "sha": head, "adopted": head == before}]

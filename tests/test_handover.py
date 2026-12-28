@@ -61,7 +61,7 @@ class HandoverTest(unittest.TestCase):
         self.assertIn("Not carried over:", self.text)
         carried = "\n".join(self.result.carried)
         self.assertIn("phase P1 at stage FIX, pull request #1, review round 1", carried)
-        self.assertIn("open findings of the review: R1", carried)
+        self.assertIn("open findings of the review: P1-R1, P2-R1", carried)
         self.assertIn("store: service branch gvidanto/_state/main", carried)
         self.assertIn("RESTORE      branch gvidanto/handover/p1", self.text)
         self.assertEqual(self.text.count("PREPARE_PHASE branch gvidanto/handover/p1"), 1)
@@ -85,8 +85,8 @@ class HandoverTest(unittest.TestCase):
         phases = self.result.state["execution"]["phases"]
         rounds = {name: [(item["round"], item["pass"], item["routing"]["passes"]) for item in phases[name]["reviews"]]
                   for name in ("P1", "P2")}
-        self.assertEqual(rounds, {"P1": [(1, 1, 1), (2, 1, 1)], "P2": [(1, 1, 2), (1, 2, 2)]})
-        self.assertEqual(len({item["review_run"] for name in phases for item in phases[name]["reviews"]}), 4)
+        self.assertEqual(rounds, {"P1": [(1, 1, 2), (1, 2, 2), (2, 1, 2), (2, 2, 2)], "P2": [(1, 1, 2), (1, 2, 2)]})
+        self.assertEqual(len({item["review_run"] for name in phases for item in phases[name]["reviews"]}), 6)
         # The second session knew who wrote the first commit, although another session had asked for it.
         self.assertEqual(phases["P1"]["routing"]["authors"], [{"model": "opus", "basis": "named"}])
         origin = self.top / "first" / "origin.git"

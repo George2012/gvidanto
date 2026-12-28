@@ -1248,10 +1248,10 @@ message takes part.
 
 | Risk | What gives it |
 | --- | --- |
-| `simple` | Only documentation changed: Markdown and similar texts, a licence or a changelog, pictures in a documentation folder |
+| `simple` | Only documentation changed: Markdown and similar texts; a readme, licence or changelog without a suffix at the top or in a documentation folder; pictures there. A file that can be started is never documentation, whatever its name |
 | `normal` | Any other code, tests or settings. Prose that instructs a program or an agent counts here and not as documentation: `CLAUDE.md`, `AGENTS.md`, `SKILL.md`, and files in folders such as `agents/`, `skills/`, `commands/`, `prompts/` or `templates/` |
 | `complex` | More than 400 changed lines or more than 12 files, documentation not counted; a file of dependencies; the description of an interface (OpenAPI, GraphQL and similar); a build file; a link, a submodule or a file made executable; code for work in parallel |
-| `sensitive` | A path or a changed line that names access, secrets or security, payments, or a deletion, migration or backup of data; lines that start programs or run text as code; a pipeline of the repository, infrastructure, a file that usually holds secrets; a change that cannot be read as text |
+| `sensitive` | A path or a changed line that names access, secrets or security, payments, or a deletion, migration or backup of data; lines that start programs or run text as code; a pipeline of the repository, infrastructure, a file that usually holds secrets; a change that cannot be read as text. For access and payments the function a changed line stands in counts too, as far as the patch shows it |
 
 A phase that was sensitive in one round stays sensitive. The rule looks at
 words, so it can see a risk where there is none (the file `tokens.py` of a
@@ -1360,9 +1360,11 @@ The steps differ where a check fails: a fix whose checks fail is an
 unsuccessful fix without a review, so the Expert can come after fewer
 reviews. A finding the Implementer disputes goes to an Expert at once,
 whatever the round. A finding the Expert upholds is then fixed, and that
-alone is no unsuccessful fix; when the Expert rejects it, the same commit is
-reviewed again, which is a round, and an unsuccessful one when the review
-still asks for changes.
+alone is no unsuccessful fix. When the Expert rejects it and another finding
+still has to be fixed, that one is fixed first and the next review gets the
+Expert's evidence. When nothing else is open, the same commit is reviewed
+again, which is a round, and an unsuccessful one when the review still asks
+for changes.
 
 Three settings make up the sequence: `limits.fix_rounds` (2: the unsuccessful
 fixes before the Expert), `limits.after_analysis` (1: the fixes after it) and
@@ -1391,7 +1393,9 @@ checked. No setting changes this table.
 Implementer beside the blocking ones, who may fix it where that is small and
 safe. It starts no round by itself: when nothing blocks, the round passes.
 From round 3 on, and in a round that passes, minor findings are only reported
-("Left open" in `STATUS.md` and in the run report). `review.minor_rounds`
+("Left open" in `STATUS.md` and in the run report). One of an earlier round
+that the Implementer did not answer as fixed and that no later review named
+stays in that list as "not confirmed as fixed". `review.minor_rounds`
 sets the last such round, and 0 only reports them. A minor finding cannot be
 disputed, because nobody has to fix it. Suggestions are reported
 (`review.suggestions ignore` leaves them out), style is left out
@@ -1758,7 +1762,7 @@ What it counts:
   refused or that was issued again cost usage as well. For every review the
   report says why it was asked for as it was: the risk with its reasons, the
   model the module named and the one the Manager reported.
-- What the last review of a phase left open on purpose (minor findings,
+- What the reviews of a phase left open on purpose (minor findings,
   suggestions) is listed with the file and the Reviewer's words. It waits for
   nobody. The summary of `--share` holds only the number.
 - A finding the reviews raised on more than one commit is counted as a

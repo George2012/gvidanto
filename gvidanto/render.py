@@ -324,6 +324,8 @@ def _finding_line(item: Any) -> str:
     marks = [_line(item.get("severity")) or "unrated"]
     if _line(item.get("category")):
         marks.append(_line(item["category"]))
+    if item.get("from_round"):
+        marks.append(f"from round {_line(item['from_round'])}, not confirmed as fixed")
     if item.get("blocking") is True:
         marks.append("blocking")
     place = _line(item.get("path"))

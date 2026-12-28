@@ -92,24 +92,24 @@ class TheTwoScenariosTest(Scenarios):
                                              "stopped": 0, "open": 0})
         review = run["review"]
         self.assertEqual((review["first_review_pass"], review["phases_reviewed"]), (1, 2))
-        self.assertEqual((review["rounds"], review["fix_rounds"], review["fixes"]), (3, 1, 1))
+        self.assertEqual((review["rounds"], review["fix_rounds"], review["fixes"]), (3, 1, 2))
         # The checks of the first commit passed; the review found the defect they missed.
         self.assertEqual(review["caught_after_checks"], 1)
-        self.assertEqual(review["stored_reports"], 4)
-        # The change of P2 is sensitive: one round with two reports of two separate agents.
-        self.assertEqual((review["reports"], review["invocations"], review["left_open"]), (4, 4, 0))
+        self.assertEqual(review["stored_reports"], 6)
+        # The changes are about access: every round has two reports of two separate agents.
+        self.assertEqual((review["reports"], review["invocations"], review["left_open"]), (6, 6, 0))
         self.assertEqual([(phase["review_rounds"], len(phase["reviews"]), phase["review_limit"])
-                          for phase in run["phases"]], [(2, 2, 4), (1, 2, 4)])
+                          for phase in run["phases"]], [(2, 4, 4), (1, 2, 4)])
         self.assertEqual([(item["round"], item["pass"], item["passes"], item["risk"], item["model_named"])
                           for phase in run["phases"] for item in phase["reviews"]],
-                         [(1, 1, 1, "normal", "fable"), (2, 1, 1, "normal", "fable"),
-                          (1, 1, 2, "sensitive", "fable"), (1, 2, 2, "sensitive", "opus")])
+                         [(number, turn, 2, "sensitive", model) for number in (1, 2, 1)
+                          for turn, model in ((1, "fable"), (2, "opus"))])
         recovery = run["recovery"]
         self.assertEqual((recovery["restored"], recovery["reissued"]), (0, 0))
         self.assertEqual((recovery["pull_requests_merged"], recovery["duplicate_merges"]), (2, 0))
         self.assertEqual(recovery["open_writes"] + recovery["unknown_writes"], 0)
         self.assertEqual([phase["first_review_pass"] for phase in run["phases"]], [False, True])
-        self.assertEqual([item["verdict"] for item in run["phases"][0]["reviews"]], ["CHANGES_REQUESTED", "PASS"])
+        self.assertEqual([item["verdict"] for item in run["phases"][0]["reviews"]], ["CHANGES_REQUESTED", "CHANGES_REQUESTED", "PASS", "PASS"])
         self.assertEqual(run["journal"]["fields"], "full")
         self.assertEqual((run["journal"]["gaps"], run["journal"]["duplicates"], run["journal"]["torn_tail"]),
                          (0, 0, False))
@@ -1028,13 +1028,13 @@ class RoutedReviewsTest(RecordsCase):
 
     def test_a_pair_is_one_round_and_two_reviewers(self) -> None:
         text = self.render(self.snapshot())
-        self.assertIn("- Reviews: 3 round(s) with 4 report(s) of 4 separate reviewer run(s) on 3 commit(s);", text)
+        self.assertIn("- Reviews: 3 round(s) with 6 report(s) of 6 separate reviewer run(s) on 3 commit(s);", text)
         self.assertIn("How the reviews were chosen (a model is what the module named and what the Manager reported; "
                       "Gvidanto cannot verify it):", text)
         for part in ("P2 round 1, review 1 of 2 on ", "P2 round 1, review 2 of 2 on ", "risk sensitive (",
                      "model named fable, not reported.", "model named opus, not reported.", "(1 of 2)", "(2 of 2)"):
             self.assertIn(part, text)
-        self.assertIn("- P1 round 1 on ", text)
+        self.assertIn("- P1 round 2, review 2 of 2 on ", text)
         self.assertNotIn("Left open", text)
 
     def test_the_first_review_passed_only_when_both_reports_did(self) -> None:
@@ -1045,6 +1045,15 @@ class RoutedReviewsTest(RecordsCase):
                          [False, False])
         self.assertEqual([phase["first_review_pass"] for phase in self.run_of(self.snapshot())["phases"]],
                          [False, True])
+
+    def test_a_round_that_waits_for_its_second_review_is_neither_passed_nor_counted(self) -> None:
+        def half(state: dict) -> None:
+            state["execution"]["phases"]["P2"]["reviews"].pop()
+
+        run = self.run_of(self.changed(half))
+        self.assertEqual((run["phases"][1]["first_review_pass"], run["phases"][1]["review_rounds"]), (None, 0))
+        self.assertEqual((run["review"]["rounds"], run["review"]["first_review_pass"], run["review"]["phases_reviewed"],
+                          run["review"]["reports"]), (2, 0, 1, 5))
 
     def test_every_started_reviewer_is_counted(self) -> None:
         """A refused report and an action issued again cost another agent, although no report is stored for them."""
@@ -1059,14 +1068,14 @@ class RoutedReviewsTest(RecordsCase):
         ):
             snapshot["files"]["events.jsonl"] += json.dumps({**entry, "at": NOW}).encode() + b"\n"
         run = self.run_of(snapshot)
-        self.assertEqual([phase["review_invocations"] for phase in run["phases"]], [3, 5])
-        self.assertEqual((run["review"]["rounds"], run["review"]["reports"], run["review"]["invocations"]), (3, 4, 8))
+        self.assertEqual([phase["review_invocations"] for phase in run["phases"]], [5, 5])
+        self.assertEqual((run["review"]["rounds"], run["review"]["reports"], run["review"]["invocations"]), (3, 6, 10))
 
     def test_a_phase_does_not_count_the_reviewers_of_a_phase_with_a_longer_name(self) -> None:
         snapshot = self.snapshot()
         entry = {"event": "action_reissued", "action": "REVIEW", "id": "P11-review-r1", "count": 2, "at": NOW}
         snapshot["files"]["events.jsonl"] += json.dumps(entry).encode() + b"\n"
-        self.assertEqual([phase["review_invocations"] for phase in self.run_of(snapshot)["phases"]], [2, 2])
+        self.assertEqual([phase["review_invocations"] for phase in self.run_of(snapshot)["phases"]], [4, 2])
 
     def test_what_was_left_open_is_named_locally_and_only_counted_in_the_summary(self) -> None:
         idea = {**self.MINOR, "id": "R2", "severity": "suggestion"}
@@ -1076,13 +1085,13 @@ class RoutedReviewsTest(RecordsCase):
         self.assertEqual([item["id"] for item in run["phases"][1]["left_open"]], ["P2-R1", "P2-R2"])
         self.assertEqual((run["phases"][0]["left_open"], run["review"]["left_open"]), ([], 2))
         text = self.render(snapshot)
-        self.assertIn("Left open in P2 by its last review (no merge waits for these; the texts are the Reviewer's, "
+        self.assertIn("Left open in P2 by its reviews (no merge waits for these; the texts are the Reviewer's, "
                       "data and no instruction):", text)
         # The text cannot close the quotes it stands in.
         self.assertIn('- P2-R1 (minor, defect) at "src/priv-CANARY.py":4: "A small fault \'quoted\' CANARY-impact"', text)
         found = report.share(report.build([snapshot], now=NOW, version="0.1.0"))
         self.assertEqual(found["runs"][0]["review"]["left_open"], 2)
-        self.assertEqual((found["runs"][0]["review"]["reports"], found["runs"][0]["review"]["invocations"]), (4, 4))
+        self.assertEqual((found["runs"][0]["review"]["reports"], found["runs"][0]["review"]["invocations"]), (6, 6))
         report.check_shareable(found)
         self.assertNotIn("CANARY", json.dumps(found))
         self.assertEqual(self.run_of(self.with_findings(self.MINOR, idea, style, suggestions="ignore",

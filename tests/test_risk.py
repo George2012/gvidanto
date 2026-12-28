@@ -179,10 +179,17 @@ class HighestRiskTest(unittest.TestCase):
         patch = section("src/app.py", "@@ -1,2 +1 @@\n x\n-check_permission(user)\n")
         self.assertEqual(risk.of_change(raw_entry("src/app.py"), patch)["risk"], "sensitive")
 
-    def test_the_context_of_a_change_does_not_count(self) -> None:
-        patch = section("src/app.py", "@@ -1,3 +1,3 @@ def login(password):\n password = 1\n-a\n+b\n secret = 2\n")
-        found = risk.of_change(raw_entry("src/app.py"), patch)
-        self.assertEqual((found["risk"], found["lines"]), ("normal", 2))
+    def test_of_the_context_only_the_function_a_change_is_in_counts(self) -> None:
+        for name, hunk, wanted in (
+            ("near lines", "@@ -1,3 +1,3 @@ def total(rows):\n password = 1\n-a\n+b\n secret = 2\n", "normal"),
+            ("the head of the hunk", "@@ -9,3 +9,3 @@ def login(user):\n x = 1\n-a\n+b\n y = 2\n", "sensitive"),
+            ("a definition above", "@@ -1,3 +1,3 @@\n def login(user):\n-a\n+b\n y = 2\n", "sensitive"),
+            ("a definition below", "@@ -1,3 +1,3 @@\n x = 1\n-a\n+b\n def login(user):\n", "normal"),
+            ("another one between", "@@ -1,4 +1,4 @@ def login(user):\n x = 1\n def total(rows):\n-a\n+b\n y\n", "normal"),
+        ):
+            with self.subTest(case=name):
+                found = risk.of_change(raw_entry("src/app.py"), section("src/app.py", hunk))
+                self.assertEqual((found["risk"], found["lines"]), (wanted, 2))
 
 
 class DocumentsTest(unittest.TestCase):
@@ -208,7 +215,7 @@ class DocumentsTest(unittest.TestCase):
             with self.subTest(kind=kind):
                 self.assertEqual(codes(changed("README.md", kind=kind)), ["file_mode"])
         # Taking the right to start it away, or keeping it, is no change of the mode that matters.
-        self.assertEqual(level(changed("README.md", kind=("M", "100755", "100644"))), "simple")
+        self.assertEqual(level(changed("README.md", kind=("M", "100755", "100644"))), "normal")
         self.assertEqual(level(changed("run.py", "x = 1", kind=("M", "100755", "100755"))), "normal")
 
     def test_the_letter_case_of_a_path_hides_nothing(self) -> None:
@@ -479,6 +486,40 @@ class RealRepositoryTest(unittest.TestCase):
         self.assertIn("vendor\0", raw)
         self.assertIn("Subproject commit " + "2" * 40, patch)
         self.assertEqual(self.found(head, base)["risk"], "complex")
+
+
+class ReviewFindingsTest(unittest.TestCase):
+    """What the independent review of P11 found."""
+
+    def risk_of(self, path: str, *lines: str, mode: str = "100644", old: str = "100644", inside: tuple = ()) -> str:
+        return risk.classify([risk.ChangedFile(path, "M", old, mode, list(lines), inside=list(inside))])["risk"]
+
+    def test_the_name_of_a_document_hides_no_program(self) -> None:
+        for path in ("bin/todo", "scripts/history", "auth/history", "src/billing/changes", "migrations/notice",
+                     "todo", "bin/notice", "src/license"):
+            with self.subTest(path=path):
+                self.assertEqual(self.risk_of(path, "rm -rf /data; password=$1"), "sensitive")
+        self.assertEqual(self.risk_of("README", "password", mode="100755", old="100755"), "sensitive")
+        self.assertEqual(self.risk_of("docs/readme", "#!/bin/sh", "password"), "sensitive")
+        for path in ("README", "LICENSE", "docs/NOTICE", "changelog.txt", "docs/guide.txt", "src/README.md"):
+            with self.subTest(path=path):
+                self.assertEqual(self.risk_of(path, "about the password"), "simple")
+
+    def test_lists_of_dependencies_under_docs(self) -> None:
+        for path in ("docs/requirements.txt", "docs/requirements-dev.txt", "docs/requirements/base.txt",
+                     "docs/constraints-3.txt"):
+            with self.subTest(path=path):
+                self.assertEqual(self.risk_of(path, "sphinx"), "complex")
+
+    def test_common_spellings_of_sensitive_lines(self) -> None:
+        for line in ("API_KEYS = load()", "ACCESS_TOKENS = []", "private_keys = []", "credit_cards = []", "apikey = x",
+                     "password2 = x", "auth = request.headers.get('X')", "if user.role == 'admin':",
+                     "verify_signature(x)", "fs.rm(p, {recursive: true})", "UPDATE accounts SET balance = 0",
+                     "charge(amount)"):
+            with self.subTest(line=line):
+                self.assertEqual(self.risk_of("app.py", line), "sensitive")
+        self.assertEqual(self.risk_of("app.py", "return True"), "normal")
+        self.assertEqual(self.risk_of("app.py", "return True", inside=("def login(user, password):",)), "sensitive")
 
 
 if __name__ == "__main__":

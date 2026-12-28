@@ -474,6 +474,14 @@ class Rounds:
                  for key in ("finding", "fingerprint", "n", "round", "sha", "explanation", "evidence", "agent")}
             )
         disputes["pending"] = None
+        rejected_ids = {item["finding"] for item in rejected}
+        rest = [item for item in record["open_findings"] if item["id"] not in rejected_ids]
+        if not upheld and routing.review_policy(state) is not None and any(item.get("blocking") for item in rest):
+            # Another finding has to be fixed in any case: a review of the same commit now would only name it
+            # again and use up a round. The next review sees the fix and the expert's evidence together.
+            record["pending_fix"]["findings"] = [item["id"] for item in rest]
+            record["stage"] = "FIX"
+            return events
         if not upheld:
             # Only an updated review of the same head may drop the findings:
             # the pull request is reviewed again, with the expert's evidence.
@@ -482,9 +490,8 @@ class Rounds:
             events.append({"event": "review_requested_again", "phase": phase_id, "sha": record["head_sha"],
                            "contested": [item["finding"] for item in rejected]})
             return events
-        rejected_ids = {item["finding"] for item in rejected}
         fix = record["pending_fix"]
-        fix["findings"] = [item["id"] for item in record["open_findings"] if item["id"] not in rejected_ids]
+        fix["findings"] = [item["id"] for item in rest]
         fix["upheld"] = [item["finding"] for item in upheld]
         record["stage"] = "FIX"
         errors = [
