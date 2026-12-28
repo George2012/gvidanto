@@ -41,11 +41,13 @@ class KindTest(unittest.TestCase):
                               "lang/en/tsconfig.json", ".github/workflows/locales/x.json", "conanfile.txt",
                               "meson_options.txt", "runtime.txt", "packages.txt", "notes/todo.txt", "CLAUDE.md",
                               "skills/x/SKILL.md", ".claude/agents/a.md", "messages/schema.arb", "i18n/deploy.json",
-                              "docs/requirements.txt", "messages/is/package.json", "data/is.json"),
+                              "docs/requirements.txt", "messages/is/package.json", "data/is.json", "app.json",
+                              "locales/manifest.json", "de/app.json"),
             material.DOCS: ("README.md", "docs/a.txt", "LICENSE", "guide.rst"),
             material.TRANSLATION: ("locales/de.json", "po/de.po", "de.lproj/Localizable.strings",
                                    "i18n/messages_de.properties", "lib/l10n/app_de.arb",
-                                   "locales/pt-BR/common.json", "i18n/zh_Hans.json"),
+                                   "locales/pt-BR/common.json", "i18n/zh_Hans.json", "locales/en/app.json",
+                                   "locales/de/manifest.json"),
             material.IMAGES: ("logo.png", "docs/a.svg", "x/photo.JPG"),
             material.OTHER: ("data/table.csv", "fonts/a.woff2", ".gitignore"),
         }.items():
@@ -208,6 +210,11 @@ class RunTest(unittest.TestCase):
         for name, text in (
             ("a.md", "[a](b '" + " " * size + "x"), ("a.md", "`` a ` " * (size // 7)), ("a.md", "[" * size),
             ("a.md", "[ [a](" * (size // 6)), ("a.md", "[x](b.md#q) " + "<" * size), ("a.md", "# " + "[" * size),
+            ("a.md", "".join(f"- [x](#entry-{n})\n" for n in range(3200)) + "".join(
+                f"## Entry {n}\n\nSome text about this entry.\n\n" for n in range(3200))),
+            ("a.md", "[a](" * (size // 4)), ("a.md", "# a" + " " * size + "b"),
+            ("locales/de.properties", "a\\\n" * (size // 3)), ("po/de.po", 'msgid ""\n' + '"abcdefgh"\n' * (size // 11)),
+            ("locales/de.json", "{" + ",".join(f'"k{n}": "v"' for n in range(size // 12)) + "}"),
             ("a.svg", "<svg " * (size // 5)), ("a.svg", "<svg viewBox=" + " " * size), ("a.svg", "<svg>" + " on" * size),
             ("locales/de.json", json.dumps({"a": "%(" * (MAX // 2)})), ("locales/de.json", json.dumps({"a": "{{ " * (MAX // 3)})),
             ("locales/de.json", json.dumps({"a": "%" + "0" * (MAX - 1)})),

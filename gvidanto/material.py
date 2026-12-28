@@ -22,12 +22,14 @@ import posixpath
 import re
 import struct
 import unicodedata
+from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Iterable
 from urllib.parse import unquote
 
 from gvidanto import risk
+from gvidanto.intake import heading_text
 
 CODE, CONFIG, DOCS, TRANSLATION, IMAGES, OTHER = "code", "config", "docs", "translation", "images", "other"
 KINDS = (CODE, CONFIG, DOCS, TRANSLATION, IMAGES, OTHER)
@@ -55,9 +57,11 @@ _CONFIG_SUFFIXES = (
 _OTHER_SUFFIXES = (".csv", ".tsv", ".pdf", ".woff", ".woff2", ".ttf", ".otf", ".mp3", ".mp4", ".wav")
 #: Names of settings a program follows, wherever they lie.
 _CONFIG_NAME = re.compile(
-    r"^(?:[tj]sconfig(?:\.[\w-]+)?\.json|(?:manifest|composer|angular|firebase|vercel|turbo|nx|lerna|bower|app)\.json"
+    r"^(?:[tj]sconfig(?:\.[\w-]+)?\.json|(?:composer|angular|firebase|vercel|turbo|nx|lerna|bower)\.json"
     r"|[\w.-]+\.(?:config|settings|schema|rc)\.json|\.[\w.-]*rc(?:\.json)?)$"
 )
+#: Names of settings that are names of parts of a program as well: in the directory of a language they hold its texts.
+_COMMON_NAME = re.compile(r"^(?:manifest|app)\.json$")
 _TRANSLATION_SUFFIXES = (".json", ".properties", ".po", ".strings", ".arb")
 _TRANSLATION_PLACES = frozenset({
     "locale", "locales", "i18n", "l10n", "lang", "langs", "languages", "translation", "translations", "messages",
@@ -84,6 +88,15 @@ def is_locale(name: str) -> bool:
     """Whether a file or a directory of this name is a language: ``de``, ``pt-BR``, ``zh_Hans``, ``fr.lproj``."""
     match = _LOCALE.match(name.removesuffix(".lproj"))
     return match is not None and match.group(1) in _LANGUAGES
+
+
+def _in_language(path: str) -> bool:
+    """Whether a file lies in the directory of a language inside a place for translations: ``locales/en/app.json``."""
+    folders = path.split("/")[:-1]
+    return any(
+        is_locale(folder) and any(part.lower() in _TRANSLATION_PLACES for part in folders[:index])
+        for index, folder in enumerate(folders)
+    )
 
 
 def _translates(path: str) -> bool:
@@ -118,6 +131,7 @@ def kind_of(path: str, mode: str = "100644") -> str:
         or any(place in "/" + path.lower() for place in ("/" + item for item in risk._PIPELINE_PLACES))
         or name in risk._SECRET_NAMES or name.endswith(risk._SECRET_SUFFIXES + risk._INFRASTRUCTURE_SUFFIXES)
         or _CONFIG_NAME.match(name) or name.startswith(".env")
+        or _COMMON_NAME.match(name) and not _in_language(path)
     ):
         return CONFIG
     if name.endswith(_IMAGE_SUFFIXES):
@@ -206,7 +220,7 @@ _FENCE = re.compile(r"^[ \t>]*(?:(?:[-*+]|[0-9]{1,9}[.)])[ \t]+)*(`{3,}|~{3,})(.
 _TICKS = re.compile(r"`+")
 _DEFINITION = re.compile(r"^ {0,3}\[(?!\^)[^\]\n]{1,500}\]:[ \t]*(<[^<>\n]{0,2000}>|\S{1,2000})", re.MULTILINE)
 _SCHEME = re.compile(r"^(?:[A-Za-z][A-Za-z0-9+.-]*:|//)")
-_HEADING = re.compile(r"^ {0,3}#{1,6}[ \t]+(.*?)(?:[ \t]+#+)?[ \t]*$")
+_HEADING = re.compile(r"^ {0,3}#{1,6}(?:[ \t]+(.*))?$")
 _UNDERLINE = re.compile(r"^ {0,3}(?:=+|-+)[ \t]*$")
 _TAG = re.compile(r"<[A-Za-z][^<>]{0,2000}>")
 _ANCHOR = re.compile(r"\s(?:id|name)=[\"']([^\"']{1,500})[\"']", re.IGNORECASE)
@@ -248,9 +262,9 @@ def anchors(text: str) -> set[str]:
     counted: dict[str, int] = {}
     for index, line in enumerate(lines):
         match = _HEADING.match(line)
-        name = match.group(1) if match else None
+        name = heading_text((match.group(1) or "")[:MAX_PART]) if match else None
         if name is None and line.strip() and index + 1 < len(lines) and _UNDERLINE.match(lines[index + 1]):
-            name = line
+            name = line[:MAX_PART]
         if name is None:
             continue
         slug = _slug(re.sub(r"[`*]", "", name))
@@ -290,6 +304,8 @@ def _target(prose: str, start: int) -> str | None:
     for index, sign in enumerate(part):
         if sign == "(":
             depth += 1
+            if depth > 8:  # no real target nests deeper
+                return None
         elif sign == ")":
             if depth == 0:
                 return part[:index]
@@ -322,7 +338,9 @@ def _links(text: str) -> list[str]:
     return list(dict.fromkeys(item.strip() for item in found if item.strip()))
 
 
-def _document(root: Path, path: str) -> list[str]:
+def _document(root: Path, path: str, known: dict[str, set[str]] | None = None) -> list[str]:
+    """The faults of a document. ``known`` keeps the anchors of the files that were read, each of them once."""
+    known = {} if known is None else known
     text = _text(root, path)
     faults = []
     if not text.strip():
@@ -348,7 +366,9 @@ def _document(root: Path, path: str) -> list[str]:
             faults.append(f"the link {link} leads to no file")
         elif fragment and place.lower().endswith((".md", ".markdown")) and found.is_file():
             try:
-                if fragment.lower() not in {item.lower() for item in anchors(_text(root, place))}:
+                if place not in known:
+                    known[place] = {item.lower() for item in anchors(text if place == path else _text(root, place))}
+                if fragment.lower() not in known[place]:
                     faults.append(f"the link {link} leads to no heading")
             except ValueError:
                 pass  # that file has its own fault
@@ -409,8 +429,7 @@ def _flat(value: Any) -> dict[str, str]:
 
 
 def _no_repeats(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    names = [name for name, _ in pairs]
-    twice = sorted({name for name in names if names.count(name) > 1})
+    twice = sorted(name for name, times in Counter(name for name, _ in pairs).items() if times > 1)
     if twice:
         raise ValueError(f"names a text twice: {', '.join(twice[:3])}")
     return dict(pairs)
@@ -431,14 +450,16 @@ def _json_texts(text: str) -> dict[str, str]:
 
 def _property_texts(text: str) -> dict[str, str]:
     found: dict[str, str] = {}
-    pending = ""
+    pending: list[str] = []
     for number, raw in enumerate(text.split("\n"), start=1):
-        line = pending + raw.strip()
-        pending = ""
-        if not line or line.startswith(("#", "!")):
+        part = raw.strip()
+        if not pending and (not part or part.startswith(("#", "!"))):
             continue
-        if len(line) - len(line.rstrip("\\")) & 1:
-            pending = line[:-1]
+        if len(part) - len(part.rstrip("\\")) & 1:
+            pending.append(part[:-1])
+            continue
+        line, pending = "".join([*pending, part]), []
+        if not line:
             continue
         match = re.match(r"((?:\\.|[^\\\s=:])+)\s*(?:[=:]\s*|\s+|$)(.*)$", line)
         if match is None:
@@ -470,13 +491,14 @@ def _strings_texts(text: str) -> dict[str, str]:
 def _po_faults(text: str) -> list[str]:
     """A PO file holds the original beside the translation, so it needs no reference."""
     faults: list[str] = []
-    entry: dict[str, str] = {}
+    parts: dict[str, list[str]] = {}
     fuzzy = False
     key = ""
     any_entry = False
 
     def close() -> None:
-        nonlocal entry, fuzzy
+        nonlocal parts, fuzzy
+        entry = {field: "".join(texts) for field, texts in parts.items()}
         original = entry.get("msgid")
         if original:
             name = original[:40]
@@ -493,7 +515,7 @@ def _po_faults(text: str) -> list[str]:
                     not set(placeholders(said)) <= wanted
                 ):
                     faults.append(f"{name!r} has other placeholders than its original")
-        entry, fuzzy = {}, False
+        parts, fuzzy = {}, False
 
     for number, raw in enumerate(text.split("\n"), start=1):
         line = raw.strip()
@@ -502,7 +524,7 @@ def _po_faults(text: str) -> list[str]:
             continue
         if line.startswith("#"):
             if line.startswith("#,") and "fuzzy" in line:
-                if "msgstr" in entry:
+                if "msgstr" in parts:
                     close()
                 fuzzy = True
             continue
@@ -511,11 +533,11 @@ def _po_faults(text: str) -> list[str]:
             raise ValueError(f"line {number} is no part of an entry")
         if match.group(1):
             key = match.group(1)
-            if key in ("msgctxt", "msgid") and any(field.startswith("msgstr") for field in entry):
+            if key in ("msgctxt", "msgid") and any(field.startswith("msgstr") for field in parts):
                 close()
             any_entry = True
-            entry[key] = ""
-        entry[key] = entry.get(key, "") + match.group(2)
+            parts[key] = []
+        parts.setdefault(key, []).append(match.group(2))
     close()
     if not any_entry:
         faults.append("holds no text")
@@ -702,8 +724,9 @@ def _other(root: Path, path: str) -> list[str]:
 def run(change: Change, tree: Path, base: Path | None) -> list[dict[str, Any]]:
     """One result for each kind of material in ``change``: ``id``, ``title``, ``argv``, ``faults``, ``notes``, ``count``."""
     results = []
+    read: dict[Path, dict[str, set[str]]] = {tree: {}, **({base: {}} if base is not None else {})}
     looks: dict[str, Callable[[Path, str], list[str]]] = {
-        DOCS: _document, TRANSLATION: _translation, IMAGES: lambda root, path: _image(root, path)[0], OTHER: _other,
+        DOCS: lambda root, path: _document(root, path, read[root]), TRANSLATION: _translation, IMAGES: lambda root, path: _image(root, path)[0], OTHER: _other,
     }
     for kind, look in looks.items():
         if not change.of(kind):
