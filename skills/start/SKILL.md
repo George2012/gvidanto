@@ -217,5 +217,10 @@ it is to be closed. Write `.gvidanto/run/inbox/close.json` with exactly
 python3 "${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py" archive --repo "${CLAUDE_PROJECT_DIR}" --session "${CLAUDE_SESSION_ID}" --result-file .gvidanto/run/inbox/close.json --json
 ```
 
+When the module refuses to close it because the repository is public now,
+show the message and stop. Add `--store-public` to that command, before
+`--json`, only when the user then says in a real message that the records of
+that run may be public.
+
 Closing deletes nothing: branches, work trees and records of the closed run
 stay where they are. After that, hand the new request in as in section 1.

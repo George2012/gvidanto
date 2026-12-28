@@ -37,7 +37,7 @@ from gvidanto.errors import (
 )
 from gvidanto.gitio import Git
 from gvidanto.paths import is_inside
-from gvidanto.textutil import fingerprint, normalize_output, redact, tail
+from gvidanto.textutil import ending, fingerprint, normalize_output, redact, tail
 
 STATUS_PASS = "PASS"
 STATUS_FAIL = "FAIL"
@@ -46,6 +46,9 @@ STATUS_ABSENT = "ABSENT"
 DEFAULT_CHECK_TIMEOUT = 600
 MAX_CHECK_TIMEOUT = 3600
 NO_CHECKS_REASON = "no local check was agreed for this phase, so nothing was run"
+
+#: How much of the end of an output, in characters, is looked at. The record keeps far less.
+OUTPUT_END = 1024 * 1024
 
 #: How often, and how long apart, the removal of the checkout is retried.
 #: A process that was just stopped may hold a file for a moment.
@@ -249,7 +252,9 @@ def _run_one(
             exit_code = done.returncode
             # The check finished; a process it left in the background was stopped. No time ran out.
             output_open = bool(getattr(done, "output_open", False))
-            output = "\n".join(part for part in (done.stdout, done.stderr) if part)
+            # An output can be a hundred megabytes. What is recorded is its end, and so is the summary that is
+            # counted: only that is masked and read, from the start of a line.
+            output = "\n".join(ending(part, OUTPUT_END) for part in (done.stdout, done.stderr) if part)
     return {
         "id": check["id"],
         "title": check["title"],

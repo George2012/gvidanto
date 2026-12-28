@@ -191,6 +191,8 @@ class BranchStore(LocalStore):
         self._staged: dict[str, bytes | None] | None = None
         #: The histories to bring up to date in this checkout once the open change set is on the branch.
         self._local_history: list[tuple[str, dict[str, Any] | None, str | None]] = []
+        #: The command the store works for, when a refusal has to name the one the owner may give.
+        self.asked: str | None = None
         #: Whether this store has moved the branch of the remote.
         self.wrote = False
         #: What names this object in the claim on a copy it made, and the files it added there.
@@ -286,19 +288,35 @@ class BranchStore(LocalStore):
         later. Nothing of the change is written then, here or there, as when
         the push itself fails: the run stands at its last saved step, and
         what was handed in can be handed in again. A visibility that cannot
-        be read stops nothing: the branch exists with an accepted answer.
+        be read is refused as well: nobody knows then who would read it.
         """
+        if self._private is None:
+            return
         state = self._state_in(staged)
         if state is None or state["history"].get("records_public") is True:
             return
-        if self._is_private(state["repo"]) is False:
+        private = self._is_private(state["repo"])
+        if private is True:
+            return
+        lost = "nothing was written and nothing is lost, the run stands at its last saved step"
+        if private is None:
             raise ProjectError(
-                f"the repository is public now, and the records of this run on {self.branch} were not accepted there: "
-                "nothing was written and nothing is lost, the run stands at its last saved step. Make the repository "
-                "private again, or accept that the request, the plan and the reviews are public: resume the run with "
-                "--store-public. What was pushed before is public already",
-                detail={"problems": ["visibility: the repository is public"], "option": "--store-public"},
+                f"whether the repository is private could not be read, so the records of this run on {self.branch} "
+                f"might become public: {lost}. Run the command again when GitHub answers",
+                detail={"problems": ["visibility: it could not be read"]},
             )
+        accept = {
+            "pause": "pause the run with --store-public (/gvidanto:pause --store-public); it is then paused and "
+            "nothing else happens",
+            "archive": "close the run with archive --store-public; it is then closed and nothing else happens",
+        }.get(self.asked, "resume the run with --store-public (/gvidanto:resume --store-public), which goes on with "
+              "it; pause and archive take the same option and do nothing else")
+        raise ProjectError(
+            f"the repository is public now, and the records of this run on {self.branch} were not accepted there: "
+            f"{lost}. Make the repository private again, or accept that the request, the plan and the reviews are "
+            f"public: {accept}. What was pushed before is public already",
+            detail={"problems": ["visibility: the repository is public"], "option": "--store-public"},
+        )
 
     # -- one change set is one commit ----------------------------------------
 

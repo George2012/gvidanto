@@ -1015,6 +1015,33 @@ class CleanupTest(VerifyCase):
         self.assertEqual(result.status, "FAIL")
         self.assert_nothing_left()
 
+    def test_of_a_huge_output_only_the_end_is_masked_counted_and_kept(self) -> None:
+        from gvidanto import proc as runner
+
+        token = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2"
+        big = "a line of a log\n" * 300_000 + f"key {token[:9]}\x1b[0m{token[9:]}\nRan 7 tests in 1.0s\n\nOK\n"
+        looked: list[int] = []
+        real = verify.redact
+
+        def masked(text: str) -> str:
+            looked.append(len(text))
+            return real(text)
+
+        argv = python("pass")
+
+        def run(command: Any, **options: Any) -> Any:
+            if list(command) == argv:
+                return runner.Completed(tuple(command), 0, big, "")
+            return runner.run(command, **options)
+
+        with mock.patch.object(verify, "redact", masked):
+            result = verify.run_checks(self.project, self.first, [{"id": "log", "argv": argv}], agreed=[argv],
+                                       workdir=self.workdir, runner=run)
+        record = result.checks[0]
+        self.assertEqual(record["counts"], {"passed": 7, "failed": 0, "skipped": 0})
+        self.assertLessEqual(max(looked), verify.OUTPUT_END)
+        self.assertIn("key [redacted]", record["excerpt"])
+
     def test_a_check_that_leaves_a_background_process_finished_and_is_recorded_so(self) -> None:
         """F27: its result is its exit code; the open output is a remark and no timeout."""
         code = ("import subprocess, sys\n"

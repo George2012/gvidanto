@@ -243,7 +243,8 @@ refused:
   A repository can be opened later: before each commit to the branch the
   module reads whether it is private, unless you accepted a public one. When
   it is public by then, the history is left out and the records are not
-  written until you say so (`/gvidanto:resume --store-public`). What was
+  written until you say so (`--store-public` with `pause`, `archive` or
+  `resume`). When GitHub does not say, nothing is written either. What was
   pushed before is public with the repository.
 
 The module writes nothing else to GitHub: no comment, label, review, status,

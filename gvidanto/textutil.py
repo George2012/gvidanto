@@ -7,8 +7,9 @@ import json
 import os
 import re
 import time
+from bisect import bisect_right
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable, Iterator
 
 MASK = "[redacted]"
 
@@ -33,15 +34,15 @@ _STRONG = (
     rf"(?=(?={_CHARS}*[0-9])(?={_CHARS}*[a-z])(?={_CHARS}*[A-Z])|(?:{_CHARS}*?[0-9]){{6}}|{_CHARS}*[+=])" + _CHARS
 )
 _SECRETS = (
-    # No word boundary before a prefix: whatever stands before it, a token is a token.
-    re.compile(r"gh[pousr]_[A-Za-z0-9]{16,}"),
-    re.compile(r"github_pat_[A-Za-z0-9_]{20,}"),
+    # A letter before the prefix makes it a part of a name (``laughs_...``). A digit or ``_`` does not.
+    re.compile(r"(?<![A-Za-z])gh[pousr]_[A-Za-z0-9]{16,}[A-Za-z0-9_]*"),
+    re.compile(r"(?<![A-Za-z])github_pat_[A-Za-z0-9_]{20,}"),
     # A group is the word that names the value; it stays, and what follows it is masked.
     re.compile(r"\b((?i:bearer|token))\s+" + _STRONG + r"{20,}"),
     re.compile(r"((?i:authorization\s*[:=]\s*(?:basic|bearer|token|digest)\s+))" + _VALUE + r"{8,}"),
     re.compile(r"((?i:authorization\s*[:=]\s*))" + _VALUE + r"{16,}"),
-    re.compile(r"(?<=://)[^/\s:@]+:[^/\s@]+(?=@)"),
-    re.compile(r"(?<=://)(?=[^/\s:@]*[0-9])[^/\s:@]{16,}(?=@)"),
+    re.compile(r"(?<=://)[^/\s:@\x00]+:[^/\s@\x00]+(?=@)"),
+    re.compile(r"(?<=://)(?=[^/\s:@\x00]*[0-9])[^/\s:@\x00]{16,}(?=@)"),
 )
 
 
@@ -51,7 +52,8 @@ _SECRETS = (
 # it along (a single stray byte of a wrong encoding looks like one).
 _SEQUENCE = re.compile(
     "\x1b\\[[0-?]*[ -/]*[@-~]|\x9b[0-?]*[ -/]*[@-~]"
-    "|(?:\x1b[\\]PX^_]|[\x90\x98\x9d-\x9f])[^\x07\x1b\x9c\r\n]*(?:\x07|\x1b\\\\|\x9c)"
+    # The body holds no second introducer: many of them without an end would be read again and again.
+    "|(?:\x1b[\\]PX^_]|[\x90\x98\x9d-\x9f])[^\x07\x1b\x90\x98\x9c-\x9f\r\n]*(?:\x07|\x1b\\\\|\x9c)"
     "|\x1b[ -/]*[0-~]?"
 )
 # Every other control character but tab, line feed and carriage return, and the characters of Unicode that
@@ -67,31 +69,73 @@ _HIDDEN = re.compile(
 )
 
 
-def _spans(text: str) -> list[tuple[int, int]]:
-    """Where ``text`` holds a value that is masked; the word before it (``bearer``) is no part of the place."""
-    found = []
+# A colour as JSON and program text write it (``\\u001b[31m``), and a carriage return that is no line end: a
+# terminal then writes on over the line, and a person reads the rest as its continuation.
+_WRITTEN = re.compile(r"\\(?:u001[bB]|x1[bB]|033|e)\[[0-?]*[ -/]*[@-~]|\r(?!\n)")
+_MARKS = re.compile(f"{_HIDDEN.pattern}|{_WRITTEN.pattern}")
+#: How much is judged at once without what is hidden, and what of the text before it is looked at again: longer
+#: than any credential.
+_BLOCK, _OVERLAP = 64 * 1024, 4096
+
+
+def _spans(text: str) -> Iterator[tuple[int, int, bool]]:
+    """Where ``text`` holds a value that is masked, and whether an address says so.
+
+    The word before a value (``bearer``) is no part of the place.
+    """
     for pattern in _SECRETS:
         for match in pattern.finditer(text):
             start = match.end(1) if pattern.groups else match.start()
             while start < match.end() and text[start].isspace():
                 start += 1
-            found.append((start, match.end()))
-    return found
+            yield start, match.end(), "://" in pattern.pattern
 
 
-def _without(text: str, patterns: Iterable[re.Pattern[str]], put: str) -> tuple[str, list[int]]:
-    """``text`` with every match of ``patterns`` replaced by ``put``, and the place in ``text`` of each character."""
-    places = list(range(len(text)))
+def _without(text: str, patterns: Iterable[re.Pattern[str]], put: str) -> tuple[str, Callable[[int], int]]:
+    """``text`` with every match of ``patterns`` replaced by ``put``, and how to find a character of it in ``text``.
+
+    Only the places of the cuts are kept, not one number for each character.
+    """
+    maps: list[tuple[list[int], list[int]]] = []
     for pattern in patterns:
         parts: list[str] = []
-        kept: list[int] = []
-        last = 0
+        # From ``bare[n]`` on, a place of the new text lies ``shift[n]`` later in the one before.
+        bare, shift = [0], [0]
+        last = length = 0
         for match in pattern.finditer(text):
             parts += [text[last: match.start()], put]
-            kept += places[last: match.start()] + [places[match.start()]] * len(put)
+            length += match.start() - last + len(put)
             last = match.end()
-        text, places = "".join([*parts, text[last:]]), kept + places[last:]
-    return text, places
+            bare.append(length)
+            shift.append(last - length)
+        if last:
+            text = "".join([*parts, text[last:]])
+            maps.append((bare, shift))
+
+    def original(place: int) -> int:
+        for bare, shift in reversed(maps):
+            place += shift[bisect_right(bare, place) - 1]
+        return place
+
+    return text, original
+
+
+def _blocks(text: str) -> Iterator[tuple[int, int]]:
+    """The parts of ``text`` to judge without what is hidden: whole lines where they are not too long, each with
+    some of what stands before it. A part in which nothing is hidden is left out.
+    """
+    start = 0
+    while start < len(text):
+        found = _MARKS.search(text, start)
+        if found is None:
+            return
+        begin = max(0, found.start() - _OVERLAP)
+        limit = found.start() + _BLOCK
+        end = text.find("\n", limit, limit + _BLOCK)
+        end = min(len(text), end + 1 if end >= 0 else limit + _BLOCK)
+        # A value goes on in what follows: some of that is judged with it.
+        yield begin, min(len(text), end + _OVERLAP)
+        start = end
 
 
 def _secret_places(text: str) -> list[tuple[int, int]]:
@@ -101,13 +145,20 @@ def _secret_places(text: str) -> list[tuple[int, int]]:
     gone when the text is shown: what is then read as a whole is judged as a
     whole. The text is judged as it is, without its escape sequences and
     hidden characters, without the hidden characters alone (a sequence can
-    carry a credential itself), and with a space for each of them.
+    carry a credential itself), and with a space for each of them. A NUL
+    separates two values in the lists of programs: no address reaches over one.
     """
-    found = _spans(text)
-    if _HIDDEN.search(text):
-        for patterns, put in (((_SEQUENCE, _HIDDEN), ""), ((_HIDDEN,), ""), ((_SEQUENCE, _HIDDEN), " ")):
-            bare, places = _without(text, patterns, put)
-            found += [(places[start], places[end - 1] + 1) for start, end in _spans(bare) if end > start]
+    found = [(start, end) for start, end, _ in _spans(text)]
+    for begin, stop in _blocks(text):
+        block = text[begin:stop]
+        for patterns, put in (
+            ((_WRITTEN, _SEQUENCE, _HIDDEN), ""), ((_HIDDEN,), ""), ((_WRITTEN, _SEQUENCE, _HIDDEN), " "),
+        ):
+            bare, original = _without(block, patterns, put)
+            for start, end, address in _spans(bare):
+                first, last = original(start), original(end - 1) + 1
+                if not (address and "\0" in block[first:last]):
+                    found.append((begin + first, begin + last))
     merged: list[tuple[int, int]] = []
     for start, end in sorted(found):
         if merged and start <= merged[-1][1]:
@@ -237,6 +288,15 @@ def tail(text: str, *, lines: int = 40, limit: int = 4000) -> str:
     """The end of an output: at most ``lines`` lines and ``limit`` characters."""
     kept = "\n".join(text.splitlines()[-lines:])
     return kept[-limit:]
+
+
+def ending(text: str, limit: int) -> str:
+    """The last ``limit`` characters of a text, from the start of a line on where one lies in them."""
+    if len(text) <= limit:
+        return text
+    kept = text[-limit:]
+    cut = kept.find("\n") + 1
+    return kept[cut:] if cut < len(kept) else kept
 
 
 def write_text_atomic(path: os.PathLike[str] | str, text: str) -> None:

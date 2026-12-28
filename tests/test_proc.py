@@ -7,6 +7,7 @@ import stat
 import sys
 import subprocess
 import tempfile
+import threading
 import time
 import unittest
 import unittest.mock
@@ -837,39 +838,117 @@ class TimeoutTest(unittest.TestCase):
                 proc.run([sys.executable, "-c", "import time; time.sleep(40)"], timeout=60)
         self.assertIsNotNone(started[0].poll())
 
-        def killing(child: Any, **options: Any) -> None:
-            started.append(child)
+        def killing(family: Any, **options: Any) -> None:
+            started.append(family.child)
             os.kill(os.getpid(), signal.SIGINT)
-            stop(child, **options)
+            stop(family, **options)
 
         with unittest.mock.patch.object(proc, "_kill_tree", killing), self.assertRaises(KeyboardInterrupt):
             proc.run([sys.executable, "-c", "import time; time.sleep(40)"], timeout=0.5)  # without cancellable
         self.assertIsNotNone(started[1].poll())
 
-    @unittest.skipUnless(sys.platform.startswith("linux"), "who holds a pipe is read from /proc")
-    def test_a_detached_process_that_holds_the_output_is_stopped_and_one_that_does_not_goes_on(self) -> None:
+    @unittest.skipIf(os.name == "nt", "Windows finds no process whose parent ended")
+    def test_a_detached_process_seen_below_the_command_is_stopped(self) -> None:
+        """It left the group and the session; it was seen while the command ran, so it is proven to be its own."""
         with tempfile.TemporaryDirectory(prefix="gvidanto detached ") as name:
-            held, free = Path(name) / "held", Path(name) / "free"
-            code = ("import subprocess, sys\n"
-                    "a = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(40)'], start_new_session=True)\n"
-                    "b = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(40)'], start_new_session=True,\n"
-                    "                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
-                    "open(sys.argv[1], 'w').write(str(a.pid)); open(sys.argv[2], 'w').write(str(b.pid))\n")
-            done = proc.run([sys.executable, "-c", code, str(held), str(free)], timeout=30.0)
+            beat = Path(name) / "beat"
+            code = ("import subprocess, sys, time\n"
+                    "subprocess.Popen([sys.executable, '-c', sys.argv[1], sys.argv[2]], start_new_session=True)\n"
+                    "time.sleep(1.5)\n")
+            done = proc.run([sys.executable, "-c", code, self.BEAT, str(beat)], timeout=30.0)
             self.assertEqual((done.returncode, done.output_open), (0, True))
-            until = time.monotonic() + 5
-            while time.monotonic() < until and Path(f"/proc/{held.read_text()}").exists():
-                time.sleep(0.05)
-            self.assertFalse(Path(f"/proc/{held.read_text()}").exists())
-            self.assertTrue(Path(f"/proc/{free.read_text()}").exists())
-            os.kill(int(free.read_text()), 9)
+            self.silent(beat)
+
+    #: A service of somebody else: it takes whatever file handles it is given over a socket, and keeps them.
+    SERVICE = (
+        "import os, socket, sys\n"
+        "s = socket.socket(socket.AF_UNIX); s.bind(sys.argv[1]); s.listen(); kept = []\n"
+        "while True:\n"
+        "    c, _ = s.accept(); kept.append(socket.recv_fds(c, 9, 3)); c.close()\n"
+    )
+    #: A command that hands its output to that service and ends, or works on.
+    GIVES = (
+        "import socket, sys, time\n"
+        "c = socket.socket(socket.AF_UNIX)\n"
+        "for _ in range(200):\n"
+        "    try: c.connect(sys.argv[1]); break\n"
+        "    except OSError: time.sleep(0.05)\n"
+        "socket.send_fds(c, [b'x'], [1, 2]); print('given', flush=True); time.sleep(float(sys.argv[2]))\n"
+    )
+
+    @unittest.skipIf(os.name == "nt", "file handles are given away over a socket on POSIX systems")
+    def test_a_service_of_somebody_else_that_was_given_the_output_goes_on(self) -> None:
+        """Holding the pipe proves nothing: a terminal server of the user was stopped for it."""
+        for later in (False, True):
+            for seconds, limit in ((0.5, 30.0), (30.0, 1.5)):
+                with self.subTest(started_later=later, runs_out_of_time=limit < seconds), \
+                        tempfile.TemporaryDirectory(prefix="gv") as name:
+                    place = os.path.join(name, "s")
+                    command = [sys.executable, "-c", self.SERVICE, place]
+                    kept: list[Any] = []
+
+                    def start(kept: list[Any] = kept, command: list[str] = command) -> None:
+                        kept.append(subprocess.Popen(command, start_new_session=True))
+
+                    timer = threading.Timer(0.3 if later else 0.0, start)
+                    timer.start()
+                    if not later:
+                        timer.join()
+                    try:
+                        if limit < seconds:
+                            with self.assertRaises(errors.ToolTimeout):
+                                proc.run([sys.executable, "-c", self.GIVES, place, str(seconds)], timeout=limit)
+                        else:
+                            done = proc.run([sys.executable, "-c", self.GIVES, place, str(seconds)], timeout=limit)
+                            self.assertEqual((done.returncode, done.stdout, done.output_open), (0, "given\n", True))
+                        self.assertIsNone(kept[0].poll(), "a process the command did not start was stopped")
+                    finally:
+                        timer.join()
+                        kept[0].kill()
+                        kept[0].wait()
+
+    @unittest.skipIf(os.name == "nt", "a signal from outside is a POSIX matter")
+    def test_a_number_that_was_given_away_again_gets_no_signal(self) -> None:
+        import signal
+
+        other = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+        self.addCleanup(other.wait)
+        self.addCleanup(other.kill)
+        seen = proc._listed(other.pid)[other.pid]
+        earlier = proc._Seen(seen.parent, seen.group, seen.session, "an earlier start")
+        proc._signal_one(other.pid, earlier, signal.SIGKILL)
+        time.sleep(0.2)
+        self.assertIsNone(other.poll())
+        proc._signal_one(other.pid, seen, signal.SIGKILL)
+        self.assertIsNotNone(other.wait(10))
+
+    @unittest.skipIf(os.name == "nt", "a signal from outside is a POSIX matter")
+    def test_a_signal_held_while_a_start_failed_is_not_lost(self) -> None:
+        import signal
+
+        self.addCleanup(signal.signal, signal.SIGINT, signal.signal(signal.SIGINT, signal.default_int_handler))
+
+        def missing(*_: Any, **__: Any) -> Any:
+            os.kill(os.getpid(), signal.SIGINT)
+            raise FileNotFoundError("gone")
+
+        for inside in (True, False):
+            with self.subTest(cancellable=inside), self.assertRaises(KeyboardInterrupt) as caught, \
+                    unittest.mock.patch.object(proc.subprocess, "Popen", missing):
+                if inside:
+                    with proc.cancellable():
+                        proc.run([sys.executable, "-c", "pass"])
+                else:
+                    proc.run([sys.executable, "-c", "pass"])
+            self.assertIsInstance(caught.exception.__cause__, errors.ToolMissing)
 
     def test_no_signal_goes_to_the_number_of_a_child_whose_exit_code_was_taken(self) -> None:
         """The number may belong to somebody else by then."""
         child = subprocess.Popen([sys.executable, "-c", "pass"], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         child.communicate()
         with unittest.mock.patch.object(proc.os, "killpg", create=True) as group:
-            proc._stop_leftover(child)
+            family = proc._Family(child)
+            family.signal(9)
         group.assert_not_called()
 
     @unittest.skipIf(os.name == "nt", "a signal from outside is a POSIX matter")

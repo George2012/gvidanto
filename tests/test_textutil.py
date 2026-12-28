@@ -101,7 +101,9 @@ class RedactTest(unittest.TestCase):
         for text in (
             "\x1b[33m" + secret + "\x1b[0m", secret[:12] + "\x1b[0m" + secret[12:], "a\u200b" + secret,
             secret[:7] + "\u200d" + secret[7:], secret[:7] + "\xad" + secret[7:], secret[:3] + "\u202e" + secret[3:],
-            secret[:9] + "\x9b1m" + secret[9:], "\x1b]0;" + secret + "\x07", "x" + secret, "9" + secret,
+            secret[:9] + "\x9b1m" + secret[9:], "\x1b]0;" + secret + "\x07", "9" + secret,
+            secret[:9] + "\x1b[K\r" + secret[9:], '{"a": "\\u001b[31m' + secret[:9] + "\\u001b[0m" + secret[9:] + '"}',
+            "\x1b[31m" + secret + "\x1b[0m\x1b[32m" + secret[:10] + "\x07" + secret[10:],
             secret[:5] + "\x00" + secret[5:], secret[:5] + "\U000e0041" + secret[5:],
         ):
             with self.subTest(text=text):
@@ -118,6 +120,50 @@ class RedactTest(unittest.TestCase):
         # Colours alone are no secret, and nothing of such a text is changed.
         plain = "\x1b[32m12 passed\x1b[0m in 3 s \u200f"
         self.assertEqual(textutil.redact(plain), plain)
+
+    def test_names_and_lists_of_programs_are_no_secrets(self):
+        for text in (
+            "highs_aggregationfunctionvalues = 1", "test_laughs_internationalisation", "a\x00b",
+            "https://example.com:8080\x00me@example.com\x00", "\x1b[32mhighs_\x1b[0maggregationfunctionvalues",
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(textutil.redact(text), text)
+
+    def test_a_long_output_costs_little_more_than_itself(self):
+        """The places of what is hidden are kept, not one number for every character (measured with tracemalloc)."""
+        import tracemalloc
+
+        secret = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2"
+        line = "\x1b[32mok\x1b[0m test_name passed in 3 ms\n"
+        text = line * 60_000 + secret[:9] + "\x1b[0m" + secret[9:] + "\n" + "plain line\n" * 200_000
+        tracemalloc.start()
+        self.addCleanup(tracemalloc.stop)
+        masked = textutil.redact(text)
+        peak = tracemalloc.get_traced_memory()[1]
+        self.assertLess(peak, 3 * len(text))
+        self.assertIn(textutil.MASK, masked)
+        self.assertNotIn(secret[9:], masked)
+        self.assertEqual(len(masked), len(text) - len(secret) - 4 + len(textutil.MASK))
+
+    def test_a_secret_across_the_border_of_two_blocks_is_masked(self):
+        secret = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2"
+        for before in range(textutil._BLOCK - 40, textutil._BLOCK + 40, 7):
+            text = "\x1b[0m" + "x " * (before // 2) + secret[:15] + "\u200b" + secret[15:] + " " + "y" * 200_000
+            self.assertNotIn(secret[15:], textutil.redact(text), before)
+
+    def test_many_sequences_without_an_end_are_read_once(self):
+        import time
+
+        for text in ("\x9d" * 100_000, "\x1b]" * 100_000, "\x9da" * 100_000, "\x1b" + " " * 100_000, "://a1a1" * 50_000):
+            started = time.monotonic()
+            textutil.visible(textutil.redact(text))
+            self.assertLess(time.monotonic() - started, 10.0)  # it took minutes when each looked for its end
+
+    def test_the_ending_of_a_text_starts_with_a_line(self):
+        self.assertEqual(textutil.ending("one\ntwo\nthree", 8), "three")
+        self.assertEqual(textutil.ending("one\ntwo", 80), "one\ntwo")
+        self.assertEqual(textutil.ending("x" * 20, 5), "xxxxx")
+        self.assertEqual(textutil.ending("aaaa\n", 3), "aa\n")
 
     def test_a_sequence_without_its_end_takes_no_text_along(self):
         self.assertEqual(textutil.visible("a\x1b]0;title\x07b"), "ab")

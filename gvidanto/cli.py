@@ -230,6 +230,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_run_branch(cmd)
     cmd = _run_parser(commands, "pause", "pause the run", "Nothing is closed, deleted or undone.")
     _add_run_branch(cmd)
+    _add_store_public(cmd, "the run is then paused and nothing else happens")
     cmd = _run_parser(
         commands,
         "limit",
@@ -293,12 +294,7 @@ def build_parser() -> argparse.ArgumentParser:
         help='optional JSON file inside the project that names the language the user writes in now: '
         '{"language": "..."}',
     )
-    cmd.add_argument(
-        "--store-public",
-        action="store_true",
-        help="for a run on a service branch whose repository was made public since the start: accept that the "
-        "request, the plan and the reviews of this run are public; without it nothing more is written there",
-    )
+    _add_store_public(cmd, "the run then goes on")
 
     _run_parser(
         commands,
@@ -345,6 +341,7 @@ def build_parser() -> argparse.ArgumentParser:
         "Nothing is deleted: the branches, the work trees and the records of the run stay where they are.",
     )
     _add_run_branch(cmd)
+    _add_store_public(cmd, "the run is then closed and nothing else happens")
     cmd.add_argument(
         "--result-file", metavar="FILE", required=True, help='a JSON file inside the project: {"quote": "..."}'
     )
@@ -501,6 +498,15 @@ def _add_run_branch(cmd: argparse.ArgumentParser) -> None:
         "--target",
         metavar="BRANCH",
         help="in a checkout without a run of its own, where several service branches hold one: whose run is meant",
+    )
+
+
+def _add_store_public(cmd: argparse.ArgumentParser, then: str) -> None:
+    cmd.add_argument(
+        "--store-public",
+        action="store_true",
+        help="for a run on a service branch whose repository was made public since the start: accept that the "
+        f"request, the plan and the reviews of this run are public; {then}. Without it nothing more is written there",
     )
 
 
@@ -685,7 +691,7 @@ def _run_status(args: argparse.Namespace, project: Path) -> Any:
 
 
 def _run_pause(args: argparse.Namespace, project: Path) -> Any:
-    return _engine(project, args).pause(args.target)
+    return _engine(project, args).pause(args.target, store_public=args.store_public)
 
 
 def _run_limit(args: argparse.Namespace, project: Path) -> Any:
@@ -718,7 +724,7 @@ def _run_order(args: argparse.Namespace, project: Path) -> Any:
 
 def _run_archive(args: argparse.Namespace, project: Path) -> Any:
     engine = _engine(project, args)
-    engine.archive(_read_input(project, args.result_file, "order file"), args.target)
+    engine.archive(_read_input(project, args.result_file, "order file"), args.target, store_public=args.store_public)
     return engine.status()
 
 

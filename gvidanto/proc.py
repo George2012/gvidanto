@@ -782,81 +782,140 @@ def _undisturbed() -> Iterator[None]:
         _Signals.holding += 1
         try:
             yield
+        except BaseException as error:
+            failed: BaseException | None = error
+        else:
+            failed = None
         finally:
             _Signals.holding -= 1
     number = _Signals.waiting
     if number is not None and not _Signals.holding:
+        # Raised also when the body failed: a program that could not be started is no reason to go on.
         _Signals.waiting = None
         _Signals.cancelled = signal.getsignal(signal.SIGTERM) is _on_signal
-        raise Cancelled(number)
+        raise Cancelled(number) from failed
+    if failed is not None:
+        raise failed
 
 
-def _parents() -> dict[int, int]:
-    """Every process with the one that started it, on a POSIX system; empty when it cannot be read."""
-    found: dict[int, int] = {}
-    try:
-        names = os.listdir("/proc")
-    except OSError:
-        names = []
-    for name in names:
-        if name.isdigit():
-            try:
-                with open(f"/proc/{name}/stat", "rb") as handle:
-                    # The name of the program stands in parentheses and may hold spaces and parentheses.
-                    found[int(name)] = int(handle.read().rpartition(b")")[2].split()[1])
-            except (OSError, ValueError, IndexError):
-                continue
-    if found or not os.path.isfile("/bin/ps"):
+@dataclass(frozen=True)
+class _Seen:
+    """One process as the system lists it. Its number may be given away later; with its start time it is one process."""
+
+    parent: int
+    group: int
+    session: int
+    started: str
+
+
+def _stat(pid: int | str) -> _Seen:
+    """A process of ``/proc``; ``OSError`` or ``ValueError`` when it is gone or cannot be read."""
+    with open(f"/proc/{pid}/stat", "rb") as handle:
+        # The name of the program stands in parentheses and may hold spaces and parentheses.
+        fields = handle.read().rpartition(b")")[2].split()
+    if len(fields) < 20:
+        raise ValueError("a line of an unexpected form")
+    return _Seen(int(fields[1]), int(fields[2]), int(fields[3]), fields[19].decode("ascii"))
+
+
+def _listed(only: int | None = None) -> dict[int, _Seen]:
+    """Every process, or ``only`` one, on a POSIX system; empty when that cannot be read."""
+    found: dict[int, _Seen] = {}
+    if os.path.isdir("/proc/self"):
+        for name in os.listdir("/proc") if only is None else [str(only)]:
+            if name.isdigit():
+                try:
+                    found[int(name)] = _stat(name)
+                except (OSError, ValueError):
+                    continue
+        return found
+    if not os.path.isfile("/bin/ps"):
         return found
     try:
-        listing = subprocess.run(["/bin/ps", "-A", "-o", "pid=,ppid="], stdin=subprocess.DEVNULL,
-                                 capture_output=True, timeout=KILL_GRACE, check=False).stdout
+        listing = subprocess.run(
+            ["/bin/ps", *(["-A"] if only is None else ["-p", str(only)]), "-o", "pid=,ppid=,pgid=,lstart="],
+            stdin=subprocess.DEVNULL, capture_output=True, timeout=KILL_GRACE, check=False,
+        ).stdout.decode("ascii", "replace")
     except (OSError, subprocess.SubprocessError):
         return found
     for line in listing.splitlines():
-        parts = line.split()
-        if len(parts) == 2 and all(part.isdigit() for part in parts):
-            found[int(parts[0])] = int(parts[1])
+        parts = line.split(None, 3)
+        if len(parts) == 4 and all(part.isdigit() for part in parts[:3]):
+            found[int(parts[0])] = _Seen(int(parts[1]), int(parts[2]), 0, parts[3].strip())
     return found
 
 
-def _descendants(pid: int) -> list[int]:
-    """The processes that descend from ``pid`` now, also those in a session of their own."""
-    parents = _parents()
-    found: list[int] = []
-    level = {pid}
-    while level:
-        level = {child for child, parent in parents.items() if parent in level and child not in found}
-        found += sorted(level)
-    return found
+class _Family:
+    """The processes proven to come from a command: seen below it while it ran, or in its group or session.
 
-
-def _holders(streams: Sequence[Any]) -> list[int]:
-    """The processes that hold the writing end of one of our pipes (Linux; empty elsewhere).
-
-    Only a program this module started, or one that program started, can have
-    one: that identifies a process that left its session and its parent,
-    which no list of descendants would name any more.
+    That a process holds the output of the command is no proof: a pipe can
+    be handed to a program that was there before, and a service of the user
+    must never be stopped for it.
     """
+
+    def __init__(self, child: "subprocess.Popen[bytes]") -> None:
+        self.child = child
+        self.known: dict[int, _Seen] = {}
+        self._next = 0.0
+
+    def look(self, *, now: bool = False) -> None:
+        """Add what descends from the command at this moment.
+
+        Called while the command is waited for; the look is never more than a
+        twentieth of the time. Its own number is not taken for it once its
+        exit code was read.
+        """
+        if os.name == "nt" or not now and time.monotonic() < self._next:
+            return
+        begun = time.monotonic()
+        listed = _listed()
+        own = self.child.pid if self.child.returncode is None else None
+        level = {pid for pid, seen in self.known.items() if pid in listed and listed[pid].started == seen.started}
+        if own is not None:
+            level.add(own)
+            level |= {pid for pid, seen in listed.items() if own in (seen.group, seen.session)}
+            self.known.update({pid: listed[pid] for pid in level if pid != own and pid in listed})
+        while level:
+            level = {pid for pid, seen in listed.items() if seen.parent in level and pid not in self.known and pid != own}
+            self.known.update({pid: listed[pid] for pid in level})
+        ended = time.monotonic()
+        self._next = ended + max(WAIT_STEP, 20 * (ended - begun))
+
+    def alive(self) -> list[int]:
+        return [pid for pid, seen in self.known.items() if _is_still(pid, seen)]
+
+    def signal(self, number: int) -> None:
+        """Send ``number`` to the group of the command, while that is certainly its own, and to every known process."""
+        if self.child.returncode is None:
+            try:
+                os.killpg(self.child.pid, number)
+            except (OSError, AttributeError):
+                pass
+        for pid, seen in list(self.known.items()):
+            _signal_one(pid, seen, number)
+
+
+def _is_still(pid: int, seen: _Seen) -> bool:
+    found = _listed(pid).get(pid)
+    return found is not None and found.started == seen.started
+
+
+def _signal_one(pid: int, seen: _Seen, number: int) -> None:
+    """Send a signal to exactly the process that was seen, never to a later one with its number."""
+    handle = None
     try:
-        wanted = {os.readlink(f"/proc/self/fd/{stream.fileno()}") for stream in streams if stream is not None}
-        names = os.listdir("/proc")
-    except (OSError, ValueError):
-        return []
-    found = []
-    for name in names:
-        if not name.isdigit() or int(name) == os.getpid():
-            continue
-        folder = f"/proc/{name}/fd"
-        try:
-            for item in os.listdir(folder):
-                place = f"{folder}/{item}"
-                if os.readlink(place) in wanted and os.lstat(place).st_mode & 0o200:
-                    found.append(int(name))
-                    break
-        except OSError:
-            continue
-    return found
+        if hasattr(os, "pidfd_open"):  # Linux: what the handle names cannot change between the look and the signal
+            handle = os.pidfd_open(pid)
+        if _is_still(pid, seen):
+            if handle is not None:
+                signal.pidfd_send_signal(handle, number)
+            else:
+                os.kill(pid, number)
+    except OSError:
+        pass
+    finally:
+        if handle is not None:
+            os.close(handle)
 
 
 def _has_ended(child: "subprocess.Popen[bytes]") -> bool:
@@ -873,47 +932,27 @@ def _has_ended(child: "subprocess.Popen[bytes]") -> bool:
     return child.poll() is not None
 
 
-def _stop_leftover(child: "subprocess.Popen[bytes]") -> None:
-    """Stop what a command that ended left behind and what keeps its output open. Nothing on Windows.
+def _stop_leftover(family: _Family) -> None:
+    """Stop what a command that ended left behind, as far as it is proven to be its own. Nothing on Windows.
 
     There a process whose parent ended is not found below it any more.
+    Anybody else who holds the output goes on.
     """
-    if os.name == "nt":
-        return
-    if child.returncode is None:  # the code was not taken: the group is still the child's
-        try:
-            os.killpg(child.pid, signal.SIGKILL)
-        except (OSError, AttributeError):
-            pass
-    for pid in _holders((child.stdout, child.stderr)):
-        try:
-            os.kill(pid, signal.SIGKILL)
-        except OSError:
-            pass
+    if os.name != "nt":
+        family.look(now=True)
+        family.signal(signal.SIGKILL)
 
 
-def _signal_all(pid: int, others: Sequence[int], number: int) -> None:
-    """Send ``number`` to the group ``pid`` leads and to ``others``. A process that is gone is no error."""
-    try:
-        os.killpg(pid, number)
-    except (OSError, AttributeError):
-        pass
-    for other in others:
-        try:
-            os.kill(other, number)
-        except OSError:
-            pass
-
-
-def _kill_tree(child: "subprocess.Popen[bytes]", *, grace: float = 0.0) -> None:
+def _kill_tree(family: _Family, *, grace: float = 0.0) -> None:
     """Stop a child together with the processes it started, and nothing else.
 
     Killing only the child is not enough: a helper it started (a remote
     helper of Git, the runtime behind a launcher script) keeps the output
     pipes open, and would go on working after the module gave up. The child
-    leads a session of its own; its group and every process that descends
-    from it are stopped. ``grace`` lets them end by themselves first.
+    leads a session of its own; its group, its session and every process
+    seen below it are stopped. ``grace`` lets them end by themselves first.
     """
+    child = family.child
     if os.name == "nt":
         taskkill = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "taskkill.exe")
         if os.path.isfile(taskkill):
@@ -930,26 +969,18 @@ def _kill_tree(child: "subprocess.Popen[bytes]", *, grace: float = 0.0) -> None:
                 pass
     else:
         # Read before anything is stopped: a process whose parent ended is no longer found below it.
-        below = _descendants(child.pid)
+        family.look(now=True)
         if grace > 0:
-            _signal_all(child.pid, below, signal.SIGTERM)
+            family.signal(signal.SIGTERM)
             until = time.monotonic() + grace
-            while time.monotonic() < until and (not _has_ended(child) or any(_alive(pid) for pid in below)):
+            while time.monotonic() < until and (not _has_ended(child) or family.alive()):
                 time.sleep(0.02)
-            below = [pid for pid in below if _alive(pid)]
-        _signal_all(child.pid, [*below, *_holders((child.stdout, child.stderr))], signal.SIGKILL)
+            family.look(now=True)
+        family.signal(signal.SIGKILL)
     try:
         child.kill()
     except OSError:
         pass
-
-
-def _alive(pid: int) -> bool:
-    try:
-        os.kill(pid, 0)
-    except OSError:
-        return False
-    return True
 
 
 def run(
@@ -970,7 +1001,8 @@ def run(
 
     A command that ended while a process it left in the background keeps its
     output open did not run out of time: its exit code and what it printed
-    are returned with ``output_open``, and the process is stopped.
+    are returned with ``output_open``. The process is stopped when it is
+    proven to be the command's own (:class:`_Family`), and left alone when not.
     """
     data = input.replace("\n", os.linesep).encode("utf-8") if input is not None else None
     code, stdout, stderr, left = _run(argv, cwd, env, timeout, data)
@@ -1059,32 +1091,41 @@ def _run(
     chunks: tuple[list[bytes], list[bytes]] = ([], [])
     readers: list[threading.Thread] = []
     child: "subprocess.Popen[bytes] | None" = None
+    family: _Family | None = None
     try:
         with _undisturbed():  # a signal between the start and the assignment would leave the program unknown
             child = _start(args, str(argv[0]), cwd, _guarded_env(child_env), input is not None, options)
+            family = _Family(child)
         readers += [threading.Thread(target=_collect, args=(stream, kept), daemon=True)
                     for stream, kept in zip((child.stdout, child.stderr), chunks)]
         for reader in readers:
             reader.start()
         if input is not None:
             threading.Thread(target=_feed, args=(child.stdin, input), daemon=True).start()
-        ended = _wait(child, readers, timeout)
+        ended = _wait(family, readers, timeout)
     except BaseException:
-        if child is not None:
+        if child is not None and family is not None:
             # Cancelled, or something failed here: nothing this call started goes on without it.
             with _undisturbed():
-                _kill_tree(child, grace=CANCEL_GRACE)
+                _kill_tree(family, grace=CANCEL_GRACE)
                 _reap(child, readers)
         raise
     with _undisturbed():
         if ended is None:
-            _kill_tree(child)
+            _kill_tree(family)
         elif ended:
-            _stop_leftover(child)
+            _stop_leftover(family)
         _reap(child, readers)
     if ended is None:
         raise ToolTimeout(f"{argv[0]} did not finish within {timeout} seconds")
-    return child.returncode, b"".join(chunks[0]), b"".join(chunks[1]), ended
+    return child.returncode, _joined(chunks[0]), _joined(chunks[1]), ended
+
+
+def _joined(chunks: list[bytes]) -> bytes:
+    """The pieces as one; they are given up at once, as an output may be large."""
+    data = b"".join(chunks)
+    chunks.clear()
+    return data
 
 
 def _start(
@@ -1109,13 +1150,15 @@ def _start(
         raise ToolMissing(f"{name} cannot be started: {exc.strerror or exc}") from exc
 
 
-def _wait(child: "subprocess.Popen[bytes]", readers: Sequence[threading.Thread], timeout: float | None) -> bool | None:
+def _wait(family: _Family, readers: Sequence[threading.Thread], timeout: float | None) -> bool | None:
     """Wait for the end of a command: ``False``; ``True`` when its output stayed open; ``None`` when its time is up.
 
     The one loop every command is waited for in. The time is that of the
     command itself: once it ended, only its output is still read, for
-    :data:`DRAIN_SECONDS`.
+    :data:`DRAIN_SECONDS`. What the command started is noted meanwhile, from
+    the first step on: one that is over at once costs no look.
     """
+    child = family.child
     started = time.monotonic()
     ended_at: float | None = None
     while True:
@@ -1139,6 +1182,8 @@ def _wait(child: "subprocess.Popen[bytes]", readers: Sequence[threading.Thread],
                 child.wait(max(left, 0.001))
             except subprocess.TimeoutExpired:
                 pass
+        if ended_at is None and time.monotonic() - now >= left:
+            family.look()
 
 
 def _reap(child: "subprocess.Popen[bytes]", readers: Sequence[threading.Thread]) -> None:

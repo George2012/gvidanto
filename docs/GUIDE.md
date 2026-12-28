@@ -1795,10 +1795,11 @@ What it counts:
 - A command of the module that is cancelled (Ctrl+C, a stopped session) stops
   the programs it had started, and nothing else. A check that ended while a
   process it left in the background kept its output open counts with its own
-  exit code and is no timeout: the record says `output_pipe_open`, and that
-  process is stopped, on Linux also when it detached itself. On macOS a
-  detached one goes on, and on Windows every process that outlives the check
-  it came from; so does, everywhere, a detached one that closed the output.
+  exit code and is no timeout: the record says `output_pipe_open`. That process
+  is stopped when it is proven to be the check's own: seen below it while it
+  ran, or in its process group. Anything else goes on, a service of yours
+  that was handed the output included, and so does a process that detached
+  itself at once. On Windows every process that outlives its check goes on.
 - What the reviews of a phase left open on purpose (minor findings,
   suggestions) is listed with the file and the Reviewer's words. It waits for
   nobody. The summary of `--share` holds only the number.
@@ -1909,7 +1910,11 @@ Gvidanto never rewrites the history of a branch.
 **When a private repository is made public** during a run, no further history
 is published without `--history-public`, and no further records without your
 word: a command that would save something says so and changes nothing. Make
-the repository private again, or type `/gvidanto:resume --store-public`. What
+the repository private again, or give `--store-public` with the command you
+mean: `/gvidanto:pause --store-public` pauses the run, closing it takes the
+same option, and `/gvidanto:resume --store-public` goes on with it. When
+GitHub does not say whether the repository is private, the command is refused
+as well; run it again later. What
 was pushed while it was private is public from then on. A run of version
 0.4.0 in a public repository asks this once, because that version did not
 record your answer.
@@ -1930,7 +1935,7 @@ the plugin takes the same commands by hand; every command of a run takes
 | `scripts/gvidanto.py step` | Perform the module's own actions and print the next one (`--manager-model`) |
 | `scripts/gvidanto.py submit` | Hand in the result of the pending action (`--action`, `--revision`, `--result-file` or `--empty`; `--model` with the alias the agent ran on, as the Manager reports it; `--manager-model`) |
 | `scripts/gvidanto.py status` | Where the run stands; changes nothing (`--target`) |
-| `scripts/gvidanto.py pause` | Pause before the next external action (`--target`) |
+| `scripts/gvidanto.py pause` | Pause before the next external action (`--target`, `--store-public` as for `resume`) |
 | `scripts/gvidanto.py limit` | Record a Claude usage limit: of unknown reach by default, `--shared` for every model, `--model` for one model with `--reason` (`limit`, `unavailable`, `paid`); `--until` with the reset time. The owner's record, taken from any session; no skill pre-approves it |
 | `scripts/gvidanto.py model-report` | For the Manager, as an agent action names it: the host refused the model that action was issued with (`--action`, `--revision`, `--model`, `--reason`, `--until`, `--session`). Refused unless the session, the revision, the action and the model are the ones that are out |
 | `scripts/gvidanto.py resume` | Continue from the stored state; `--store-public` accepts that the records of a run on a service branch are in a repository that is public now; clears a recorded limit and the models passed over for a limit or as unavailable, never one recorded as `paid` (`--target`, `--manager-model`) |
@@ -1939,7 +1944,7 @@ the plugin takes the same commands by hand; every command of a run takes
 | `scripts/gvidanto.py hook` | For the plugin's hooks: takes one event of the host from standard input (`stop-failure` or `session-start`), prints nothing without `--json` and always ends with exit code 0. A stale or unrelated event answers `ignored` and changes nothing |
 | `scripts/gvidanto.py answer` | Your answer to a stop that needs you: `fix` or `stop-phase` (`--revision`, `--result-file` or `--note`) |
 | `scripts/gvidanto.py order` | Your order to carry out a plan that was made for a plan only (`--execute`, `--result-file`) |
-| `scripts/gvidanto.py archive` | Close the active run on your word (`--result-file`, `--target`); deletes nothing |
+| `scripts/gvidanto.py archive` | Close the active run on your word (`--result-file`, `--target`, `--store-public` as for `resume`); deletes nothing |
 | `scripts/gvidanto.py report` | What the runs did; changes nothing (`--last N`, `--share`, `--at`, `--target`) |
 | `scripts/gvidanto.py history` | The runs of the project, newest first; changes nothing (`--last N`, `--run ID`, `--target`) |
 | `scripts/gvidanto.py demo` | The offline demo of two phases (`--keep`, `--answers A or B`, `--handover`) |

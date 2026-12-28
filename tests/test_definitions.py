@@ -293,9 +293,10 @@ class SkillDefinitionsTest(unittest.TestCase):
         flat = " ".join(body.split())
         self.assertIn("`--store-public` does not include it. Never set it yourself", flat)
         self.assertIn("Never guess one from a language or a place", flat)
-        _, body = definition(ROOT / "skills" / "resume" / "SKILL.md")
-        flat = " ".join(body.split())
-        self.assertIn("Never add it yourself, and put nothing else they typed into the command", flat)
+        for name in ("resume", "pause"):
+            _, body = definition(ROOT / "skills" / name / "SKILL.md")
+            self.assertIn("Never add it yourself, and put nothing else they typed into the command",
+                          " ".join(body.split()))
 
 
 class AgentDefinitionsTest(unittest.TestCase):

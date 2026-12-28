@@ -1263,23 +1263,45 @@ class Engine(recovering.Recovery, Merging, Rounds):
             _summary(state, now),
         )
 
-    def pause(self, target: str | None = None) -> Result:
+    def pause(self, target: str | None = None, *, store_public: bool = False) -> Result:
         """Store a pause request. Nothing is closed, deleted or undone.
+
+        ``store_public`` is the owner's consent of :meth:`resume`, given with
+        this command: it is recorded with the pause, and nothing goes on.
 
         A run on the service branch of the origin is found from a checkout
         without a run of its own, as ``resume`` finds it (F10).
         """
         with self._found_store(target=target):
-            return self._pause()
+            self._for_command("pause", store_public)
+            return self._pause(store_public)
 
-    def _pause(self) -> Result:
+    def _for_command(self, name: str, store_public: bool) -> None:
+        """Tell a service-branch store which command it works for; the consent is about such a store only."""
+        if isinstance(self.store, BranchStore):
+            self.store.asked = name
+        elif store_public:
+            raise StateError("--store-public is about a run kept on a service branch; this one is kept in this checkout")
+
+    @staticmethod
+    def _accept_public(state: dict[str, Any]) -> list[dict[str, Any]]:
+        """The owner's consent to records in a public repository, in ``state``; the event of a new one."""
+        if state["history"]["records_public"]:
+            return []
+        state["history"]["records_public"] = True
+        return [{"event": "public_records_accepted"}]
+
+    def _pause(self, store_public: bool = False) -> Result:
         state = self.store.load(self._active())
+        new = copy.deepcopy(state)
+        events = self._accept_public(new) if store_public else []
         if not state["pause_requested"]:
-            new = copy.deepcopy(state)
             new["pause_requested"] = True
+            events.append({"event": "pause_requested"})
+        if events:
             _record_hold(new, state)
             settle(new, self.clock())
-            self.store.save(new, expected_revision=state["revision"], events=[{"event": "pause_requested"}])
+            self.store.save(new, expected_revision=state["revision"], events=events)
         return self._shown()
 
     def _shown(self) -> Result:
@@ -1317,24 +1339,22 @@ class Engine(recovering.Recovery, Merging, Rounds):
         """
         language = _language_payload(payload) if payload is not None else None
         with self._found_store(target=target):
+            self._for_command("resume", store_public)
             if store_public:
                 self._accept_public_records()
             return self._resume(language)
 
     def _accept_public_records(self) -> None:
         """Record the owner's consent to records in a public repository, before anything else of a resume."""
-        if not isinstance(self.store, BranchStore):
-            raise StateError("--store-public is about a run kept on a service branch; this one is kept in this checkout")
         state = self.store.load(self._active())
-        if state["history"]["records_public"]:
-            return
-        now = self.clock()
-        self._lease_free(state, now)  # refused while another manager holds the run
         new = copy.deepcopy(state)
-        new["history"]["records_public"] = True
+        events = self._accept_public(new)
+        if not events:
+            return
+        self._lease_free(state, self.clock())  # refused while another manager holds the run
         if actions.spec_for(next_action(state, ignore_pause=True).name).actor == actions.ACTOR_AGENT:
             _record_hold(new, state)  # the result of the agent that is out is still taken once
-        self.store.save(new, expected_revision=state["revision"], events=[{"event": "public_records_accepted"}])
+        self.store.save(new, expected_revision=state["revision"], events=events)
 
     def _resume(self, language: str | None) -> Result:
         self._refuse_two_copies()
@@ -1938,12 +1958,14 @@ class Engine(recovering.Recovery, Merging, Rounds):
         self.store.save(new, expected_revision=state["revision"], events=events)
         return self._step({"answered": number})
 
-    def archive(self, payload: Any = None, target: str | None = None) -> str:
+    def archive(self, payload: Any = None, target: str | None = None, *, store_public: bool = False) -> str:
         """Close the active run, so that a new one can be started; returns its id.
 
         Nothing is deleted: the branches, the work trees and the records of
         the run stay where they are. A payload is the owner's order in their
-        own words; it is kept in the journal of the run.
+        own words; it is kept in the journal of the run. ``store_public`` is
+        the owner's consent of :meth:`resume`, given with this order: it is
+        recorded, the run is closed, and nothing goes on.
         """
         event: dict[str, Any] = {"event": "archived"}
         if payload is not None:
@@ -1957,7 +1979,15 @@ class Engine(recovering.Recovery, Merging, Rounds):
             event["quote"] = redact(payload["quote"].strip())
         # The owner's order reaches a run on a service branch from any checkout, as ``resume`` does.
         with self._found_store(target=target):
+            self._for_command("archive", store_public)
             active = self._active()
+            if store_public:
+                state = self.store.load(active)
+                new = copy.deepcopy(state)
+                accepted = self._accept_public(new)
+                if accepted:
+                    _record_hold(new, state)
+                    self.store.save(new, expected_revision=state["revision"], events=accepted)
             self.store.append_event(active, event)
             self.store.archive(active)
         return active
