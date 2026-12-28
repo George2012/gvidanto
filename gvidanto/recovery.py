@@ -737,7 +737,8 @@ class Recovery:
                 else "no time is recorded at which it could be tried again"
             )
             if state["limit"]["scope"] == "model" and model_wait(state)[0] == "paid":
-                raise NotContinued(f"the run {active!r} waits for a model: {render.PAID_WAIT}; nothing was continued")
+                raise NotContinued(f"the run {active!r} waits for a model: {render.PAID_WAIT}: "
+                                   f"{render.paid_way_out(state)}; nothing was continued")
             raise NotContinued(
                 f"the run {active!r} waits at a Claude usage limit: {when}; nothing was continued. The owner can "
                 "continue at any time with /gvidanto:resume"

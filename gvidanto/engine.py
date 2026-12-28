@@ -1349,6 +1349,9 @@ class Engine(recovering.Recovery):
             issued = state["issued"] = None
         if state["pause_requested"] or state["limit"] is not None or is_stop(state["wait"]):
             return []
+        found = self._choice(state, waited, now)
+        if found is not None and found[1]["model"] is None:
+            return []  # no model is left for it: the run waits next, and nothing is handed out
         deadline = shifted(now, self._agent_seconds())
         if issued is None:
             state["issued"] = {

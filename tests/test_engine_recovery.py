@@ -762,14 +762,47 @@ class ResultDuringModelWaitTest(Runs):
         self.assertEqual(self.state()["limit"]["until"], "2030-01-01T09:00:00Z")
         self.assertEqual(self.state()["execution"]["phases"]["P1"]["stage"], "REVIEW")
 
-    def test_a_paid_wait_says_that_the_result_still_out_may_end_it_and_it_does(self) -> None:
-        review = self.to_review(model_strict="opus")
-        text = self.engine(session="a-terminal").limit(model="opus", reason="paid").text
-        self.assertIn("The result of an agent that is still at work is accepted and may end it", text)
-        self.assertIn("Next: if an agent of this run is still at work, let its result come in", text)
-        self.assertNotIn("nothing continues this run", text)
-        self.hand_in(review, report(review.action["inputs"]))
-        self.assertIsNone(self.state()["limit"])
+    def test_a_paid_wait_offers_the_result_still_out_exactly_while_it_is_accepted(self) -> None:
+        """After the record it is; after a resume, or a wake-up that led back into the wait, it is not."""
+        def shared_then_woken() -> None:
+            self.clock.advance(6 * HOUR)
+            self.engine(session=WAKE).continue_run()
+
+        for name, shared, then in (("recorded", False, lambda: None),
+                                   ("resumed", False, lambda: self.engine(session="session-one").resume()),
+                                   ("woken", True, shared_then_woken)):
+            with self.subTest(after=name):
+                self.setUp()
+                review = self.to_review(model_strict="opus")
+                if shared:
+                    self.engine(session="a-terminal").limit(T5, shared=True)
+                self.engine(session="a-terminal").limit(model="opus", reason="paid")
+                then()
+                shown = self.engine(session="a-terminal").status()
+                views = (self.root / "projects" / "demo-1" / "STATUS.md").read_text(encoding="utf-8")
+                self.assertEqual(shown.state["wait"], "WAIT_LIMIT")
+                self.assertIn(render.PAID_WAIT, shown.text)
+                self.assertIn("close this run and start another one", shown.text)
+                offered = "is still accepted and may end this wait" in shown.text
+                self.assertEqual("is still accepted and may end this wait" in views, offered)
+                self.assertNotIn("issued again", shown.text)
+                late = lambda: self.engine(session="session-one").submit(  # noqa: E731
+                    "REVIEW", review.action["expected_revision"], json.dumps(report(review.action["inputs"])))
+                if offered:
+                    late()
+                    self.assertIsNone(self.state()["limit"])
+                else:
+                    self.assert_refused(StaleRevision, late)
+                self.assertEqual(offered, name == "recorded")
+
+    def test_a_paused_run_with_only_paid_models_left_is_continued_by_resume(self) -> None:
+        self.to_review(model_strict="opus")
+        self.engine(session="a-terminal").limit(model="opus", reason="paid")
+        self.engine(session="a-terminal").pause()
+        paused = self.engine(session="a-terminal").status()
+        self.assertEqual((paused.state["wait"], paused.state["waiting"]["continue_with"]),
+                         ("PAUSED", "/gvidanto:resume"))
+        self.assertNotIn("ends this wait", paused.text)
 
     def test_a_limit_of_the_account_and_a_pause_stay(self) -> None:
         review = self.to_review(model_strict="opus")

@@ -93,8 +93,7 @@ LIMIT_UNKNOWN = f"unknown; run {RESUME_COMMAND} when the limit resets"
 #: A wait nothing in the run can end: ``paid`` is final (D-123), so not even ``resume`` does.
 PAID_WAIT = (
     f"the next step can use only models that need paid usage credits, which Gvidanto never spends. {RESUME_COMMAND} "
-    "does not end this wait. The result of an agent that is still at work is accepted and may end it; otherwise "
-    "close this run and start another one with a different model order"
+    "does not end this wait"
 )
 
 _ORIGIN_MEANING = {"source": "from the source plan", "added": "added by the Planner"}
@@ -416,7 +415,7 @@ def _next(state: dict[str, Any]) -> tuple[str, str]:
     if _finished(state):
         return _PREP_NEXT["DONE"]
     if wait is not None:
-        step = _line(wait["next_step"])
+        step = paid_way_out(state) if _paid_wait(state) else _line(wait["next_step"])
         if wait["state"] == "PAUSED":
             return "owner", step or f"the run is paused; continue with {RESUME_COMMAND}"
         if wait.get("actor") in _ACTOR_NAMES:
@@ -585,13 +584,34 @@ def _model_wait(state: dict[str, Any]) -> tuple[str | None, str | None]:
     return model_wait(state)
 
 
+def _paid_wait(state: dict[str, Any]) -> bool:
+    """Whether the run waits (not paused) for models that all need paid credits: nothing in the run ends that."""
+    wait = state["wait"]
+    return wait is not None and wait["state"] == "WAIT_LIMIT" and _model_wait(state)[0] == "paid"
+
+
+def _result_out(state: dict[str, Any]) -> bool:
+    """Whether the result of the agent action that was out is still accepted (``recovery.held_from``)."""
+    from gvidanto.recovery import held_from
+
+    return isinstance(state.get("issued"), dict) and held_from(state) is not None
+
+
+def paid_way_out(state: dict[str, Any]) -> str:
+    """What the owner of a run in such a wait does. It depends on the moment, so it is never stored."""
+    close = "close this run and start another one with a different model order"
+    if _result_out(state):
+        return (
+            f"the result of the {_line(state['issued'].get('action'))} action that is out is still accepted and may "
+            f"end this wait; if that agent is no longer at work, {close}"
+        )
+    return close
+
+
 def limit_next(state: dict[str, Any]) -> str:
     """The next step of the owner while a recorded limit holds the run."""
     if _model_wait(state)[0] == "paid":
-        return (
-            "if an agent of this run is still at work, let its result come in; otherwise close this run and start "
-            "another one with a different model order"
-        )
+        return "see the status of the run: a resume does not end this wait"
     if _model_wait(state)[0] == "none":
         return f"run {RESUME_COMMAND} when a model of this run can be used again; the same action is issued again"
     return f"run {RESUME_COMMAND} when the limit resets; the same action is issued again"
@@ -667,7 +687,7 @@ def _limit_lines(state: dict[str, Any], now: str | None) -> list[str]:
         return []
     kind, _ = _model_wait(state)
     if kind == "paid":
-        return [f"The limit covers: {_SCOPE_WORDS['model']}. {PAID_WAIT[0].upper()}{PAID_WAIT[1:]}."]
+        return [f"The limit covers: {_SCOPE_WORDS['model']}. {PAID_WAIT[0].upper()}{PAID_WAIT[1:]}: {paid_way_out(state)}."]
     ways = [f"{RESUME_COMMAND} at any time"]
     if manual_recovery(state, now) is None:
         if kind == "cooldown":
@@ -789,8 +809,8 @@ def waiting(state: dict[str, Any], now: str | None = None) -> dict[str, Any]:
             "none by Gvidanto: while the agreement to wake-ups lasts, a wake-up of the owner's scheduled task "
             f"tries again once the limit is over as recorded, or {RESUME_COMMAND} at any time"
         )
-    elif _model_wait(state)[0] == "paid":
-        wake_up = f"none: {PAID_WAIT}"
+    elif _paid_wait(state):
+        wake_up = f"none: {PAID_WAIT}: {paid_way_out(state)}"
     elif _no_wakeup(wait):
         wake_up = f"none: nothing watches this run; run {RESUME_COMMAND}"
     else:
@@ -805,7 +825,7 @@ def waiting(state: dict[str, Any], now: str | None = None) -> dict[str, Any]:
         "wake_up": wake_up,
         "issued": dict(issued) if isinstance(issued, dict) else None,
         "limit_until": (limit or {}).get("until") if isinstance(limit, dict) else None,
-        "continue_with": None if _finished(state) or _model_wait(state)[0] == "paid" else RESUME_COMMAND,
+        "continue_with": None if _finished(state) or _paid_wait(state) else RESUME_COMMAND,
         **_models_data(state, now),
     }
 
@@ -860,7 +880,7 @@ def status_text(state: dict[str, Any], now: str | None = None) -> str:
         lines.append(WAKEUP_AGREED)
     elif _limit_recovers(state, now):
         lines.append(LIMIT_WAKEUP)
-    elif _model_wait(state)[0] == "paid":
+    elif _paid_wait(state):
         lines.append("Gvidanto watches nothing by itself, and neither a wake-up nor " + RESUME_COMMAND + " ends this wait.")
     elif _no_wakeup(wait):
         lines.append(NO_WAKEUP)
@@ -1220,8 +1240,8 @@ def status_md(state: dict[str, Any]) -> str:
                 + ", a wake-up of the scheduled task you created tries again once the limit is over as recorded, "
                 "and " + RESUME_COMMAND + " continues at any time"
             )
-        elif _model_wait(state)[0] == "paid":
-            wake = f"none: {PAID_WAIT}"
+        elif _paid_wait(state):
+            wake = f"none: {PAID_WAIT}: {paid_way_out(state)}"
         elif _no_wakeup(wait):
             wake = (
                 "none: no automatic wake-up is configured or possible; nothing watches this run. Continue with "
@@ -1233,7 +1253,7 @@ def status_md(state: dict[str, Any]) -> str:
             f"- State: {wait['state']}",
             f"- Since: {_when(wait['since'])}",
             f"- Last observation: {_line(wait['observation']) or '-'}",
-            f"- Next step: {_line(wait['next_step']) or '-'}",
+            f"- Next step: {(paid_way_out(state) if _paid_wait(state) else _line(wait['next_step'])) or '-'}",
             f"- Wake-up: {wake}",
         ]
         if wait.get("actor") in _ACTOR_NAMES:

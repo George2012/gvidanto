@@ -680,7 +680,7 @@ what was observed last, what comes next, and whether anything will wake it up.
 | An agent is working | An agent action was issued and its result is expected | The Manager hands in the result |
 | `IDLE` | The result of an issued agent action is overdue | `/gvidanto:resume` issues the same action again |
 | `NEEDS_OWNER` | A question, a plan to show, or a stop that needs your decision | Your answer in a real message |
-| `WAIT_LIMIT` | A Claude usage limit was recorded for the whole run, or no model of the run's policy can be used for the next step | `/gvidanto:resume` at any time; a wake-up you agreed to, once the limit is over as recorded, when the run recovers automatically ("Models, usage limits and recovery") |
+| `WAIT_LIMIT` | A Claude usage limit was recorded for the whole run, or no model of the run's policy can be used for the next step | `/gvidanto:resume` at any time, unless only models that need paid credits are left; a wake-up you agreed to, once the limit is over as recorded, when the run recovers automatically ("Models, usage limits and recovery") |
 | `WAIT_CHECKS` | Checks of the pull request, or of the merge commit on the target branch, have not finished, or a required check has not reported | `/gvidanto:resume`, or a wake-up you agreed to; after 24 hours you decide |
 | `WAIT_EXTERNAL_REVIEW` | A rule of the target branch asks for a person's approval on GitHub, or a reviewer requested changes there | `/gvidanto:resume`, or a wake-up you agreed to; after 7 days you decide |
 | `NO_WAKEUP` | A stop that waits for another outside fact: GitHub did not answer, unknown costs, an unknown merge state | `/gvidanto:resume`, or a wake-up you agreed to |
@@ -1051,7 +1051,8 @@ the count again. When the attempts are used up without an accepted result,
 that is journalled once (`recovery_exhausted`) and only `/gvidanto:resume`
 continues. That one entry is the only thing a refused wake-up ever writes:
 every other refusal leaves the run byte for byte as it was.
-`/gvidanto:resume` works at any time, whatever the limit says, and resets
+`/gvidanto:resume` works at any time, whatever the limit says (only a wait for
+models that all need paid credits stays, see above), and resets
 the count.
 
 The question about wake-ups at the start says all this in a sentence, so
