@@ -444,6 +444,8 @@ class ModelsAndRecoveryTest(RecordsCase):
         state = json.loads(snapshot["files"]["state.json"])
         state["policy"] = None
         state["recovery"] = models.new_recovery()  # a run without a policy records nothing there
+        for record in state["execution"]["phases"].values():
+            record.update(routing=None, review_limit=None)  # and routes no review
         snapshot["files"]["state.json"] = json.dumps(state).encode()
         run = self.run_of(snapshot)
         self.assertTrue(run["readable"])
