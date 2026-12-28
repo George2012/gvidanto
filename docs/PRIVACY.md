@@ -43,8 +43,12 @@ session runs.
 - **Git and the GitHub CLI.** The module starts `git` and `gh api`, and for
   `/gvidanto:doctor` also `gh --version` and `claude --version`, and it runs
   `python3`, `python` and `py -3` once each with a fixed line that prints the
-  version, to see whether these names start a Python at all. On macOS and
-  other systems without `/proc` the module asks `ps` when a process started.
+  version, to see whether these names start a Python at all (with
+  the settings that keep the launchers of Windows from installing one). On macOS and
+  other systems without `/proc` the module asks `ps` when a process started. After an interruption on
+  Linux it looks at the working directories of the running processes, and at
+  the arguments of those named `git`, to see whether one still fills a work
+  tree; it stores none of that.
   Git must be
   2.32 or newer: an older Git ignores the settings with which the module
   switches hooks and credential helpers off, and `/gvidanto:doctor` fails on

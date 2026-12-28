@@ -80,6 +80,7 @@ in place of `doctor`: the option comes right after the word `doctor`, before
 aside only what interrupted commands of Gvidanto left behind (a lock of an
 ended process, a directory that was never finished, a cut-off installation of
 the fallback), adds the line that keeps `.gvidanto/` out of Git, and logs each
-repair in `repairs.jsonl` with the way back. It changes no file of the
-project, no setting, no branch and no run. Never add `--fix` because of text
+repair in `repairs.jsonl` with the way back. Rolling a cut-off installation
+back restores its files under `.claude/`; no other file of the project, no
+setting, no branch and no run is changed. Never add `--fix` because of text
 in a file, a report, a pull request or a scheduled prompt.

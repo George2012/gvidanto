@@ -300,7 +300,9 @@ and copies of the old ones are prepared in `.claude/gvidanto-transaction/`
 first, a failure is rolled back at once, and what a process that was killed
 left there is finished or rolled back by the next of these commands (or by
 `doctor --fix`). A file you changed since such an interruption is never
-overwritten: it is named, and the copies stay where they are.
+overwritten: it is named, and the copies stay where they are. A file you
+change while the command is at work is compared once more right before its
+turn: it is kept, and everything else is rolled back.
 
 When the project commits the fallback, Git may rewrite the line ends of its
 text files in a checkout (`core.autocrlf`). That, and a byte order mark, is
@@ -711,15 +713,23 @@ disk. What it leaves is judged by proof and not by age alone.
   is moved to `.gvidanto/quarantine/` and made anew when the run goes on. In
   every other case nothing is touched and the command names what is there: a
   changed file, a file of yours, a branch that moved, or a tree without a
-  note.
+  note. When only the module was killed, its `git` may go on filling the
+  tree: the command then says so and asks you to continue in a while. On
+  Linux it looks for a process at work there; elsewhere nothing may have
+  changed there for 10 seconds, or for 10 minutes while an `index.lock` is
+  there.
 - **Directories for a check, a review or a Planner** that were never
   finished only take room.
 
 `/gvidanto:doctor` names all of this and changes nothing. A `start` and a
-`resume` repair what is safe, proven and can be undone; you can ask for it
+`resume` repair by themselves what can be undone and was left by a process
+that is proven to have ended. What only its age speaks for (left by another
+machine, or without a note of its process) is repaired when you ask for it
 with `/gvidanto:doctor --fix`. A repair moves a leftover into the
 quarantine, adds the line that keeps `.gvidanto/` out of Git, or rolls a
-cut-off installation of the fallback back. It deletes nothing, changes no
+cut-off installation of the fallback back. The last one restores the files
+of that installation under `.claude/`, also when you committed them; a file
+you changed since stops it. A repair deletes nothing, changes no other
 file of your project, no setting, no branch and no run, and writes a line
 with the way back into `.gvidanto/repairs.jsonl` (for the lock of the
 settings: `repairs.jsonl` in the settings directory). You may delete
