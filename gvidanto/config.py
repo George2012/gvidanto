@@ -29,7 +29,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterator, Mapping
 
-from gvidanto import models, paths, proc
+from gvidanto import locks, models, paths, proc
 from gvidanto.clock import Clock, is_time, parse_time, utc_now
 from gvidanto.risk import RISKS
 from gvidanto.errors import GvidantoError, ToolMissing, ToolTimeout, UsageError, ValidationError
@@ -47,7 +47,7 @@ HOME_VARIABLE = "GVIDANTO_CONFIG_HOME"
 
 #: The largest layer file that is read. A real one is a few hundred bytes.
 MAX_FILE_BYTES = 64 * 1024
-#: A lock older than this was left behind by a writer that died.
+#: A lock whose writer cannot be asked (``gvidanto.locks``) and that is older than this was left behind.
 LOCK_STALE_SECONDS = 60.0
 #: How long a writer waits for another one before it gives up with ``CONFIG_CONFLICT``.
 LOCK_WAIT_SECONDS = 15.0
@@ -905,8 +905,10 @@ def _bytes_of(path: Path) -> bytes | None:
 
 
 def _stale(path: Path) -> bool:
+    """Whether the writer of a lock is gone: proven, or by the age of a lock nobody here can judge."""
     try:
-        return time.time() - os.lstat(path).st_mtime > LOCK_STALE_SECONDS
+        age = time.time() - os.lstat(path).st_mtime
+        return locks.left_behind(locks.fields_of(_bytes_of(path)), age, LOCK_STALE_SECONDS)
     except OSError:
         return False
 
@@ -939,7 +941,7 @@ def _locked(config_home: Path) -> Iterator[None]:
     path = config_home / LOCK_NAME
     guard = config_home / LOCK_GUARD_NAME
     token = secrets.token_hex(8)
-    data = json.dumps({"pid": os.getpid(), "token": token}).encode("utf-8")
+    data = json.dumps({**locks.stamp(), "token": token}).encode("utf-8")
     deadline = time.monotonic() + LOCK_WAIT_SECONDS
     pause = 0.01
     while True:
@@ -963,7 +965,8 @@ def _locked(config_home: Path) -> Iterator[None]:
                 _remove(guard)
         if time.monotonic() >= deadline:
             raise ConfigError(
-                CONFLICT, "another writer holds the lock of the settings; nothing was changed, try again"
+                CONFLICT, "another writer holds the lock of the settings; nothing was changed, try again. It was "
+                "taken by " + locks.describe(locks.fields_of(_bytes_of(path)))
             )
         time.sleep(pause)
         pause = min(pause * 2, 0.2)
