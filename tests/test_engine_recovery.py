@@ -921,15 +921,26 @@ class ResultDuringModelWaitTest(Runs):
         self.assertEqual(self.state()["execution"]["phases"]["P1"]["stage"], "REVIEW")
 
     def test_a_paid_wait_offers_the_result_still_out_exactly_while_it_is_accepted(self) -> None:
-        """After the record it is, also under a limit of the whole run and past a wake-up; after a resume it is not."""
+        """After the record it is, also under a limit of the whole run, past a wake-up and after a resume,
+        which could issue nothing in its place."""
         def shared_then_woken() -> None:
             self.clock.advance(6 * HOUR)
             with self.assertRaises(NotContinued):  # it could only lead into the same wait, and lose the result
                 self.engine(session=WAKE).continue_run()
 
+        def paused_and_resumed() -> None:
+            self.engine(session="a-terminal").pause()
+            self.engine(session="session-one").resume()
+
+        def resumed_twice() -> None:
+            self.engine(session="session-one").resume()
+            self.engine(session="session-one").resume()
+
         for name, shared, then in (("recorded", False, lambda: None),
                                    ("resumed", False, lambda: self.engine(session="session-one").resume()),
                                    ("a limit on top", False, lambda: self.engine(session="a-terminal").limit()),
+                                   ("paused and resumed", False, paused_and_resumed),
+                                   ("resumed twice", False, resumed_twice),
                                    ("woken", True, shared_then_woken)):
             with self.subTest(after=name):
                 self.setUp()
@@ -943,18 +954,32 @@ class ResultDuringModelWaitTest(Runs):
                 self.assertEqual(shown.state["wait"], "WAIT_LIMIT")
                 self.assertIn(render.PAID_WAIT[1:], shown.text)
                 self.assertIn("close this run and start another one", shown.text)
-                offered = "is still accepted and may end this wait" in shown.text
-                self.assertEqual("is still accepted and may end this wait" in views, offered)
+                self.assertIn("is still accepted and may end this wait", shown.text)
+                self.assertIn("is still accepted and may end this wait", views)
                 self.assertNotIn("issued again", shown.text)
                 late = lambda: self.engine(session="session-one").submit(  # noqa: E731
                     "REVIEW", review.action["expected_revision"], json.dumps(report(review.action["inputs"])))
-                if offered:
-                    late()
-                    self.assertEqual(self.state()["recovery"]["attempts"], 0)
-                    self.assertEqual(self.state()["limit"] is None, name == "recorded")  # a limit of the run stays
-                else:
-                    self.assert_refused(StaleRevision, late)
-                self.assertEqual(offered, name != "resumed")
+                late()
+                self.assertEqual(self.state()["recovery"]["attempts"], 0)
+                # A limit of the whole run stays recorded.
+                self.assertEqual(self.state()["limit"] is None, name not in ("a limit on top", "woken"))
+                self.assert_refused(StaleRevision, late)
+
+    def test_a_paid_wait_with_nothing_out_offers_only_to_close_the_run(self) -> None:
+        self.settings = FakeSettings({"roles.reviewer": ["sonnet"]})
+        original = self.hand_in
+
+        def hand_in(result: Any, payload: dict[str, Any]) -> Any:
+            if result.action["action"] == "IMPLEMENT":
+                self.engine(session="a-terminal").limit(model="sonnet", reason="paid")
+            return original(result, payload)
+
+        with mock.patch.object(self, "hand_in", hand_in), self.assertRaises(AssertionError):
+            self.to_review()  # the review it expects is never issued
+        shown = self.engine(session="session-one").status()
+        self.assertEqual(shown.state["wait"], "WAIT_LIMIT")
+        self.assertIn("Next: close this run and start another one", shown.text)
+        self.assertNotIn("still accepted", shown.text)
 
     def test_a_paused_run_with_only_paid_models_left_is_continued_by_resume(self) -> None:
         self.to_review(model_strict="opus")

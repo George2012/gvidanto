@@ -97,7 +97,8 @@ from gvidanto.state import (
     phase_plan,
     set_wait,
 )
-from gvidanto.recovery import MODEL_TEXT, limit_observation, record_hold as _record_hold, still_taken
+from gvidanto.recovery import MODEL_TEXT, held_from, limit_observation, model_wait, still_taken
+from gvidanto.recovery import record_hold as _record_hold
 from gvidanto.store import INDEX_NAME, LocalStore
 from gvidanto.textutil import (
     dump_json,
@@ -1848,8 +1849,6 @@ class Engine(recovering.Recovery):
         if new["pause_requested"]:
             new["pause_requested"] = False
             events.append({"event": "resumed"})
-        for key in () if at_work else ("held_from", "held_at", "paused_from"):
-            new["counters"].pop(key, None)
         if new["limit"] is not None:
             new["limit"] = None
             events.append({"event": "limit_cleared"})
@@ -1864,6 +1863,10 @@ class Engine(recovering.Recovery):
             if cleared:
                 events.append({"event": "skips_cleared", "models": cleared})
             events += self._apply_manager(new, now)
+            if held_from(state) is not None and model_wait(new)[0] == "paid":
+                at_work = True  # nothing can be issued again: the result that is out is all that moves the run on
+        for key in () if at_work else ("held_from", "held_at", "paused_from"):
+            new["counters"].pop(key, None)
         wait = new["wait"]
         if wait is not None and wait["state"] in ("PAUSED", "WAIT_LIMIT"):
             new["wait"] = None
