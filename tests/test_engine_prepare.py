@@ -430,7 +430,7 @@ class GoalOrderTest(Scenario):
         self.assertEqual((result.action["action"], result.actor), ("ASK_OWNER", "owner"))
         self.assertEqual(
             [item["id"] for item in result.action["inputs"]["questions"]],
-            ["Q1", "G-push", "G-pull_request", "G-background", "G-run_checks"],
+            ["Q1", "G-push", "G-pull_request", "G-background", "G-run_checks", "G-rewrite"],
         )
         revision = result.action["expected_revision"]
         for name, payload in (("PLAN", plan_payload()), ("IMPLEMENT", {"summary": "done"})):
@@ -455,7 +455,7 @@ class GoalOrderTest(Scenario):
         )
         result = self.submit(result, survey_payload(questions=(WORDING, NOTES)))
         # The question that is not material stays a question: it is answered too.
-        result = self.answer(result, only=["Q1", "G-push", "G-pull_request", "G-background", "G-run_checks"])
+        result = self.answer(result, only=["Q1", "G-push", "G-pull_request", "G-background", "G-run_checks", "G-rewrite"])
         self.assertEqual(result.action["action"], "ASK_OWNER")
         self.assertEqual([item["id"] for item in result.action["inputs"]["questions"]], ["Q2"])
         self.assert_refused(
@@ -706,7 +706,8 @@ class PlanModeTest(Scenario):
         result = self.submit(self.start_plan(), source_plan_payload(last=["deploy"]))
         result = self.submit(result, {})
         self.assertEqual(result.action["action"], "ASK_OWNER")
-        self.assertEqual([item["id"] for item in result.action["inputs"]["questions"]], ["G-deploy"])
+        self.assertEqual([item["id"] for item in result.action["inputs"]["questions"]],
+                         ["G-deploy", "G-rewrite"])
         self.assertEqual(result.state["wait"], "WAIT_PERMISSION")
         self.assertEqual(self.events("phase_prepared"), [])
         self.assert_untouched()
@@ -720,7 +721,8 @@ class PlanModeTest(Scenario):
         self.assertEqual((result.action["action"], result.action["phase_id"]), ("IMPLEMENT", "P1"))
         grants = {item["kind"]: item["decision"] for item in self.state()["grants"]}
         self.assertEqual(
-            grants, {"push": "granted", "pull_request": "granted", "background": "refused", "deploy": "refused"}
+            grants, {"push": "granted", "pull_request": "granted", "background": "refused", "deploy": "refused",
+                     "rewrite": "refused"}
         )
         self.assertEqual(self.seen, ["PLAN", "SHOW_PLAN", "ASK_OWNER", "IMPLEMENT"])
 
@@ -889,7 +891,7 @@ class AskTest(Scenario):
         self.assertEqual(result.action["action"], "ASK_OWNER")
         self.assertEqual(
             [item["id"] for item in result.action["inputs"]["questions"]],
-            ["G-push", "G-pull_request", "G-background", "G-run_checks"],
+            ["G-push", "G-pull_request", "G-background", "G-run_checks", "G-rewrite"],
         )
         self.assertEqual(self.events("execution_ordered")[0]["quote"], "Now carry out the plan")
         self.assertIs(self.state()["request"]["plan_only"], True)
@@ -1193,7 +1195,7 @@ class BackendTest(Scenario):
                 mock.patch.object(engine_module.ghrest.RestGitHub, "automation", return_value=public[1]):
             result = self.submit(result, survey_payload())
         asked = [item["id"] for item in self.state()["questions"]]
-        self.assertEqual(asked, ["Q1", "G-push", "G-pull_request", "G-background", "G-run_checks"])
+        self.assertEqual(asked, ["Q1", "G-push", "G-pull_request", "G-background", "G-run_checks", "G-rewrite"])
         self.assertFalse(self.runner.git_calls("push"))
 
     def test_a_private_repository_with_workflows_asks_for_paid_actions(self) -> None:

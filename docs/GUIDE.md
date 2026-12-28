@@ -1806,7 +1806,8 @@ the run goes on from fresh facts, by itself where it can, else on
   again and asks for a new review: the old one was about other commits. By
   default it rebases, which replaces its own published branch
   `gvidanto/<run>/<phase>`. That needs the right `rewrite`, which is asked
-  with the other rights at the start. The branch is replaced only from
+  with the other rights at the start (and not on its own when you gave every
+  other right with the request). The branch is replaced only from
   exactly the commit that was read there, so nobody's commit is overwritten;
   your target branch is never rewritten. With
   `/gvidanto:config set workflow.update_method merge` the target is merged

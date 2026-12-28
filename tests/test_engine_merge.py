@@ -18,6 +18,7 @@ from _engine_support import (  # noqa: F401  (setUpModule is called by unittest)
     BYE,
     BYE_TEST,
     DyingStore,
+    FakeSettings,
     Interrupted,
     MergeScenario,
     NOTES_TEXT,
@@ -582,7 +583,7 @@ class MergeTest(MergeScenario):
         with mock.patch.object(Engine, "_merge_check", gate_then_push):
             result = self.to_gate()
         self.assertEqual(result.action["action"], "ESCALATE")
-        self.assertIn("head_moved", result.action["reason"])
+        self.assertTrue(result.action["reason"].startswith(BLOCKS["head_unexpected"].reason), result.action["reason"])
         self.assertEqual(self.events("merge_not_sent")[0]["pr"], 1)
         self.assertEqual((self.merges(), self.pulls()[0]["merged"], self.first_parents()), ([], False, []))
 
@@ -752,8 +753,10 @@ class UnconfirmedMergeTest(MergeScenario):
         sim = self.paused_at_the_intent()
         direct = self.move_the_base()
         result = self.note(self.engine(github=sim).resume())
-        self.assert_not_merged(result, sim, "base_moved", sent=0)
-        self.assertEqual(self.first_parents(), [direct])
+        # The phase is brought up to date and reviewed again for the new pair (D-134).
+        self.assertEqual((result.action["action"], result.action["inputs"]["base_sha"]), ("REVIEW", direct))
+        self.assertEqual([name for name, _ in sim.calls].count("merge_pull"), 0)
+        self.assertEqual((self.first_parents(), self.pulls()[0]["merged"]), ([direct], False))
 
     def test_an_approval_required_after_a_lost_answer_is_not_merged(self) -> None:
         sim = self.lost_at_the_request()
@@ -763,6 +766,7 @@ class UnconfirmedMergeTest(MergeScenario):
         self.assertEqual(self.first_parents(), [])
 
     def test_a_moved_base_and_a_failing_check_after_a_lost_answer_are_not_merged(self) -> None:
+        self.settings = FakeSettings({"workflow.auto_update": False})
         sim = self.lost_at_the_request()
         direct = self.move_the_base()
         sim.set_check_runs(self.inputs["head_sha"], [{"name": "tests", "conclusion": "failure"}])
@@ -899,6 +903,7 @@ class StaleGateDecisionTest(MergeScenario):
         return self.note(engine.step() if how == "crash" else engine.resume())
 
     def test_a_fact_that_changed_after_the_decision_stops_the_merge(self) -> None:
+        self.settings = FakeSettings({"workflow.auto_update": False})  # the gate's own stop for a moved base
         for how in self.HOW:
             for change in ("base_moved", "ci_failure", "approval_required"):
                 with self.subTest(how=how, change=change):

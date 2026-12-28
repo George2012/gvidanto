@@ -267,9 +267,10 @@ class SensitivePairTest(Reviews):
 
     def test_a_base_that_moves_after_both_reviews_makes_them_stale(self) -> None:
         second = self.reviewed(self.to_pair(), "PASS")
-        self.move_the_base()
-        stopped = self.submit(second, report(second.action["inputs"], "PASS"))
-        self.assertIn("base_moved", stopped.action["reason"])
+        moved = self.move_the_base()
+        again = self.submit(second, report(second.action["inputs"], "PASS"))
+        # Both reviews are asked for again, for the new pair of commits (D-134).
+        self.assertEqual([again.action["inputs"][key] for key in ("base_sha", "round", "pass", "passes")], [moved, 2, 1, 2])
         self.assertEqual(self.merges(), [])
 
     def test_a_blocked_review_stops_the_round_at_once(self) -> None:

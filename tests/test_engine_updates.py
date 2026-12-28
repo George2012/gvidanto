@@ -158,6 +158,16 @@ class RebaseTest(Updates):
         self.submit(result, report(result.action["inputs"]))
         self.assertEqual(self.record()["stage"], "DONE")
 
+    def test_a_start_that_gives_every_other_right_is_not_held_up_for_this_one(self) -> None:
+        grants = [{"kind": kind, "decision": "granted", "quote": "yes"} for kind in (
+            "push", "pull_request", "merge", "background", "run_checks", "state_write")]
+        result = self.submit(self.start(grants=grants), survey_payload(permissions=self.rights))
+        asked = [item["id"] for item in result.action["inputs"]["questions"]]
+        # The commands of the checks are still to be agreed, so there is a round of questions, and this one is in it.
+        self.assertEqual(asked, ["Q1", "G-run_checks", "G-rewrite"])
+        result = self.answer(result)
+        self.assertEqual(result.action["action"], "PLAN")
+
     def test_a_run_of_an_earlier_version_or_with_the_setting_off_updates_nothing(self) -> None:
         self.settings = FakeSettings({"workflow.auto_update": False})
         result = self.before_the_pass({"other.py": "VALUE = 1\n"})
@@ -568,6 +578,30 @@ class OutsidePullTest(Updates):
         self.outside_merge()
         result = self.note(self.engine().resume())
         self.assertTrue(result.action["reason"].startswith(BLOCKS["merged_unreviewed"].reason), result.action["reason"])
+
+    def test_a_merge_request_that_arrives_after_the_branch_was_updated_is_still_the_runs_own(self) -> None:
+        """The answer of the merge was lost, the target moved, the phase was rebased, and GitHub merged late."""
+        from gvidanto.errors import TransportError
+
+        held = self.to_gate(stop_before_report=True)
+        sim = self.sim()
+        sim.fail("merge_pull", TransportError("no answer"))
+        payload = json.dumps(report(held.action["inputs"]))
+        self.engine(github=sim).submit("REVIEW", held.action["expected_revision"], payload)
+        old = self.record()["head_sha"]
+        self.moved({"other.py": "VALUE = 1\n"})
+        real, late = gitupdate.replace_branch, []
+
+        def arrives(*args: Any, **options: Any) -> None:
+            if not late:
+                late.append(sim.merge_pull(self.pulls()[0]["number"], sha=old, method="squash"))
+            real(*args, **options)
+
+        with mock.patch.object(gitupdate, "replace_branch", arrives):
+            self.engine(github=sim).resume()
+        self.note(self.engine(github=sim).resume())
+        record = self.record()
+        self.assertEqual((record["stage"], record["merge"]["head"], record["merge"]["external"]), ("DONE", old, False))
 
     def test_a_closed_pull_request_is_explained_and_goes_on_once_it_is_open_again(self) -> None:
         self.to_gate(stop_before_report=True)

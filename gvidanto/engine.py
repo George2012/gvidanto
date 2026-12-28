@@ -2322,9 +2322,14 @@ class Engine(recovering.Recovery, Merging, Updating, Closing, Renewing, Rounds):
         if state["repo"]["backend"] in ("sim", "rest"):
             # Manual operation or wake-ups is agreed at the start, with the rights (R-WAIT-8, P8-AC2).
             wanted.add("background")
-        return survey.permission_questions(
+        questions = survey.permission_questions(
             state, [kind for kind in PERMISSION_KINDS if kind in wanted], checks, execution_ordered=ordered
         )
+        if [item["permission"] for item in questions] == ["rewrite"]:
+            # It never holds up a run on its own: a start that is clear and has its rights goes on. Without the
+            # right a moved target stops the phase, and nothing is replaced.
+            return []
+        return questions
 
     def _publishing_rights(self, state: dict[str, Any]) -> set[str]:
         """Rights beyond push and pull request that publishing a phase may need: ``paid``, ``deploy``.
