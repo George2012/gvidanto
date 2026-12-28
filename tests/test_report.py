@@ -1131,9 +1131,9 @@ class RoutedReviewsTest(RecordsCase):
         def change(state: dict) -> None:
             before_schema_9(state)
             state["schema"] = 7
-            del state["policy"]["review"], state["policy"]["expert"]
+            del state["policy"]["review"]
             for record in state["execution"]["phases"].values():
-                del record["routing"], record["review_limit"], record["technical"], record["experiments"]
+                del record["routing"], record["review_limit"]
                 record["reviews"] = [item for item in record["reviews"] if item["pass"] == 1]
                 for item in record["reviews"]:
                     for key in ("pass", "routing", "model"):
