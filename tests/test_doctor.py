@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -66,6 +67,10 @@ def default_routes() -> dict[str, Any]:
     }
 
 
+def is_python_probe(argv: tuple[str, ...]) -> bool:
+    return argv[0] in ("python3", "python", "py")
+
+
 class Scenario:
     """A fake environment: a project directory, Git answers and GitHub answers."""
 
@@ -96,7 +101,12 @@ class Scenario:
             "gh": Reply(0, "gh version 2.60.0 (2025-01-01)\nhttps://example.invalid\n", ""),
             "claude": Reply(0, "2.1.300 (Claude Code)\n", ""),
         }
+        self.pythons: dict[str, Any] = {
+            "python3": Reply(0, "3.12.1\n", ""), "python": errors.ToolMissing("program not found on PATH: python"),
+            "py": errors.ToolMissing("program not found on PATH: py"),
+        }
         self.runner = FakeRunner()
+        self.runner.on(is_python_probe, lambda argv: self.pythons[argv[0]])
         self.runner.on(lambda argv: len(argv) == 2 and argv[1] == "--version", self._version)
         self.runner.on(is_gh_api, lambda argv: route_gh(self.routes)(argv))
         self.runner.on(is_git, self._git)
@@ -162,6 +172,9 @@ class NoMutationTest(unittest.TestCase):
             argv = call.argv
             if len(argv) == 2 and argv[1] == "--version":
                 self.assertIn(argv[0], ("git", "gh", "claude"))
+            elif is_python_probe(argv):
+                self.assertEqual(argv[-3:], ("-I", "-c", doctor.PYTHON_PROBE))
+                self.assertIn(argv[:-3], doctor.PYTHON_COMMANDS)
             elif is_gh_api(argv):
                 self.assertEqual(gh_method(argv), "GET", argv)
                 self.assertNotIn("--input", argv)
@@ -299,7 +312,9 @@ class SettingsTest(unittest.TestCase):
         self.assertEqual([c for c in scenario.runner.calls if is_gh_api(c.argv)], [])
         for call in scenario.runner.calls:
             if len(call.argv) == 2 and call.argv[1] == "--version":
-                self.assertIn(call.argv[0], ("git", "gh", "claude"))  # python3 is looked up, never started
+                self.assertIn(call.argv[0], ("git", "gh", "claude"))
+            elif is_python_probe(call.argv):
+                self.assertEqual(call.argv[-2:], ("-c", doctor.PYTHON_PROBE))
             else:
                 self.assertTrue(is_git(call.argv), call.argv)
                 self.assertIn(git_args(call.argv), EXPECTED_GIT_CALLS, call.argv)
@@ -509,7 +524,7 @@ class RecoveryMeansTest(unittest.TestCase):
         self.assertIn("never observed by the module", fired.detail)
         python = cap(report, "recovery.python3")
         self.assertEqual((python.status, python.data), (doctor.PASS, {"path": "/usr/bin/python3"}))
-        self.assertIn("not started", python.detail)
+        self.assertIn("(Python 3.12.1)", python.detail)
 
     def test_missing_or_damaged_hooks_fail_without_blocking(self) -> None:
         one = json.dumps({"hooks": {"StopFailure": [{"hooks": [
@@ -565,7 +580,8 @@ class RecoveryMeansTest(unittest.TestCase):
         self.assertEqual((python.status, python.blocking, python.data), (doctor.FAIL, False, {"path": None}))
         self.assertIn("the hook command fails and the host ignores it", python.detail)
         self.assertEqual(report.blocking, [])
-        self.assertEqual([c.argv[0] for c in scenario.runner.calls if c.argv[0].startswith("python")], [])
+        self.assertTrue(all(is_python_probe(c.argv) and c.argv[-1] == doctor.PYTHON_PROBE
+                            for c in scenario.runner.calls if c.argv[0].startswith("py")))
 
     def test_python3_is_looked_up_with_the_lookup_of_the_module(self) -> None:
         from gvidanto import proc
@@ -600,6 +616,46 @@ class RecoveryMeansTest(unittest.TestCase):
         self.assertIn("Nothing was changed.", text)
 
 
+class PythonCommandTest(unittest.TestCase):
+    """The commands of the skills are really run: a name on the path proves nothing (F40)."""
+
+    def found(self, **pythons: Any) -> tuple[doctor.Report, doctor.Capability]:
+        scenario = Scenario(self)
+        scenario.pythons.update(pythons)
+        report = scenario.run(offline=True)
+        return report, cap(report, "env.python_command")
+
+    def test_a_stand_in_of_the_store_is_no_python(self) -> None:
+        store = Reply(9009, "", "Python was not found; run without arguments to install from the Microsoft Store\n")
+        report, python = self.found(python3=store, python=store, py=Reply(0, "3.13.2\r\n", ""))
+        self.assertEqual((python.status, python.data), (doctor.PASS, {"python3": None, "python": None, "py -3": "3.13.2"}))
+        self.assertIn("python3: a stand-in that only names the Microsoft Store", python.detail)
+        self.assertIn("The skills start the module with py -3, after python3 failed", python.detail)
+        hook = cap(report, "recovery.python3")
+        self.assertEqual((hook.status, hook.blocking), (doctor.FAIL, False))
+        self.assertIn("a stand-in", hook.detail)
+        self.assertEqual(report.blocking, [])
+
+    def test_what_starts_no_usable_python_is_named(self) -> None:
+        missing = errors.ToolMissing("program not found")
+        for reply, text in (
+            (Reply(0, "3.9.6\n", ""), "Python 3.9.6 is too old"),
+            (Reply(0, "Python 3.12\n", ""), "starts no Python 3 (exit code 0)"),
+            (Reply(1, "", "boom"), "starts no Python 3 (exit code 1)"),
+            (errors.ToolTimeout("too slow"), "did not answer within 15 s"),
+            (missing, "not on PATH"),
+        ):
+            with self.subTest(text=text):
+                report, python = self.found(python3=reply)
+                self.assertEqual((python.status, python.blocking), (doctor.FAIL, True))
+                self.assertIn("python3: " + text, python.detail)
+                self.assertEqual(report.blocking, ["env.python_command"])
+
+    def test_the_real_command_answers_with_its_version(self) -> None:
+        version, text = doctor.Doctor()._python_command((sys.executable,))
+        self.assertEqual(version, ".".join(str(part) for part in sys.version_info[:3]), text)
+
+
 class ReportShapeTest(unittest.TestCase):
     def test_statuses_come_from_the_closed_set(self) -> None:
         report = Scenario(self).run()
@@ -613,7 +669,7 @@ class ReportShapeTest(unittest.TestCase):
         data = json.loads(json.dumps(Scenario(self).run().to_dict()))
         self.assertEqual(
             set(data),
-            {"gvidanto", "environment", "generated_at", "project", "capabilities", "limits", "summary", "blocking", "mutations"},
+            {"gvidanto", "environment", "generated_at", "project", "capabilities", "limits", "summary", "blocking", "mutations", "repairs"},
         )
         self.assertEqual(data["environment"], "local")
         self.assertEqual(data["project"]["repository"], "octo/demo")

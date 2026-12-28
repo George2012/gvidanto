@@ -960,6 +960,7 @@ class Engine(recovering.Recovery, Merging, Rounds):
             lease_events += self._hold_for_agent(state, now)
 
             workspace.ensure_excluded(self.project, runner=self.runner)
+            self._repair()
             first = next_action(state)
             if first.name in READS_TARGET:
                 # What the first Planner reads is made before the run exists: a target that
@@ -1272,6 +1273,7 @@ class Engine(recovering.Recovery, Merging, Rounds):
         ``{"language": tag}``; nothing else can be handed in here.
         """
         language = _language_payload(payload) if payload is not None else None
+        self._repair()
         with self._found_store(target=target):
             return self._resume(language)
 
@@ -2759,6 +2761,28 @@ class Engine(recovering.Recovery, Merging, Rounds):
             f"pull request #{record['pr']} is {pull.state} at {_short(pull.head_sha)}, verified "
             f"{_short(record['head_sha'])}"
         )
+
+    def _repair(self) -> None:
+        """Move aside what interrupted commands left, where that is safe, proven and reversible.
+
+        Nothing is done in a checkout whose run directory Git tracks. Each
+        repair is logged in ``.gvidanto/repairs.jsonl``. Where this very
+        copy of the module was being replaced, the command ends after the
+        repair: the files on disk are no longer the ones that run.
+        """
+        if self._refused():
+            return
+        from gvidanto import config, repair
+
+        home = None
+        if self._settings is None:
+            with contextlib.suppress(GvidantoError):
+                home = config.home()
+        done = repair.automatic(self.project, settings=home, runner=self.runner, clock=self.clock)
+        replaced = [item for item in done if item.code == repair.INSTALLATION and item.done]
+        if replaced and paths.is_inside(self.plugin_root, self.project / paths.FALLBACK_MODULE_DIR):
+            raise ProjectError(f"an interrupted change of this installation was found; this command {replaced[0].text}. "
+                               "Nothing else was done: run it again")
 
     def _missing_work(self, state: dict[str, Any]) -> list[str]:
         """Recorded branch and work tree of the current phase that are gone."""
