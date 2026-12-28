@@ -1835,13 +1835,20 @@ class Engine(recovering.Recovery):
             self.store.append_event(active, event)
         new = copy.deepcopy(state)
         events: list[dict[str, Any]] = []
+        # The manager of a run that goes on resumes it, for example to state the model of its session: the
+        # agent stays at work, so what is recorded here keeps its result like any other such record.
+        at_work = (
+            leases.status(state, self.owner, now) == leases.MINE and not self._overdue(state, now)
+            and state["limit"] is None
+            and actions.spec_for(next_action(state).name).actor == actions.ACTOR_AGENT
+        )
         if language is not None and language != new["language"]:
             new["language"] = language
             events.append({"event": "language_changed", "language": language})
         if new["pause_requested"]:
             new["pause_requested"] = False
             events.append({"event": "resumed"})
-        for key in ("held_from", "held_at", "paused_from"):
+        for key in () if at_work else ("held_from", "held_at", "paused_from"):
             new["counters"].pop(key, None)
         if new["limit"] is not None:
             new["limit"] = None
@@ -1877,6 +1884,8 @@ class Engine(recovering.Recovery):
         if new != state or self._overdue(new, now):
             events += self._take_lease(new, now)
             events += self._hold_for_agent(new, now)
+            if at_work and not is_stop(new["wait"]):
+                _record_hold(new, state)
             self.store.save(new, expected_revision=state["revision"], events=events)
         return self._step({})
 

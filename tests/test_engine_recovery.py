@@ -566,6 +566,62 @@ class HeldResultTest(Runs):
                         hand_in()
                     self.assertEqual(self.state(), before)
 
+    def test_a_resume_of_the_manager_at_work_keeps_the_result_that_is_out(self) -> None:
+        one, wake = "session-one", {"text": "Add a farewell function", "simulate": True, "project": "demo-1"}
+
+        def states_its_model() -> None:
+            self.engine(session=one, manager_model="opus").resume()
+
+        def follows_the_strict_remedy() -> None:
+            self.engine(session=one).hook_session_start("claude-fable-5-2")
+            with self.assertRaises(StateError):
+                self.engine(session=one).submit("SURVEY", 0, json.dumps(survey_payload()))
+            states_its_model()
+
+        def after_a_model_was_recorded() -> None:
+            self.engine(session="a-terminal").limit(model="fable")
+            self.engine(session=one).resume()
+
+        for name, request, then in (("states its model", {}, states_its_model),
+                                    ("strict remedy", {"model_strict": "opus"}, follows_the_strict_remedy),
+                                    ("a model recorded", {}, after_a_model_was_recorded),
+                                    ("nothing new", {}, lambda: self.engine(session=one).resume())):
+            with self.subTest(case=name):
+                self.setUp()
+                first = self.note(self.engine(session=one).start({**wake, **request}))
+                self.assertEqual(first.action["expected_revision"], 0)
+                then()
+                done = self.engine(session=one).submit("SURVEY", 0, json.dumps(survey_payload()))
+                self.assertEqual(done.action["action"], "ASK_OWNER")
+                with self.assertRaises(GvidantoError):
+                    self.engine(session=one).submit("SURVEY", 0, json.dumps(survey_payload()))
+
+    def test_the_waiting_time_counts_from_the_record_that_has_no_reset_time(self) -> None:
+        """An older record of the model, for another reason or with a time, does not make the wait over at once."""
+        for name, first in (("unavailable", ((), {"model": "fable", "reason": "unavailable"})),
+                            ("another time", (("2030-01-02T00:00:00Z",), {"model": "fable"}))):
+            with self.subTest(before=name):
+                self.setUp()
+                self.to_implement()
+                self.limit(*first[0], **first[1])
+                self.clock.advance(HOUR + 600)  # past the waiting time of the older record, inside the lease
+                self.assertEqual(self.models_of(self.limit(model="fable"))[0], "opus")
+                self.assertEqual(self.models_of(self.step())[0], "opus")
+                self.clock.advance(HOUR + 60)
+                self.assertEqual(self.models_of(self.step())[0], "fable")
+        # The same record again after its waiting time, in a run that does not return by itself: it counts anew.
+        self.setUp()
+        self.settings = FakeSettings({"models.return_preferred": False})
+        self.to_implement()
+        self.limit(model="fable")
+        self.clock.advance(2 * HOUR)
+        self.limit(model="fable")
+        self.assertEqual(self.recovery()["skipped"]["fable"]["tries"], 1)
+        for other in ("opus", "sonnet"):
+            waits = self.limit(model=other, reason="unavailable")
+        self.assertEqual(waits.state["wait"], "WAIT_LIMIT")
+        self.refused_wake("no reset time is known")
+
     def test_a_native_step_into_a_wait_for_models_keeps_the_result_that_is_out(self) -> None:
         one = "session-one"
         first = self.note(self.engine(session=one).start(

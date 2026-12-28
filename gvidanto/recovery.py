@@ -631,8 +631,11 @@ class Recovery:
             # of another kind brings it back into the reach of a reset time, a cooldown or resume.
             return self._after_record()
         # Whether the model was in use again: its limit was over as recorded and a role could select it.
-        over = known is not None and any(
-            alias in models.eligible(policy, state["recovery"], role, now) for role in models.ROLES
+        over = known is not None and (
+            any(alias in models.eligible(policy, state["recovery"], role, now) for role in models.ROLES)
+            # Its waiting time is over but the owner switched the return off: the same record made now is
+            # news as well, and not the old one that would bring the model back at once.
+            or (known["until"] is None and models.reset_over(policy, known, now))
         )
         if known is not None and not over and (known["reason"], known["until"]) == (reason, until):
             return self._after_record()  # recorded already: nothing changes
@@ -644,7 +647,10 @@ class Recovery:
             # The model was tried again after its limit should have been over, and it still does not answer.
             entry = {"reason": reason, "at": now, "until": until, "tries": known["tries"] + 1}
         else:
-            entry = {"reason": reason, "at": known["at"], "until": until, "tries": known["tries"]}
+            # Without a reset time the waiting time counts from this record: from an older one, made for
+            # another reason or with a time, it could be over already.
+            at = now if reason == "limit" and until is None else known["at"]
+            entry = {"reason": reason, "at": at, "until": until, "tries": known["tries"]}
         skipped[alias] = entry
         events: list[dict[str, Any]] = [
             {"event": "model_skipped", "model": alias, "reason": reason, "until": until, "tries": entry["tries"],
