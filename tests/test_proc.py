@@ -691,6 +691,109 @@ class TimeoutTest(unittest.TestCase):
             time.sleep(1.0)
             self.assertEqual(beat.stat().st_size, size, "the helper process survived the timeout")
 
+    #: A process that writes a mark into a file for half a minute, whoever waits for it.
+    BEAT = (
+        "import sys, time\n"
+        "for _ in range(150):\n"
+        "    open(sys.argv[1], 'a').write('x')\n"
+        "    time.sleep(0.2)\n"
+    )
+
+    def silent(self, beat: Path) -> None:
+        time.sleep(0.6)
+        size = beat.stat().st_size
+        time.sleep(0.8)
+        self.assertEqual(beat.stat().st_size, size, "a process the module started is still at work")
+
+    def test_a_background_process_that_keeps_the_output_open_is_no_timeout(self) -> None:
+        """F27: the command ended with its own exit code; only the pipe stayed open."""
+        with tempfile.TemporaryDirectory(prefix="gvidanto pipe ") as name:
+            beat = Path(name) / "beat.txt"
+            code = (
+                "import subprocess, sys\n"
+                "print('before', flush=True)\n"
+                "subprocess.Popen([sys.executable, '-c', sys.argv[1], sys.argv[2]])\n"
+                "import time; time.sleep(0.5)\n"
+                "sys.exit(int(sys.argv[3]))\n"
+            )
+            for number in (0, 3):
+                with self.subTest(exit_code=number):
+                    started = time.monotonic()
+                    done = proc.run([sys.executable, "-c", code, self.BEAT, str(beat), str(number)], timeout=60.0)
+                    self.assertLess(time.monotonic() - started, proc.DRAIN_SECONDS + 15.0)
+                    self.assertEqual((done.returncode, done.stdout.strip(), done.output_open), (number, "before", True))
+                    if os.name != "nt":
+                        self.silent(beat)
+
+    def test_a_command_whose_output_closes_with_it_says_nothing_about_a_background_process(self) -> None:
+        done = proc.run([sys.executable, "-c", "print('x')"], timeout=20.0)
+        self.assertFalse(done.output_open)
+        self.assertFalse(proc.run_bytes([sys.executable, "-c", "print('x')"], timeout=20.0).output_open)
+
+    def test_a_command_that_closed_its_output_still_runs_out_of_its_own_time(self) -> None:
+        code = "import os, time\nos.close(1); os.close(2)\ntime.sleep(30)\n"
+        started = time.monotonic()
+        with self.assertRaises(errors.ToolTimeout):
+            proc.run([sys.executable, "-c", code], timeout=1.0)
+        self.assertLess(time.monotonic() - started, 10.0)
+
+    def test_large_input_and_output_pass_through_whole(self) -> None:
+        code = "import sys\ndata = sys.stdin.buffer.read()\nsys.stdout.buffer.write(data)\nsys.stderr.buffer.write(data)\n"
+        data = bytes(range(256)) * 8192
+        done = proc.run_bytes([sys.executable, "-c", code], input=data, timeout=60.0)
+        self.assertEqual((done.stdout, done.returncode), (data, 0))
+        text = proc.run([sys.executable, "-c", "print('a\\r\\nb\\u00e9')"], timeout=20.0)
+        self.assertEqual(text.stdout, "a\nb\u00e9\n")
+
+    @unittest.skipIf(os.name == "nt", "a signal from outside is a POSIX matter; Windows is in the test procedure")
+    def test_cancelling_the_module_ends_the_whole_tree_it_started(self) -> None:
+        """F26: SIGTERM and Ctrl+C end the check, its helper and a helper in a session of its own."""
+        import signal
+        import subprocess
+
+        with tempfile.TemporaryDirectory(prefix="gvidanto cancel ") as name:
+            other = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], start_new_session=True)
+            self.addCleanup(other.wait)
+            self.addCleanup(other.kill)
+            for number in (signal.SIGTERM, signal.SIGINT):
+                with self.subTest(signal=number.name):
+                    beat, detached = Path(name) / f"beat-{number}", Path(name) / f"detached-{number}"
+                    inner = (
+                        "import signal, subprocess, sys, time\n"
+                        "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"  # it does not end by itself
+                        "for path, own in ((sys.argv[2], False), (sys.argv[3], True)):\n"
+                        "    subprocess.Popen([sys.executable, '-c', sys.argv[1], path], start_new_session=own)\n"
+                        "time.sleep(60)\n"
+                    )
+                    module = (
+                        "import sys\nfrom gvidanto import cli, proc\n"
+                        "cli._main = lambda argv: proc.run([sys.executable, '-c', *argv], timeout=60).returncode\n"
+                        "sys.exit(cli.main(sys.argv[1:]))\n"
+                    )
+                    outer = subprocess.Popen(
+                        [sys.executable, "-c", module, inner, self.BEAT, str(beat), str(detached)],
+                        cwd=_support.ROOT, stderr=subprocess.PIPE,
+                    )
+                    until = time.monotonic() + 20
+                    while time.monotonic() < until and not (beat.exists() and detached.exists()):
+                        time.sleep(0.05)
+                    outer.send_signal(number)
+                    said = outer.communicate(timeout=20)[1].decode()
+                    self.assertEqual(outer.returncode, 128 + number, said)
+                    self.assertIn("cancelled", said)
+                    self.silent(beat)
+                    self.silent(detached)
+                    self.assertIsNone(other.poll(), "a process the module did not start was stopped")
+
+    def test_the_handlers_of_the_caller_come_back(self) -> None:
+        import signal
+
+        before = signal.getsignal(signal.SIGTERM)
+        with proc.cancellable():
+            if before is signal.SIG_DFL:
+                self.assertIsNot(signal.getsignal(signal.SIGTERM), before)
+        self.assertIs(signal.getsignal(signal.SIGTERM), before)
+
     def test_child_does_not_wait_on_standard_input(self) -> None:
         done = proc.run([sys.executable, "-c", "import sys; print(len(sys.stdin.read()))"], timeout=20.0)
         self.assertEqual(done.stdout.strip(), "0")

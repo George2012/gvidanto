@@ -83,6 +83,34 @@ def quoted_names(names: Iterable[Any], limit: int = 5) -> str:
     return ", ".join(shown) + more
 
 
+# What a terminal obeys instead of showing: the escape sequences of ANSI (colours, cursor moves, a new
+# window title, a link), whole, so that no part of one is left as text.
+_SEQUENCE = re.compile(
+    "\x1b\\[[0-?]*[ -/]*[@-~]|\x9b[0-?]*[ -/]*[@-~]|(?:\x1b[\\]PX^_]|[\x90\x98\x9d-\x9f])[^\x07\x1b\x9c]*(?:\x07|\x1b\\\\|\x9c)?"
+    "|\x1b[ -/]*[0-~]?"
+)
+# Every other control character but tab, line feed and carriage return, and the characters of Unicode that
+# show nothing and change how the text around them reads: the marks and overrides of the writing direction,
+# line and paragraph separators, the zero-width space, word joiner and byte order mark. The two joiners that
+# scripts and emoji need stay.
+_UNSEEN = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u061c\u200b\u200e\u200f\u2028-\u202e\u2060-\u206f\ufeff]")
+
+
+def visible(text: str) -> str:
+    """``text`` as it can be shown: nothing in it moves the cursor, hides a line or turns the text around."""
+    return _UNSEEN.sub(" ", _SEQUENCE.sub("", text))
+
+
+def markdown(text: str) -> str:
+    """Text that others wrote, for a Markdown file: no tag, no comment and no picture of theirs takes effect."""
+    return re.sub(r"<(?=[A-Za-z/!?])", "&lt;", text).replace("![", "!\\[")
+
+
+def table_cell(text: str) -> str:
+    """One line of text inside a Markdown table: a ``|``, with or without backslashes before it, ends no cell."""
+    return re.sub(r"(\\*)\|", lambda found: found[1] * 2 + "\\|", squeeze(text))
+
+
 def sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 

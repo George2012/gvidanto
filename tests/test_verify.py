@@ -96,8 +96,8 @@ ORDINARY = {
 }
 
 RECORD_KEYS = {
-    "id", "title", "argv", "cwd", "sha", "exit_code", "timed_out", "error", "duration_s", "started_at", "tools",
-    "counts", "excerpt",
+    "id", "title", "argv", "cwd", "sha", "exit_code", "timed_out", "output_pipe_open", "error", "duration_s",
+    "started_at", "tools", "counts", "excerpt",
 }
 
 SAMPLE_TESTS = '''import unittest
@@ -557,6 +557,7 @@ class RecordTest(VerifyCase):
             "sha": self.first,
             "exit_code": 0,
             "timed_out": False,
+            "output_pipe_open": False,
             "error": None,
             "duration_s": 0.5,
             "started_at": "2030-01-01T00:00:00Z",
@@ -1012,6 +1013,16 @@ class CleanupTest(VerifyCase):
     def test_nothing_is_left_after_a_failing_check(self) -> None:
         result = self.run_checks([{"id": "bad", "argv": python(EXIT_3)}])
         self.assertEqual(result.status, "FAIL")
+        self.assert_nothing_left()
+
+    def test_a_check_that_leaves_a_background_process_finished_and_is_recorded_so(self) -> None:
+        """F27: its result is its exit code; the open output is a remark and no timeout."""
+        code = ("import subprocess, sys\n"
+                "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\nprint('done')\n")
+        result = self.run_checks([{"id": "server", "argv": python(code), "timeout": 40}])
+        record = result.checks[0]
+        self.assertEqual((result.status, record["exit_code"], record["timed_out"], record["output_pipe_open"],
+                          record["error"]), ("PASS", 0, False, True, None))
         self.assert_nothing_left()
 
     def test_nothing_is_left_after_a_timeout(self) -> None:

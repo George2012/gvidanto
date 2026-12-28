@@ -232,6 +232,7 @@ def _run_one(
     begin = timer()
     exit_code: int | None = None
     timed_out = False
+    output_open = False
     error: str | None = None
     output = ""
     directory = checkout / check["cwd"]
@@ -246,6 +247,8 @@ def _run_one(
             error = exc.message
         else:
             exit_code = done.returncode
+            # The check finished; a process it left in the background was stopped. No time ran out.
+            output_open = bool(getattr(done, "output_open", False))
             output = "\n".join(part for part in (done.stdout, done.stderr) if part)
     return {
         "id": check["id"],
@@ -255,6 +258,7 @@ def _run_one(
         "sha": sha,
         "exit_code": exit_code,
         "timed_out": timed_out,
+        "output_pipe_open": output_open,
         "error": redact(error) if error is not None else None,
         "duration_s": round(timer() - begin, 3),
         "started_at": started_at,

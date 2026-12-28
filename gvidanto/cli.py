@@ -1,7 +1,7 @@
 """Command-line interface of the control module.
 
 Exit codes: ``0`` success, ``1`` a blocking problem was found, ``2`` wrong
-usage, ``3`` unexpected internal error.
+usage, ``3`` unexpected internal error, ``130`` or ``143`` cancelled.
 
 The commands of a run (``start``, ``step``, ``submit``, ``status``,
 ``pause``, ``limit``, ``resume``, ``continue``, ``answer``, ``order``, ``archive``) print one JSON object with
@@ -21,7 +21,7 @@ import sys
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
-from gvidanto import __version__, actions, configcli, doctor, models, paths
+from gvidanto import __version__, actions, configcli, doctor, models, paths, proc
 from gvidanto.errors import GvidantoError, ProjectError, SourceMissing, UsageError, ValidationError
 
 EXIT_OK = 0
@@ -870,6 +870,18 @@ def _configure_streams() -> None:
 
 def main(argv: Sequence[str] | None = None) -> int:
     _configure_streams()
+    try:
+        with proc.cancellable():
+            return _main(argv)
+    except KeyboardInterrupt as exc:
+        # Every program the command had started is stopped by now (gvidanto.proc). What was stored stays
+        # as it was: the next call reads it again, as after any interruption.
+        number = getattr(exc, "number", 2)
+        sys.stderr.write("gvidanto: cancelled; the programs this command had started were stopped\n")
+        return 128 + number
+
+
+def _main(argv: Sequence[str] | None) -> int:
     parser = build_parser()
     try:
         args = parser.parse_args(list(argv) if argv is not None else None)
