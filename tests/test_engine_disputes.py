@@ -181,6 +181,32 @@ class TechnicalReviewTest(Disputes):
         self.assertEqual([item["id"] for item in fixing.action["inputs"]["findings"]], ["E1-R1"])
         self.assertEqual(self.merges(), [])
 
+    def test_a_blocked_review_keeps_the_evidence_of_the_experts_for_the_next_one(self) -> None:
+        fixing = self.reviewed(self.to_review(), "CHANGES_REQUESTED", FINDING)
+        review = self.judged(self.dispute(fixing), "rejected")
+        part = "## Evidence of an independent expert against earlier findings"
+        self.assertIn(part, brief(review))
+        self.blocked(review)
+        again = self.note(self.engine().resume())
+        self.assertIn(part, brief(again))
+        self.assertEqual(self.reviewed(again, "PASS").action["action"], "NONE")
+        self.assertEqual(self.record()["disputes"]["contested"], [])
+
+    def test_what_a_replaced_review_found_without_blocking_is_left_open(self) -> None:
+        minor = dict(FINDING, id="R2", severity="minor", blocking=False, path="README.md", expected="a comma")
+        self.reviewed(self.to_review(), "BLOCKED", minor, unverified=["the schema"])
+        result = self.note(self.engine().resume())
+        self.reviewed(result, "PASS")
+        self.assertEqual([item["id"] for item in routing.left_open(self.state(), self.record())], ["E1-R2"])
+        self.setUp()
+        self.reviewed(self.to_review(), "BLOCKED", minor, unverified=["the schema"])
+        fixing = self.reviewed(self.note(self.engine().resume()), "CHANGES_REQUESTED", FINDING)
+        review = self.implement(fixing, {"README.md": "# x\n"}, {"summary": "x", "findings": [
+            {"id": "R1", "resolution": "fixed"}]})
+        self.reviewed(review, "PASS")
+        self.assertEqual([(item["id"], item["from_round"]) for item in routing.left_open(self.state(), self.record())],
+                         [("E1-R2", 1)])
+
     def test_a_review_that_stays_blocked_uses_up_no_round_however_often(self) -> None:
         result = self.to_review()
         for number in range(1, 7):
@@ -412,6 +438,7 @@ class ExperimentTest(Disputes):
     def test_the_result_goes_to_a_fresh_expert_who_may_quote_it(self) -> None:
         first = self.to_expert()
         self.assertIn('"experiments": [', brief(first))
+        self.assertIn("signal a child process", brief(first))
         head, before = self.record()["head_sha"], self.product()
         second = self.ask(first)
         self.assertEqual(self.given, {"sha": head, "argv": CHECK["argv"], "minutes": 15})
@@ -555,6 +582,8 @@ class FileOperationTest(Disputes):
             self.assert_refused(ValidationError, lambda: self.submit(result, payload), "would not record build/README.md")
         self.assertEqual(tree(worktree), before)
         self.assertEqual(self.record()["commits"], [])
+        dash = {"summary": "x", "file_operations": [self.operation("rename", "README.md", "-notes.md")]}
+        self.assert_refused(ValidationError, lambda: self.submit(result, dash), "begins with a dash")
         (worktree / ".gitignore").unlink()
         self.assertEqual(self.submit(result, payload).action["action"], "REVIEW")
 

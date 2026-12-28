@@ -451,11 +451,12 @@ def merged(findings: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return found
 
 
-def carried_from(entries: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
-    """The blocking findings of replaced reports of one round, under names of their own (``E1-R1``)."""
+def carried_from(entries: Iterable[dict[str, Any]], *, blocking: bool = True) -> list[dict[str, Any]]:
+    """The findings of replaced reports of one round that block, or those that do not, as ``E1-R1`` and so on."""
     return [
         {**copy.deepcopy(item), "id": f"E{number}-{item['id']}"}
-        for number, entry in enumerate(entries, start=1) for item in entry["findings"] if item.get("blocking") is True
+        for number, entry in enumerate(entries, start=1) for item in entry["findings"]
+        if (item.get("blocking") is True) == blocking
     ]
 
 

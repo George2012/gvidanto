@@ -770,7 +770,9 @@ def _experiment_part(record: dict[str, Any], open_dispute: dict[str, Any], minut
             "You run nothing yourself. When the files do not decide a finding and a test would, you may ask once for up "
             f"to {experiments.MAX_EXPERIMENTS} experiments: the module runs an agreed check on the head commit in an "
             "isolated copy without a network, with the new files you give, for at most "
-            f"{minutes} minutes. It changes no file of the commit, and no command of your own is run. Then every result of "
+            f"{minutes} minutes. It changes no file of the commit, and no command of your own is run. The check is the first "
+            "process there, and the system ignores a signal it sends to itself unless it handles it: let a test that needs one "
+            "signal a child process. Then every result of "
             "this report is `inconclusive`, and a fresh expert decides with the outcome. Agreed checks: "
             + ", ".join(offer["checks"]) + ".",
             "",

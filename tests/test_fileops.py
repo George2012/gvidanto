@@ -64,6 +64,11 @@ class FormTest(unittest.TestCase):
         self.assertEqual((problems, found), ([], [rename("a/b.py", "c/b.py"), delete("d.py")]))
         self.assertEqual(self.problems(None), [])
 
+    def test_ordinary_names_are_names(self) -> None:
+        """A joiner belongs to some words and symbols, and a tilde to backup copies; an odd old name can be left behind."""
+        self.assertEqual(self.problems([rename("a", "docs/notes~1.md"), rename("b", "docs/\u0646\u200c\u0645.md"),
+                                        rename("odd: name.", "good.md"), delete("notes ")]), [])
+
     def test_what_is_refused(self) -> None:
         for value, part in (
             ("rm -rf .", "expected a list"), ([delete("a")] * 51, "at most 50"), (["rm a"], "whose op is"),
@@ -173,6 +178,15 @@ class ApplyTest(Files):
                 self.assertTrue(fileops.undo(self.area / fileops.JOURNAL_NAME, self.tree))
                 self.assertEqual(tree_of(self.tree), self.before)
                 self.assertFalse(fileops.undo(self.area / fileops.JOURNAL_NAME, self.tree))
+
+    def test_what_the_commit_would_not_show(self) -> None:
+        self.assertEqual(fileops.not_recorded([rename("a.py", "b.py"), delete("c.py")], {"b.py"}), [])
+        self.assertIn("would not record b.py", fileops.not_recorded([rename("a.py", "b.py")], set())[0])
+        self.assertIn("still record it", fileops.not_recorded([delete("c.py")], {"c.py"})[0])
+        # A disk that does not tell the case apart keeps the old name in the index.
+        (only,) = fileops.not_recorded([rename("a.py", "A.py")], {"a.py"})
+        self.assertIn("core.ignorecase", only)
+        self.assertNotIn("lost", only)
 
     def test_a_damaged_journal_is_not_guessed_at(self) -> None:
         self.area.mkdir()

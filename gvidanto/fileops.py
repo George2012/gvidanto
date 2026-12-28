@@ -36,16 +36,20 @@ _PROTECTED = frozenset({".git", ".gvidanto"})
 #: The largest tracked file that is searched for the old path, and how many places are named.
 _READ_LIMIT = 1_000_000
 NAMED = 10
-#: The longest name and path that is used, and the short form of a name on Windows (``git~1``).
+#: The longest name and path that is used, and the short forms of the protected names on Windows (``git~1``).
 _NAME_BYTES = 240
 _PATH_BYTES = 1000
-_SHORT_NAME = re.compile(r"~[0-9]+(?:\.[^.]*)?$")
+_SHORT_NAME = re.compile(r"(?:git|gvidan)~[0-9]+(?:\.|$)", re.IGNORECASE)
+#: The two joiners some scripts and symbols are written with. A file system may leave them out of a name.
+_JOINERS = "\u200c\u200d"
 _DOCUMENTS = (".md", ".markdown", ".html", ".htm")
 _LINK = re.compile(r"""\]\(\s*<?([^)\s>]+)>?(?:\s+["'][^)]*)?\)|\b(?:href|src)\s*=\s*["']([^"']+)["']""", re.IGNORECASE)
 
 
 def unusable_name(name: str) -> str | None:
-    """Why a path is not used although it is relative: a name another system reads as a different one, or none can hold."""
+    """Why a new file does not get this name: another system reads it as a different one, or none can hold it."""
+    if name.startswith("-"):
+        return "the path begins with a dash"
     for part in name.split("/"):
         try:
             size = len(part.encode("utf-8"))
@@ -53,9 +57,12 @@ def unusable_name(name: str) -> str | None:
             return "the name holds a character that UTF-8 cannot"
         if size > _NAME_BYTES:
             return f"a name in the path is longer than {_NAME_BYTES} bytes"
-        if part[-1] in " ." or part[0] == " " or ":" in part or _SHORT_NAME.search(part):
+        if part[-1] in " ." or part[0] == " " or ":" in part or _SHORT_NAME.match(part):
             return f"{part!r} is read as another name on some systems (a space or dot at its end, a colon, a short form)"
-        if any(unicodedata.category(char) in ("Cc", "Cf", "Cs") for char in part):
+        plain = "".join(char for char in part if char not in _JOINERS)
+        if any(unicodedata.category(char) in ("Cc", "Cf", "Cs") for char in plain) or (
+            plain != part and plain.lower() in _PROTECTED
+        ):
             return "the name holds an invisible character"
     return None if len(name.encode("utf-8")) <= _PATH_BYTES else f"the path is longer than {_PATH_BYTES} bytes"
 
@@ -84,8 +91,10 @@ def validate(value: Any, problems: list[str], *, criteria: Sequence[str], relati
             name = relative(item[key])
             if name is None:
                 problems.append(f"{place}.{key}: expected the path of a file relative to the work tree")
-            elif unusable_name(name) is not None:
+            elif key == "to" and unusable_name(name) is not None:
                 problems.append(f"{place}.{key}: {unusable_name(name)}")
+            elif any("\ud800" <= char <= "\udfff" for char in name):
+                problems.append(f"{place}.{key}: the name holds a character that UTF-8 cannot")
             elif _PROTECTED & {part.lower() for part in name.split("/")}:
                 problems.append(f"{place}.{key}: {name} belongs to Git or to Gvidanto and is never touched")
             else:
@@ -354,10 +363,18 @@ def ignored(git: Any, operations: Sequence[Mapping[str, Any]]) -> list[str]:
 
 def not_recorded(operations: Sequence[Mapping[str, Any]], names: set[str]) -> list[str]:
     """What the commit would not show, given the files Git is about to record: a move into a place Git ignores."""
-    found = [f"rename {item['path']}: Git would not record {item['to']}, so the file would be lost from the history"
-             for item in operations if item["op"] == "rename" and item["to"] not in names]
-    return found + [f"{item['op']} {item['path']}: Git would still record it" for item in operations
-                    if item["path"] in names]
+    found = []
+    for item in operations:
+        if item["op"] == "rename" and item["to"] not in names:
+            if item["path"] in names and item["path"].lower() == item["to"].lower():
+                found.append(f"rename {item['path']}: only the case of the name changes, and Git does not tell that apart "
+                             "in this repository (core.ignorecase); this is not supported here")
+                continue
+            found.append(f"rename {item['path']}: Git would not record {item['to']}, so the file would be lost from the "
+                         "history")
+        if item["path"] in names:
+            found.append(f"{item['op']} {item['path']}: Git would still record it")
+    return found
 
 
 def refuse(problems: Sequence[str]) -> None:

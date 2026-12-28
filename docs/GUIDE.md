@@ -1733,7 +1733,9 @@ four aliases.
 - The Implementer cannot rename or delete a file itself. It names the
   operation and the criterion that asks for it, and the module does it with
   the commit after checking paths, links and whether the plan speaks of the
-  file; a deletion the plan does not name is refused.
+  file; a deletion the plan does not name is refused, and so is a rename that only
+  changes the case of letters where Git does not tell the case apart (usual
+  on Windows and macOS).
 - No limit ever approves a change.
 - A result of an agent that the module refuses (not the JSON object the
   brief asks for, an unknown field, an Implementer that changed nothing) is

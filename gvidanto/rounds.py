@@ -256,7 +256,8 @@ class Rounds:
         # unsuccessful round (D-063, D-066).
         contested = [item for item in record["disputes"]["contested"] if item["sha"] == record["head_sha"]]
         after_rejection = bool(contested)
-        record["disputes"]["contested"] = []
+        if verdict != "BLOCKED":  # a review that could not judge weighed no evidence: the next one is given it
+            record["disputes"]["contested"] = []
         if verdict == "PASS":
             record["open_findings"] = []
             record["stage"] = "MERGE_CHECK"

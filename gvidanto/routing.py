@@ -195,11 +195,20 @@ def _left_open(state: Mapping[str, Any], record: Mapping[str, Any]) -> list[dict
         return []
     given = {item["id"] for item in record["open_findings"]}
     return [
-        item for item in _unconfirmed(record) + review.left_open(entries)
+        item for item in _unconfirmed(record) + _of_replaced(
+            [entry for entry in record["reviews"] if entry["round"] == record["round"]], review.combine(entries)["findings"]
+        ) + review.left_open(entries)
         if ("from_round" in item or item["id"] not in given)
         and (item["severity"] != "suggestion"
              or chosen["style" if item["category"] == "style" else "suggestions"] == "report")
     ]
+
+
+def _of_replaced(entries: list[dict[str, Any]], named: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """What the replaced reports of one round found without blocking, unless a report that counts names it as well."""
+    known = {review.finding_fingerprint(item) for item in named}
+    found = review.carried_from([entry for entry in entries if entry.get("replaced")], blocking=False)
+    return [item for item in found if review.finding_fingerprint(item) not in known]
 
 
 def _unconfirmed(record: Mapping[str, Any]) -> list[dict[str, Any]]:
@@ -210,12 +219,12 @@ def _unconfirmed(record: Mapping[str, Any]) -> list[dict[str, Any]]:
     }
     by_round: dict[int, list[dict[str, Any]]] = {}
     for entry in record["reviews"]:
-        if entry.get("replaced"):
-            continue
         by_round.setdefault(entry["round"], []).append(entry)
     found: list[dict[str, Any]] = []
     for number in sorted(by_round):
-        items = review.combine(by_round[number])["findings"]
+        counted = [entry for entry in by_round[number] if not entry.get("replaced")]
+        items = review.combine(counted)["findings"] if counted else []
+        items += _of_replaced(by_round[number], items)
         named = {review.finding_fingerprint(item) for item in items}
         found = [item for item in found if review.finding_fingerprint(item) not in named]  # the later review counts
         if number == record["round"]:
