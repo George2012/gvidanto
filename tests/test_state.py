@@ -65,6 +65,10 @@ def minimal() -> dict:
                 "basis": {"simple": "default", "normal": "default", "complex": "default", "sensitive": "default"},
             },
         },
+        "planning": {
+            "mode": "auto", "review": True, "evidence": True, "ordered": False, "asked": [], "stage": None,
+            "corrections": 0, "gaps": [], "reviews": [], "versions": [],
+        },
         "recovery": {"skipped": {}, "attempts": 0, "last_attempt_at": None, "exhausted": False, "manager": None,
                      "last_models": {}},
     }
@@ -247,7 +251,7 @@ class ValidFormsTest(Base):
             state.PERMISSION_KINDS,
             ("state_write", "push", "pull_request", "merge", "comment", "deploy", "paid", "background", "run_checks"),
         )
-        self.assertEqual(state.PREP_STAGES, ("SURVEY", "ASK", "PLAN", "SHOW", "ORDER", "EXEC", "DONE"))
+        self.assertEqual(state.PREP_STAGES, ("SURVEY", "ASK", "PLAN", "COVERAGE", "SHOW", "ORDER", "EXEC", "DONE"))
         self.assertEqual(
             state.PHASE_STAGES,
             ("READY", "IMPLEMENT", "VERIFY", "PR", "REVIEW", "FIX", "DISPUTE", "ANALYZE", "MERGE_CHECK", "MERGING",
@@ -291,6 +295,7 @@ class TopLevelTest(Base):
 
     def test_every_field_has_one_type(self):
         wrong = {
+            "planning": [],
             "schema": "1",
             "project_id": 5,
             "revision": "0",
@@ -1243,6 +1248,7 @@ EARLIER_LIMITS = {"same_error": 2, "fix_rounds": 3, "after_analysis": 1}
 
 def before_schema_9(value: dict) -> dict:
     """``value`` without the fields schema 9 added."""
+    value.pop("planning", None)
     return value
 
 
@@ -1291,9 +1297,17 @@ def migrated(value: dict) -> dict:
     return without_policy(value)
 
 
+def before_plans(value: dict) -> dict:
+    """``value`` as a run of schema 8 arrives: its plan is not checked again, its phases need no other evidence."""
+    value = copy.deepcopy(value)
+    value["planning"] = {**value["planning"], "review": False, "evidence": False,
+                         "ordered": value["prep"] in ("EXEC", "DONE")}
+    return value
+
+
 def without_policy(value: dict) -> dict:
     """``value`` as a run of schema 6 arrives: it has no model policy, and nothing is added to it."""
-    value = copy.deepcopy(value)
+    value = before_plans(value)
     value["policy"] = None
     value["recovery"] = {"skipped": {}, "attempts": 0, "last_attempt_at": None, "exhausted": False,
                          "manager": None, "last_models": {}}
@@ -1838,8 +1852,7 @@ class OperationsAndLeaseTest(Base):
         current["policy"]["roles"] = {"manager": None, "planner": None, "implementer": ["sonnet"], "reviewer": None,
                                       "expert": None}
         current["policy"]["review"] = None
-        if not policy:
-            current = without_policy(current)
+        current = before_plans(current) if policy else without_policy(current)
         old = before_schema_8(copy.deepcopy(current))
         old["schema"] = 7
         return old, current

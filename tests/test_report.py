@@ -982,7 +982,8 @@ class ReviewRoundFourTest(RecordsCase):
         snapshot = self.snapshot()
         state = json.loads(snapshot["files"]["state.json"])
         state["schema"] = 3
-        for key in ("loop_limits", "issued", "limit", "answers", "wakeups", "policy", "recovery"):
+        for key in ("loop_limits", "issued", "limit", "answers", "wakeups", "policy", "recovery",
+                    "planning"):
             state.pop(key, None)
         state["request"].pop("target_checks", None)
         for key in ("actor", "deadline"):
@@ -1127,6 +1128,7 @@ class RoutedReviewsTest(RecordsCase):
         """Schema 7: one review a round, no routing, no model beside a review and nothing left open."""
         def change(state: dict) -> None:
             state["schema"] = 7
+            del state["planning"]
             del state["policy"]["review"]
             for record in state["execution"]["phases"].values():
                 del record["routing"], record["review_limit"]
@@ -1176,7 +1178,8 @@ class ReviewRoundFiveTest(RecordsCase):
         snapshot = self.snapshot()
         state = json.loads(snapshot["files"]["state.json"])
         state["schema"] = 3
-        for key in ("loop_limits", "issued", "limit", "answers", "wakeups", "policy", "recovery"):
+        for key in ("loop_limits", "issued", "limit", "answers", "wakeups", "policy", "recovery",
+                    "planning"):
             state.pop(key, None)
         state["request"].pop("target_checks", None)
         for key in ("actor", "deadline"):

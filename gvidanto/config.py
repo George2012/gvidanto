@@ -33,7 +33,7 @@ from gvidanto import models, paths, proc
 from gvidanto.clock import Clock, is_time, parse_time, utc_now
 from gvidanto.risk import RISKS
 from gvidanto.errors import GvidantoError, ToolMissing, ToolTimeout, UsageError, ValidationError
-from gvidanto.state import LOOP_BOUNDS, LOOP_DEFAULTS, MERGE_METHODS, TARGET_CHECKS
+from gvidanto.state import LOOP_BOUNDS, LOOP_DEFAULTS, MERGE_METHODS, PLAN_MODES, TARGET_CHECKS
 from gvidanto.textutil import dump_json, replace_file, sha256_bytes, sha256_text
 
 #: The newest schema of a layer file this version reads. A file is written in the oldest schema that has all its
@@ -111,6 +111,8 @@ SPEC: dict[str, tuple[str, Any]] = {
     "recovery.auto": ("switch", None),
     "recovery.max_attempts": ("number", models.RECOVERY_BOUNDS["max_attempts"]),
     "recovery.cooldown_minutes": ("number", models.RECOVERY_BOUNDS["cooldown_minutes"]),
+    "plan.mode": ("choice", PLAN_MODES),
+    "plan.review": ("switch", None),
     "workflow.merge_method": ("choice", _MERGE),
     "workflow.target_checks": ("choice", TARGET_CHECKS),
     **{f"limits.{name}": ("number", bounds) for name, bounds in LOOP_BOUNDS.items()},
@@ -129,7 +131,7 @@ SPEC: dict[str, tuple[str, Any]] = {
 KEYS = tuple(SPEC)
 REVIEW_KEYS = tuple(key for key in KEYS if key.startswith("review."))
 #: The keys version 0.5.0 added: a layer that sets one of them is written in schema 3.
-KEYS_SINCE_3: frozenset[str] = frozenset()
+KEYS_SINCE_3: frozenset[str] = frozenset({"plan.mode", "plan.review"})
 
 #: The value of every key when no layer sets it. ``None``: not set (no strict model). The role lists hold in
 #: the automatic mode only: with an order of the owner a role without a list of its own inherits that order.
@@ -142,6 +144,8 @@ DEFAULTS: dict[str, Any] = {
     "recovery.auto": models.RECOVERY_DEFAULTS["auto"],
     "recovery.max_attempts": models.RECOVERY_DEFAULTS["max_attempts"],
     "recovery.cooldown_minutes": models.RECOVERY_DEFAULTS["cooldown_minutes"],
+    "plan.mode": PLAN_MODES[0],
+    "plan.review": True,
     "workflow.merge_method": AUTO,
     "workflow.target_checks": TARGET_CHECKS[0],
     **{f"limits.{name}": value for name, value in LOOP_DEFAULTS.items()},
@@ -172,7 +176,7 @@ ADVANCED_KEYS = tuple(
 
 ADVANCED_SUMMARY = (
     "roles.<role> (" + ", ".join(models.ROLES) + "), models.return_preferred, recovery.max_attempts, "
-    "recovery.cooldown_minutes, workflow.target_checks, limits.same_error, limits.fix_rounds, "
+    "recovery.cooldown_minutes, plan.mode, plan.review, workflow.target_checks, limits.same_error, limits.fix_rounds, "
     "limits.after_analysis, " + ", ".join(REVIEW_KEYS) + ", reports.model_switches, reports.recovery_time"
 )
 
@@ -722,6 +726,11 @@ class Resolved:
     def merge_method(self) -> str | None:
         found = self.values["workflow.merge_method"]
         return None if found == AUTO else found
+
+    def planning(self) -> dict[str, Any]:
+        """How a new run reads and checks its plan, and whether the run itself named the mode."""
+        return {"mode": self.values["plan.mode"], "review": self.values["plan.review"],
+                "explicit": self.origins["plan.mode"] == "run"}
 
     def target_checks(self) -> str:
         return self.values["workflow.target_checks"]

@@ -33,7 +33,7 @@ EXPLICIT_ONLY = ("start", "pause", "resume", "config")
 CONTINUE_COMMANDS = ("continue", "submit", "step", "model-report")
 #: What the Manager of a run runs: the commands a guide names. Not `config`: only /gvidanto:config
 #: changes a setting, so no other skill pre-approves it (review of 0.3.0, C1).
-MANAGER_COMMANDS = ("start", "step", "submit", "resume", "answer", "order", "archive", "model-report", "status")
+MANAGER_COMMANDS = ("start", "step", "submit", "resume", "answer", "order", "replan", "archive", "model-report", "status")
 AGENTS = ("planner", "implementer", "reviewer", "expert")
 
 READ_TOOLS = {"Read", "Grep", "Glob"}
@@ -160,8 +160,8 @@ class SkillDefinitionsTest(unittest.TestCase):
             commands = [block.strip() for block in fenced_blocks(body) if MODULE in block]
             with self.subTest(skill=name):
                 # ``start`` also shows how an existing run is closed on the owner's word, and
-                # ``resume`` how a change of the user's language is recorded.
-                self.assertEqual(len(commands), 2 if name in ("start", "resume") else 1)
+                # ``resume`` how a change of the user's language is recorded; both show how a plan is read to change it.
+                self.assertEqual(len(commands), 3 if name in ("start", "resume") else 1)
                 for command in commands:
                     self.assertTrue(any(command.startswith(prefix) for prefix in prefixes), command)
                     self.assertNotIn("\n", command)
@@ -174,7 +174,7 @@ class SkillDefinitionsTest(unittest.TestCase):
                 if name == "continue":
                     self.assertIn('--session "${CLAUDE_SESSION_ID}"', commands[0])
                 if name == "start":
-                    self.assertIn(f"{MODULE} archive --repo ", commands[1])
+                    self.assertIn(f"{MODULE} archive --repo ", commands[2])
                 if name == "resume":
                     self.assertIn(f"{MODULE} resume --repo ", commands[1])
                     self.assertIn(" --result-file .gvidanto/run/inbox/language.json ", commands[1])
@@ -214,7 +214,7 @@ class SkillDefinitionsTest(unittest.TestCase):
         # The forms the skill may run are forms the command has, and the keys it names are all the keys.
         (forms,) = [block.split() and block.strip().splitlines() for block in fenced_blocks(body) if MODULE not in block]
         self.assertEqual({form.split()[0] for form in forms}, set(configcli.ACTIONS))
-        named = set(re.findall(r"`((?:models|roles|recovery|workflow|limits|review|reports)\.[a-z_]+)`", body))
+        named = set(re.findall(r"`((?:models|roles|recovery|plan|workflow|limits|review|reports)\.[a-z_]+)`", body))
         self.assertEqual(named, set(config.KEYS))
         # The arguments are named outside every command, and the hint names only options the command has.
         self.assertEqual(body.count("$ARGUMENTS"), 1)
@@ -240,7 +240,7 @@ class SkillDefinitionsTest(unittest.TestCase):
         self.assertEqual(len(request), 1)
         self.assertEqual(
             sorted(json.loads(request[0])),
-            ["language", "loop", "merge_method", "model_priority", "model_strict", "plan_file", "plan_only", "recovery",
+            ["language", "loop", "merge_method", "model_priority", "model_strict", "plan_file", "plan_mode", "plan_only", "recovery",
              "simulate", "store", "store_deploy_unknown", "store_public", "target", "target_checks", "text"],
         )
 
@@ -326,7 +326,7 @@ class AgentDefinitionsTest(unittest.TestCase):
             _, body = definition(ROOT / "skills" / skill / "SKILL.md")
             flat = " ".join(body.split())
             with self.subTest(skill=skill):
-                self.assertIn("`DISPUTE` and `ANALYZE` are agent actions for the **expert**", flat)
+                self.assertIn("`DISPUTE`, `ANALYZE` and `PLAN_DISPUTE` are agent actions for the **expert**", flat)
                 self.assertIn("never the Reviewer or the Implementer of the phase", flat)
 
     def test_implementer_can_edit_files_and_nothing_more(self) -> None:

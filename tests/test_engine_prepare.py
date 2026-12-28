@@ -289,7 +289,7 @@ class ValidatorTest(unittest.TestCase):
                 "plan_only": False, "simulate": False, "grants": [], "store": "local", "store_public": False,
                 "store_deploy_unknown": False, "merge_method": None, "target_checks": "auto",
                 "loop": {"same_error": 2, "fix_rounds": 2, "after_analysis": 1},
-                "model_priority": None, "model_strict": None, "recovery": None, "explicit": {},
+                "model_priority": None, "model_strict": None, "recovery": None, "plan_mode": None, "explicit": {},
             },
         )
 

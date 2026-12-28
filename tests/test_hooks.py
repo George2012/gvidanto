@@ -26,7 +26,7 @@ from _engine_support import (  # noqa: F401  (setUpModule is called by unittest)
 )
 from _support import LAUNCHER, ROOT
 
-from gvidanto import cli, hooks, models
+from gvidanto import cli, hooks, models, scripted
 from gvidanto.engine import Engine
 from gvidanto import lease as leases_module
 from gvidanto import recovery as recovery_module
@@ -108,6 +108,8 @@ class HookScenario(Scenario):
             "ASK_OWNER", result.action["expected_revision"], json.dumps({"answers": answers})))
         result = self.note(self.engine(session=session).submit(
             "PLAN", result.action["expected_revision"], json.dumps(plan_payload())))
+        result = self.note(self.engine(session=session).submit(
+            "PLAN_REVIEW", result.action["expected_revision"], json.dumps(scripted.plan_review(result.action["inputs"]))))
         result = self.note(self.engine(session=session).submit("SHOW_PLAN", result.action["expected_revision"], {}))
         self.assertEqual(result.action["action"], "IMPLEMENT", result.action)
         return result

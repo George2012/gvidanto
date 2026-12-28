@@ -148,6 +148,8 @@ class KeysTest(ConfigCase):
         "reports.detail": ["brief", "standard", "detailed"],
         "reports.model_switches": ["on", "off"],
         "reports.recovery_time": ["on", "off"],
+        "plan.mode": ["auto", "fixed", "generated"],
+        "plan.review": ["on", "off"],
     }
     INVALID = {
         "models.mode": ["manual", "", "strict", "custom"],
@@ -181,6 +183,8 @@ class KeysTest(ConfigCase):
         "reports.detail": ["full", "verbose"],
         "reports.model_switches": ["brief"],
         "reports.recovery_time": ["2"],
+        "plan.mode": ["always", "on"],
+        "plan.review": ["sometimes"],
     }
 
     def test_the_tables_cover_every_key(self) -> None:

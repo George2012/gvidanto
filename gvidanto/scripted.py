@@ -282,6 +282,40 @@ def plan(inputs: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
+def plan_review(inputs: Mapping[str, Any]) -> dict[str, Any]:
+    """Result of PLAN_REVIEW: the map of the requirements of a plan this script wrote.
+
+    It reads the plan like a Reviewer: an answer no coverage entry names is
+    a gap, everything else is mapped to the criteria the plan proves it with.
+    """
+    phases = inputs["plan"]["phases"]
+    named = inputs["plan"].get("coverage", [])
+    rows: list[dict[str, Any]] = []
+    gaps: list[dict[str, str]] = []
+
+    def row(requirement: str, source: str, phase: Mapping[str, Any] | None, criteria: list[str]) -> None:
+        rows.append({
+            "requirement": requirement, "source": source, "status": "covered" if phase else "gap",
+            "phase": phase["id"] if phase else None, "criteria": criteria,
+            "checks": [check["id"] for check in phase["checks"]] if phase else [], "note": None,
+        })
+
+    for answer in inputs.get("answers", []):
+        entry = next((item for item in named if item["requirement"].startswith(f"{answer['id']}:")), None)
+        phase = next((item for item in phases if entry is not None and item["id"] == entry["phase"]), None)
+        excluded = any(text.startswith(answer["id"]) for text in inputs["plan"].get("excluded", []))
+        row(f"{answer['id']}: {answer['question']}", "answer", phase, list(entry["criteria"]) if phase else [])
+        if phase is None and excluded:
+            rows[-1].update(status="excluded", note="the plan excludes it")
+        elif phase is None:
+            gaps.append({"id": f"G{len(gaps) + 1}", "requirement": answer["question"],
+                         "problem": "no phase covers this answer", "correction": "map it to a criterion"})
+    for phase in phases:
+        row(phase["title"], "request", phase, [item["id"] for item in phase["criteria"]])
+    return {"project_id": inputs["project_id"], "plan_version": inputs["plan_version"],
+            "verdict": "GAPS" if gaps else "PASS", "coverage": rows, "gaps": gaps}
+
+
 # -- the owner -----------------------------------------------------------------------
 
 

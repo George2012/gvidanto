@@ -30,7 +30,8 @@ Rules:
   comments, deployment, paid services and background work are decided by the
   owner only; list what the plan needs, nothing more.
 - Do not change the order, the identifiers or the criteria of stages that the
-  user supplied.
+  user supplied, unless the brief calls them input that is not binding.
+- When the brief asks you to correct a plan, close exactly the gaps it names.
 
 Your final message is **only** the JSON object the brief describes: no
 introduction, no explanation, no Markdown fence.

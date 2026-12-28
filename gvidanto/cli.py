@@ -39,7 +39,7 @@ ACCEPTANCE_SCENARIOS = ("unit", "demo", "handover", "package")
 #: a request file carries them itself.
 _REQUEST_OPTIONS = (
     "plan", "target", "project", "language", "plan_only", "simulate", "store", "store_public", "store_deploy_unknown",
-    "merge_method", "target_checks", "model_priority", "model_strict", "recovery",
+    "merge_method", "plan_mode", "target_checks", "model_priority", "model_strict", "recovery",
 )
 #: The commands that take ``--manager-model``: those a Manager session calls while it drives a run.
 _MANAGER_COMMANDS = ("start", "step", "submit", "resume", "continue")
@@ -144,6 +144,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--merge-method",
         choices=("merge", "squash", "rebase"),
         help="how pull requests are merged when the repository allows it (default: squash, merge, rebase)",
+    )
+    cmd.add_argument(
+        "--plan-mode",
+        choices=("auto", "fixed", "generated"),
+        help="how supplied stages are read: auto (default) by fixed rules, asking where they do not decide; fixed "
+        "keeps their order, names and scope; generated takes them as input of a plan of its own",
     )
     cmd.add_argument(
         "--target-checks",
@@ -312,6 +318,25 @@ def build_parser() -> argparse.ArgumentParser:
     cmd.add_argument(
         "--result-file", metavar="FILE", required=True, help='a JSON file inside the project: {"quote": "..."}'
     )
+
+    cmd = _run_parser(
+        commands,
+        "replan",
+        "show the plan, or hand in a changed one with its reason",
+        "The module compares the changed plan with the plan of the run. More checks, technical subtasks and another "
+        "order of independent phases are taken at once; anything that removes, adds, weakens or may cost something "
+        "is refused with its impact, and taken only with the owner's own words for exactly that change. A phase that "
+        "is merged never changes. It grants no right.",
+    )
+    source = cmd.add_mutually_exclusive_group(required=True)
+    source.add_argument("--show", action="store_true", help="print the plan, its revision and its identity; reads only")
+    source.add_argument(
+        "--result-file",
+        metavar="FILE",
+        help='a JSON file inside the project: {"reason": "...", "plan": {...}}, and for a change the owner approved '
+        'also "quote" (their words) and "approves" (the identity the refusal named)',
+    )
+    cmd.add_argument("--revision", metavar="N", type=_revision, help="the revision --show printed; with --result-file")
 
     cmd = _run_parser(
         commands,
@@ -568,6 +593,7 @@ def _request(args: argparse.Namespace, project: Path) -> Any:
         "store_deploy_unknown": args.store_deploy_unknown,
         "merge_method": args.merge_method,
         "target_checks": args.target_checks,
+        "plan_mode": args.plan_mode,
         "model_priority": args.model_priority,
         "model_strict": args.model_strict,
         "recovery": args.recovery,
@@ -651,6 +677,15 @@ def _run_order(args: argparse.Namespace, project: Path) -> Any:
     return _engine(project, args).order_execute(_read_input(project, args.result_file, "order file"))
 
 
+def _run_replan(args: argparse.Namespace, project: Path) -> Any:
+    engine = _engine(project, args)
+    if args.show:
+        return engine.plan_now()
+    if args.revision is None:
+        raise UsageError("a change of the plan names the revision it was made for: --revision N")
+    return engine.replan(args.revision, _read_input(project, args.result_file, "the change of the plan"))
+
+
 def _run_archive(args: argparse.Namespace, project: Path) -> Any:
     engine = _engine(project, args)
     engine.archive(_read_input(project, args.result_file, "order file"), args.target)
@@ -685,7 +720,10 @@ def _cmd_run(call: Callable[[argparse.Namespace, Path], Any]) -> Callable[[argpa
                 for problem in getattr(exc, "problems", None) or []:
                     sys.stderr.write(f"  - {problem}\n")
             return EXIT_BLOCKED
-        _write(_dump(result.to_dict()) if args.json else _human(result))
+        if isinstance(result, dict):
+            _write(_dump(result))  # data somebody goes on with, the same with and without --json
+        else:
+            _write(_dump(result.to_dict()) if args.json else _human(result))
         return EXIT_OK
 
     return command
@@ -844,6 +882,7 @@ _COMMANDS: dict[str, Callable[[argparse.Namespace], int]] = {
     "continue": _cmd_run(_run_continue),
     "answer": _cmd_run(_run_answer),
     "order": _cmd_run(_run_order),
+    "replan": _cmd_run(_run_replan),
     "archive": _cmd_run(_run_archive),
     "report": _cmd_report,
     "hook": _cmd_hook,

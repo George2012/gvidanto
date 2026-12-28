@@ -127,7 +127,7 @@ class DemoResult:
 def _line(entry: dict[str, Any]) -> str:
     who = entry["actor"] if entry["role"] is None else f"{entry['actor']}: {entry['role']}"
     phase = entry["phase_id"] or "-"
-    return f"{entry['n']:>2}. {entry['action']:<10} {who:<20} {phase:<3} rev {entry['revision']:<3} {entry['reason']}"
+    return f"{entry['n']:>2}. {entry['action']:<11} {who:<20} {phase:<3} rev {entry['revision']:<3} {entry['reason']}"
 
 
 def _module_line(event: dict[str, Any]) -> str | None:
@@ -161,6 +161,8 @@ def _perform(result: Any, answers: str, criteria: Sequence[dict[str, Any]], revi
         return scripted.owner_answers(inputs["questions"], answers)
     if name == "PLAN":
         return scripted.plan(inputs)
+    if name == "PLAN_REVIEW":
+        return scripted.plan_review(inputs)
     if name == "SHOW_PLAN":
         return {}
     if name == "IMPLEMENT":

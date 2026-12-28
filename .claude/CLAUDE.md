@@ -32,9 +32,11 @@ A Claude Code plugin. The repository root is the plugin root.
 
 | Module | Role |
 | --- | --- |
-| `cli.py` | Commands: `doctor`, `actions`, `version`, `start`, `step`, `submit`, `status`, `pause`, `limit`, `model-report`, `resume`, `continue`, `answer`, `order`, `archive`, `report`, `demo`, `observe`, `package`, `acceptance`, `install-fallback`, `uninstall-fallback`, `config`, `hook`. `start` takes `--merge-method`, `--store-public`, `--store-deploy-unknown`, `--models`, `--strict-model` and `--recovery` among its options; `limit` takes `--until`, `--shared`, `--model` and `--reason`; `submit` takes `--model`; `start`, `step`, `submit`, `resume` and `continue` take `--manager-model`; `demo --handover` runs the handover scenario. |
+| `cli.py` | Commands: `doctor`, `actions`, `version`, `start`, `step`, `submit`, `status`, `pause`, `limit`, `model-report`, `resume`, `continue`, `answer`, `order`, `replan`, `archive`, `report`, `demo`, `observe`, `package`, `acceptance`, `install-fallback`, `uninstall-fallback`, `config`, `hook`. `start` takes `--merge-method`, `--store-public`, `--store-deploy-unknown`, `--models`, `--strict-model` and `--recovery` among its options; `limit` takes `--until`, `--shared`, `--model` and `--reason`; `submit` takes `--model`; `start`, `step`, `submit`, `resume` and `continue` take `--manager-model`; `demo --handover` runs the handover scenario. |
 | `engine.py` | The pure rule `next_action`, the handlers of submissions, the module's own actions (push, pull request, merge gate, merge, check after the merge), the lease, pause, the usage limit, the identifiers of issued actions and recovery. |
 | `merging.py` | The part of the engine around the merge: the gate on fresh facts, the one merge request, waits outside the run, the check after the merge (mixed into `Engine`). |
+| `planflow.py`, `planreview.py`, `planchange.py` | The part of the engine around the plan: how supplied stages are read, the independent check of a plan with its corrections, and a change of a plan with its approval (mixed into `Engine`); validation of the reports of that check; the comparison of two plans by a closed list of codes (D-140 to D-144). |
+| `evidence.py`, `material.py` | What a phase has to show before its review (mixed into `Engine`); the kinds of changed files and the module's own checks of documents, translations and images (D-145). A file of an unknown kind is code. |
 | `submissions.py`, `blocks.py` | The validators of a start request and of the Implementer's result; the stops of a run with their texts. Both moved out of `engine.py` to keep it under the size limit. |
 | `rounds.py` | The part of the engine that takes reviews, disputes and analyses, begins a review round and decides what follows a failure (mixed into `Engine`). |
 | `risk.py`, `routing.py` | Pure rules: how risky a change is, from what Git reports and from nothing an agent wrote; who reviews it, how many reviews a round needs, when a round passed and when the rounds of a phase are used up (D-124 to D-126). A new reason is a code in `risk.REASONS`. |
@@ -43,6 +45,7 @@ A Claude Code plugin. The repository root is the plugin root.
 | `loop.py`, `expert.py` | Loop protection: failures with their fingerprints, diagnostic methods, the counters and what follows them; validation of the expert's dispute and analysis reports. |
 | `actions.py` | The closed list of actions and who performs each. |
 | `state.py`, `store.py`, `branchstore.py`, `render.py` | State schema (9 since 0.5.0); the local store under `<project>/.gvidanto/`; the store on a service branch; the generated `PLAN.md`, `DECISIONS.md`, `STATUS.md`. |
+| `stagewords.py` | The closed word lists by which `intake.py` knows a stage, in many languages. |
 | `intake.py`, `survey.py`, `plan.py`, `review.py`, `agentio.py` | Mode detection; questions, answers and rights; plan and review-report validation; reading an agent's result. |
 | `briefs.py`, `guide.py` | Texts for the agents and for the Manager. |
 | `workspace.py`, `verify.py` | The allowed Git writes, the phase work tree, clean checkouts; running the agreed checks. |
@@ -100,7 +103,8 @@ with `test_engine_modes.py`, `test_engine_storage.py` and
 is kept and what two sessions of one checkout leave to each other,
 `test_engine_recovery.py` for models, limits and recovery, and
 `test_engine_review.py` for the choice of the reviewer, two reviews in a
-round and the ceiling of rounds (`-p "test_engine_*.py"` runs all ten);
+round and the ceiling of rounds, `test_engine_plan.py` for the check and the change of a
+plan and for what a phase has to show (`-p "test_engine_*.py"` runs all eleven);
 their scenarios and doubles are in `tests/_engine_support.py`. The model
 rules are tested in `tests/test_models.py`, the risk of a change in `tests/test_risk.py`, the
 rules of review rounds in `tests/test_routing.py`, the settings in

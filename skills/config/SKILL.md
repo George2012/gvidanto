@@ -61,6 +61,7 @@ reset
   `models.return_preferred`, `roles.manager`, `roles.planner`,
   `roles.implementer`, `roles.reviewer`, `roles.expert`, `recovery.auto`,
   `recovery.max_attempts`, `recovery.cooldown_minutes`,
+  `plan.mode`, `plan.review`,
   `workflow.merge_method`, `workflow.target_checks`, `limits.same_error`,
   `limits.fix_rounds`, `limits.after_analysis`, `review.routing`,
   `review.prefer_different`, `review.second_pass`, `review.simple`,
@@ -72,7 +73,7 @@ reset
   model aliases (`fable`, `opus`, `sonnet`, `haiku`; a list is written
   `opus,sonnet` without spaces), `on` or `off`, `auto`, `strict`, `custom`,
   `merge`, `squash`, `rebase`, `required`, `adaptive`, `fixed`, `report`,
-  `ignore`, `brief`, `standard`, `detailed`,
+  `ignore`, `generated`, `brief`, `standard`, `detailed`,
   or a whole number.
 - `N` is a number of the menu, `TOKEN` sixteen characters of `0-9a-f`.
 

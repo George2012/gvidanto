@@ -29,7 +29,7 @@ from unittest import mock
 import _support  # noqa: F401
 from _support import ROOT, FakeClock, real_git
 
-from gvidanto import actions, config, proc, workspace
+from gvidanto import actions, config, proc, scripted, workspace
 from gvidanto.branchstore import BranchStore
 from gvidanto.errors import GvidantoError, StateError
 from gvidanto import engine as engine_module
@@ -255,6 +255,10 @@ class FakeResolved:
         found = self.values.get("workflow.merge_method", "auto")
         return None if found == "auto" else found
 
+    def planning(self) -> dict[str, Any]:
+        return {"mode": self.values.get("plan.mode", "auto"), "review": self.values.get("plan.review", True),
+                "explicit": self.origins.get("plan.mode") == "run"}
+
     def target_checks(self) -> str:
         return self.values.get("workflow.target_checks", "auto")
 
@@ -287,6 +291,7 @@ class FakeSettings:
 
 def before_schema_9(stored: dict[str, Any]) -> dict[str, Any]:
     """A stored state without what schema 9 added, as schema 8 left it."""
+    stored.pop("planning", None)
     return stored
 
 
@@ -541,6 +546,8 @@ class Scenario(unittest.TestCase):
     wakeups = "grant"
     #: The saved settings every engine of the scenario resolves a start with (``FakeSettings``); ``None``: the defaults.
     settings: Any = None
+    #: Whether a scripted Reviewer checks every plan as soon as it is due; ``False`` for a test of that check itself.
+    check_plans = True
 
     def setUp(self) -> None:
         self.base = Path(tempfile.mkdtemp(prefix="gvidanto тест é ")).resolve()
@@ -592,6 +599,14 @@ class Scenario(unittest.TestCase):
         store = self.store()
         return store.load(str(store.active_project()))
 
+    def before_evidence(self) -> None:
+        """Make the run one that an earlier version started: its phases need no evidence for their files (F06)."""
+        store = self.store()
+        path = self.root / "projects" / str(store.active_project()) / "state.json"
+        stored = json.loads(path.read_text(encoding="utf-8"))
+        stored["planning"]["evidence"] = False
+        path.write_text(json.dumps(stored), encoding="utf-8")
+
     def spy_on_loads(self, engine: Engine) -> list[tuple[dict[str, Any], dict[str, Any]]]:
         """Every state the store hands out from now on, with a copy of how it was handed out."""
         loaded: list[tuple[dict[str, Any], dict[str, Any]]] = []
@@ -623,7 +638,15 @@ class Scenario(unittest.TestCase):
     def submit(self, result: engine_module.Result, payload: Any) -> engine_module.Result:
         action = result.action
         text = payload if isinstance(payload, str) else json.dumps(payload)
-        return self.note(self.engine().submit(action["action"], action["expected_revision"], text))
+        return self.plan_checked(self.note(self.engine().submit(action["action"], action["expected_revision"], text)))
+
+    def plan_checked(self, result: engine_module.Result, submit: Any = None) -> engine_module.Result:
+        """The run after the check of its plan, when that is what comes next; tests of other things never see it."""
+        if not self.check_plans or result.action["action"] != "PLAN_REVIEW":
+            return result
+        self.seen.pop()
+        report = scripted.plan_review(result.action["inputs"])
+        return (submit or self.submit)(result, report)
 
     def answer(
         self,
@@ -868,6 +891,8 @@ class MergeScenario(Scenario):
                     payload: dict[str, Any] = {"summary": f"{action['phase_id']} is done"}
                 elif name == "REVIEW":
                     payload = report(action["inputs"], "PASS", phase_id=action["phase_id"])
+                elif name == "PLAN_REVIEW":
+                    payload = scripted.plan_review(action["inputs"])
                 elif name == "SHOW_PLAN":
                     payload = {}
                 else:

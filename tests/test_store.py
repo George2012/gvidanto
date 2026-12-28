@@ -66,6 +66,10 @@ def new_state(project_id: str = PROJECT, target: str = "main") -> dict:
         "answers": [],
         "wakeups": {"observed": 0, "last_at": None, "complete": True},
         "policy": None,
+        "planning": {
+            "mode": "auto", "review": True, "evidence": True, "ordered": False, "asked": [], "stage": None,
+            "corrections": 0, "gaps": [], "reviews": [], "versions": [],
+        },
         "recovery": {"skipped": {}, "attempts": 0, "last_attempt_at": None, "exhausted": False, "manager": None,
                      "last_models": {}},
     }

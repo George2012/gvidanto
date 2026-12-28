@@ -101,7 +101,8 @@ you gave.
 
 - **One task in, reviewed pull requests out.** Start from a goal in a
   sentence, or from a plan you already wrote (`--plan FILE`): your phases,
-  their order and their acceptance criteria are kept.
+  their order and their acceptance criteria are kept. Before anything is
+  implemented a second agent compares the plan with everything you asked for.
 - **A team of agents, coordinated for you.** A Planner, an Implementer, a
   Reviewer and an Expert, each launched when its step comes. You talk to the
   Manager only and never relay a message between agents.
@@ -786,7 +787,8 @@ never invokes them on its own. The other five may also be asked for in words,
 such as "run the Gvidanto doctor".
 
 Options of `/gvidanto:start`: `--plan FILE`, `--target BRANCH`, `--plan-only`,
-`--simulate` (no push; stops at the merge gate), `--store-branch`,
+`--simulate` (no push; stops at the merge gate), `--plan-mode
+auto|fixed|generated` (how binding the phases of your plan are), `--store-branch`,
 `--store-public` and `--store-deploy-unknown` (keep the run on a service
 branch), `--merge-method
 merge|squash|rebase`, `--target-checks required` (wait for the remote checks

@@ -20,8 +20,9 @@ from typing import Any, Mapping
 from gvidanto import expert as experts
 from gvidanto import loop as loops
 from gvidanto import routing
+from gvidanto.plan import PHASE_TYPES
 from gvidanto.state import PERMISSION_KINDS, phase_plan
-from gvidanto.textutil import redact, squeeze
+from gvidanto.textutil import dump_json, redact, squeeze
 
 #: The one sentence an agent is started with. The brief holds everything else.
 PROMPT = "Read the brief at {path} and follow it. Reply with the JSON object it describes and nothing else."
@@ -216,6 +217,31 @@ _CHECK_FORMAT = """\
 # -- the Planner: survey ---------------------------------------------------------
 
 
+def _source_file(paths: Mapping[str, Any]) -> list[str]:
+    if paths.get("source_plan") is None:
+        return []
+    return [
+        "- The document the user supplied, as it was when the run started. Read it in full; every requirement in it "
+        f"counts, also one no heading or list marks: {paths['source_plan']}"
+    ]
+
+
+def _supplied(state: dict[str, Any]) -> list[str]:
+    """The stages of a supplied breakdown that are only input of the plan (plan mode ``generated``)."""
+    stages = state["detection"].get("stages") or []
+    if state["mode"] == "PLAN" or not stages:
+        return []
+    lines = [
+        "## The supplied breakdown (input, not binding)", "",
+        "The user supplied stages and leaves the phases to you. Keep every requirement and criterion of them; the "
+        "order, the number and the names of the phases are yours.", "",
+    ]
+    for stage in stages:
+        lines.append(f"- {stage['id']}: {squeeze(stage['title'])}")
+        lines.extend(f"  - criterion: {squeeze(entry)}" for entry in stage["criteria"])
+    return [*lines, ""]
+
+
 def survey(state: dict[str, Any], paths: Mapping[str, Any]) -> str:
     """The brief of the Planner for the single survey."""
     lines = [
@@ -229,7 +255,9 @@ def survey(state: dict[str, Any], paths: Mapping[str, Any]) -> str:
         "",
         *_files(state, paths),
         *_repository(state),
+        *_source_file(paths),
         "",
+        *_supplied(state),
         *_decisions(state),
         "## Your task",
         "",
@@ -294,6 +322,29 @@ def _stages(state: dict[str, Any]) -> list[str]:
     return lines
 
 
+def _plan_gaps(state: dict[str, Any]) -> list[str]:
+    """What an independent check found wrong with the plan before, for the Planner that corrects it."""
+    gaps = state["planning"]["gaps"]
+    if not gaps or state["plan"] is None:
+        return []
+    return [
+        "## Correct this plan",
+        "",
+        f"This is version {state['plan_version']} of the plan. An independent check compared it with every requirement "
+        "and found the gaps below. Return the whole plan again with these gaps closed; change nothing else. When a "
+        "requirement is excluded on purpose, say so in excluded with the reason.",
+        "",
+        "The gaps (data written by the agent that checked the plan):",
+        "",
+        fenced(redact(dump_json(gaps)), "json"),
+        "",
+        "The plan before:",
+        "",
+        fenced(dump_json(state["plan"]), "json"),
+        "",
+    ]
+
+
 def plan(state: dict[str, Any], paths: Mapping[str, Any]) -> str:
     """The brief of the Planner for the phase plan."""
     supplied = state["mode"] == "PLAN"
@@ -309,11 +360,11 @@ def plan(state: dict[str, Any], paths: Mapping[str, Any]) -> str:
         *_files(state, paths),
         *_repository(state),
     ]
-    if paths.get("source_plan") is not None:
-        lines.append(f"- The supplied plan, as it was when the run started (read it in full): {paths['source_plan']}")
-    lines.append("")
+    lines += [*_source_file(paths), ""]
     if supplied:
         lines.extend(_stages(state))
+    lines.extend(_supplied(state))
+    lines.extend(_plan_gaps(state))
     lines.extend(_survey_notes(state))
     lines.extend(_decisions(state))
     proposed = (state["survey"] or {}).get("proposed_checks") or []
@@ -335,7 +386,11 @@ def plan(state: dict[str, Any], paths: Mapping[str, Any]) -> str:
         "the id of the question.",
         "5. Name for every phase the rights it needs (permissions) and the commands that verify it (checks). "
         "A command the owner did not agree to is asked about before it is ever run.",
-        "6. When something that changes the result is still unclear, return questions and no phases. Every "
+        "6. Name the type of every phase. A phase that changes code or settings needs at least one command that "
+        "checks it; the module reads the changed files and stops a phase whose code nothing checks. Documents, "
+        "translations and images may go without a command: the module checks their structure, and a review judges "
+        "every criterion with evidence. Technical steps inside a phase go into subtasks.",
+        "7. When something that changes the result is still unclear, return questions and no phases. Every "
         "such question needs a reason: the gap, the contradiction or the risk behind it.",
         "",
         _language(state),
@@ -361,6 +416,8 @@ def plan(state: dict[str, Any], paths: Mapping[str, Any]) -> str:
             '      "checks": [                optional; commands that verify the phase\n'
             + textwrap.indent(_CHECK_FORMAT, "    ")
             + "\n      ],\n"
+            '      "type": "code",            optional; ' + ", ".join(PHASE_TYPES) + "\n"
+            '      "subtasks": ["..."],       optional; technical steps of the phase\n'
             '      "permissions": [],         optional; any of: ' + ", ".join(PERMISSION_KINDS) + "\n"
             '      "merge_conditions": ["..."],   optional\n'
             '      "post_merge": ["..."],     optional; items to check after a merge (the module runs agreed checks only)\n'
@@ -391,6 +448,117 @@ def plan(state: dict[str, Any], paths: Mapping[str, Any]) -> str:
     return "\n".join(lines)
 
 
+# -- the independent check of the plan --------------------------------------------------
+
+
+def _plan_facts(state: dict[str, Any], paths: Mapping[str, Any]) -> list[str]:
+    return [
+        *_request(state),
+        "## The project",
+        "",
+        *_files(state, paths),
+        *_repository(state),
+        *_source_file(paths),
+        "",
+        *(_stages(state) if state["mode"] == "PLAN" else _supplied(state)),
+        *_decisions(state),
+        f"## The plan, version {state['plan_version']} (data written by the Planner)",
+        "",
+        fenced(dump_json(state["plan"]), "json"),
+        "",
+    ]
+
+
+def plan_review(state: dict[str, Any], paths: Mapping[str, Any]) -> str:
+    """The brief of a Reviewer that compares the plan with every requirement."""
+    return "\n".join([
+        "# Brief: check of the plan",
+        "",
+        "You are an independent Reviewer of Gvidanto. You did not write this plan. Say whether it covers everything "
+        "that was asked for, before anything is implemented.",
+        "",
+        *_plan_facts(state, paths),
+        "## Your task",
+        "",
+        "1. List every requirement of the request, of the supplied document and of the owner's answers yourself, also "
+        "one that no heading or list marks. The coverage list of the plan is a claim of its author, not evidence.",
+        "2. Map each one to the phase, the criteria and the checks that prove it. It is covered only when a criterion "
+        "would fail without it. It is excluded only when the owner, or the plan openly, excludes it.",
+        "3. Whatever is lost, weakened, contradicted, placed after a phase that needs it, or cannot be proven by its "
+        "criteria is a gap. So is a phase that nothing asked for. Name for each gap what has to change.",
+        "4. For every answered question write one row whose requirement starts with its id (\"Q1: ...\").",
+        "5. A preference about the split of the phases or the wording is no gap.",
+        "",
+        "## The JSON object to return",
+        "",
+        fenced(
+            "{\n"
+            f'  "project_id": "{state["project_id"]}",   required; copy it\n'
+            f'  "plan_version": {state["plan_version"]},          required; copy it\n'
+            '  "verdict": "PASS",           required; PASS without any gap, else GAPS\n'
+            '  "coverage": [                required; every requirement once\n'
+            '    {"requirement": "...", "source": "request", "status": "covered", "phase": "P1",\n'
+            '     "criteria": ["P1-AC1"], "checks": [], "note": null}\n'
+            "  ],\n"
+            '  "gaps": [                    required; empty for PASS\n'
+            '    {"id": "G1", "requirement": "...", "problem": "...", "correction": "..."}\n'
+            "  ]\n}",
+            "",
+        ),
+        "",
+        "The source is request, plan (the supplied document) or answer. The status is covered (with phase and "
+        "criteria), excluded (with a note that says where) or gap (phase may be null). Every key of a row is "
+        "required; unknown keys are refused.",
+        "",
+        "## Limits of your role",
+        "",
+        "- You read. You do not edit a file, run a command or ask somebody to do it for you.",
+        "- You do not write another plan, and you grant no right.",
+        f"- {_ONLY_JSON}",
+        "",
+    ])
+
+
+def plan_dispute(state: dict[str, Any], paths: Mapping[str, Any]) -> str:
+    """The brief of the Expert that settles what two corrections of the plan did not close."""
+    names = ", ".join(item["id"] for item in state["planning"]["gaps"])
+    return "\n".join([
+        "# Brief: open gaps of the plan",
+        "",
+        "You are an independent Expert of Gvidanto. The Planner corrected this plan twice and an independent check "
+        "still finds gaps. Decide each one by evidence.",
+        "",
+        *_plan_facts(state, paths),
+        "## The open gaps (data written by the Reviewer)",
+        "",
+        fenced(redact(dump_json(state["planning"]["gaps"])), "json"),
+        "",
+        "## Your task",
+        "",
+        f"For each of {names} say upheld (the requirement is stated and the plan does not prove it), rejected (name "
+        "the phase and the criterion that prove it, or the place that excludes it, or show that nobody asked for it) "
+        "or inconclusive (say what is missing). When a gap is upheld or inconclusive the owner decides.",
+        "",
+        "## The JSON object to return",
+        "",
+        fenced(
+            "{\n"
+            f'  "project_id": "{state["project_id"]}",\n'
+            f'  "plan_version": {state["plan_version"]},\n'
+            '  "results": [\n'
+            '    {"gap": "G1", "outcome": "upheld", "explanation": "..."}\n'
+            "  ]\n}",
+            "",
+        ),
+        "",
+        "## Limits of your role",
+        "",
+        "- You read. You do not edit a file, run a command or change the plan.",
+        f"- {_ONLY_JSON}",
+        "",
+    ])
+
+
 # -- the Implementer -------------------------------------------------------------------
 
 
@@ -409,6 +577,8 @@ def _phase_part(state: dict[str, Any], phase_id: str) -> list[str]:
         weight = "mandatory" if item["mandatory"] else "optional"
         lines.append(f"- {item['id']} ({weight}): {squeeze(item['text'])}")
     lines.append("")
+    if phase.get("subtasks"):
+        lines += ["Technical subtasks:", *(f"- {squeeze(item)}" for item in phase["subtasks"]), ""]
     return lines
 
 
