@@ -638,7 +638,7 @@ class IdentityTest(ConfigCase):
         old = self.strict_project(self.repo)
         folder = self.home / config.PROJECTS_DIR
         (folder / ("0" * 64 + ".json")).write_text("{ damaged", encoding="utf-8")
-        (folder / ("1" * 64 + ".json")).write_bytes(b" " * (config.MAX_FILE_BYTES + 1))
+        (folder / ("0" * 63 + "1.json")).write_bytes(b" " * (config.MAX_FILE_BYTES + 1))
         (folder / "notes.txt").write_text("x", encoding="utf-8")
         plain = self.repository("plain-repo")
         self.assertEqual(self.resolve(plain).problems, [])

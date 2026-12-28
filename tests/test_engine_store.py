@@ -641,7 +641,7 @@ class ContinueTest(Scenario):
         self.note(self.engine().resume())
         self.engine().limit()
         # Nothing says when the limit ends: a wake-up tries again only after the cooldown of the policy.
-        self.refused_wake("waits at a Claude usage limit", "it is tried again from", "as recorded",
+        self.refused_wake("waits at a Claude usage limit", "no reset time is known, and it is tried again from",
                           "/gvidanto:resume")
         self.note(self.engine().resume())
         self.clock.advance(leases_module.AGENT_SECONDS + 1)

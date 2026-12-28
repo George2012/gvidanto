@@ -673,11 +673,23 @@ def model_lines(state: dict[str, Any], now: str | None = None) -> list[str]:
     else:
         text = f"Recovery after a usage limit: manual ({why})"
         if _model_wait(state)[0] != "paid":
-            text += f"; only {RESUME_COMMAND} continues"
+            text += f"; only {RESUME_COMMAND} continues" + (
+                ", or the limited session when it goes on by itself" if _session_goes_on(state) else "")
     attempts = recovery.get("attempts", 0)
     if isinstance(attempts, int) and attempts > 0:
         text += f"; automatic attempts used: {attempts} of {policy['recovery']['max_attempts']}"
     return [" ".join(parts), text + "."]
+
+
+def _session_goes_on(state: dict[str, Any]) -> bool:
+    """Whether the session a hook recorded the limit for may end that record itself (``_native_recovery``)."""
+    policy, limit, recovery = _policy(state), _dict(state.get("limit")), _dict(state.get("recovery"))
+    attempts = recovery.get("attempts", 0)
+    return (
+        policy is not None and limit.get("source") == "hook" and policy["recovery"]["auto"]
+        and not recovery.get("exhausted") and not state["pause_requested"] and isinstance(attempts, int)
+        and attempts < policy["recovery"]["max_attempts"] and _not_refused(state)
+    )
 
 
 def _limit_lines(state: dict[str, Any], now: str | None) -> list[str]:
@@ -700,14 +712,7 @@ def _limit_lines(state: dict[str, Any], now: str | None) -> list[str]:
                 f"{_plural(policy['recovery']['max_attempts'], 'time')}, {policy['recovery']['cooldown_minutes']} "
                 "minutes apart"
             )
-    recovery = _dict(state.get("recovery"))
-    attempts = recovery.get("attempts", 0)
-    if (
-        limit.get("source") == "hook" and policy["recovery"]["auto"] and not recovery.get("exhausted")
-        and not state["pause_requested"] and isinstance(attempts, int)
-        and attempts < policy["recovery"]["max_attempts"]
-        and _not_refused(state)
-    ):
+    if _session_goes_on(state):
         # The session whose turn ended at the limit undoes its own record when it runs again: that needs
         # no wake-up, so it does not depend on the agreement to wake-ups.
         ways.append("the session that reached it, when it goes on by itself")

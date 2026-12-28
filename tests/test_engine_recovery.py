@@ -521,6 +521,61 @@ class HeldResultTest(Runs):
         self.assert_refused(StaleRevision, lambda: self.submit_at(issued))
         self.assert_refused(StaleRevision, lambda: self.submit_at(issued + 1))
 
+    def test_after_a_fallback_the_result_of_the_agent_at_work_survives_every_record(self) -> None:
+        """The action was issued again with the next model: that revision is answered, once, whatever is recorded."""
+        one = "session-one"
+
+        def paid() -> None:
+            for name in ("sonnet", "opus"):
+                self.engine(session="a-terminal").limit(model=name, reason="paid")
+
+        def hook_then_native() -> None:
+            self.engine(session=one).hook_stop_failure("rate_limit")
+            self.engine(session=one).step()
+
+        records = {
+            "nothing": lambda: None,
+            "pause": lambda: self.engine(session="a-terminal").pause(),
+            "limit": lambda: self.engine(session="a-terminal").limit(),
+            "another model": lambda: self.engine(session="a-terminal").limit(model="sonnet"),
+            "hook": lambda: self.engine(session=one).hook_stop_failure("rate_limit"),
+            "session start": lambda: self.engine(session=one).hook_session_start("claude-opus-5-6"),
+            "hook, then the session goes on": hook_then_native,
+            "every other model paid": paid,
+            "pause and limit": lambda: (records["pause"](), records["limit"]()),
+        }
+        for steps in (0, 1, 2):  # no fallback, one, two
+            for name, record in records.items():
+                with self.subTest(fallbacks=steps, record=name):
+                    self.setUp()
+                    result = self.note(self.engine(session=one).start(
+                        {"text": "Add a farewell function", "simulate": True, "project": "demo-1"}))
+                    for _ in range(steps):
+                        result = self.note(self.engine(session=one).model_report(
+                            "SURVEY", result.action["expected_revision"], result.action["inputs"]["model"],
+                            "paid" if "paid" in name else "unavailable"))
+                    record()
+                    if steps and "paid" in name:  # no model of the policy is left
+                        self.assertIn("is still accepted and may end this wait", self.engine(session=one).status().text)
+                    hand_in = lambda: self.engine(session=one).submit(  # noqa: E731
+                        "SURVEY", result.action["expected_revision"], json.dumps(survey_payload()))
+                    hand_in()
+                    self.assertEqual(self.state()["prep"], "ASK")
+                    before = self.state()
+                    with self.assertRaises(GvidantoError):
+                        hand_in()
+                    self.assertEqual(self.state(), before)
+
+    def test_a_native_step_into_a_wait_for_models_keeps_the_result_that_is_out(self) -> None:
+        one = "session-one"
+        first = self.note(self.engine(session=one).start(
+            {"text": "Add a farewell function", "simulate": True, "project": "demo-1", "model_strict": "opus"}))
+        self.engine(session=one).hook_stop_failure("rate_limit")
+        self.engine(session="a-terminal").limit(model="opus")
+        self.assertEqual(self.engine(session=one).step().state["wait"], "WAIT_LIMIT")
+        done = self.engine(session=one).submit("SURVEY", first.action["expected_revision"], json.dumps(survey_payload()))
+        self.assertEqual(done.action["action"], "ASK_OWNER")
+
     def test_a_result_that_comes_after_a_later_save_is_stale(self) -> None:
         result = self.start()
         issued = result.action["expected_revision"]

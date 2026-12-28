@@ -63,6 +63,19 @@ def held_from(state: dict[str, Any]) -> int | None:
     return held
 
 
+def still_taken(state: dict[str, Any], revision: int) -> bool:
+    """Whether a result made for ``revision`` belongs to the action that is out, though records were made since.
+
+    Every save of an unbroken chain leaves the work alone, but one of them
+    may issue the same action again, with the next model. The agent at work
+    is then the one of that later revision, so every revision of the chain
+    is answered, the first and the last one issued included. The first
+    result taken ends the chain, so no second one is.
+    """
+    held = held_from(state)
+    return held is not None and held <= revision < state["revision"]
+
+
 def record_hold(new: dict[str, Any], state: dict[str, Any]) -> None:
     """Before a pause or limit record is saved: keep the revision the waited-for action was issued at.
 
@@ -344,8 +357,11 @@ class Recovery:
     def _wait_for_models(self, state: dict[str, Any], now: str) -> None:
         """No model of the policy can be used for the action that comes next: the run waits (``WAIT_LIMIT``)."""
         new = copy.deepcopy(state)
-        for key in ("held_from", "held_at", "paused_from"):
-            new["counters"].pop(key, None)
+        if held_from(state) is not None:
+            record_hold(new, state)  # an agent issued before is still out: its result is taken once
+        else:
+            for key in ("held_from", "held_at", "paused_from"):
+                new["counters"].pop(key, None)
         until = recorded_reset(state)
         new["limit"] = {"at": now, "until": until, "revision": state["revision"], "scope": "model",
                         "source": "owner", "session": None}
@@ -731,9 +747,13 @@ class Recovery:
         """
         ready, again = self._limit_ready(state, now)
         if not ready:
+            limit = state["limit"]
+            reset = recorded_reset(state) if limit["scope"] == "model" else limit["until"]
             when = (
                 f"it is tried again from {again}, as recorded (a recorded time is when Gvidanto tries again, not "
-                "proof that the limit is over)" if again is not None
+                "proof that the limit is over)" if reset is not None
+                else f"no reset time is known, and it is tried again from {again} (a waiting time, not a reset)"
+                if again is not None
                 else "no time is recorded at which it could be tried again"
             )
             if state["limit"]["scope"] == "model" and model_wait(state)[0] == "paid":
@@ -854,5 +874,5 @@ class Recovery:
 
 __all__ = [
     "INTERRUPTION_KINDS", "MODEL_TEXT", "Recovery", "held_from", "limit_observation", "model_wait", "models_ready",
-    "record_hold", "recorded_reset",
+    "record_hold", "recorded_reset", "still_taken",
 ]

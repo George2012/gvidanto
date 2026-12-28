@@ -97,7 +97,7 @@ from gvidanto.state import (
     phase_plan,
     set_wait,
 )
-from gvidanto.recovery import MODEL_TEXT, held_from as _held_from, limit_observation, record_hold as _record_hold
+from gvidanto.recovery import MODEL_TEXT, limit_observation, record_hold as _record_hold, still_taken
 from gvidanto.store import INDEX_NAME, LocalStore
 from gvidanto.textutil import (
     dump_json,
@@ -1576,11 +1576,11 @@ class Engine(recovering.Recovery):
         state = self.store.load(self._active())
         self._refuse_strict(state)
         accepted = state["revision"]
-        held = _held_from(state)
-        if held is not None and expected_revision == held:
-            # A record that left the work alone moved the revision (a model that was passed over, the
-            # model of the Manager's session): the result of the action that is out is taken once.
-            accepted = held
+        if still_taken(state, expected_revision):
+            # Records that left the work alone moved the revision (a model that was passed over, the
+            # model of the Manager's session, a pause): the result of the action that is out is taken once,
+            # for whichever revision of them it was issued at.
+            accepted = expected_revision
         if state["pause_requested"] or state["limit"] is not None:
             # A paused or limited run takes one thing: the result of the
             # action that was issued just before the first pause or limit
