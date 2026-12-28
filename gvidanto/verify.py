@@ -292,7 +292,7 @@ def failure_label(check: dict[str, Any]) -> str:
     return f"check {check.get('id')}: {how}"
 
 
-def _remove(path: Path) -> str | None:
+def remove(path: Path) -> str | None:
     """Delete the temporary directory; the reason when it cannot be deleted."""
     reason = "unknown error"
     for attempt in range(REMOVE_ATTEMPTS):
@@ -340,9 +340,9 @@ def run_checks(
         tools = _tools(repo, runner)
         records = [_run_one(check, checkout, sha, env, tools, runner, clock, timer) for check in planned]
     except BaseException:
-        _remove(temporary)  # the first failure is the one to report
+        remove(temporary)  # the first failure is the one to report
         raise
-    leftover = _remove(temporary)
+    leftover = remove(temporary)
     if leftover is not None:
         raise ProjectError(f"the temporary checkout {temporary} could not be removed: {leftover}")
     failed = [record["id"] for record in records if record["exit_code"] != 0]
