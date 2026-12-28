@@ -846,7 +846,9 @@ class Merging:
             # Waiting longer brings nothing: the owner sees the facts once and decides. The wait keeps its
             # deadline, so that a ``resume`` reads the results again and starts no new wait (D-129).
             record["waiting"] = waited
-            return [_block(state, "target_unconfirmed", now=now, detail=f"{where}: {results.reason}", recheck=True)]
+            ended = f"; the wait begun at {waited['since']} ended at {waited['deadline']}" if over else ""
+            return [_block(state, "target_unconfirmed", now=now, detail=f"{where}: {results.reason}{ended}",
+                           recheck=True)]
         if results.outcome == ciwait.AMBIGUOUS and not accepted:
             return [_block(state, "target_checks_unclear", now=now, detail=f"{where}: {results.reason}", recheck=True)]
         silent = results.outcome != ciwait.SUCCESS and results.outcome != ciwait.PENDING

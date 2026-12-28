@@ -2125,9 +2125,9 @@ class TargetChecksTest(MergeScenario):
         deadline = self.record()["waiting"]["deadline"]
         self.clock.advance(engine_module.CHECKS_WAIT_SECONDS + 1)
         result = self.note(self.engine().resume())
-        self.assertEqual(result.state["wait"], "BLOCKED")
-        self.assertTrue(result.action["reason"].startswith(BLOCKS["wait_expired"].reason), result.action["reason"])
-        for part in ("the checks of the target branch", deadline):
+        self.assertEqual(result.state["wait"], "NEEDS_OWNER")
+        self.assertTrue(result.action["reason"].startswith(BLOCKS["target_unconfirmed"].reason), result.action["reason"])
+        for part in ("the checks of the target branch", 'not finished: "tests"', deadline):
             self.assertIn(part, result.action["reason"])
         self.assertEqual((self.record()["stage"], self.events("phase_done")), ("POST_MERGE", []))
 
