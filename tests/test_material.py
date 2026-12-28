@@ -13,6 +13,8 @@ import _support  # noqa: F401
 
 from gvidanto import material
 
+MAX = material.MAX_TEXT
+
 
 def png(width: int, height: int) -> bytes:
     def chunk(name: bytes, data: bytes) -> bytes:
@@ -33,12 +35,19 @@ class KindTest(unittest.TestCase):
         for kind, paths in {
             material.CODE: ("app.py", "src/index.ts", "run", "Main.java", "page.html", "schema.sql", "x.unknown", "a/b.css"),
             material.CONFIG: ("package.json", "requirements.txt", "Dockerfile", ".github/workflows/ci.yml", "app.toml",
-                              "infra/main.tf", ".env.local", "settings.json", "locales/en.yml"),
-            material.DOCS: ("README.md", "docs/a.txt", "LICENSE", "guide.rst", "skills/x/SKILL.md"),
+                              "infra/main.tf", ".env.local", "settings.json", "locales/en.yml",
+                              # A manifest, a list a tool reads and an instruction stay what they are wherever they lie.
+                              "packages/i18n/package.json", "src/messages/tsconfig.json", "lang/package-lock.json",
+                              "lang/en/tsconfig.json", ".github/workflows/locales/x.json", "conanfile.txt",
+                              "meson_options.txt", "runtime.txt", "packages.txt", "notes/todo.txt", "CLAUDE.md",
+                              "skills/x/SKILL.md", ".claude/agents/a.md", "messages/schema.arb", "i18n/deploy.json",
+                              "docs/requirements.txt", "messages/is/package.json", "data/is.json"),
+            material.DOCS: ("README.md", "docs/a.txt", "LICENSE", "guide.rst"),
             material.TRANSLATION: ("locales/de.json", "po/de.po", "de.lproj/Localizable.strings",
-                                   "i18n/messages_de.properties", "lib/l10n/app_de.arb"),
+                                   "i18n/messages_de.properties", "lib/l10n/app_de.arb",
+                                   "locales/pt-BR/common.json", "i18n/zh_Hans.json"),
             material.IMAGES: ("logo.png", "docs/a.svg", "x/photo.JPG"),
-            material.OTHER: ("data/table.csv", "fonts/a.woff2", ".gitignore", "notes/todo.txt"),
+            material.OTHER: ("data/table.csv", "fonts/a.woff2", ".gitignore"),
         }.items():
             for path in paths:
                 with self.subTest(path=path):
@@ -147,6 +156,7 @@ class RunTest(unittest.TestCase):
                          ["fr.lproj/L.strings: the text a has other placeholders than en.lproj/L.strings"])
         self.write("fr.lproj/L.strings", '"a" "Salut";\n')
         self.assertIn("line 1 is no entry", self.faults("fr.lproj/L.strings")[0])
+        self.write("i18n/messages_en.properties", "a = One {0}\n")
         self.write("po/de.po", 'msgid ""\nmsgstr "Language: de\\n"\n\n#, fuzzy\nmsgid "One"\nmsgstr "Eins"\n\n'
                                'msgid "Two %s"\nmsgstr "Zwei"\n\nmsgid "Three"\nmsgstr ""\n\nmsgid "%d file"\n'
                                'msgid_plural "%d files"\nmsgstr[0] "Eine Datei"\nmsgstr[1] "%d Dateien"\n')
@@ -156,6 +166,55 @@ class RunTest(unittest.TestCase):
         self.write("l10n/app_en.arb", json.dumps({"@@locale": "en", "t": "Hi", "@t": {"description": "d"}}))
         self.write("l10n/app_de.arb", json.dumps({"@@locale": "de", "t": "Hallo"}))
         self.assertEqual(self.faults("l10n/app_de.arb"), [])
+
+    def test_a_new_text_of_the_reference_is_missing_in_its_translations(self) -> None:
+        for name in ("locales/{}.json", "locales/{}/common.json", "lib/l10n/app_{}.arb"):
+            with self.subTest(name=name):
+                english, german = name.format("en"), name.format("de")
+                for root in (self.base, self.tree):
+                    self.write(english, json.dumps({"a": "x", "old": "y"}), root)
+                    self.write(german, json.dumps({"a": "z"}), root)
+                self.assertEqual(self.faults(english), [])  # what was missing before is no fault of this change
+                self.write(english, json.dumps({"a": "x", "old": "y", "new": "n"}))
+                self.assertEqual(self.faults(english), [f"{english}: the text new is missing in {german}"])
+
+    def test_a_file_that_breaks_its_reader_is_a_fault_and_not_a_crash(self) -> None:
+        for depth in (70, 990, 5000):
+            for text in ('{"a":' * depth + '"x"' + "}" * depth, '{"a":' + "[" * depth + "]" * depth + "}"):
+                self.write("locales/de.json", text)
+                self.write("locales/de.json", text, self.base)
+                self.assertEqual(self.faults("locales/de.json"), ["locales/de.json: is nested too deeply"])
+        self.write("locales/de.json", "{}")
+        self.assertEqual(self.faults("locales/de.json"), ["locales/de.json: holds no text"])
+        self.write("locales/de.json", "{bad")
+        self.write("locales/de.json", "{bad too", self.base)
+        self.assertEqual(self.faults("locales/de.json"), ["locales/de.json: is not valid JSON (line 1)"])
+
+    def test_footnotes_and_code_blocks_in_lists(self) -> None:
+        self.write("a.md", "See[^1].\n\n[^1]: Note about it.\n\n- x\n    ```\n    [a](nope.md)\n    ```\n"
+                           "* y\n   ```\n   [b](nope.md)\n     ```\n- ```\n  [c](nope.md)\n  ```\n> ```\n> [d](nope.md)\n> ```\n\n[e](real-gap.md)\n")
+        self.assertEqual(self.faults("a.md"), ["a.md: the link real-gap.md leads to no file"])
+        # Markdown makes a link of this wherever it stands, so a program text in prose belongs between ticks.
+        self.write("a.md", "Use foo[bar](baz) here, or `foo[bar](baz)`.\n")
+        self.assertEqual(self.faults("a.md"), ["a.md: the link baz leads to no file"])
+
+    def test_the_time_grows_with_the_size_and_not_with_its_square(self) -> None:
+        import time
+
+        size = 200_000
+        self.write("b.md", "<a " * size)
+        self.write("locales/en.json", json.dumps({"a": "x"}))
+        begin = time.monotonic()
+        for name, text in (
+            ("a.md", "[a](b '" + " " * size + "x"), ("a.md", "`` a ` " * (size // 7)), ("a.md", "[" * size),
+            ("a.md", "[ [a](" * (size // 6)), ("a.md", "[x](b.md#q) " + "<" * size), ("a.md", "# " + "[" * size),
+            ("a.svg", "<svg " * (size // 5)), ("a.svg", "<svg viewBox=" + " " * size), ("a.svg", "<svg>" + " on" * size),
+            ("locales/de.json", json.dumps({"a": "%(" * (MAX // 2)})), ("locales/de.json", json.dumps({"a": "{{ " * (MAX // 3)})),
+            ("locales/de.json", json.dumps({"a": "%" + "0" * (MAX - 1)})),
+        ):
+            self.write(name, text)
+            self.faults(name)
+        self.assertLess(time.monotonic() - begin, 20)  # the patterns before took minutes; this takes about a second
 
     def test_images_have_the_format_of_their_name_and_a_size(self) -> None:
         for name, data, facts in (("a.png", png(3, 2), ("png", 3, 2)), ("a.jpg", JPEG, ("jpeg", 64, 32)),
