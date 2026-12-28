@@ -80,6 +80,10 @@ REPORT_STALE = (
     "session on it ran out, and nothing was recorded. This is no stop yet: run the following command once and follow its answer, which names the model and the commands that are "
     "valid now; when that command is refused as well, stop:"
 )
+MODEL_REFUSED = (
+    "When the module refuses only the model you named with `--model`, hand the same result in again without that "
+    "option; do not launch the subagent again for it."
+)
 REPORT_OWNER = (
     "This call named no session, and only the session that manages the run reports a model. Show the user what the "
     "host said: the owner records it with the command `limit --model`."
@@ -137,6 +141,7 @@ def _model(inputs: Mapping[str, Any], launcher_hint: str, session: str | None) -
         again = command(["step", "--json"], launcher_hint=launcher_hint, session=session)
         lines.append(f"{REPORT_STALE} {again}")
     lines.append(NO_PAID_USAGE)
+    lines.append(MODEL_REFUSED)
     fallbacks = inputs.get("model_fallbacks")
     if inputs.get("model_policy") == "strict":
         lines.append(
@@ -336,6 +341,6 @@ def for_existing_run() -> list[str]:
     ]
 
 
-__all__ = ["DEFAULT_LAUNCHER", "FALLBACK_LAUNCHER", "MANAGER_OPTION", "NO_PAID_USAGE", "REPORT_OWNER", "REPORT_STALE",
+__all__ = ["DEFAULT_LAUNCHER", "FALLBACK_LAUNCHER", "MANAGER_OPTION", "MODEL_REFUSED", "NO_PAID_USAGE", "REPORT_OWNER", "REPORT_STALE",
            "REPORT_UNTIL", "REPO_ARGUMENT",
            "command", "for_action", "for_existing_run", "for_status", "launcher_for"]

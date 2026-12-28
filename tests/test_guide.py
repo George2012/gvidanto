@@ -443,6 +443,7 @@ class ModelDirectiveTest(unittest.TestCase):
         self.assertTrue(stale.endswith('gvidanto.py" step --repo "${CLAUDE_PROJECT_DIR}" --session session-one --json'))
         self.assertNotIn(guide.REPORT_OWNER, lines)
         self.assertIn(guide.NO_PAID_USAGE, lines)
+        self.assertIn(guide.MODEL_REFUSED, lines)
         self.assertIn("The module falls back in this order when a model is recorded: opus, sonnet. The answer "
                       "names the model to use next and the commands that belong to it.", lines)
         # The result is handed in with the command of every action, and one option may be added to it.

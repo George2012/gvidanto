@@ -655,6 +655,27 @@ class ManagerModelTest(Runs):
         return self.submit(self.submit(self.answer(result), plan_payload()), {})
 
 
+class ModelNotNeededTest(MergeScenario):
+    """The run waits for a model only when the role that acts next has none: other steps need no model."""
+
+    def merged_by_a_wake_up(self, record: dict[str, Any], **request: Any) -> None:
+        """The review passed and an approval on GitHub is awaited; then a model is recorded and approval comes."""
+        self.to_gate(hold=self.needs_approval, **request)
+        self.approve()
+        self.engine(session="a-terminal").limit(**record)
+        self.assertIsNone(self.state()["limit"])
+        self.clock.advance(5 * HOUR)
+        self.engine(session=WAKE).continue_run()
+        self.assertEqual(len(self.merges()), 1)
+
+    def test_a_model_only_another_role_uses_does_not_hold_up_the_merge(self) -> None:
+        self.settings = FakeSettings({"roles.expert": ["haiku"]})
+        self.merged_by_a_wake_up({"model": "haiku", "reason": "unavailable"})
+
+    def test_a_strict_model_at_its_limit_does_not_hold_up_the_merge(self) -> None:
+        self.merged_by_a_wake_up({"model": "opus", "until": "2030-01-05T00:00:00Z"}, model_strict="opus")
+
+
 class ModelReportTest(Runs):
     """`model-report`: the Manager says that the host refused the model of the action that is out, and nothing else."""
 
@@ -765,6 +786,21 @@ class ModelReportTest(Runs):
         self.engine(session="a-terminal").limit(model="fable")
         state = self.state()
         self.assertEqual((state["execution"]["phases"]["P1"]["stage"], state["operations"]), (stage, []))
+
+    def test_the_owner_s_answers_need_no_model_and_the_agent_after_them_does(self) -> None:
+        first = self.started_as(model_strict="opus")
+        asked = self.note(self.engine(session="session-one").submit(
+            "SURVEY", first.action["expected_revision"], json.dumps(survey_payload())))
+        self.assertEqual(asked.action["action"], "ASK_OWNER")
+        still = self.note(self.engine(session="session-one").limit(model="opus"))
+        self.assertEqual((still.action["action"], self.state()["limit"]), ("ASK_OWNER", None))
+        answers = [{"id": item["id"], "choice": "grant" if item["kind"] == "permission" else "short",
+                    "quote": "yes"} for item in still.action["inputs"]["questions"]]
+        planned = self.note(self.engine(session="session-one").submit(
+            "ASK_OWNER", still.action["expected_revision"], json.dumps({"answers": answers})))
+        # The Planner is due now, and the one model of the strict policy is passed over: here the run waits.
+        self.assertEqual((planned.action["action"], planned.state["wait"]), ("NONE", "WAIT_LIMIT"))
+        self.assertEqual(self.names("model_switched"), [])
 
     def test_a_save_that_slips_in_after_the_check_wins(self) -> None:
         first = self.started_as()

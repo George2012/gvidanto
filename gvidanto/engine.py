@@ -1619,7 +1619,8 @@ class Engine(recovering.Recovery):
             order = models.effective_priority(state["policy"], role)
             if model not in order:
                 raise ValidationError(
-                    f"the model {model} is not one this run issues for the {role}; nothing was recorded",
+                    f"the model {model} is not one this run issues for the {role}; nothing was recorded. "
+                    "Hand the same result in again without --model; the subagent need not run again",
                     problems=[f"model: expected one of {', '.join(order)}, or nothing when it is not known"],
                 )
         new = copy.deepcopy(state)

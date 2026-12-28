@@ -379,7 +379,7 @@ class ModelsAndRecoveryTest(RecordsCase):
         self.assertEqual(section["switches"], {"fallback": 1, "returned": 1})
         self.assertEqual(section["skipped"], {"limit": 1, "unavailable": 0, "paid": 0})
         self.assertEqual(section["limits"], {"recorded": 2, "by_scope": {"unknown": 1, "shared": 1, "model": 0},
-                                             "by_source": {"owner": 1, "hook": 1}})
+                                             "by_source": {"owner": 1, "hook": 1, "derived": 0}})
         self.assertEqual(section["recoveries"], {"wake_up": 1, "native": 0, "owner_resume": 1})
         self.assertEqual((section["recovery_attempts"], section["exhausted"]), (1, False))
         self.assertEqual(section["limit_wait"], {"seconds": 4200, "basis": "recoveries"})
@@ -452,8 +452,14 @@ class ModelsAndRecoveryTest(RecordsCase):
     def test_an_old_limit_record_without_scope_or_source(self) -> None:
         section = self.run_of(self.with_events(({"event": "limit_recorded", "until": None},)))["models"]
         self.assertEqual(section["limits"]["by_scope"], {"unknown": 1, "shared": 0, "model": 0})
-        self.assertEqual(section["limits"]["by_source"], {"owner": 0, "hook": 0})
+        self.assertEqual(section["limits"]["by_source"], {"owner": 0, "hook": 0, "derived": 0})
         self.assertEqual(section["owner"]["manual_limit_records"], 1)
+
+    def test_a_wait_the_module_derived_is_no_record_of_the_owner(self) -> None:
+        derived = {"event": "limit_recorded", "until": None, "scope": "model", "source": "owner", "derived": True}
+        section = self.run_of(self.with_events((derived,)))["models"]
+        self.assertEqual(section["limits"]["by_source"], {"owner": 0, "hook": 0, "derived": 1})
+        self.assertEqual(section["owner"]["manual_limit_records"], 0)
 
     def test_the_standard_text(self) -> None:
         text = self.text(self.with_events())
@@ -603,7 +609,7 @@ class ModelsAndRecoveryTest(RecordsCase):
             "switches": {"fallback": 1, "returned": 1},
             "skipped": {"limit": 1, "unavailable": 0, "paid": 0},
             "limits": {"recorded": 2, "by_scope": {"unknown": 1, "shared": 1, "model": 0},
-                       "by_source": {"owner": 1, "hook": 1}},
+                       "by_source": {"owner": 1, "hook": 1, "derived": 0}},
             "recoveries": {"wake_up": 1, "native": 0, "owner_resume": 1},
             "recovery_attempts": 1,
             "exhausted": False,

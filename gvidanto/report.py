@@ -130,6 +130,8 @@ VERDICTS = ("PASS", "CHANGES_REQUESTED", "BLOCKED")
 #: The closed vocabularies of the model and recovery records. A value outside them is not shown.
 POLICY_MODES = (*model_rules.MODES, "none")  # ``none``: a run started before the model policy existed
 RECOVERY_MODES = ("auto", "manual")
+#: Where a recorded limit came from: the owner, a hook, or the module itself.
+LIMIT_ORIGINS = (*model_rules.LIMIT_SOURCES, "derived")
 SWITCH_REASONS = ("fallback", "returned")
 #: How a recorded limit ended, as field names: a wake-up, the session itself (native continuation of
 #: the host), or the owner's resume.
@@ -662,7 +664,10 @@ def _models(
             "recorded": known(len(limits)),
             # An entry from before the scope was recorded made the whole run wait: its scope is not known.
             "by_scope": tally(limits, "scope", model_rules.LIMIT_SCOPES, "unknown"),
-            "by_source": tally(limits, "source", model_rules.LIMIT_SOURCES),
+            "by_source": tally(
+                # A wait the module derived when a role was left without a model is nobody's record.
+                [{**entry, "source": "derived"} if entry.get("derived") is True else entry for entry in limits],
+                "source", LIMIT_ORIGINS),
         },
         "recoveries": {word: known(count) for word, count in ends.items()},
         "recovery_attempts": known(len(recovered)),
@@ -971,7 +976,7 @@ def _model_block(run: dict[str, Any]) -> list[str]:
         f"- Usage limits: {_count(limits['recorded'])} recorded (scope: "
         + ", ".join(f"{_count(limits['by_scope'][scope])} {scope}" for scope in model_rules.LIMIT_SCOPES)
         + "; recorded by: "
-        + ", ".join(f"{_count(limits['by_source'][source])} {source}" for source in model_rules.LIMIT_SOURCES)
+        + ", ".join(f"{_count(limits['by_source'][source])} {source}" for source in LIMIT_ORIGINS)
         + "); ended by: "
         + ", ".join(f"{_END_WORDS[word]} {_count(ends[word])}" for word in RECOVERY_ENDS)
         + f"; {_count(section['recovery_attempts'])} automatic attempt(s), automatic recovery "

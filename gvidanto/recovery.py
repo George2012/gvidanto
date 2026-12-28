@@ -91,11 +91,16 @@ _SKIP_TEXT = {
 
 
 def _agent_roles(waited: str) -> list[str]:
-    """The roles whose models the run needs to go on: the role of the agent action it waits for, or every agent role."""
+    """The roles whose models the run needs for what comes next: the role of an agent action, otherwise none.
+
+    An answer of the owner, a step of the module or a result on GitHub
+    needs no model. When an agent action is due later and its role has no
+    model then, the run begins to wait there (``_wait_for_models``).
+    """
     spec = actions.spec_for(waited)
     if spec.actor == actions.ACTOR_AGENT and spec.role is not None:
         return [spec.role]
-    return list(actions.ROLES)
+    return []
 
 
 def models_ready(state: dict[str, Any], waited: str, now: str) -> tuple[bool, str | None]:
