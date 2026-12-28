@@ -766,7 +766,8 @@ class TimeoutTest(unittest.TestCase):
                         "time.sleep(60)\n"
                     )
                     module = (
-                        "import sys\nfrom gvidanto import cli, proc\n"
+                        "import signal, sys\nfrom gvidanto import cli, proc\n"
+                        "signal.signal(signal.SIGINT, signal.default_int_handler)\n"  # a background job ignores it
                         "cli._main = lambda argv: proc.run([sys.executable, '-c', *argv], timeout=60).returncode\n"
                         "sys.exit(cli.main(sys.argv[1:]))\n"
                     )
@@ -794,7 +795,8 @@ class TimeoutTest(unittest.TestCase):
                     "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
                     "open(sys.argv[1], 'w').write(str(os.getpid()))\n"
                     "time.sleep(40)\n")
-        module = ("import sys\nfrom gvidanto import cli, proc\n"
+        module = ("import signal, sys\nfrom gvidanto import cli, proc\n"
+                  "signal.signal(signal.SIGINT, signal.default_int_handler)\n"  # a background job ignores it
                   "cli._main = lambda argv: proc.run([sys.executable, '-c', *argv], timeout=60).returncode\n"
                   "sys.exit(cli.main(sys.argv[1:]))\n")
         with tempfile.TemporaryDirectory(prefix="gvidanto twice ") as name:
@@ -820,6 +822,8 @@ class TimeoutTest(unittest.TestCase):
     def test_a_signal_while_a_program_is_started_or_stopped_waits_until_it_is_known_or_gone(self) -> None:
         import signal
 
+        # A test run in the background was started with Ctrl+C ignored, and the module keeps that choice.
+        self.addCleanup(signal.signal, signal.SIGINT, signal.signal(signal.SIGINT, signal.default_int_handler))
         started: list[Any] = []
         real, stop = subprocess.Popen, proc._kill_tree
 
@@ -867,6 +871,16 @@ class TimeoutTest(unittest.TestCase):
         with unittest.mock.patch.object(proc.os, "killpg", create=True) as group:
             proc._stop_leftover(child)
         group.assert_not_called()
+
+    @unittest.skipIf(os.name == "nt", "a signal from outside is a POSIX matter")
+    def test_a_signal_the_caller_ignores_stays_ignored(self) -> None:
+        import signal
+
+        self.addCleanup(signal.signal, signal.SIGINT, signal.signal(signal.SIGINT, signal.SIG_IGN))
+        with proc.cancellable():
+            os.kill(os.getpid(), signal.SIGINT)
+            self.assertEqual(proc.run([sys.executable, "-c", "print(1)"], timeout=20).returncode, 0)
+        self.assertIs(signal.getsignal(signal.SIGINT), signal.SIG_IGN)
 
     def test_the_handlers_of_the_caller_come_back(self) -> None:
         import signal

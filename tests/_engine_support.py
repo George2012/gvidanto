@@ -162,17 +162,29 @@ def tree(directory: Path, skip: Sequence[str] = ()) -> dict[str, bytes]:
 
 
 class Guard:
-    """The real runner, refusing ``gh`` and every network address."""
+    """The real runner, refusing ``gh`` and every network address.
+
+    One read is answered: whether the repository of a run on a service
+    branch is private, which the store asks before it writes there (D-171).
+    """
 
     def __init__(self) -> None:
         self.calls: list[list[str]] = []
         #: The environment each call was given, in the order of ``calls``.
         self.envs: list[dict[str, str] | None] = []
         self.after: Callable[[list[str]], None] | None = None
+        #: The answer to that read, and how often it was asked.
+        self.private = True
+        self.visibility_reads = 0
 
     def __call__(self, argv: Sequence[str], **options: Any) -> proc.Completed:
         args = [str(part) for part in argv]
         program = os.path.basename(args[0]).lower().removesuffix(".exe")
+        if program == "gh" and "GET" in args and re.fullmatch(r"repos/[^/]+/[^/]+", args[-1]):
+            self.visibility_reads += 1
+            body = json.dumps({"full_name": args[-1][len("repos/"):], "default_branch": "main", "private": self.private,
+                               "archived": False, "permissions": {}, "has_pages": False})
+            return proc.Completed(tuple(args), 0, "HTTP/2.0 200 OK\r\nContent-Type: application/json\r\n\r\n" + body, "")
         if program == "gh":
             raise AssertionError(f"gh was called: {args}")
         for arg in args:
