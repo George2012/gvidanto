@@ -982,12 +982,13 @@ def _locked(config_home: Path) -> Iterator[None]:
             if _create_exclusive(guard, data):
                 try:
                     if seen is not None and _bytes_of(path) == seen and _stale(path):
-                        _remove(path)
+                        locks.remove_if(path, seen)
                 finally:
                     _remove(guard)
                 continue
-            if _stale(guard):
-                _remove(guard)
+            left = _bytes_of(guard)
+            if left is not None and _stale(guard):
+                locks.remove_if(guard, left)
         if time.monotonic() >= deadline:
             raise ConfigError(
                 CONFLICT, "another writer holds the lock of the settings; nothing was changed, try again. It was "

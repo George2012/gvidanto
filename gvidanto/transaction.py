@@ -115,6 +115,23 @@ def _put(path: Path, data: bytes) -> None:
     with open(path, "wb") as handle:
         handle.write(data)
         handle.flush()
+        os.fsync(handle.fileno())
+
+
+def _sync(directory: Path) -> None:
+    """Make the names in ``directory`` durable where the system can; Windows has no such call."""
+    if os.name == "nt":
+        return
+    try:
+        handle = os.open(directory, os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(handle)
+    except OSError:
+        pass  # a file system without it: the content of the files was written out all the same
+    finally:
+        os.close(handle)
 
 
 def _journal(base: Path, journal: Mapping[str, Any]) -> None:
@@ -126,6 +143,7 @@ def _journal(base: Path, journal: Mapping[str, Any]) -> None:
         os.fsync(handle.fileno())
     _point("replace journal")
     replace_file(temporary, base / JOURNAL)
+    _sync(base)
 
 
 def _move(source: Path, target: Path) -> None:
@@ -173,6 +191,8 @@ class Found:
     #: Whether it was left behind: its process is gone, or it is old and nobody can say.
     abandoned: bool
     journal: dict[str, Any] = field(default_factory=dict)
+    #: The bytes of the claim this was judged by, or ``None`` when there was none.
+    claim: bytes | None = None
 
 
 def _valid(journal: Any, allowed: Callable[[str], bool]) -> bool:
@@ -200,8 +220,10 @@ def find(project: Path, allowed: Callable[[str], bool]) -> Found | None:
     if base.is_symlink() or not base.is_dir():
         raise TransactionError(f"{DIRECTORY} is not a directory of this command; nothing was changed",
                                problems=[DIRECTORY])
+    # The claim is read first: whoever takes the directory over later compares exactly these bytes.
+    claim = _read(base / _CLAIM)
     data = _read(base / JOURNAL)
-    fields = locks.fields_of(_read(base / _CLAIM))
+    fields = locks.fields_of(claim)
     try:
         age = time.time() - base.stat().st_mtime
     except OSError:
@@ -213,7 +235,7 @@ def find(project: Path, allowed: Callable[[str], bool]) -> Found | None:
         if strange:
             raise TransactionError(f"{DIRECTORY} holds files this command did not write; nothing was changed",
                                    problems=[f"{DIRECTORY}/{name}" for name in strange])
-        return Found(None, None, locks.holder(fields), abandoned)
+        return Found(None, None, locks.holder(fields), abandoned, claim=claim)
     try:
         journal = json.loads(data.decode("utf-8"))
     except (ValueError, RecursionError):
@@ -221,7 +243,7 @@ def find(project: Path, allowed: Callable[[str], bool]) -> Found | None:
     if not _valid(journal, allowed):
         raise TransactionError("the journal of an interrupted installation is not one this command wrote; nothing "
                                "was changed", problems=[f"{DIRECTORY}/{JOURNAL}"])
-    return Found(journal["state"], journal["action"], locks.holder(fields), abandoned, journal)
+    return Found(journal["state"], journal["action"], locks.holder(fields), abandoned, journal, claim)
 
 
 def _clear(project: Path, journal: Mapping[str, Any], unused: set[str], tidy: Callable[[Path, set[str]], Any]
@@ -242,7 +264,12 @@ def _clear(project: Path, journal: Mapping[str, Any], unused: set[str], tidy: Ca
     for name in (_RESTORE, JOURNAL + ".tmp", JOURNAL, _NEXT, _CLAIM):
         if os.path.lexists(base / name):
             _drop(base / name)
-    _drop_directory(base)
+    try:
+        _drop_directory(base)
+    except OSError:
+        # Another command looked at it at this moment and left its own file; it removes both itself.
+        if set(os.listdir(base)) - {_NEXT}:
+            raise
     return removed + list(tidy(project, unused - set(removed)) or [])
 
 
@@ -253,6 +280,10 @@ def _roll_back(project: Path, journal: Mapping[str, Any]) -> None:
     for number, item in enumerate(journal["items"]):
         path = project / item["name"]
         now = _read(path)
+        if os.path.lexists(base / _NEW / str(number)) or (item["new"] is None and now is not None):
+            # Not reached: the new file still waits, or the file to remove is there. Whatever it holds is not
+            # this change's doing, an edit made since included.
+            continue
         old: bytes | None = None
         if item["old"] is not None:
             old = _read(base / _OLD / str(number))
@@ -279,16 +310,19 @@ def _roll_back(project: Path, journal: Mapping[str, Any]) -> None:
             _move(base / _RESTORE, path)
 
 
-def recover(project: Path, *, allowed: Callable[[str], bool], tidy: Callable[[Path, set[str]], Any]) -> str | None:
+def recover(
+    project: Path, *, allowed: Callable[[str], bool], tidy: Callable[[Path, set[str]], Any], proven: bool = False
+) -> str | None:
     """Finish what an interrupted process left; what was done in words, ``None`` when there was nothing.
 
     :class:`TransactionError` while that process may still run, and when
     somebody changed a file since. Repeating it after another crash is safe.
+    With ``proven`` the age is no reason: the process must be known to be gone.
     """
     found = find(project, allowed)
     if found is None:
         return None
-    if not found.abandoned:
+    if not found.abandoned or (proven and found.holder != locks.DEAD):
         raise TransactionError(
             "another installation or removal is under way in this project (by "
             + {locks.LIVE: "a running process of this machine", locks.REMOTE: "a process on another machine"}.get(
@@ -296,20 +330,40 @@ def recover(project: Path, *, allowed: Callable[[str], bool], tidy: Callable[[Pa
             + "); nothing was changed. Try again when it is over")
     base = Path(project) / DIRECTORY
     # One process at a time finishes it: the claim of the dead one is replaced under a name only one can make.
-    seen = _read(base / _CLAIM)
     mine = dump_json({**locks.stamp(), "token": secrets.token_hex(8)}).encode("utf-8")
     following = base / _NEXT
-    if not _create(following, mine):
-        left = _read(following)
-        if left is not None and locks.holder(locks.fields_of(left)) != locks.DEAD and not _older(following):
-            raise TransactionError("another command is finishing the interrupted installation; try again")
-        _drop(following)
+    taken = TransactionError("another command took over the interrupted installation; try again")
+    try:
         if not _create(following, mine):
-            raise TransactionError("another command is finishing the interrupted installation; try again")
-    if _read(base / _CLAIM) != seen:
-        _drop(following)
-        raise TransactionError("another command took over the interrupted installation; try again")
-    _move(following, base / _CLAIM)
+            left = _read(following)
+            if left is not None and locks.holder(locks.fields_of(left)) != locks.DEAD and (proven or not _older(following)):
+                raise taken
+            if left is not None and not locks.remove_if(following, left):
+                raise taken
+            if not _create(following, mine):
+                raise taken
+        # Exactly the claim that was judged is replaced. The one of a process that began since is another one.
+        if found.claim is None:
+            got = _create(base / _CLAIM, mine)
+            _drop(following)
+        else:
+            got = _read(base / _CLAIM) == found.claim
+            if got:
+                _move(following, base / _CLAIM)
+            else:
+                _drop(following)
+    except FileNotFoundError:
+        raise taken from None  # the directory is gone: somebody finished it
+    if not got:
+        try:
+            base.rmdir()  # only when it is empty
+        except OSError:
+            pass
+        raise taken
+    # Read again now that nobody else changes it: it may have moved on since it was judged.
+    found = find(project, allowed)
+    if found is None or found.claim != mine:
+        raise taken
     if found.state is None:
         _clear(project, {"items": []}, set(), tidy)
         return "removed the empty working directory of an installation that never began"
@@ -339,6 +393,7 @@ def _create(path: Path, data: bytes) -> bool:
         return False
     try:
         os.write(handle, data)
+        os.fsync(handle)
     finally:
         os.close(handle)
     return True
@@ -368,6 +423,7 @@ def run(
                 made.add(parent.as_posix())
             parent = parent.parent
     base = project / DIRECTORY
+    begun = TransactionError("another installation or removal began in this project; nothing was changed. Try again")
     if not (project / ".claude").exists():
         made.add(".claude")
         (project / ".claude").mkdir(exist_ok=True)
@@ -375,15 +431,23 @@ def run(
     try:
         base.mkdir()
     except FileExistsError:
-        raise TransactionError("another installation or removal began in this project; nothing was changed. Try "
-                               "again") from None
+        raise begun from None
     journal: dict[str, Any] = {
         "schema": SCHEMA, "action": action, "state": PREPARING, "made": sorted(made), "unwanted": sorted(unwanted),
         "items": [{"name": name, "old": sha(old) if old is not None else None,
                    "new": sha(new) if new is not None else None} for name, old, new in wanted],
     }
     try:
-        _put(base / _CLAIM, dump_json({**locks.stamp(), "token": secrets.token_hex(8)}).encode("utf-8"))
+        # Made only when nobody took the directory in between; then it is not this command's to clear.
+        claimed = _create(base / _CLAIM, dump_json({**locks.stamp(), "token": secrets.token_hex(8)}).encode("utf-8"))
+    except FileNotFoundError:
+        claimed = False
+    except (Exception, KeyboardInterrupt, SystemExit):
+        _undo(project, tidy)
+        raise
+    if not claimed:
+        raise begun
+    try:
         _journal(base, journal)
         for folder in (_NEW, _OLD):
             _point(f"mkdir {folder}")
@@ -399,9 +463,14 @@ def run(
                 _put(base / _NEW / str(number), new)
                 if old is not None:
                     shutil.copymode(project / name, base / _NEW / str(number))
+        for folder in (_NEW, _OLD):
+            _sync(base / folder)
         journal["state"] = APPLYING
         _journal(base, journal)
-        for number, (name, _, new) in enumerate(wanted):
+        for number, (name, old, new) in enumerate(wanted):
+            if _read(project / name) != old:
+                raise TransactionError("a file was changed while the command was at work; the change was kept and "
+                                       "everything else is as it was", problems=[f"changed: {name}"])
             if new is None:
                 _drop(project / name)
             else:

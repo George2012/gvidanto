@@ -715,12 +715,11 @@ class LocalStore:
         if not _create_exclusive(guard, data):
             abandoned = _read_bytes(guard)
             if abandoned is not None and self._is_stale(guard, abandoned, now):
-                _remove(guard)
+                locks.remove_if(guard, abandoned)
             raise StoreConflict("another writer is replacing a stale lock; retry")
         try:
-            if _read_bytes(path) != seen:
+            if not locks.remove_if(path, seen) and _read_bytes(path) is not None:
                 raise StoreConflict("another writer took the lock of the store first")
-            _remove(path)
             if not _create_exclusive(path, data):
                 raise StoreConflict("another writer took the lock of the store first")
         finally:

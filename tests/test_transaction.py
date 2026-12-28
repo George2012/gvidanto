@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -193,6 +194,77 @@ class RefusalTest(TransactionCase):
     def state_at(self, step: int) -> str | None:
         found = transaction.find(self.interrupted(step), fallback._own_path)
         return found.state if found is not None else None
+
+    def test_a_file_edited_while_the_change_is_applied_is_kept_and_the_rest_rolled_back(self) -> None:
+        """The edit comes after the files were compared and copied, before its own turn: a replacement and a removal."""
+        for edited, before_step in ((".claude/gvidanto/old/c.md", "replace a.py"), (".claude/gvidanto/a.py", "mkdir new")):
+            with self.subTest(edited=edited):
+                project = self.project()
+                steps: list[str] = []
+
+                def point(name: str) -> None:
+                    # "a.py" is moved first of all, so its edit is made right before the journal says "applying".
+                    steps.append(name)
+                    turn = name == before_step if before_step != "mkdir new" else steps.count("replace journal") == 2
+                    if turn and (project / edited).read_bytes() != b"mine\n":
+                        (project / edited).write_bytes(b"mine\n")
+
+                with mock.patch.object(transaction, "_point", point), self.assertRaises(TransactionError) as caught:
+                    self.change(project)
+                self.assertEqual(caught.exception.problems, [f"changed: {edited}"])
+                self.assertEqual(snapshot(project), {**BEFORE, edited: b"mine\n"})
+
+    def test_a_change_another_process_began_since_the_look_is_not_taken_over(self) -> None:
+        project = self.interrupted()
+        real, looked = transaction.find, []
+
+        class Stop(BaseException):
+            pass
+
+        def find(top: Path, allowed: Any) -> Any:
+            found = real(top, allowed)
+            if not looked:
+                looked.append(True)
+                # Meanwhile another process finishes the old change and is in the middle of one of its own.
+                self.recover(project)
+                with self.assertRaises(Stop), mock.patch.object(transaction, "_undo"):
+                    self.stop_at(applying, Stop(), lambda: self.change(project))
+                looked.append(snapshot(project))
+            return found
+
+        steps = self.stop_at(0, Crash(), lambda: self.change(self.project()))
+        applying = next(n for n in range(1, steps + 1) if self.state_at(n) == transaction.APPLYING) + 1
+        with mock.patch.object(transaction, "find", find), self.assertRaises(TransactionError) as caught:
+            self.recover(project)
+        self.assertIn("another command took over", caught.exception.message)
+        self.assertEqual(snapshot(project), looked[1])
+
+    def test_a_claim_made_since_the_look_at_an_unclaimed_directory_stays(self) -> None:
+        project = self.project()
+        base = project / transaction.DIRECTORY
+        base.mkdir()
+        os.utime(base, (946684800, 946684800))
+        real = transaction._create
+
+        def create(path: Path, data: bytes) -> bool:
+            if path.name == transaction._CLAIM and not path.exists():
+                path.write_bytes(b"theirs")
+            return real(path, data)
+
+        with mock.patch.object(transaction, "_create", create), self.assertRaises(TransactionError):
+            transaction.recover(project, allowed=fallback._own_path, tidy=fallback._remove_empty)
+        self.assertEqual((base / transaction._CLAIM).read_bytes(), b"theirs")
+        self.assertEqual(sorted(os.listdir(base)), [transaction._CLAIM])
+
+    def test_what_is_kept_is_on_the_disk_before_the_change_begins(self) -> None:
+        events: list[str] = []
+        real = os.fsync
+        with mock.patch.object(transaction.os, "fsync", lambda handle: (events.append("fsync"), real(handle))[1]), \
+                mock.patch.object(transaction, "_point", events.append):
+            self.change(self.project())
+        for number, name in enumerate(events):
+            if name.startswith("write "):
+                self.assertEqual(events[number + 1], "fsync", name)
 
     def test_a_journal_that_names_a_foreign_path_is_refused(self) -> None:
         project = self.interrupted()

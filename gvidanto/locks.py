@@ -21,7 +21,9 @@ import hashlib
 import json
 import os
 import platform
+import secrets
 import sys
+from pathlib import Path
 from typing import Any, Mapping
 
 from gvidanto import proc
@@ -186,6 +188,42 @@ def left_behind(fields: Mapping[str, Any], age: float, stale_seconds: float) -> 
     return age > (max(stale_seconds, REMOTE_STALE_SECONDS) if who == REMOTE else stale_seconds)
 
 
+def remove_if(path: Path, seen: bytes) -> bool:
+    """Remove a file that still holds ``seen``; ``False``, with the file in place, when it holds something else.
+
+    Between a look and a removal another process may put its own file there.
+    So the file is renamed first, which one process only can do, then read,
+    and put back when it is not the one that was judged.
+    """
+    aside = path.with_name(f"{path.name}.{secrets.token_hex(6)}.gone")
+    try:
+        os.rename(path, aside)
+    except OSError:
+        return False
+    try:
+        found: bytes | None = aside.read_bytes()
+    except OSError:
+        found = None
+    if found == seen:
+        aside.unlink(missing_ok=True)
+        return True
+    put_back(aside, path)
+    return False
+
+
+def put_back(aside: Path, path: Path) -> None:
+    """Give a renamed file its name again, unless somebody took the name meanwhile."""
+    try:
+        os.link(aside, path)  # never replaces
+    except FileExistsError:
+        pass
+    except OSError:  # a file system without hard links
+        if not os.path.lexists(path):
+            os.rename(aside, path)
+            return
+    aside.unlink(missing_ok=True)
+
+
 def fields_of(data: bytes | None) -> dict[str, Any]:
     """What a lock file says; empty when it cannot be read."""
     try:
@@ -209,5 +247,5 @@ def describe(fields: Mapping[str, Any]) -> str:
 
 __all__ = [
     "DEAD", "KEYS", "LIVE", "REMOTE", "REMOTE_STALE_SECONDS", "UNKNOWN", "boot", "describe", "fields_of", "holder",
-    "host", "left_behind", "stamp",
+    "host", "left_behind", "put_back", "remove_if", "stamp",
 ]
