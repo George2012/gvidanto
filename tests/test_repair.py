@@ -134,7 +134,7 @@ class ApplyTest(RepairCase):
         self.lock(self.root / "store.lock", **locks.stamp())
         after = (self.root / "store.lock").read_bytes()
         done = repair.apply(found)
-        self.assertEqual([(item.done, item.text) for item in done], [(False, "the lock changed hands")])
+        self.assertEqual([(item.done, item.text) for item in done], [(False, "it changed hands")])
         self.assertEqual((self.root / "store.lock").read_bytes(), after)
         self.assertFalse((self.root / "store.lock.break").exists())
         self.assertEqual(self.log(self.root), [])
@@ -162,7 +162,97 @@ class ApplyTest(RepairCase):
         self.assertEqual(tree(self.project), before)
 
 
+class ProvenTest(RepairCase):
+    """A start or resume repairs only what a process that is known to be gone left; age is for the owner's word."""
+
+    def cut_off(self, claim: dict[str, Any] | None) -> dict[str, bytes | None]:
+        """An installation that ended in the middle; the project as it is then."""
+        class Crash(BaseException):
+            pass
+
+        fallback.install(self.project, root=ROOT, user_config=self.top / "c")
+        with mock.patch.object(transaction, "_drop", side_effect=Crash()), self.assertRaises(Crash):
+            fallback.uninstall(self.project, root=ROOT)
+        base = self.project / transaction.DIRECTORY
+        if claim is None:
+            (base / "claim.json").unlink()
+        else:
+            (base / "claim.json").write_text(json.dumps(claim), encoding="utf-8")
+        os.utime(base, (946684800, 946684800))
+        return tree(self.project)
+
+    def test_age_alone_repairs_nothing_by_itself(self) -> None:
+        for claim in ({**locks.stamp(), "host": "0" * 16}, {"pid": 1}, None):
+            with self.subTest(claim=claim):
+                before = self.cut_off(claim)
+                self.assertEqual(repair.automatic(self.project, settings=None), [])
+                self.assertEqual(tree(self.project), before)
+                (found,) = [item for item in self.scan() if item.code == "installation"]
+                self.assertEqual((found.proven, found.repair is not None), (False, True))
+                self.assertIn("only its age speaks for it", found.detail)
+                self.assertIn("under .claude/", found.advice)
+                self.assertEqual([item.done for item in repair.apply([found])], [True])  # doctor --fix
+                self.assertFalse((self.project / transaction.DIRECTORY).exists())
+                shutil.rmtree(self.project / ".claude")
+
+    def test_a_directory_that_came_with_a_commit_is_not_repaired_by_itself(self) -> None:
+        self.cut_off(DEAD)
+        real_git(self.project, "add", "-f", transaction.DIRECTORY)
+        before = tree(self.project)
+        self.assertEqual(repair.automatic(self.project, settings=None), [])
+        self.assertEqual(tree(self.project), before)
+        real_git(self.project, "rm", "-r", "-q", "--cached", transaction.DIRECTORY)
+        self.assertEqual([item.done for item in repair.automatic(self.project, settings=None)], [True])
+
+    def test_an_old_directory_of_another_machine_waits_for_the_owner(self) -> None:
+        self.leave_everything()
+        note = next((self.root / quarantine.MAKING).iterdir())
+        note.write_text(json.dumps({**json.loads(note.read_text(encoding="utf-8")), "host": "0" * 16}), encoding="utf-8")
+        os.utime(note, (946684800, 946684800))
+        repair.automatic(self.project, settings=None)
+        self.assertTrue((self.root / self.left).is_dir())
+        repair.apply(self.scan())
+        self.assertFalse((self.root / self.left).exists())
+
+    def test_a_live_guard_that_took_the_place_of_a_dead_one_is_put_back(self) -> None:
+        self.root.mkdir()
+        guard = self.root / "store.lock.break"
+        self.lock(guard)
+        found = [item for item in self.scan() if item.code == "dead_lock"]
+        live = json.dumps(locks.stamp()).encode("utf-8")
+        real = quarantine.replace_file
+
+        def replaced(source: Path, target: Path) -> None:
+            if Path(source) == guard:
+                guard.write_bytes(live)
+            real(source, target)
+
+        with mock.patch.object(quarantine, "replace_file", replaced):
+            self.assertEqual([item.done for item in repair.apply(found)], [False])
+        self.assertEqual(guard.read_bytes(), live)
+        self.assertEqual(self.log(self.root), [])
+
+    def test_removing_a_lock_that_was_judged_never_removes_another_one(self) -> None:
+        path = self.top / "a.lock"
+        path.write_bytes(b"theirs")
+        self.assertFalse(locks.remove_if(path, b"judged"))
+        self.assertEqual(path.read_bytes(), b"theirs")
+        with mock.patch.object(locks.os, "link", side_effect=OSError(1, "no hard links")):
+            self.assertFalse(locks.remove_if(path, b"judged"))
+        self.assertEqual(path.read_bytes(), b"theirs")
+        self.assertTrue(locks.remove_if(path, b"theirs"))
+        self.assertFalse(locks.remove_if(path, b"theirs"))
+        self.assertEqual(sorted(item.name for item in self.top.iterdir() if "lock" in item.name), [])
+
+
 class DoctorTest(RepairCase):
+    def test_the_settings_are_looked_at_without_a_project(self) -> None:
+        self.lock(self.settings / config.LOCK_NAME)
+        shutil.rmtree(self.project / ".git")
+        self.assertEqual(self.status(self.doctor()), {"state.locks": doctor.FAIL, "state.recovery": doctor.NOT_RUN})
+        self.assertEqual([item["done"] for item in self.doctor("--fix")["repairs"]], [True])
+        self.assertEqual(self.status(self.doctor())["state.locks"], doctor.PASS)
+
     def doctor(self, *words: str) -> dict[str, Any]:
         done = run_launcher("doctor", *words, "--repo", str(self.project), "--offline", "--json", cwd=self.top)
         return json.loads(done.stdout)
@@ -234,6 +324,17 @@ class StartTest(Scenario):
         self.engine().status()
         self.assertTrue((root / "store.lock").exists())
 
+
+    def test_the_note_of_a_directory_that_could_not_be_removed_stays(self) -> None:
+        from gvidanto import workspace
+
+        with mock.patch.object(workspace, "clean_checkout", side_effect=ProjectError("full")), \
+                mock.patch.object(workspace, "remove_tree", side_effect=PermissionError(13, "in use")), \
+                self.assertRaises((ProjectError, PermissionError)):
+            self.start()
+        notes = list((self.project / ".gvidanto" / quarantine.MAKING).iterdir())
+        self.assertEqual(len(notes), 1)
+        self.assertTrue(notes[0].name.startswith("reading-"))
 
     def test_a_work_tree_that_was_restored_in_part_is_never_handed_out(self) -> None:
         """A process died while a resume made the work tree again; a commit of it would delete the missing files."""

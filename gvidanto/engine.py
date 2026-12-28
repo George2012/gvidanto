@@ -2884,9 +2884,9 @@ class Engine(recovering.Recovery, Merging, Rounds):
             self._put_in_place(temporary, final)
         except BaseException:
             workspace.remove_tree(temporary)
+            quarantine.made(temporary)  # only when it is really gone: the note proves whose leftover it is
             raise
-        finally:
-            quarantine.made(temporary)
+        quarantine.made(temporary)
         return final
 
     @staticmethod
@@ -2956,9 +2956,9 @@ class Engine(recovering.Recovery, Merging, Rounds):
             self._put_in_place(temporary, final)
         except BaseException:
             workspace.remove_tree(temporary)
+            quarantine.made(temporary)  # only when it is really gone: the note proves whose leftover it is
             raise
-        finally:
-            quarantine.made(temporary)
+        quarantine.made(temporary)
         return final / "tree", commit, True
 
     @staticmethod

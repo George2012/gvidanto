@@ -312,10 +312,10 @@ def _content(project: Path, name: str) -> bytes | None:
     return path.read_bytes() if path.is_file() else None
 
 
-def recover(project: Path) -> str | None:
+def recover(project: Path, *, proven: bool = False) -> str | None:
     """Finish an installation or a removal that was interrupted here; what was done, ``None`` for nothing to do."""
     try:
-        return transaction.recover(Path(project), allowed=_own_path, tidy=_remove_empty)
+        return transaction.recover(Path(project), allowed=_own_path, tidy=_remove_empty, proven=proven)
     except transaction.TransactionError as error:
         raise FallbackRefused(error.message, problems=error.problems) from None
 

@@ -1,9 +1,8 @@
 """What an interrupted command left behind, and the repairs that need no decision.
 
 :func:`scan` reads and lists what it finds. A finding is repaired only when
-the repair is safe (what it touches belongs to Gvidanto), proven (the
-process that left it is gone, :mod:`gvidanto.locks`) and reversible (moved
-into a quarantine or rolled back, never deleted), and every repair is
+the repair is safe (what it touches belongs to Gvidanto) and reversible
+(moved into a quarantine or rolled back, never deleted), and every repair is
 logged in ``repairs.jsonl`` beside what was repaired, with the way back:
 
 * a lock of the run directory or of the settings whose process ended;
@@ -11,10 +10,17 @@ logged in ``repairs.jsonl`` beside what was repaired, with the way back:
 * the line that keeps the run directory out of Git;
 * an installation or removal of the fallback that was cut off.
 
-Everything else is only named with what the owner can do. Nothing here
-changes a file of the project, a setting, a branch, the system or a run.
-``doctor`` calls :func:`scan` alone, ``doctor --fix`` and the start of a
-command that writes call :func:`apply` as well.
+A start or a resume (:func:`automatic`) repairs only what is proven: the
+process that left it is known to be gone (:mod:`gvidanto.locks`). What only
+its age speaks for (another machine, no claim) is repaired by ``doctor
+--fix``, which the owner types after seeing it named. Everything else is
+named with what the owner can do.
+
+Rolling a cut-off change of the fallback back restores the files of the
+installation under ``.claude/``, which the project may have committed; a file
+somebody changed since stops it. No other file of the project, no setting,
+no branch, no run and nothing of the system is changed. ``doctor`` alone
+calls :func:`scan` and changes nothing.
 """
 
 from __future__ import annotations
@@ -28,6 +34,7 @@ from typing import Any, Callable
 from gvidanto import config, locks, proc, quarantine, transaction, workspace
 from gvidanto.clock import Clock, utc_now
 from gvidanto.errors import GvidantoError
+from gvidanto.gitio import Git
 from gvidanto.store import LOCK_GUARD_NAME, LOCK_NAME
 from gvidanto.textutil import dump_json
 
@@ -47,10 +54,12 @@ class Finding:
     detail: str
     advice: str
     repair: Callable[[], str] | None = None
+    #: Whether the process that left it is known to be gone, so that a start or resume may repair it.
+    proven: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {"code": self.code, "where": self.where, "detail": self.detail, "advice": self.advice,
-                "repairable": self.repair is not None}
+                "repairable": self.repair is not None, "proven": self.proven}
 
 
 @dataclass(frozen=True)
@@ -93,8 +102,9 @@ def _move_lock(root: Path, name: str, guard: str, seen: bytes, clock: Clock) -> 
             os.close(handle)
     try:
         if _bytes(path) != seen or locks.holder(locks.fields_of(seen)) != locks.DEAD:
-            raise GvidantoError("the lock changed hands")
-        target = quarantine.put_aside(root, path, LOCK, "its process has ended", clock)
+            raise GvidantoError("it changed hands")
+        # Compared once more after the rename: a guard is replaced by others without any lock around it.
+        target = quarantine.put_aside(root, path, LOCK, "its process has ended", clock, seen=seen)
     finally:
         if held is not None:
             held.unlink(missing_ok=True)
@@ -116,7 +126,7 @@ def _lock_findings(root: Path, shown: str, names: tuple[str, str], clock: Clock)
         if who == locks.DEAD:
             found.append(Finding(
                 LOCK, where, f"held by {locks.describe(fields)}", "the next command that writes takes it over as well",
-                lambda name=name, data=data: _move_lock(root, name, names[1], data, clock)))
+                lambda name=name, data=data: _move_lock(root, name, names[1], data, clock), proven=True))
         else:
             found.append(Finding(
                 LOCK, where, f"held by {locks.describe(fields)}",
@@ -147,10 +157,10 @@ def _exclude(project: Path, root: Path, runner: proc.Runner, clock: Clock) -> st
     return f"added {workspace.EXCLUDE_LINE} to the repository's own exclude file"
 
 
-def _installation(project: Path, clock: Clock) -> str:
+def _installation(project: Path, clock: Clock, proven: bool) -> str:
     from gvidanto import fallback
 
-    done = fallback.recover(project)
+    done = fallback.recover(project, proven=proven)
     root = project / workspace.RUN_DIRECTORY
     if root.is_dir() and not root.is_symlink():
         quarantine.log(root, {"code": INSTALLATION, "done": done or "nothing", "why": "its process has ended",
@@ -158,7 +168,7 @@ def _installation(project: Path, clock: Clock) -> str:
     return done or "it was finished already"
 
 
-def _installation_finding(project: Path, clock: Clock) -> list[Finding]:
+def _installation_finding(project: Path, runner: proc.Runner, clock: Clock) -> list[Finding]:
     from gvidanto import fallback
 
     try:
@@ -173,19 +183,35 @@ def _installation_finding(project: Path, clock: Clock) -> list[Finding]:
         return [] if found.holder == locks.LIVE else [Finding(
             INSTALLATION, transaction.DIRECTORY, f"an {action} did not end, and its process cannot be asked",
             "install-fallback or uninstall-fallback finishes it once it is old enough")]
-    return [Finding(INSTALLATION, transaction.DIRECTORY, f"an {action} was interrupted",
-                    "the next install-fallback or uninstall-fallback finishes it or rolls it back as well",
-                    lambda: _installation(project, clock))]
+    dead = found.holder == locks.DEAD
+    # A directory that Git tracks came with a commit: what its journal says was not written here.
+    done = Git(str(project), runner=runner).read_raw(["ls-files", "-z", "--cached", "--", transaction.DIRECTORY])
+    proven = dead and done.ok and not done.stdout
+    detail = f"an {action} was interrupted"
+    if not dead:
+        detail += "; its process cannot be asked, only its age speaks for it"
+    elif not proven:
+        detail += "; Git tracks its directory, or could not say"
+    return [Finding(INSTALLATION, transaction.DIRECTORY, detail,
+                    "the next install-fallback or uninstall-fallback finishes it or rolls it back as well; this "
+                    "restores files of the installation under .claude/",
+                    lambda: _installation(project, clock, dead), proven=proven)]
 
 
 def scan(
-    project: Path, *, settings: Path | None = None, runner: proc.Runner = proc.run, clock: Clock = utc_now
+    project: Path | None, *, settings: Path | None = None, runner: proc.Runner = proc.run, clock: Clock = utc_now
 ) -> list[Finding]:
-    """What interrupted commands left in ``project`` and in the directory of the settings. Reads only."""
-    project = Path(project)
-    found = _installation_finding(project, clock)
-    root = project / workspace.RUN_DIRECTORY
-    if root.is_dir() and not root.is_symlink():
+    """What interrupted commands left in ``project`` and in the directory of the settings. Reads only.
+
+    Without a project only the settings are looked at.
+    """
+    found: list[Finding] = []
+    root = None
+    if project is not None:
+        project = Path(project)
+        found = _installation_finding(project, runner, clock)
+        root = project / workspace.RUN_DIRECTORY
+    if project is not None and root is not None and root.is_dir() and not root.is_symlink():
         tracked = workspace.tracked_run(project, runner=runner)
         # Files that came with a commit are not the module's: nothing there is judged or repaired.
         if not tracked.paths and tracked.error is None:
@@ -196,7 +222,7 @@ def scan(
                 found.append(Finding(
                     LEFTOVER, shown + name, "a directory a command was filling when it ended" if item.path
                     else "the note of a directory that is gone", "it is never read; it only takes room",
-                    lambda item=item: _leftover(root, item, clock)))
+                    lambda item=item: _leftover(root, item, clock), proven=item.proven))
             for note in sorted((root / workspace.WORK_DIRECTORY).glob("*/.making-*.json")):
                 fields = locks.fields_of(_bytes(note))
                 if locks.holder(fields) != locks.LIVE:
@@ -204,23 +230,21 @@ def scan(
                     found.append(Finding(
                         WORKTREE, (note.parent.relative_to(project) / name).as_posix(),
                         "the work tree of a phase was not made completely", RESUME_ADVICE))
-            from gvidanto.gitio import Git
-
             probe = Git(str(project), runner=runner).read_raw(["check-ignore", "-q", workspace.RUN_DIRECTORY + "/"])
             if probe.returncode == 1:
                 found.append(Finding(
                     EXCLUDE, shown, "Git does not ignore the run directory", "a start or resume adds the line as well",
-                    lambda: _exclude(project, root, runner, clock)))
+                    lambda: _exclude(project, root, runner, clock), proven=True))
     if settings is not None and settings.is_dir():
         found += _lock_findings(settings, "settings directory: ", (config.LOCK_NAME, config.LOCK_GUARD_NAME), clock)
     return found
 
 
-def apply(findings: list[Finding]) -> list[Repaired]:
-    """Carry out the repairs. One that fails is named and stops nothing else."""
+def apply(findings: list[Finding], *, proven_only: bool = False) -> list[Repaired]:
+    """Carry out the repairs, with ``proven_only`` those a start or resume may make. One that fails is named and stops nothing else."""
     done = []
     for item in findings:
-        if item.repair is None:
+        if item.repair is None or (proven_only and not item.proven):
             continue
         try:
             done.append(Repaired(item.code, item.where, True, item.repair()))
@@ -235,7 +259,7 @@ def automatic(
 ) -> list[Repaired]:
     """The repairs before a start or a resume. A command never fails because of them."""
     try:
-        return apply(scan(project, settings=settings, runner=runner, clock=clock))
+        return apply(scan(project, settings=settings, runner=runner, clock=clock), proven_only=True)
     except (GvidantoError, OSError):
         return []
 

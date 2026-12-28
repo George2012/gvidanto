@@ -14,6 +14,12 @@ A tree with a note is judged again before it is used:
   quarantine of the run directory and made anew;
 * anything else: nothing is touched, and what is there is named.
 
+"Gone" is about Git as well: when only the module was killed, its ``git``
+and the filters that one started go on filling the tree. On Linux the module
+looks for a process that works in the tree or a ``git`` that names it.
+Elsewhere nothing may have changed there for a while, longer while an
+``index.lock`` is there.
+
 A partial tree without a note (made by an earlier version) proves nothing
 about who made it: it is only named.
 """
@@ -23,6 +29,7 @@ from __future__ import annotations
 import hashlib
 import os
 import stat
+import sys
 import time
 from pathlib import Path
 from typing import Any
@@ -37,6 +44,10 @@ from gvidanto.textutil import dump_json, quoted_names, write_text_atomic
 STALE_SECONDS = 1800.0
 #: How many files that differ from their commit are looked at for a beginning of it before the copy counts as changed.
 _CUT_LIMIT = 32
+#: How long nothing may have changed when it cannot be seen whether Git still runs, in seconds: with an
+#: ``index.lock``, which Git holds for the whole checkout, and without one.
+QUIET_LOCKED_SECONDS = 600.0
+QUIET_SECONDS = 10.0
 
 
 def note_path(worktree: Path) -> Path:
@@ -73,6 +84,64 @@ def noted(worktree: Path) -> dict[str, Any] | None:
         return {}
 
 
+def _workers(worktree: Path) -> bool | None:
+    """Whether a process works in ``worktree`` or a ``git`` names it; ``None`` when this system does not say.
+
+    Only the working directory of a process and, for a ``git``, its arguments
+    are looked at, and neither is kept.
+    """
+    if not sys.platform.startswith("linux") or not os.path.exists("/proc/self/cwd"):
+        return None
+    place = os.fsencode(os.path.realpath(worktree))
+    names = {place, os.fsencode(os.path.abspath(worktree))}
+    # Twice: a process that starts another one and ends in between is seen the first or the second time.
+    for _ in range(2):
+        for pid in os.listdir("/proc"):
+            if not pid.isdigit() or int(pid) == os.getpid():
+                continue
+            try:
+                where = os.readlink(os.fsencode(f"/proc/{pid}/cwd"))
+                if where == place or where.startswith(place + b"/"):
+                    return True
+                with open(f"/proc/{pid}/comm", "rb") as handle:
+                    if handle.read().strip() != b"git":
+                        continue
+                with open(f"/proc/{pid}/cmdline", "rb") as handle:
+                    if names & set(handle.read().split(b"\0")):
+                        return True
+            except OSError:
+                continue  # it ended, or it is another user's: the Git of the module runs as this one
+    return False
+
+
+def _newest(top: Path) -> float:
+    """The latest change in and below ``top``, in seconds since the epoch; 0 for nothing there."""
+    latest, todo = 0.0, [top]
+    while todo:
+        path = todo.pop()
+        try:
+            latest = max(latest, path.lstat().st_mtime)
+            if path.is_dir() and not path.is_symlink():
+                todo += [Path(item.path) for item in os.scandir(path)]
+        except OSError:
+            continue
+    return latest
+
+
+def _git_at_work(admin: Path | None, worktree: Path) -> str | None:
+    """Why Git may still be making the work tree although the module that started it is gone; else ``None``."""
+    working = _workers(worktree)
+    if working is not None:
+        return "a process still works in it" if working else None
+    locked = admin is not None and (admin / "index.lock").exists()
+    quiet = QUIET_LOCKED_SECONDS if locked else QUIET_SECONDS
+    latest = max([_newest(worktree), *([_newest(admin)] if admin is not None else [])])
+    if time.time() - latest <= quiet:
+        return (f"something changed there within the last {quiet:.0f} s, so the Git command that makes it may still be "
+                "running")
+    return None
+
+
 def _registration(git: Git, project: str, worktree: Path) -> Path | None:
     """Git's own directory for the work tree at ``worktree``, also when the tree is damaged or gone."""
     common = Path(project) / git.read(["rev-parse", "--git-common-dir"]).strip()
@@ -97,6 +166,11 @@ def signs(git: Git, tree: Git, project: str, worktree: Path) -> list[str]:
     admin = _registration(git, project, worktree)
     if admin is None:
         return ["it is not registered as a work tree"]
+    # Without its own .git file Git would answer for the repository around the tree.
+    pointer = worktree / ".git"
+    top = tree.toplevel() if pointer.is_file() and not pointer.is_symlink() else None
+    if top is None or not same_path(top, worktree):
+        return ["its .git file is missing or names another place"]
     found = []
     if (admin / "index.lock").exists():
         found.append("Git was interrupted while it wrote the index (index.lock)")
@@ -185,7 +259,11 @@ def settle(project: str, worktree: Path, branch: str, runner: proc.Runner) -> di
     if note.get("failed") is not True and not locks.left_behind(note, time.time() - noted_at, STALE_SECONDS):
         raise ProjectError(f"{where} is being made by {locks.describe(note)}; nothing was changed. Continue when it "
                            "is there" + ("" if who == locks.LIVE else f", or remove {note_path(worktree).name}"))
-    registered = _registration(git, project, worktree) is not None
+    admin = _registration(git, project, worktree)
+    registered = admin is not None
+    working = _git_at_work(admin, worktree)
+    if working is not None:
+        raise ProjectError(f"{where} is not ready: {working}; nothing was changed. Continue in a while")
     present = os.path.lexists(worktree)
     if present and (worktree.is_symlink() or not worktree.is_dir()):
         raise ProjectError(f"{where} is not a directory" + advice)
@@ -207,8 +285,13 @@ def settle(project: str, worktree: Path, branch: str, runner: proc.Runner) -> di
                                f"{quoted_names(foreign[:5])}" + advice)
         root = quarantine.run_root(worktree)
         assert root is not None
-        quarantine.put_aside(root, worktree, "partial_worktree",
-                             "its creation was interrupted, and it held only files of its commit")
+        try:
+            quarantine.put_aside(root, worktree, "partial_worktree",
+                                 "its creation was interrupted, and it held only files of its commit")
+        except OSError as error:
+            raise ProjectError(f"{where} is incomplete and could not be moved aside "
+                               f"({error.strerror or type(error).__name__}); a program may have a file in it open"
+                               + advice) from None
     if registered:
         workspace.GitWrite(project, runner, env=workspace.no_hook_env()).run(
             ["worktree", "remove", "--force", "-f", str(worktree)])

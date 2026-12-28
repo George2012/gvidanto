@@ -209,6 +209,14 @@ def _no_answer(exc: GitHubError) -> bool:
     return isinstance(exc, (RateLimited, ServerError, TransportError, MalformedResponse))
 
 
+def _no_install(env: Mapping[str, str]) -> dict[str, str]:
+    """``env`` in which no launcher of Windows installs a Python because one is asked for."""
+    kept = {key: value for key, value in env.items()
+            if key.upper() not in ("PYLAUNCHER_ALLOW_INSTALL", "PYLAUNCHER_ALWAYS_INSTALL",
+                                   "PYTHON_MANAGER_AUTOMATIC_INSTALL")}
+    return {**kept, "PYTHON_MANAGER_AUTOMATIC_INSTALL": "false"}
+
+
 class Doctor:
     """Builds a :class:`Report`. All collaborators can be replaced in tests."""
 
@@ -391,7 +399,8 @@ class Doctor:
         proves nothing.
         """
         try:
-            done = self._runner([*command, "-I", "-c", PYTHON_PROBE], env=self._child_env, timeout=PYTHON_TIMEOUT)
+            done = self._runner([*command, "-I", "-c", PYTHON_PROBE], env=_no_install(self._child_env),
+                                timeout=PYTHON_TIMEOUT)
         except ToolMissing:
             return None, "not on PATH"
         except ToolTimeout:
@@ -437,7 +446,7 @@ class Doctor:
             home = None
 
         def scan() -> list[repair.Finding]:
-            return repair.scan(Path(root), settings=home, runner=self._with_env) if root is not None else []
+            return repair.scan(Path(root) if root is not None else None, settings=home, runner=self._with_env)
 
         try:
             findings = scan()
@@ -449,16 +458,15 @@ class Doctor:
             for cap_id, title in (("state.locks", "Locks"), ("state.recovery", "Interrupted commands")):
                 self._skip(report, cap_id, "state", title, f"could not be read: {message}")
             return
-        if root is None:
-            for cap_id, title in (("state.locks", "Locks"), ("state.recovery", "Interrupted commands")):
-                self._skip(report, cap_id, "state", title, "no project was determined")
-            return
         for cap_id, title, mine, nothing in (
             ("state.locks", "Locks", [item for item in findings if item.code == repair.LOCK],
              "no lock was left behind"),
             ("state.recovery", "Interrupted commands", [item for item in findings if item.code != repair.LOCK],
              "nothing was left behind by an interrupted command"),
         ):
+            if not mine and root is None and cap_id == "state.recovery":
+                self._skip(report, cap_id, "state", title, "no project was determined")
+                continue
             if not mine:
                 report.add(Capability(cap_id, "state", title, PASS, nothing))
                 continue
@@ -466,11 +474,12 @@ class Doctor:
             report.add(Capability(
                 cap_id, "state", title, FAIL,
                 "; ".join(f"{item.where}: {item.detail} ({item.advice})" for item in mine)
-                + (". `doctor --fix` moves aside what is proven to be left over and logs it; a start or a resume does "
-                   "the same" if repairable else ""),
+                + (". `doctor --fix` repairs what is named here as interrupted or left over and logs it; a start or a "
+                   "resume does the same where the process is proven to have ended" if repairable else ""),
                 data={"findings": [item.to_dict() for item in mine]},
             ))
-        self._check_installation(report, root)
+        if root is not None:
+            self._check_installation(report, root)
 
     def _check_installation(self, report: Report, root: str) -> None:
         """The version of the fallback copy in the project, and what Git does to line ends there."""
@@ -653,8 +662,9 @@ class Doctor:
         values = resolved.values
         notes = config.coherence(values, resolved.origins)
         report.add(Capability(
-            "settings.conflicts", "settings", "Settings that leave another without effect", PASS,
-            "; ".join(notes) if notes else "none", data={"notes": notes},
+            "settings.conflicts", "settings", "Every setting has an effect", FAIL if notes else PASS,
+            "; ".join(notes) + ". A run starts all the same: the combination is valid" if notes
+            else "no setting leaves another without effect", data={"notes": notes},
         ))
         policy = resolved.policy()
         strict = values["models.mode"] == "strict"

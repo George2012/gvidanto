@@ -202,6 +202,33 @@ class RebuildTest(PartialCase):
         self.assertEqual(content(self.tree)["src/app.py"], b"VALUE = 1\n")
         self.assertEqual(real_git(self.tree, "status", "--porcelain"), "")
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "needs /proc")
+    def test_git_that_goes_on_after_the_module_was_killed_is_left_alone(self) -> None:
+        write(self.project / ".gitattributes", "*.py filter=slow\n")
+        real_git(self.project, "add", ".gitattributes")
+        real_git(self.project, "commit", "--quiet", "-m", "filter")
+        real_git(self.project, "push", "--quiet", "origin", "main")
+        real_git(self.project, "config", "--local", "filter.slow.smudge", "sleep 1; cat")
+        code = (
+            "import sys; sys.path.insert(0, sys.argv[1])\nfrom gvidanto import workspace\n"
+            f"workspace.prepare_phase(sys.argv[2], project_id={PROJECT_ID!r}, phase_id={PHASE_ID!r}, target='main')\n"
+        )
+        child = subprocess.Popen([sys.executable, "-c", code, str(ROOT), str(self.project)])
+        deadline = time.monotonic() + 30
+        while not (self.tree / "README.md").exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        child.kill()  # only the module: its Git goes on
+        child.wait()
+        with self.assertRaises(ProjectError) as caught:
+            self.prepare()
+        self.assertIn("a process still works in it", caught.exception.message)
+        self.assertFalse((self.root / quarantine.QUARANTINE).exists())
+        while partial._workers(self.tree) and time.monotonic() < deadline:
+            time.sleep(0.1)
+        self.assertFalse(self.prepare().created)  # Git finished it: the tree is whole and used as it is
+        self.assertEqual(real_git(self.tree, "status", "--porcelain"), "")
+        self.assertFalse(self.note.exists())
+
     @staticmethod
     def kill_all(child: subprocess.Popen[bytes]) -> None:
         # Git runs in a session of its own, so the processes are found by their parents.
@@ -224,6 +251,49 @@ class RebuildTest(PartialCase):
 
 
 class LeftAloneTest(PartialCase):
+    def test_where_processes_cannot_be_seen_a_recent_change_stops_it(self) -> None:
+        with mock.patch.object(partial, "_workers", return_value=None):
+            admin = self.stopped()
+            self.assert_left_alone("changed there within the last 600 s")
+            for age, made in ((partial.QUIET_LOCKED_SECONDS - 60, False), (partial.QUIET_LOCKED_SECONDS + 60, True)):
+                then = time.time() - age
+                for top in (self.tree, admin):
+                    for path in [top, *top.rglob("*")]:
+                        os.utime(path, (then, then))
+                if made:
+                    self.assertTrue(self.prepare().created)
+                else:
+                    self.assert_left_alone("600 s")
+
+    def test_a_tree_without_its_git_file_is_not_whole(self) -> None:
+        """Git would answer for the repository around it, whose files are all there."""
+        self.prepare()
+        self.begun()
+        (self.tree / ".git").unlink()
+        (self.tree / "src" / "app.py").unlink()
+        self.assertTrue(self.prepare().created)
+        self.assert_made()
+        (self.tree / ".git").unlink()
+        with self.assertRaises(ProjectError) as caught:
+            self.prepare()
+        self.assertIn(".git file is missing", caught.exception.message)
+
+    def test_a_tree_that_cannot_be_moved_is_named_and_logged_once(self) -> None:
+        self.stopped()
+        before = content(self.tree)
+        with mock.patch.object(quarantine, "replace_file", side_effect=PermissionError(13, "in use")):
+            for _ in range(3):
+                with self.assertRaises(ProjectError) as caught:
+                    self.prepare()
+                self.assertIn("could not be moved aside (in use)", caught.exception.message)
+                self.assertIn("Nothing was changed", caught.exception.message)
+        self.assertEqual(content(self.tree), before)
+        lines = (self.root / quarantine.LOG_NAME).read_text(encoding="utf-8").splitlines()
+        self.assertEqual([(json.loads(line)["done"], json.loads(line)["not_moved"]) for line in lines],
+                         [(False, f"work/{PROJECT_ID}/{PHASE_ID}")])
+        self.assertEqual(list((self.root / quarantine.QUARANTINE).iterdir()), [])
+        self.assertTrue(self.prepare().created)
+
     def test_an_edited_a_new_and_a_foreign_file_stop_it(self) -> None:
         for name, data in (("src/app.py", b"VALUE = 2\n"), ("notes.txt", b"mine\n"), ("src/new/deep.txt", b""),
                            ("README.md", b"one\nmore\n")):

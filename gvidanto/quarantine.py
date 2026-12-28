@@ -25,10 +25,13 @@ from typing import Any, Iterator
 
 from gvidanto import locks
 from gvidanto.clock import Clock, utc_now
+from gvidanto.errors import GvidantoError
 from gvidanto.textutil import dump_json, replace_file, write_text_atomic
 
 RUN_DIRECTORY = ".gvidanto"
 MAKING, QUARANTINE, LOG_NAME = "making", "quarantine", "repairs.jsonl"
+#: In each directory of the quarantine: what lies there and why.
+ABOUT = "about.json"
 
 #: The names of the directories that are made this way: the checkout of a check, the snapshot of a review,
 #: the files a Planner reads.
@@ -96,6 +99,8 @@ class Leftover:
 
     note: Path
     path: Path | None
+    #: Whether its process is known to be gone. Otherwise the age alone speaks for it.
+    proven: bool = False
 
 
 def leftovers(root: Path) -> Iterator[Leftover]:
@@ -119,7 +124,7 @@ def leftovers(root: Path) -> Iterator[Leftover]:
         ):
             continue
         if locks.left_behind(fields, age, STALE_SECONDS):
-            yield Leftover(note, path if path.is_dir() else None)
+            yield Leftover(note, path if path.is_dir() else None, locks.holder(fields) == locks.DEAD)
 
 
 # -- moving aside ---------------------------------------------------------------------------
@@ -135,21 +140,53 @@ def log(root: Path, entry: dict[str, Any], clock: Clock = utc_now) -> None:
         os.close(handle)
 
 
-def put_aside(root: Path, path: Path, code: str, why: str, clock: Clock = utc_now) -> Path:
-    """Rename ``path``, which lies in ``root``, into the quarantine there, and log it. Returns the new place."""
+def _last(root: Path) -> dict[str, Any]:
+    """The newest line of the log; empty when there is none."""
+    try:
+        lines = (root / LOG_NAME).read_bytes().splitlines()
+    except OSError:
+        return {}
+    return locks.fields_of(lines[-1]) if lines else {}
+
+
+def put_aside(
+    root: Path, path: Path, code: str, why: str, clock: Clock = utc_now, *, seen: bytes | None = None
+) -> Path:
+    """Rename ``path``, which lies in ``root``, into the quarantine there, and log it. Returns the new place.
+
+    With ``seen`` only a file that holds exactly that is moved: it is read
+    after the rename, and put back when another process replaced it since.
+    A move that fails (an open file on Windows) raises ``OSError``, leaves
+    everything in place and is logged once as not done, however often it is
+    tried.
+    """
     folder = root / QUARANTINE / f"{code}-{secrets.token_hex(4)}"
     folder.mkdir(parents=True)
-    target = folder / path.name
+    target, about = folder / path.name, folder / ABOUT
     was = path.relative_to(root).as_posix()
-    # The log comes first: a crash in between leaves a line about a move that is easy to check, not a file
-    # that is gone without a word.
-    log(root, {"code": code, "moved": was, "to": target.relative_to(root).as_posix(), "why": why,
-               "undo": "move it back to where it was"}, clock)
-    replace_file(path, target)
+    entry = {"code": code, "moved": was, "to": target.relative_to(root).as_posix(), "why": why,
+             "undo": "move it back to where it was"}
+    try:
+        # Beside the thing itself, so that a crash before the log is written leaves it explained.
+        write_text_atomic(about, dump_json(entry))
+        replace_file(path, target)
+    except OSError as error:
+        about.unlink(missing_ok=True)
+        folder.rmdir()
+        failed = {"code": code, "not_moved": was, "done": False, "why": error.strerror or type(error).__name__}
+        if {key: value for key, value in _last(root).items() if key != "at"} != failed:
+            log(root, failed, clock)
+        raise
+    if seen is not None and target.read_bytes() != seen:
+        locks.put_back(target, path)
+        about.unlink(missing_ok=True)
+        folder.rmdir()
+        raise GvidantoError("it changed hands")
+    log(root, entry, clock)
     return target
 
 
 __all__ = [
-    "LOG_NAME", "Leftover", "MAKING", "PREFIXES", "QUARANTINE", "leftovers", "log", "made", "make", "put_aside",
+    "ABOUT", "LOG_NAME", "Leftover", "MAKING", "PREFIXES", "QUARANTINE", "leftovers", "log", "made", "make", "put_aside",
     "run_root",
 ]

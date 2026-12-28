@@ -322,6 +322,16 @@ class SettingsTest(unittest.TestCase):
                 self.assertEqual(call.env["GIT_TERMINAL_PROMPT"], "0")
         self.assertEqual(report.to_dict()["mutations"], 0)
 
+    def test_a_setting_without_effect_is_a_finding_that_blocks_nothing(self) -> None:
+        scenario = Scenario(self)
+        self.assertEqual(cap(scenario.run(offline=True), "settings.conflicts").status, doctor.PASS)
+        config.set_value("review.max_rounds", "2", project=scenario.project, home=scenario.config_home,
+                         runner=scenario.runner)
+        report = scenario.run(offline=True)
+        found = cap(report, "settings.conflicts")
+        self.assertEqual((found.status, found.blocking, report.blocking), (doctor.FAIL, False, []))
+        self.assertIn("review.max_rounds 2 ends a phase before the expert's analysis", found.detail)
+
     def test_saved_settings_are_read_from_both_layers(self) -> None:
         scenario = Scenario(self)
         self.save(scenario, "user", layer_text({"recovery.auto": False, "reports.detail": "brief"}))
@@ -650,6 +660,16 @@ class PythonCommandTest(unittest.TestCase):
                 self.assertEqual((python.status, python.blocking), (doctor.FAIL, True))
                 self.assertIn("python3: " + text, python.detail)
                 self.assertEqual(report.blocking, ["env.python_command"])
+
+    def test_asking_for_a_python_never_installs_one(self) -> None:
+        with mock.patch.dict(os.environ, {"PYLAUNCHER_ALLOW_INSTALL": "1", "PYTHON_MANAGER_AUTOMATIC_INSTALL": "true"}):
+            scenario = Scenario(self)
+            scenario.run(offline=True)
+        probes = [call for call in scenario.runner.calls if is_python_probe(call.argv)]
+        self.assertEqual(len(probes), 3)
+        for call in probes:
+            self.assertFalse("PYLAUNCHER_ALLOW_INSTALL" in call.env, "the launcher may install")
+            self.assertEqual(call.env.get("PYTHON_MANAGER_AUTOMATIC_INSTALL"), "false")
 
     def test_the_real_command_answers_with_its_version(self) -> None:
         version, text = doctor.Doctor()._python_command((sys.executable,))
