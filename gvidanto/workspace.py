@@ -26,7 +26,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
-from gvidanto import proc
+from gvidanto import partial, proc
 from gvidanto.errors import GitError, ProjectError, ReadOnlyViolation, ToolMissing, ToolTimeout, UsageError
 from gvidanto.gitio import Git, is_branch_name
 from gvidanto.paths import same_path
@@ -241,6 +241,12 @@ def _tree_holds_its_branch(positional: Sequence[str]) -> str | None:
     return None
 
 
+def _tree_is_gone(positional: Sequence[str]) -> str | None:
+    if os.path.lexists(positional[0]):
+        return "a work tree that exists is never removed"
+    return None
+
+
 # -- the allowlist -----------------------------------------------------------
 
 
@@ -294,6 +300,13 @@ ALLOWED_FORMS: tuple[_Form, ...] = (
         "worktree add", ("worktree", "add"),
         flags=_flags("--quiet"),
         positional=(_phase_tree_path, _phase_branch_name), relation=_tree_holds_its_branch,
+    ),
+    # Ends the registration of a phase work tree that was moved away (``gvidanto.partial``): Git keeps one that
+    # was interrupted locked, which takes both options. It never deletes a file: the directory must be gone.
+    _Form(
+        "worktree remove", ("worktree", "remove"),
+        flags=_flags("--force", "-f"), required=_flags("--force", "-f"),
+        positional=(_phase_tree_path,), relation=_tree_is_gone,
     ),
     _Form("add", ("add",), flags=_flags("-A"), required=_flags("-A"), place=_PHASE_TREE),
     _Form(
@@ -889,6 +902,7 @@ def prepare_phase(
     if top is None or not same_path(top, root):
         raise ProjectError(f"not the top directory of a Git work tree: {root}")
 
+    partial.settle(root, path, branch, runner)
     registered = _registered_branch(git, path)
     exists = _commit_of(git, f"refs/heads/{branch}") is not None
     if registered is not _ABSENT:
@@ -896,6 +910,7 @@ def prepare_phase(
             raise ProjectError(f"the work tree at {path} is not on the phase branch {branch}")
         if not path.is_dir():
             raise ProjectError(f"the work tree at {path} is registered but missing; run `git worktree prune`")
+        partial.refuse_partial(root, path, runner)
         return PhaseWork(branch, path, _fork_point(git, branch, target, remote), False)
     if os.path.lexists(path) and (not path.is_dir() or any(path.iterdir())):
         raise ProjectError(f"{path} exists and is not the work tree of this phase")
@@ -908,8 +923,19 @@ def prepare_phase(
         base = _fresh_target(root, git, target, remote, fetch, runner)
         ensure_excluded(root, runner=runner)
         write.run(["branch", "--no-track", branch, base])
-    write.run(["worktree", "add", "--quiet", str(path), branch])
+    _add_worktree(write, path, branch, str(_commit_of(git, f"refs/heads/{branch}")))
     return PhaseWork(branch, path, base, True)
+
+
+def _add_worktree(write: GitWrite, path: Path, branch: str, sha: str) -> None:
+    """Make the work tree, with a note beside it until it is whole (:mod:`gvidanto.partial`)."""
+    partial.begin(path, branch, sha)
+    try:
+        write.run(["worktree", "add", "--quiet", str(path), branch])
+    except BaseException:
+        partial.failed(path)
+        raise
+    partial.end(path)
 
 
 def restore_phase(
@@ -941,7 +967,14 @@ def restore_phase(
     top = git.toplevel()
     if top is None or not same_path(top, root):
         raise ProjectError(f"not the top directory of a Git work tree: {root}")
-    if _commit_of(git, f"refs/heads/{branch}") is not None or _registered_branch(git, path) is not _ABSENT:
+    noted = partial.noted(path)
+    if noted is not None and partial.settle(root, path, branch, runner) is None:
+        return PhaseWork(branch, path, sha, False)  # it was whole after all
+    begun = noted is not None and noted.get("sha") == sha
+    if (
+        (_commit_of(git, f"refs/heads/{branch}") is not None and not begun)
+        or _registered_branch(git, path) is not _ABSENT
+    ):
         raise ProjectError(f"the branch {branch} or its work tree exists in this checkout; nothing is restored over it")
     if os.path.lexists(path) and (not path.is_dir() or any(path.iterdir())):
         raise ProjectError(f"{path} exists and is not the work tree of this phase")
@@ -956,8 +989,10 @@ def restore_phase(
         raise GitError(f"the recorded commit {sha[:12]} of {branch} is neither in this checkout nor on {remote}")
     ensure_excluded(root, runner=runner)
     write = GitWrite(root, runner, env=no_hook_env())
-    write.run(["branch", "--no-track", branch, sha])
-    write.run(["worktree", "add", "--quiet", str(path), branch])
+    partial.begin(path, branch, sha)
+    if _commit_of(git, f"refs/heads/{branch}") is None:
+        write.run(["branch", "--no-track", branch, sha])
+    _add_worktree(write, path, branch, sha)
     return PhaseWork(branch, path, sha, True)
 
 

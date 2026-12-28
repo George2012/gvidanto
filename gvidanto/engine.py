@@ -28,14 +28,13 @@ import copy
 import os
 import re
 import secrets
-import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping
 
-from gvidanto import actions, agentio, briefs, ghapi, ghrest, guide, intake, journal, models, paths, proc
-from gvidanto import render
+from gvidanto import actions, agentio, briefs, ghapi, ghrest, guide, intake, journal, models, partial, paths, proc
+from gvidanto import quarantine, render
 from gvidanto import grants as rights
 from gvidanto import lease as leases
 from gvidanto import loop as loops
@@ -1689,14 +1688,18 @@ class Engine(recovering.Recovery, Merging, Rounds):
         record = state["execution"]["phases"].get(current) if current is not None else None
         if record is None or record["branch"] is None or record["stage"] in ("READY", "DONE", "STOPPED"):
             return []
-        if len(self._missing_work(state)) != 2:
+        if len(self._missing_work(state)) != 2 and partial.noted(self._worktree(record)) is None:
             return []  # one of them is here: what is missing is named, not recreated (missing_work)
         sha = record["head_sha"] or record["base_sha"]
         try:
-            workspace.restore_phase(self.project, project_id=state["project_id"], phase_id=str(current), sha=sha,
-                                    runner=self.runner)
+            work = workspace.restore_phase(self.project, project_id=state["project_id"], phase_id=str(current),
+                                           sha=sha, runner=self.runner)
         except (GitError, ProjectError) as error:
+            if partial.noted(self._worktree(record)) is not None:
+                raise  # an incomplete work tree that is not replaced: the owner is told what is there (F17)
             return [{"event": "work_not_restored", "phase": current, "reason": error.message}]
+        if not work.created:
+            return []
         return [{"event": "work_restored", "phase": current, "branch": record["branch"], "sha": sha}]
 
     def _existing_run(self, active: str, wanted: dict[str, Any]) -> Result:
@@ -2845,7 +2848,7 @@ class Engine(recovering.Recovery, Merging, Rounds):
         run.mkdir(parents=True, exist_ok=True)
         # Built next to its place and moved there when complete, so that a
         # half-made snapshot is never taken for a whole one.
-        temporary = Path(tempfile.mkdtemp(prefix="snapshot-", dir=run))
+        temporary = quarantine.make("snapshot-", run)
         try:
             workspace.clean_checkout(
                 self.project, record["head_sha"], temporary / "tree", keep_git=False, runner=self.runner
@@ -2858,6 +2861,8 @@ class Engine(recovering.Recovery, Merging, Rounds):
         except BaseException:
             workspace.remove_tree(temporary)
             raise
+        finally:
+            quarantine.made(temporary)
         return final
 
     @staticmethod
@@ -2917,7 +2922,7 @@ class Engine(recovering.Recovery, Merging, Rounds):
             )
         area.mkdir(parents=True, exist_ok=True)
         # Built next to its place and moved there when complete, like the snapshot of a review.
-        temporary = Path(tempfile.mkdtemp(prefix="reading-", dir=area))
+        temporary = quarantine.make("reading-", area)
         try:
             workspace.clean_checkout(self.project, commit, temporary / "tree", keep_git=False, runner=self.runner)
             write_text_atomic(temporary / "target.json", dump_json({"target": target, "sha": commit}))
@@ -2928,6 +2933,8 @@ class Engine(recovering.Recovery, Merging, Rounds):
         except BaseException:
             workspace.remove_tree(temporary)
             raise
+        finally:
+            quarantine.made(temporary)
         return final / "tree", commit, True
 
     @staticmethod
@@ -3082,6 +3089,10 @@ class Engine(recovering.Recovery, Merging, Rounds):
             fix = record["pending_fix"] or {}
             stem = action_key(state, pending)
             worktree = self._worktree(record)
+            if partial.noted(worktree) is not None:
+                # Its creation was interrupted: a commit of it would delete the files that are missing (F17).
+                raise StateError(f"the work tree of phase {phase_id} was not made completely; /gvidanto:resume "
+                                 "completes it or names what stands in the way")
             brief_text = briefs.implement(state, phase_id, {"worktree": str(worktree)})
             inputs["worktree"] = str(worktree)
             inputs["kind"] = "fix" if record["stage"] == "FIX" else "implement"
