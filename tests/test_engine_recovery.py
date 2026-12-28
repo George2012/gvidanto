@@ -818,13 +818,15 @@ class ResultDuringModelWaitTest(Runs):
         self.assertEqual(self.state()["execution"]["phases"]["P1"]["stage"], "REVIEW")
 
     def test_a_paid_wait_offers_the_result_still_out_exactly_while_it_is_accepted(self) -> None:
-        """After the record it is; after a resume, or a wake-up that led back into the wait, it is not."""
+        """After the record it is, also under a limit of the whole run and past a wake-up; after a resume it is not."""
         def shared_then_woken() -> None:
             self.clock.advance(6 * HOUR)
-            self.engine(session=WAKE).continue_run()
+            with self.assertRaises(NotContinued):  # it could only lead into the same wait, and lose the result
+                self.engine(session=WAKE).continue_run()
 
         for name, shared, then in (("recorded", False, lambda: None),
                                    ("resumed", False, lambda: self.engine(session="session-one").resume()),
+                                   ("a limit on top", False, lambda: self.engine(session="a-terminal").limit()),
                                    ("woken", True, shared_then_woken)):
             with self.subTest(after=name):
                 self.setUp()
@@ -836,7 +838,7 @@ class ResultDuringModelWaitTest(Runs):
                 shown = self.engine(session="a-terminal").status()
                 views = (self.root / "projects" / "demo-1" / "STATUS.md").read_text(encoding="utf-8")
                 self.assertEqual(shown.state["wait"], "WAIT_LIMIT")
-                self.assertIn(render.PAID_WAIT, shown.text)
+                self.assertIn(render.PAID_WAIT[1:], shown.text)
                 self.assertIn("close this run and start another one", shown.text)
                 offered = "is still accepted and may end this wait" in shown.text
                 self.assertEqual("is still accepted and may end this wait" in views, offered)
@@ -845,10 +847,11 @@ class ResultDuringModelWaitTest(Runs):
                     "REVIEW", review.action["expected_revision"], json.dumps(report(review.action["inputs"])))
                 if offered:
                     late()
-                    self.assertIsNone(self.state()["limit"])
+                    self.assertEqual(self.state()["recovery"]["attempts"], 0)
+                    self.assertEqual(self.state()["limit"] is None, name == "recorded")  # a limit of the run stays
                 else:
                     self.assert_refused(StaleRevision, late)
-                self.assertEqual(offered, name == "recorded")
+                self.assertEqual(offered, name != "resumed")
 
     def test_a_paused_run_with_only_paid_models_left_is_continued_by_resume(self) -> None:
         self.to_review(model_strict="opus")
@@ -951,6 +954,10 @@ class ModelWaitTextTest(Runs):
             "unavailable": [((), {"model": name, "reason": "unavailable"}) for name in ("fable", "opus", "sonnet")],
             "paid": [((), {"model": name, "reason": "paid"}) for name in ("fable", "opus", "sonnet")],
         }
+        records["paid, then a limit"] = [*records["paid"], ((), {})]
+        records["paid, then a shared limit"] = [*records["paid"], ((T5,), {"shared": True})]
+        records["a limit, then paid"] = [((), {}), *records["paid"]]
+        records["two paid, then a limit"] = [*records["paid"][:2], ((), {})]
         for stage in ("SURVEY", "PLAN", "EXEC"):
             for granted, auto, paused, used in ((True, True, False, 0), (False, True, False, 0), (True, False, False, 0),
                                                 (True, True, True, 0), (True, True, False, 3), (True, True, False, 2)):
@@ -983,7 +990,9 @@ class ModelWaitTextTest(Runs):
                         except NotContinued:
                             went_on = False
                         self.assertEqual(went_on, promised, shown.text)
-                        if not promised and name != "paid":
+                        final = name.startswith("paid") or name.endswith("then paid")
+                        self.assertEqual(render.PAID_WAIT[1:] in shown.text, final and not paused, shown.text)
+                        if not promised and not final:
                             self.engine(session="session-nine").resume()  # the way out the text names works
                             self.assertIsNone(self.state()["limit"])
 

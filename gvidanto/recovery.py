@@ -745,6 +745,11 @@ class Recovery:
         A recorded time is when the module tries again, never proof that
         the limit is over.
         """
+        if model_wait(state)[0] == "paid":
+            # Whatever the recorded limit covers: past it the run could only wait for these models, and the
+            # wake-up would use up an attempt and give up a result that is still out.
+            raise NotContinued(f"the run {active!r} waits for a model: {render.PAID_WAIT}: "
+                               f"{render.paid_way_out(state)}; nothing was continued")
         ready, again = self._limit_ready(state, now)
         if not ready:
             limit = state["limit"]
@@ -756,9 +761,6 @@ class Recovery:
                 if again is not None
                 else "no time is recorded at which it could be tried again"
             )
-            if state["limit"]["scope"] == "model" and model_wait(state)[0] == "paid":
-                raise NotContinued(f"the run {active!r} waits for a model: {render.PAID_WAIT}: "
-                                   f"{render.paid_way_out(state)}; nothing was continued")
             raise NotContinued(
                 f"the run {active!r} waits at a Claude usage limit: {when}; nothing was continued. The owner can "
                 "continue at any time with /gvidanto:resume"

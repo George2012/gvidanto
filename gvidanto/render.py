@@ -576,12 +576,19 @@ def manual_recovery(state: dict[str, Any], now: str | None = None) -> str | None
 
 
 def _model_wait(state: dict[str, Any]) -> tuple[str | None, str | None]:
-    """What ends a wait for models (``recovery.model_wait``); ``(None, None)`` for any other wait."""
-    if _policy(state) is None or _dict(state.get("limit")).get("scope") != "model":
+    """What ends a wait for models (``recovery.model_wait``); ``(None, None)`` for any other wait.
+
+    A limit of the whole run may be recorded on top of models that all need
+    paid credits. What follows that limit is then the same wait nothing
+    ends, so it is named whatever the recorded limit covers.
+    """
+    limit = state.get("limit")
+    if _policy(state) is None or not isinstance(limit, dict):
         return None, None
     from gvidanto.recovery import model_wait  # the recovery module writes with this one
 
-    return model_wait(state)
+    found = model_wait(state)
+    return found if limit.get("scope") == "model" or found[0] == "paid" else (None, None)
 
 
 def _paid_wait(state: dict[str, Any]) -> bool:
@@ -699,7 +706,7 @@ def _limit_lines(state: dict[str, Any], now: str | None) -> list[str]:
         return []
     kind, _ = _model_wait(state)
     if kind == "paid":
-        return [f"The limit covers: {_SCOPE_WORDS['model']}. {PAID_WAIT[0].upper()}{PAID_WAIT[1:]}: {paid_way_out(state)}."]
+        return [f"The limit covers: {_SCOPE_WORDS.get(limit.get('scope'), 'not known')}. {PAID_WAIT[0].upper()}{PAID_WAIT[1:]}: {paid_way_out(state)}."]
     ways = [f"{RESUME_COMMAND} at any time"]
     if manual_recovery(state, now) is None:
         if kind == "cooldown":
