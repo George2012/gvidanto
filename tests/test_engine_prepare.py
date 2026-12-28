@@ -1277,6 +1277,7 @@ class StartTest(Scenario):
             "waiting": {
                 "condition": "WORKING", "state": None, "since": None, "observation": None,
                 "next_step": "the Planner reads the task and the repository and prepares the questions",
+                "next_actor": "agent", "acts_next": "agent: planner", "standing": None,
                 "wake_up": "the result of the issued action, submitted by the Manager", "issued": issued,
                 "limit_until": None, "continue_with": "/gvidanto:resume",
                 "models": {"mode": "auto", "priority": ["fable", "opus", "sonnet"],
@@ -1305,7 +1306,7 @@ class StartTest(Scenario):
         self.assertEqual(self.events("run_started")[0]["backend"], "sim")
         # Nothing outside .gvidanto/ changed, and Git does not see the directory.
         self.assert_untouched()
-        self.assertEqual(sorted(path.name for path in self.root.iterdir()), ["gvidanto.json", "projects", "run"])
+        self.assertEqual(sorted(path.name for path in self.root.iterdir()), ["HISTORY.md", "gvidanto.json", "history", "projects", "run"])
         inputs = result.action["inputs"]
         self.assertEqual(inputs["agent"], "gvidanto:planner")
         self.assertEqual(inputs["agent_fallback"], "gvidanto-planner")
