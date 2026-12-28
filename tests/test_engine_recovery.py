@@ -739,6 +739,33 @@ class ModelReportTest(Runs):
         self.assertEqual(again.action["inputs"]["model"], "fable")
         self.assertEqual(self.note(self.report(again)).action["inputs"]["model"], "opus")
 
+    def test_the_owner_s_record_of_a_model_moves_no_run_that_nobody_holds(self) -> None:
+        """`limit --model` from a terminal: no lease, no agent, no step of the module; resume goes on afterwards."""
+        self.started_as()
+        self.clock.advance(3 * HOUR)  # the Manager is gone and its lease is over
+        shown = self.engine(session="a-terminal").limit(model="fable")
+        self.assertIn("read-only", " ".join(shown.guide))
+        self.assertNotEqual(leases_module.holder(self.state(), self.clock()), "a-terminal")
+        self.assertEqual(self.recovery()["skipped"]["fable"]["reason"], "limit")
+        self.assertEqual(self.names("model_switched"), [])
+        # The same record again says the same and moves nothing either.
+        self.engine(session="a-terminal").limit(model="fable")
+        resumed = self.note(self.engine(session="session-two").resume())
+        self.assertEqual((resumed.action["action"], self.state()["lease"]["owner"]), ("SURVEY", "session-two"))
+
+    def test_the_owner_s_record_performs_no_pending_step_of_the_module(self) -> None:
+        result = self.to_implement()
+        write(Path(result.action["inputs"]["worktree"]) / "app.py", APP + BYE)
+        engine = self.engine()
+        engine._perform = lambda *args: (_ for _ in ()).throw(KeyboardInterrupt())  # type: ignore[method-assign]
+        with self.assertRaises(KeyboardInterrupt):  # killed once the result was saved, before the checks ran
+            engine.submit("IMPLEMENT", result.action["expected_revision"], json.dumps({"summary": "bye was added"}))
+        self.clock.advance(3 * HOUR)
+        stage = self.state()["execution"]["phases"]["P1"]["stage"]
+        self.engine(session="a-terminal").limit(model="fable")
+        state = self.state()
+        self.assertEqual((state["execution"]["phases"]["P1"]["stage"], state["operations"]), (stage, []))
+
     def test_a_save_that_slips_in_after_the_check_wins(self) -> None:
         first = self.started_as()
         engine = self.engine(session="session-one")

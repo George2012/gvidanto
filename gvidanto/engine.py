@@ -1823,6 +1823,7 @@ class Engine(recovering.Recovery):
         state = self.store.load(active)
         now = self.clock()
         self._lease_free(state, now)  # refused while another manager holds the run
+        self._owner_resumes = True
         self._refuse_strict(state)
         for event in self._restore_work(state):
             # Only this checkout changed: the journal says so, the state stays as it is.

@@ -47,9 +47,9 @@ from gvidanto.errors import ToolTimeout
 #: The largest event that is read; a larger one is ignored.
 MAX_INPUT_BYTES = 64 * 1024
 
-#: Seconds all programs of one hook may take together, below the timeout ``hooks/hooks.json`` gives the
-#: host: a hook the host ends in the middle of a push would leave the lock of the store behind.
-TIME_BUDGET = 40.0
+#: Seconds all programs of one hook may take together, for each hook below the timeout ``hooks/hooks.json``
+#: gives the host: a hook the host ends in the middle of a push would leave the lock of the store behind.
+TIME_BUDGET = {"stop-failure": 40.0, "session-start": 5.0}
 
 #: The events this module answers, by the name ``gvidanto hook`` takes, with the name the host gives them.
 EVENTS = {"stop-failure": "StopFailure", "session-start": "SessionStart"}
@@ -143,7 +143,7 @@ def _handle(name: str, data: bytes, engine: Callable[..., Any] | None) -> dict[s
         from gvidanto.engine import Engine as engine  # imported here: most hooks end above this line
 
         # An identifier that cannot name a manager is refused by the engine; the caller answers "ignored".
-        made = engine(project, session=session, runner=bounded(proc.run, TIME_BUDGET))
+        made = engine(project, session=session, runner=bounded(proc.run, TIME_BUDGET[name]))
     else:
         made = engine(project, session=session)
     if name == "stop-failure":

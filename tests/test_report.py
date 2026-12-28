@@ -600,7 +600,6 @@ class ModelsAndRecoveryTest(RecordsCase):
         report.check_shareable(summary)
         shared = summary["runs"][0]["models"]
         self.assertEqual(shared, {
-            "recovery": "auto",
             "switches": {"fallback": 1, "returned": 1},
             "skipped": {"limit": 1, "unavailable": 0, "paid": 0},
             "limits": {"recorded": 2, "by_scope": {"unknown": 1, "shared": 1, "model": 0},
@@ -629,12 +628,12 @@ class ModelsAndRecoveryTest(RecordsCase):
             {"roles": {"reviewer": 1}},                 # a role as a field name
             {"note": "the limit came back at noon"},    # free text
             {"mode": "custom"},                         # a word of the private settings
+            {"recovery": "manual"},                     # the same: how the owner set recovery
             {"limit_wait": "about an hour"},            # a duration that is not a bucket
             {"limit_wait": 3600.5},
         ):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 report.check_shareable({**summary, "runs": [{**summary["runs"][0], "models": {**shared, **change}}]})
-        report.check_shareable({**summary, "runs": [{**summary["runs"][0], "models": {**shared, "recovery": "manual"}}]})
 
     def test_the_cli_carries_the_whole_section_whatever_the_display(self) -> None:
         code, out = self.cli("--repo", str(self.demo_project), "--at", NOW, "--json")

@@ -496,6 +496,14 @@ class HooksAndSettingsDisclosureTest(unittest.TestCase):
             if line.startswith("|") and (number == 0 or not lines[number - 1].startswith("|")):
                 self.assertTrue(lines[number + 1].startswith("| ---"), f"line {number + 1}: {line[:60]}")
 
+    def test_no_document_says_that_a_skill_approves_the_limit_command(self) -> None:
+        for name in ("docs/DECISIONS.md", "docs/GUIDE.md", "docs/SPEC.md", "docs/STATUS.md", "docs/PRIVACY.md",
+                     "SECURITY.md", "README.md"):
+            flat = " ".join(text_of(name).split())
+            for phrase in ("also approves `limit`", "now approves `limit`", "records it with `limit --model`"):
+                with self.subTest(document=name, phrase=phrase):
+                    self.assertNotIn(phrase, flat)
+
     def test_the_skills_approve_what_the_privacy_page_lists(self) -> None:
         """The page names the commands start and resume approve; the frontmatter is the fact."""
         flat = " ".join(text_of("docs/PRIVACY.md").split())

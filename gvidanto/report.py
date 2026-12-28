@@ -1268,7 +1268,6 @@ def share(report: dict[str, Any], *, env: dict[str, str] | None = None) -> dict[
             # Counts and fixed words only: no model order, no list of a role, no alias and no model of the
             # Manager's session, which are the owner's own settings.
             "models": {
-                "recovery": section["policy"]["recovery"],
                 "switches": dict(section["switches"]),
                 "skipped": dict(section["skipped"]),
                 "limits": {"recorded": section["limits"]["recorded"],
@@ -1300,7 +1299,7 @@ def share(report: dict[str, Any], *, env: dict[str, str] | None = None) -> dict[
 
 _SHARE_WORDS = frozenset(
     {*CLASSES, *OUTCOMES, *WAIT_REASONS, *(name for _, name in BUCKETS), LONGEST_BUCKET, *OBSERVATIONS,
-     "active", "archived", "full", "partial", "none", "windows", "macos", "linux", "other", *RECOVERY_MODES}
+     "active", "archived", "full", "partial", "none", "windows", "macos", "linux", "other"}
 )
 _VERSION = re.compile(r"^[0-9]+(?:\.[0-9]+){1,2}(?:[a-z0-9.+-]*)\Z")
 

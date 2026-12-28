@@ -922,12 +922,15 @@ the action was issued at; it waits for exactly that agent action and is neither
 paused nor at a limit; and the model is the one that action was issued with. A
 report of another session, a second or late copy of one, and a report about
 any other model are refused and change nothing. When the run was only saved in
-between, as by a session start that a hook noted, the guide has the Manager ask
-for the step once more and report with the command of that answer. What the report says about the
+between, as by a session start that a hook noted, or the lease of the session
+ran out, the guide has the Manager ask for the step once more and report with
+the command of that answer. What the report says about the
 host is the Manager's word and is not verified; a reset time is added only
 when the host's message states one. `limit` is a separate command, yours: it
-can be recorded from any session or terminal, it ends the lease of whoever
-holds the run (D-095), and no skill pre-approves it. A model reported as
+can be recorded from any session or terminal, and no skill pre-approves it. A
+limit of the whole run ends the lease of whoever holds it (D-095);
+`limit --model` leaves the lease and, from a session that does not hold the
+run, only records and shows the status: it starts no agent and performs no step. A model reported as
 `paid` stays passed over for the whole run (D-123): when that was wrong, close
 the run and start a new one.
 
@@ -945,7 +948,7 @@ and the check of a wake-up compare against.
 | --- | --- | --- |
 | The model named for an agent | The module, from the policy | The policy and the switches (`fallback`, `returned`) |
 | The model an agent ran on | The Manager, with `submit --model` | reported |
-| The Manager's model | The skill, with `--manager-model`, or the `SessionStart` hook | "reported by the session" or "seen by a hook"; a hook's observation of the same session outranks the report |
+| The Manager's model | The skill, with `--manager-model`, or the `SessionStart` hook | "reported by the session" or "seen by a hook"; a hook's observation of the same session outranks the report, until you type `/gvidanto:resume` and the session states its model anew |
 | A usage limit | You, with `limit`; the Manager for the model of an agent action, with `model-report`; or the `StopFailure` hook | recorded by the owner's side, or by a hook |
 
 None of these is a verified fact about what the host ran. A recorded reset
@@ -1004,8 +1007,10 @@ enables or spends paid usage credits and never switches to API credentials.
 for any agent; when the strict model cannot be used, the run waits. A
 Manager session whose model is known and is another one is refused: a new
 run is not started, `/gvidanto:resume` and every later command of the run
-answer with what to do (switch the session with `/model`, or start a run
-with another policy), and a wake-up continues nothing. A session whose
+answer with what to do (switch the session with `/model` and type `/gvidanto:resume`, or start a run
+with another policy), and a wake-up continues nothing. The model stated with
+your `/gvidanto:resume` replaces what a hook saw earlier in that session,
+because a switch need not start the session again. A session whose
 model is not known is not refused: the module cannot verify it, and the
 status says that the Manager's model is not known and cannot be verified.
 

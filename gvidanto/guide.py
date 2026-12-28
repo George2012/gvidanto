@@ -76,9 +76,9 @@ _RUN_WITH_MODEL_OR_MANAGER = (
 
 #: What the Manager never does about paid usage, whatever a prompt of the host offers.
 REPORT_STALE = (
-    "When that command answers `STALE_REVISION`, the run was saved in between and nothing was recorded. This is no "
-    "stop: run the following command once and follow its answer, which names the model and the commands that are "
-    "valid now:"
+    "When that command answers `STALE_REVISION` or `LEASE_HELD`, the run was saved in between or the time of this "
+    "session on it ran out, and nothing was recorded. This is no stop yet: run the following command once and follow its answer, which names the model and the commands that are "
+    "valid now; when that command is refused as well, stop:"
 )
 REPORT_OWNER = (
     "This call named no session, and only the session that manages the run reports a model. Show the user what the "

@@ -161,6 +161,9 @@ class Recovery:
     ``_settle``, ``_step``, ``status``, the lease helpers and ``_safe``.
     """
 
+    #: Set while the owner resumes the run: a model stated with that command replaces an older observation.
+    _owner_resumes = False
+
     def _models_ready(self, state: dict[str, Any], now: str) -> tuple[bool, str | None]:
         return models_ready(state, self.next_action(state, ignore_pause=True).name, now)
 
@@ -208,9 +211,14 @@ class Recovery:
     def _manager_seen(self, state: dict[str, Any]) -> tuple[str | None, str | None]:
         """The model family this session runs on as far as it is known, and who said so.
 
-        What a hook saw for this session outranks what the Manager says;
-        what was recorded for another session says nothing about this one.
+        What a hook saw for this session outranks what the Manager says,
+        except when the owner resumes the run and the model is stated anew:
+        a switch with ``/model`` need not start the session again, so no hook
+        would correct the older observation. What was recorded for another
+        session says nothing about this one.
         """
+        if self._owner_resumes and self._manager_model is not None:
+            return self._manager_model, "reported"
         stored = state["recovery"]["manager"]
         mine = stored is not None and self._session is not None and stored["session"] == self._session
         if mine and stored["source"] == "hook":
@@ -260,7 +268,8 @@ class Recovery:
             return []
         stored = state["recovery"]["manager"]
         if stored is not None and stored["session"] == self._session and (
-            stored["model"] == model or (stored["source"] == "hook" and self._session is not None)
+            stored["model"] == model
+            or (stored["source"] == "hook" and self._session is not None and not self._owner_resumes)
         ):
             return []
         preferred = models.effective_priority(policy, "manager")[0]
@@ -441,6 +450,19 @@ class Recovery:
         self.store.save(new, expected_revision=state["revision"], events=events)
         return True
 
+    def _after_record(self) -> Any:
+        """After a record about one model: the next step for the session that holds the run, else the status.
+
+        The owner's record is made from any terminal. It must not take a
+        free lease, hand an agent's action to that terminal or perform the
+        module's own next action: only a session that manages the run already
+        goes on with it.
+        """
+        state = self.store.load(self._active())
+        if leases.status(state, self.owner, self.clock()) != leases.MINE:
+            return self.status()
+        return self._shown()
+
     def model_report(self, action_name: Any, expected_revision: Any, model: Any, reason: Any, until: Any = None) -> Any:
         """The Manager reports that the host refused the model an agent action was issued with (``model-report``).
 
@@ -536,13 +558,13 @@ class Recovery:
         if known is not None and known["reason"] == "paid" and reason != "paid":
             # A model that needs paid credits stays passed over for the whole run: no later record
             # of another kind brings it back into the reach of a reset time, a cooldown or resume.
-            return self._shown()
+            return self._after_record()
         # Whether the model was in use again: its limit was over as recorded and a role could select it.
         over = known is not None and any(
             alias in models.eligible(policy, state["recovery"], role, now) for role in models.ROLES
         )
         if known is not None and not over and (known["reason"], known["until"]) == (reason, until):
-            return self._shown()  # recorded already: nothing changes
+            return self._after_record()  # recorded already: nothing changes
         if known is None:
             entry = {"reason": reason, "at": now, "until": until, "tries": 0}
         elif reason == "paid":
@@ -579,7 +601,7 @@ class Recovery:
             events += self._give_back(new, now, "limit")
         self._settle(new, now)
         self.store.save(new, expected_revision=state["revision"], events=events)
-        return self._shown()
+        return self._after_record()
 
     def _recovery_allowed(self, state: dict[str, Any], active: str, agreement: str) -> None:
         """:class:`NotContinued` unless a wake-up may end the recorded limit of this run at all.
@@ -724,7 +746,9 @@ class Recovery:
         found = self._hook_state()
         if found is None:
             return "ignored"
-        active, _ = found
+        active, state = found
+        if state["prep"] in ("ORDER", "DONE"):
+            return "ignored"  # nothing of the run is going on: there is nothing a limit could hold up
         kind = error if isinstance(error, str) and error in INTERRUPTION_KINDS else "unknown"
         if kind != "rate_limit":
             if isinstance(self.store, BranchStore):

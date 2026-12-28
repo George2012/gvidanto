@@ -270,6 +270,17 @@ class StopFailureTest(HookScenario):
         self.assertEqual(self.names("interruption_recorded"), [])
         self.assertEqual(self.state()["lease"]["owner"], TWO)
 
+    def test_a_run_in_which_nothing_goes_on_is_not_made_to_wait(self) -> None:
+        """A plan-only run whose plan is ready waits for the owner's order, not for a usage limit."""
+        self.to_implement_as(ONE)
+        path = self.root / "projects" / "demo-1" / "state.json"
+        state = json.loads(path.read_text(encoding="utf-8"))
+        state["prep"] = "ORDER"
+        path.write_text(json.dumps(state), encoding="utf-8")
+        before = self.stored()
+        self.assertEqual(self.fire("stop-failure", error="rate_limit")["done"], "ignored")
+        self.assertEqual(self.stored(), before)
+
     def test_an_event_of_a_subagent_or_teammate_never_writes_for_the_manager(self) -> None:
         """A subagent shares the session identifier of its Manager: its failed turn or its start is not the Manager's."""
         self.to_implement_as(ONE)
@@ -462,8 +473,9 @@ class ServiceBranchTest(StorageScenario):
         self.assertEqual(seen, [40.0, 25.0, 5.0])
         with self.assertRaises(ToolTimeout):
             run(["git"], timeout=600.0)
-        declared = json.loads((ROOT / "hooks" / "hooks.json").read_text(encoding="utf-8"))["hooks"]["StopFailure"]
-        self.assertGreater(declared[0]["hooks"][0]["timeout"], hooks.TIME_BUDGET + 10)
+        declared = json.loads((ROOT / "hooks" / "hooks.json").read_text(encoding="utf-8"))["hooks"]
+        for name, event in hooks.EVENTS.items():
+            self.assertGreaterEqual(declared[event][0]["hooks"][0]["timeout"], hooks.TIME_BUDGET[name] + 5)
 
     def test_a_hook_takes_nothing_from_a_start_that_is_refused_on_a_service_branch(self) -> None:
         """D-116: the copy a refused start made is removed by that start, whatever hook ran in between."""
@@ -521,6 +533,19 @@ class SessionStartTest(HookScenario):
         # Saying something else on the command line does not outrank what the hook saw.
         with self.assertRaises(Exception):
             self.engine(session=ONE, manager_model="opus").step()
+        # The remedy the refusal names works: the owner switches with /model, which need not start the session
+        # again, and resumes; the model stated then replaces the older observation, also for later commands.
+        resumed = self.note(self.engine(session=ONE, manager_model="claude-opus-5-6").resume())
+        self.assertEqual(resumed.action["action"], "SURVEY")
+        self.assertEqual((self.state()["recovery"]["manager"]["model"], self.state()["recovery"]["manager"]["source"]),
+                         ("opus", "reported"))
+        self.assertEqual(self.note(self.engine(session=ONE).step()).action["action"], "SURVEY")
+        with self.assertRaises(Exception):
+            self.engine(session=ONE, manager_model="sonnet").resume()  # a resume on another model is still refused
+        # A newer observation counts again.
+        self.fire("session-start", model="claude-sonnet-5-6")
+        with self.assertRaises(Exception):
+            self.engine(session=ONE).step()
         self.fire("session-start", model="claude-opus-5-6")
         self.assertEqual(self.note(self.engine(session=ONE).step()).action["action"], "SURVEY")
 
