@@ -287,7 +287,7 @@ module keeps out of Git through a line in `.git/info/exclude`:
 | `.gvidanto/work/<run>/<phase>` | The Git work tree in which the Implementer changes files |
 | `.gvidanto/sim/` | Simulated pull requests of a run started with `--simulate` |
 | `.gvidanto/store.lock` with its guard `.gvidanto/store.lock.break`, and with `--store-branch` `.gvidanto/branch-store.json` and `.gvidanto/branch-copy-claim` | Bookkeeping of the store: which session writes at the moment, which commit of the service branch the folder holds, and which command made that copy. No text of yours |
-| Your repository's `.git` | Local branches `gvidanto/...`, the records of the work trees, the fetched commits, and the exclude line |
+| Your repository's `.git` | Local branches `gvidanto/...` (also `gvidanto/<run>/kept-...`, which hold work of yours that nothing else names and are never pushed), the records of the work trees, the fetched commits, and the exclude line |
 
 Your own checkout, its index and the branch you are on are never changed.
 The fallback installation, when you use it, writes the plugin's files into

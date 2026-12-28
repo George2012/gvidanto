@@ -306,7 +306,7 @@ def answerable(state: dict[str, Any]) -> tuple[str, str] | None:
     record = state["execution"]["phases"].get(current) if current is not None else None
     if wait is None or record is None or not is_stop(wait):
         return None
-    for code in ("head_unexpected", "merged_unreviewed"):
+    for code in ("head_unexpected", "merged_unreviewed", "successor_unclear"):
         # About exactly one commit somebody else made; the stop recorded it.
         if wait["observation"].startswith(BLOCKS[code].reason):
             return (code, str(current)) if record["updates"]["foreign"] is not None else None
@@ -2840,6 +2840,7 @@ class Engine(recovering.Recovery, Merging, Updating, Closing, Renewing, Rounds):
             if fix.get("source") == "review":
                 record["commits"][-1]["review_round"] = record["round"]
         record["pending_fix"] = None
+        record["updates"]["unchanged"] = None  # a new commit: nothing is known to be the same any more
         record["stage"] = "VERIFY"
         return [{"event": "implemented", "phase": phase_id, "kind": kind, "sha": head, "adopted": head == before}]
 
@@ -3398,6 +3399,7 @@ class Engine(recovering.Recovery, Merging, Updating, Closing, Renewing, Rounds):
             last = record["reviews"][-1]
             lines.append(f"last review: round {last['round']} on {last['head_sha']}: {last['verdict']}")
             lines.extend(f"not verified by the Reviewer: {_data(item)}" for item in last["unverified"])
+        lines.extend(f"work kept on the local branch {name}, which nothing else names" for name in record["updates"]["kept"])
         if record["open_findings"]:
             names = ", ".join(str(item.get("id")) for item in record["open_findings"])
             lines.append(f"open findings: {names}")

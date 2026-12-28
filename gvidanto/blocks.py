@@ -351,6 +351,15 @@ BLOCKS: Mapping[str, Block] = {
         "Shall the run go on with exactly this commit?",
         wait_state="NEEDS_OWNER",
     ),
+    "successor_unclear": Block(
+        "a later commit of the target passes the checks that failed, but the change of the phase is not all there",
+        "The checks that failed on the merge commit pass on a later commit of the target branch. Part of what the phase "
+        "changed is not there any more, or was changed again, so it cannot be told here whether the target was repaired "
+        "or the phase taken back. The files are listed. Look at that commit. accept says that it is the repair, for "
+        "exactly that commit; the agreed checks still have to pass there. Otherwise bring the change back, then resume.",
+        "Is the later commit the repair of this phase?",
+        wait_state="NEEDS_OWNER",
+    ),
     "update_right": Block(
         "the target branch moved, and the right to replace the published phase branch is not in force",
         "The phase has to be brought up to date before it can be merged. With the method rebase that replaces the "

@@ -648,6 +648,7 @@ class Merging:
             self._back_to_gate(state, phase_id)
             return [_block(state, "merge_right", now=now, detail=ended, recheck=True)]
         try:
+            self._merge_sent = True
             result = hub.merge_pull(number, sha=head, method=method)
         except GitHubError as error:
             definite = error.status is not None and 400 <= error.status < 500
@@ -832,7 +833,10 @@ class Merging:
             if later is not None and later.outcome == ciwait.PENDING:
                 return [_outside_wait(state, record, "target_checks", waited, now=now, detail=detail)]
             if later is None:
-                return [_block(state, "target_checks_failed", now=now, detail=detail, recheck=True)]
+                asked = (record["updates"]["foreign"] or {}).get("successor") and (
+                    record["updates"]["foreign"]["sha"] == target_sha)
+                code = "successor_unclear" if asked else "target_checks_failed"
+                return [_block(state, code, now=now, detail=detail, recheck=True)]
             basis, results = "successor", later
         elif results.outcome == ciwait.SUCCESS and known:
             basis = "rerun"

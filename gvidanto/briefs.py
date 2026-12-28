@@ -976,7 +976,7 @@ def review(state: dict[str, Any], phase_id: str, paths: Mapping[str, Any]) -> st
         "",
     ]
     unchanged = record["updates"]["unchanged"]
-    if unchanged is not None and unchanged["round"] == number:
+    if unchanged is not None and unchanged["for"] == record["head_sha"]:
         lines += [
             "## What changed since the last passing review",
             "",

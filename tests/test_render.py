@@ -74,7 +74,7 @@ def record(stage="READY", **changes):
                      "owner_since": None},
             "disputes": {"pending": None, "results": [], "contested": [], "count": 0}, "waiting": None,
             "updates": {"count": 0, "active": None, "published": None, "unchanged": None, "asked": None, "analyses": [],
-                        "foreign": None, "merged_by": None, "target_failed": []},
+                        "foreign": None, "merged_by": None, "target_failed": [], "kept": []},
             "routing": None, "review_limit": None}
     if stage == "DISPUTE" and "disputes" not in changes:
         # A phase in DISPUTE always holds the open dispute.

@@ -201,9 +201,10 @@ _PHASE_EXEC_KEYS = {
 #: under way (``active``), the published commit a rebased branch has to replace (``published``), the last pair of
 #: head and base that passed its review when only documents came in since (``unchanged``), what an expert was asked
 #: about (``asked``) and said (``analyses``), a commit from outside that needs the owner (``foreign``), who merged
-#: the pull request (``merged_by``) and the checks that failed on the merge commit (``target_failed``).
+#: the pull request (``merged_by``), the checks that failed on the merge commit (``target_failed``) and the local
+#: branches that keep work nothing else names (``kept``).
 _UPDATES_KEYS = {
-    "count", "active", "published", "unchanged", "asked", "analyses", "foreign", "merged_by", "target_failed",
+    "count", "active", "published", "unchanged", "asked", "analyses", "foreign", "merged_by", "target_failed", "kept",
 }
 #: Why the current review round is reviewed as it is (``gvidanto.routing``): the risk of the change with its
 #: reasons, how many reports the round needs, and which model families wrote the change.
@@ -235,6 +236,7 @@ STOP_CHOICES = {
     # ``accept`` is about exactly one commit somebody else made.
     "head_unexpected": ("accept", "stop-phase"),
     "merged_unreviewed": ("accept", "stop-phase"),
+    "successor_unclear": ("accept",),
 }
 ANSWER_STOPS = tuple(STOP_CHOICES)
 ANSWER_CHOICES = ("fix", "stop-phase", "accept-unconfirmed", "accept")
@@ -316,7 +318,7 @@ def new_phase_exec() -> dict[str, Any]:
 def new_updates() -> dict[str, Any]:
     """The record of a phase nothing outside the run has changed yet."""
     return {"count": 0, "active": None, "published": None, "unchanged": None, "asked": None, "analyses": [],
-            "foreign": None, "merged_by": None, "target_failed": []}
+            "foreign": None, "merged_by": None, "target_failed": [], "kept": []}
 
 
 def new_loop() -> dict[str, Any]:
@@ -787,10 +789,9 @@ def _check_phase_exec(problems: list[str], where: str, item: Any) -> None:
             problems.append(f"{where}.updates.asked: expected conflict, updates or null")
         if not isinstance(updates["analyses"], list) or not all(isinstance(one, dict) for one in updates["analyses"]):
             problems.append(f"{where}.updates.analyses: expected a list of objects")
-        if not isinstance(updates["target_failed"], list) or not all(
-            isinstance(one, str) for one in updates["target_failed"]
-        ):
-            problems.append(f"{where}.updates.target_failed: expected a list of names")
+        for key in ("target_failed", "kept"):
+            if not isinstance(updates[key], list) or not all(isinstance(one, str) for one in updates[key]):
+                problems.append(f"{where}.updates.{key}: expected a list of names")
     if item["stage"] == "DISPUTE" and not (isinstance(item["disputes"], dict) and item["disputes"].get("pending")):
         problems.append(f"{where}: a phase in DISPUTE records the open dispute")
     if item["stage"] == "ANALYZE" and not (isinstance(item["loop"], dict) and item["loop"].get("analysis")):

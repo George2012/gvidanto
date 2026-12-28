@@ -78,8 +78,12 @@ _EMPTY = "empty directory"
 
 
 def is_commit_sha(value: object) -> bool:
-    """Whether ``value`` is a full commit name (40 or 64 hexadecimal digits)."""
-    return isinstance(value, str) and bool(_SHA.match(value))
+    """Whether ``value`` is a full commit name (40 or 64 hexadecimal digits).
+
+    The name of zeros is none: Git reads it as "no commit", and a push of it
+    deletes the branch.
+    """
+    return isinstance(value, str) and bool(_SHA.match(value)) and set(value) != {"0"}
 
 
 def _is_project_id(value: object) -> bool:
@@ -375,7 +379,7 @@ ALLOWED_FORMS: tuple[_Form, ...] = (
     # A clean update is made in a throw-away clone, and its result is read from there.
     _Form(
         "merge (update)", ("merge",),
-        flags=_flags("--quiet", "--no-ff", "--no-commit"), required=_flags("--no-ff", "--no-commit"),
+        flags=_flags("--quiet", "--no-ff", "--no-commit", "--squash"), required=_flags("--no-commit"),
         positional=(_commit,), sandbox_only=True, update_only=True,
     ),
     _Form(
@@ -1165,9 +1169,12 @@ def checkout_env() -> dict[str, str]:
 
 
 def commit_all(
-    worktree: os.PathLike[str] | str, message: str, *, runner: proc.Runner = proc.run
+    worktree: os.PathLike[str] | str, message: str, *, merging: bool = False, runner: proc.Runner = proc.run
 ) -> str | None:
     """Commit every change of a phase work tree; ``None`` when there is none.
+
+    ``merging`` says that a merge is under way there: its commit is made also
+    when the files are those of one side, because it records both.
 
     The hooks and the signing settings of the repository apply as its owner
     configured them; a refusal surfaces as :class:`GitError`. A hook runs in
@@ -1180,7 +1187,7 @@ def commit_all(
     if problem is not None:
         raise UsageError(problem)
     git = tree_reader(worktree, runner)
-    if not git.dirty_paths():
+    if not merging and not git.dirty_paths():
         return None
     missing = []
     for key in ("user.name", "user.email"):
@@ -1195,9 +1202,9 @@ def commit_all(
     write = GitWrite(worktree, runner, env=hook_env())
     write.run(["add", "-A"])
     staged = git.read_raw(["diff", "--cached", "--quiet"])
-    if staged.returncode == 0:
+    if staged.returncode == 0 and not merging:
         return None
-    if staged.returncode != 1:
+    if staged.returncode not in (0, 1):
         raise GitError("git diff --cached failed: " + redact((staged.stderr or staged.stdout).strip()[:500]))
     write.run(["commit", "--quiet", "-F", "-"], input=message)
     return head_sha(worktree, runner=runner)

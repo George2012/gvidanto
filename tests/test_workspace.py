@@ -842,6 +842,9 @@ class WriteListTest(PlacesCase):
             "a forced refspec": [*PUSH, lease(BRANCH, old), "origin", f"+{refspec}"],
             "a ref as the source": [*PUSH, lease(BRANCH, old), "origin", REFSPEC],
             "a deletion": [*PUSH, lease(BRANCH, old), "origin", f":refs/heads/{BRANCH}"],
+            "a deletion by zeros": [*PUSH, lease(BRANCH, old), "origin", f"{'0' * 40}:refs/heads/{BRANCH}"],
+            "a lease on nothing": [*PUSH, lease(BRANCH, "0" * 40), "origin", refspec],
+            "a plain deletion by zeros": [*PUSH, "origin", f"{'0' * 40}:refs/heads/{BRANCH}"],
             "force beside it": [*PUSH, "--force", lease(BRANCH, old), "origin", refspec],
             "a second lease": [*PUSH, lease(BRANCH, old), lease(BRANCH, old), "origin", refspec],
             "a URL": [*PUSH, lease(BRANCH, old), URL, refspec],
@@ -931,11 +934,11 @@ class WriteListTest(PlacesCase):
                 self.assertFalse(workspace.is_phase_branch(name))
 
     def test_commit_names(self) -> None:
-        for value in ("0" * 40, "abcdef0123456789" * 4, "f" * 64):
+        for value in ("0" * 39 + "1", "abcdef0123456789" * 4, "f" * 64):
             with self.subTest(value=value):
                 self.assertTrue(workspace.is_commit_sha(value))
         for value in ("0" * 39, "0" * 41, "0" * 63, "A" * 40, "g" * 40, "HEAD", "main", "-" + "0" * 39, "", None,
-                      "0" * 40 + "\n", "0" * 40 + "^", "0" * 40 + "~1"):
+                      "0" * 40, "0" * 64, "0" * 40 + "\n", "0" * 40 + "^", "0" * 40 + "~1"):
             with self.subTest(value=value):
                 self.assertFalse(workspace.is_commit_sha(value))
 
@@ -1914,7 +1917,7 @@ class CleanCheckoutTest(RepositoryCase):
     def test_an_unknown_commit_leaves_nothing_behind(self) -> None:
         before = repository_state(self.project)
         with self.assertRaises(errors.GitError):
-            workspace.clean_checkout(self.project, "0" * 40, self.dest, keep_git=True, runner=self.runner)
+            workspace.clean_checkout(self.project, "0" * 39 + "1", self.dest, keep_git=True, runner=self.runner)
         self.assertFalse(self.dest.exists())
         self.assertEqual(repository_state(self.project), before)
 

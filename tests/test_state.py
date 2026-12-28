@@ -152,7 +152,7 @@ def phase_record(stage: str = "READY") -> dict:
         "disputes": {"pending": None, "results": [], "contested": [], "count": 0},
         "waiting": None,
         "updates": {"count": 0, "active": None, "published": None, "unchanged": None, "asked": None, "analyses": [],
-                    "foreign": None, "merged_by": None, "target_failed": []},
+                    "foreign": None, "merged_by": None, "target_failed": [], "kept": []},
         "routing": None,
         "review_limit": None,
     }

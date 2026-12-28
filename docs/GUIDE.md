@@ -1789,7 +1789,7 @@ records your words and runs `answer`:
 | --- | --- |
 | `fix` | Exactly one more fix round for the open findings or the failed checks, as the Reviewer described them; the Implementer may not dispute in it. The findings stay open until a review passes. If that round fails as well (a check fails, the review still requests changes, or the Implementer disputes), the run stops for you again, whatever the limits say, and you answer again. When the review rounds are used up, the answer adds exactly one. |
 | `stop-phase` | The phase stops; nothing of it is merged, and its pull request stays open. Archive the run and start a new one when you want to go on. |
-| `accept` | Only for a commit somebody else made (`head_unexpected`, `merged_unreviewed`): the run goes on from exactly the commit the stop names. On the phase branch it is checked and reviewed like any other. A merge nobody reviewed is recorded as accepted by you without a review, and the target branch is checked. |
+| `accept` | Only for a commit somebody else made (`head_unexpected`, `merged_unreviewed`, `successor_unclear`): the run goes on from exactly the commit the stop names. On the phase branch it is checked and reviewed like any other. A merge nobody reviewed is recorded as accepted by you without a review, and the target branch is checked. |
 
 By hand: `python "<plugin>/scripts/gvidanto.py" answer fix --repo "<project>"
 --revision N --note "your words"`, with the revision the stop shows. An answer
@@ -1822,17 +1822,23 @@ the run goes on from fresh facts, by itself where it can, else on
 - **You pushed a fix to the phase branch yourself.** It is taken over, checked
   and reviewed when it goes on from the published commit and stays inside the
   files of the phase. For anything else the run asks: `accept` is about
-  exactly the commit named.
+  exactly the commit named. Work of yours in the phase work tree that is
+  committed nowhere else is kept on a local branch
+  `gvidanto/<run>/kept-<commit>`; the stop and the status name it, it is
+  never pushed, and you delete it when you no longer need it.
 - **You merged or closed the pull request.** A merge of the reviewed commit is
   taken over with who made it. A merge of a commit nobody reviewed stops the
   run until you `accept` it. A closed pull request stops it until it is open
   again.
 - **A check was run again.** `resume` reads the results again. After a merge a
   failed check also counts as repaired when a later commit of the target
-  contains the merge, still holds the change and passes that check.
+  contains the merge, still holds the whole change and passes that check.
+  When part of the change is gone there, the run asks you whether that commit
+  is the repair (`accept`).
 - **GitHub or the network did not answer.** A step tries once more after ten
   seconds and wake-ups try again, three times in a row for one cause; then
-  only your `resume` does.
+  only your `resume` does. A merge whose answer was lost is looked up first
+  and sent at most three times in a row.
 - **Your clone is shallow.** What is missing after a merge is fetched. This
   adds history to the clone and changes no branch and no file of yours.
 
