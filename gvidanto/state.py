@@ -182,6 +182,7 @@ _PHASE_EXEC_KEYS = {
     "waiting",
     "routing",
     "review_limit",
+    "accepted",
 }
 #: Why the current review round is reviewed as it is (``gvidanto.routing``): the risk of the change with its
 #: reasons, how many reports the round needs, and which model families wrote the change.
@@ -209,9 +210,11 @@ STOP_CHOICES = {
     "dispute_unsettled": ("fix", "stop-phase"),
     # The merge is done and no result of the target can be had: the phase ends with that said (D-129).
     "target_unconfirmed": ("accept-unconfirmed",),
+    # No remote result came for the reviewed head, no rule asks for one, and the agreed local checks passed.
+    "checks_unreported": ("accept-unreported",),
 }
 ANSWER_STOPS = tuple(STOP_CHOICES)
-ANSWER_CHOICES = ("fix", "stop-phase", "accept-unconfirmed")
+ANSWER_CHOICES = ("fix", "stop-phase", "accept-unconfirmed", "accept-unreported")
 #: What a phase keeps of its disputes: the open one, the settled results, and the
 #: findings an expert rejected that wait for an updated verdict.
 _DISPUTE_KEYS = {"pending", "results", "contested", "count"}
@@ -221,9 +224,14 @@ _ISSUED_KEYS = {"id", "action", "phase_id", "at", "last_at", "deadline", "count"
 #: (``models.LIMIT_SOURCES``) and, for a record of a hook, the session whose turn ended.
 _LIMIT_KEYS = {"at", "until", "revision", "scope", "source", "session"}
 #: What a phase record keeps of its merge, once the gate allowed it.
-_MERGE_KEYS = {"head", "base", "method", "merge_sha", "merged_at", "external"}
+#: ``accepted``: the number of the owner's answer that let the merge go on without a remote result.
+_MERGE_KEYS = {"head", "base", "method", "merge_sha", "merged_at", "external", "accepted"}
 #: What a phase record keeps of the check after its merge.
-_POST_MERGE_KEYS = {"status", "target_sha", "file", "at", "checks", "reason"}
+#: ``target_checks``: what the remote checks of the merge commit came to; ``not_confirmed`` when the owner had the
+#: phase recorded without them.
+_POST_MERGE_KEYS = {"status", "target_sha", "file", "at", "checks", "reason", "target_checks"}
+#: An answer that sets aside a missing result: it counts for the look right after it and for no other.
+_ACCEPTED_KEYS = {"stop", "n"}
 _WAIT_KEYS = {"state", "since", "observation", "next_step", "wake", "actor", "deadline"}
 _OPERATION_KEYS = {
     "key", "kind", "phase_id", "intent", "status", "result", "error", "attempts", "intended_at", "finished_at",
@@ -283,6 +291,7 @@ def new_phase_exec() -> dict[str, Any]:
         "routing": None,
         # The completed review rounds the owner's last "fix" allows, when that is more than the run's own limit.
         "review_limit": None,
+        "accepted": None,
     }
 
 
@@ -715,6 +724,13 @@ def _check_phase_exec(problems: list[str], where: str, item: Any) -> None:
         if not _is(waiting["rechecks"], int) or waiting["rechecks"] < 0:
             problems.append(f"{where}.waiting.rechecks: expected a number from 0")
     _check_routing(problems, f"{where}.routing", item["routing"])
+    accepted = item["accepted"]
+    if accepted is not None and not (isinstance(accepted, dict) and set(accepted) == _ACCEPTED_KEYS):
+        problems.append(f"{where}.accepted: expected null or an object with {', '.join(sorted(_ACCEPTED_KEYS))}")
+    elif accepted is not None and (
+        accepted["stop"] not in ("target_unconfirmed", "checks_unreported") or not _is(accepted["n"], int) or accepted["n"] < 1
+    ):
+        problems.append(f"{where}.accepted: expected the stop and the number of an answer")
     if item["review_limit"] is not None and (not _is(item["review_limit"], int) or item["review_limit"] < 1):
         problems.append(f"{where}.review_limit: expected null or a number from 1")
     if item["stage"] == "DISPUTE" and not (isinstance(item["disputes"], dict) and item["disputes"].get("pending")):
@@ -1121,7 +1137,19 @@ def _to_schema_9(value: dict[str, Any]) -> dict[str, Any]:
     phases = execution.get("phases") if isinstance(execution, dict) else None
     if not isinstance(phases, dict) or not all(isinstance(item, dict) for item in phases.values()):
         return value
-    return {**value, "schema": 9}
+    if any("accepted" in item for item in phases.values()):
+        return value
+    moved = {}
+    for key, item in phases.items():
+        merge, after = item.get("merge"), item.get("post_merge")
+        moved[key] = {
+            **item,
+            "accepted": None,
+            **({"merge": {**merge, "accepted": None}} if isinstance(merge, dict) else {}),
+            # What an earlier version saw on the merge commit is in the journal; nothing is guessed here.
+            **({"post_merge": {**after, "target_checks": None}} if isinstance(after, dict) else {}),
+        }
+    return {**value, "schema": 9, "execution": {**execution, "phases": moved}}
 
 
 def validate_state(value: Any) -> dict[str, Any]:

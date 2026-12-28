@@ -223,6 +223,16 @@ class DelayedTest(Rest):
         found = self.read([], [], workflows=Scope(excluded=("Release",)), required=[RequiredCheck("tests")])
         self.assertEqual(found.outcome, ciwait.REQUIRED_MISSING)
 
+    def test_skipped_results_beside_a_silent_workflow_say_that_it_did_not_report(self) -> None:
+        skipped = [check(10, "lint", 1, "skipped")]
+        found = self.read(skipped, [made(100, 1)], workflows=Scope(possible=("night.yml",)))
+        self.assertEqual(found.outcome, ciwait.NOT_REPORTED)
+        self.assertIn('"night.yml"', found.reason)
+        # Its own run appeared: nothing is silent, and nothing was checked.
+        for name in ("ci.yml", CI):
+            self.assertEqual(self.read(skipped, [made(100, 1)], workflows=Scope(possible=(name,))).outcome,
+                             ciwait.NOT_APPLICABLE)
+
     def test_workflow_runs_that_cannot_be_read_are_never_a_success(self) -> None:
         for status, body, outcome in ((403, {"message": "Resource not accessible"}, ciwait.ACCESS_DENIED),
                                       (502, {"message": "Bad gateway"}, ciwait.UNAVAILABLE)):

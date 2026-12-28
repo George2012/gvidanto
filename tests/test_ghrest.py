@@ -49,6 +49,8 @@ class Server:
         self.runner = FakeRunner()
         self.routes: dict[tuple[str, str], Any] = {}
         self.runner.on(is_gh_api, self._reply)
+        # Most callers may not read whether Actions are switched on.
+        self.add("GET", "actions/permissions", gh_reply(403, {"message": "Resource not accessible by integration"}))
 
     def add(self, method: str, path: str, reply: Any) -> "Server":
         self.routes[(method, f"{BASE}/{path}" if path else BASE)] = reply
@@ -369,6 +371,11 @@ class MovingListTest(unittest.TestCase):
         server = Server().add("GET", "actions/workflows", gh_reply(200, {"total_count": 3, "workflows": listed}))
         server.add("GET", "environments", gh_reply(200, {"total_count": 0, "environments": []}))
         server.add("GET", "deployments", gh_reply(200, []))
+        for reply, enabled in ((gh_reply(200, {"enabled": False}), False), (gh_reply(200, {"enabled": True}), True),
+                               (gh_reply(403, {"message": "Resource not accessible"}), None),
+                               (gh_reply(404, {"message": "Not Found"}), None)):
+            server.add("GET", "actions/permissions", reply)
+            self.assertIs(server.github.automation().actions_enabled, enabled)
         found = server.github.automation()
         self.assertEqual((found.workflows, found.workflow_paths, found.disabled_paths),
                          (("CI",), (".github/workflows/ci.yml",), (".github/workflows/old.yml",)))

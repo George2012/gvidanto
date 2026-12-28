@@ -579,6 +579,11 @@ class GitHubReader:
     def list_workflows(self) -> Listing:
         return self.paginate(self.repo.api("actions", "workflows"), items_key="workflows")
 
+    def get_actions_permissions(self) -> dict[str, Any]:
+        """Whether GitHub Actions is switched on. Only callers who may change the settings can read it."""
+        path = self.repo.api("actions", "permissions")
+        return _expect_object(self._get(path).data, path, ("enabled",))
+
     def list_deployments(self, *, limit: int = 1) -> Listing:
         return self.paginate(self.repo.api("deployments"), per_page=limit, max_pages=1)
 

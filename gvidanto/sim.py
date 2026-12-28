@@ -755,10 +755,11 @@ class SimGitHub:
 
     def set_automation(self, *, workflows: list[str] | None = None, environments: list[str] | None = None,
                        deployments: bool = False, unreadable: list[str] | None = None,
-                       workflow_paths: list[str] | None = None, disabled_paths: list[str] | None = None) -> None:
+                       workflow_paths: list[str] | None = None, disabled_paths: list[str] | None = None,
+                       actions_enabled: bool | None = None) -> None:
         stored = {"workflows": list(workflows or []), "environments": list(environments or []), "deployments": deployments,
                   "unreadable": list(unreadable or []), "workflow_paths": list(workflow_paths or []),
-                  "disabled_paths": list(disabled_paths or [])}
+                  "disabled_paths": list(disabled_paths or []), "actions_enabled": actions_enabled}
         self._made(Automation, {**stored, "workflows": tuple(stored["workflows"]),
                                 "environments": tuple(stored["environments"]),
                                 "unreadable": tuple(stored["unreadable"]),

@@ -522,9 +522,11 @@ shell, and GitHub is read and written only through REST with `gh api`.
   that may start paid workflows needs the right `paid`, one that may deploy
   needs `deploy` (D-050, D-054). A workflow file that a phase adds to a private
   repository starts with the push, before GitHub lists it, so it needs `paid`
-  too. The question comes at the start when your task or the plan speaks of
-  workflow files; otherwise the run stops before the push, and you start a new
-  run with the right or leave the file out. GitHub Pages counts as a sign of a
+  too; one that starts later, on a schedule for example, needs it before the
+  merge. The question comes at the start when the target branch holds workflow
+  files already, or when your task or the plan speaks of workflow files, CI or a
+  pipeline; otherwise the run stops before the push or the merge, and you start
+  a new run with the right or leave the file out. GitHub Pages counts as a sign of a
   deployment, and environments and deployments that GitHub refuses to show
   count as possibly present: both need `deploy` too (D-092).
 - **GitHub's own rules stay in force.** Required checks, approvals and branch
@@ -616,6 +618,20 @@ the results of one commit the same way:
   commit (`push` and `pull_request`): run the cancelled one again on GitHub, or
   give the group a name that differs for the two events, then
   `/gvidanto:resume`.
+
+**When the repository has workflow files and GitHub runs none of them.** That is
+so in a fork where Actions were never enabled, or where they are switched off.
+When GitHub tells the module so, your agreed local checks decide. Most accounts
+may not read that setting; then the run stops and says that no remote check
+reported - at once, or after 24 hours when GitHub lists a workflow that should
+have started. There are three ways on: start the checks on GitHub and type
+`/gvidanto:resume`; merge the pull request yourself at the reviewed head, then
+`/gvidanto:resume`; or say that it is to be merged without a remote result,
+which the Manager records with the answer `accept-unreported`. The answer is
+offered only when no rule of the branch requires a check, you did not start
+the run with `--target-checks required`, nothing failed or runs, and your agreed
+local checks passed on this commit. It counts for one look: when anything
+changed, the run stops again and asks anew.
 
 **The checks of the target branch after a merge.** A green pull request says
 nothing about the commit the merge made: it is another commit. So after a
@@ -1893,7 +1909,7 @@ the plugin takes the same commands by hand; every command of a run takes
 | `scripts/gvidanto.py continue` | The continuation handler of a wake-up (`--manager-model`) |
 | `scripts/gvidanto.py config` | Show the settings, or change one: `show`, `diff`, `validate`, `set KEY VALUE`, `reset KEY`, `reset`, `menu N` (`--project`, `--user`, `--confirm`). Needs no run and takes effect for the next one |
 | `scripts/gvidanto.py hook` | For the plugin's hooks: takes one event of the host from standard input (`stop-failure` or `session-start`), prints nothing without `--json` and always ends with exit code 0. A stale or unrelated event answers `ignored` and changes nothing |
-| `scripts/gvidanto.py answer` | Your answer to a stop that needs you: `fix` or `stop-phase`, or `accept-unconfirmed` for a merged phase whose checks of the target never came (`--revision`, `--result-file` or `--note`) |
+| `scripts/gvidanto.py answer` | Your answer to a stop that needs you: `fix` or `stop-phase`, `accept-unreported` for a reviewed commit no remote check reported on, or `accept-unconfirmed` for a merged phase whose checks of the target never came (`--revision`, `--result-file` or `--note`) |
 | `scripts/gvidanto.py renew` | You give a right again that ended: `push`, `pull_request`, `merge`, `deploy`, `paid` or another one this run had (`--revision`, `--result-file`, or `--note` with `--until TIME` or `--until none`). A right that was refused or never asked about is not added |
 | `scripts/gvidanto.py order` | Your order to carry out a plan that was made for a plan only (`--execute`, `--result-file`) |
 | `scripts/gvidanto.py archive` | Close the active run on your word (`--result-file`, `--target`); deletes nothing |

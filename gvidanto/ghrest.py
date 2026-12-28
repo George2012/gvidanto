@@ -412,7 +412,13 @@ class RestGitHub:
             for item in workflows
             if isinstance(item, dict) and item.get("state") == "active"
         )
+        enabled: Any = None
+        try:
+            enabled = self._reader.get_actions_permissions()["enabled"]
+        except (Forbidden, NotFound):
+            pass  # most callers may not read it: then nothing is known, and nothing is concluded
         return Automation(
+            actions_enabled=enabled if isinstance(enabled, bool) else None,
             workflows=tuple(name for name, _ in active),
             workflow_paths=tuple(path for _, path in active),
             disabled_paths=tuple(sorted(

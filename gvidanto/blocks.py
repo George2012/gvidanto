@@ -206,6 +206,17 @@ BLOCKS: Mapping[str, Block] = {
         "Do you want to run the checks on GitHub, or record the phase as done without them?",
         wait_state="NEEDS_OWNER",
     ),
+    "checks_unreported": Block(
+        "no remote check reported on the reviewed commit",
+        "The repository has workflow files, and GitHub shows no run of them for this commit and no failure. That is "
+        "so where GitHub Actions are switched off or not enabled for a fork, where a commit message holds [skip ci], "
+        "or where a workflow does not start for this change. No rule of the branch requires a check, and the agreed "
+        "local checks passed on this commit. Three ways on: start the checks on GitHub, then resume; merge the pull "
+        "request yourself at the reviewed head, then resume, and the run takes the merge over; or answer that it is "
+        "to be merged without a remote result. The answer counts once, and never over a failed or a running check.",
+        "Do you want to start the checks, merge the pull request yourself, or have it merged without a remote result?",
+        wait_state="NEEDS_OWNER",
+    ),
     "target_checks_unclear": Block(
         "the checks of the target branch disagree on the merge commit",
         "The merge is on the target branch. A check of the merge commit failed and passed, and GitHub does not show "

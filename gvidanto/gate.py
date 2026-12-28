@@ -395,7 +395,10 @@ def decide(expected: Expected, observed: Observed) -> Decision:
                    f"a merge may start a deployment ({'; '.join(signs)})")
             if unread and len(refusals) == before:
                 notes.append(f"{unread} could not be read; the owner allowed merges that may start a deployment")
-        if (automation.workflows or observed.unlisted) and repo is not None and repo.private is not False:
+        if (
+            (automation.workflows or observed.unlisted) and automation.actions_enabled is not False
+            and repo is not None and repo.private is not False
+        ):
             _right(refusals, expected.permits, "paid", PAID_CI_UNAPPROVED, "a merge starts workflows of a private repository")
 
     return Decision(allowed=not refusals, refusals=tuple(refusals), head=head, base=base, notes=tuple(notes))

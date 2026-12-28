@@ -71,7 +71,7 @@ def record(stage="READY", **changes):
                      "analysis": None, "analyses": [], "owner_rounds": 0,
                      "owner_since": None},
             "disputes": {"pending": None, "results": [], "contested": [], "count": 0}, "waiting": None,
-            "routing": None, "review_limit": None}
+            "routing": None, "review_limit": None, "accepted": None}
     if stage == "DISPUTE" and "disputes" not in changes:
         # A phase in DISPUTE always holds the open dispute.
         item["disputes"] = {
@@ -89,7 +89,7 @@ def record(stage="READY", **changes):
     if stage in ("MERGING", "POST_MERGE") and "merge" not in changes:
         # The state of a phase that is being merged always holds what the gate allowed.
         item["merge"] = {"head": SHA_TWO, "base": SHA_BASE, "method": None, "merge_sha": None, "merged_at": None,
-                         "external": False}
+                         "external": False, "accepted": None}
     item.update(changes)
     return item
 
@@ -781,8 +781,9 @@ class PreparationStatusTest(Base):
         # target after it, and the outcome line still read "0 of 1 phases merged and checked after the merge".
         value = planned("DONE")
         outside = {"head": SHA_TWO, "base": SHA_BASE, "method": None, "merge_sha": SHA_ONE, "merged_at": T0,
-                   "external": True}
+                   "external": True, "accepted": None}
         checked = {"at": T0, "target_sha": SHA_ONE, "status": "PASS", "checks": [], "reason": None,
+                   "target_checks": None,
                    "file": f"verifications/P1/{SHA_ONE}-1.json"}
         value["execution"]["phases"] = {
             "P1": record("DONE", merge=outside, post_merge=checked),
@@ -796,7 +797,7 @@ class PreparationStatusTest(Base):
         )
         # A merge of the module beside one outside the run: both are counted, each in its own words.
         own = {"head": SHA_TWO, "base": SHA_BASE, "method": "squash", "merge_sha": SHA_ONE, "merged_at": T0,
-               "external": False}
+               "external": False, "accepted": None}
         value["execution"]["phases"] = {
             "P1": record("DONE", merge=own, post_merge=dict(checked)),
             "P2": record("DONE", merge=dict(outside), post_merge=dict(checked)),
@@ -1336,12 +1337,12 @@ class StatusViewTest(Base):
         record = value["execution"]["phases"]["P1"]
         record["stage"] = "MERGING"
         record["merge"] = {"head": "3" * 40, "base": "1" * 40, "method": None, "merge_sha": None,
-                           "merged_at": None, "external": False}
+                           "merged_at": None, "external": False, "accepted": None}
         text = render.status_md(state.validate_state(value))
         self.assertIn(f"- Merge: allowed at head `{'3' * 40}`, not merged yet\n", text)
         record["stage"] = "DONE"
         record["merge"].update(method="squash", merge_sha="4" * 40, merged_at=T0)
-        record["post_merge"] = {"status": "PASS", "target_sha": "4" * 40, "file": "verifications/P1/x.json",
+        record["post_merge"] = {"status": "PASS", "target_checks": "success", "target_sha": "4" * 40, "file": "verifications/P1/x.json",
                                 "at": T0, "checks": [{"id": "unit", "title": "Unit tests", "argv": ["python"],
                                                       "exit_code": 0, "timed_out": False,
                                                       "counts": {"passed": 5, "failed": 0, "skipped": 0}}],
