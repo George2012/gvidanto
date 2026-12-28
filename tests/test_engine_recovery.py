@@ -233,8 +233,8 @@ class ModelDirectiveTest(Runs):
         waiting = self.limit(model="opus", reason="unavailable")
         self.assertEqual((waiting.state["wait"], self.state()["limit"]["until"]), ("WAIT_LIMIT", None))
         self.assertIn("It can end by: /gvidanto:resume at any time.", waiting.text)
-        self.assertIn("Recovery after a usage limit: manual (no model of the run's policy has a recorded time at "
-                      "which it can be tried again); only /gvidanto:resume continues.", waiting.text)
+        self.assertIn("Recovery after a usage limit: manual (no model the next step may use has a time at which it is "
+                      "tried again); only /gvidanto:resume continues.", waiting.text)
         self.assertIn(render.NO_WAKEUP, waiting.text)
         self.assertNotIn("a wake-up of the scheduled task you created", waiting.text.split("Wake-ups:")[0])
         self.assertEqual(waiting.state["waiting"]["recovery"]["mode"], "manual")
@@ -369,7 +369,7 @@ class ModelDirectiveTest(Runs):
         self.assertEqual((review.action["action"], review.state["wait"]), ("NONE", "WAIT_LIMIT"))
         state = self.state()
         self.assertEqual((state["limit"]["scope"], state["limit"]["until"]), ("model", None))
-        self.assertIn("no other model of the run's policy is eligible", state["wait"]["observation"])
+        self.assertIn("the policy of the run names no other one for it", state["wait"]["observation"])
         self.assertEqual(self.names("limit_recorded"),
                          [{"until": None, "scope": "model", "source": "owner", "derived": True}])
         self.assertNotIn("reviewer", self.recovery()["last_models"])
@@ -742,6 +742,60 @@ class ResultDuringModelWaitTest(Runs):
         self.engine(session="a-terminal").pause()
         paused = self.hand_in(review, report(review.action["inputs"]))
         self.assertEqual((paused.state["wait"], self.state()["pause_requested"]), ("PAUSED", True))
+
+
+class ModelWaitTextTest(Runs):
+    """What the status says of a wait for models: recorded facts, and the same ways out that really work."""
+
+    def test_the_time_between_attempts_is_never_shown_or_journalled_as_a_reset(self) -> None:
+        self.to_implement()
+        for name in ("fable", "opus", "sonnet"):
+            self.limit(model=name)
+        self.assertIsNone(self.state()["limit"]["until"])
+        status = self.engine().status()
+        self.assertIn("The usage limit resets: unknown; Gvidanto tries again from 2030-01-01 01:00 UTC, which is its own "
+                      "waiting time and no reset time.", status.text)
+        self.assertNotIn("earliest recorded reset", status.text)
+        self.assertNotIn("(as recorded)", status.text)
+        self.assertIsNone(status.state["waiting"]["limit_until"])
+        views = (self.root / "projects" / "demo-1" / "STATUS.md").read_text(encoding="utf-8")
+        self.assertIn("no reset time", views)
+        self.clock.advance(HOUR + 60)
+        self.assertEqual(self.wake().action["action"], "IMPLEMENT")
+        self.assertEqual([item["until"] for item in self.names("limit_recorded")], [None])
+        self.assertEqual([item["until_recorded"] for item in self.names("limit_recovered")], [False])
+
+    def test_a_record_made_after_a_reset_passed_does_not_hide_that_a_wake_up_goes_on(self) -> None:
+        self.to_implement()
+        for name in ("fable", "opus", "sonnet"):
+            self.limit(T5, model=name)
+        self.clock.advance(6 * HOUR)
+        self.limit(model="sonnet", reason="unavailable")
+        text = self.engine().status().text
+        self.assertIn("Recovery after a usage limit: automatic within the wake-up agreement.", text)
+        self.assertIn("The usage limit resets: 2030-01-01 05:00 UTC (as recorded).", text)
+        self.assertEqual(self.models_of(self.wake())[0], "fable")
+
+    def test_a_wait_for_paid_models_alone_names_the_one_way_out(self) -> None:
+        first = self.start(model_strict="opus")
+        self.limit(model="opus", reason="paid")
+        for _ in range(2):  # resume changes nothing about it, as the text says
+            shown = self.note(self.engine().resume())
+            self.assertEqual((shown.action["action"], shown.state["wait"]), ("NONE", "WAIT_LIMIT"))
+            self.assertIn(render.PAID_WAIT, shown.text)
+            for wrong in ("/gvidanto:resume at any time", "only /gvidanto:resume continues",
+                          "when the limit resets", "To continue, run /gvidanto:resume"):
+                self.assertNotIn(wrong, shown.text)
+            self.assertIsNone(shown.state["waiting"]["continue_with"])
+        self.assertIn("close this run", (self.root / "projects" / "demo-1" / "STATUS.md").read_text(encoding="utf-8"))
+        self.assertEqual(first.action["action"], "SURVEY")
+        # With one model that is only unavailable, resume does help, and the text says so.
+        self.setUp()
+        self.start(model_priority=["opus", "sonnet"])
+        self.limit(model="opus", reason="paid")
+        self.limit(model="sonnet", reason="unavailable")
+        self.assertIn("/gvidanto:resume at any time", self.engine().status().text)
+        self.assertEqual(self.models_of(self.note(self.engine().resume()))[0], "sonnet")
 
 
 class ModelReportTest(Runs):

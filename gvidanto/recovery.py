@@ -143,16 +143,38 @@ def _passed_over(state: dict[str, Any]) -> str:
     return ", ".join(parts) or "none is recorded as passed over"
 
 
+def model_wait(state: dict[str, Any]) -> tuple[str, str | None]:
+    """What ends a wait for models of the role that acts next: the word and time of :func:`models.retry`.
+
+    ``free`` when what comes next needs no model. Everything a person reads
+    about such a wait, and what the journal says of it, comes from here: a
+    time the module chose itself is never taken for a reset time.
+    """
+    from gvidanto.engine import next_action  # the engine is made of this module
+
+    roles = _agent_roles(next_action(state, ignore_pause=True).name)
+    return models.retry(state["policy"], state["recovery"], roles[0]) if roles else ("free", None)
+
+
+def recorded_reset(state: dict[str, Any]) -> str | None:
+    """The reset time of a wait for models, only when one was recorded for a model the run waits for."""
+    kind, at = model_wait(state)
+    return at if kind == "reset" else None
+
+
 def limit_observation(state: dict[str, Any]) -> str:
     limit = state["limit"]
     until = limit["until"]
     if limit["scope"] == "model" and state["policy"] is not None:
         strict = state["policy"]["models"]["mode"] == "strict"
+        kind, at = model_wait(state)
         return (
-            f"no model of this run's policy can be used now: {_passed_over(state)}; "
+            f"every model the next step may use is passed over: {_passed_over(state)}; "
             + ("the policy is strict: no other model is used" if strict
-               else "no other model of the run's policy is eligible")
-            + (f"; the earliest recorded reset is {until}, as recorded" if until is not None else "")
+               else "the policy of the run names no other one for it")
+            + {"reset": f"; the earliest recorded reset is {at}, as recorded",
+               "cooldown": f"; no reset time is known there, and it is tried again from {at}",
+               "paid": f"; {render.PAID_WAIT}"}.get(kind, "")
         )
     if until is not None:
         return f"the Claude usage limit was reached; it resets at {until} as recorded"
@@ -318,7 +340,7 @@ class Recovery:
         new = copy.deepcopy(state)
         for key in ("held_from", "held_at", "paused_from"):
             new["counters"].pop(key, None)
-        _, until = self._models_ready(state, now)
+        until = recorded_reset(state)
         new["limit"] = {"at": now, "until": until, "revision": state["revision"], "scope": "model",
                         "source": "owner", "session": None}
         released = self._give_back(new, now, "limit")
@@ -343,9 +365,7 @@ class Recovery:
         if all(any(name not in skipped for name in models.effective_priority(policy, role)) for role in roles):
             new["limit"] = None
             return [{"event": "model_wait_ended"}]
-        ready, again = self._models_ready(new, now)
-        if not ready:
-            limit["until"] = again
+        limit["until"] = recorded_reset(new)
         return []
 
     def _native_recovery(self, state: dict[str, Any], now: str) -> bool:
@@ -607,7 +627,8 @@ class Recovery:
              "by": by}
         ]
         record_hold(new, state)
-        ready, again = self._models_ready(new, now)
+        ready, _ = self._models_ready(new, now)
+        again = recorded_reset(new)
         limit = new["limit"]
         # While the run goes on, the model of the action that is out stays the one it was issued with
         # (``last_models``): the switch is journalled when the action is issued with the next model, so
@@ -707,6 +728,8 @@ class Recovery:
                 "proof that the limit is over)" if again is not None
                 else "no time is recorded at which it could be tried again"
             )
+            if state["limit"]["scope"] == "model" and model_wait(state)[0] == "paid":
+                raise NotContinued(f"the run {active!r} waits for a model: {render.PAID_WAIT}; nothing was continued")
             raise NotContinued(
                 f"the run {active!r} waits at a Claude usage limit: {when}; nothing was continued. The owner can "
                 "continue at any time with /gvidanto:resume"
@@ -821,5 +844,6 @@ class Recovery:
 
 
 __all__ = [
-    "INTERRUPTION_KINDS", "MODEL_TEXT", "Recovery", "held_from", "limit_observation", "models_ready", "record_hold",
+    "INTERRUPTION_KINDS", "MODEL_TEXT", "Recovery", "held_from", "limit_observation", "model_wait", "models_ready",
+    "record_hold", "recorded_reset",
 ]

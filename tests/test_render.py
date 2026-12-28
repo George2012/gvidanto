@@ -1982,15 +1982,21 @@ class ModelStatusTest(unittest.TestCase):
         self.assertIn("The usage limit resets: 2030-01-01 09:30 UTC (as recorded).", dated)
         self.assertIn(f"The limit covers: every model of the account. It can end by: {resume}; or a wake-up of the "
                       "scheduled task you created once the recorded time has passed.", dated)
-        models_only = self.lines(self.limited(self.a_run(), scope="model", until=T5))
+        # The time of a wait for models is read from the models that were passed over, not from the limit alone.
+        passed = {name: {"reason": "limit", "at": T0, "until": T5, "tries": 0} for name in ("fable", "opus", "sonnet")}
+        models_limited = self.limited(self.a_run(), scope="model", until=T5)
+        models_limited["recovery"]["skipped"] = passed
+        models_only = self.lines(models_limited)
         self.assertIn(f"The limit covers: the models of this run's policy. It can end by: {resume}; or a wake-up of "
                       "the scheduled task you created once the recorded time has passed.", models_only)
         # A wait for models with no time on record cannot end by itself: nothing is promised.
         stuck = self.limited(self.a_run(), scope="model")
+        stuck["recovery"]["skipped"] = {name: {**skip, "reason": "unavailable", "until": None}
+                                        for name, skip in passed.items()}
         lines = self.lines(stuck)
         self.assertIn(f"The limit covers: the models of this run's policy. It can end by: {resume}.", lines)
-        self.assertIn("Recovery after a usage limit: manual (no model of the run's policy has a recorded time at "
-                      "which it can be tried again); only /gvidanto:resume continues.", lines)
+        self.assertIn("Recovery after a usage limit: manual (no model the next step may use has a time at which it is "
+                      "tried again); only /gvidanto:resume continues.", lines)
         self.assertEqual(lines[-1], render.NO_WAKEUP)
         self.assertIn("nothing watches this run", render.waiting(stuck)["wake_up"])
         self.assertIn("- Wake-up: none: no automatic wake-up is configured or possible", render.status_md(stuck))

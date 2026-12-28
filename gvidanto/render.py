@@ -90,6 +90,11 @@ LIMIT_WAKEUP = (
 _ACTOR_NAMES = {"checks": "the checks of the repository", "reviewer": "a reviewer on GitHub", "service": "GitHub"}
 #: The reset time of a usage limit that was recorded without one.
 LIMIT_UNKNOWN = f"unknown; run {RESUME_COMMAND} when the limit resets"
+#: A wait nothing in the run can end: ``paid`` is final (D-123), so not even ``resume`` does.
+PAID_WAIT = (
+    f"the next step can use only models that need paid usage credits, which Gvidanto never spends. {RESUME_COMMAND} "
+    "does not end this wait: close this run and start another one with a different model order"
+)
 
 _ORIGIN_MEANING = {"source": "from the source plan", "added": "added by the Planner"}
 
@@ -559,11 +564,26 @@ def manual_recovery(state: dict[str, Any], now: str | None = None) -> str | None
     recovery = _dict(state.get("recovery"))
     if recovery.get("exhausted"):
         return f"automatic recovery was tried {_plural(int(recovery.get('attempts', 0)), 'time')} without a result"
-    limit = _dict(state.get("limit"))
-    if limit.get("scope") == "model" and not is_time(limit.get("until")):
+    if _model_wait(state)[0] in ("none", "paid"):
         # Nothing on record can end this wait: no reset time, and no retry that is still allowed.
-        return "no model of the run's policy has a recorded time at which it can be tried again"
+        return "no model the next step may use has a time at which it is tried again"
     return None
+
+
+def _model_wait(state: dict[str, Any]) -> tuple[str | None, str | None]:
+    """What ends a wait for models (``recovery.model_wait``); ``(None, None)`` for any other wait."""
+    if _policy(state) is None or _dict(state.get("limit")).get("scope") != "model":
+        return None, None
+    from gvidanto.recovery import model_wait  # the recovery module writes with this one
+
+    return model_wait(state)
+
+
+def limit_next(state: dict[str, Any]) -> str:
+    """The next step of the owner while a recorded limit holds the run."""
+    if _model_wait(state)[0] == "paid":
+        return "close this run and start another one with a different model order"
+    return f"run {RESUME_COMMAND} when the limit resets; the same action is issued again"
 
 
 def _not_refused(state: dict[str, Any]) -> bool:
@@ -620,7 +640,9 @@ def model_lines(state: dict[str, Any], now: str | None = None) -> list[str]:
     if why is None:
         text = "Recovery after a usage limit: automatic within the wake-up agreement"
     else:
-        text = f"Recovery after a usage limit: manual ({why}); only {RESUME_COMMAND} continues"
+        text = f"Recovery after a usage limit: manual ({why})"
+        if _model_wait(state)[0] != "paid":
+            text += f"; only {RESUME_COMMAND} continues"
     attempts = recovery.get("attempts", 0)
     if isinstance(attempts, int) and attempts > 0:
         text += f"; automatic attempts used: {attempts} of {policy['recovery']['max_attempts']}"
@@ -632,9 +654,14 @@ def _limit_lines(state: dict[str, Any], now: str | None) -> list[str]:
     policy, limit = _policy(state), _dict(state.get("limit"))
     if policy is None or not limit:
         return []
+    kind, _ = _model_wait(state)
+    if kind == "paid":
+        return [f"The limit covers: {_SCOPE_WORDS['model']}. {PAID_WAIT[0].upper()}{PAID_WAIT[1:]}."]
     ways = [f"{RESUME_COMMAND} at any time"]
     if manual_recovery(state, now) is None:
-        if is_time(limit.get("until")):
+        if kind == "cooldown":
+            ways.append("a wake-up of the scheduled task you created from the time it is tried again")
+        elif is_time(limit.get("until")):
             ways.append("a wake-up of the scheduled task you created once the recorded time has passed")
         else:
             ways.append(
@@ -703,8 +730,12 @@ def _issued_line(issued: dict[str, Any]) -> str:
 
 
 def _limit_until(state: dict[str, Any]) -> str:
-    limit = _dict(state.get("limit"))
-    until = limit.get("until")
+    kind, at = _model_wait(state)
+    if kind == "cooldown":
+        return f"unknown; Gvidanto tries again from {_when(at)}, which is its own waiting time and no reset time"
+    if kind == "paid":
+        return "does not matter here: the models need paid usage credits"
+    until = at if kind == "reset" else _dict(state.get("limit")).get("until")
     return f"{_when(until)} (as recorded)" if is_time(until) else LIMIT_UNKNOWN
 
 
@@ -743,6 +774,8 @@ def waiting(state: dict[str, Any], now: str | None = None) -> dict[str, Any]:
             "none by Gvidanto: while the agreement to wake-ups lasts, a wake-up of the owner's scheduled task "
             f"tries again once the limit is over as recorded, or {RESUME_COMMAND} at any time"
         )
+    elif _model_wait(state)[0] == "paid":
+        wake_up = f"none: {PAID_WAIT}"
     elif _no_wakeup(wait):
         wake_up = f"none: nothing watches this run; run {RESUME_COMMAND}"
     else:
@@ -757,7 +790,7 @@ def waiting(state: dict[str, Any], now: str | None = None) -> dict[str, Any]:
         "wake_up": wake_up,
         "issued": dict(issued) if isinstance(issued, dict) else None,
         "limit_until": (limit or {}).get("until") if isinstance(limit, dict) else None,
-        "continue_with": None if _finished(state) else RESUME_COMMAND,
+        "continue_with": None if _finished(state) or _model_wait(state)[0] == "paid" else RESUME_COMMAND,
         **_models_data(state, now),
     }
 
@@ -812,6 +845,8 @@ def status_text(state: dict[str, Any], now: str | None = None) -> str:
         lines.append(WAKEUP_AGREED)
     elif _limit_recovers(state, now):
         lines.append(LIMIT_WAKEUP)
+    elif _model_wait(state)[0] == "paid":
+        lines.append("Nothing is running in the background, and nothing continues this run.")
     elif _no_wakeup(wait):
         lines.append(NO_WAKEUP)
     else:
@@ -1170,6 +1205,8 @@ def status_md(state: dict[str, Any]) -> str:
                 + ", a wake-up of the scheduled task you created tries again once the limit is over as recorded, "
                 "and " + RESUME_COMMAND + " continues at any time"
             )
+        elif _model_wait(state)[0] == "paid":
+            wake = f"none: {PAID_WAIT}"
         elif _no_wakeup(wait):
             wake = (
                 "none: no automatic wake-up is configured or possible; nothing watches this run. Continue with "

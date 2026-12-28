@@ -1097,7 +1097,7 @@ def settle(state: dict[str, Any], now: str) -> None:
             "WAIT_LIMIT",
             now=now,
             observation=limit_observation(state),
-            next_step=f"run {render.RESUME_COMMAND} when the limit resets; the same action is issued again",
+            next_step=render.limit_next(state),
             wake="none",
         )
     elif pending.name == "NONE":

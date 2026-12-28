@@ -169,25 +169,45 @@ def choose(policy: Mapping[str, Any], recovery: Mapping[str, Any], role: str, no
 
 
 def next_eligible_at(policy: Mapping[str, Any], recovery: Mapping[str, Any], role: str, now: str) -> str | None:
-    """The earliest recorded time a passed-over model of the role's order may be tried again, when one is known.
+    """The earliest time a passed-over model of the role's order may be tried again, when one is known.
 
     ``None`` when no time is on record, and also with ``return_preferred``
     off while the role still has a model that was never passed over: then
-    nothing comes back by itself.
+    nothing comes back by itself. ``now`` is not needed for it: the time may
+    have passed already.
+    """
+    return retry(policy, recovery, role)[1]
+
+
+def retry(policy: Mapping[str, Any], recovery: Mapping[str, Any], role: str) -> tuple[str, str | None]:
+    """What brings a model back to a role whose models are all passed over, from recorded facts alone.
+
+    ``reset``: the earliest time is a reset time somebody recorded.
+    ``cooldown``: no reset time is known there, and the time is only when the
+    module tries again; it is never shown as a reset. ``paid``: every model
+    needs paid credits, so nothing in this run brings one back. ``none``:
+    nothing on record does, and the owner's ``resume`` clears what is not
+    ``paid``.
     """
     if not policy["models"]["return_preferred"] and _sticky(policy, recovery, role):
-        return None
-    times: list[str] = []
-    retry = policy["recovery"]
-    for name in effective_priority(policy, role):
+        return "none", None
+    order = effective_priority(policy, role)
+    if all(recovery["skipped"].get(name, {}).get("reason") == "paid" for name in order):
+        return "paid", None
+    times: list[tuple[str, str]] = []
+    bounds = policy["recovery"]
+    for name in order:
         skip = recovery["skipped"].get(name)
         if skip is None or skip["reason"] != "limit":
             continue
         if skip["until"] is not None:
-            times.append(skip["until"])
-        elif skip["tries"] < retry["max_attempts"]:
-            times.append(shifted(skip["at"], retry["cooldown_minutes"] * 60))
-    return min(times) if times else None
+            times.append((skip["until"], "reset"))
+        elif skip["tries"] < bounds["max_attempts"]:
+            times.append((shifted(skip["at"], bounds["cooldown_minutes"] * 60), "cooldown"))
+    if not times:
+        return "none", None
+    at, kind = min(times)
+    return kind, at
 
 
 def _aliases(value: Any) -> bool:
@@ -299,5 +319,5 @@ __all__ = [
     "ALIASES", "BUILTIN_PRIORITY", "LIMIT_SCOPES", "LIMIT_SOURCES", "MANAGER_SOURCES", "MODES", "OTHER",
     "RECOVERY_BOUNDS", "RECOVERY_DEFAULTS", "REPORT_DEFAULTS", "REPORT_DETAILS", "ROLES", "SKIP_REASONS",
     "choose", "default_policy", "effective_priority", "eligible", "family_of", "new_recovery", "next_eligible_at",
-    "parse_models", "policy_problems", "recovery_problems", "reset_over", "skip_over",
+    "parse_models", "retry", "policy_problems", "recovery_problems", "reset_over", "skip_over",
 ]
