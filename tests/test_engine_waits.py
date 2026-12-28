@@ -1,4 +1,4 @@
-"""When a run tries a usage limit again.
+"""When a run tries a usage limit again, and how it keeps its lease while the module works for long.
 
 Every limit, reset and wake-up here is made by the test with a clock of its
 own: no usage limit was reached, and no schedule started a session.
@@ -7,10 +7,13 @@ own: no usage limit was reached, and no schedule started a session.
 from __future__ import annotations
 
 import json
+import sys
+import time
 import unittest
 from datetime import timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
+from unittest import mock
 
 from _engine_support import (  # noqa: F401  (setUpModule is called by unittest)
     APP,
@@ -27,10 +30,10 @@ from _engine_support import (  # noqa: F401  (setUpModule is called by unittest)
     write,
 )
 
-from gvidanto import grants, models, render
+from gvidanto import grants, models, proc, render
 from gvidanto import lease as leases_module
 from gvidanto.clock import format_time, parse_time, shifted
-from gvidanto.errors import NotContinued
+from gvidanto.errors import LeaseHeld, NotContinued, StoreConflict
 from gvidanto.state import is_granted
 
 MINUTE, HOUR, DAY = 60, 3600, 86400
@@ -406,6 +409,184 @@ class PendingPassTest(Waits):
         inputs = self.step().action["inputs"]
         self.assertEqual((inputs["pass"], inputs["passes"]), (number, 2))
         return inputs
+
+
+#: A check that runs for more than a second.
+SLOW = {"id": "slow", "title": "A long check",
+        "argv": [sys.executable, "-c", "import time; time.sleep(1.5); print('Ran 1 test')"]}
+
+
+class LongWorkTest(MergeScenario):
+    """F23: the lease is kept while the module runs checks that last longer than it."""
+
+    push = False
+    settings = FakeSettings(FIXED_RULE)
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.clock = StillClock()
+        beat = mock.patch.object(proc, "BEAT_SECONDS", 0.05)
+        beat.start()
+        self.addCleanup(beat.stop)
+
+    def beating(self, minutes: float, then: Callable[[dict[str, Any]], None] | None = None,
+                before: Callable[[], None] | None = None, **options: Any) -> Any:
+        """An engine for which ``minutes`` pass between two beats of what it runs."""
+        engine = self.engine(**options)
+        renew, first = engine._renew, [before]
+
+        def beat(state: dict[str, Any], saved: dict[str, Any]) -> None:
+            self.clock.advance(minutes * MINUTE)
+            act = first.pop() if first else None
+            if act is not None:
+                act()
+            renew(state, saved)
+            if then is not None:
+                then(state)
+
+        engine._renew = beat  # type: ignore[method-assign]
+        return engine
+
+    def prepared(self, **request: Any) -> Any:
+        result = self.answer(self.submit(self.start(**request), survey_payload(checks=[SLOW])))
+        result = self.submit(self.submit(result, plan_payload(checks=[SLOW])), {})
+        self.assertEqual(result.action["action"], "IMPLEMENT", result.action)
+        write(Path(result.action["inputs"]["worktree"]) / "app.py", APP + BYE)
+        return result
+
+    def test_one_check_longer_than_the_lease_keeps_it_and_nobody_gets_in(self) -> None:
+        result = self.prepared()
+        began, refused, ends = self.clock.now, [], []
+        self.clock.advance(leases_module.AGENT_SECONDS)  # the lease of the manager before is over
+
+        def watched(state: dict[str, Any]) -> None:
+            ends.append(self.state()["lease"]["expires_at"])
+            with self.assertRaises(LeaseHeld):
+                self.engine(session="session-two").step()
+            refused.append(True)
+
+        engine = self.beating(8, watched, session="session-one")
+        done = self.note(engine.submit("IMPLEMENT", result.action["expected_revision"], json.dumps({"summary": "x"})))
+        self.assertEqual(done.action["action"], "REVIEW", done.action)
+        self.assertGreater(self.clock.now - began, timedelta(seconds=leases_module.AGENT_SECONDS + 900))
+        self.assertGreater(len(set(ends)), 2)
+        self.assertEqual(ends, sorted(ends))
+        self.assertTrue(refused)
+        state = self.state()
+        self.assertEqual((state["lease"]["owner"], len(self.events("verified"))), ("session-one", 1))
+        self.assertEqual(len({item["generation"] for item in self.events("lease_taken")
+                              if item["owner"] == "session-one"}), 1)
+        self.assertGreater(state["lease"]["expires_at"], self.clock())  # counted from the end of the work
+
+    def stopped_by(self, act: Callable[[], None]) -> tuple[Any, float]:
+        result = self.prepared()
+        engine = self.beating(10, before=act, session="session-one")
+        self.clock.advance(leases_module.AGENT_SECONDS)
+        begun = time.monotonic()
+        try:
+            found: Any = engine.submit("IMPLEMENT", result.action["expected_revision"], json.dumps({"summary": "x"}))
+        except (LeaseHeld, StoreConflict) as error:
+            found = error
+        return found, time.monotonic() - begun
+
+    def test_a_pause_during_a_check_stops_it_and_stays(self) -> None:
+        found, _ = self.stopped_by(lambda: self.engine(session="owner-shell").pause() and None)
+        self.assertEqual((found.action["action"], self.state()["pause_requested"]), ("NONE", True))
+        self.assertEqual((self.events("verified"), self.record()["stage"]), ([], "VERIFY"))
+        # The check is made again after the pause, on the same commit.
+        done = self.note(self.engine(session="session-one").resume())
+        self.assertEqual((done.action["action"], len(self.events("verified"))), ("REVIEW", 1))
+
+    def test_a_manager_that_lost_the_run_during_a_check_saves_nothing(self) -> None:
+        def taken() -> None:
+            self.clock.advance(leases_module.AGENT_SECONDS)
+            self.note(self.engine(session="session-two").step())
+
+        found, _ = self.stopped_by(taken)
+        self.assertIsInstance(found, LeaseHeld)
+        state = self.state()
+        self.assertEqual(state["lease"]["owner"], "session-two")
+        self.assertEqual(len(self.events("verified")), 1)  # the one of the manager that holds the run
+
+    def test_a_stale_generation_is_refused_also_at_the_right_revision(self) -> None:
+        self.to_implement()
+        store = self.store()
+        stale = store.load("demo-1")
+        fresh = store.load("demo-1")
+        fresh["lease"]["generation"] += 1
+        fresh["lease"]["owner"] = "session-two"
+        store.save(fresh, expected_revision=fresh["revision"])
+        stale["revision"] = fresh["revision"]
+        before = self.projects()
+        with self.assertRaises(StoreConflict) as caught:
+            store.save(stale, expected_revision=fresh["revision"])
+        self.assertIn("another manager took the run", str(caught.exception))
+        self.assertEqual(self.projects(), before)
+
+    def test_the_result_of_an_agent_stays_acceptable_when_its_check_was_interrupted(self) -> None:
+        """A blocked Implementer: the module looks at the base itself, and the process dies in the middle."""
+        with self.assertRaises(KeyboardInterrupt):
+            self.blocked(dies=True)
+        self.assertEqual(self.state()["execution"]["phases"]["P1"]["stage"], "FIX")
+        done = self.blocked_again()
+        self.assertEqual(done.action["action"], "ESCALATE", done.action)
+
+    def blocked(self, *, dies: bool) -> Any:
+        failing = {**SLOW, "argv": [sys.executable, "-c", "import time; time.sleep(1.0); raise SystemExit(1)"]}
+        result = self.answer(self.submit(self.start(), survey_payload(checks=[failing])))
+        result = self.submit(self.submit(result, plan_payload(checks=[failing])), {})
+        result = self.implement(result, {"app.py": APP + BYE})
+        self.assertEqual(result.action["inputs"]["kind"], "fix")
+        self.out = result.action["expected_revision"]
+        self.clock.advance(leases_module.AGENT_SECONDS - 400)
+        count: list[int] = []
+
+        def later(state: dict[str, Any]) -> None:
+            count.append(state["revision"])
+            if dies and len(count) > 2:
+                raise KeyboardInterrupt
+
+        return self.beating(8, later).submit("IMPLEMENT", self.out, self.PAYLOAD)
+
+    PAYLOAD = json.dumps({"summary": "x", "blocked": {"reason": "the check fails already", "needs": None}})
+
+    def blocked_again(self) -> Any:
+        self.assertGreater(self.state()["revision"], self.out)  # the lease was saved in between
+        return self.note(self.engine().submit("IMPLEMENT", self.out, self.PAYLOAD))
+
+
+class LongWorkOnABranchTest(LongWorkTest):
+    """The same on a service branch, where every save is a commit: the lease is saved at its half, not more often."""
+
+    push = True
+
+    def prepared(self, **request: Any) -> Any:
+        return super().prepared(store="branch", **request)
+
+    def store(self) -> Any:
+        return self.engine().store
+
+    def test_a_stale_generation_is_refused_also_at_the_right_revision(self) -> None:
+        self.skipTest("the comparison is the one of the local store")
+
+    def test_the_result_of_an_agent_stays_acceptable_when_its_check_was_interrupted(self) -> None:
+        self.skipTest("the comparison is the one of the local store")
+
+    def test_a_short_check_saves_no_extra_commit(self) -> None:
+        result = self.prepared()
+        before = int(self.git(self.origin, "rev-list", "--count", "gvidanto/_state/main"))
+        saves = []
+        engine = self.engine()
+        engine._renew = (lambda real: lambda state, saved: saves.append(state["revision"]) or real(state, saved))(
+            engine._renew)
+        done = engine.submit("IMPLEMENT", result.action["expected_revision"], json.dumps({"summary": "x"}))
+        self.assertEqual(done.action["action"], "REVIEW")
+        self.assertTrue(saves)
+        after = int(self.git(self.origin, "rev-list", "--count", "gvidanto/_state/main"))
+        with self.subTest("no commit was made for the lease alone"):
+            kinds = self.git(self.origin, "log", "--format=%s", "-n", str(after - before), "gvidanto/_state/main")
+            self.assertEqual(len(kinds.splitlines()), after - before)
+        self.assertEqual(len(set(saves)), 1)
 
 
 if __name__ == "__main__":

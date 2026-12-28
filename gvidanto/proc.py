@@ -7,15 +7,18 @@ ever interpreted by a shell.
 
 from __future__ import annotations
 
+import contextlib
 import os
 import re
 import signal
 import subprocess
+import time
+from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Mapping, Protocol, Sequence
+from typing import Any, Callable, Iterator, Mapping, Protocol, Sequence
 
-from gvidanto.errors import NetworkOff, ToolMissing, ToolTimeout
+from gvidanto.errors import GvidantoError, NetworkOff, ToolMissing, ToolTimeout
 from gvidanto.textutil import redact
 
 DEFAULT_TIMEOUT = 60.0
@@ -702,6 +705,63 @@ def _kill_tree(child: "subprocess.Popen[str]") -> None:
         pass
 
 
+@dataclass
+class _Heartbeat:
+    beat: Callable[[], None]
+    last: float
+
+
+#: What the program running now has to call from time to time (:func:`heartbeat`).
+_HEARTBEAT: ContextVar[_Heartbeat | None] = ContextVar("gvidanto-heartbeat", default=None)
+#: Seconds between two calls of it.
+BEAT_SECONDS = 15.0
+
+
+@contextlib.contextmanager
+def heartbeat(beat: Callable[[], None]) -> Iterator[None]:
+    """Call ``beat`` about every ``BEAT_SECONDS`` while programs run inside the block, from the thread that waits.
+
+    Between two programs it is called when the next one starts. Programs
+    that ``beat`` starts itself give no beat. When it raises, the running
+    program is stopped with everything it started and the error is the
+    caller's.
+    """
+    token = _HEARTBEAT.set(_Heartbeat(beat, time.monotonic()))
+    try:
+        yield
+    finally:
+        _HEARTBEAT.reset(token)
+
+
+def _give_beat(now: bool = False) -> None:
+    current = _HEARTBEAT.get()
+    if current is None or (not now and time.monotonic() - current.last < BEAT_SECONDS):
+        return
+    token = _HEARTBEAT.set(None)
+    try:
+        current.beat()
+    finally:
+        _HEARTBEAT.reset(token)
+        current.last = time.monotonic()
+
+
+def _communicate(child: "subprocess.Popen[Any]", input: Any, timeout: float | None) -> tuple[Any, Any]:
+    """``child.communicate`` with a beat while it waits, when one is asked for."""
+    if _HEARTBEAT.get() is None:
+        return child.communicate(input=input, timeout=timeout)
+    ends = None if timeout is None else time.monotonic() + timeout
+    while True:
+        left = None if ends is None else max(0.0, ends - time.monotonic())
+        slice_ = BEAT_SECONDS if left is None else min(BEAT_SECONDS, left)
+        try:
+            return child.communicate(input=input, timeout=slice_)
+        except subprocess.TimeoutExpired:
+            if ends is not None and time.monotonic() >= ends:
+                raise
+        input = None  # it is on its way since the first call
+        _give_beat(now=True)
+
+
 def run(
     argv: Sequence[str],
     *,
@@ -768,6 +828,7 @@ def _run(
         options["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
     else:
         options["start_new_session"] = True
+    _give_beat()
     child_env = dict(env) if env is not None else base_env()
     # The output is read as UTF-8: a Python child is asked to write it, also in an environment its caller
     # built on a console without UTF-8 mode (review round 1 of P4, F3). A caller's own choice is kept.
@@ -790,7 +851,7 @@ def _run(
     except OSError as exc:
         raise ToolMissing(f"{argv[0]} cannot be started: {exc.strerror or exc}") from exc
     try:
-        stdout, stderr = child.communicate(input=input, timeout=timeout)
+        stdout, stderr = _communicate(child, input, timeout)
     except subprocess.TimeoutExpired as exc:
         _kill_tree(child)
         try:
@@ -798,4 +859,10 @@ def _run(
         except (subprocess.TimeoutExpired, OSError, ValueError):
             pass  # a survivor still holds the pipes; the readers are daemon threads
         raise ToolTimeout(f"{argv[0]} did not finish within {timeout} seconds") from exc
+    except GvidantoError:
+        # The beat refused to go on: what runs is stopped before the caller hears of it.
+        _kill_tree(child)
+        with contextlib.suppress(subprocess.TimeoutExpired, OSError, ValueError):
+            child.communicate(timeout=KILL_GRACE)
+        raise
     return child.returncode, stdout, stderr

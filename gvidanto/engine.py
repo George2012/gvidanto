@@ -77,6 +77,7 @@ from gvidanto.errors import (
     ValidationError,
 )
 from gvidanto.gitio import Git, is_branch_name
+from gvidanto.holding import Holding
 from gvidanto.merging import CHECKS_WAIT_SECONDS, REVIEW_WAIT_SECONDS, Merging, _names  # noqa: F401 - part of the interface
 from gvidanto.rounds import Rounds, _to_answer, contest
 from gvidanto.sim import SimGitHub
@@ -611,7 +612,7 @@ def _tracked_error(found: list[str], unknown: str | None = None) -> StateTracked
     )
 
 
-class Engine(recovering.Recovery, Merging, Rounds):
+class Engine(recovering.Recovery, Holding, Merging, Rounds):
     """One project directory and the run stored in it."""
 
     def __init__(
@@ -1082,6 +1083,7 @@ class Engine(recovering.Recovery, Merging, Rounds):
         new = copy.deepcopy(state)
         now = self.clock()
         self._reported_model = model
+        self._stored_lease = state["lease"]
         try:
             if isinstance(payload, str):
                 obj, notes = agentio.parse_result(payload)
@@ -1097,6 +1099,7 @@ class Engine(recovering.Recovery, Merging, Rounds):
             if actions.spec_for(action_name).actor == actions.ACTOR_AGENT:
                 self._result_refused(state, pending, error, now)
             raise
+        now = self.clock()  # a result may have been checked for long
         if notes:
             events.append({"event": "result_repaired", "action": action_name, "notes": notes})
         if by_agent and new["policy"] is not None:
@@ -1115,7 +1118,8 @@ class Engine(recovering.Recovery, Merging, Rounds):
         if new["limit"] is not None:
             # The last result of a limited run is in: no manager moves it until the owner resumes.
             events += self._give_back(new, now, "limit")
-        self.store.save(new, expected_revision=state["revision"], events=events)
+        # The lease may have been saved while the result was checked: ``new`` then carries that revision.
+        self.store.save(new, expected_revision=new["revision"], events=events)
         self._ensure_records(new)
         return self._step({})
 
@@ -1976,9 +1980,11 @@ class Engine(recovering.Recovery, Merging, Rounds):
             raise StateError(f"the module action {pending.name} is not part of this version")
         new = copy.deepcopy(state)
         now = self.clock()
+        self._stored_lease = state["lease"]
         try:
             events = self._take_lease(new, now)
             events += performer(new, pending, now)
+            now = self.clock()  # it may have worked for long: the lease is counted from now
             settle(new, now)
             events += self._hold_for_agent(new, now)
             # A performer may have stored the intent of an external write on the way:
@@ -2400,15 +2406,16 @@ class Engine(recovering.Recovery, Merging, Rounds):
         head = record["head_sha"]
         planned = phase_plan(state, phase_id)["checks"]
         agreed = [check for check in planned if check["argv"] in state["agreed_checks"]]
-        verification = verify.run_checks(
-            self.project,
-            head,
-            agreed,
-            agreed=state["agreed_checks"],
-            workdir=self.store.run_dir(state["project_id"]) / "verify",
-            runner=self.runner,
-            clock=self.clock,
-        )
+        with self._held(state):
+            verification = verify.run_checks(
+                self.project,
+                head,
+                agreed,
+                agreed=state["agreed_checks"],
+                workdir=self.store.run_dir(state["project_id"]) / "verify",
+                runner=self.runner,
+                clock=self.clock,
+            )
         full = verification.to_dict()
         full["phase_id"] = phase_id
         full["not_agreed"] = [check["id"] for check in planned if check not in agreed]
@@ -2699,15 +2706,16 @@ class Engine(recovering.Recovery, Merging, Rounds):
         if failed:
             planned = phase_plan(state, phase_id)["checks"]
             again = [check for check in planned if check["id"] in failed and check["argv"] in state["agreed_checks"]]
-            verification = verify.run_checks(
-                self.project,
-                base,
-                again,
-                agreed=state["agreed_checks"],
-                workdir=self.store.run_dir(state["project_id"]) / "verify",
-                runner=self.runner,
-                clock=self.clock,
-            )
+            with self._held(state):
+                verification = verify.run_checks(
+                    self.project,
+                    base,
+                    again,
+                    agreed=state["agreed_checks"],
+                    workdir=self.store.run_dir(state["project_id"]) / "verify",
+                    runner=self.runner,
+                    clock=self.clock,
+                )
             for check in verification.checks:
                 base_checks.append({key: check[key] for key in ("id", "exit_code", "timed_out")})
                 if check["exit_code"] != 0:
