@@ -546,7 +546,11 @@ class RecoveryMeansTest(unittest.TestCase):
         self.assertNotIn("recovery.hooks_fired", ids)
         self.assertNotIn("recovery.python3", ids)
         self.assertEqual(cap(report, "recovery.usage_credits").status, doctor.NOT_RUN)
-        self.assertEqual(cap(report, "recovery.manual").status, doctor.PASS)
+        manual = cap(report, "recovery.manual")
+        self.assertEqual(manual.status, doctor.PASS)
+        self.assertIn("a wake-up continues nothing in a fallback installation", manual.detail)
+        self.assertNotIn("wakes the run", manual.detail)
+        self.assertIn("wakes the run", cap(Scenario(self).run(offline=True), "recovery.manual").detail)
 
     def test_python3_missing_from_the_path_fails_without_blocking(self) -> None:
         scenario = Scenario(self)

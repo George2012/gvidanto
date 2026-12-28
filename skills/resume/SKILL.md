@@ -55,7 +55,7 @@ from the list in the message, to the same command.
 
 If your system prompt or the host states which model this session runs on,
 add `--manager-model` with that identifier (for example
-`--manager-model claude-opus-5-6`) before `--json`. Leave the option out when
+`--manager-model "claude-opus-5-6"`, in double quotes) before `--json`. Leave the option out when
 the model is not stated; never guess. The module records it as reported: it
 cannot switch or verify the model of a session. For the later commands
 of the run, `guide` says where the same option may be added; add nothing else

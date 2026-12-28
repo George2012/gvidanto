@@ -567,11 +567,16 @@ class Doctor:
         """What recovery after a usage limit can rest on here. Nothing is started and nothing is asked."""
         manual = (
             "By hand: `/gvidanto:resume` continues at any time; `gvidanto limit [--until TIME] [--shared | --model "
-            "ALIAS]` records a limit; a scheduled task made from templates/scheduled-task.md wakes the run, and "
-            "only the owner creates it"
+            "ALIAS]` records a limit; "
+        )
+        fallback = paths.is_fallback_copy(self._plugin_root)
+        manual += (
+            "a wake-up continues nothing in a fallback installation: scheduled recovery needs the installed plugin"
+            if fallback else
+            "a scheduled task made from templates/scheduled-task.md wakes the run, and only the owner creates it"
         )
         title = "Recovery hooks in this copy"
-        if paths.is_fallback_copy(self._plugin_root):
+        if fallback:
             report.add(Capability(
                 "recovery.hooks", "recovery", title, UNSUPPORTED,
                 "a fallback installation has no hooks: a usage limit is recorded by hand (`gvidanto limit`), and the "

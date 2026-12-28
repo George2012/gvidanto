@@ -331,6 +331,14 @@ def for_status() -> list[str]:
     ]
 
 
+def for_wait() -> list[str]:
+    """The steps after a report that left the run without a model to go on with."""
+    return [
+        "Show `text` to the user: the report was recorded, and the run waits as the text says.",
+        "Stop. Launch no agent and submit nothing for this run now; the text names what ends the wait.",
+    ]
+
+
 def for_existing_run() -> list[str]:
     """The steps after ``start`` found a run: it decides nothing about that run."""
     return [
@@ -343,4 +351,4 @@ def for_existing_run() -> list[str]:
 
 __all__ = ["DEFAULT_LAUNCHER", "FALLBACK_LAUNCHER", "MANAGER_OPTION", "MODEL_REFUSED", "NO_PAID_USAGE", "REPORT_OWNER", "REPORT_STALE",
            "REPORT_UNTIL", "REPO_ARGUMENT",
-           "command", "for_action", "for_existing_run", "for_status", "launcher_for"]
+           "command", "for_action", "for_existing_run", "for_status", "for_wait", "launcher_for"]

@@ -517,7 +517,7 @@ class ModelsAndRecoveryTest(RecordsCase):
         expected = (
             "usage limit recorded, scope unknown, by hook.",
             "usage limit ended by a wake-up, attempt 1, scope unknown, after 1 h 10 min.",
-            "fable passed over (limit), try 1, tried again from 2030-01-01T11:00:00Z.",
+            "fable passed over (limit), try 1, recorded reset 2030-01-01T11:00:00Z.",
             "implementer switched from fable to opus (fallback).",
             "implementer switched from opus to fable (returned).",
             "interruption noted: server_error.",

@@ -17,9 +17,10 @@ from __future__ import annotations
 
 import copy
 import re
+from dataclasses import replace
 from typing import Any, Mapping
 
-from gvidanto import actions, models, render
+from gvidanto import actions, guide, models, render
 from gvidanto import lease as leases
 from gvidanto.branchstore import BranchStore
 from gvidanto.clock import is_time, seconds_between, shifted
@@ -177,7 +178,7 @@ def limit_observation(state: dict[str, Any]) -> str:
             + ("the policy is strict: no other model is used" if strict
                else "the policy of the run names no other one for it")
             + {"reset": f"; the earliest recorded reset is {at}, as recorded",
-               "cooldown": f"; no reset time is known there, and it is tried again from {at}",
+               "cooldown": "; no reset time is known there",
                "paid": f"; {render.PAID_WAIT}"}.get(kind, "")
         )
     if until is not None:
@@ -566,7 +567,9 @@ class Recovery:
                 f"the {spec.role} was not issued with that model; nothing was recorded",
                 problems=[f"model: expected {issued}" if issued is not None else "model: none was issued"],
             )
-        return self._limit_model(model, reason, until, state=state)
+        result = self._limit_model(model, reason, until, state=state)
+        # A report was recorded: when the run now waits, the Manager is told that, not that it only looked.
+        return replace(result, guide=guide.for_wait()) if self.store.load(self._active())["limit"] else result
 
     def _limit_model(self, model: Any, reason: Any, until: Any, *, state: dict[str, Any] | None = None) -> Any:
         """Pass one model over; the run waits only when its policy has no other one.

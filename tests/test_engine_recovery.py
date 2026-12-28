@@ -762,6 +762,15 @@ class ResultDuringModelWaitTest(Runs):
         self.assertEqual(self.state()["limit"]["until"], "2030-01-01T09:00:00Z")
         self.assertEqual(self.state()["execution"]["phases"]["P1"]["stage"], "REVIEW")
 
+    def test_a_paid_wait_says_that_the_result_still_out_may_end_it_and_it_does(self) -> None:
+        review = self.to_review(model_strict="opus")
+        text = self.engine(session="a-terminal").limit(model="opus", reason="paid").text
+        self.assertIn("The result of an agent that is still at work is accepted and may end it", text)
+        self.assertIn("Next: if an agent of this run is still at work, let its result come in", text)
+        self.assertNotIn("nothing continues this run", text)
+        self.hand_in(review, report(review.action["inputs"]))
+        self.assertIsNone(self.state()["limit"])
+
     def test_a_limit_of_the_account_and_a_pause_stay(self) -> None:
         review = self.to_review(model_strict="opus")
         self.engine(session="a-terminal").limit(shared=True)
@@ -784,7 +793,7 @@ class ModelWaitTextTest(Runs):
             self.limit(model=name)
         self.assertIsNone(self.state()["limit"]["until"])
         status = self.engine().status()
-        self.assertIn("The usage limit resets: unknown; Gvidanto tries again from 2030-01-01 01:00 UTC, which is its own "
+        self.assertIn("The usage limit resets: unknown; a wake-up may try again from 2030-01-01 01:00 UTC, which is a "
                       "waiting time and no reset time.", status.text)
         self.assertNotIn("earliest recorded reset", status.text)
         self.assertNotIn("(as recorded)", status.text)
@@ -806,6 +815,24 @@ class ModelWaitTextTest(Runs):
         self.assertIn("Recovery after a usage limit: automatic within the wake-up agreement.", text)
         self.assertIn("The usage limit resets: 2030-01-01 05:00 UTC (as recorded).", text)
         self.assertEqual(self.models_of(self.wake())[0], "fable")
+
+    def test_an_agreement_that_ends_takes_the_time_of_the_next_try_with_it(self) -> None:
+        self.to_implement()
+        for name in ("fable", "opus", "sonnet"):
+            self.limit(model=name)
+        self.assertIn("a wake-up may try again from", self.engine().status().text)
+        self.clock.advance(8 * 24 * HOUR)
+        text = self.engine().status().text
+        self.assertIn("The usage limit resets: unknown; run /gvidanto:resume when the limit resets.", text)
+        self.assertNotIn("try again", text)
+
+    def test_a_report_that_leaves_no_model_tells_the_manager_to_stop_for_the_wait(self) -> None:
+        first = self.note(self.engine(session="session-one").start(
+            {"text": "Add a farewell function", "simulate": True, "project": "demo-1", "model_strict": "opus"}))
+        waits = self.engine(session="session-one").model_report(
+            "SURVEY", first.action["expected_revision"], "opus", "limit")
+        self.assertEqual(waits.guide, guide.for_wait())
+        self.assertNotIn("read-only look", " ".join(waits.guide))
 
     def test_only_the_models_the_next_step_may_use_are_named_as_its_reason(self) -> None:
         self.settings = FakeSettings({"roles.implementer": ["opus"]})
@@ -856,6 +883,12 @@ class ModelWaitTextTest(Runs):
                         shown = self.engine().status()
                         promised = shown.state["waiting"]["recovery"]["mode"] == "automatic"
                         self.assertEqual("a wake-up of the scheduled task you created" in shown.text, promised)
+                        # Whatever words a promise uses, it stands only where the wake-up goes on.
+                        # What is stored outlives the agreement, so it never promises anything.
+                        for words in ("a wake-up may try again", "tried again from", "tries again from",
+                                      "tries again once"):
+                            self.assertFalse(words in shown.text and not promised, (words, shown.text))
+                            self.assertNotIn(words, self.state()["wait"]["observation"])
                         try:
                             self.engine(session=WAKE).continue_run()
                             went_on = True

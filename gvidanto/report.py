@@ -1039,13 +1039,13 @@ def _model_events(run: dict[str, Any]) -> list[str]:
             if item["tries"] is not None:
                 text += f", try {item['tries']}"
             if item["until"]:
-                text += f", tried again from {item['until']}"
+                text += f", recorded reset {item['until']}"
         elif name == "limit_recorded":
             text = f"usage limit recorded, scope {item['scope'] or 'unknown'}, by {item['source'] or 'unknown'}"
             if item["derived"]:
                 text += " (derived: no model of the role was left)"
             if item["until"]:
-                text += f", tried again from {item['until']}"
+                text += f", recorded reset {item['until']}"
         elif name == "limit_recovered":
             text = f"usage limit ended by {_END_WORDS.get(item['path'], 'an unknown path')}"
             if item["attempt"] is not None:

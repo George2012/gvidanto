@@ -93,7 +93,8 @@ LIMIT_UNKNOWN = f"unknown; run {RESUME_COMMAND} when the limit resets"
 #: A wait nothing in the run can end: ``paid`` is final (D-123), so not even ``resume`` does.
 PAID_WAIT = (
     f"the next step can use only models that need paid usage credits, which Gvidanto never spends. {RESUME_COMMAND} "
-    "does not end this wait: close this run and start another one with a different model order"
+    "does not end this wait. The result of an agent that is still at work is accepted and may end it; otherwise "
+    "close this run and start another one with a different model order"
 )
 
 _ORIGIN_MEANING = {"source": "from the source plan", "added": "added by the Planner"}
@@ -587,7 +588,10 @@ def _model_wait(state: dict[str, Any]) -> tuple[str | None, str | None]:
 def limit_next(state: dict[str, Any]) -> str:
     """The next step of the owner while a recorded limit holds the run."""
     if _model_wait(state)[0] == "paid":
-        return "close this run and start another one with a different model order"
+        return (
+            "if an agent of this run is still at work, let its result come in; otherwise close this run and start "
+            "another one with a different model order"
+        )
     if _model_wait(state)[0] == "none":
         return f"run {RESUME_COMMAND} when a model of this run can be used again; the same action is issued again"
     return f"run {RESUME_COMMAND} when the limit resets; the same action is issued again"
@@ -736,10 +740,12 @@ def _issued_line(issued: dict[str, Any]) -> str:
     )
 
 
-def _limit_until(state: dict[str, Any]) -> str:
+def _limit_until(state: dict[str, Any], now: str | None = None) -> str:
     kind, at = _model_wait(state)
     if kind == "cooldown":
-        return f"unknown; Gvidanto tries again from {_when(at)}, which is its own waiting time and no reset time"
+        if manual_recovery(state, now) is not None:
+            return LIMIT_UNKNOWN  # nothing tries again here, so no time is named
+        return f"unknown; a wake-up may try again from {_when(at)}, which is a waiting time and no reset time"
     if kind == "paid":
         return "does not matter here: the models need paid usage credits"
     if kind == "none":
@@ -823,7 +829,7 @@ def status_text(state: dict[str, Any], now: str | None = None) -> str:
         if is_time(wait.get("deadline")):
             lines.append(f"The wait ends: {_when(wait['deadline'])}; after that the owner decides.")
     if wait is not None and wait["state"] == "WAIT_LIMIT":
-        lines.append(f"The usage limit resets: {_limit_until(state)}.")
+        lines.append(f"The usage limit resets: {_limit_until(state, now)}.")
         lines += _limit_lines(state, now)
     if state["pause_requested"] and not (wait is not None and wait["state"] == "PAUSED"):
         lines.append("A pause is requested: the run stops before its next external action.")
@@ -855,7 +861,7 @@ def status_text(state: dict[str, Any], now: str | None = None) -> str:
     elif _limit_recovers(state, now):
         lines.append(LIMIT_WAKEUP)
     elif _model_wait(state)[0] == "paid":
-        lines.append("Nothing is running in the background, and nothing continues this run.")
+        lines.append("Gvidanto watches nothing by itself, and neither a wake-up nor " + RESUME_COMMAND + " ends this wait.")
     elif _no_wakeup(wait):
         lines.append(NO_WAKEUP)
     else:
