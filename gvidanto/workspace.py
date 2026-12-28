@@ -622,6 +622,15 @@ def diff_text(repo: os.PathLike[str] | str, base: str, head: str, *, runner: pro
     return _reader(repo, runner).read(["diff", "--patch", "--no-color", "--full-index", "--no-renames", base, head, "--"])
 
 
+def raw_changes(repo: os.PathLike[str] | str, base: str, head: str, *, runner: proc.Runner = proc.run) -> str:
+    """The changed files from ``base`` to ``head`` with their modes and status, each ended by a NUL.
+
+    In the order of :func:`diff_text`; a rename is one removed and one added file there and here.
+    """
+    base, head = _require_sha(base, "base"), _require_sha(head, "head")
+    return _reader(repo, runner).read(["diff", "--raw", "-z", "--full-index", "--no-renames", base, head, "--"])
+
+
 # -- the run directory and the phase work tree --------------------------------
 
 

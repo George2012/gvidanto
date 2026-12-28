@@ -1,0 +1,345 @@
+"""How risky a change is: a rule over the facts Git reports, never over what somebody wrote about it.
+
+The input is the list of changed files (``git diff --raw``) and the patch
+from the base to the head of a phase. Nothing an agent says about the change
+and no text of the plan, the pull request or a commit message is looked at.
+Every file gets a risk; the change has the highest one of its files, so a
+harmless file never hides a sensitive one. Every reason is a code of a closed
+list with the files that gave it.
+
+The signals are words of paths and of changed lines. They can miss a risk and
+they can see one where there is none. They only choose who reviews and how
+often: every change is reviewed as a whole whatever its risk, and what cannot
+be read counts as ``sensitive``.
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, field
+from typing import Any, Iterable, Mapping
+
+#: From the lowest to the highest.
+RISKS = ("simple", "normal", "complex", "sensitive")
+
+#: code -> (risk, what it says). A stored reason holds the code and never this text.
+REASONS: Mapping[str, tuple[str, str]] = {
+    "documentation": ("simple", "only documentation changed"),
+    "code": ("normal", "code, tests or settings changed"),
+    "instructions": ("normal", "text that instructs a program or an agent changed"),
+    "large": ("complex", "many lines changed"),
+    "many_files": ("complex", "many files changed"),
+    "dependencies": ("complex", "the dependencies changed"),
+    "interface": ("complex", "the description of an interface changed"),
+    "build": ("complex", "the build changed"),
+    "file_mode": ("complex", "a link, a submodule or an executable file changed"),
+    "concurrency": ("complex", "code for work in parallel changed"),
+    "security_path": ("sensitive", "the path names access, secrets or security"),
+    "security_content": ("sensitive", "changed lines are about access, secrets or security"),
+    "payment_path": ("sensitive", "the path names payments"),
+    "payment_content": ("sensitive", "changed lines are about payments"),
+    "data_path": ("sensitive", "the path names a migration, a backup or a deletion"),
+    "data_content": ("sensitive", "changed lines delete or replace stored data"),
+    "execution": ("sensitive", "changed lines start programs or run text as code"),
+    "pipeline": ("sensitive", "an automation with the rights of the repository changed"),
+    "infrastructure": ("sensitive", "the infrastructure changed"),
+    "secret_file": ("sensitive", "a file that usually holds secrets changed"),
+    "unreadable": ("sensitive", "a change could not be read as text"),
+    "earlier_round": ("sensitive", "an earlier round of this phase was sensitive"),
+}
+
+#: More changed lines or files than this, documentation not counted, make a change complex.
+LARGE_LINES = 400
+MANY_FILES = 12
+#: How many files a reason names; it counts all of them.
+NAMED_FILES = 3
+
+_DOC_SUFFIXES = (".md", ".markdown", ".rst", ".adoc")
+_DOC_NAMES = frozenset({
+    "readme", "license", "licence", "copying", "notice", "changelog", "changes", "authors", "contributors",
+    "contributing", "code_of_conduct", "history", "todo",
+})
+_DOC_DIRECTORIES = frozenset({"doc", "docs", "documentation"})
+_IMAGE_SUFFIXES = (".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".avif", ".woff", ".woff2", ".ttf", ".pdf")
+#: Prose that a program or an agent follows is no documentation: it is judged like code.
+_INSTRUCTION_NAMES = frozenset({
+    "claude.md", "agents.md", "gemini.md", "skill.md", "copilot-instructions.md", "claude.local.md",
+})
+_INSTRUCTION_DIRECTORIES = frozenset({
+    ".claude", ".cursor", ".codex", ".gemini", ".agents", "agents", "skills", "commands", "prompts", "hooks", "rules",
+    "templates", "instructions",
+})
+_DEPENDENCY_NAMES = frozenset({
+    "package.json", "package-lock.json", "npm-shrinkwrap.json", "yarn.lock", "pnpm-lock.yaml", "bun.lock", "bun.lockb",
+    "pipfile", "pipfile.lock", "poetry.lock", "uv.lock", "pyproject.toml", "setup.py", "setup.cfg", "go.mod", "go.sum",
+    "cargo.toml", "cargo.lock", "gemfile", "gemfile.lock", "composer.json", "composer.lock", "pom.xml", "build.gradle",
+    "build.gradle.kts", "packages.lock.json", "constraints.txt", ".gitmodules",
+})
+_BUILD_NAMES = frozenset({
+    "dockerfile", "containerfile", "makefile", "gnumakefile", "cmakelists.txt", "docker-compose.yml",
+    "docker-compose.yaml", "compose.yml", "compose.yaml", ".gitattributes",
+})
+_INTERFACE_SUFFIXES = (".proto", ".graphql", ".gql", ".thrift", ".avsc", ".wsdl", ".xsd")
+_INTERFACE_WORDS = frozenset({"openapi", "swagger"})
+_PIPELINE_NAMES = frozenset({
+    ".gitlab-ci.yml", ".travis.yml", "jenkinsfile", "azure-pipelines.yml", "bitbucket-pipelines.yml", "codeowners",
+    "dependabot.yml", "renovate.json",
+})
+_PIPELINE_PLACES = (".github/workflows/", ".github/actions/", ".circleci/", ".buildkite/")
+_INFRASTRUCTURE_SUFFIXES = (".tf", ".tfvars", ".hcl", ".bicep")
+_INFRASTRUCTURE_WORDS = frozenset({"terraform", "helm", "kubernetes", "k8s", "ansible", "pulumi", "infra"})
+_SECRET_SUFFIXES = (".pem", ".key", ".p12", ".pfx", ".jks", ".keystore")
+_SECRET_NAMES = frozenset({".npmrc", ".netrc", ".pypirc", ".htpasswd", "id_rsa", "id_ed25519"})
+
+_SECURITY_PATH = frozenset({
+    "auth", "authn", "authz", "authentication", "authorization", "login", "logout", "signin", "signup", "session",
+    "sessions", "oauth", "oauth2", "oidc", "saml", "sso", "jwt", "mfa", "otp", "totp", "password", "passwords",
+    "passwd", "credential", "credentials", "secret", "secrets", "token", "tokens", "crypto", "cryptography", "encrypt",
+    "encryption", "decrypt", "decryption", "signing", "signature", "certificate", "certificates", "tls", "ssl",
+    "security", "permission", "permissions", "acl", "rbac", "csrf", "cors", "sandbox", "privilege", "privileges",
+    "sanitize", "sanitizer", "iam", "firewall", "vault", "keyring", "access", "admin",
+})
+_PAYMENT_PATH = frozenset({
+    "payment", "payments", "payout", "payouts", "billing", "invoice", "invoices", "checkout", "refund", "refunds",
+    "charge", "charges", "stripe", "paypal", "subscription", "subscriptions", "wallet", "payroll", "ledger",
+})
+_DATA_PATH = frozenset({
+    "migration", "migrations", "migrate", "backup", "backups", "restore", "purge", "wipe", "erase", "retention",
+    "delete", "deletion", "truncate", "alembic", "flyway", "liquibase",
+})
+_SECURITY_WORDS = frozenset({
+    "password", "passwords", "passwd", "passphrase", "credential", "credentials", "secret", "secrets", "bearer",
+    "authorize", "authorized", "authorization", "authorise", "authorised", "authorisation", "authenticate",
+    "authenticated", "authentication", "permission", "permissions", "privilege", "privileges", "csrf", "xsrf", "jwt",
+    "oauth", "saml", "hmac", "encrypt", "encrypted", "encryption", "decrypt", "decrypted", "decryption", "cipher",
+    "bcrypt", "scrypt", "argon2", "pbkdf2", "chmod", "chown", "setuid", "sudo", "cors", "login",
+})
+_SECURITY_PHRASES = (
+    "api key", "private key", "access key", "access token", "auth token", "refresh token", "session token", "api token",
+    "id token", "is admin", "set cookie", "session id",
+)
+_PAYMENT_WORDS = frozenset({
+    "payment", "payments", "billing", "invoice", "invoices", "refund", "refunds", "payout", "payouts", "stripe",
+    "paypal", "checkout", "iban",
+})
+_PAYMENT_PHRASES = ("credit card", "card number", "charge customer")
+_CONCURRENCY_WORDS = frozenset({
+    "threading", "multiprocessing", "mutex", "semaphore", "deadlock", "atomic", "synchronized", "goroutine",
+})
+_DATA_LINE = re.compile(
+    r"\b(?:drop\s+(?:table|database|schema|column|index)|truncate\s+(?:table\s+)?\w|delete\s+from|alter\s+table|"
+    r"rmtree|rmdir|removedirs|unlink|unlinksync|rmsync|mkfs)\b"
+    r"|\bos\.remove\b|\brm\s+-\w*[rf]|\b(?:deletemany|delete_many|drop_all|dropdatabase|flushall)\b"
+    r"|--force\b|\.delete\s*\(",
+    re.IGNORECASE,
+)
+_EXECUTION_LINE = re.compile(
+    r"(?<![.\w])(?:eval|exec)\s*\(|\bos\.(?:system|popen|exec\w+|spawn\w+)\b|\bsubprocess\b|\bshell\s*=\s*true\b"
+    r"|\bchild_process\b|\bpickle\.loads?\b|\byaml\.(?:unsafe_)?load\s*\(|\binnerhtml\b|\bdangerouslysetinnerhtml\b"
+    r"|\bverify\s*=\s*false\b|\brejectunauthorized\b|\b__import__\b|\bnew\s+function\s*\(",
+    re.IGNORECASE,
+)
+_CAMEL = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
+_NO_WORD = re.compile(r"[^A-Za-z0-9]+")
+_HUNK = re.compile(r"^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@")
+
+_REGULAR = ("100644", "100755")
+_ABSENT = "000000"
+
+
+@dataclass
+class ChangedFile:
+    """One file of a change as Git reports it."""
+
+    path: str
+    #: ``A``, ``D``, ``M`` or ``T`` (the type changed).
+    status: str
+    old_mode: str
+    new_mode: str
+    #: The added and removed lines without their mark; the context is not part of the change.
+    lines: list[str] = field(default_factory=list)
+    #: Whether Git showed the content of the change as text.
+    shown: bool = True
+
+
+class Unreadable(ValueError):
+    """The facts of a change do not fit together, so nothing is concluded from them."""
+
+
+def _words(text: str) -> list[str]:
+    return [word for word in _NO_WORD.sub(" ", _CAMEL.sub(" ", text)).lower().split(" ") if word]
+
+
+def parse(raw: str, patch: str) -> list[ChangedFile]:
+    """The changed files with their changed lines, from ``diff --raw -z`` and ``diff --patch`` of the same commits.
+
+    The lines of a patch are walked by the counts of its hunks, so a changed
+    line that looks like the header of a file is never taken for one.
+    :class:`Unreadable` when the two do not name the same number of changes.
+    """
+    parts = raw.split("\0")
+    if parts and parts[-1] == "":
+        parts.pop()
+    if len(parts) % 2:
+        raise Unreadable("the list of changed files is not complete")
+    files: list[ChangedFile] = []
+    sections: list[ChangedFile] = []
+    for meta, path in zip(parts[::2], parts[1::2]):
+        fields = meta.split(" ")
+        if len(fields) != 5 or not fields[0].startswith(":") or fields[4][:1] not in ("A", "D", "M", "T") or not path:
+            raise Unreadable("a changed file is not in the expected form")
+        item = ChangedFile(path, fields[4][0], fields[0][1:], fields[1])
+        files.append(item)
+        # A file whose type changed is shown as one removed and one added.
+        sections += [item, item] if item.status == "T" else [item]
+    position = -1
+    old = new = 0
+    for line in patch.split("\n"):
+        if old > 0 or new > 0:
+            mark = line[:1]
+            if mark == "+":
+                new -= 1
+                sections[position].lines.append(line[1:])
+            elif mark == "-":
+                old -= 1
+                sections[position].lines.append(line[1:])
+            elif mark == " " or line == "":
+                old, new = old - 1, new - 1
+            elif mark != "\\":
+                raise Unreadable("a hunk of the patch is not complete")
+            if old < 0 or new < 0:
+                raise Unreadable("a hunk of the patch does not match its counts")
+            continue
+        if line.startswith("diff --git "):
+            position += 1
+            if position >= len(sections):
+                raise Unreadable("the patch names more files than changed")
+            continue
+        hunk = _HUNK.match(line)
+        if hunk is not None:
+            if position < 0:
+                raise Unreadable("the patch begins with a hunk")
+            old, new = (int(count) if count is not None else 1 for count in hunk.groups())
+        elif position >= 0 and (line.startswith("Binary files ") or line.startswith("GIT binary patch")):
+            sections[position].shown = False
+    if old or new or position + 1 != len(sections):
+        raise Unreadable("the patch does not name every changed file")
+    return files
+
+
+def _documentation(parts: list[str], name: str) -> bool:
+    if name in _INSTRUCTION_NAMES or any(part in _INSTRUCTION_DIRECTORIES for part in parts[:-1]):
+        return False
+    stem, _, suffix = name.rpartition(".")
+    if name.endswith(_DOC_SUFFIXES):
+        return True
+    in_docs = any(part in _DOC_DIRECTORIES for part in parts[:-1])
+    if suffix == "txt" and stem:
+        return stem in _DOC_NAMES or in_docs and stem not in ("requirements", "constraints", "cmakelists")
+    return name in _DOC_NAMES or in_docs and name.endswith(_IMAGE_SUFFIXES)
+
+
+def _of_file(item: ChangedFile) -> set[str]:
+    """The codes of the reasons one file gives."""
+    path = item.path.replace("\\", "/")
+    lower = path.lower()
+    parts = lower.split("/")
+    name = parts[-1]
+    modes = [mode for mode in (item.old_mode, item.new_mode) if mode != _ABSENT]
+    special = any(mode not in _REGULAR for mode in modes) or (
+        item.new_mode == "100755" and item.old_mode != "100755"
+    )
+    if not special and _documentation(parts, name):
+        return {"documentation"}
+    prose = name.endswith(_DOC_SUFFIXES)
+    found: set[str] = {"instructions" if prose or name in _INSTRUCTION_NAMES else "code"}
+    if special:
+        found.add("file_mode")
+    words = set(_words(path))
+    if words & _SECURITY_PATH:
+        found.add("security_path")
+    if words & _PAYMENT_PATH:
+        found.add("payment_path")
+    if words & _DATA_PATH or name.endswith(".sql"):
+        found.add("data_path")
+    if name in _PIPELINE_NAMES or any(place in "/" + lower for place in ("/" + known for known in _PIPELINE_PLACES)):
+        found.add("pipeline")
+    if name.endswith(_INFRASTRUCTURE_SUFFIXES) or words & _INFRASTRUCTURE_WORDS:
+        found.add("infrastructure")
+    if name.endswith(_SECRET_SUFFIXES) or name in _SECRET_NAMES or name == ".env" or name.startswith(".env."):
+        found.add("secret_file")
+    if name in _DEPENDENCY_NAMES or name.startswith("requirements") and name.endswith((".txt", ".in")):
+        found.add("dependencies")
+    if name in _BUILD_NAMES or name.startswith("dockerfile."):
+        found.add("build")
+    if name.endswith(_INTERFACE_SUFFIXES) or words & _INTERFACE_WORDS:
+        found.add("interface")
+    if not item.shown and not name.endswith(_IMAGE_SUFFIXES):
+        found.add("unreadable")
+    for line in item.lines:
+        spaced = " " + " ".join(_words(line)) + " "
+        there = set(spaced.split())
+        if there & _SECURITY_WORDS or any(f" {phrase} " in spaced for phrase in _SECURITY_PHRASES):
+            found.add("security_content")
+        if there & _PAYMENT_WORDS or any(f" {phrase} " in spaced for phrase in _PAYMENT_PHRASES):
+            found.add("payment_content")
+        if there & _CONCURRENCY_WORDS:
+            found.add("concurrency")
+        if _DATA_LINE.search(line):
+            found.add("data_content")
+        if _EXECUTION_LINE.search(line):
+            found.add("execution")
+    return found
+
+
+def higher(one: str, other: str) -> str:
+    return max(one, other, key=RISKS.index)
+
+
+def _result(level: str, reasons: list[dict[str, Any]], files: int, lines: int) -> dict[str, Any]:
+    return {"risk": level, "reasons": reasons, "files": files, "lines": lines}
+
+
+def unreadable() -> dict[str, Any]:
+    """What a change is when its facts could not be read: sensitive, because nobody knows better."""
+    return _result("sensitive", [{"code": "unreadable", "files": [], "count": 0}], 0, 0)
+
+
+def classify(files: Iterable[ChangedFile]) -> dict[str, Any]:
+    """The risk of a change with the reasons for exactly that risk: ``{risk, reasons, files, lines}``."""
+    listed = list(files)
+    if not listed:
+        return unreadable()
+    by_code: dict[str, list[str]] = {}
+    lines = counted = 0
+    for item in listed:
+        codes = _of_file(item)
+        lines += len(item.lines)
+        if codes != {"documentation"}:
+            counted += len(item.lines)
+        for code in codes:
+            by_code.setdefault(code, []).append(item.path)
+    others = [item.path for item in listed if item.path not in by_code.get("documentation", [])]
+    if counted > LARGE_LINES:
+        by_code["large"] = others
+    if len(others) > MANY_FILES:
+        by_code["many_files"] = others
+    level = RISKS[0]
+    for code in by_code:
+        level = higher(level, REASONS[code][0])
+    reasons = [
+        {"code": code, "files": sorted(set(by_code[code]))[:NAMED_FILES], "count": len(set(by_code[code]))}
+        for code in REASONS if code in by_code and REASONS[code][0] == level
+    ]
+    return _result(level, reasons, len(listed), lines)
+
+
+def of_change(raw: str, patch: str) -> dict[str, Any]:
+    """The risk of the change two Git reads describe; what does not fit together is ``sensitive``."""
+    try:
+        return classify(parse(raw, patch))
+    except Unreadable:
+        return unreadable()
+
+
+__all__ = ["ChangedFile", "REASONS", "RISKS", "Unreadable", "classify", "higher", "of_change", "parse", "unreadable"]

@@ -171,6 +171,9 @@ def _perform(result: Any, answers: str, criteria: Sequence[dict[str, Any]], revi
             {
                 "phase_id": action["phase_id"],
                 "round": inputs["round"],
+                "pass": inputs["pass"],
+                "passes": inputs["passes"],
+                "risk": inputs["risk"],
                 "review_run": inputs["review_run"],
                 "pr": inputs["pr"],
                 "base_sha": inputs["base_sha"],
@@ -217,19 +220,29 @@ def check_claims(result: DemoResult, project: Path, runner: proc.Runner = proc.r
     """Compare what happened with what the demo claims to show; every difference becomes a problem."""
     problems = result.problems
     names = [item["action"] for item in result.actions]
-    first_phase = [item for item in result.reviews if item.get("phase_id", "P1") == "P1"]
-    if names.count("REVIEW") != 3 or len(result.reviews) != 3 or len(first_phase) != 2:
+    rounds: dict[tuple[str, int], list[dict[str, Any]]] = {}
+    for item in result.reviews:
+        rounds.setdefault((item.get("phase_id", "P1"), item["round"]), []).append(item)
+    if names.count("REVIEW") != len(result.reviews) or sorted(rounds) != [("P1", 1), ("P1", 2), ("P2", 1)]:
         problems.append(
-            f"expected three reviews, two of P1 and one of P2; saw {names.count('REVIEW')} review actions and "
-            f"{len(result.reviews)} reports, {len(first_phase)} of P1"
+            f"expected three review rounds, two of P1 and one of P2; saw {names.count('REVIEW')} review actions and "
+            f"{len(result.reviews)} reports in the rounds {sorted(rounds)}"
         )
         return
-    first, second = first_phase
-    (third,) = [item for item in result.reviews if item.get("phase_id") == "P2"] or [{}]
+    for (phase_id, number), entries in sorted(rounds.items()):
+        # A sensitive change is reviewed twice in its round, on the same commit, by two runs.
+        wanted = 2 if entries[0].get("risk") == "sensitive" else 1
+        if [item.get("pass") for item in entries] != list(range(1, wanted + 1)):
+            problems.append(f"round {number} of {phase_id} did not get its {wanted} review(s)")
+        if len({(item["head_sha"], item["base_sha"], item["pr"]) for item in entries}) != 1:
+            problems.append(f"the reviews of round {number} of {phase_id} looked at different commits")
+        if len({item["verdict"] for item in entries}) != 1:
+            problems.append(f"the scripted reviews of round {number} of {phase_id} do not agree")
+    (first, *_), (second, *_), (third, *_) = (rounds[key] for key in sorted(rounds))
     if (first["verdict"], second["verdict"]) != ("CHANGES_REQUESTED", "PASS"):
         problems.append(f"expected a finding and then a pass, saw {first['verdict']} and {second['verdict']}")
-    if first["review_run"] == second["review_run"]:
-        problems.append("both reviews came from the same review run")
+    if len({item["review_run"] for item in result.reviews}) != len(result.reviews):
+        problems.append("two reviews came from the same review run")
     if first["head_sha"] == second["head_sha"]:
         problems.append("the second review did not get a new commit")
     if first["pr"] != second["pr"] or len([pull for pull in result.pulls if pull.get("number") == first["pr"]]) != 1:
@@ -327,7 +340,10 @@ def _summary(result: DemoResult, project: Path) -> list[str]:
     for review in result.reviews:
         found = f", findings: {', '.join(review['findings'])}" if review["findings"] else ""
         lines.append(
-            f"  {review.get('phase_id', 'P1')} review {review['round']}:    {review['verdict']} on "
+            f"  {review.get('phase_id', 'P1')} review {review['round']}:    "
+            + (f"{review['pass']} of {review['passes']} ({review['risk']} change), " if review.get("passes", 1) > 1
+               else "")
+            + f"{review['verdict']} on "
             f"{review['head_sha'][:12]} by run {review['review_run']}{found}"
         )
     lines.append(f"  regression test:  {result.regression_test} (added by the fix commit)")

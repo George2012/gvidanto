@@ -19,12 +19,21 @@ from gvidanto.textutil import fingerprint, normalize_output, squeeze
 VERDICTS = ("PASS", "CHANGES_REQUESTED", "BLOCKED")
 RESULTS = ("PASS", "FAIL", "UNVERIFIED")
 SEVERITIES = ("critical", "major", "minor")
+#: What a finding is about, in a run that routes its reviews (P11). The first four always block: a broken
+#: criterion or project requirement, security, a right that is used without being given, lost data.
+CATEGORIES = ("criterion", "security", "rights", "data_loss", "defect", "style")
+ALWAYS_BLOCKING = ("criterion", "security", "rights", "data_loss")
+#: The severities of such a run: a suggestion is an idea for the report and is never fixed in the run.
+ROUTED_SEVERITIES = (*SEVERITIES, "suggestion")
 
 REPORT_KEYS = frozenset(
     {"phase_id", "pr", "base_sha", "head_sha", "round", "verdict", "criteria", "findings", "unverified"}
 )
 CRITERION_KEYS = frozenset({"id", "result", "evidence"})
 FINDING_KEYS = frozenset({"id", "severity", "blocking", "path", "line", "impact", "reproduce", "expected"})
+#: The fields of a report in a run that routes its reviews.
+ROUTED_REPORT_KEYS = REPORT_KEYS | {"pass"}
+ROUTED_FINDING_KEYS = FINDING_KEYS | {"category"}
 
 _FINDING_ID = re.compile(r"^R[1-9][0-9]{0,3}$")
 
@@ -63,6 +72,37 @@ def _expected_criteria(criteria: Iterable[Any]) -> dict[str, bool]:
     return wanted
 
 
+def _weight_problems(place: str, item: dict[str, Any]) -> list[str]:
+    """Why the severity, the category and ``blocking`` of a finding do not fit together (P11).
+
+    The label never decides against the content: what is critical or major,
+    and what breaks a requirement, security, a right or stored data, blocks.
+    What is none of that never blocks, so it cannot keep a phase going.
+    """
+    severity, category, blocking = item["severity"], item["category"], item["blocking"]
+    if not isinstance(category, str) or category not in CATEGORIES:
+        return [f"{place}.category: expected one of {', '.join(CATEGORIES)}"]
+    if severity not in ROUTED_SEVERITIES or not isinstance(blocking, bool):
+        return []  # named already
+    if category in ALWAYS_BLOCKING:
+        if severity == "suggestion":
+            return [f"{place}.severity: a finding of the category {category} is no suggestion"]
+        return [] if blocking else [f"{place}.blocking: a finding of the category {category} always blocks"]
+    if category == "style" and severity != "suggestion":
+        return [
+            f"{place}.severity: style alone is a suggestion; when a written requirement of the project is broken, the "
+            "category is criterion"
+        ]
+    if severity in ("critical", "major"):
+        return [] if blocking else [f"{place}.blocking: a {severity} finding always blocks"]
+    if blocking:
+        return [
+            f"{place}.blocking: a {severity} finding of the category {category} does not block; when it must be fixed "
+            "before a merge, its severity is major or critical, or its category names the requirement it breaks"
+        ]
+    return []
+
+
 def validate_report(
     obj: Any,
     *,
@@ -72,18 +112,25 @@ def validate_report(
     head_sha: str,
     round: int,
     criteria: Iterable[Any],
+    review_pass: int | None = None,
 ) -> dict[str, Any]:
     """A copy of a valid report; otherwise every problem at once.
 
     The keyword arguments are what the module asked the Reviewer to review;
     ``criteria`` are the criteria of the phase from the plan (objects with
-    ``id`` and ``mandatory``).
+    ``id`` and ``mandatory``). ``review_pass`` is the number of the review
+    within its round in a run that routes its reviews: the report then names
+    it, every finding has a category, and the severity, the category and
+    ``blocking`` have to agree. ``None`` keeps the form of earlier runs.
     """
+    routed = review_pass is not None
+    report_keys = ROUTED_REPORT_KEYS if routed else REPORT_KEYS
+    severities = ROUTED_SEVERITIES if routed else SEVERITIES
     wanted = _expected_criteria(criteria)
     if not isinstance(obj, dict):
         raise ValidationError("the review report is not a JSON object", problems=["report: expected an object"])
     problems: list[str] = []
-    if not _keys(problems, "report", obj, REPORT_KEYS):
+    if not _keys(problems, "report", obj, report_keys):
         raise ValidationError("the review report does not have exactly the agreed fields", problems=problems)
 
     # Binding: a report about anything else than what was asked is not a review of it.
@@ -97,6 +144,8 @@ def validate_report(
         problems.append(f"report.head_sha: the report is for head {obj['head_sha']!r}, expected {head_sha!r}")
     if not _is_int(obj["round"]) or obj["round"] != round:
         problems.append(f"report.round: the report is for round {obj['round']!r}, expected {round!r}")
+    if routed and (not _is_int(obj["pass"]) or obj["pass"] != review_pass):
+        problems.append(f"report.pass: the report is for review {obj['pass']!r} of the round, expected {review_pass!r}")
 
     verdict = obj["verdict"]
     if not isinstance(verdict, str) or verdict not in VERDICTS:
@@ -153,7 +202,7 @@ def validate_report(
                 problems.append(f"{place}: expected an object")
                 complete = False
                 continue
-            if not _keys(problems, place, item, FINDING_KEYS):
+            if not _keys(problems, place, item, ROUTED_FINDING_KEYS if routed else FINDING_KEYS):
                 complete = False
                 continue
             identifier = item["id"]
@@ -163,13 +212,15 @@ def validate_report(
                 problems.append(f"{place}.id: {identifier} is used twice")
             else:
                 seen.add(identifier)
-            if not isinstance(item["severity"], str) or item["severity"] not in SEVERITIES:
-                problems.append(f"{place}.severity: expected one of {', '.join(SEVERITIES)}")
+            if not isinstance(item["severity"], str) or item["severity"] not in severities:
+                problems.append(f"{place}.severity: expected one of {', '.join(severities)}")
             if not isinstance(item["blocking"], bool):
                 problems.append(f"{place}.blocking: expected true or false")
                 complete = False
             elif item["blocking"]:
                 blocking.append(str(identifier))
+            if routed:
+                problems.extend(_weight_problems(place, item))
             if not isinstance(item["path"], str):
                 problems.append(f"{place}.path: expected a text")
             if not _is_int(item["line"]) or item["line"] < 0:
@@ -196,14 +247,59 @@ def validate_report(
             if blocking:
                 problems.append(f"report.verdict: PASS with blocking findings ({', '.join(blocking)})")
         elif verdict == "CHANGES_REQUESTED":
-            if not blocking and not failed:
+            if routed and not blocking:
+                # The Implementer fixes findings: a failed criterion without one would ask for nothing.
+                problems.append(
+                    "report.verdict: CHANGES_REQUESTED needs a blocking finding; a failed mandatory criterion is "
+                    "written as a finding of the category criterion as well"
+                )
+            elif not blocking and not failed:
                 problems.append("report.verdict: CHANGES_REQUESTED needs a blocking finding or a failed criterion")
         elif not unverified:
             problems.append("report.verdict: BLOCKED needs an entry in unverified that says what could not be checked")
 
     if problems:
         raise ValidationError("the review report is not valid", problems=problems)
-    return copy.deepcopy({key: obj[key] for key in sorted(REPORT_KEYS)})
+    return copy.deepcopy({key: obj[key] for key in sorted(report_keys)})
+
+
+def report_of(entry: dict[str, Any]) -> dict[str, Any]:
+    """The report itself from the stored entry of a review, without what the module added to it."""
+    return {key: entry[key] for key in sorted(ROUTED_REPORT_KEYS if "pass" in entry else REPORT_KEYS)}
+
+
+def combine(entries: list[dict[str, Any]]) -> dict[str, Any]:
+    """The verdict and the findings of a review round from the reports of all its passes.
+
+    The verdict is the worst one. With two reports every finding keeps the
+    pass it came from in its id (``P1-R1``, ``P2-R1``), so the two ``R1`` of a
+    round are never taken for each other, and none is dropped.
+    """
+    verdict = max((entry["verdict"] for entry in entries), key=("PASS", "CHANGES_REQUESTED", "BLOCKED").index)
+    findings: list[dict[str, Any]] = []
+    failed: list[dict[str, Any]] = []
+    for entry in entries:
+        prefix = f"P{entry['pass']}-" if len(entries) > 1 else ""
+        for item in entry["findings"]:
+            findings.append({**copy.deepcopy(item), "id": prefix + item["id"]})
+        failed += [item for item in entry["criteria"] if item["result"] == "FAIL"]
+    return {
+        "verdict": verdict, "findings": findings, "criteria": copy.deepcopy(failed),
+        "unverified": [item for entry in entries for item in entry["unverified"]],
+    }
+
+
+def to_fix(findings: list[dict[str, Any]], *, with_minor: bool) -> list[dict[str, Any]]:
+    """The findings a fix round is given: every blocking one, and the minor ones while they still go along."""
+    return [
+        item for item in findings
+        if item.get("blocking") is True or with_minor and item.get("severity") == "minor"
+    ]
+
+
+def left_open(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The findings of a round that ask for no fix: minor ones and suggestions, with the ids of the round."""
+    return [item for item in combine(entries)["findings"] if item.get("blocking") is not True] if entries else []
 
 
 # -- the identity of a repeated error (R-WAIT-9) ------------------------------------

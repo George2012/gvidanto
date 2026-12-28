@@ -655,6 +655,7 @@ class Reviewer:
             "base_sha": inputs["base_sha"],
             "head_sha": head,
             "round": inputs["round"],
+            "pass": inputs["pass"],
         }
         try:
             checks = json.loads((snapshot / "checks.json").read_text(encoding="utf-8"))
@@ -691,6 +692,7 @@ class Reviewer:
             identifier = f"R{len(findings) + 1}"
             if broken:
                 finding = {
+                    "category": "criterion",
                     "path": EXPORT_FILE,
                     "line": defect,
                     "impact": "Without rows to_csv returns an empty text, so the criterion is not met.",
@@ -699,6 +701,7 @@ class Reviewer:
                 }
             else:
                 finding = {
+                    "category": "criterion",
                     "path": TEST_FILE,
                     "line": 1,
                     "impact": f"Nothing shows that the criterion {rule.criterion} is met.",
@@ -741,7 +744,8 @@ class Reviewer:
                 continue
             identifier = f"R{len(findings) + 1}"
             findings.append({
-                "id": identifier, "severity": "major", "blocking": True, "path": DOWNLOAD_TEST_FILE, "line": 1,
+                "id": identifier, "severity": "major", "category": "criterion", "blocking": True,
+                "path": DOWNLOAD_TEST_FILE, "line": 1,
                 "impact": f"Nothing shows that the criterion {criterion['id']} is met.",
                 "reproduce": f"Read {DOWNLOAD_TEST_FILE}: there is no test {name} with the expected data.",
                 "expected": f"A test that shows: {criterion['text']}",

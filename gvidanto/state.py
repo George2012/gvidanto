@@ -11,11 +11,11 @@ import copy
 import re
 from typing import Any
 
-from gvidanto import models
+from gvidanto import models, risk
 from gvidanto.clock import compact, is_time, parse_time, seconds_between
 from gvidanto.errors import StateError, ValidationError
 
-SCHEMA = 7
+SCHEMA = 8
 #: The highest number the store gives a journal entry (``seq``); a larger one was not written by the store.
 MAX_SEQ = 2**53
 
@@ -138,8 +138,11 @@ _TOP_LEVEL = {
 #: Loop protection (R-WAIT-9): the defaults and the bounds of each counter.
 #: ``same_error``: how often the same error is seen on new heads in a row before the
 #: diagnostic method changes; ``fix_rounds``: unsuccessful fix rounds before an
-#: independent analysis; ``after_analysis``: further fix rounds allowed after it.
-LOOP_DEFAULTS = {"same_error": 2, "fix_rounds": 3, "after_analysis": 1}
+#: independent analysis; ``after_analysis``: further fix rounds allowed after it. The
+#: first review, two fixes and the one after the analysis are four review rounds (P11).
+LOOP_DEFAULTS = {"same_error": 2, "fix_rounds": 2, "after_analysis": 1}
+#: The defaults before P11: what a run of schema 3 gets, which named no limits.
+_LOOP_DEFAULTS_BEFORE_8 = {"same_error": 2, "fix_rounds": 3, "after_analysis": 1}
 LOOP_BOUNDS = {"same_error": (2, 10), "fix_rounds": (1, 20), "after_analysis": (0, 10)}
 
 _QUESTION_KEYS = {
@@ -177,7 +180,12 @@ _PHASE_EXEC_KEYS = {
     "loop",
     "disputes",
     "waiting",
+    "routing",
+    "review_limit",
 }
+#: Why the current review round is reviewed as it is (``gvidanto.routing``): the risk of the change with its
+#: reasons, how many reports the round needs, and which model families wrote the change.
+_ROUTING_KEYS = {"round", "base_sha", "head_sha", "risk", "reasons", "files", "lines", "passes", "authors"}
 #: Since when a phase waits for something outside the run, until when, and how
 #: often the fact was read again (P8-AC1). ``since`` and ``deadline`` stay while
 #: the same wait lasts, however often it is rechecked.
@@ -266,6 +274,9 @@ def new_phase_exec() -> dict[str, Any]:
         "loop": new_loop(),
         "disputes": new_disputes(),
         "waiting": None,
+        "routing": None,
+        # The completed review rounds the owner's last "fix" allows, when that is more than the run's own limit.
+        "review_limit": None,
     }
 
 
@@ -697,10 +708,48 @@ def _check_phase_exec(problems: list[str], where: str, item: Any) -> None:
             problems.append(f"{where}.waiting.deadline: expected a time not before the start of the wait")
         if not _is(waiting["rechecks"], int) or waiting["rechecks"] < 0:
             problems.append(f"{where}.waiting.rechecks: expected a number from 0")
+    _check_routing(problems, f"{where}.routing", item["routing"])
+    if item["review_limit"] is not None and (not _is(item["review_limit"], int) or item["review_limit"] < 1):
+        problems.append(f"{where}.review_limit: expected null or a number from 1")
     if item["stage"] == "DISPUTE" and not (isinstance(item["disputes"], dict) and item["disputes"].get("pending")):
         problems.append(f"{where}: a phase in DISPUTE records the open dispute")
     if item["stage"] == "ANALYZE" and not (isinstance(item["loop"], dict) and item["loop"].get("analysis")):
         problems.append(f"{where}: a phase in ANALYZE records the requested analysis")
+
+
+def _check_routing(problems: list[str], where: str, plan: Any) -> None:
+    if plan is None:
+        return
+    if not isinstance(plan, dict):
+        problems.append(f"{where}: expected an object or null")
+        return
+    if not _keys(problems, where, plan, _ROUTING_KEYS):
+        return
+    if plan["risk"] not in risk.RISKS:
+        problems.append(f"{where}.risk: expected one of {', '.join(risk.RISKS)}")
+    if not _is(plan["round"], int) or plan["round"] < 1:
+        problems.append(f"{where}.round: expected a number from 1")
+    if not _is(plan["passes"], int) or plan["passes"] not in (1, 2):
+        problems.append(f"{where}.passes: expected 1 or 2")
+    for key in ("files", "lines"):
+        if not _is(plan[key], int) or plan[key] < 0:
+            problems.append(f"{where}.{key}: expected a number from 0")
+    for key in ("base_sha", "head_sha"):
+        if not isinstance(plan[key], str) or not plan[key]:
+            problems.append(f"{where}.{key}: expected a commit")
+    if not isinstance(plan["reasons"], list) or not plan["reasons"] or not all(
+        isinstance(item, dict) and set(item) == {"code", "files", "count"}
+        and isinstance(item["code"], str) and item["code"] in risk.REASONS
+        and isinstance(item["files"], list) and all(isinstance(path, str) for path in item["files"])
+        and _is(item["count"], int) and item["count"] >= len(item["files"])
+        for item in plan["reasons"]
+    ):
+        problems.append(f"{where}.reasons: expected reasons with a known code, the files and their count")
+    if not isinstance(plan["authors"], list) or not all(
+        isinstance(item, dict) and set(item) == {"model", "basis"} and item["model"] in models.ALIASES
+        and item["basis"] in ("reported", "named") for item in plan["authors"]
+    ):
+        problems.append(f"{where}.authors: expected model aliases, each reported or named")
 
 
 def _check_loop(problems: list[str], where: str, loop: Any) -> None:
@@ -892,6 +941,10 @@ def upgrade(value: Any) -> Any:
     run gets no policy (``None``: no model is named for an agent and a usage
     limit is left only by ``resume``, as before) and an empty record; a
     recorded limit covers an unknown scope and was recorded by the owner.
+    Schema 7 routed no review by risk and had no limit of review rounds: a
+    policy gets no review part (``None``), so the run goes on with the format,
+    the order and the loop limits it was started with, and every phase no
+    routing and no granted round.
     Anything else is returned as it is, for :func:`validate_state` to judge.
     """
     if isinstance(value, dict) and value.get("schema") == 1 and "operations" not in value and "lease" not in value:
@@ -940,7 +993,7 @@ def upgrade(value: Any) -> Any:
         ):
             value = dict(value)
             value["schema"] = 4
-            value["loop_limits"] = dict(LOOP_DEFAULTS)
+            value["loop_limits"] = dict(_LOOP_DEFAULTS_BEFORE_8)
             value["issued"] = None
             value["limit"] = None
             value["execution"] = {
@@ -1030,6 +1083,23 @@ def upgrade(value: Any) -> Any:
             value["recovery"] = models.new_recovery()
             if limit is not None:
                 value["limit"] = {**limit, "scope": "unknown", "source": "owner", "session": None}
+    if isinstance(value, dict) and value.get("schema") == 7:
+        execution, policy = value.get("execution"), value.get("policy")
+        phases = execution.get("phases") if isinstance(execution, dict) else None
+        if (
+            isinstance(phases, dict)
+            and all(isinstance(item, dict) and not {"routing", "review_limit"} & set(item) for item in phases.values())
+            and (policy is None or (isinstance(policy, dict) and "review" not in policy))
+        ):
+            value = dict(value)
+            value["schema"] = 8
+            # A run under way keeps how it reviews: nothing is routed, no round is limited beyond its loop limits.
+            if policy is not None:
+                value["policy"] = {**policy, "review": None}
+            value["execution"] = {
+                **execution,
+                "phases": {key: {**item, "routing": None, "review_limit": None} for key, item in phases.items()},
+            }
     return value
 
 
