@@ -1249,6 +1249,12 @@ def validate_state(value: Any) -> dict[str, Any]:
             problems.append("limit.scope: a run without a model policy records no limit of a model")
     if value["policy"] is not None:
         problems.extend(models.policy_problems(value["policy"]))
+    phases = value["execution"].get("phases")
+    if (value["policy"] or {}).get("review") is None and isinstance(phases, dict) and any(
+        isinstance(item, dict) and (item.get("routing") is not None or item.get("review_limit") is not None)
+        for item in phases.values()
+    ):
+        problems.append("execution.phases: a run without a review policy routes no review and limits no round")
     problems.extend(models.recovery_problems(value["recovery"]))
     if value["policy"] is None and value["recovery"] != models.new_recovery():
         problems.append("recovery: a run without a model policy records nothing here")

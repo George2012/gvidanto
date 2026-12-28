@@ -288,7 +288,7 @@ class ValidatorTest(unittest.TestCase):
                 "text": "Do it", "plan_file": None, "target": None, "project": None, "language": None,
                 "plan_only": False, "simulate": False, "grants": [], "store": "local", "store_public": False,
                 "store_deploy_unknown": False, "merge_method": None, "target_checks": "auto",
-                "loop": {"same_error": 2, "fix_rounds": 3, "after_analysis": 1},
+                "loop": {"same_error": 2, "fix_rounds": 2, "after_analysis": 1},
                 "model_priority": None, "model_strict": None, "recovery": None, "explicit": {},
             },
         )
@@ -329,7 +329,7 @@ class ValidatorTest(unittest.TestCase):
         """P3-AC6: the counters of loop protection come from the request, checked for type and bounds."""
         self.assertEqual(validate_request({"text": "Do it", "loop": {"fix_rounds": 5}})["loop"],
                          {"same_error": 2, "fix_rounds": 5, "after_analysis": 1})
-        self.assertEqual(validate_request({"text": "Do it", "loop": None})["loop"]["fix_rounds"], 3)
+        self.assertEqual(validate_request({"text": "Do it", "loop": None})["loop"]["fix_rounds"], 2)
         cases = (
             ({"fix_rounds": 0}, "request.loop.fix_rounds"),
             ({"same_error": "2"}, "request.loop.same_error"),
@@ -1271,8 +1271,10 @@ class StartTest(Scenario):
                 "next_step": "the Planner reads the task and the repository and prepares the questions",
                 "wake_up": "the result of the issued action, submitted by the Manager", "issued": issued,
                 "limit_until": None, "continue_with": "/gvidanto:resume",
-                "models": {"mode": "auto", "priority": ["fable", "opus", "sonnet"], "roles": {}, "skipped": {},
-                           "manager": None},
+                "models": {"mode": "auto", "priority": ["fable", "opus", "sonnet"],
+                           "roles": {role: list(order) for role, order in models.ROLE_DEFAULTS.items()},
+                           "skipped": {}, "manager": None},
+                "review": None,
                 # No agreement to wake-ups is recorded yet: nothing recovers by itself.
                 "recovery": {"mode": "manual", "reason": "no agreement to wake-ups is recorded", "attempts": 0,
                              "max_attempts": 3, "exhausted": False},

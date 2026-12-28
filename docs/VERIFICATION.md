@@ -7,8 +7,9 @@ the scheduled recovery of phase P7 in section 7, for the hardening of
 phase P8 in section 8, for the supervised live run of version 0.1.3 in
 section 9, for Linux on the commit of version 0.1.4 in section 10 and for
 phase P9 (version 0.2.0, on the tree before its rebase onto version
-0.1.5) in section 11 and for the models, usage limits and settings of
-version 0.3.0 in section 12. The P4
+0.1.5) in section 11, for the models, usage limits and settings of
+version 0.3.0 in section 12 and for the reviews of version 0.4.0 in
+section 13. The P4
 tables are checks that
 ran for real, checks that ran against simulations, and scenarios that were not
 run, with the exact steps to run them. A simulation is never counted as a live
@@ -692,3 +693,73 @@ setting was exercised only by the tests.
 - Recording, by a hook, a rate limit of a run on a service branch when the
   remote does not answer in time: nothing is recorded; the lease ends by
   itself or by the owner's `limit`, and a wake-up or `/gvidanto:resume` goes on.
+
+## 13. Version 0.4.0: adaptive reviews and bounded review rounds
+
+**Everything about the behaviour of a run in this section is simulated.**
+Version 0.4.0 was developed on 2026-12-28 (UTC) in a cloud session (Claude
+Code on the web) on Linux with Python 3.13. The plugin under development was
+not installed in a session and drove no run: no real Reviewer wrote a report
+in the new format for it, no host was asked for a model by it, and no second
+review was made by a real agent. The four words mean what section 12 says.
+
+### Checks of the final commit
+
+These ran for real, on Linux with Python 3.13, and say something about the
+module and its files, not about a host or an agent.
+
+| Check | Result |
+| --- | --- |
+| `python -m unittest discover -s tests` | TBD-FINAL |
+| `claude plugin validate .`, also with `--profile directory --strict`, with `CLAUDE_CONFIG_DIR` in a temporary directory | TBD-FINAL |
+| `python scripts/gvidanto.py doctor --allow-self` | TBD-FINAL |
+| `python scripts/gvidanto.py demo`, also with `--handover` | TBD-FINAL |
+| `python scripts/gvidanto.py acceptance` | TBD-FINAL |
+| `python scripts/gvidanto.py package --out <dir>`, twice, compared byte for byte | TBD-FINAL |
+
+Python 3.12 is run by the owner separately; no other version and no other
+system is claimed for this version.
+
+### Run by hand
+
+With the launcher on Linux, `GVIDANTO_CONFIG_HOME` pointing at a temporary
+directory and a temporary Git repository with a synthetic GitHub origin as
+`<project>`:
+
+| Check | What ran | Result |
+| --- | --- | --- |
+| The first screen and the list of the other settings | `python3 scripts/gvidanto.py config --repo <project>`, then `config menu 7` | The defaults of every role, the order of every risk, the limits and their origins, as printed in the guide; the settings directory still did not exist |
+| The examples of the README and the guide | `config set` with `roles.implementer`, `review.normal`, `review.second_pass`, `review.max_rounds`, `review.minor_rounds`, `limits.fix_rounds`, `review.routing`, `review.style`; then `config validate`, `config diff`, `config reset` | Each was taken and shown with its layer. `review.max_rounds 3` beside the default limits, and an order for a risk beside `review.routing fixed`, were taken with a note; `review.max_rounds 99` and `review.style on` were refused and changed nothing |
+| The schema of the settings file | `config.json` read with a `review.*` key in it and after the last one was reset | Schema 2, then schema 1 |
+
+This is the launcher, not the skill in a session, and no version 0.3.0 was
+started on such a file.
+
+### SIMULATED
+
+| Behaviour | What ran | What it shows, and what it does not |
+| --- | --- | --- |
+| The risk of a change (D-124) | `tests/test_risk.py` | The risk and its reasons for given Git output, the highest of mixed files, prose for agents, unreadable input. It does not show how often the rule is right for real projects |
+| The choice of the reviewer (D-124) | `tests/test_routing.py`, `tests/test_config.py`, `tests/test_engine_review.py` | The order for every risk, author and setting, with models passed over and with a strict model. It shows which model is named, not which one ran, nor that the default order finds more faults |
+| Two reviews in a round (D-125) | `tests/test_routing.py`, `tests/test_engine_review.py` | Two actions with identifiers of their own, both needed on the current head and base, no result of the first in the brief of the second, the findings of both in one fix. The reviewers are scripted: their independence is not shown |
+| The ceiling of rounds (D-126) | `tests/test_engine_review.py`, `tests/test_engine_loop.py`, `tests/test_loop.py` | The sequence with the expert, the stop with an open pull request, the one round of the owner's `fix`, for findings that vary, disputes, refused reports and restarts |
+| The weight of findings (D-126) | `tests/test_review.py`, `tests/test_engine_review.py`, `tests/test_briefs.py` | A report whose severity, category and `blocking` disagree is refused; minor findings go along early and are reported later. Whether a real Reviewer picks the right category is not shown |
+| Settings and earlier runs (D-127) | `tests/test_config.py`, `tests/test_configcli.py`, `tests/test_state.py`, `tests/test_engine_store.py` | Bounds, layers, origins and notes; a run of schema 7 goes on by its own rules |
+
+### NOT RUN, and why
+
+None of these was run: the plugin of this version was not installed in a
+session, and a live run uses the plan of its owner.
+
+| Scenario | How to run it |
+| --- | --- |
+| Real reviewers in the new format, with the order by risk | In a throw-away project: `/gvidanto:start --simulate` with a small change of ordinary code; `/gvidanto:status` during the review. Expected: `Review: risk normal`, `fable` named when `opus` wrote it, and a report the module takes at the first hand-in |
+| Two reviews of a sensitive change | The same with a change of a file such as `auth.py`. Expected: two separate subagents, "review 1 of 2" and "review 2 of 2", another model named for the second, two files under `reviews/`, and the merge gate only after both |
+| Documentation only | The same with a change of `README.md` alone. Expected: `risk simple`, `sonnet` named first |
+| A fix and a second round | A task whose criterion the first implementation is likely to miss. Expected: a finding with its category, a fix in the same pull request, and round 2 on the whole change |
+| The ceiling and the owner's answer | The same with `review.max_rounds 1` saved for the project and a review that asks for changes. Expected: a stop for you, an open pull request, and after `fix` exactly one more fix and review |
+| Fallback of a reviewer at a real limit | Needs a real usage limit (section 12). Expected: the next model of the order, never a review by the agent that wrote the change |
+| `/gvidanto:config` with a `review.*` key, typed in a session | Install this version, type the examples of the guide |
+| A run of 0.3.0 continued by 0.4.0 in a session | Start a run with 0.3.0, update the plugin, `/gvidanto:resume` in a new session. Expected: one review a round, in the old format |
+| The usage of a second review | Compare the usage your account shows before and after such a round; the module cannot see it |
+| Windows, macOS, and other versions of Python | `python -m unittest discover -s tests` on each |

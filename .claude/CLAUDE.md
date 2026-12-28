@@ -33,12 +33,14 @@ A Claude Code plugin. The repository root is the plugin root.
 | --- | --- |
 | `cli.py` | Commands: `doctor`, `actions`, `version`, `start`, `step`, `submit`, `status`, `pause`, `limit`, `model-report`, `resume`, `continue`, `answer`, `order`, `archive`, `report`, `demo`, `observe`, `package`, `acceptance`, `install-fallback`, `uninstall-fallback`, `config`, `hook`. `start` takes `--merge-method`, `--store-public`, `--store-deploy-unknown`, `--models`, `--strict-model` and `--recovery` among its options; `limit` takes `--until`, `--shared`, `--model` and `--reason`; `submit` takes `--model`; `start`, `step`, `submit`, `resume` and `continue` take `--manager-model`; `demo --handover` runs the handover scenario. |
 | `engine.py` | The pure rule `next_action`, the handlers of submissions, the module's own actions (push, pull request, merge gate, merge, check after the merge), the lease, pause, the usage limit, the identifiers of issued actions and recovery. |
-| `submissions.py` | The validators of a start request and of the Implementer's result, moved out of `engine.py` to keep it under the size limit. |
-| `models.py`, `recovery.py`, `hooks.py` | The model policy of a run as pure rules (aliases, the built-in order, modes, when a passed-over model is used again); the part of the engine that names a model for an agent action, records limits by scope and recovers from them (mixed into `Engine`); what a hook of the host tells the module. The module never selects or verifies a model and never touches billing (D-117 to D-120, D-123). |
-| `config.py`, `configcli.py` | The owner's settings: the closed list of keys and values, the layers (defaults, user, project, run options), the private store outside the project and the plugin, and the snapshot a start takes; the `config` command (D-121). |
+| `submissions.py`, `blocks.py` | The validators of a start request and of the Implementer's result; the stops of a run with their texts. Both moved out of `engine.py` to keep it under the size limit. |
+| `rounds.py` | The part of the engine that takes reviews, disputes and analyses, begins a review round and decides what follows a failure (mixed into `Engine`). |
+| `risk.py`, `routing.py` | Pure rules: how risky a change is, from what Git reports and from nothing an agent wrote; who reviews it, how many reviews a round needs, when a round passed and when the rounds of a phase are used up (D-124 to D-126). A new reason is a code in `risk.REASONS`. |
+| `models.py`, `recovery.py`, `hooks.py` | The model policy of a run as pure rules (aliases, the built-in orders of the roles and risks, modes, when a passed-over model is used again); the part of the engine that names a model for an agent action, records limits by scope and recovers from them (mixed into `Engine`); what a hook of the host tells the module. The module never selects or verifies a model and never touches billing (D-117 to D-120, D-123). |
+| `config.py`, `configcli.py` | The owner's settings: the closed list of keys and values, the layers (defaults, user, project, run options), the private store outside the project and the plugin, and the snapshot a start takes; the `config` command (D-121, D-127). |
 | `loop.py`, `expert.py` | Loop protection: failures with their fingerprints, diagnostic methods, the counters and what follows them; validation of the expert's dispute and analysis reports. |
 | `actions.py` | The closed list of actions and who performs each. |
-| `state.py`, `store.py`, `branchstore.py`, `render.py` | State schema (7 since 0.3.0); the local store under `<project>/.gvidanto/`; the store on a service branch; the generated `PLAN.md`, `DECISIONS.md`, `STATUS.md`. |
+| `state.py`, `store.py`, `branchstore.py`, `render.py` | State schema (8 since 0.4.0); the local store under `<project>/.gvidanto/`; the store on a service branch; the generated `PLAN.md`, `DECISIONS.md`, `STATUS.md`. |
 | `intake.py`, `survey.py`, `plan.py`, `review.py`, `agentio.py` | Mode detection; questions, answers and rights; plan and review-report validation; reading an agent's result. |
 | `briefs.py`, `guide.py` | Texts for the agents and for the Manager. |
 | `workspace.py`, `verify.py` | The allowed Git writes, the phase work tree, clean checkouts; running the agreed checks. |
@@ -94,11 +96,14 @@ into `tests/test_engine_prepare.py`, `test_engine_execute.py`,
 with `test_engine_modes.py`, `test_engine_storage.py` and
 `test_engine_concurrency.py` for what a second `start` may do, where a task
 is kept and what two sessions of one checkout leave to each other,
-and `test_engine_recovery.py` for models, limits and recovery
-(`-p "test_engine_*.py"` runs all nine); their scenarios and doubles are in
-`tests/_engine_support.py`. The model rules are tested in
-`tests/test_models.py`, the settings in `tests/test_config.py` and
-`tests/test_configcli.py`, the hooks in `tests/test_hooks.py`. A new engine
+`test_engine_recovery.py` for models, limits and recovery, and
+`test_engine_review.py` for the choice of the reviewer, two reviews in a
+round and the ceiling of rounds (`-p "test_engine_*.py"` runs all ten);
+their scenarios and doubles are in `tests/_engine_support.py`. The model
+rules are tested in `tests/test_models.py`, the risk of a change in `tests/test_risk.py`, the
+rules of review rounds in `tests/test_routing.py`, the settings in
+`tests/test_config.py` and `tests/test_configcli.py`, the hooks in
+`tests/test_hooks.py`. A new engine
 test goes into the module of its behaviour, and no source file reaches 256 KiB: the plugin directory flags
 such a file for review, and a test keeps the limit.
 

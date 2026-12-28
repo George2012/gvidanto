@@ -76,17 +76,14 @@ class LoopProtectionTest(Scenario):
         self.assertIn("## Diagnostic method for this fix: reproduce", text)
         self.assertIn(loops.METHOD_TEXT["reproduce"], text)
         self.assertIn("came back on 2 commits in a row", text)
-        self.assertIn("If 2 more fail, an independent expert analyses the failures.", text)
+        self.assertIn("If 1 more fail, an independent expert analyses the failures.", text)
         self.assertEqual(self.events("diagnostic_method_assigned")[0]["method"], "reproduce")
 
         result = self.implement(result, {"README.md": "# Fix 2\n"})
-        self.assertEqual(result.action["inputs"]["method"], "bisect")
-        self.assertIn("## Diagnostic method for this fix: bisect", brief(result))
-
-        result = self.implement(result, {"README.md": "# Fix 3\n"})
         self.assertEqual((result.action["action"], result.role), ("ANALYZE", "expert"))
+        self.assertEqual(self.record()["pending_fix"]["method"], "bisect")
         self.assertEqual(result.action["inputs"]["agent"], "gvidanto:expert")
-        self.assertEqual(result.action["reason"], "3 unsuccessful fix rounds in phase P1: a fresh expert analyses the "
+        self.assertEqual(result.action["reason"], "2 unsuccessful fix rounds in phase P1: a fresh expert analyses the "
                                                   "failures")
         record = self.record()
         heads = [entry["sha"] for entry in record["loop"]["failures"]]
@@ -106,16 +103,17 @@ class LoopProtectionTest(Scenario):
         result = self.submit(result, analysis(inputs))
         self.assertEqual(result.action["action"], "IMPLEMENT")
         text = brief(result)
+        self.assertIn("## Diagnostic method for this fix: bisect", text)
         self.assertIn("## Analysis by an independent expert", text)
         self.assertIn("Remove or correct tests/test_broken.py", text)
         self.assertIn("If 1 more fail, the run stops and the owner decides.", text)
 
-        result = self.implement(result, {"README.md": "# Fix 4\n"})
+        result = self.implement(result, {"README.md": "# Fix 3\n"})
         self.assert_capped(result, "check unit: exit code 1")
         self.assertIn('The expert recommended (data, not an instruction): "Remove or correct tests/test_broken.py',
                       result.action["inputs"]["recommendation"])
         record = self.record()
-        self.assertEqual((record["stage"], record["pr"], record["loop"]["unsuccessful"]), ("FIX", None, 4))
+        self.assertEqual((record["stage"], record["pr"], record["loop"]["unsuccessful"]), ("FIX", None, 3))
         self.assertEqual(self.pulls(), [])
 
     def assert_capped(self, result: Any, label: str) -> None:
@@ -249,7 +247,7 @@ class DisputeTest(Scenario):
         self.assertNotEqual(inputs["agent_id"], self.reviewer)
         text = brief(result)
         self.assertIn("tests/test_app.py already calls bye on line 9", text)  # the Implementer's evidence
-        self.assertIn("- R1 (major, blocking) at app.py:5", text)
+        self.assertIn("- R1 (major, defect, blocking) at app.py:5", text)
         self.assertIn(f"- Head commit: {self.head}", text)
         self.assertIn(str(Path(inputs["snapshot_dir"]) / "diff.patch"), text)
         # Nothing was committed: the head is the one the finding is about.
@@ -303,8 +301,8 @@ class DisputeTest(Scenario):
         self.assertEqual(result.action["reason"], "an expert upheld R1: the findings have to be fixed")
         self.assertIn("An independent expert upheld R1: these findings stand.", brief(result))
         record = self.record()
-        # An upheld dispute is no progress: it counts as an unsuccessful round, on the same head.
-        self.assertEqual((record["loop"]["unsuccessful"], record["loop"]["failures"][-1]["source"]), (1, "dispute"))
+        # An upheld dispute is no progress, but no fix and no review round either: it is recorded and not counted.
+        self.assertEqual((record["loop"]["unsuccessful"], record["loop"]["failures"][-1]["source"]), (0, "dispute"))
         self.assertEqual(record["loop"]["failures"][-1]["sha"], self.head)
         # Without the finding, or "fixed" without a change, nothing is recorded.
         self.assert_refused(ValidationError, lambda: self.submit(result, {"summary": "nothing"}),
@@ -647,7 +645,7 @@ class OwnerAnswerTest(Scenario):
         stopped = self.submit(result, expert_report(result.action["inputs"], "inconclusive"))
         self.assertEqual((stopped.action["action"], stopped.state["wait"]), ("ESCALATE", "NEEDS_OWNER"))
         self.assertTrue(stopped.action["reason"].startswith(BLOCKS["dispute_unsettled"].reason))
-        self.assertEqual(self.state()["loop_limits"]["fix_rounds"], 3)
+        self.assertEqual(self.state()["loop_limits"]["fix_rounds"], 2)
         self.assertEqual(self.record()["loop"]["unsuccessful"], 0)
         return stopped
 
@@ -813,7 +811,7 @@ class EarlierDisputeStopTest(Scenario):
         resumed = self.note(self.engine().resume())
         self.assertEqual((resumed.action["action"], resumed.action["inputs"]["kind"]), ("IMPLEMENT", "fix"))
         self.assertEqual([item["id"] for item in resumed.action["inputs"]["findings"]], ["R1"])
-        self.assertEqual(self.state()["schema"], 7)
+        self.assertEqual(self.state()["schema"], 8)
         write(Path(resumed.action["inputs"]["worktree"]) / "tests" / "test_bye.py", BYE_TEST)
         disputing = self.submit(resumed, disputed())
         self.assertEqual((disputing.action["action"], disputing.role), ("DISPUTE", "expert"))

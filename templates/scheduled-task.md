@@ -37,7 +37,7 @@ module command, `gvidanto.py continue`, which checks its authority first:
   continued at a limit;
 - no other session holds the run (its lease is free or expired);
 - the session of the wake-up is not known to run on a model outside the
-  run's model order (see "The model of the task");
+  run's order for the Manager (see "The model of the task");
 - the run belongs to this repository (its recorded repository is the origin
   of the checkout);
 - the module runs from the installed plugin, not from the checked-out project.
@@ -92,12 +92,14 @@ the interval, because it creates and controls no schedule.
 A scheduled task runs on **one** model, which you pin when you create it.
 That has consequences Gvidanto cannot work around:
 
-- **Pin a backup, not the first choice.** When the run's order starts with
-  `fable` (the default order is `fable`, `opus`, `sonnet`), pin `opus` or
-  `sonnet`. The wake-ups then still work while the first model is at its
-  limit, and the agents are given the first usable model of the run's order
-  whatever the task runs on.
-- **The pinned model must be in the run's order.** When the session of a
+- **Pin a backup, not the first choice.** With the defaults the agents start
+  with `fable` or `opus`, except for the review of a change of documentation
+  only: pin `sonnet`. The wake-ups then still work while one of those is at
+  its limit, and every agent is given the first usable model of the order of
+  its role whatever the task runs on.
+- **The pinned model must be in the run's order for the Manager**
+  (`roles.manager`; by default `opus`, `sonnet`, `fable`, and the order of
+  the run when you gave one with `--models` or `models.priority`). When the session of a
   wake-up is known to run on a model the run does not list, the handler
   continues nothing and says so. A run with a strict model
   (`--strict-model`, `models.strict`) needs the task pinned to exactly that
@@ -130,7 +132,7 @@ page of Claude Code on the web) with:
 
 - **Repository:** the repository of the project, with the Gvidanto plugin
   installed for the session.
-- **Model:** one model of the run's order, as described above.
+- **Model:** one model of the run's order for the Manager, as described above.
 - **Triggers:** the pull-request events above, plus the hourly check.
 - **Prompt** (copy it as it is; it contains no project text):
 

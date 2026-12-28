@@ -50,3 +50,11 @@ and which ends the lease of the session that holds the run whenever it makes
 the run wait. What the Manager reports about a refused model goes through
 `model-report`: the module takes it only from the session that holds the run, at
 the revision, for the agent action and for the model that are out.
+
+Since version 0.4.0 the module reads from Git how risky a change is and asks
+for two reviews of a sensitive one. That is an aid and no safeguard to rely
+on: the rule looks at words of paths and lines and can miss a sensitive
+change, and two reviews by agents are no security audit. What always blocks a
+merge (critical and major findings, and every finding about a required
+criterion, security, rights or lost data) is checked by the module and cannot
+be switched off by a setting.

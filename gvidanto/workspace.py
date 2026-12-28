@@ -607,19 +607,30 @@ def head_sha(directory: os.PathLike[str] | str, *, runner: proc.Runner = proc.ru
     return str(found)
 
 
+#: A repository can ask Git to leave its submodules out of a comparison (``ignore`` in ``.gitmodules``).
+#: What a change holds is never up to the change.
+_SUBMODULES = "--ignore-submodules=none"
+
+
 def changed_paths(
     repo: os.PathLike[str] | str, base: str, head: str, *, runner: proc.Runner = proc.run
 ) -> list[str]:
     """Paths that differ between two commits; a rename counts as both names."""
     base, head = _require_sha(base, "base"), _require_sha(head, "head")
-    out = _reader(repo, runner).read(["diff", "--name-only", "-z", "--no-renames", base, head, "--"])
+    out = _reader(repo, runner).read(["diff", "--name-only", "-z", "--no-renames", _SUBMODULES, base, head, "--"])
     return [path for path in out.split("\0") if path]
 
 
 def diff_text(repo: os.PathLike[str] | str, base: str, head: str, *, runner: proc.Runner = proc.run) -> str:
-    """The patch from ``base`` to ``head``, without external diff programs."""
+    """The patch from ``base`` to ``head``, without external diff programs.
+
+    Its line ends are the ones of the files: read as text, a carriage return
+    inside a line would become a line break and the counts of a hunk would
+    no longer fit.
+    """
     base, head = _require_sha(base, "base"), _require_sha(head, "head")
-    return _reader(repo, runner).read(["diff", "--patch", "--no-color", "--full-index", "--no-renames", base, head, "--"])
+    args = ["diff", "--patch", "--no-color", "--full-index", "--no-renames", _SUBMODULES, base, head, "--"]
+    return _reader(repo, runner).read_bytes(args).decode("utf-8", errors="replace")
 
 
 def raw_changes(repo: os.PathLike[str] | str, base: str, head: str, *, runner: proc.Runner = proc.run) -> str:
@@ -628,7 +639,7 @@ def raw_changes(repo: os.PathLike[str] | str, base: str, head: str, *, runner: p
     In the order of :func:`diff_text`; a rename is one removed and one added file there and here.
     """
     base, head = _require_sha(base, "base"), _require_sha(head, "head")
-    return _reader(repo, runner).read(["diff", "--raw", "-z", "--full-index", "--no-renames", base, head, "--"])
+    return _reader(repo, runner).read(["diff", "--raw", "-z", "--full-index", "--no-renames", _SUBMODULES, base, head, "--"])
 
 
 # -- the run directory and the phase work tree --------------------------------

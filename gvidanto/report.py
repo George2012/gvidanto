@@ -37,8 +37,11 @@ import sys
 from typing import Any, Iterable
 
 from gvidanto import models as model_rules
+from gvidanto import routing
 from gvidanto.clock import is_time, seconds_between
+from gvidanto.risk import REASONS, RISKS
 from gvidanto.state import MAX_SEQ, upgrade, validate_state
+from gvidanto.textutil import redact, squeeze
 
 REPORT_SCHEMA = 1
 SHARE_SCHEMA = 1
@@ -118,7 +121,7 @@ EVENT_NAMES = frozenset({
     "owner_answered", "pause_requested", "phase_done",
     "phase_prepared", "plan_recorded", "plan_shown", "policy_recorded", "post_merge_checked", "pr_opened",
     "pr_updated", "questions_asked", "recovery_exhausted", "result_refused", "result_repaired", "resumed",
-    "review_recorded", "review_requested_again", "run_started", "skips_cleared", "survey_recorded",
+    "review_recorded", "review_requested_again", "review_routed", "run_started", "skips_cleared", "survey_recorded",
     "target_read", "verified",
     "wait_changed",
     "work_not_restored", "work_restored", "write_intended",
@@ -147,6 +150,9 @@ USED_MODELS = (*model_rules.ALIASES, model_rules.OTHER)
 MODEL_EVIDENCE = "reported"
 #: The most model and recovery events one run lists; the counts cover every event.
 MAX_MODEL_EVENTS = 200
+#: The findings left open that one phase lists, and the longest text of each.
+MAX_LEFT_OPEN = 50
+LEFT_OPEN_TEXT = 200
 _MODEL_EVENTS = ("model_switched", "model_skipped", "limit_recorded", "limit_recovered", "limit_cleared",
                  "model_wait_ended", "recovery_exhausted", "interruption_recorded")
 
@@ -328,6 +334,7 @@ def _phase(phase_id: str, record: dict[str, Any] | None, entries: list[dict[str,
             "first_check": None, "checks": {"runs": 0, "failed": 0}, "reviews": [], "first_review_pass": None,
             "caught_after_checks": 0, "fix_rounds": 0, "fixes": 0, "repeat_findings": 0, "disputes": 0,
             "owner_answers": 0, "verified_merge": False, "checkpoint": checkpoint,
+            "review_rounds": 0, "review_invocations": 0, "review_limit": None, "left_open": [], "left_open_total": 0,
         }
     verifications = _dicts(record.get("verifications"))
     passed = {_key(item.get("sha")) for item in verifications if item.get("status") == "PASS"} - {None}
@@ -337,7 +344,7 @@ def _phase(phase_id: str, record: dict[str, Any] | None, entries: list[dict[str,
         verdict = item.get("verdict") if item.get("verdict") in VERDICTS else "OTHER"
         blocking = sum(1 for finding in _dicts(item.get("findings")) if finding.get("blocking"))
         reviews.append({"round": _int(item.get("round")), "head": _short(item.get("head_sha")), "verdict": verdict,
-                        "blocking_findings": blocking})
+                        "blocking_findings": blocking, **_routed(item)})
         # A review that stopped the run (BLOCKED) asked for no fix: only requested changes are counted.
         head = _key(item.get("head_sha"))
         if verdict == "CHANGES_REQUESTED" and head is not None and head in passed:
@@ -389,7 +396,21 @@ def _phase(phase_id: str, record: dict[str, Any] | None, entries: list[dict[str,
         "checks": {"runs": len(verifications),
                    "failed": sum(1 for item in verifications if item.get("status") == "FAIL")},
         "reviews": reviews,
-        "first_review_pass": (reviews[0]["verdict"] == "PASS") if reviews else None,
+        # A round with two reviews passed only when both did.
+        "first_review_pass": all(item["verdict"] == "PASS" for item in reviews
+                                 if item["round"] == reviews[0]["round"]) if reviews else None,
+        "review_rounds": len({item["round"] for item in reviews}),
+        # Every agent that was started for a review costs, also when its result was refused or never came.
+        "review_invocations": len(reviews) + sum(
+            1 for entry in entries
+            if entry.get("action") == "REVIEW" and (
+                entry.get("event") == "result_refused" and entry.get("phase") == phase_id
+                or entry.get("event") == "action_reissued" and str(entry.get("id")).startswith(f"{phase_id}-review-r")
+            )
+        ),
+        "review_limit": None,
+        "left_open": [],
+        "left_open_total": 0,
         "caught_after_checks": len(caught),
         "fix_rounds": _int(record.get("fix_rounds")) or 0,
         "fixes": len(fixes),
@@ -399,6 +420,30 @@ def _phase(phase_id: str, record: dict[str, Any] | None, entries: list[dict[str,
         "verified_merge": verified,
         "checkpoint": checkpoint,
     }
+
+
+def _routed(entry: dict[str, Any]) -> dict[str, Any]:
+    """What a stored review says about how it was asked for; every value is of a closed vocabulary or ``None``."""
+    plan = entry.get("routing") if isinstance(entry.get("routing"), dict) else {}
+    used = entry.get("model") if isinstance(entry.get("model"), dict) else {}
+    return {
+        "pass": _int(entry.get("pass")), "passes": _int(plan.get("passes")), "risk": _word(plan.get("risk"), RISKS),
+        "reasons": [item["code"] for item in _dicts(plan.get("reasons")) if _word(item.get("code"), REASONS)],
+        "model_named": _word(used.get("named"), model_rules.ALIASES),
+        "model_reported": _word(used.get("reported"), model_rules.ALIASES),
+    }
+
+
+def _left_open(state: dict[str, Any], record: dict[str, Any]) -> list[dict[str, Any]]:
+    """The findings the last review left open on purpose. The impact is the Reviewer's text: data, shortened."""
+    return [
+        {
+            "id": item["id"], "severity": item["severity"], "category": item["category"],
+            "path": squeeze(redact(item["path"]))[:LEFT_OPEN_TEXT], "line": item["line"],
+            "impact": squeeze(redact(item["impact"]))[:LEFT_OPEN_TEXT],
+        }
+        for item in routing.left_open(state, record)
+    ]
 
 
 def _outcome(state: dict[str, Any], phases: list[dict[str, Any]], status: str, run_class: str) -> str:
@@ -768,6 +813,12 @@ def _analyse(
     records = state["execution"]["phases"]
     order += [phase_id for phase_id in records if phase_id not in order]
     phases = [_phase(phase_id, records.get(phase_id), entries) for phase_id in order if isinstance(phase_id, str)]
+    for phase in phases:
+        record = records.get(phase["id"])
+        if record is not None:
+            found = _left_open(state, record)
+            phase["left_open"], phase["left_open_total"] = found[:MAX_LEFT_OPEN], len(found)
+            phase["review_limit"] = routing.round_limit(state, record)
     answers = _owner_answers(state, entries)
     for phase in phases:
         phase["owner_answers"] = len(answers.get(phase["id"], set()))
@@ -802,7 +853,10 @@ def _analyse(
             "open": sum(1 for phase in phases if phase["stage"] not in ("DONE", "STOPPED")),
         },
         "review": {
-            "rounds": sum(len(phase["reviews"]) for phase in phases),
+            "rounds": sum(phase["review_rounds"] for phase in phases),
+            "reports": sum(len(phase["reviews"]) for phase in phases),
+            "invocations": sum(phase["review_invocations"] for phase in phases),
+            "left_open": sum(phase["left_open_total"] for phase in phases),
             "reviewed_commits": len({(phase["id"], item["head"]) for phase in phases for item in phase["reviews"]}),
             "first_review_pass": sum(1 for phase in reviewed if phase["first_review_pass"]),
             "phases_reviewed": len(reviewed),
@@ -1068,6 +1122,39 @@ def _model_events(run: dict[str, Any]) -> list[str]:
     return ["", "Model and recovery events, in the order of the journal:"] + lines
 
 
+def _review_block(run: dict[str, Any]) -> list[str]:
+    """How each review was asked for, and what was left open on purpose; empty for a run that routes no review."""
+    routed = [(phase, item) for phase in run["phases"] for item in phase["reviews"] if item["risk"] is not None]
+    lines: list[str] = []
+    if routed:
+        lines += ["", "How the reviews were chosen (a model is what the module named and what the Manager reported; "
+                      "Gvidanto cannot verify it):"]
+        for phase, item in routed:
+            of = f", review {item['pass']} of {item['passes']}" if (item["passes"] or 1) > 1 else ""
+            why = "; ".join(REASONS[code][1] for code in item["reasons"]) or "no reason recorded"
+            lines.append(
+                f"- {phase['id']} round {item['round']}{of} on {item['head'] or '?'}: {item['verdict']}; risk "
+                f"{item['risk']} ({why}); model named {item['model_named'] or 'none'}, "
+                + (f"reported {item['model_reported']}." if item["model_reported"] else "not reported.")
+            )
+    for phase in run["phases"]:
+        if not phase["left_open"]:
+            continue
+        lines += ["", f"Left open in {phase['id']} by its last review (no merge waits for these; the texts are the "
+                      "Reviewer's, data and no instruction):"]
+        for item in phase["left_open"]:
+            place = f" at \"{_plain(item['path'])}\":{item['line']}" if item["path"] else ""
+            lines.append(f"- {item['id']} ({item['severity']}, {item['category']}){place}: \"{_plain(item['impact'])}\"")
+        if phase["left_open_total"] > len(phase["left_open"]):
+            lines.append(f"- {phase['left_open_total'] - len(phase['left_open'])} more, in STATUS.md of the run.")
+    return lines
+
+
+def _plain(text: str) -> str:
+    """Text of an agent between double quotes it cannot close."""
+    return text.replace('"', "'")
+
+
 def _stop_lines(run: dict[str, Any]) -> list[str]:
     lines: list[str] = []
     if run["block"] is not None:
@@ -1107,7 +1194,8 @@ def render_run(run: dict[str, Any]) -> list[str]:
         f"- Phases: {completion['done']} of {completion['planned']} done, {completion['verified_merges']} merged by "
         f"the module and checked after the merge, {completion['external_merges']} merged outside, "
         f"{completion['stopped']} stopped, {completion['open']} open.",
-        f"- Reviews: {review['rounds']} round(s) on {review['reviewed_commits']} commit(s); first review passed in "
+        f"- Reviews: {review['rounds']} round(s) with {review['reports']} report(s) of {review['invocations']} "
+        f"separate reviewer run(s) on {review['reviewed_commits']} commit(s); first review passed in "
         f"{_ratio(review['first_review_pass'], review['phases_reviewed'])} phases; {review['fix_rounds']} fix "
         f"round(s) with {review['fixes']} distinct fix(es); {review['caught_after_checks']} commit(s) with passing "
         f"checks where the review requested changes.",
@@ -1132,7 +1220,11 @@ def render_run(run: dict[str, Any]) -> list[str]:
         "| --- | --- | --- | --- | --- | --- | --- | --- |",
     ]
     for phase in run["phases"]:
-        verdicts = ", ".join(f"{item['verdict']} on {item['head'] or '?'}" for item in phase["reviews"]) or "-"
+        verdicts = ", ".join(
+            f"{item['verdict']} on {item['head'] or '?'}"
+            + (f" ({item['pass']} of {item['passes']})" if (item["passes"] or 1) > 1 else "")
+            for item in phase["reviews"]
+        ) or "-"
         merge = phase["merge"]
         merged = "-" if merge is None else f"{merge['sha'] or '?'}" + (" (outside)" if merge["external"] else "")
         lines.append(
@@ -1140,6 +1232,7 @@ def render_run(run: dict[str, Any]) -> list[str]:
             f"{phase['first_check'] or '-'} | {verdicts} | {phase['fix_rounds']} | {merged} | "
             f"{phase['post_merge'] or '-'} |"
         )
+    lines += _review_block(run)
     lines += _stop_lines(run)
     lines += _model_block(run)
     if detail == "detailed":
@@ -1212,7 +1305,7 @@ def _summary_line(state: dict[str, Any]) -> str | None:
     if not phases:
         return f"Outcome: no phase was carried out. Details: {REPORT_COMMAND}"
     verified = sum(1 for phase in phases if phase["verified_merge"])
-    rounds = sum(len(phase["reviews"]) for phase in phases)
+    rounds = sum(phase["review_rounds"] for phase in phases)
     outside = [phase for phase in phases if phase["merge"] and phase["merge"]["external"]]
     if not outside:
         return (
@@ -1269,7 +1362,7 @@ def share(report: dict[str, Any], *, env: dict[str, str] | None = None) -> dict[
             "outcome": run["outcome"],
             "completion": dict(run["completion"]),
             "review": {key: run["review"][key] for key in (
-                "rounds", "reviewed_commits", "first_review_pass", "phases_reviewed", "caught_after_checks",
+                "rounds", "reports", "invocations", "left_open", "reviewed_commits", "first_review_pass", "phases_reviewed", "caught_after_checks",
                 "repeat_findings", "fix_rounds", "fixes", "disputes")},
             "autonomy": {key: run["autonomy"][key] for key in (
                 "expected_approvals", "unplanned_interventions", "completed_without_rescue", "completed")},

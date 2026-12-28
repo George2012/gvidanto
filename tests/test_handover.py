@@ -20,7 +20,7 @@ from unittest import mock
 import _support  # noqa: F401
 from _support import real_git
 
-from gvidanto import cli, handover, workspace
+from gvidanto import cli, handover, models, workspace
 
 #: (result, transcript, sandbox directory)
 RUN: list[Any] = []
@@ -78,6 +78,21 @@ class HandoverTest(unittest.TestCase):
         merges = real_git(self.top, f"--git-dir={origin}", "rev-list", "--first-parent", "--count", "main")
         self.assertEqual(int(merges), 3)  # the first commit and one merge per phase
         self.assertEqual(len(self.result.reconciled), 2)
+
+    def test_how_the_run_reviews_and_both_reports_of_a_pair_travel_on_the_service_branch(self) -> None:
+        """P11: the snapshot of the settings, the risk of the round and each report are part of the run, not of a clone."""
+        self.assertEqual(self.result.state["policy"]["review"], models.default_review())
+        phases = self.result.state["execution"]["phases"]
+        rounds = {name: [(item["round"], item["pass"], item["routing"]["passes"]) for item in phases[name]["reviews"]]
+                  for name in ("P1", "P2")}
+        self.assertEqual(rounds, {"P1": [(1, 1, 1), (2, 1, 1)], "P2": [(1, 1, 2), (1, 2, 2)]})
+        self.assertEqual(len({item["review_run"] for name in phases for item in phases[name]["reviews"]}), 4)
+        # The second session knew who wrote the first commit, although another session had asked for it.
+        self.assertEqual(phases["P1"]["routing"]["authors"], [{"model": "opus", "basis": "named"}])
+        origin = self.top / "first" / "origin.git"
+        names = real_git(self.top, f"--git-dir={origin}", "ls-tree", "-r", "--name-only", "gvidanto/_state/main").split()
+        stored = sorted(name.rsplit("/", 1)[1] for name in names if "/reviews/P2/" in name)
+        self.assertEqual(stored, ["1-p1.json", "1-p2.json"])
 
     def test_a_second_pull_request_or_merge_is_named_as_a_problem(self) -> None:
         for change in ("pull", "merge"):

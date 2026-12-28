@@ -16,6 +16,7 @@ import re
 import shlex
 from typing import Any
 
+from gvidanto import routing
 from gvidanto.clock import is_time, parse_time
 from gvidanto.report import summary_line
 from gvidanto.state import PERMISSION_KINDS, VIEW_NAMES
@@ -295,18 +296,34 @@ def _review_line(item: Any) -> str:
         return _line(item)
     verdict = _line(item.get("verdict")) or "no verdict"
     text = f"round {_line(item.get('round')) or '?'}"
+    turns = _dict(item.get("routing")).get("passes")
+    if isinstance(turns, int) and turns > 1:
+        text += f", review {_line(item.get('pass')) or '?'} of {turns}"
     sha = _short(item.get("head_sha"))
     if sha:
         text += f" on {_code(sha)}"
     text += f": {verdict}"
     findings = _findings_text(item.get("findings"))
-    return f"{text}, {findings}" if findings else text
+    if findings:
+        text += f", {findings}"
+    return text + _model_note(item.get("model"))
+
+
+def _model_note(used: Any) -> str:
+    """Which model the module named for an agent and which one was reported; empty when neither is recorded."""
+    used = _dict(used)
+    named, reported = _line(used.get("named")), _line(used.get("reported"))
+    if not named and not reported:
+        return ""
+    return f" (model named: {named or 'none'}; reported: {reported or 'not reported'}; not verified)"
 
 
 def _finding_line(item: Any) -> str:
     if not isinstance(item, dict):
         return _line(item)
     marks = [_line(item.get("severity")) or "unrated"]
+    if _line(item.get("category")):
+        marks.append(_line(item["category"]))
     if item.get("blocking") is True:
         marks.append("blocking")
     place = _line(item.get("path"))
@@ -473,7 +490,9 @@ def _headline(state: dict[str, Any]) -> str:
     if _short(record.get("head_sha")):
         parts.append(_short(record["head_sha"]))
     if isinstance(record.get("round"), int) and record["round"] >= 1:
-        parts.append(f"review {record['round']}")
+        turns = _dict(record.get("routing")).get("passes")
+        of = f" ({routing.next_pass(record)} of {turns})" if turns == 2 and _stage(state, current) == "REVIEW" else ""
+        parts.append(f"review {record['round']}{of}")
     return " · ".join(parts)
 
 
@@ -658,9 +677,13 @@ def model_lines(state: dict[str, Any], now: str | None = None) -> list[str]:
     if strict:
         parts = [f"Models: strict: {order}; no other model is used."]
     else:
-        parts = [f"Models: {'automatic' if chosen['mode'] == 'auto' else 'custom'} order {order}."]
         own = [f"{role} {', '.join(policy['roles'][role])}" for role in ("manager", *_AGENT_ROLES)
                if policy["roles"].get(role)]
+        if chosen["mode"] == "auto" and len(own) == len(policy["roles"]):
+            parts = [f"Models: automatic, an order for each role: {'; '.join(own)}."]
+            own = []
+        else:
+            parts = [f"Models: {'automatic' if chosen['mode'] == 'auto' else 'custom'} order {order}."]
         if own:
             parts.append(f"Own lists: {'; '.join(own)}.")
     skipped = _dict(recovery.get("skipped"))
@@ -686,7 +709,16 @@ def model_lines(state: dict[str, Any], now: str | None = None) -> list[str]:
     attempts = recovery.get("attempts", 0)
     if isinstance(attempts, int) and attempts > 0:
         text += f"; automatic attempts used: {attempts} of {policy['recovery']['max_attempts']}"
-    return [" ".join(parts), text + "."]
+    return [" ".join(parts), *_review_route(state), text + "."]
+
+
+def _review_route(state: dict[str, Any]) -> list[str]:
+    """How the change of the current phase is reviewed and how many rounds are left; empty before its first review."""
+    record = _dict(_records(state).get(_current(state)))
+    if not _dict(record.get("routing")):
+        return []
+    done, most = routing.completed_rounds(record), routing.round_limit(state, record)
+    return [f"Review: {routing.explain(state, record, name=_code)} Completed review rounds: {done} of at most {most}."]
 
 
 def _session_goes_on(state: dict[str, Any], now: str | None) -> str | None:
@@ -764,6 +796,7 @@ def _models_data(state: dict[str, Any], now: str | None) -> dict[str, Any]:
             "manager": ({"model": manager.get("model"), "source": manager.get("source")}
                         if isinstance(manager, dict) else None),
         },
+        "review": _review_data(state),
         "recovery": {
             "mode": "automatic" if why is None else "manual",
             "reason": why,
@@ -772,6 +805,20 @@ def _models_data(state: dict[str, Any], now: str | None) -> dict[str, Any]:
             "exhausted": bool(recovery.get("exhausted")),
         },
         "limit_scope": limit.get("scope") if isinstance(limit, dict) else None,
+    }
+
+
+def _review_data(state: dict[str, Any]) -> dict[str, Any] | None:
+    """The review of the current phase as data; ``None`` before its first review and for an earlier version's run."""
+    record = _dict(_records(state).get(_current(state)))
+    plan = _dict(record.get("routing"))
+    if not plan:
+        return None
+    return {
+        "round": plan["round"], "pass": routing.next_pass(record), "passes": plan["passes"], "risk": plan["risk"],
+        "reasons": [dict(item) for item in plan["reasons"]], "authors": [dict(item) for item in plan["authors"]],
+        "order": routing.reviewer_order(state, record), "completed_rounds": routing.completed_rounds(record),
+        "max_rounds": routing.round_limit(state, record),
     }
 
 
@@ -1183,6 +1230,10 @@ def _phase_status(state: dict[str, Any], phase_id: Any, title: Any) -> list[str]
         f"- Review round: {_line(record.get('round'))}",
         f"- Fix rounds: {_line(record.get('fix_rounds'))}",
     ]
+    if _dict(record.get("routing")):
+        plan = record["routing"]
+        lines.append(f"- Risk of the change: {plan['risk']} ({routing.reason_text(plan['reasons'], name=_code)}); "
+                     f"reviews in a round: {plan['passes']}")
     if isinstance(fix, dict):
         lines.append(f"- Pending fix: findings from {_line(fix.get('source')) or 'an unrecorded source'}")
         if fix.get("method"):
@@ -1214,6 +1265,8 @@ def _phase_status(state: dict[str, Any], phase_id: Any, title: Any) -> list[str]
         ("Verifications", record.get("verifications"), _verification_line),
         ("Reviews", record.get("reviews"), _review_line),
         ("Open findings", record.get("open_findings"), _finding_line),
+        *([("Left open by the last review, which never blocks a merge", routing.left_open(state, record),
+            _finding_line)] if _dict(record.get("routing")) else []),
     ):
         entries = _list(items)
         lines.append(f"- {title_text}: {'' if entries else 'none'}".rstrip())

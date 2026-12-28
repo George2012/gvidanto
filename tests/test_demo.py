@@ -28,8 +28,15 @@ from gvidanto import cli, demo, proc, review, scripted, workspace
 from gvidanto.errors import NotPermitted, ProjectError, UsageError
 
 SEQUENCE = [
-    "SURVEY", "ASK_OWNER", "PLAN", "SHOW_PLAN", "IMPLEMENT", "REVIEW", "IMPLEMENT", "REVIEW", "IMPLEMENT", "REVIEW", "NONE",
+    "SURVEY", "ASK_OWNER", "PLAN", "SHOW_PLAN", "IMPLEMENT", "REVIEW", "IMPLEMENT", "REVIEW", "IMPLEMENT", "REVIEW",
+    "REVIEW", "NONE",
 ]
+#: The second owner restricts the export to administrators: the change of P1 is sensitive as well, and every round
+#: of the run has two reviews.
+SEQUENCES = {"A": SEQUENCE, "B": [
+    "SURVEY", "ASK_OWNER", "PLAN", "SHOW_PLAN", "IMPLEMENT", "REVIEW", "REVIEW", "IMPLEMENT", "REVIEW", "REVIEW",
+    "IMPLEMENT", "REVIEW", "REVIEW", "NONE",
+]}
 BRANCH = "gvidanto/demo/p1"
 BRANCH_2 = "gvidanto/demo/p2"
 REGRESSION = {"A": "test_empty_result_keeps_header", "B": "test_empty_result_gives_message"}
@@ -66,6 +73,12 @@ def criteria_for(answers: str) -> list[dict[str, Any]]:
     return scripted.plan({"answers": given})["phases"][0]["criteria"]
 
 
+def first_two_rounds(result: demo.DemoResult) -> list[dict[str, Any]]:
+    """The first report of each of the two review rounds of P1."""
+    return [next(item for item in result.reviews if (item["phase_id"], item["round"]) == ("P1", number))
+            for number in (1, 2)]
+
+
 class DemoCase(unittest.TestCase):
     answers = "A"
 
@@ -73,7 +86,7 @@ class DemoCase(unittest.TestCase):
         self.result, self.transcript, self.box = RUNS[self.answers]
         self.project = self.box / "project"
         self.origin = self.box / "origin.git"
-        self.first, self.second, self.third = self.result.reviews
+        self.first, self.second, self.third, self.fourth = self.result.reviews
         phases = self.result.state["execution"]["phases"]
         self.one, self.two = phases["P1"], phases["P2"]
 
@@ -95,8 +108,8 @@ class SequenceTest(DemoCase):
             result = RUNS[answers][0]
             self.assertEqual(result.problems, [])
             self.assertTrue(result.ok)
-            self.assertEqual([item["action"] for item in result.actions], SEQUENCE)
-            self.assertEqual([item["n"] for item in result.actions], list(range(1, 12)))
+            self.assertEqual([item["action"] for item in result.actions], SEQUENCES[answers])
+            self.assertEqual([item["n"] for item in result.actions], list(range(1, len(SEQUENCES[answers]) + 1)))
             last = result.actions[-1]
             self.assertEqual((last["actor"], last["phase_id"], last["reason"]), ("none", None, "every phase is done"))
             revisions = [item["revision"] for item in result.actions]
@@ -114,6 +127,15 @@ class SequenceTest(DemoCase):
                          ("P2", 1, "PASS", []))
         self.assertEqual((self.third["pr"], self.two["pr"]), (2, 2))
         self.assertEqual(self.two["reviews"][-1]["head_sha"], self.two["merge"]["head"])
+        # The change of P2 is about who may download, so its round has two reviews of the same commits by two runs.
+        self.assertEqual([(item["risk"], item["pass"], item["passes"]) for item in self.result.reviews],
+                         [("normal", 1, 1), ("normal", 1, 1), ("sensitive", 1, 2), ("sensitive", 2, 2)])
+        for key in ("phase_id", "round", "verdict", "findings", "pr", "head_sha", "base_sha"):
+            self.assertEqual(self.fourth[key], self.third[key], key)
+        self.assertNotEqual(self.fourth["review_run"], self.third["review_run"])
+        directory = self.project / ".gvidanto" / "projects" / demo.PROJECT_ID / "reviews" / "P2"
+        self.assertEqual(sorted(path.name for path in (directory / self.third["head_sha"]).iterdir()),
+                         ["1-p1.json", "1-p2.json"])
         # P2 began on the target that already held the merge of P1.
         self.assertEqual(self.two["base_sha"], self.one["merge"]["merge_sha"])
         self.assertEqual(self.third["base_sha"], self.one["merge"]["merge_sha"])
@@ -151,7 +173,7 @@ class SequenceTest(DemoCase):
     def test_the_fix_commit_adds_the_regression_test(self) -> None:
         for answers in ("A", "B"):
             result, _, box = RUNS[answers]
-            first, second = result.reviews[:2]
+            first, second = first_two_rounds(result)
             name = REGRESSION[answers]
             self.assertEqual(result.regression_test, f"tests/test_export.py::{name}")
             changed = real_git(box / "project", "diff", "--name-only", first["head_sha"], second["head_sha"])
@@ -171,7 +193,7 @@ class SequenceTest(DemoCase):
     def test_the_regression_test_fails_before_the_fix_and_passes_after_it(self) -> None:
         for answers in ("A", "B"):
             result, _, box = RUNS[answers]
-            first, second = result.reviews[:2]
+            first, second = first_two_rounds(result)
             name = REGRESSION[answers]
             for label, code_from, passes in (("before", first, False), ("after", second, True)):
                 with self.subTest(answers=answers, code=label):
@@ -261,7 +283,10 @@ class SequenceTest(DemoCase):
         self.assertIn("Summary (scripted roles: no agent was started, nothing left this machine)", lines)
         self.assertIn(f"  P1 review 1:    CHANGES_REQUESTED on {self.first['head_sha'][:12]} by run review-0001, findings: R1", lines)
         self.assertIn(f"  P1 review 2:    PASS on {self.second['head_sha'][:12]} by run review-0002", lines)
-        self.assertIn(f"  P2 review 1:    PASS on {self.third['head_sha'][:12]} by run review-0003", lines)
+        self.assertIn(f"  P2 review 1:    1 of 2 (sensitive change), PASS on {self.third['head_sha'][:12]} by run "
+                      "review-0003", lines)
+        self.assertIn(f"  P2 review 1:    2 of 2 (sensitive change), PASS on {self.third['head_sha'][:12]} by run "
+                      "review-0004", lines)
         for phase_id, record in (("P1", self.one), ("P2", self.two)):
             self.assertIn(f"  origin:           {phase_id}: squash merge {record['merge']['merge_sha'][:12]} is on "
                           "main of the origin", lines)
@@ -291,7 +316,7 @@ class ClaimsTest(DemoCase):
 
     def test_every_broken_claim_is_named(self) -> None:
         same_run = self.doctored(reviews=lambda reviews: reviews[1].update(review_run=reviews[0]["review_run"]))
-        self.assertEqual(same_run, ["both reviews came from the same review run"])
+        self.assertEqual(same_run, ["two reviews came from the same review run"])
         swapped = self.doctored(reviews=lambda reviews: reviews[1].update(verdict="CHANGES_REQUESTED"))
         self.assertEqual(swapped, ["expected a finding and then a pass, saw CHANGES_REQUESTED and CHANGES_REQUESTED"])
         other_pull = self.doctored(reviews=lambda reviews: reviews[1].update(pr=2))
@@ -299,13 +324,32 @@ class ClaimsTest(DemoCase):
         two_pulls = self.doctored(pulls=lambda pulls: pulls.append(dict(pulls[0])))
         self.assertEqual(two_pulls[0], "the fix did not stay in the one pull request of the phase")
         self.assertTrue(two_pulls[1].startswith("expected exactly the two pull requests of the phases, both merged"))
+        rounds = "[('P1', 1), ('P1', 2), ('P2', 1)]"
         one_review = self.doctored(reviews=lambda reviews: reviews.pop())
-        self.assertEqual(one_review, ["expected three reviews, two of P1 and one of P2; saw 3 review actions and 2 "
-                                      "reports, 2 of P1"])
+        self.assertEqual(one_review, ["expected three review rounds, two of P1 and one of P2; saw 4 review actions "
+                                      f"and 3 reports in the rounds {rounds}"])
+        no_second_phase = self.doctored(reviews=lambda reviews: reviews.__delitem__(slice(2, 4)))
+        self.assertEqual(no_second_phase, ["expected three review rounds, two of P1 and one of P2; saw 4 review "
+                                           "actions and 2 reports in the rounds [('P1', 1), ('P1', 2)]"])
         not_at_end = self.doctored(actions=lambda actions: actions[-1].update(action="REVIEW"))
-        self.assertEqual(not_at_end, ["expected three reviews, two of P1 and one of P2; saw 4 review actions and 3 "
-                                      "reports, 2 of P1"])
-        failed_first = self.doctored(reviews=lambda reviews: reviews[2].update(verdict="CHANGES_REQUESTED"))
+        self.assertEqual(not_at_end, ["expected three review rounds, two of P1 and one of P2; saw 5 review actions "
+                                      f"and 4 reports in the rounds {rounds}"])
+        # Two reviews of one round are two runs that look at the same commits, one after the other.
+        self.assertEqual(self.doctored(reviews=lambda reviews: reviews[3].update(review_run=reviews[2]["review_run"])),
+                         ["two reviews came from the same review run"])
+        self.assertEqual(self.doctored(reviews=lambda reviews: reviews[3].update(head_sha=reviews[0]["head_sha"])),
+                         ["the reviews of round 1 of P2 looked at different commits",
+                          f"the checks did not pass on the reviewed commit {self.first['head_sha'][:12]}"])
+        self.assertEqual(self.doctored(reviews=lambda reviews: reviews[3].update({"pass": 1})),
+                         ["round 1 of P2 did not get its 2 review(s)"])
+        self.assertEqual(self.doctored(reviews=lambda reviews: reviews[3].update(verdict="CHANGES_REQUESTED")),
+                         ["the scripted reviews of round 1 of P2 do not agree"])
+
+        def both_fail(reviews: list[dict[str, Any]]) -> None:
+            for item in reviews[2:]:
+                item.update(verdict="CHANGES_REQUESTED")
+
+        failed_first = self.doctored(reviews=both_fail)
         self.assertEqual(failed_first, ["expected the second phase to pass its first review, saw CHANGES_REQUESTED"])
         unchecked = self.doctored(
             state=lambda state: state["execution"]["phases"]["P1"]["verifications"][1].update(status="FAIL")
@@ -494,6 +538,7 @@ class SnapshotCase(unittest.TestCase):
             "base_sha": "b" * 40,
             "head_sha": HEAD,
             "round": 1,
+            "pass": 1,
             "review_run": "run-1",
         }
 
@@ -509,6 +554,7 @@ class SnapshotCase(unittest.TestCase):
             head_sha=inputs["head_sha"],
             round=inputs["round"],
             criteria=criteria,
+            review_pass=inputs["pass"],
         )
         return report
 
@@ -592,10 +638,10 @@ class ScriptedDownloadReviewTest(unittest.TestCase):
         write(top / "checks.json", json.dumps({"status": "PASS", "sha": HEAD}))
         given = [{"id": name, "choice": choice} for name, (choice, _) in scripted.ANSWER_SETS[answers].items()]
         criteria = scripted.plan({"answers": given})["phases"][1]["criteria"]
-        inputs = {"snapshot_dir": str(top), "pr": 8, "base_sha": "b" * 40, "head_sha": HEAD, "round": 1}
+        inputs = {"snapshot_dir": str(top), "pr": 8, "base_sha": "b" * 40, "head_sha": HEAD, "round": 1, "pass": 2}
         report = scripted.Reviewer("run-1").review(inputs, criteria)
         review.validate_report(report, phase_id="P2", pr=8, base_sha="b" * 40, head_sha=HEAD, round=1,
-                               criteria=criteria)
+                               criteria=criteria, review_pass=2)
         return report
 
     def files(self, answers: str) -> dict[str, str]:
@@ -740,7 +786,7 @@ class CommandTest(unittest.TestCase):
         summary = json.loads(done.stdout.decode("utf-8"))
         self.assertEqual((summary["ok"], summary["scripted"], summary["answers"], summary["kept"]), (True, True, "A", False))
         self.assertEqual([item["action"] for item in summary["actions"]], SEQUENCE)
-        self.assertEqual([item["verdict"] for item in summary["reviews"]], ["CHANGES_REQUESTED", "PASS", "PASS"])
+        self.assertEqual([item["verdict"] for item in summary["reviews"]], ["CHANGES_REQUESTED", "PASS", "PASS", "PASS"])
         self.assertEqual([item["merged"] for item in summary["pull_requests"]], [True, True])
         self.assertEqual(summary["problems"], [])
         self.assertFalse(os.path.exists(summary["sandbox"]))

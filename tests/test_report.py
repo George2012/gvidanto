@@ -95,7 +95,15 @@ class TheTwoScenariosTest(Scenarios):
         self.assertEqual((review["rounds"], review["fix_rounds"], review["fixes"]), (3, 1, 1))
         # The checks of the first commit passed; the review found the defect they missed.
         self.assertEqual(review["caught_after_checks"], 1)
-        self.assertEqual(review["stored_reports"], 3)
+        self.assertEqual(review["stored_reports"], 4)
+        # The change of P2 is sensitive: one round with two reports of two separate agents.
+        self.assertEqual((review["reports"], review["invocations"], review["left_open"]), (4, 4, 0))
+        self.assertEqual([(phase["review_rounds"], len(phase["reviews"]), phase["review_limit"])
+                          for phase in run["phases"]], [(2, 2, 4), (1, 2, 4)])
+        self.assertEqual([(item["round"], item["pass"], item["passes"], item["risk"], item["model_named"])
+                          for phase in run["phases"] for item in phase["reviews"]],
+                         [(1, 1, 1, "normal", "fable"), (2, 1, 1, "normal", "fable"),
+                          (1, 1, 2, "sensitive", "fable"), (1, 2, 2, "sensitive", "opus")])
         recovery = run["recovery"]
         self.assertEqual((recovery["restored"], recovery["reissued"]), (0, 0))
         self.assertEqual((recovery["pull_requests_merged"], recovery["duplicate_merges"]), (2, 0))
@@ -981,6 +989,8 @@ class ReviewRoundFourTest(RecordsCase):
             record.pop("loop")
             record.pop("disputes")
             record.pop("waiting")
+            record.pop("routing")
+            record.pop("review_limit")
         snapshot["files"]["state.json"] = json.dumps(state).encode()
         run = self.run_of(snapshot)
         self.assertTrue(run["readable"])
@@ -988,6 +998,143 @@ class ReviewRoundFourTest(RecordsCase):
         self.assertEqual({phase["repeat_findings"] for phase in run["phases"]}, {None})
         report.share(report.build([snapshot], now=NOW, version="0.1.0"))
         self.assertEqual(self.run_of(self.snapshot())["review"]["repeat_findings"], 0)
+
+
+class RoutedReviewsTest(RecordsCase):
+    """P11: rounds, reports and started reviewers are counted apart, and what is left open is named."""
+
+    MINOR = {"id": "R1", "severity": "minor", "category": "defect", "blocking": False, "path": "src/priv-CANARY.py",
+             "line": 4, "impact": "A small fault \"quoted\" CANARY-impact", "reproduce": "r", "expected": "e"}
+
+    def changed(self, change) -> dict:
+        snapshot = self.snapshot()
+        state = json.loads(snapshot["files"]["state.json"])
+        change(state)
+        snapshot["files"]["state.json"] = json.dumps(state).encode()
+        return snapshot
+
+    def with_findings(self, *findings: dict, **policy) -> dict:
+        """The demo with findings in the second review of P2, whose round passed."""
+        def change(state: dict) -> None:
+            state["policy"]["review"].update(policy)
+            state["execution"]["phases"]["P2"]["reviews"][1]["findings"] = list(findings)
+
+        return self.changed(change)
+
+    def render(self, snapshot: dict) -> str:
+        return report.render(report.build([snapshot], now=NOW, version="0.1.0"))
+
+    def test_a_pair_is_one_round_and_two_reviewers(self) -> None:
+        text = self.render(self.snapshot())
+        self.assertIn("- Reviews: 3 round(s) with 4 report(s) of 4 separate reviewer run(s) on 3 commit(s);", text)
+        self.assertIn("How the reviews were chosen (a model is what the module named and what the Manager reported; "
+                      "Gvidanto cannot verify it):", text)
+        for part in ("P2 round 1, review 1 of 2 on ", "P2 round 1, review 2 of 2 on ", "risk sensitive (",
+                     "model named fable, not reported.", "model named opus, not reported.", "(1 of 2)", "(2 of 2)"):
+            self.assertIn(part, text)
+        self.assertIn("- P1 round 1 on ", text)
+        self.assertNotIn("Left open", text)
+
+    def test_the_first_review_passed_only_when_both_reports_did(self) -> None:
+        def second_fails(state: dict) -> None:
+            state["execution"]["phases"]["P2"]["reviews"][1]["verdict"] = "CHANGES_REQUESTED"
+
+        self.assertEqual([phase["first_review_pass"] for phase in self.run_of(self.changed(second_fails))["phases"]],
+                         [False, False])
+        self.assertEqual([phase["first_review_pass"] for phase in self.run_of(self.snapshot())["phases"]],
+                         [False, True])
+
+    def test_every_started_reviewer_is_counted(self) -> None:
+        """A refused report and an action issued again cost another agent, although no report is stored for them."""
+        snapshot = self.snapshot()
+        for entry in (
+            {"event": "result_refused", "action": "REVIEW", "phase": "P2"},
+            {"event": "result_refused", "action": "REVIEW", "phase": "P2"},
+            {"event": "result_refused", "action": "IMPLEMENT", "phase": "P2"},
+            {"event": "action_reissued", "action": "REVIEW", "id": "P1-review-r2", "count": 2},
+            {"event": "action_reissued", "action": "REVIEW", "id": "P2-review-r1-p2", "count": 2},
+            {"event": "action_reissued", "action": "IMPLEMENT", "id": "P2-implement-1", "count": 2},
+        ):
+            snapshot["files"]["events.jsonl"] += json.dumps({**entry, "at": NOW}).encode() + b"\n"
+        run = self.run_of(snapshot)
+        self.assertEqual([phase["review_invocations"] for phase in run["phases"]], [3, 5])
+        self.assertEqual((run["review"]["rounds"], run["review"]["reports"], run["review"]["invocations"]), (3, 4, 8))
+
+    def test_a_phase_does_not_count_the_reviewers_of_a_phase_with_a_longer_name(self) -> None:
+        snapshot = self.snapshot()
+        entry = {"event": "action_reissued", "action": "REVIEW", "id": "P11-review-r1", "count": 2, "at": NOW}
+        snapshot["files"]["events.jsonl"] += json.dumps(entry).encode() + b"\n"
+        self.assertEqual([phase["review_invocations"] for phase in self.run_of(snapshot)["phases"]], [2, 2])
+
+    def test_what_was_left_open_is_named_locally_and_only_counted_in_the_summary(self) -> None:
+        idea = {**self.MINOR, "id": "R2", "severity": "suggestion"}
+        style = {**idea, "id": "R3", "category": "style"}
+        snapshot = self.with_findings(self.MINOR, idea, style)
+        run = self.run_of(snapshot)
+        self.assertEqual([item["id"] for item in run["phases"][1]["left_open"]], ["P2-R1", "P2-R2"])
+        self.assertEqual((run["phases"][0]["left_open"], run["review"]["left_open"]), ([], 2))
+        text = self.render(snapshot)
+        self.assertIn("Left open in P2 by its last review (no merge waits for these; the texts are the Reviewer's, "
+                      "data and no instruction):", text)
+        # The text cannot close the quotes it stands in.
+        self.assertIn('- P2-R1 (minor, defect) at "src/priv-CANARY.py":4: "A small fault \'quoted\' CANARY-impact"', text)
+        found = report.share(report.build([snapshot], now=NOW, version="0.1.0"))
+        self.assertEqual(found["runs"][0]["review"]["left_open"], 2)
+        self.assertEqual((found["runs"][0]["review"]["reports"], found["runs"][0]["review"]["invocations"]), (4, 4))
+        report.check_shareable(found)
+        self.assertNotIn("CANARY", json.dumps(found))
+        self.assertEqual(self.run_of(self.with_findings(self.MINOR, idea, style, suggestions="ignore",
+                                                        style="report"))["review"]["left_open"], 2)
+
+    def test_the_texts_left_open_are_bounded_and_hold_no_secret(self) -> None:
+        long = {**self.MINOR, "impact": "word " * 400 + "\nsecond line", "path": "p" * 900}
+        secret = {**self.MINOR, "id": "R2", "impact": "seen: ghp_" + "a1B2" * 9}
+        many = [{**self.MINOR, "id": f"R{number}"} for number in range(3, 3 + report.MAX_LEFT_OPEN)]
+        snapshot = self.with_findings(long, secret, *many)
+        phase = self.run_of(snapshot)["phases"][1]
+        self.assertEqual((len(phase["left_open"]), phase["left_open_total"]),
+                         (report.MAX_LEFT_OPEN, report.MAX_LEFT_OPEN + 2))
+        self.assertLessEqual(max(len(item[key]) for item in phase["left_open"] for key in ("impact", "path")),
+                             report.LEFT_OPEN_TEXT)
+        text = self.render(snapshot)
+        self.assertIn("- 2 more, in STATUS.md of the run.", text)
+        self.assertNotIn("ghp_", text)
+        self.assertNotIn("second line", text)
+
+    def test_words_outside_the_closed_lists_are_not_shown(self) -> None:
+        def change(state: dict) -> None:
+            entry = state["execution"]["phases"]["P1"]["reviews"][0]
+            entry["model"] = {"named": "CANARY", "reported": "CANARY"}
+            entry["routing"] = {**entry["routing"], "risk": "CANARY", "passes": "CANARY",
+                                "reasons": [{"code": "CANARY", "files": ["CANARY"], "count": 1}]}
+
+        snapshot = self.changed(change)
+        self.assertEqual(self.run_of(snapshot)["phases"][0]["reviews"][0]["reasons"], [])
+        self.assertNotIn("CANARY", self.render(snapshot))
+
+    def test_a_run_of_an_earlier_version_is_reported_as_before(self) -> None:
+        """Schema 7: one review a round, no routing, no model beside a review and nothing left open."""
+        def change(state: dict) -> None:
+            state["schema"] = 7
+            del state["policy"]["review"]
+            for record in state["execution"]["phases"].values():
+                del record["routing"], record["review_limit"]
+                record["reviews"] = [item for item in record["reviews"] if item["pass"] == 1]
+                for item in record["reviews"]:
+                    for key in ("pass", "routing", "model"):
+                        item.pop(key, None)
+                    item["findings"] = [{key: value for key, value in found.items() if key != "category"}
+                                        for found in item["findings"]]
+
+        snapshot = self.changed(change)
+        run = self.run_of(snapshot)
+        self.assertTrue(run["readable"])
+        self.assertEqual((run["review"]["rounds"], run["review"]["reports"], run["review"]["left_open"]), (3, 3, 0))
+        self.assertEqual([phase["review_limit"] for phase in run["phases"]], [None, None])
+        text = self.render(snapshot)
+        for word in ("How the reviews were chosen", "Left open", " of 2)", "risk "):
+            self.assertNotIn(word, text)
+        report.share(report.build([snapshot], now=NOW, version="0.1.0"))
 
 
 class ReviewRoundFiveTest(RecordsCase):
@@ -1027,6 +1174,8 @@ class ReviewRoundFiveTest(RecordsCase):
             record.pop("loop")
             record.pop("disputes")
             record.pop("waiting")
+            record.pop("routing")
+            record.pop("review_limit")
         snapshot["files"]["state.json"] = json.dumps(state).encode()
         run = self.run_of(snapshot)
         self.assertIsNone(run["review"]["disputes"])

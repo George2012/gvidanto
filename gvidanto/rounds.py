@@ -214,6 +214,7 @@ class Rounds:
             now=now,
             round=round,
             after_rejection=after_rejection,
+            dispute_counts=routing.review_policy(state) is None,
         )
         events: list[dict[str, Any]] = [
             {
@@ -237,14 +238,13 @@ class Rounds:
                     "repetitions": assigned["count"],
                 }
             )
-        if routing.rounds_used_up(state, record):
+        decision = loops.outcome(loop, state["loop_limits"]) if entry["counted"] else loops.OUTCOME_FIX
+        if routing.rounds_used_up(state, record) and not (
+            decision == loops.OUTCOME_ANALYZE and state["loop_limits"]["after_analysis"] == 0
+        ):
             # Whatever failed, and also when the failure itself is not counted: no review is left that could
-            # pass a further fix.
-            events.append(self._loop_stop(state, phase_id, now))
-            return events
-        if not entry["counted"]:
-            return events
-        decision = loops.outcome(loop, state["loop_limits"])
+            # pass a further fix. Only an analysis the owner wants for themselves, with no fix after it, still comes.
+            decision = loops.OUTCOME_STOP
         if decision == loops.OUTCOME_ANALYZE:
             loop["analysis"] = {"n": len(loop["analyses"]) + 1, "agent": self._ids(), "sha": head, "at": now}
             record["stage"] = "ANALYZE"

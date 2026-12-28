@@ -42,6 +42,7 @@ decisions are in [DECISIONS.md](DECISIONS.md).
 | P8 Hardening | Distinct check and review waits, recorded wake-up consent, CI on the merge commit, the guard of the branch store, recovery cases | Regressions and the affected live checks pass; fixture-based CI evidence is labelled; nothing tied to a particular product, language or platform |
 | P9 Release and directory submission | Directory preflight, all criteria reconciled on the release revision, reproducible release evidence, then, only with the owner's fresh approval (D-112), the submission and the publication of the first approved version | The release revision installs cleanly from GitHub; after launch the public listing installs in a clean profile; GO/NO-GO per mode of use |
 | P10 Model recovery and configuration | A default model order with fallback, limits recorded by their reach, automatic recovery inside the agreement to wake-ups, hooks that record, optional settings; version 0.3.0 | Regressions for every rule against simulations; nothing reported as live that was not; no configuration needed for a first run |
+| P11 Adaptive reviews and bounded rounds | A default model order per role, a reviewer chosen by the risk of the change, two independent reviews of a sensitive change, a ceiling of review rounds, findings weighed by the module, all configurable; version 0.4.0 | Regressions for the selection matrix, the pair of reviews, the ceiling and earlier runs against simulations; nothing reported as live that was not |
 
 ### P0 Environment check
 
@@ -293,6 +294,26 @@ and labelled so; the live checks are listed as not run with their steps.
 | P10-AC4 | The hooks only record, only for the session that holds the run, store no text of the host and never fail a session; the limited session may go on by itself within the same bound. | R-MODEL-7 |
 | P10-AC5 | The settings are a closed vocabulary, stored privately outside the project and the plugin, layered with a stated precedence, bound to the project, snapshotted at the start; unreadable settings refuse a start; only the owner's explicit command changes one. | R-CONFIG-1, R-CONFIG-2, R-CONFIG-3, R-CONFIG-4, R-CONFIG-5, R-CONFIG-6, R-CONFIG-7, R-WAIT-9 |
 | P10-AC6 | The status, the report and `doctor` show the policy, the limits and the recoveries from recorded facts; no source enables or spends paid usage; the documents show the first run without configuration, the defaults, an overnight example, how to check usage credits, and an environment matrix that separates live, simulated, not run and unsupported. | R-MODEL-8, R-ENV-5, R-WAIT-5 |
+
+### P11 Adaptive reviews and bounded rounds
+
+Scope: who reviews a change, how often, and when a phase stops trying, on by
+default and configurable with the existing settings command (version 0.4.0,
+D-124 to D-127). The module still selects and verifies no model: it names
+one. Out of scope: new questions at the first run, new rights, workflow
+files, hooks. Evidence is simulated and labelled so.
+
+| ID | Criterion | Spec |
+| --- | --- | --- |
+| P11-AC1 | A new run with no settings names models by the default order of each role; an owner's order, a list per role, a strict model, passed-over and paid models and the return to the preferred model hold as before; `haiku` only when named. | R-MODEL-1, R-MODEL-2, R-MODEL-3, R-MODEL-4 |
+| P11-AC2 | The risk of a change is decided from the files, modes and lines Git reports, highest risk first, with coded reasons; what cannot be read is sensitive; no text of an agent, a plan or a pull request has an effect. | R-ROUTE-1, R-ROUTE-2 |
+| P11-AC3 | The reviewer's order follows the risk and prefers a comparable model that did not write the change, never a weaker one for the sake of a difference; every explicit choice of the owner overrides it in the stated precedence; the status and the report say why. | R-ROUTE-3, R-ROUTE-5, R-ROUTE-6 |
+| P11-AC4 | A sensitive change gets two reviews in new contexts on the same head and base; both are needed for the gate; results of one are not shown to the other; findings of both reach one fix without a clash; a stale, repeated or missing review never opens the merge. | R-ROUTE-4, R-GATE-2, R-GATE-4 |
+| P11-AC5 | A phase has at most four completed review rounds by default, with the expert after two unsuccessful fixes and one fix after it; no varied finding, dispute, refused report, pause, resume, limit or restart goes past it; at the ceiling the run stops for the owner with the pull request open; `fix` grants exactly one round. | R-REVIEW-3, R-REVIEW-8, R-WAIT-9 |
+| P11-AC6 | The module refuses a report whose severity, category and `blocking` disagree; critical, major, criterion, security, rights and data-loss findings always block; minor findings go along early and never keep a phase going; suggestions and style only as configured. | R-REVIEW-5, R-REVIEW-6, R-REVIEW-7 |
+| P11-AC7 | Every default is a setting with bounds, shown with its origin, snapshotted at the start; combinations without effect are named; a file without a new key stays readable for 0.3.0. | R-CONFIG-1, R-CONFIG-2, R-CONFIG-3, R-CONFIG-5 |
+| P11-AC8 | A run of an earlier schema is brought forward and keeps its report format, order and limits, in the local store and on a service branch; an earlier version refuses a run of the new schema. | R-STORE-3, R-STORE-5 |
+| P11-AC9 | The documents describe the defaults, the sequence, the cost of two reviews, the settings, the upgrade and the roll-back, and separate simulated evidence from live checks, which are listed as not run with their steps. | R-GOAL-2, R-MODEL-5 |
 
 ## Continuing in a new session
 

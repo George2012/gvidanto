@@ -29,7 +29,7 @@ from unittest import mock
 import _support  # noqa: F401
 from _support import ROOT, FakeClock, real_git
 
-from gvidanto import actions, models, proc, workspace
+from gvidanto import actions, config, proc, workspace
 from gvidanto.branchstore import BranchStore
 from gvidanto.errors import GvidantoError, StateError
 from gvidanto import engine as engine_module
@@ -240,21 +240,16 @@ class FakeResolved:
         self.values, self.origins, self.problems = values, origins, []
 
     def policy(self) -> dict[str, Any]:
-        policy = models.default_policy()
-        values = self.values
-        if "models.strict" in values:
-            policy["models"].update(mode="strict", priority=[values["models.strict"]])
-        elif "models.priority" in values:
-            policy["models"].update(mode="custom", priority=list(values["models.priority"]))
-        if "models.return_preferred" in values:
-            policy["models"]["return_preferred"] = values["models.return_preferred"]
-        for role in models.ROLES:
-            if f"roles.{role}" in values:
-                policy["roles"][role] = list(values[f"roles.{role}"])
-        for key in ("auto", "max_attempts", "cooldown_minutes"):
-            if f"recovery.{key}" in values:
-                policy["recovery"][key] = values[f"recovery.{key}"]
-        return policy
+        """The snapshot the real settings give for these values."""
+        chosen = dict(self.values)
+        if "models.strict" in chosen:
+            chosen["models.mode"] = "strict"
+        elif "models.priority" in chosen:
+            chosen["models.mode"] = "custom"
+        values, origins = copy.deepcopy(config.DEFAULTS), {key: "default" for key in config.KEYS}
+        config._apply(values, origins, chosen, "user")
+        config._derive(values, origins)
+        return config.Resolved(values, origins).policy()
 
     def merge_method(self) -> str | None:
         found = self.values.get("workflow.merge_method", "auto")
@@ -290,8 +285,19 @@ class FakeSettings:
 # -- the doubles of the roles ------------------------------------------------------
 
 
+def before_schema_8(stored: dict[str, Any]) -> dict[str, Any]:
+    """A stored state without what schema 8 added, as schema 7 left it: nothing routed, no limit of review rounds."""
+    if stored.get("policy") is not None:
+        stored["policy"].pop("review", None)
+    for item in stored["execution"]["phases"].values():
+        item.pop("routing", None)
+        item.pop("review_limit", None)
+    return stored
+
+
 def before_schema_7(stored: dict[str, Any]) -> dict[str, Any]:
     """A stored state without what schema 7 added, as schema 6 left it: no model policy, no record of models."""
+    before_schema_8(stored)
     stored.pop("policy", None)
     stored.pop("recovery", None)
     for key in ("scope", "source", "session"):
@@ -428,7 +434,11 @@ def report(
     result = {"PASS": "PASS", "CHANGES_REQUESTED": "FAIL", "BLOCKED": "UNVERIFIED"}[verdict]
     if criteria is None:
         criteria = (f"{phase_id}-AC1",)
+    # The form of the run: one that routes its reviews numbers the review and gives every finding a category.
+    routed = "pass" in inputs
+    found = [{**({"category": "defect"} if routed else {}), **copy.deepcopy(item)} for item in findings]
     return {
+        **({"pass": inputs["pass"]} if routed else {}),
         "phase_id": phase_id,
         "pr": inputs["pr"],
         "base_sha": inputs["base_sha"],
@@ -436,7 +446,7 @@ def report(
         "round": inputs["round"],
         "verdict": verdict,
         "criteria": [{"id": name, "result": result, "evidence": "app.py and tests/"} for name in criteria],
-        "findings": [copy.deepcopy(item) for item in findings],
+        "findings": found,
         "unverified": list(unverified),
     }
 

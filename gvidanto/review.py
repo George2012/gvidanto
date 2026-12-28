@@ -282,10 +282,10 @@ def combine(entries: list[dict[str, Any]]) -> dict[str, Any]:
         prefix = f"P{entry['pass']}-" if len(entries) > 1 else ""
         for item in entry["findings"]:
             findings.append({**copy.deepcopy(item), "id": prefix + item["id"]})
-        failed += [item for item in entry["criteria"] if item["result"] == "FAIL"]
+        failed += [item for item in entry.get("criteria", []) if item["result"] == "FAIL"]
     return {
         "verdict": verdict, "findings": findings, "criteria": copy.deepcopy(failed),
-        "unverified": [item for entry in entries for item in entry["unverified"]],
+        "unverified": [item for entry in entries for item in entry.get("unverified", [])],
     }
 
 

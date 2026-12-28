@@ -194,6 +194,7 @@ def parse(raw: str, patch: str) -> list[ChangedFile]:
         sections += [item, item] if item.status == "T" else [item]
     position = -1
     old = new = 0
+    header = False
     for line in patch.split("\n"):
         if old > 0 or new > 0:
             mark = line[:1]
@@ -203,7 +204,7 @@ def parse(raw: str, patch: str) -> list[ChangedFile]:
             elif mark == "-":
                 old -= 1
                 sections[position].lines.append(line[1:])
-            elif mark == " " or line == "":
+            elif mark == " " or line == "":  # Git may be set to write an empty context line bare
                 old, new = old - 1, new - 1
             elif mark != "\\":
                 raise Unreadable("a hunk of the patch is not complete")
@@ -211,7 +212,7 @@ def parse(raw: str, patch: str) -> list[ChangedFile]:
                 raise Unreadable("a hunk of the patch does not match its counts")
             continue
         if line.startswith("diff --git "):
-            position += 1
+            position, header = position + 1, True
             if position >= len(sections):
                 raise Unreadable("the patch names more files than changed")
             continue
@@ -220,6 +221,10 @@ def parse(raw: str, patch: str) -> list[ChangedFile]:
             if position < 0:
                 raise Unreadable("the patch begins with a hunk")
             old, new = (int(count) if count is not None else 1 for count in hunk.groups())
+            header = False
+        elif not header and line not in ("", "\\ No newline at end of file"):
+            # After its hunks a file has nothing more to say: this line is content the counts did not cover.
+            raise Unreadable("the patch holds a line outside its hunks")
         elif position >= 0 and (line.startswith("Binary files ") or line.startswith("GIT binary patch")):
             sections[position].shown = False
     if old or new or position + 1 != len(sections):

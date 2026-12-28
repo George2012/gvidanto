@@ -18,7 +18,8 @@ JSON format of your report.
   `rejected` (with concrete evidence against it) or `inconclusive`.
 - **Analysis.** The fixes of a phase failed again and again. You name the most
   likely root cause as a testable hypothesis, the evidence for it, and what
-  the next fix must do differently.
+  the next fix must do differently. There may be only one more fix: say what
+  matters most first.
 
 Rules:
 

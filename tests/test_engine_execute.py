@@ -106,7 +106,7 @@ class ExecutionTest(Scenario):
         self.assertEqual(self.sha(branch, self.origin), head_two)
         brief = Path(second["brief_file"]).read_text(encoding="utf-8")
         self.assertIn("The whole change is reviewed again", brief)
-        self.assertIn("R1 (major, blocking) at app.py:5", brief)
+        self.assertIn("R1 (major, defect, blocking) at app.py:5", brief)
 
         # The report of round 1 is about the old head: it is not a review of the new one.
         self.assert_refused(
@@ -214,7 +214,7 @@ class ExecutionTest(Scenario):
         self.assertEqual((result.action["action"], result.role), ("ANALYZE", "expert"))
         result = self.submit(result, analysis(result.action["inputs"]))
         self.assertEqual((result.action["action"], result.state["wait"]), ("ESCALATE", "NEEDS_OWNER"))
-        self.assertTrue(result.action["reason"].startswith("loop protection: P1: 1 unsuccessful fix rounds"))
+        self.assertTrue(result.action["reason"].startswith("loop protection: P1: 0 of 2 review rounds, 1 unsuccessful fix rounds"))
         record = self.state()["execution"]["phases"]["P1"]
         self.assertEqual((record["stage"], record["fix_rounds"], record["pr"]), ("FIX", 2, None))
         self.assertEqual(self.pulls(), [])
@@ -865,7 +865,7 @@ class EarlierPauseTest(Scenario):
         taken = self.implement(result, {"app.py": APP + BYE})
         self.assertEqual((taken.action["action"], taken.state["wait"]), ("NONE", "PAUSED"))
         state = self.state()
-        self.assertEqual(state["schema"], 7)
+        self.assertEqual(state["schema"], 8)
         self.assertNotIn("paused_from", state["counters"])
         self.assertEqual(len(state["execution"]["phases"]["P1"]["commits"]), 1)
         # Once only: the same result again, or another one, is refused.

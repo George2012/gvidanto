@@ -95,6 +95,13 @@ class DefaultsTest(ConfigCase):
             self.assertEqual(config.DEFAULTS[f"recovery.{name}"], value)
         for name, value in state.LOOP_DEFAULTS.items():
             self.assertEqual(config.DEFAULTS[f"limits.{name}"], value)
+        for role, order in models.ROLE_DEFAULTS.items():
+            self.assertEqual(config.DEFAULTS[f"roles.{role}"], list(order))
+        for name, value in models.REVIEW_DEFAULTS.items():
+            self.assertEqual(config.DEFAULTS[f"review.{name}"], value)
+        for name, order in models.TIER_DEFAULTS.items():
+            self.assertEqual(config.DEFAULTS[f"review.{name}"], list(order))
+            self.assertNotIn("haiku", order)
         self.assertEqual(set(config.DEFAULTS), set(config.KEYS))
 
     def test_the_home_follows_the_environment_and_is_never_created(self) -> None:
@@ -127,6 +134,17 @@ class KeysTest(ConfigCase):
         "limits.same_error": ["2", "10"],
         "limits.fix_rounds": ["1", "20"],
         "limits.after_analysis": ["0", "10"],
+        "review.routing": ["adaptive", "fixed"],
+        "review.prefer_different": ["on", "off"],
+        "review.second_pass": ["on", "off"],
+        "review.simple": ["haiku,sonnet", "Sonnet,opus,sonnet"],
+        "review.normal": ["fable"],
+        "review.complex": ["opus,fable"],
+        "review.sensitive": ["fable,opus,sonnet,haiku"],
+        "review.max_rounds": ["1", "31"],
+        "review.minor_rounds": ["0", "31"],
+        "review.suggestions": ["report", "ignore"],
+        "review.style": ["report", "ignore"],
         "reports.detail": ["brief", "standard", "detailed"],
         "reports.model_switches": ["on", "off"],
         "reports.recovery_time": ["on", "off"],
@@ -149,6 +167,17 @@ class KeysTest(ConfigCase):
         "limits.same_error": ["1", "11"],
         "limits.fix_rounds": ["0", "21"],
         "limits.after_analysis": ["-1", "11"],
+        "review.routing": ["off", "random", "on", ""],
+        "review.prefer_different": ["fable", "true"],
+        "review.second_pass": ["2", "never"],
+        "review.simple": ["", "none", "sonnet;opus"],
+        "review.normal": ["gpt"],
+        "review.complex": ["opus,"],
+        "review.sensitive": ["off"],
+        "review.max_rounds": ["0", "32", "-1", "unlimited", "4.0"],
+        "review.minor_rounds": ["-1", "32", "all"],
+        "review.suggestions": ["fix", "block"],
+        "review.style": ["fix", "on"],
         "reports.detail": ["full", "verbose"],
         "reports.model_switches": ["brief"],
         "reports.recovery_time": ["2"],
@@ -184,6 +213,7 @@ class KeysTest(ConfigCase):
 
     def test_numbers_are_bounded_by_the_shared_bounds(self) -> None:
         for name, (low, high) in {**{f"recovery.{k}": v for k, v in models.RECOVERY_BOUNDS.items()},
+                                  **{f"review.{k}": v for k, v in models.REVIEW_BOUNDS.items()},
                                   **{f"limits.{k}": v for k, v in state.LOOP_BOUNDS.items()}}.items():
             with self.subTest(key=name):
                 self.assertEqual(config.parse_value(name, str(low)), low)
@@ -252,10 +282,18 @@ class ModelChoiceTest(ConfigCase):
     def test_roles_inherit_and_strict_overrides_them(self) -> None:
         self.set("roles.reviewer", "opus,sonnet")
         policy = self.resolve().policy()
+        self.assertEqual(policy["roles"], {**{role: list(order) for role, order in models.ROLE_DEFAULTS.items()},
+                                           "reviewer": ["opus", "sonnet"]})
+        self.assertEqual(models.effective_priority(policy, "reviewer"), ["opus", "sonnet"])
+        self.assertEqual(models.effective_priority(policy, "planner"), ["fable", "opus", "sonnet"])
+
+        # With an order of the owner a role without a list of its own inherits that order, as in 0.3.0.
+        self.set("models.priority", "sonnet,haiku")
+        policy = self.resolve().policy()
         self.assertEqual(policy["roles"], {"manager": None, "planner": None, "implementer": None,
                                            "reviewer": ["opus", "sonnet"], "expert": None})
+        self.assertEqual(models.effective_priority(policy, "planner"), ["sonnet", "haiku"])
         self.assertEqual(models.effective_priority(policy, "reviewer"), ["opus", "sonnet"])
-        self.assertEqual(models.effective_priority(policy, "planner"), list(models.BUILTIN_PRIORITY))
 
         outcome = self.set("models.strict", "fable")
         self.assertIn("ignored while strict: roles.reviewer", outcome["warnings"])
@@ -280,13 +318,13 @@ class ModelChoiceTest(ConfigCase):
         self.set("reports.detail", "brief", layer="project")
         hidden = self.set("reports.detail", "detailed")["warnings"]
         self.assertTrue(any("the project layer overrides reports.detail" in item for item in hidden), hidden)
-        self.assertEqual(self.set("limits.fix_rounds", "4")["warnings"], [])
+        self.assertEqual(self.set("limits.fix_rounds", "4")["warnings"], [])  # the review rounds follow it
 
 
 class PrecedenceTest(ConfigCase):
     def test_explicit_beats_project_beats_user_beats_default(self) -> None:
         key = "limits.fix_rounds"
-        self.assertEqual((self.resolve().values[key], self.resolve().origins[key]), (3, "default"))
+        self.assertEqual((self.resolve().values[key], self.resolve().origins[key]), (2, "default"))
         self.set(key, "5")
         self.assertEqual((self.resolve().values[key], self.resolve().origins[key]), (5, "user"))
         self.set(key, "7", layer="project")
@@ -336,6 +374,244 @@ class PrecedenceTest(ConfigCase):
         self.assertEqual(self.resolve().merge_method(), "rebase")
         self.set("workflow.merge_method", "auto", layer="project")
         self.assertIsNone(self.resolve().merge_method())
+
+
+class ReviewSettingsTest(ConfigCase):
+    """P11: how changes are reviewed is a setting like every other one, and no setting makes a run incoherent in silence."""
+
+    CHANGED = {
+        "review.routing": ("fixed", "fixed"), "review.prefer_different": ("off", False),
+        "review.second_pass": ("off", False), "review.simple": ("haiku,sonnet", ["haiku", "sonnet"]),
+        "review.normal": ("sonnet", ["sonnet"]), "review.complex": ("opus,fable", ["opus", "fable"]),
+        "review.sensitive": ("opus,sonnet", ["opus", "sonnet"]), "review.max_rounds": ("6", 6),
+        "review.minor_rounds": ("0", 0), "review.suggestions": ("ignore", "ignore"), "review.style": ("report", "report"),
+    }
+
+    def test_every_key_is_set_shown_compared_listed_and_reset(self) -> None:
+        self.assertEqual(set(self.CHANGED), set(config.REVIEW_KEYS))
+        self.assertLessEqual(set(config.REVIEW_KEYS), set(config.ADVANCED_KEYS))
+        for key, (typed, value) in self.CHANGED.items():
+            for layer in config.LAYERS:
+                with self.subTest(key=key, layer=layer):
+                    outcome = self.set(key, typed, layer=layer)
+                    self.assertEqual(outcome["changes"], [{"key": key, "old": None, "new": value}])
+                    self.assertEqual(outcome["takes_effect"], "next run")
+                    found = self.resolve()
+                    self.assertEqual((found.values[key], found.origins[key]), (value, layer))
+                    shown = config.show(self.repo, home=self.home)
+                    self.assertEqual(shown["settings"][key], {"value": value, "origin": layer})
+                    self.assertIn(f"[{layer}]", "\n".join(config._review_lines(found)))
+                    differs = config.diff(self.repo, home=self.home)
+                    self.assertEqual(differs["layers"][layer]["differs"], {key: value})
+                    self.assertEqual(differs["effective"], {key: value})
+                    self.assertTrue(config.validate(self.repo, home=self.home)["ok"])
+                    listed = config.advanced(self.repo, home=self.home)["settings"]
+                    (item,) = [item for item in listed if item["key"] == key]
+                    self.assertEqual((item["value"], item["origin"]), (value, layer))
+                    again = config.reset_key(key, layer=layer, project=self.repo, home=self.home)
+                    self.assertEqual(again["changes"], [{"key": key, "old": value, "new": None}])
+                    self.assertEqual(self.resolve().values, config.DEFAULTS)
+                    self.assertEqual(self.resolve().layers[layer].status, "absent")
+
+    def test_what_is_set_reaches_the_snapshot_of_the_run(self) -> None:
+        for key, (typed, _) in self.CHANGED.items():
+            if key != "review.routing":
+                self.set(key, typed)
+        self.assertEqual(self.resolve().policy()["review"], {
+            "routing": "adaptive", "prefer_different": False, "second_pass": False, "max_rounds": 6, "minor_rounds": 0,
+            "suggestions": "ignore", "style": "report",
+            "tiers": {"simple": ["haiku", "sonnet"], "normal": ["sonnet"], "complex": ["opus", "fable"],
+                      "sensitive": ["opus", "sonnet"]},
+            "basis": {name: "owner" for name in ("simple", "normal", "complex", "sensitive")},
+        })
+        snapshot = self.resolve().policy()
+        snapshot["review"]["tiers"]["normal"].append("haiku")
+        self.assertEqual(self.resolve().policy()["review"]["tiers"]["normal"], ["sonnet"])
+
+    def test_run_options_beat_the_project_which_beats_the_user(self) -> None:
+        for key, user, project, run in (("review.max_rounds", "5", "6", 7), ("review.second_pass", "on", "off", True),
+                                        ("review.normal", "opus", "fable", ["sonnet"]),
+                                        ("review.routing", "adaptive", "fixed", "adaptive")):
+            with self.subTest(key=key):
+                self.set(key, user)
+                self.assertEqual(self.resolve().origins[key], "user")
+                self.set(key, project, layer="project")
+                found = self.resolve()
+                self.assertEqual((found.values[key], found.origins[key]), (config.parse_value(key, project), "project"))
+                found = self.resolve(explicit={key: run})
+                self.assertEqual((found.values[key], found.origins[key]), (run, "run"))
+                config.reset_key(key, layer="project", project=self.repo, home=self.home)
+                self.assertEqual(self.resolve().origins[key], "user")
+
+    def test_the_order_of_a_risk_and_where_it_comes_from(self) -> None:
+        """Strict, the list for the Reviewer, fixed routing, the list for the risk, the order of the run, built in."""
+        built_in = {name: (list(order), "default") for name, order in models.TIER_DEFAULTS.items()}
+
+        def every(order: list[str], basis: str) -> dict[str, Any]:
+            return {name: (order, basis) for name in models.TIER_DEFAULTS}
+
+        fable_first = ["fable", "opus", "sonnet"]
+        cases: tuple[tuple[dict[str, str], dict[str, Any]], ...] = (
+            ({}, built_in),
+            ({"review.normal": "sonnet,opus"}, {**built_in, "normal": (["sonnet", "opus"], "owner")}),
+            ({"review.normal": "opus,fable,sonnet"}, {**built_in, "normal": (["opus", "fable", "sonnet"], "owner")}),
+            ({"models.priority": "sonnet,opus"}, every(["sonnet", "opus"], "run_order")),
+            ({"models.priority": "sonnet,opus", "review.sensitive": "fable"},
+             {**every(["sonnet", "opus"], "run_order"), "sensitive": (["fable"], "owner")}),
+            ({"review.routing": "fixed"}, every(fable_first, "fixed")),
+            ({"review.routing": "fixed", "review.normal": "sonnet"}, every(fable_first, "fixed")),
+            ({"review.routing": "fixed", "models.priority": "sonnet,opus"}, every(["sonnet", "opus"], "fixed")),
+            ({"roles.reviewer": "opus"}, every(["opus"], "reviewer_list")),
+            ({"roles.reviewer": "fable,opus,sonnet"}, every(fable_first, "reviewer_list")),  # equal, but said so
+            ({"roles.reviewer": "opus", "review.normal": "sonnet", "models.priority": "haiku",
+              "review.routing": "fixed"}, every(["opus"], "reviewer_list")),
+            ({"models.strict": "sonnet"}, every(["sonnet"], "strict")),
+            ({"models.strict": "sonnet", "roles.reviewer": "opus", "review.normal": "fable",
+              "review.routing": "fixed"}, every(["sonnet"], "strict")),
+            ({"roles.implementer": "sonnet"}, built_in),  # another role's list is not the Reviewer's
+        )
+        for settings, expected in cases:
+            with self.subTest(settings=settings):
+                explicit = {key: config.parse_value(key, value) for key, value in settings.items()}
+                found = self.resolve(explicit=explicit)
+                self.assertEqual(found.tier_orders(), expected)
+                policy = found.policy()
+                self.assertEqual(models.policy_problems(policy), [])
+                self.assertEqual({name: (policy["review"]["tiers"][name], policy["review"]["basis"][name])
+                                  for name in expected}, expected)
+                self.assertTrue(config.review_text(policy["review"]))
+                # The same from a stored layer: the origin decides, not the way it was given.
+                for key, value in settings.items():
+                    self.set(key, value)
+                self.assertEqual(self.resolve().tier_orders(), expected)
+                token = config.reset_layer(project=self.repo, home=self.home)["token"]
+                if token:
+                    config.reset_layer(confirm=token, project=self.repo, home=self.home)
+
+    def test_the_review_rounds_follow_the_limits_of_the_owner_unless_they_are_set(self) -> None:
+        for fixes, after, rounds, origin in ((2, 1, 4, "default"), (3, 1, 5, "derived"), (1, 0, 2, "derived"),
+                                             (3, 0, 4, "default"), (20, 10, 31, "derived")):
+            with self.subTest(fixes=fixes, after=after):
+                found = self.resolve(explicit={"limits.fix_rounds": fixes, "limits.after_analysis": after})
+                self.assertEqual((found.values["review.max_rounds"], found.origins["review.max_rounds"]),
+                                 (rounds, origin))
+                self.assertEqual(found.policy()["review"]["max_rounds"], rounds)
+                self.assertEqual(models.policy_problems(found.policy()), [])
+                self.assertEqual(config.coherence(found.values, found.origins), [])
+        self.set("limits.fix_rounds", "3")
+        text = config.show(self.repo, home=self.home)["text"]
+        self.assertIn("at most 5 completed review rounds a phase [derived]", text)
+        self.assertEqual(self.stored()["settings"], {"limits.fix_rounds": 3})  # what follows is never stored
+        self.set("review.max_rounds", "4")
+        found = self.resolve()
+        self.assertEqual((found.values["review.max_rounds"], found.origins["review.max_rounds"]), (4, "user"))
+
+    def notes(self, **settings: Any) -> list[str]:
+        explicit = {key.replace("__", "."): value for key, value in settings.items()}
+        found = self.resolve(explicit=explicit)
+        return config.coherence(found.values, found.origins)
+
+    def test_settings_that_leave_each_other_without_effect_are_named(self) -> None:
+        self.assertEqual(self.notes(), [])
+        self.assertEqual(self.notes(review__max_rounds=4), [])
+        (note,) = self.notes(review__max_rounds=2)
+        self.assertIn("ends a phase before the expert's analysis", note)
+        self.assertIn("raise it to 4 or more", note)
+        (note,) = self.notes(review__max_rounds=4, limits__after_analysis=2)
+        self.assertIn("leaves fewer reviews after the analysis than limits.after_analysis 2", note)
+        (note,) = self.notes(review__max_rounds=9)
+        self.assertIn("usually end a phase after 4 review rounds, before review.max_rounds 9", note)
+        for settings, why in (({"models__strict": "opus"}, "strict uses one model"),
+                              ({"roles__reviewer": ["opus"]}, "roles.reviewer is set and comes first"),
+                              ({"review__routing": "fixed"}, "review.routing is fixed")):
+            (note,) = self.notes(review__normal=["sonnet"], review__simple=["haiku"], **settings)
+            self.assertEqual(note, f"without effect: review.simple, review.normal ({why})")
+            self.assertEqual(self.notes(**settings), [])
+        self.assertEqual(self.notes(review__normal=["sonnet"], models__priority=["opus"]), [])
+
+    def test_a_cap_right_after_the_last_fix_before_the_expert_is_named(self) -> None:
+        """Three reviews with two fixes before the expert: the third failure ends the phase, no expert is asked."""
+        (note,) = self.notes(review__max_rounds=3)
+        self.assertIn("ends a phase before the expert's analysis", note)
+        self.assertIn("raise it to 4 or more", note)
+
+    def test_the_notes_are_shown_by_every_command_that_shows_the_settings(self) -> None:
+        warnings = self.set("review.max_rounds", "2")["warnings"]
+        (note,) = [item for item in warnings if "before the expert's analysis" in item]
+        self.assertIn("note: " + note, config.show(self.repo, home=self.home)["text"])
+        checked = config.validate(self.repo, home=self.home)
+        self.assertEqual((checked["ok"], checked["notes"]), (True, [note]))  # odd, and allowed
+        self.assertIn("  note: " + note, checked["text"])
+        self.assertIn("Result: valid", checked["text"])
+        self.assertIn("Note: " + note, config.advanced(self.repo, home=self.home)["text"])
+
+    def test_what_the_owner_should_know_is_said_when_a_choice_is_made(self) -> None:
+        for key, value, part in (
+            ("review.second_pass", "off", "one review instead of two independent ones"),
+            ("roles.reviewer", "opus", "the risk no longer reorders it"),
+            ("models.priority", "opus,sonnet", "the Reviewer included, whatever the risk"),
+            ("review.simple", "haiku", "haiku is used because you named it"),
+        ):
+            with self.subTest(key=key):
+                warnings = self.set(key, value)["warnings"]
+                self.assertTrue(any(part in item for item in warnings), warnings)
+        self.assertFalse(any("instead of two" in item for item in self.set("review.second_pass", "on")["warnings"]))
+
+    def test_a_layer_is_written_in_the_oldest_schema_that_has_all_its_keys(self) -> None:
+        self.set("limits.fix_rounds", "3")
+        self.set("roles.reviewer", "opus")
+        self.assertEqual(self.stored()["schema"], 1)
+        self.set("review.style", "report")
+        self.assertEqual(self.stored()["schema"], 2)
+        self.set("reports.detail", "brief")
+        self.assertEqual(self.stored()["schema"], 2)
+        config.reset_key("review.style", project=self.repo, home=self.home)
+        self.assertEqual(self.stored()["schema"], 1)
+        self.assertEqual(self.resolve().problems, [])
+
+    def test_the_settings_of_an_earlier_version_keep_their_meaning(self) -> None:
+        """A layer file written by 0.3.0, value by value: nothing the owner chose is replaced by a new default."""
+        self.home.mkdir()
+
+        def saved(**settings: Any) -> None:
+            self.user_file().write_text(json.dumps({
+                "schema": 1, "revision": 3, "updated_at": "2030-01-01T00:00:00Z",
+                "settings": {key.replace("__", "."): value for key, value in settings.items()},
+            }), encoding="utf-8")
+
+        # The limits: three fixes before the expert was the default of 0.3.0, and here it is a choice.
+        saved(limits__same_error=3, limits__fix_rounds=3, limits__after_analysis=2)
+        found = self.resolve()
+        self.assertEqual(found.loop(), {"same_error": 3, "fix_rounds": 3, "after_analysis": 2})
+        self.assertEqual(found.policy()["review"]["max_rounds"], 6)  # every round these limits ask for stays reachable
+        # An order of the run holds for every role without a list, the Reviewer included.
+        saved(models__mode="custom", models__priority=["sonnet", "opus"], roles__expert=["fable"])
+        policy = self.resolve().policy()
+        self.assertEqual({role: models.effective_priority(policy, role) for role in models.ROLES},
+                         {**{role: ["sonnet", "opus"] for role in models.ROLES}, "expert": ["fable"]})
+        self.assertEqual(set(policy["review"]["basis"].values()), {"run_order"})
+        self.assertEqual(policy["review"]["tiers"]["sensitive"], ["sonnet", "opus"])
+        # Strict stays strict for every risk; a list for the Reviewer stays the Reviewer's order.
+        saved(models__mode="strict", models__strict="opus", roles__reviewer=["fable"])
+        policy = self.resolve().policy()
+        self.assertEqual(policy["review"]["tiers"], {name: ["opus"] for name in models.TIER_DEFAULTS})
+        saved(roles__reviewer=["haiku", "sonnet"])
+        policy = self.resolve().policy()
+        self.assertEqual(policy["review"]["tiers"], {name: ["haiku", "sonnet"] for name in models.TIER_DEFAULTS})
+        self.assertEqual(models.effective_priority(policy, "implementer"), ["opus", "fable", "sonnet"])
+        # Reading rewrote nothing.
+        self.assertEqual(self.stored()["revision"], 3)
+
+    def test_a_review_setting_in_a_file_is_checked_like_a_typed_one(self) -> None:
+        self.home.mkdir()
+        for settings in ({"review.max_rounds": 0}, {"review.max_rounds": True}, {"review.routing": "off"},
+                         {"review.normal": []}, {"review.second_pass": "on"}, {"review.approve": True}):
+            with self.subTest(settings=settings):
+                self.user_file().write_text(json.dumps({
+                    "schema": 2, "revision": 1, "updated_at": "2030-01-01T00:00:00Z", "settings": settings,
+                }), encoding="utf-8")
+                self.assertTrue(self.refused(config.UNREADABLE, self.resolve).problems)
+                self.assertFalse(config.validate(self.repo, home=self.home)["ok"])
 
 
 class ResetTest(ConfigCase):
@@ -396,7 +672,7 @@ class ResetTest(ConfigCase):
         self.assertTrue(project_path.is_file())
         self.assertEqual((self.repo / ".gvidanto" / "keep.txt").read_text(encoding="utf-8"), "run data")
         found = self.resolve()
-        self.assertEqual(found.values["limits.fix_rounds"], 3)
+        self.assertEqual(found.values["limits.fix_rounds"], 2)
         self.assertEqual(found.values["reports.detail"], "brief")
         # A second confirmation finds nothing.
         self.refused(config.CONFLICT, config.reset_layer, layer="user", confirm=preview["token"],
@@ -489,9 +765,10 @@ class DamagedTest(ConfigCase):
                                  text if isinstance(text, bytes) else text.encode("utf-8"))
 
     def test_a_later_schema_is_refused_with_the_remedy(self) -> None:
-        self.damaged(self.layer(schema=2, settings={"models.future": "x"}))
+        self.assertEqual(config.SCHEMA, 2)
+        self.damaged(self.layer(schema=3, settings={"models.future": "x"}))
         error = self.refused(config.UNREADABLE, self.resolve)
-        self.assertIn("later version of Gvidanto (schema 2; this version reads schema 1)", error.problems[0])
+        self.assertIn("later version of Gvidanto (schema 3; this version reads schema 2)", error.problems[0])
         self.assertIn("update the plugin, or reset the layer", error.problems[0])
         self.assertEqual(self.resolve(tolerant=True).values, config.DEFAULTS)
 
@@ -527,8 +804,8 @@ class IdentityTest(ConfigCase):
         self.assertEqual(self.resolve(first).values["limits.fix_rounds"], 8)
         self.assertEqual(self.resolve(second).values["limits.fix_rounds"], 8)
         self.assertEqual(self.resolve(second).origins["limits.fix_rounds"], "project")
-        self.assertEqual(self.resolve(other).values["limits.fix_rounds"], 3)
-        self.assertEqual(self.resolve(self.repo).values["limits.fix_rounds"], 3)
+        self.assertEqual(self.resolve(other).values["limits.fix_rounds"], 2)
+        self.assertEqual(self.resolve(self.repo).values["limits.fix_rounds"], 2)
         stored = self.stored(Path(self.resolve(first).layers["project"].path))
         self.assertEqual(stored["identity"], {"kind": "remote", "value": "github.com/example-owner/example-repo"})
         # A subdirectory of the checkout is the same project.
@@ -541,7 +818,7 @@ class IdentityTest(ConfigCase):
         self.assertEqual(config.project_identity(self.repo), ({"kind": "path", "value": str(self.repo)}, None))
         self.set("limits.fix_rounds", "8", layer="project", project=local)
         self.assertEqual(self.resolve(local).values["limits.fix_rounds"], 8)
-        self.assertEqual(self.resolve(self.repo).values["limits.fix_rounds"], 3)
+        self.assertEqual(self.resolve(self.repo).values["limits.fix_rounds"], 2)
 
     def test_a_project_file_copied_under_another_identity_is_not_applied(self) -> None:
         first = self.repository("first", ORIGIN)
@@ -792,7 +1069,7 @@ class PlacesTest(ConfigCase):
         self.set("limits.fix_rounds", "4")
         stored = self.stored()
         self.assertEqual(set(stored), {"schema", "revision", "updated_at", "settings"})
-        self.assertEqual(stored["schema"], config.SCHEMA)
+        self.assertEqual(stored["schema"], 1)  # no key 0.3.0 does not know: it can still read the file
         self.assertEqual(stored["revision"], 2)
         self.assertEqual(stored["settings"], {"models.mode": "custom", "models.priority": ["opus", "sonnet"],
                                               "limits.fix_rounds": 4})
@@ -962,14 +1239,29 @@ class DisplayTest(ConfigCase):
     def test_the_first_screen_is_short_and_says_what_it_must(self) -> None:
         shown = self.show(menu=True)
         text = shown["text"]
-        self.assertLess(len(text.splitlines()), 40)
+        self.assertLess(len(text.splitlines()), 45)  # five lines of it say how a change is reviewed (P11)
         for part in (
-            "Models           automatic order fable > opus > sonnet [default]",
+            "Models           automatic: every role has an order of its own [default]",
+            "roles.manager: opus > sonnet > fable [default]",
+            "roles.implementer: opus > fable > sonnet [default]",
+            "roles.reviewer: fable > opus > sonnet [default]",
             "Recovery         automatic after a usage limit: on [default]",
             "Workflow         merge method: auto [default]; target checks: auto [default]",
-            "Loop protection  same error 2, fix rounds 3, after analysis 1 [default]",
+            "Loop protection  same error 2, fix rounds 2, after analysis 1 [default]",
+            "Reviews          adaptive: the order follows the risk of the change [default]; another model than the "
+            "author's: on [default]; second review of a sensitive change: on [default]",
+            "  simple: sonnet > opus > fable [default]",
+            "  normal: opus > fable > sonnet [default]",
+            "  complex: fable > opus > sonnet [default]",
+            "  sensitive: fable > opus > sonnet [default]",
+            "at most 4 completed review rounds a phase [default]; minor findings go along with a fix up to round 2 "
+            "[default]; suggestions: report [default]; style: ignore [default]",
+            "never from what an agent says",
+            "reaching a limit never approves anything",
             "Reports          detail: standard [default]",
-            "Built-in automatic order: fable, then opus, then sonnet. haiku is used only when you name it.",
+            "Built-in orders: manager opus > sonnet > fable; planner fable > opus > sonnet; implementer opus > fable "
+            "> sonnet; reviewer fable > opus > sonnet; expert fable > opus > sonnet. haiku is used only when you name "
+            "it.",
             "Active run: no run visible in this checkout",
             "Settings take effect for the next run.",
             "An active run keeps the snapshot taken at its start; /gvidanto:pause stops a run at once.",
@@ -987,7 +1279,8 @@ class DisplayTest(ConfigCase):
         self.assertEqual([item["number"] for item in shown["menu"]], list(range(1, 9)))
         self.assertLessEqual(len(shown["menu"]), 8)
         for key in ("recovery.max_attempts", "recovery.cooldown_minutes", "reports.model_switches",
-                    "reports.recovery_time", "limits.same_error", "limits.fix_rounds", "limits.after_analysis"):
+                    "reports.recovery_time", "limits.same_error", "limits.fix_rounds", "limits.after_analysis",
+                    *config.REVIEW_KEYS):
             self.assertIn(key, text)
             self.assertIn(key, shown["advanced"])
         self.assertIn("roles.<role>", text)
@@ -1054,14 +1347,14 @@ class DisplayTest(ConfigCase):
         self.assertIn("In effect for the next run: the defaults", found["text"])
         self.set("limits.fix_rounds", "5")
         self.set("reports.detail", "standard")
-        self.set("limits.fix_rounds", "3", layer="project")
+        self.set("limits.fix_rounds", "2", layer="project")
         found = config.diff(self.repo, home=self.home)
         self.assertEqual(found["layers"]["user"]["differs"], {"limits.fix_rounds": 5})
         self.assertEqual(found["layers"]["user"]["same_as_default"], ["reports.detail"])
         self.assertEqual(found["layers"]["project"]["differs"], {})
         self.assertEqual(found["layers"]["project"]["same_as_default"], ["limits.fix_rounds"])
         self.assertEqual(found["effective"], {})
-        self.assertIn("limits.fix_rounds = 5   (default: 3)", found["text"])
+        self.assertIn("limits.fix_rounds = 5   (default: 2)", found["text"])
 
     def test_this_run_and_the_next_run_are_shown_when_they_differ(self) -> None:
         policy = models.default_policy()
@@ -1074,10 +1367,17 @@ class DisplayTest(ConfigCase):
         self.set("recovery.auto", "off")
         shown = self.with_run(policy=policy, grants=[], wakeups={"observed": 0, "last_at": None})
         self.assertTrue(shown["run"]["differs"])
-        self.assertEqual([item["setting"] for item in shown["run"]["differences"]], ["models", "recovery"])
+        self.assertEqual([item["setting"] for item in shown["run"]["differences"]], ["models", "roles", "recovery", "reviews"])
+        built_in = ("simple sonnet > opus > fable; normal opus > fable > sonnet; complex fable > opus > sonnet; "
+                    "sensitive fable > opus > sonnet")
+        rest = (", second review of a sensitive change on, at most 4 review rounds, minor findings fixed along up to "
+                "round 2, suggestions: report, style: ignore")
         for line in (
-            "  models - this run: automatic order fable > opus > sonnet; return to the preferred model on",
+            "  models - this run: automatic, by role; return to the preferred model on",
             "         - next run: strict: opus only; return to the preferred model on",
+            "        - next run: every role uses the order of the run",
+            f"  reviews - this run: adaptive by risk ({built_in}), another model than the author's on{rest}",
+            f"          - next run: opus (strict){rest}",
             "  recovery - this run: automatic on; 3 attempts, 60 min apart",
             "           - next run: automatic off; 3 attempts, 60 min apart",
         ):
@@ -1095,11 +1395,16 @@ class DisplayTest(ConfigCase):
         shown = self.with_run(policy=policy, grants=[], wakeups={"observed": 0, "last_at": None},
                               request={"merge_method": "rebase", "target_checks": "auto"},
                               loop_limits={"same_error": 2, "fix_rounds": 3, "after_analysis": 1})
+        by_role = ("manager opus > sonnet > fable, planner fable > opus > sonnet, implementer opus > fable > sonnet, "
+                   "reviewer {}, expert fable > opus > sonnet")
+        reviews = self.resolve().policy()["review"]
+        self.assertEqual(reviews["max_rounds"], 7)  # 1 + 5 + 1: it follows the fix rounds the owner chose
         found = {item["setting"]: (item["this_run"], item["next_run"]) for item in shown["run"]["differences"]}
         self.assertEqual(found, {
-            "models": ("automatic order fable > opus > sonnet; return to the preferred model on",
-                       "automatic order fable > opus > sonnet; return to the preferred model off"),
-            "roles": ("reviewer opus", "every role uses the order of the run"),
+            "models": ("automatic, by role; return to the preferred model on",
+                       "automatic, by role; return to the preferred model off"),
+            "roles": (by_role.format("opus"), by_role.format("fable > opus > sonnet")),
+            "reviews": (config.review_text(policy["review"]), config.review_text(reviews)),
             "recovery": ("automatic on; 3 attempts, 60 min apart", "automatic on; 3 attempts, 120 min apart"),
             "reports": ("detail brief; model switches on; recovery time on",
                         "detail standard; model switches on; recovery time on"),
@@ -1126,8 +1431,22 @@ class DisplayTest(ConfigCase):
             shown = self.with_run(**fields)
             self.assertIn("model policy - this run: started before 0.3.0: no model policy, manual recovery",
                           shown["text"])
-            self.assertIn("- next run: automatic order fable > opus > sonnet", shown["text"])
+            self.assertIn("- next run: automatic, by role", shown["text"])
             self.assertEqual(len(shown["run"]["differences"]), 1)
+
+    def test_a_run_from_before_the_routed_reviews_says_so(self) -> None:
+        """A run of 0.3.0 that was brought forward: its roles have no list and its reviews no policy."""
+        policy = models.default_policy()
+        policy["roles"], policy["review"] = {role: None for role in models.ROLES}, None
+        shown = self.with_run(policy=policy, grants=[], wakeups={"observed": 0, "last_at": None},
+                              loop_limits={"same_error": 2, "fix_rounds": 3, "after_analysis": 1})
+        found = {item["setting"]: item["this_run"] for item in shown["run"]["differences"]}
+        self.assertEqual(found, {
+            "roles": "every role uses the order of the run",
+            "reviews": "as before 0.4.0: the Reviewer's order, one review a round, no limit of rounds of its own",
+            "loop protection": "same error 2, fix rounds 3, after analysis 1",
+        })
+        self.assertNotIn("reviews:", config.policy_line(policy))
 
     def test_the_background_authorisation_and_the_observed_wake_ups_are_shown_apart(self) -> None:
         grant = {"kind": "background", "decision": "granted", "expires_at": "2030-06-02T00:00:00Z"}

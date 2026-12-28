@@ -14,7 +14,7 @@ from __future__ import annotations
 
 from typing import Any, Mapping
 
-from gvidanto import models, risk
+from gvidanto import models, review, risk
 
 #: The families that are comparably able to review any change, the strongest first.
 STRONG = ("fable", "opus")
@@ -136,6 +136,24 @@ def passing_review(record: Mapping[str, Any]) -> dict[str, Any] | None:
     }
 
 
+def left_open(state: Mapping[str, Any], record: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """What the last complete round found and nobody has to fix: minor findings and suggestions.
+
+    They are for the report of the run. Suggestions and style are left out
+    where the owner switched them off, whatever the Reviewer wrote.
+    """
+    chosen, entries = review_policy(state), round_reviews(record)
+    if chosen is None or not entries or len(entries) < passes(record):
+        return []
+    given = {item["id"] for item in record["open_findings"]}
+    return [
+        item for item in review.left_open(entries)
+        if item["id"] not in given
+        and (item["severity"] != "suggestion"
+             or chosen["style" if item["category"] == "style" else "suggestions"] == "report")
+    ]
+
+
 def _by_author(order: list[str], names: list[str], basis: str) -> list[str]:
     """``order`` with the comparable families that did not write the change before the ones that did.
 
@@ -233,7 +251,7 @@ def explain(state: Mapping[str, Any], record: Mapping[str, Any], *, name: Any = 
 
 
 __all__ = [
-    "STRONG", "authors", "completed_rounds", "current_record", "explain", "next_pass", "order_for", "passes",
+    "STRONG", "authors", "completed_rounds", "current_record", "explain", "left_open", "next_pass", "order_for", "passes",
     "passing_review", "plan_round", "reason_text", "review_policy", "reviewer_order", "round_limit", "round_reviews",
     "rounds_used_up",
 ]

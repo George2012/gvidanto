@@ -507,7 +507,7 @@ class SessionStartTest(HookScenario):
         manager = self.state()["recovery"]["manager"]
         self.assertEqual((manager["model"], manager["source"], manager["session"]), ("opus", "hook", ONE))
         self.assertEqual(self.names("manager_model"),
-                         [{"model": "opus", "source": "hook", "preferred": "fable", "applied": False}])
+                         [{"model": "opus", "source": "hook", "preferred": "opus", "applied": True}])
         before = self.stored()
         self.assertEqual(self.fire("session-start", source="compact", model="claude-opus-5-6")["done"], "unchanged")
         for nothing in (None, "", 5, "the model; rm -rf /", "x" * 200):
@@ -754,19 +754,19 @@ class InterruptedManagerTest(HookScenario):
     def test_an_interrupted_subagent_is_issued_again_with_the_model_of_the_moment(self) -> None:
         """The agent never answers: the same action comes again, and its model is chosen from what is on record now."""
         result = self.to_implement_as(ONE)
-        self.assertEqual(result.action["inputs"]["model"], "fable")
-        # While the agent was out, fable was recorded as unavailable from a terminal.
-        self.engine(session="a-terminal").limit(model="fable", reason="unavailable")
+        self.assertEqual(result.action["inputs"]["model"], "opus")
+        # While the agent was out, opus was recorded as unavailable from a terminal.
+        self.engine(session="a-terminal").limit(model="opus", reason="unavailable")
         self.clock.advance(leases_module.AGENT_SECONDS + 1)
         again = self.note(self.engine(session=ONE).step())
         self.assertEqual((again.action["inputs"]["action_id"], again.action["inputs"]["model"],
                           again.action["inputs"]["model_fallbacks"]),
-                         (result.action["inputs"]["action_id"], "opus", ["sonnet"]))
+                         (result.action["inputs"]["action_id"], "fable", ["sonnet"]))
         self.assertEqual(self.state()["issued"]["count"], 2)
-        self.assertEqual(self.state()["recovery"]["last_models"]["implementer"], "opus")
+        self.assertEqual(self.state()["recovery"]["last_models"]["implementer"], "fable")
         self.assertEqual(self.names("model_switched"),
-                         [{"role": "implementer", "from": "fable", "to": "opus", "reason": "fallback"}])
-        self.assertEqual(models.ALIASES[0], "fable")
+                         [{"role": "implementer", "from": "opus", "to": "fable", "reason": "fallback"}])
+        self.assertEqual(models.ROLE_DEFAULTS["implementer"], ("opus", "fable", "sonnet"))
 
 
 class HookCommandTest(HookScenario):

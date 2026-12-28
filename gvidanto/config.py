@@ -849,10 +849,11 @@ def coherence(values: Mapping[str, Any], origins: Mapping[str, str]) -> list[str
     """What the review settings mean together where one of them leaves another without effect."""
     found: list[str] = []
     most, fixes, after = values[MAX_ROUNDS], values["limits.fix_rounds"], values["limits.after_analysis"]
-    if most <= fixes:
+    if most <= fixes or most == fixes + 1 and after:
+        # The review after the last fix before the analysis is the last one allowed: no fix could follow the expert.
         found.append(
             f"{MAX_ROUNDS} {most} ends a phase before the expert's analysis, which comes after {fixes} unsuccessful "
-            f"fixes that were reviewed: raise it to {fixes + 2} or more, or lower limits.fix_rounds"
+            f"fixes that were reviewed: raise it to {fixes + 1 + min(after, 1)} or more, or lower limits.fix_rounds"
         )
     elif most < 1 + fixes + after:
         found.append(f"{MAX_ROUNDS} {most} leaves fewer reviews after the analysis than limits.after_analysis {after}")
@@ -1110,7 +1111,10 @@ def _warnings(key: str, name: str, after: Resolved, changed: Mapping[str, Any]) 
     if key in changed and (named == "haiku" or isinstance(named, list) and "haiku" in named):
         found.append("haiku is used because you named it; the automatic order never selects it")
     if key == "roles.reviewer" and key in changed and not strict and values["review.routing"] == "adaptive":
-        found.append("your list for the Reviewer is used as it is for every risk: the risk no longer reorders it")
+        found.append(
+            "your list for the Reviewer is used as it is for every risk: the risk no longer reorders it (the second "
+            "review of a sensitive change still prefers another model of the list)"
+        )
     if key == "models.priority" and key in changed:
         found.append("roles without a list of their own use this order, the Reviewer included, whatever the risk")
     if key == "review.second_pass" and changed.get(key) is False:

@@ -759,6 +759,133 @@ class ReviewBriefTest(unittest.TestCase):
             self.assertIn(f'"{key}"', form)
 
 
+def routed(number: int = 1, *, passes: int = 1, policy: dict[str, Any] | None = None, **fields: Any) -> dict[str, Any]:
+    """A phase in review in a run that routes its reviews (P11)."""
+    plan = {"round": number, "base_sha": BASE, "head_sha": HEAD, "risk": "sensitive" if passes == 2 else "normal",
+            "reasons": [{"code": "security_path" if passes == 2 else "code", "files": ["app.py"], "count": 1}],
+            "files": 1, "lines": 4, "passes": passes, "authors": [{"model": "opus", "basis": "named"}]}
+    state = reviewing(number, routing=plan, **fields)
+    state["policy"]["review"].update(policy or {})
+    return validate_state(state)
+
+
+def routed_report(number: int = 1, turn: int = 1, findings: Any = (), **changes: Any) -> dict[str, Any]:
+    found = [{"category": "defect", **copy.deepcopy(item)} for item in findings]
+    return {**stored_report(number, findings=()), "pass": turn, "findings": found,
+            "verdict": "CHANGES_REQUESTED" if findings else "PASS", "routing": {"passes": 2}, **changes}
+
+
+class RoutedReviewBriefTest(unittest.TestCase):
+    """The brief of a review in a run that routes its reviews (P11)."""
+
+    def brief(self, state: dict[str, Any]) -> str:
+        return briefs.review(state, "P1", review_paths())
+
+    def test_the_form_names_the_pass_the_categories_and_is_accepted_by_the_module(self) -> None:
+        state = routed()
+        text = self.brief(state)
+        self.assertTrue(text.startswith("# Brief: review phase P1, round 1\n"))  # one review: no number in the title
+        self.assertIn("- Review of this round: 1 of 1", section(text, "What you review"))
+        self.assertNotIn("two reviewers", text)
+        form = section(text, "The JSON object to return")
+        self.assertIn("Copy the first six values exactly as they are written here", form)
+        self.assertIn('  "round": 1,\n  "pass": 1,\n', form)
+        for word in (*review.CATEGORIES, *review.ROUTED_SEVERITIES):
+            self.assertIn(word, form)
+        record = state["execution"]["phases"]["P1"]
+        good = {key: value for key, value in routed_report(findings=[FINDING]).items()
+                if key not in ("review_run", "at", "routing")}
+        for key in [*good, *good["criteria"][0], *good["findings"][0]]:
+            self.assertIn(f'"{key}"', form)
+        review.validate_report(good, phase_id="P1", criteria=state["plan"]["phases"][0]["criteria"], review_pass=1,
+                               **{key: record[key] for key in ("pr", "base_sha", "head_sha", "round")})
+
+    def test_an_earlier_run_keeps_its_form(self) -> None:
+        text = self.brief(reviewing())
+        for word in ('"pass"', '"category"', "suggestion", "How findings are weighed", "Review of this round"):
+            self.assertNotIn(word, text)
+        self.assertIn("CHANGES_REQUESTED when a finding is blocking or a criterion failed;", text)
+
+    def test_two_reviewers_know_of_each_other_and_of_no_result(self) -> None:
+        first = self.brief(routed(passes=2))
+        marker = "THE-FIRST-REVIEWER-WROTE-THIS"
+        entry = routed_report(findings=[{**FINDING, "impact": marker, "expected": marker}])
+        second = self.brief(routed(passes=2, reviews=[entry]))
+        for turn, text in ((1, first), (2, second)):
+            with self.subTest(turn=turn):
+                self.assertTrue(text.startswith(f"# Brief: review phase P1, round 1, review {turn} of 2\n"))
+                self.assertIn(f"- Review of this round: {turn} of 2", text)
+                self.assertIn(f'  "pass": {turn},\n', text)
+                self.assertIn("two reviewers judge this commit independently", text)
+                self.assertIn("do not look for another report about this round", text)
+                # Nothing of the other report, and no word that there is one already.
+                self.assertNotIn(marker, text)
+                self.assertNotIn("Findings of earlier rounds", text)
+                self.assertNotIn(entry["review_run"], text)
+        # Apart from the number both are asked for the same.
+        self.assertEqual(second.replace("review 2 of 2", "review 1 of 2").replace(": 2 of 2", ": 1 of 2")
+                         .replace('"pass": 2', '"pass": 1'), first)
+
+    def test_the_routing_itself_is_not_told_to_the_reviewer(self) -> None:
+        """Which model wrote the change, or which one is asked, is no fact about the change."""
+        text = self.brief(routed(passes=2))
+        for word in ("opus", "fable", "sonnet", "authors", "written by"):
+            self.assertNotIn(word, text.lower())
+
+    def test_a_later_round_gets_the_findings_of_both_reviews_of_the_earlier_one(self) -> None:
+        reviews = [routed_report(1, turn, [{**FINDING, "expected": f"fix number {turn}"}], head_sha=OLD_HEAD)
+                   for turn in (1, 2)]
+        earlier = section(self.brief(routed(2, passes=2, reviews=reviews)), "Findings of earlier rounds")
+        for turn in (1, 2):
+            self.assertIn(f"Round 1, review {turn} of 2, on commit {OLD_HEAD}:", earlier)
+            self.assertIn(f"fix number {turn}", earlier)
+        self.assertIn("- R1 (major, defect, blocking) at app.py:5", earlier)
+        self.assertIn("The whole change is reviewed again, not only what was fixed.", earlier)
+
+    def test_how_findings_are_weighed_follows_the_settings(self) -> None:
+        def weigh(number: int = 1, **policy: Any) -> str:
+            return section(self.brief(routed(number, policy=policy)), "How findings are weighed")
+
+        text = weigh()
+        for part in ("A `critical` or `major` finding always blocks.", "`security`, `rights`", "`data_loss`",
+                     "Never lower such a finding to get a phase done.", "It goes along with the blocking ones",
+                     "It never blocks and is never fixed in the run.", "Leave style out, unless it breaks a written "
+                     "requirement of the project"):
+            self.assertIn(part, text)
+        self.assertIn("It goes along with the blocking ones", weigh(2))
+        self.assertIn("only named in the report of the run", weigh(3))
+        self.assertIn("only named in the report of the run", weigh(1, minor_rounds=0))
+        self.assertIn("It goes along with the blocking ones", weigh(3, minor_rounds=3))
+        self.assertIn("Suggestions are switched off for this run", weigh(suggestions="ignore"))
+        self.assertIn("Style alone is a `suggestion` of the category `style`.", weigh(style="report"))
+        for policy in ({"suggestions": "ignore"}, {"style": "report"}, {"minor_rounds": 0}, {"second_pass": False}):
+            self.assertIn("always blocks", weigh(**policy))  # no setting takes the rules of safety away
+
+
+class RoutedFixBriefTest(unittest.TestCase):
+    """What the Implementer of such a run is told about findings that do not block, and about the rounds left."""
+
+    def brief(self, findings: list[dict[str, Any]], **fields: Any) -> str:
+        values = {"round": 1, "fix_rounds": 1, "head_sha": HEAD, "pr": 7, "open_findings": findings,
+                  "pending_fix": {"source": "review", "round": 1, "findings": [item["id"] for item in findings]},
+                  **fields}
+        return briefs.implement(executing("FIX", **values), "P1", {"worktree": WORKTREE})
+
+    def test_minor_findings_go_along_and_ask_for_no_answer(self) -> None:
+        minor = {**FINDING, "id": "P2-R1", "severity": "minor", "category": "defect", "blocking": False}
+        text = self.brief([{**FINDING, "id": "P1-R1", "category": "security"}, minor])
+        self.assertIn("- P1-R1 (major, security, blocking) at app.py:5", text)
+        self.assertIn("- P2-R1 (minor, defect, not blocking) at app.py:5", text)
+        note = "The findings that do not block may be fixed along with the others where that is small and safe."
+        self.assertIn(note, text)
+        self.assertNotIn(note, self.brief([{**FINDING, "category": "defect"}]))
+        # An earlier run is told nothing new.
+        state = executing("FIX", round=1, fix_rounds=1, head_sha=HEAD, pr=7, open_findings=[FINDING, minor],
+                          pending_fix={"source": "review", "round": 1, "findings": ["R1", "P2-R1"]})
+        state["policy"]["review"] = None
+        self.assertNotIn(note, briefs.implement(validate_state(state), "P1", {"worktree": WORKTREE}))
+
+
 class ExpertBriefTest(unittest.TestCase):
     """The briefs of the independent expert: a dispute and an analysis."""
 

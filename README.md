@@ -10,7 +10,8 @@ wait for something outside the run.
 Free and open source (MIT). It runs inside your own Claude Code session, on
 the plan you already have: no API key, no server, no extra service. It
 needs no configuration: a run names a model for each agent from a default
-order and goes on with the next model when one reaches its usage limit; a
+order per role, picks the reviewer by the risk of the change, and goes on
+with the next model when one reaches its usage limit; a
 run that has to wait at a limit can be continued by a schedule you create,
 inside the agreement you gave and where the host offers one. The optional
 `/gvidanto:config` only changes preferences for the next run.
@@ -24,7 +25,7 @@ inside the agreement you gave and where the host offers one. The optional
 [Privacy](https://github.com/George2012/gvidanto/blob/main/docs/PRIVACY.md) ·
 [User guide](https://github.com/George2012/gvidanto/blob/main/docs/GUIDE.md)
 
-> **Version 0.3.0.** Install it straight from this repository; there is
+> **Version 0.4.0.** Install it straight from this repository; there is
 > no tag and no GitHub release. A submission to the official Claude plugin
 > directory is prepared, but needs the owner's fresh approval (D-112, which
 > withdraws the authorisation of D-090); whether the plugin is listed is
@@ -33,11 +34,13 @@ inside the agreement you gave and where the host offers one. The optional
 > [docs/VERIFICATION.md](https://github.com/George2012/gvidanto/blob/main/docs/VERIFICATION.md);
 > the state of every criterion is in
 > [docs/STATUS.md](https://github.com/George2012/gvidanto/blob/main/docs/STATUS.md).
-> New in 0.3.0: a default model order with fallback, bounded recovery after
-> a usage limit, two hooks that record, and optional settings. All of it was
-> checked against simulations only: the plugin met no real usage limit and no
-> host fired a hook (verification report, section 12). A run saved by 0.3.0
-> is not read by 0.2.0 and earlier ("Update, roll back, remove").
+> New in 0.4.0: a default model order for each role, a reviewer chosen by
+> the risk of the change, two independent reviews of a sensitive change, at
+> most four review rounds a phase, and small findings that no longer keep a
+> phase going. All of it, like the model fallback and the recovery of 0.3.0,
+> was checked against simulations only: no live run used it (verification
+> report, sections 12 and 13). A run saved by 0.4.0 is not read by 0.3.0 and
+> earlier ("Update, roll back, remove").
 
 ## The first five minutes
 
@@ -109,11 +112,15 @@ you gave.
 - **An independent review of every commit.** A fresh Reviewer with a new
   context, which can only read, reviews each new head of a pull request. It
   is not the agent that wrote the change, and its brief holds the commit,
-  the diff and the criteria, not the Implementer's conversation.
+  the diff and the criteria, not the Implementer's conversation. A change
+  that looks sensitive (access, payments, stored data, pipelines) gets two
+  such reviews of the same commit, and both have to pass.
 - **Fix and re-review rounds with limits.** Blocking findings go back to the
   Implementer, the fix lands in the same pull request, and the new commit is
-  reviewed again. A disputed finding or a repeated failure goes to the
-  Expert, and counters end a loop that does not converge and bring it to you.
+  reviewed again, at most four rounds a phase by default. A disputed finding
+  or a repeated failure goes to the Expert, and a phase that does not
+  converge comes to you with its pull request open. Small findings that need
+  not block are fixed along at first and then only reported.
 - **Pull requests and merges you control.** Pushing, opening a pull request
   and merging each need a right you give once per run. A merge gate reads the
   facts again and merges only the commit that was reviewed. Without the right
@@ -155,7 +162,7 @@ flowchart TD
     E -->|"a check fails"| D
     E -->|"limit of fix rounds"| S["Wait, or stop for you with the reason"]
     E -->|"the checks pass"| F["Push the branch, open or update the pull request"]
-    F --> G["Independent review in a fresh context"]
+    F --> G["Independent review in a fresh context, two for a sensitive change"]
     G -->|"blocking findings"| D
     G -->|"limit, or an unsettled dispute"| S
     G -->|"pass"| H{"Merge gate"}
@@ -258,7 +265,11 @@ that.
   the usage limits of your plan. A phase needs at least an Implementer and a
   Reviewer, and each fix round needs both again, so a run in several phases
   uses clearly more than making the same change in one conversation. That is
-  the price of the independent review. One measured example: a live run of
+  the price of the independent review. A sensitive change is reviewed by two
+  agents in every round, so its reviews cost about twice as much; at the
+  default limits a phase takes at most four review rounds, which is up to
+  eight reviewer runs, not counting a refused or repeated one.
+  `/gvidanto:report` shows the rounds and the reviewer runs apart. One measured example: a live run of
   one phase on a small project (survey, plan, implementation, review and
   merge, four agent launches, a mid-size model) took about three minutes
   and produced about 22,000 output tokens over its two headless sessions
@@ -290,7 +301,8 @@ that.
 - Python 3.11 or newer, standard library only (the suite ran on 3.11 to 3.13
   on Linux with version 0.1.4, and on 3.12 to 3.14 and 3.15.0rc2 on Windows
   on a commit of version 0.2.0 made before the fixes of 0.1.5 were taken
-  in; for version 0.3.0 on 3.13 on Linux; see the verification report)
+  in; for versions 0.3.0 and 0.4.0 on 3.13 on Linux; see the verification
+  report)
 - Git 2.32 or newer
 - GitHub CLI (`gh`), signed in for the host of your repository, for runs
   against GitHub (the demo, a simulated run and the fallback do not need it)
@@ -303,7 +315,7 @@ No API key, no third-party AI service, no server and no CI workflow is needed.
 | --- | --- |
 | Claude Code in local sessions on Windows 11 | Verified: installation from this repository on GitHub with version 0.1.0; and, on commits of version 0.2.0 made before the fixes of 0.1.5 were taken in, installation from a clone and from the package, runs with the real agents, and a merge by the module in a private sandbox repository (merges in several phases with earlier versions) |
 | Claude Code on the web (cloud sessions, Linux) | Verified with earlier versions (0.1.1 to 0.1.3), not repeated with this one: the plugin added to the account, runs started and finished there, and a stopped run continued by a session an hourly schedule started |
-| Linux outside a cloud session | Not tried separately. With earlier versions (up to 0.1.4; verification report, sections 4 and 10) the test suite, the demo and the offline diagnostics ran on Ubuntu inside cloud sessions; for version 0.2.0 no such run is recorded in the report. The test suite of version 0.3.0 ran on Ubuntu inside a cloud session (section 12) |
+| Linux outside a cloud session | Not tried separately. With earlier versions (up to 0.1.4; verification report, sections 4 and 10) the test suite, the demo and the offline diagnostics ran on Ubuntu inside cloud sessions; for version 0.2.0 no such run is recorded in the report. The test suites of versions 0.3.0 and 0.4.0 ran on Ubuntu inside a cloud session (sections 12 and 13) |
 | macOS | Not run |
 
 GitHub is the only host the module was tried with (github.com). The
@@ -314,8 +326,8 @@ simulation.
 
 Each of them was run live while version 0.2.0 was prepared; the verification
 report (section 11) records how, on which commit, and what was not repeated
-after the fixes of 0.1.5 were taken in. They were not run again with version
-0.3.0. Examples 2 and 3 start a run: when the
+after the fixes of 0.1.5 were taken in. They were not run again with
+versions 0.3.0 and 0.4.0. Examples 2 and 3 start a run: when the
 project still holds an earlier one, close it first, because `start` never
 continues a run and refuses a request of another kind (real or simulated,
 plan only or implementation).
@@ -545,10 +557,12 @@ its records.
 repository. Uninstall the plugin, remove its marketplace, and install from a
 clone that has that commit checked out; the guide has the commands. An older
 version cannot read a run
-that a newer one saved with a later state schema: version 0.3.0 saves runs
-with schema 7, which 0.2.0 and earlier refuse, and a run of schema 6 that
-0.3.0 has continued is brought forward and no longer readable by them.
-Finish or close your runs before you go back to an earlier version. The
+that a newer one saved with a later state schema: version 0.4.0 saves runs
+with schema 8, which 0.3.0 (schema 7) and earlier refuse, and an earlier run
+that 0.4.0 has continued is brought forward and no longer readable by them.
+Such a run keeps the reviews, the order of models and the limits it was
+started with. Finish or close your runs before you go back to an earlier
+version, and reset the `review.*` settings, which 0.3.0 does not know. The
 [guide](https://github.com/George2012/gvidanto/blob/main/docs/GUIDE.md#rolling-back)
 says which versions share a schema and what the refusal looks like.
 
@@ -570,15 +584,28 @@ What a run uses when you configure nothing:
 
 | What | Default |
 | --- | --- |
-| Model order for the agents | `fable`, then `opus`, then `sonnet`. `haiku` is used only when you name it |
+| Model order for the agents | One for each role, in the next table. `haiku` is used only when you name it |
+| Who reviews | Chosen by the risk of the change ("Who reviews, and how often") |
 | The Manager's own model | The model your session runs on. Gvidanto cannot switch or verify it; when the session says it runs on another model than the preferred one, you are told once, and you can change it with `/model` |
 | One model reaches its own usage limit, or is not offered to your account | That model is passed over and the next one of the order is used. After its recorded reset the preferred model is used again |
 | A usage limit that covers every model, or whose reach is not known | The run saves its state and waits |
 | Recovery after a usage limit | Automatic, and only inside the agreement to wake-ups you gave at the start: a wake-up of a scheduled task you created continues once the limit is over as recorded, at most 3 times in a row, 60 minutes apart when no reset time is known. If you refused wake-ups, nothing recovers by itself. Always possible: `/gvidanto:resume` |
 | Costs | Plan usage only. Gvidanto never enables or spends paid usage credits and never switches to API credentials; a model that could only run on paid credits is passed over for the rest of the run and never tried again |
 | Merge method | The first of squash, merge and rebase that the repository allows |
-| Loop protection | Another diagnostic method after the same error twice, an independent analysis after 3 fix rounds, then 1 more round |
+| Loop protection | At most 4 completed review rounds a phase; another diagnostic method after the same error twice, an independent analysis after 2 unsuccessful fixes, then 1 more fix |
 | Report detail | `standard` |
+
+| Role | Order | Why it starts there |
+| --- | --- | --- |
+| Manager | `opus`, `sonnet`, `fable` | A preference only: the Manager is your own session, and you switch it |
+| Planner | `fable`, `opus`, `sonnet` | The plan decides everything after it |
+| Implementer | `opus`, `fable`, `sonnet` | |
+| Reviewer | `fable`, `opus`, `sonnet` | Used as it is only without the routing by risk |
+| Expert | `fable`, `opus`, `sonnet` | Disputes and failures that keep coming back |
+
+The first model of an order that can be used is named. An order of your own
+(`--models`, `models.priority`) replaces these lists for every role you gave
+no list, the Reviewer included; a strict model replaces all of them.
 
 The module names a model for each agent it asks the Manager to launch; the
 host decides what really runs. What a run records about models is what the
@@ -589,6 +616,71 @@ ended at a rate limit, and the model family that session runs on
 The
 [guide](https://github.com/George2012/gvidanto/blob/main/docs/GUIDE.md#models-usage-limits-and-recovery)
 has every rule.
+
+### Who reviews, and how often
+
+Before each review round the module reads the changed files and lines from
+Git and gives the change the highest risk any of its files has. No text of
+the plan, the pull request or an agent takes part in it.
+
+| Risk | What it is, in short | Reviewer's order |
+| --- | --- | --- |
+| `simple` | Documentation only | `sonnet`, `opus`, `fable` |
+| `normal` | Ordinary code, tests, settings, and prose an agent follows (`CLAUDE.md`, a skill, a prompt) | `opus`, `fable`, `sonnet` |
+| `complex` | More than 400 changed lines or 12 files (documentation not counted), dependencies, interfaces, the build, work in parallel | `fable`, `opus`, `sonnet` |
+| `sensitive` | Paths or lines about access, secrets, payments, deleting stored data, starting programs; pipelines, infrastructure; a change that cannot be read | `fable`, `opus`, `sonnet`, and **two** reviews |
+
+- **Another model than the author's.** For `normal` and `complex` code, Opus
+  reviews what Fable wrote, and Fable what Opus or Sonnet wrote. When the
+  other one is at its limit, a fresh context of the same model reviews
+  rather than a weaker model. Never the agent that wrote the change.
+- **Two reviews of a sensitive change.** Two new agents judge the same head
+  and base commit; neither is given the other's result. The second one
+  prefers another model than the first. Both have to pass, and a phase that
+  was sensitive once stays sensitive.
+- **Every review reads the whole change**, whatever its risk. The risk is a
+  rule of thumb over words and paths: it can overstate and it can miss.
+
+The rounds of a phase, with the defaults:
+
+1. the first review;
+2. a fix and a review, and once more a fix and a review;
+3. when that third review still asks for changes: an analysis by the
+   Expert, one last fix and the last review;
+4. when that one does not pass either: the phase stops and waits for you.
+   Its pull request stays open, nothing is approved and nothing is merged.
+   Your answer `fix` gives exactly one more round, `stop-phase` ends the
+   phase.
+
+A fix whose checks fail counts as an unsuccessful fix as well, and a review
+of the same commit again counts as a round. A finding the Implementer
+disputes goes to the Expert at once.
+
+**What blocks.** A critical or major finding always does, and so does one
+about a required criterion, security, rights or lost data, whatever its
+severity. The module refuses a report that says otherwise. A minor finding
+goes along with the other fixes in rounds 1 and 2 and is only reported
+afterwards; suggestions are only reported, and matters of style are left
+out.
+
+To change any of it for the next run (examples, each for itself):
+
+```
+/gvidanto:config set roles.implementer fable,opus,sonnet
+/gvidanto:config set review.normal fable,opus
+/gvidanto:config set review.second_pass off --project
+/gvidanto:config set review.minor_rounds 0
+/gvidanto:config set limits.fix_rounds 3
+/gvidanto:config set review.routing fixed
+/gvidanto:config 7
+```
+
+A list you save for `roles.reviewer` is used as it is for every risk.
+`limits.fix_rounds 3` raises the ceiling to five rounds with it, unless you
+set `review.max_rounds` yourself. No setting lets a blocking finding pass.
+The
+[guide](https://github.com/George2012/gvidanto/blob/main/docs/GUIDE.md#reviews-who-reviews-how-often-and-what-blocks)
+has every rule and key.
 
 ### An overnight run
 
@@ -605,8 +697,9 @@ has every rule.
 3. Create **one** scheduled task yourself from
    [templates/scheduled-task.md](templates/scheduled-task.md), with a check
    every hour. A task runs on one model that you pin: choose one from the
-   run's order that is not the first, `opus` or `sonnet`, so that the
-   wake-ups have a backup when the first model is at its limit. Gvidanto
+   Manager's order. With the defaults `sonnet` is a good choice, because the
+   agents start with `fable` or `opus` for all but simple reviews, so the
+   wake-ups still work when one of those is at its limit. Gvidanto
    never creates, changes or deletes a scheduled task.
 4. What happens at a usage limit: when one model reaches its own limit, the
    agents go on with the next model of the order. When the limit covers every
@@ -650,6 +743,7 @@ setting can also be changed directly:
 ```
 /gvidanto:config set models.priority opus,sonnet
 /gvidanto:config set models.strict opus --project
+/gvidanto:config set review.max_rounds 3
 /gvidanto:config set recovery.auto off
 /gvidanto:config reset models.priority
 ```
@@ -719,6 +813,7 @@ lists them all.
 | "the state was saved by a later version of Gvidanto" | This copy is older than the one that saved the run. Update it and start a new session |
 | The run stopped and waits for you | `/gvidanto:status` says why and what comes next. Answer what it asks, then `/gvidanto:resume` |
 | `/gvidanto:resume` answers that another session holds the run | The session that ended while an agent worked keeps the run for at most two hours after its last save; the message names the time. Resume then, or in the old session |
+| The run stopped after its last review round | The limit of rounds is reached, and reaching it approves nothing. Read the open findings with `/gvidanto:status`, then answer `fix` for one more round or `stop-phase` |
 | The pull request is ready but the run has no right to merge | A right is never added to a run under way. Merge the pull request yourself on GitHub at the reviewed commit, then `/gvidanto:resume` |
 | A start is refused: "the default branch of origin could not be read" | The remote did not answer or names no default branch. Name the branch: `/gvidanto:start --target main` and your goal |
 | A start shows a run that already exists, or is refused with `RUN_CONFLICT` | `start` never continues a run. The message names the run and, for the refusal, what differs (real or simulated, plan only or implementation). Say that the run is to be closed, or continue it with `/gvidanto:resume` |
@@ -755,6 +850,11 @@ on your machine.
 **Will it merge without asking me?** Only in a run to which you gave the
 right to merge, and then only a commit that passed its checks, its review
 and the merge gate. Refuse that right and every pull request waits for you.
+
+**Why did my small change get two reviews?** A file name or a changed line
+matched a word of the sensitive group, such as `login` or `password`.
+`/gvidanto:status` names the reason and the files. `review.second_pass off`
+keeps one review.
 
 **Can it follow a plan I already have?** Yes: `/gvidanto:start --plan FILE`.
 The phases and criteria of the file are kept, and you are asked only about
@@ -843,7 +943,7 @@ of a public repository.
 
 | Document | Content |
 | --- | --- |
-| [docs/GUIDE.md](https://github.com/George2012/gvidanto/blob/main/docs/GUIDE.md) | The user guide: both input modes, the first survey, architecture, permissions, recovery, waits, models and usage limits, settings, limitations, removal |
+| [docs/GUIDE.md](https://github.com/George2012/gvidanto/blob/main/docs/GUIDE.md) | The user guide: both input modes, the first survey, architecture, permissions, recovery, waits, models and usage limits, reviews, settings, limitations, removal |
 | [docs/PRIVACY.md](https://github.com/George2012/gvidanto/blob/main/docs/PRIVACY.md) | What the plugin runs, sends and stores, and how to remove it |
 | [docs/VERIFICATION.md](https://github.com/George2012/gvidanto/blob/main/docs/VERIFICATION.md) | Live checks, simulations and scenarios that were not run, separately |
 | [docs/SPEC.md](https://github.com/George2012/gvidanto/blob/main/docs/SPEC.md) | What the plugin must do, with requirement IDs |
@@ -864,6 +964,14 @@ of a public repository.
   review that asked for changes ended in a dispute that stopped for the
   owner. The scripted demo and the test suite exercise the loop, and the
   Expert and the loop limits ran with scripted roles only.
+- Everything new in 0.4.0 ran against simulations only: the risk of a
+  change, the choice of the reviewer, two reviews in a round, the limit of
+  rounds and the weight of findings. Whether real agents fill in the new
+  report format, and what two reviews cost, was not seen.
+- The risk is read from words and paths. It can miss a sensitive change,
+  which then gets one review instead of two, and it can see one where there
+  is none. That two reviews are independent rests on new contexts and on
+  what each brief holds, not on a technical barrier between them.
 - Not yet run for real: a real Claude usage limit, wake-ups by
   pull-request events, a local scheduled task, a hosted CI system on a commit
   of a run, required approvals, and macOS. The verification
@@ -873,7 +981,7 @@ of a public repository.
   live.
 - No comment is written into a pull request: the review stays in the records
   of the run.
-- Everything about models and usage limits in 0.3.0 ran against simulations
+- Everything about models and usage limits since 0.3.0 ran against simulations
   only: the model named for an agent, the fallback to the next model, the
   wait at a shared limit, the recovery by a wake-up, the hooks and the
   session that goes on by itself. The plugin met no real limit, no hook was fired by a host,

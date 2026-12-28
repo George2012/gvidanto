@@ -25,7 +25,7 @@ SHA_TWO = "3333333ccccccccccccccccccccccccccccccccc"
 
 def base():
     return {
-        "schema": 7, "project_id": "reports-export", "revision": 0, "created_at": T0, "updated_at": T0,
+        "schema": 8, "project_id": "reports-export", "revision": 0, "created_at": T0, "updated_at": T0,
         "language": None, "timezone": None,
         "repo": {"host": None, "slug": None, "target": "main", "backend": "none", "push": False},
         "request": {"text": "Add report export", "plan_source": None, "plan_only": False, "requester": None,
@@ -70,7 +70,8 @@ def record(stage="READY", **changes):
             "loop": {"unsuccessful": 0, "since_analysis": 0, "failures": [], "streaks": {}, "methods": [],
                      "analysis": None, "analyses": [], "owner_rounds": 0,
                      "owner_since": None},
-            "disputes": {"pending": None, "results": [], "contested": [], "count": 0}, "waiting": None}
+            "disputes": {"pending": None, "results": [], "contested": [], "count": 0}, "waiting": None,
+            "routing": None, "review_limit": None}
     if stage == "DISPUTE" and "disputes" not in changes:
         # A phase in DISPUTE always holds the open dispute.
         item["disputes"] = {
@@ -1875,6 +1876,13 @@ class ModelStatusTest(unittest.TestCase):
                                     expires_at=self.GRANT["expires_at"] if agreed == "granted" else None)]
         return value
 
+    def an_earlier_run(self, **policy) -> dict:
+        """A run of 0.3.0 brought forward: no list for a role the owner named none for, and no review policy."""
+        value = self.a_run(**{**{role: None for role in ("manager", "planner", "implementer", "reviewer", "expert")},
+                              **policy})
+        value["policy"]["review"] = None
+        return value
+
     def limited(self, value: dict, **limit) -> dict:
         value["wait"] = {"state": "WAIT_LIMIT", "since": T0, "observation": "the Claude usage limit was reached",
                          "next_step": "run /gvidanto:resume when the limit resets", "wake": "none", "actor": "owner",
@@ -1899,20 +1907,24 @@ class ModelStatusTest(unittest.TestCase):
         self.assertEqual(self.lines(self.limited(at_stage("IMPLEMENT")))[-1], render.NO_WAKEUP)
 
     def test_the_policy_is_named_as_the_owner_set_it(self):
+        self.assertIn("Models: automatic, an order for each role: manager opus, sonnet, fable; planner fable, opus, "
+                      "sonnet; implementer opus, fable, sonnet; reviewer fable, opus, sonnet; expert fable, opus, "
+                      "sonnet. The Manager's model is not known.", self.lines(self.a_run()))
+        # A run of an earlier version has no list for a role: every role uses the order of the run, as before.
         self.assertIn("Models: automatic order fable, opus, sonnet. The Manager's model is not known.",
-                      self.lines(self.a_run()))
+                      self.lines(self.an_earlier_run()))
         self.assertIn("Models: custom order opus, haiku. The Manager's model is not known.",
-                      self.lines(self.a_run(mode="custom", priority=["opus", "haiku"])))
+                      self.lines(self.an_earlier_run(mode="custom", priority=["opus", "haiku"])))
         strict = self.lines(self.a_run(mode="strict", priority=["opus"], reviewer=["fable"]))
         self.assertIn("Models: strict: opus; no other model is used. The Manager's model is not known and cannot "
                       "be verified.", strict)
         self.assertNotIn("Own lists", "\n".join(strict))  # a strict policy overrides the lists of the roles
-        own = self.lines(self.a_run(reviewer=["opus", "sonnet"], manager=["fable"]))
+        own = self.lines(self.an_earlier_run(reviewer=["opus", "sonnet"], manager=["fable"]))
         self.assertIn("Models: automatic order fable, opus, sonnet. Own lists: manager fable; reviewer opus, sonnet. "
                       "The Manager's model is not known.", own)
 
     def test_models_passed_over_and_the_manager_s_model_are_shown_as_recorded(self):
-        value = self.a_run()
+        value = self.an_earlier_run()
         value["recovery"].update(
             skipped={"fable": {"reason": "limit", "at": T0, "until": T5, "tries": 0},
                      "opus": {"reason": "limit", "at": T0, "until": None, "tries": 1},
@@ -2029,6 +2041,82 @@ class ModelStatusTest(unittest.TestCase):
         self.assertEqual(self.lines(value)[-1], render.LIMIT_WAKEUP)
         self.assertIn("- Wake-up: none: no automatic wake-up is configured or possible",
                       render.status_md(self.limited(self.a_run(auto=False))))
+
+    def routed(self, *reviews: dict, passes: int = 2, **changes) -> dict:
+        """A run of schema 8 whose phase P1 is reviewed in round 1; two reviews when the change is sensitive."""
+        from gvidanto import models
+
+        entries = [{**item, "round": 1, "head_sha": SHA_TWO, "pass": number, "review_run": f"run-{number}",
+                    "routing": {"passes": passes}} for number, item in enumerate(reviews, start=1)]
+        value = at_stage("REVIEW")
+        value["policy"] = models.default_policy()
+        value["execution"]["phases"]["P1"].update({
+            "round": 1, "base_sha": SHA_BASE, "head_sha": SHA_TWO, "pr": 7, "reviews": entries,
+            "routing": {"round": 1, "base_sha": SHA_BASE, "head_sha": SHA_TWO,
+                        "risk": "sensitive" if passes == 2 else "normal",
+                        "reasons": [{"code": "security_path" if passes == 2 else "code", "files": ["src/a`b.py"],
+                                     "count": 3}],
+                        "files": 3, "lines": 9, "passes": passes, "authors": [{"model": "opus", "basis": "named"}]},
+            **changes,
+        })
+        return value
+
+    PASSED = {"verdict": "PASS", "criteria": [], "findings": [], "unverified": [], "model": {"named": "fable", "reported": None}}
+
+    def test_a_review_in_two_parts_is_shown_with_its_reason(self):
+        first = self.lines(self.routed())
+        self.assertIn("review 1 (1 of 2)", first[0])
+        (line,) = [item for item in first if item.startswith("Review: ")]
+        self.assertIn("risk sensitive: the path names access, secrets or security (`` src/a`b.py `` and 2 more)", line)
+        self.assertIn("Review 1 of 2 in this round", line)
+        self.assertIn("Order fable > opus > sonnet, from the built-in order for this risk; written by opus as named, "
+                      "not reported.", line)
+        self.assertTrue(line.endswith("Completed review rounds: 0 of at most 4."), line)
+        second = self.routed(self.PASSED)
+        self.assertIn("review 1 (2 of 2)", self.lines(second)[0])
+        text = "\n".join(self.lines(second))
+        self.assertIn("round 1, review 1 of 2 on `3333333`: PASS", text)
+        self.assertIn("(model named: fable; reported: not reported; not verified)", text)
+        data = render.waiting(second)["review"]
+        self.assertEqual((data["round"], data["pass"], data["passes"], data["risk"], data["order"]),
+                         (1, 2, 2, "sensitive", ["opus", "sonnet", "fable"]))
+        self.assertEqual((data["completed_rounds"], data["max_rounds"]), (0, 4))
+        self.assertEqual(data["authors"], [{"model": "opus", "basis": "named"}])
+        # One review a round is not numbered.
+        single = self.lines(self.routed(passes=1))
+        self.assertTrue(single[0].endswith("review 1"), single[0])
+        self.assertNotIn("in this round", "\n".join(single))
+
+    def test_the_file_of_the_run_names_the_risk_and_what_was_left_open(self):
+        minor = {"id": "R1", "severity": "minor", "category": "defect", "blocking": False, "path": "src/x.py",
+                 "line": 4, "impact": "A small fault.", "reproduce": "r", "expected": "e"}
+        idea = {**minor, "id": "R2", "severity": "suggestion", "impact": "An idea."}
+        style = {**idea, "id": "R3", "category": "style", "impact": "A taste."}
+        value = self.routed(self.PASSED, {**self.PASSED, "findings": [minor, idea, style]}, stage="MERGE_CHECK")
+        state.validate_state(copy.deepcopy(value))
+        text = render.status_md(value)
+        self.assertIn("- Risk of the change: sensitive (the path names access, secrets or security (`` src/a`b.py `` "
+                      "and 2 more)); reviews in a round: 2", text)
+        self.assertIn("- Left open by the last review, which never blocks a merge:\n", text)
+        left = text[text.index("- Left open by the last review"):]
+        self.assertIn("P2-R1 (minor, defect)", left)
+        self.assertIn("A small fault.", left)
+        self.assertIn("P2-R2 (suggestion, defect)", left)
+        self.assertNotIn("A taste.", left)  # style is not reported unless the owner asked for it
+        value["policy"]["review"].update(style="report", suggestions="ignore")
+        left = render.status_md(value)
+        left = left[left.index("- Left open by the last review"):]
+        self.assertIn("A taste.", left)
+        self.assertNotIn("An idea.", left)
+        self.assertIn("- Left open by the last review, which never blocks a merge: none", render.status_md(self.routed()))
+
+    def test_a_run_of_an_earlier_version_is_shown_without_any_of_it(self):
+        value = self.an_earlier_run()
+        value["execution"]["phases"]["P1"].update(rich()["execution"]["phases"]["P1"])
+        for text in (render.status_md(value), "\n".join(self.lines(value))):
+            for word in ("Risk of the change", "Left open", "Review: ", "Completed review rounds", "model named"):
+                self.assertNotIn(word, text)
+        self.assertIsNone(render.waiting(value)["review"])
 
     def test_a_finished_run_says_nothing_about_models(self):
         value = with_policy(planned())
