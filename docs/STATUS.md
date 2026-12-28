@@ -247,7 +247,7 @@ GitHub and local origins. No run of this version was driven by a real
 Manager, no real agent wrote a report in the new format in a run, and no
 host was given two models for one round (`docs/VERIFICATION.md`, section 13,
 with the steps for each live check). The number of tests and the result on
-the final commit: TBD-FINAL.
+the final commit: 2358 tests, OK, 3 skipped (section 13).
 
 | ID | State | Evidence |
 | --- | --- | --- |

@@ -705,17 +705,19 @@ review was made by a real agent. The four words mean what section 12 says.
 
 ### Checks of the final commit
 
-These ran for real, on Linux with Python 3.13, and say something about the
-module and its files, not about a host or an agent.
+These ran for real, on Linux with Python 3.13.18, in a clean clone from
+GitHub at commit `fa3d3ac`, the last one that changes the module, its tests
+or anything in the package; what follows it changes documents only. They say
+something about the module and its files, not about a host or an agent.
 
 | Check | Result |
 | --- | --- |
-| `python -m unittest discover -s tests` | TBD-FINAL |
-| `claude plugin validate .`, also with `--profile directory --strict`, with `CLAUDE_CONFIG_DIR` in a temporary directory | TBD-FINAL |
-| `python scripts/gvidanto.py doctor --allow-self` | TBD-FINAL |
-| `python scripts/gvidanto.py demo`, also with `--handover` | TBD-FINAL |
-| `python scripts/gvidanto.py acceptance` | TBD-FINAL |
-| `python scripts/gvidanto.py package --out <dir>`, twice, compared byte for byte | TBD-FINAL |
+| `python -m unittest discover -s tests` | 2358 tests, OK, 3 skipped |
+| `claude plugin validate .`, also with `--profile directory --strict`, with `CLAUDE_CONFIG_DIR` in a temporary directory | Passed, both, without a warning |
+| `python scripts/gvidanto.py doctor --allow-self` | 32 PASS, 0 FAIL, 5 NOT_RUN, 1 UNSUPPORTED; exit code 0 |
+| `python scripts/gvidanto.py demo`, also with `--handover` | OK, both (scripted roles) |
+| `python scripts/gvidanto.py acceptance` | OK, 4 of 4 scenarios |
+| `python scripts/gvidanto.py package --out <dir>`, twice, compared byte for byte | 75 files, the same bytes both times |
 
 Python 3.12 is run by the owner separately; no other version and no other
 system is claimed for this version.
