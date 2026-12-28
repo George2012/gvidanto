@@ -1,0 +1,547 @@
+"""The hooks of the host: what a failed turn and a session start may record, and for whom."""
+
+from __future__ import annotations
+
+import contextlib
+import io
+import json
+import subprocess
+import sys
+import unittest
+from pathlib import Path
+from typing import Any
+from unittest import mock
+
+from _engine_support import (  # noqa: F401  (setUpModule is called by unittest)
+    APP,
+    BYE,
+    Scenario,
+    before_schema_7,
+    plan_payload,
+    setUpModule,
+    survey_payload,
+    tree,
+    write,
+)
+from _support import LAUNCHER, ROOT
+
+from gvidanto import cli, hooks, models
+from gvidanto import lease as leases_module
+from gvidanto import recovery as recovery_module
+from gvidanto.errors import LeaseHeld, NotContinued, StaleRevision
+
+ONE = "session-one"
+TWO = "session-two"
+WAKE = "wake-up-session"
+HOUR = 3600
+#: What a host might put into the free text of an error. None of it may ever be stored.
+DETAILS = "SECRET-DETAIL-7f3a: the request was declined by the safety system; billing address 12 Example Road"
+
+
+class EventTest(unittest.TestCase):
+    def test_only_one_json_object_of_a_bounded_size_is_an_event(self) -> None:
+        self.assertEqual(hooks.parse_event(b'{"session_id": "s"}'), {"session_id": "s"})
+        for bad in (b"", b"not json", b"[1, 2]", b'"text"', b"7", b"null", b"\xff\xfe", b'{"a": 1} {"b": 2}',
+                    b"[" * 100000):
+            self.assertIsNone(hooks.parse_event(bad), bad[:20])
+        large = json.dumps({"session_id": "s", "error_details": "x" * hooks.MAX_INPUT_BYTES}).encode()
+        self.assertIsNone(hooks.parse_event(large))
+        self.assertEqual(hooks.MAX_INPUT_BYTES, 64 * 1024)
+
+    def test_the_hooks_file_runs_the_launcher_for_the_two_events_and_nothing_else(self) -> None:
+        found = json.loads((ROOT / "hooks" / "hooks.json").read_text(encoding="utf-8"))
+        self.assertEqual(sorted(found), ["hooks"])
+        self.assertEqual(sorted(found["hooks"]), ["SessionStart", "StopFailure"])
+        commands = {}
+        for event, groups in found["hooks"].items():
+            ((group,),) = (groups,)
+            self.assertEqual(sorted(group), ["hooks"])  # no matcher: every source of the event
+            (entry,) = group["hooks"]
+            self.assertEqual(sorted(entry), ["command", "timeout", "type"])
+            self.assertEqual(entry["type"], "command")
+            self.assertTrue(1 <= entry["timeout"] <= 30)
+            commands[event] = entry["command"]
+        launcher = 'python3 "${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py" hook '
+        self.assertEqual(commands, {"StopFailure": launcher + "stop-failure", "SessionStart": launcher + "session-start"})
+        self.assertEqual(hooks.EVENTS, {"stop-failure": "StopFailure", "session-start": "SessionStart"})
+
+    def test_the_kinds_of_an_interruption_are_a_closed_list(self) -> None:
+        self.assertEqual(recovery_module.INTERRUPTION_KINDS, (
+            "rate_limit", "authentication_failed", "oauth_org_not_allowed", "account_on_hold", "billing_error",
+            "invalid_request", "model_not_found", "server_error", "max_output_tokens", "cloud_credential_error",
+            "unknown",
+        ))
+
+
+class HookScenario(Scenario):
+    def fire(self, name: str, session: str = ONE, cwd: Any = None, **event: Any) -> dict[str, Any]:
+        """One event as the host sends it; the engine of the hook is the scenario's, with its clock."""
+        made: list[tuple[Path, str]] = []
+
+        def engine(project: Any, session: str) -> Any:
+            made.append((Path(project), session))
+            return self.engine(session=session)
+
+        payload = {"session_id": session, "cwd": str(self.project if cwd is None else cwd),
+                   "hook_event_name": hooks.EVENTS[name], "transcript_path": "/nowhere/transcript.jsonl", **event}
+        done = hooks.handle(name, json.dumps(payload).encode("utf-8"), engine=engine)
+        self.assertEqual(done["hook"], name)
+        for project, _ in made:
+            self.assertEqual(project, self.project)
+        return done
+
+    def started(self, session: str = ONE, **request: Any) -> Any:
+        request = {"text": "Add a farewell function", "simulate": True, "project": "demo-1", **request}
+        return self.note(self.engine(session=session).start(request))
+
+    def to_implement_as(self, session: str = ONE) -> Any:
+        result = self.started(session)
+        result = self.note(self.engine(session=session).submit(
+            "SURVEY", result.action["expected_revision"], json.dumps(survey_payload())))
+        answers = []
+        for question in result.action["inputs"]["questions"]:
+            choice = "grant" if question["kind"] == "permission" else "short"
+            answers.append({"id": question["id"], "choice": choice, "quote": f"I say {choice}"})
+        result = self.note(self.engine(session=session).submit(
+            "ASK_OWNER", result.action["expected_revision"], json.dumps({"answers": answers})))
+        result = self.note(self.engine(session=session).submit(
+            "PLAN", result.action["expected_revision"], json.dumps(plan_payload())))
+        result = self.note(self.engine(session=session).submit("SHOW_PLAN", result.action["expected_revision"], {}))
+        self.assertEqual(result.action["action"], "IMPLEMENT", result.action)
+        return result
+
+    def stored(self) -> dict[str, bytes]:
+        return tree(self.root)
+
+    def names(self, name: str) -> list[dict[str, Any]]:
+        return [{key: value for key, value in item.items() if key not in ("seq", "at", "revision", "v", "event")}
+                for item in self.events(name)]
+
+
+class StopFailureTest(HookScenario):
+    """A turn that ended with an API error: a rate limit is a usage limit of unknown scope, nothing else is one."""
+
+    def test_a_rate_limit_of_the_session_that_holds_the_run_is_recorded_once(self) -> None:
+        result = self.started()
+        done = self.fire("stop-failure", error="rate_limit", error_details=DETAILS)
+        self.assertEqual(done, {"hook": "stop-failure", "done": "limit_recorded"})
+        state = self.state()
+        limit = state["limit"]
+        self.assertEqual((limit["scope"], limit["source"], limit["session"], limit["until"]),
+                         ("unknown", "hook", ONE, None))
+        self.assertEqual(limit["revision"], result.action["expected_revision"])
+        self.assertEqual(state["wait"]["state"], "WAIT_LIMIT")
+        self.assertIsNone(state["lease"]["owner"])  # the stopped session cannot give the run back itself
+        self.assertEqual(self.names("limit_recorded"), [{"until": None, "scope": "unknown", "source": "hook"}])
+        self.assertEqual([item["reason"] for item in self.names("lease_released")], ["limit"])
+        # The same event again, or any other one of that session, changes nothing: it holds no lease now.
+        before = self.stored()
+        for error in ("rate_limit", "server_error"):
+            self.assertEqual(self.fire("stop-failure", error=error)["done"], "ignored")
+        self.assertEqual(self.fire("session-start", model="claude-opus-5-6")["done"], "ignored")
+        self.assertEqual(self.stored(), before)
+        status = self.engine().status()
+        self.assertIn("The limit covers: not known which models; the whole run waits.", status.text)
+        self.assertIn("the session that reached it, when it goes on by itself", status.text)
+
+    def test_other_errors_are_noted_by_their_kind_and_are_no_limit(self) -> None:
+        """Non-quota errors, a safety refusal included: only the kind is journalled, never a text of the host."""
+        self.started()
+        before = self.state()
+        kinds = ("server_error", "authentication_failed", "billing_error", "oauth_org_not_allowed", "account_on_hold",
+                 "invalid_request", "model_not_found", "max_output_tokens", "cloud_credential_error", "unknown")
+        for kind in kinds:
+            with self.subTest(kind=kind):
+                done = self.fire("stop-failure", error=kind, error_details=DETAILS)
+                self.assertEqual(done, {"hook": "stop-failure", "done": "interruption_recorded"})
+        # What is no word of the list is unknown: a refusal text, a missing field, a number.
+        for odd in ("content_filter: the request was declined", DETAILS, None, 429, ["rate_limit"], "RATE_LIMIT", ""):
+            self.assertEqual(self.fire("stop-failure", error=odd, error_details=DETAILS)["done"],
+                             "interruption_recorded")
+        self.assertEqual(self.names("interruption_recorded"),
+                         [{"kind": kind, "source": "hook"} for kind in kinds] + [{"kind": "unknown", "source": "hook"}] * 7)
+        after = self.state()
+        self.assertEqual(after, before)  # no limit, no wait, the lease where it was: the state did not move
+        self.assertEqual((after["limit"], after["lease"]["owner"]), (None, ONE))
+        self.assertEqual(self.names("limit_recorded"), [])
+        for name, data in self.stored().items():
+            for secret in (b"SECRET-DETAIL", b"safety system", b"Example Road", b"transcript"):
+                self.assertNotIn(secret, data, name)
+        # The run goes on as if nothing had been said.
+        self.assertEqual(self.note(self.engine(session=ONE).step()).action["action"], "SURVEY")
+
+    def test_a_hook_of_another_session_of_a_stale_one_or_of_another_project_changes_nothing(self) -> None:
+        other = self.base / "another project"
+        (other / "deep" / "inside").mkdir(parents=True)
+        self.assertIsNone(hooks.find_project(str(other)))
+        self.started()
+        before = self.stored()
+        cases: tuple[dict[str, Any], ...] = (
+            {"session": TWO},  # an unrelated session of the same project
+            {"session": "x"},  # no identifier of a session
+            {"session": "has space"},
+            {"cwd": other / "deep" / "inside"},  # a project without a run
+            {"cwd": self.base / "missing"},
+            {"cwd": "relative/path"},
+            {"cwd": 5},
+            {"hook_event_name": "Stop"},  # another event than the one the command is registered for
+        )
+        for case in cases:
+            for name, extra in (("stop-failure", {"error": "rate_limit"}), ("session-start", {"model": "opus"})):
+                with self.subTest(case=case, name=name):
+                    self.assertEqual(self.fire(name, **{**extra, **case})["done"], "ignored")
+        for data in (b"", b"not json", b"[]", b"{}", b'{"session_id": 5, "cwd": 7}'):
+            self.assertEqual(hooks.handle("stop-failure", data)["done"], "ignored")
+        self.assertEqual(hooks.handle("stop", b"{}")["reason"], "unknown_event")
+        self.assertEqual(self.stored(), before)
+        # A session whose lease ended is stale, and one whose lease was taken over even more so.
+        self.clock.advance(leases_module.AGENT_SECONDS + 1)
+        self.assertEqual(self.fire("stop-failure", error="rate_limit")["done"], "ignored")
+        self.note(self.engine(session=TWO).resume())
+        self.assertEqual(self.state()["lease"]["owner"], TWO)
+        held = self.stored()
+        self.assertEqual(self.fire("stop-failure", error="rate_limit")["done"], "ignored")
+        self.assertEqual(self.fire("session-start", model="opus")["done"], "ignored")
+        self.assertEqual(self.stored(), held)  # another Manager's live lease is never touched
+        # From inside the project, a phase work tree for example, the run is found.
+        self.assertEqual(hooks.find_project(str(self.root)), self.project)
+        self.assertEqual(self.fire("stop-failure", session=TWO, cwd=self.root, error="rate_limit")["done"],
+                         "limit_recorded")
+
+    def test_a_hook_that_lost_its_lease_between_its_check_and_its_record_ends_nobody_s_lease(self) -> None:
+        """The lease is checked on the state the record is saved on, not on an earlier read of it."""
+        self.to_implement_as(ONE)
+        hooked = self.engine(session=ONE)
+        real = hooked._record_limit
+
+        def record(*args: Any, **options: Any) -> bool:
+            # Between the hook's first look and its record, the owner records a limit from a terminal
+            # and resumes in a second session, which holds the run now.
+            self.engine(session="a-terminal").limit()
+            self.note(self.engine(session=TWO).resume())
+            return real(*args, **options)
+
+        hooked._record_limit = record  # type: ignore[method-assign]
+        data = json.dumps({"session_id": ONE, "cwd": str(self.project), "hook_event_name": "StopFailure",
+                           "error": "rate_limit"}).encode()
+        done = hooks.handle("stop-failure", data, engine=lambda project, session: hooked)
+        self.assertEqual(done["done"], "ignored")
+        state = self.state()
+        self.assertEqual((state["lease"]["owner"], state["limit"]), (TWO, None))
+        self.assertEqual([(item["owner"], item["reason"]) for item in self.names("lease_released")], [(ONE, "limit")])
+        self.assertEqual([item["source"] for item in self.names("limit_recorded")], ["owner"])
+        # A save that slips in after the hook's own read is a conflict, and the hook does nothing then either.
+        self.setUp()
+        self.to_implement_as(ONE)
+        hooked = self.engine(session=ONE)
+        real_save = hooked.store.save
+        raced: list[int] = []
+
+        def save(new: dict[str, Any], **options: Any) -> dict[str, Any]:
+            if not raced:
+                raced.append(1)
+                self.engine(session="a-terminal").pause()
+            return real_save(new, **options)
+
+        hooked.store.save = save  # type: ignore[method-assign]
+        done = hooks.handle("stop-failure", data, engine=lambda project, session: hooked)
+        self.assertEqual(done["done"], "ignored")
+        state = self.state()
+        self.assertEqual((state["lease"]["owner"], state["limit"], state["pause_requested"]), (ONE, None, True))
+
+    def test_a_hook_never_starts_a_run_and_never_ends_a_pause(self) -> None:
+        self.assertEqual(self.fire("stop-failure", error="rate_limit")["done"], "ignored")  # no run directory at all
+        self.assertFalse(self.root.exists())
+        self.started()
+        self.engine(session=ONE).pause()
+        self.assertEqual(self.fire("stop-failure", error="rate_limit")["done"], "limit_recorded")
+        state = self.state()
+        self.assertEqual((state["pause_requested"], state["limit"]["source"], state["grants"]), (True, "hook", []))
+        # The session comes back: the pause is the owner's, so nothing goes on by itself.
+        again = self.note(self.engine(session=ONE).step())
+        self.assertEqual((again.action["action"], again.state["wait"]), ("NONE", "PAUSED"))
+        self.assertEqual(self.names("limit_recovered"), [])
+        # An archived run is no run.
+        self.engine().archive({"quote": "Close it."})
+        self.assertEqual(self.fire("stop-failure", error="rate_limit")["done"], "ignored")
+
+    def test_a_run_without_a_model_policy_is_left_alone(self) -> None:
+        self.started()
+        path = self.root / "projects" / "demo-1" / "state.json"
+        stored = before_schema_7(json.loads(path.read_text(encoding="utf-8")))
+        stored["schema"] = 6
+        path.write_text(json.dumps(stored), encoding="utf-8")
+        before = self.stored()
+        for name, extra in (("stop-failure", {"error": "rate_limit"}), ("stop-failure", {"error": "server_error"}),
+                            ("session-start", {"model": "opus"})):
+            self.assertEqual(self.fire(name, **extra)["done"], "ignored")
+        self.assertEqual(self.stored(), before)
+
+    def test_whatever_fails_inside_the_hook_ends_as_ignored(self) -> None:
+        self.started()
+
+        def broken(project: Any, session: str) -> Any:
+            raise RuntimeError("the disk is gone")
+
+        data = json.dumps({"session_id": ONE, "cwd": str(self.project), "error": "rate_limit"}).encode()
+        self.assertEqual(hooks.handle("stop-failure", data, engine=broken),
+                         {"hook": "stop-failure", "done": "ignored", "reason": "error"})
+
+
+class SessionStartTest(HookScenario):
+    def test_the_family_of_the_model_is_kept_once_for_the_session_that_holds_the_run(self) -> None:
+        result = self.started()
+        self.assertEqual(self.fire("session-start", source="resume", model="claude-opus-5-6[1m]"),
+                         {"hook": "session-start", "done": "manager_recorded"})
+        manager = self.state()["recovery"]["manager"]
+        self.assertEqual((manager["model"], manager["source"], manager["session"]), ("opus", "hook", ONE))
+        self.assertEqual(self.names("manager_model"),
+                         [{"model": "opus", "source": "hook", "preferred": "fable", "applied": False}])
+        before = self.stored()
+        self.assertEqual(self.fire("session-start", source="compact", model="claude-opus-5-6")["done"], "unchanged")
+        for nothing in (None, "", 5, "the model; rm -rf /", "x" * 200):
+            self.assertEqual(self.fire("session-start", model=nothing)["done"], "ignored")
+        self.assertEqual(self.stored(), before)
+        self.assertIn("The Manager's model: opus, seen by a hook, not verified.", self.engine().status().text)
+        # What a hook saw outranks what the Manager says about the same session.
+        shown = self.note(self.engine(session=ONE, manager_model="fable").step())
+        self.assertEqual(self.state()["recovery"]["manager"]["model"], "opus")
+        self.assertEqual(len(self.names("manager_model")), 1)
+        # The result that was out when the hook saved is still taken.
+        self.note(self.engine(session=ONE).submit("SURVEY", result.action["expected_revision"],
+                                                  json.dumps(survey_payload())))
+        self.assertEqual(self.state()["prep"], "ASK")
+        self.assertEqual(shown.action["action"], "SURVEY")
+
+    def test_a_strict_run_refuses_the_session_a_hook_saw_on_another_model(self) -> None:
+        self.started(model_strict="opus")
+        self.fire("session-start", model="claude-sonnet-5-6")
+        with self.assertRaises(Exception) as caught:
+            self.engine(session=ONE).step()
+        self.assertIn("this session runs on sonnet", str(caught.exception))
+        # Saying something else on the command line does not outrank what the hook saw.
+        with self.assertRaises(Exception):
+            self.engine(session=ONE, manager_model="opus").step()
+        self.fire("session-start", model="claude-opus-5-6")
+        self.assertEqual(self.note(self.engine(session=ONE).step()).action["action"], "SURVEY")
+
+
+class NativeContinuationTest(HookScenario):
+    """The session a hook recorded the limit for calls the module again: it is running, so its limit is over."""
+
+    def test_the_limited_session_goes_on_by_itself_and_no_other_one_does(self) -> None:
+        result = self.to_implement_as(ONE)
+        self.fire("stop-failure", error="rate_limit")
+        self.assertEqual(self.state()["wait"]["state"], "WAIT_LIMIT")
+        # Another session only sees the limit.
+        other = self.note(self.engine(session=TWO).step())
+        self.assertEqual((other.action["action"], other.state["wait"]), ("NONE", "WAIT_LIMIT"))
+        self.assertEqual(self.names("limit_recovered"), [])
+        again = self.note(self.engine(session=ONE).step())
+        self.assertEqual((again.action["action"], again.action["inputs"]["action_id"]),
+                         ("IMPLEMENT", result.action["inputs"]["action_id"]))
+        (event,) = self.names("limit_recovered")
+        self.assertEqual((event["path"], event["attempt"], event["scope"], event["source"], event["until_recorded"]),
+                         ("native", 1, "unknown", "hook", False))
+        state = self.state()
+        self.assertEqual((state["limit"], state["lease"]["owner"], state["recovery"]["attempts"]), (None, ONE, 1))
+        self.assertEqual(state["wakeups"]["observed"], 0)  # no wake-up was involved
+        # The result of the agent that worked through the limit is taken once, for either revision.
+        write(Path(result.action["inputs"]["worktree"]) / "app.py", APP + BYE)
+        payload = json.dumps({"summary": "bye was added"})
+        done = self.note(self.engine(session=ONE).submit("IMPLEMENT", result.action["expected_revision"], payload))
+        self.assertEqual(done.action["action"], "REVIEW")
+        for revision in (result.action["expected_revision"], again.action["expected_revision"]):
+            self.assert_refused(StaleRevision, lambda: self.engine(session=ONE).submit("IMPLEMENT", revision, payload))
+        self.assertEqual(self.state()["recovery"]["attempts"], 0)  # an accepted result starts a new row
+
+    def test_the_result_handed_in_first_is_taken_and_then_the_session_goes_on(self) -> None:
+        result = self.to_implement_as(ONE)
+        self.fire("stop-failure", error="rate_limit")
+        write(Path(result.action["inputs"]["worktree"]) / "app.py", APP + BYE)
+        done = self.note(self.engine(session=ONE).submit(
+            "IMPLEMENT", result.action["expected_revision"], json.dumps({"summary": "bye was added"})))
+        # The result went in while the run was limited, and the same call ended the limit of this session.
+        self.assertEqual(done.action["action"], "REVIEW")
+        self.assertEqual([item["path"] for item in self.names("limit_recovered")], ["native"])
+        self.assertEqual(len(self.state()["execution"]["phases"]["P1"]["commits"]), 1)
+
+    def test_going_on_by_itself_is_bounded_and_manual_recovery_never_does_it(self) -> None:
+        self.to_implement_as(ONE)
+        for attempt in (1, 2, 3):
+            self.assertEqual(self.fire("stop-failure", error="rate_limit")["done"], "limit_recorded")
+            again = self.note(self.engine(session=ONE).step())
+            self.assertEqual((again.action["action"], self.state()["recovery"]["attempts"]), ("IMPLEMENT", attempt))
+        self.fire("stop-failure", error="rate_limit")
+        stuck = self.note(self.engine(session=ONE).step())
+        self.assertEqual((stuck.action["action"], stuck.state["wait"]), ("NONE", "WAIT_LIMIT"))
+        self.assertEqual(len(self.names("limit_recovered")), 3)
+        self.assertEqual(self.note(self.engine(session=ONE).resume()).action["action"], "IMPLEMENT")
+        self.assertEqual(self.state()["recovery"]["attempts"], 0)
+        # A run started with manual recovery: the same session stays limited until the owner resumes.
+        self.setUp()
+        self.started(recovery="manual")
+        self.fire("stop-failure", error="rate_limit")
+        self.assertEqual(self.note(self.engine(session=ONE).step()).state["wait"], "WAIT_LIMIT")
+        self.assertEqual(self.names("limit_recovered"), [])
+
+    def test_under_manual_operation_the_limited_session_does_not_go_on_by_itself(self) -> None:
+        """The owner refused wake-ups and was told that nothing recovers by itself: that holds for this path too."""
+        result = self.started()
+        result = self.note(self.engine(session=ONE).submit(
+            "SURVEY", result.action["expected_revision"], json.dumps(survey_payload())))
+        answers = []
+        for question in result.action["inputs"]["questions"]:
+            if question["kind"] == "permission":
+                choice = "refuse" if question["permission"] == "background" else "grant"
+            else:
+                choice = "short"
+            answers.append({"id": question["id"], "choice": choice, "quote": f"I say {choice}"})
+        planning = self.note(self.engine(session=ONE).submit(
+            "ASK_OWNER", result.action["expected_revision"], json.dumps({"answers": answers})))
+        self.assertEqual(planning.action["action"], "PLAN")
+        self.fire("stop-failure", error="rate_limit")
+        again = self.note(self.engine(session=ONE).step())
+        self.assertEqual((again.action["action"], again.state["wait"]), ("NONE", "WAIT_LIMIT"))
+        self.assertEqual(self.names("limit_recovered"), [])
+        self.assertIn("It can end by: /gvidanto:resume at any time.", again.text)
+        self.assertIn("manual (the owner chose manual operation)", again.text)
+        self.assertEqual(self.note(self.engine(session=ONE).resume()).action["action"], "PLAN")
+
+    def test_native_and_scheduled_recovery_at_once_recover_the_limit_once(self) -> None:
+        result = self.to_implement_as(ONE)
+        self.fire("stop-failure", error="rate_limit")
+        self.clock.advance(HOUR + 60)  # the cooldown is over: a wake-up may try as well
+        native = self.engine(session=ONE)
+        real_save = native.store.save
+        woken: list[Any] = []
+
+        def save(state: dict[str, Any], **options: Any) -> dict[str, Any]:
+            if not woken:
+                woken.append(self.note(self.engine(session=WAKE).continue_run()))
+            return real_save(state, **options)
+
+        native.store.save = save  # type: ignore[method-assign]
+        with self.assertRaises(LeaseHeld):
+            native.step()  # the wake-up saved first and holds the run now
+        self.assertEqual([item["path"] for item in self.names("limit_recovered")], ["wake-up"])
+        state = self.state()
+        self.assertEqual((state["lease"]["owner"], state["recovery"]["attempts"]), (WAKE, 1))
+        self.assertEqual(woken[0].action["inputs"]["action_id"], result.action["inputs"]["action_id"])
+        # The other order: the session went on first; the wake-up finds the run held and does nothing.
+        self.setUp()
+        self.to_implement_as(ONE)
+        self.fire("stop-failure", error="rate_limit")
+        self.clock.advance(HOUR + 60)
+        self.note(self.engine(session=ONE).step())
+        with self.assertRaises(NotContinued) as caught:
+            self.engine(session=WAKE).continue_run()
+        self.assertIn("another session holds the run", str(caught.exception))
+        self.assertEqual([item["path"] for item in self.names("limit_recovered")], ["native"])
+
+
+class InterruptedManagerTest(HookScenario):
+    """A Manager that stopped in the middle: with a hook the limit is on record, without one the lease ends."""
+
+    def test_with_a_hook_a_wake_up_takes_over_after_the_cooldown(self) -> None:
+        result = self.to_implement_as(ONE)
+        self.fire("stop-failure", error="rate_limit")
+        with self.assertRaises(NotContinued) as caught:
+            self.engine(session=WAKE).continue_run()
+        self.assertIn("it is tried again from", str(caught.exception))
+        self.clock.advance(HOUR + 60)
+        woken = self.note(self.engine(session=WAKE).continue_run())
+        self.assertEqual((woken.action["action"], woken.action["inputs"]["action_id"]),
+                         ("IMPLEMENT", result.action["inputs"]["action_id"]))
+        (event,) = self.names("limit_recovered")
+        self.assertEqual((event["path"], event["source"]), ("wake-up", "hook"))
+        # The first session comes back later: its limit is gone, and the run is held by the wake-up.
+        with self.assertRaises(LeaseHeld):
+            self.engine(session=ONE).step()
+
+    def test_without_a_hook_the_run_is_continued_after_the_lease_ended_with_the_same_action(self) -> None:
+        """A sudden stop with no hook and no limit record at all."""
+        result = self.to_implement_as(ONE)
+        before = self.state()
+        self.assertEqual((before["limit"], before["lease"]["owner"]), (None, ONE))
+        with self.assertRaises(NotContinued) as caught:
+            self.engine(session=WAKE).continue_run()
+        self.assertIn("another session holds the run", str(caught.exception))
+        self.clock.advance(leases_module.AGENT_SECONDS + 1)
+        woken = self.note(self.engine(session=WAKE).continue_run())
+        self.assertEqual((woken.action["action"], woken.action["inputs"]["action_id"]),
+                         ("IMPLEMENT", result.action["inputs"]["action_id"]))
+        self.assertEqual(woken.action["inputs"]["worktree"], result.action["inputs"]["worktree"])
+        state = self.state()
+        self.assertEqual((state["issued"]["count"], state["lease"]["owner"], state["operations"]),
+                         (2, WAKE, before["operations"]))
+        self.assertEqual([(item["action"], item["count"]) for item in self.names("action_reissued")],
+                         [("IMPLEMENT", 2)])
+        for name in ("limit_recorded", "limit_recovered", "write_intended"):
+            self.assertEqual(self.events(name), [], name)
+
+    def test_an_interrupted_subagent_is_issued_again_with_the_model_of_the_moment(self) -> None:
+        """The agent never answers: the same action comes again, and its model is chosen from what is on record now."""
+        result = self.to_implement_as(ONE)
+        self.assertEqual(result.action["inputs"]["model"], "fable")
+        # While the agent was out, fable was recorded as unavailable from a terminal.
+        self.engine(session="a-terminal").limit(model="fable", reason="unavailable")
+        self.clock.advance(leases_module.AGENT_SECONDS + 1)
+        again = self.note(self.engine(session=ONE).step())
+        self.assertEqual((again.action["inputs"]["action_id"], again.action["inputs"]["model"],
+                          again.action["inputs"]["model_fallbacks"]),
+                         (result.action["inputs"]["action_id"], "opus", ["sonnet"]))
+        self.assertEqual(self.state()["issued"]["count"], 2)
+        self.assertEqual(self.state()["recovery"]["last_models"]["implementer"], "opus")
+        self.assertEqual(self.names("model_switched"),
+                         [{"role": "implementer", "from": "fable", "to": "opus", "reason": "fallback"}])
+        self.assertEqual(models.ALIASES[0], "fable")
+
+
+class HookCommandTest(HookScenario):
+    """``gvidanto hook``: one event from standard input, nothing on standard output, exit code 0 whatever happens."""
+
+    def run_hook(self, name: str, data: bytes, *extra: str) -> subprocess.CompletedProcess[bytes]:
+        return subprocess.run([sys.executable, str(LAUNCHER), "hook", name, *extra], input=data,
+                              capture_output=True, check=False, cwd=str(self.base))
+
+    def event(self, **extra: Any) -> bytes:
+        return json.dumps({"session_id": ONE, "cwd": str(self.project), **extra}).encode("utf-8")
+
+    def test_the_launcher_records_the_limit_and_says_nothing(self) -> None:
+        self.started()
+        done = self.run_hook("stop-failure", self.event(hook_event_name="StopFailure", error="rate_limit",
+                                                        error_details=DETAILS))
+        self.assertEqual((done.returncode, done.stdout, done.stderr), (0, b"", b""))
+        limit = self.state()["limit"]
+        self.assertEqual((limit["scope"], limit["source"], limit["session"]), ("unknown", "hook", ONE))
+        told = self.run_hook("stop-failure", self.event(error="rate_limit"), "--json")
+        self.assertEqual(told.returncode, 0)
+        self.assertEqual(json.loads(told.stdout), {"hook": "stop-failure", "done": "ignored",
+                                                   "reason": "not_this_session"})
+
+    def test_nothing_makes_the_command_fail(self) -> None:
+        self.started()
+        before = self.stored()
+        cases = (
+            ("stop-failure", b""), ("stop-failure", b"\x00\xff garbage"), ("session-start", b"[]"),
+            ("stop-failure", b"x" * (hooks.MAX_INPUT_BYTES + 10)), ("no-such-event", self.event(error="rate_limit")),
+            ("session-start", self.event(model={"id": "opus"})), ("stop-failure", json.dumps({"cwd": "/"}).encode()),
+        )
+        for name, data in cases:
+            with self.subTest(name=name, data=data[:20]):
+                done = self.run_hook(name, data)
+                self.assertEqual((done.returncode, done.stdout, done.stderr), (0, b"", b""))
+        self.assertEqual(self.stored(), before)
+
+    def test_an_error_inside_the_handler_is_swallowed_by_the_command(self) -> None:
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(hooks, "handle", side_effect=RuntimeError("boom")), \
+                mock.patch.object(sys, "stdin", io.StringIO("{}")), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = cli.main(["hook", "stop-failure", "--json"])
+        self.assertEqual((code, out.getvalue(), err.getvalue()), (cli.EXIT_OK, "", ""))
+
+
+if __name__ == "__main__":
+    unittest.main()

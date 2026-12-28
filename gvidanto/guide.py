@@ -52,29 +52,101 @@ def command(args: Any, *, launcher_hint: str = DEFAULT_LAUNCHER, session: str | 
     return " ".join([launcher_hint, args[0], REPO_ARGUMENT, *owner, *args[1:]])
 
 
-def _run(args: Any, launcher_hint: str, session: str | None = None) -> list[str]:
+#: The sentence before the command of an action whose result names no model.
+_RUN_EXACTLY = "Run exactly this command and nothing else:"
+#: The same for the result of an agent that was given a model: one option may be added, and only that one.
+_RUN_WITH_MODEL = (
+    "Run exactly this command. You may add one thing at its end and nothing else: `--model <alias>`, naming the "
+    "model the subagent actually ran on (`inputs.model`, or the fallback the module told you to use). Leave it "
+    "out when you cannot tell; never guess:"
+)
+
+#: In a run with a model policy the commands the guide prints for ``step`` and ``submit`` take the model
+#: of the Manager's session. The guide says so itself, so that "exactly this command" and the skills agree.
+MANAGER_OPTION = (
+    "`--manager-model <identifier>` may be added to that command, and only when your system prompt or the host "
+    "states the model this session runs on. Leave it out otherwise; never guess."
+)
+_RUN_EXACTLY_OR_MANAGER = "Run exactly this command; nothing may be added to it but the option the next sentence names:"
+_RUN_WITH_MODEL_OR_MANAGER = (
+    "Run exactly this command. Only two things may be added at its end: the option the next sentence names, and "
+    "`--model <alias>`, naming the model the subagent actually ran on (`inputs.model`, or the fallback the module "
+    "told you to use). Leave `--model` out when you cannot tell; never guess:"
+)
+
+#: What the Manager never does about paid usage, whatever a prompt of the host offers.
+NO_PAID_USAGE = (
+    "Never accept a prompt to enable or to spend paid usage credits (extra usage), and never switch them on: "
+    "Gvidanto does not continue on paid usage. Record the model with the reason paid instead."
+)
+
+
+def _run(args: Any, launcher_hint: str, session: str | None = None, lead: str = _RUN_EXACTLY) -> list[str]:
     line = command(args, launcher_hint=launcher_hint, session=session)
     if line is None:
         return [_NO_COMMAND]
     return [
-        f"Run exactly this command and nothing else: {line}",
+        f"{lead} {line}",
         "If the shell answers that python3 does not exist, repeat the command with python, then with py -3.",
         "Then follow the guide of the answer.",
     ]
 
 
+def _model(inputs: Mapping[str, Any], launcher_hint: str, session: str | None) -> list[str]:
+    """What the Manager does about the model of the subagent; nothing for an action that names none."""
+    model = inputs.get("model")
+    records = inputs.get("limit_args")
+    own = records.get(model) if isinstance(records, dict) and isinstance(model, str) else None
+    if not isinstance(model, str) or not isinstance(own, dict):
+        return []
+    lines = [
+        f"Pass `inputs.model` ({model}) as the `model` parameter of the agent tool for this subagent. The module "
+        "chose it from the policy of the run: do not pick a model yourself.",
+        "If the host refuses that model for this account or organisation, or says that the usage limit of that "
+        "model is reached, do not try it again and do not choose another model yourself: record what happened "
+        "with the matching command below, and follow the answer. It names the model to use next, or says that "
+        "the run waits.",
+    ]
+    said = {
+        "limit": f"When the usage limit of {model} is reached",
+        "unavailable": f"When {model} is not offered to this account, organisation or host",
+        "paid": f"When {model} could only be used on paid usage credits",
+    }
+    for reason, text in said.items():
+        line = command(own.get(reason), launcher_hint=launcher_hint, session=session)
+        if line is not None:
+            lines.append(f"{text}, run exactly this command: {line}")
+    lines.append(NO_PAID_USAGE)
+    fallbacks = inputs.get("model_fallbacks")
+    if inputs.get("model_policy") == "strict":
+        lines.append(
+            f"The policy of this run is strict: only {model} is used and there is no fallback. When it cannot be "
+            "used, the run waits; never launch the subagent on another model."
+        )
+    elif isinstance(fallbacks, list) and fallbacks:
+        lines.append(
+            "The module falls back in this order when a model is recorded: " + ", ".join(str(item) for item in fallbacks)
+            + ". The commands for those models are in `inputs.limit_args`; use them the same way."
+        )
+    else:
+        lines.append(f"No other model of the policy can be used now: when {model} cannot be used, the run waits.")
+    return lines
+
+
 def _agent(action: Mapping[str, Any], launcher_hint: str, session: str | None = None) -> list[str]:
     inputs = action["inputs"]
     role = actions.spec_for(action["action"]).role
+    directive = _model(inputs, launcher_hint, session)
     return [
         f"Launch a NEW subagent of type `{inputs.get('agent')}` for the {role} "
         f"(use `{inputs.get('agent_fallback')}` when the plugin's agents are not listed). Never reuse a "
         "subagent of an earlier action.",
+        *directive,
         "Give it exactly the text of `inputs.prompt` as its task and nothing else: no summary, no opinion, "
         "no expected result and nothing of this conversation.",
         "When it has finished, write its final message unchanged to the file `inputs.result_file`. Do not "
         "correct, shorten or complete it.",
-        *_run(inputs.get("submit_args"), launcher_hint, session),
+        *_run(inputs.get("submit_args"), launcher_hint, session, _RUN_WITH_MODEL if directive else _RUN_EXACTLY),
         "If the module refuses the result, show the reason and launch a new subagent with the same prompt; "
         "do not repair the result yourself. The module counts the refusals: when it answers that the run is "
         "stopped for the owner, launch nothing more and show the stop.",
@@ -174,10 +246,41 @@ def _none(action: Mapping[str, Any], launcher_hint: str, session: str | None = N
     ]
 
 
+def _with_manager_option(steps: list[str]) -> list[str]:
+    """``steps`` with the one option named that a printed ``step`` or ``submit`` command may take."""
+    found: list[str] = []
+    for line in steps:
+        for lead, wider in ((_RUN_WITH_MODEL, _RUN_WITH_MODEL_OR_MANAGER), (_RUN_EXACTLY, _RUN_EXACTLY_OR_MANAGER)):
+            if line.startswith(lead + " "):
+                found += [wider + line[len(lead):], MANAGER_OPTION]
+                break
+        else:
+            found.append(line)
+    return found
+
+
 def for_action(
-    action: Mapping[str, Any], *, launcher_hint: str = DEFAULT_LAUNCHER, session: str | None = None
+    action: Mapping[str, Any], *, launcher_hint: str = DEFAULT_LAUNCHER, session: str | None = None,
+    manager_option: bool = False,
 ) -> list[str]:
-    """The steps of the Manager for ``action``, in order."""
+    """The steps of the Manager for ``action``, in order.
+
+    ``manager_option`` is set for a run with a model policy: the commands
+    for ``step`` and ``submit`` then name ``--manager-model`` as the one
+    option the Manager may add. A run without a policy gets the guide it
+    always had.
+    """
+    steps = _steps(action, launcher_hint, session)
+    if manager_option:
+        steps = _with_manager_option(steps)
+    notice = action["inputs"].get("model_notice")
+    if isinstance(notice, str) and notice:
+        # Said once, by the call that recorded the model of this session.
+        steps = ["Tell the user what `inputs.model_notice` says, once. Do not change the model yourself.", *steps]
+    return steps
+
+
+def _steps(action: Mapping[str, Any], launcher_hint: str, session: str | None) -> list[str]:
     name = action["action"]
     spec = actions.spec_for(name)
     if spec.actor == actions.ACTOR_AGENT:
@@ -213,5 +316,5 @@ def for_existing_run() -> list[str]:
     ]
 
 
-__all__ = ["DEFAULT_LAUNCHER", "FALLBACK_LAUNCHER", "REPO_ARGUMENT", "command", "for_action",
-           "for_existing_run", "for_status", "launcher_for"]
+__all__ = ["DEFAULT_LAUNCHER", "FALLBACK_LAUNCHER", "MANAGER_OPTION", "NO_PAID_USAGE", "REPO_ARGUMENT", "command",
+           "for_action", "for_existing_run", "for_status", "launcher_for"]

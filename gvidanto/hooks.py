@@ -1,0 +1,99 @@
+"""What a hook of the host tells the module (``gvidanto hook``).
+
+Claude Code runs the plugin's hooks (``hooks/hooks.json``) for every
+session, whether it has anything to do with Gvidanto or not. So a hook does
+nothing unless everything fits: the event names a session and a directory,
+that directory lies in a project with a run directory Git does not track,
+the project has an active run with a model policy, and the lease of that
+run is in force and held by exactly the session of the event. Then:
+
+* ``stop-failure`` (``StopFailure``: a turn ended with an API error): a
+  ``rate_limit`` is recorded as a usage limit of unknown scope; every other
+  error only leaves its kind in the journal. It is no usage limit.
+* ``session-start`` (``SessionStart``): the family of the session's model is
+  kept for the status.
+
+A hook never starts a run, grants nothing, clears no pause and touches no
+other session's lease. Of the event only the session, the directory, the
+kind of the error and the family of the model are used: no text of the host
+is stored. Whatever happens, the caller ends with exit code 0: the host
+ignores the output, and a hook must never break a session.
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any, Callable
+
+from gvidanto import workspace
+
+#: The largest event that is read; a larger one is ignored.
+MAX_INPUT_BYTES = 64 * 1024
+
+#: The events this module answers, by the name ``gvidanto hook`` takes, with the name the host gives them.
+EVENTS = {"stop-failure": "StopFailure", "session-start": "SessionStart"}
+
+
+def parse_event(data: bytes) -> dict[str, Any] | None:
+    """The event as one JSON object, or ``None`` for anything else."""
+    if len(data) > MAX_INPUT_BYTES:
+        return None
+    try:
+        found = json.loads(data.decode("utf-8"))
+    except (ValueError, RecursionError):
+        return None
+    return found if isinstance(found, dict) else None
+
+
+def find_project(cwd: Any) -> Path | None:
+    """The nearest directory at or above ``cwd`` that holds a run directory, or ``None``."""
+    if not isinstance(cwd, str) or not cwd or "\x00" in cwd:
+        return None
+    start = Path(cwd)
+    if not start.is_absolute() or not start.is_dir():
+        return None
+    for directory in (start, *start.parents):
+        if (directory / workspace.RUN_DIRECTORY).is_dir():
+            return directory
+    return None
+
+
+def _ignored(name: str, reason: str) -> dict[str, Any]:
+    return {"hook": name, "done": "ignored", "reason": reason}
+
+
+def handle(name: str, data: bytes, *, engine: Callable[..., Any] | None = None) -> dict[str, Any]:
+    """Act on one event; what was done, for ``--json``. Never raises."""
+    try:
+        return _handle(name, data, engine)
+    except BaseException as error:  # noqa: BLE001 - a hook never breaks the session that ran it
+        if isinstance(error, (KeyboardInterrupt, SystemExit)):
+            return _ignored(name, "interrupted")
+        return _ignored(name, "error")
+
+
+def _handle(name: str, data: bytes, engine: Callable[..., Any] | None) -> dict[str, Any]:
+    if name not in EVENTS:
+        return _ignored(name, "unknown_event")
+    event = parse_event(data)
+    if event is None:
+        return _ignored(name, "no_event")
+    if event.get("hook_event_name") not in (None, EVENTS[name]):
+        return _ignored(name, "other_event")
+    session = event.get("session_id")
+    project = find_project(event.get("cwd"))
+    if not isinstance(session, str) or project is None:
+        return _ignored(name, "no_run")
+    if engine is None:
+        from gvidanto.engine import Engine as engine  # imported here: most hooks end above this line
+    # An identifier that cannot name a manager is refused by the engine; the caller turns that into "ignored".
+    made = engine(project, session=session)
+    if name == "stop-failure":
+        done = made.hook_stop_failure(event.get("error"))
+    else:
+        done = made.hook_session_start(event.get("model"))
+    return {"hook": name, "done": done} if done != "ignored" else _ignored(name, "not_this_session")
+
+
+__all__ = ["EVENTS", "MAX_INPUT_BYTES", "find_project", "handle", "parse_event"]

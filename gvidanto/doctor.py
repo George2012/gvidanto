@@ -5,6 +5,12 @@ requests, runs only read-only Git commands, never fetches, and writes no
 file. A right that cannot be proven by reading is reported as unverified
 instead of being assumed.
 
+The private settings, the model policy of the next run and the means of
+recovery after a usage limit are read the same way: no directory or file
+is created, no model is asked, no hook is started, and nothing about
+billing is read. What only a request or a real limit would show is
+``NOT_RUN``.
+
 Statuses:
 
 ``PASS``         verified by an actual read or program run
@@ -15,6 +21,7 @@ Statuses:
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import sys
@@ -23,7 +30,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
-from gvidanto import __version__, paths, proc, workspace
+from gvidanto import __version__, config, models, paths, proc, workspace
 from gvidanto.errors import (
     Forbidden,
     GitError,
@@ -67,6 +74,18 @@ MIN_PYTHON = (3, 11)
 MIN_GIT = (2, 32)
 _GIT_VERSION = re.compile(r"\bgit version (\d+)\.(\d+)")
 INSTRUCTION_FILES = ("CLAUDE.md", "AGENTS.md")
+
+#: The hooks the plugin ships and the command of the module each one must start.
+HOOKS_FILE = Path("hooks") / "hooks.json"
+HOOK_EVENTS = {"StopFailure": "hook stop-failure", "SessionStart": "hook session-start"}
+HOOK_PROGRAM = "python3"
+MAX_HOOKS_BYTES = 64 * 1024
+SCHEDULE_TEMPLATE = Path("templates") / "scheduled-task.md"
+#: Said wherever a model is named: the module issues and records, it never selects or verifies.
+MODEL_SENTENCE = (
+    "Gvidanto cannot select or verify the model of a session: it tells the Manager which model to pass to a "
+    "subagent and records what the Manager or a hook reports"
+)
 
 
 @dataclass
@@ -188,7 +207,9 @@ class Doctor:
         plugin_root: Path | None = None,
         clock: Callable[[], str] = _utc_now,
         python_version: tuple[int, int, int] | None = None,
+        which: Callable[[str], str | None] = proc.which,
     ) -> None:
+        self._which = which
         self._runner = runner
         self._env = dict(env) if env is not None else dict(os.environ)
         self._plugin_root = plugin_root or paths.plugin_root()
@@ -226,6 +247,16 @@ class Doctor:
             self._skip(report, "project.repo", "project", "Git work tree", "Git is missing or too old")
 
         refused = any(cap.id == "project.identity" and cap.status == FAIL for cap in report.capabilities)
+        if refused:
+            for cap_id, area, title in (
+                ("settings.home", "settings", "Private settings directory"),
+                ("models.policy", "models", "Model policy of the next run"),
+            ):
+                self._skip(report, cap_id, area, title, "the target project was refused")
+        else:
+            self._check_settings(report, root or project or os.getcwd())
+        self._check_model_access(report)
+        self._check_recovery(report)
         if refused:
             self._skip(report, "github.repo", "github", "Repository access", "the target project was refused")
         elif offline:
@@ -397,6 +428,212 @@ class Doctor:
                     "no top-level bin/ directory; the module is started from scripts/",
                 )
             )
+
+    # -- settings and the model policy -----------------------------------------
+
+    def _with_env(self, argv: Any, **options: Any) -> Any:
+        """The runner for the settings module: its Git reads run like every other child of the diagnostics."""
+        if options.get("env") is None:
+            options["env"] = self._child_env
+        return self._runner(argv, **options)
+
+    def _check_settings(self, report: Report, project: str) -> None:
+        """Where the private settings are, whether each layer can be used, and what the next run would get.
+
+        Reads only: a missing directory or file is not created. A layer
+        that cannot be read or is not valid fails, because ``start``
+        refuses to go on with the defaults in its place.
+        """
+        try:
+            home = config.home(self._env)
+            resolved = config.resolve(Path(project), home=home, runner=self._with_env,
+                                      plugin_root=self._plugin_root, tolerant=True)
+        except (GvidantoError, OSError) as exc:
+            message = exc.message if isinstance(exc, GvidantoError) else type(exc).__name__
+            report.add(Capability(
+                "settings.home", "settings", "Private settings directory", FAIL,
+                f"{message}; a run is not started until this is corrected ({config.HOME_VARIABLE} must name an "
+                "absolute directory outside the project and the plugin, or be unset)", blocking=True,
+            ))
+            self._skip(report, "models.policy", "models", "Model policy of the next run",
+                       "the settings directory cannot be used")
+            return
+        exists = os.path.isdir(home)
+        report.add(Capability(
+            "settings.home", "settings", "Private settings directory", PASS,
+            f"{home} ({'exists' if exists else 'not created yet: it is made only when a setting is saved'}); "
+            "outside the project and the plugin, never committed",
+            data={"path": str(home), "exists": exists},
+        ))
+        unreadable = []
+        for name in config.LAYERS:
+            layer = resolved.layers[name]
+            title = "User settings" if name == "user" else "Project settings of this user"
+            data = {"layer": layer.status, "path": str(layer.path) if layer.path is not None else None}
+            if layer.status == "ok":
+                status, detail = PASS, f"{len(layer.settings)} setting(s) saved, revision {layer.revision}"
+            elif layer.status == "absent":
+                status, detail = PASS, "no file: the built-in defaults apply"
+            elif layer.status == "unavailable":
+                status, detail = NOT_RUN, layer.note or "not available here"
+            else:
+                # Not readable, stored for another project, or left behind by a change of the project's
+                # identity: ``start`` refuses each of them, so each fails here, with the step that works.
+                unreadable.append(name)
+                status = FAIL
+                detail = (
+                    "; ".join(layer.problems or [layer.note or f"the {name} layer cannot be used"])
+                    + ". A run is not started with it: the defaults are never taken in its place. What to do: "
+                    + (layer.remedy or f"remove the layer with `config reset --{name}`")
+                    + " (`/gvidanto:config`)"
+                )
+            report.add(Capability(f"settings.{name}", "settings", title, status, detail,
+                                  blocking=status == FAIL, data=data))
+        if unreadable:
+            self._skip(report, "models.policy", "models", "Model policy of the next run",
+                       "not resolved: the saved settings cannot be used (" + ", ".join(unreadable) + " layer)")
+            return
+        values = resolved.values
+        policy = resolved.policy()
+        strict = values["models.mode"] == "strict"
+        listed = [role for role in models.ROLES if values[f"roles.{role}"] is not None]
+        ignored = listed if strict else []
+        unenforced = ["manager"] if "manager" in listed and not strict else []
+        detail = "next run: " + config.policy_line(policy)
+        if ignored:
+            detail += "; the saved model lists of " + ", ".join(ignored) + " are ignored under the strict model"
+        if unenforced:
+            detail += ("; the model list of the manager cannot be enforced: the owner chooses the model of the "
+                       "Manager's session, and a session on another model is told so once")
+        detail += ". " + MODEL_SENTENCE + "."
+        report.add(Capability(
+            "models.policy", "models", "Model policy of the next run", PASS, detail,
+            data={
+                "mode": values["models.mode"],
+                "priority": list(policy["models"]["priority"]),
+                "return_preferred": bool(policy["models"]["return_preferred"]),
+                "recovery": "auto" if policy["recovery"]["auto"] else "manual",
+                "ignored_roles": ignored,
+                "unenforced_roles": unenforced,
+                "origins": {key: origin for key, origin in sorted(resolved.origins.items()) if origin != "default"},
+            },
+        ))
+
+    def _check_model_access(self, report: Report) -> None:
+        report.add(Capability(
+            "models.access", "models", "Models this account can use", NOT_RUN,
+            "not read: whether the account or its organisation offers each model, and how much of a usage limit "
+            "is left, shows only when a request is sent, and diagnostics send none. A model the host refuses is "
+            "passed over when the Manager records it (`limit --model`). " + MODEL_SENTENCE + ".",
+            unverified=True,
+        ))
+
+    # -- recovery ----------------------------------------------------------------
+
+    def _hooks(self) -> tuple[list[str], str | None]:
+        """The hook events of the shipped file that start the module, and what is wrong with the file."""
+        path = self._plugin_root / HOOKS_FILE
+        try:
+            with open(path, "rb") as handle:
+                data = handle.read(MAX_HOOKS_BYTES + 1)
+        except FileNotFoundError:
+            return [], f"{HOOKS_FILE.as_posix()} is missing from this copy"
+        except OSError as exc:
+            return [], f"{HOOKS_FILE.as_posix()} cannot be read ({exc.strerror or type(exc).__name__})"
+        if len(data) > MAX_HOOKS_BYTES:
+            return [], f"{HOOKS_FILE.as_posix()} is larger than {MAX_HOOKS_BYTES} bytes"
+        try:
+            value = json.loads(data.decode("utf-8"))
+        except (ValueError, RecursionError):
+            return [], f"{HOOKS_FILE.as_posix()} is not JSON text"
+        declared = value.get("hooks") if isinstance(value, dict) else None
+        found = []
+        for event, command in HOOK_EVENTS.items():
+            groups = declared.get(event) if isinstance(declared, dict) else None
+            commands = [
+                hook.get("command")
+                for group in (groups if isinstance(groups, list) else [])
+                if isinstance(group, dict) and isinstance(group.get("hooks"), list)
+                for hook in group["hooks"]
+                if isinstance(hook, dict) and hook.get("type") == "command"
+            ]
+            if any(isinstance(text, str) and text.startswith(HOOK_PROGRAM + " ") and text.endswith(command)
+                   for text in commands):
+                found.append(event)
+        missing = [event for event in HOOK_EVENTS if event not in found]
+        return found, (f"{HOOKS_FILE.as_posix()} does not start the module for " + ", ".join(missing)) if missing else None
+
+    def _check_recovery(self, report: Report) -> None:
+        """What recovery after a usage limit can rest on here. Nothing is started and nothing is asked."""
+        manual = (
+            "By hand: `/gvidanto:resume` continues at any time; `gvidanto limit [--until TIME] [--shared | --model "
+            "ALIAS]` records a limit; a scheduled task made from templates/scheduled-task.md wakes the run, and "
+            "only the owner creates it"
+        )
+        title = "Recovery hooks in this copy"
+        if paths.is_fallback_copy(self._plugin_root):
+            report.add(Capability(
+                "recovery.hooks", "recovery", title, UNSUPPORTED,
+                "a fallback installation has no hooks: a usage limit is recorded by hand (`gvidanto limit`), and the "
+                "model of the session is known only as the Manager reports it",
+                data={"events": []},
+            ))
+        else:
+            found, problem = self._hooks()
+            if problem is None:
+                report.add(Capability(
+                    "recovery.hooks", "recovery", title, PASS,
+                    f"{HOOKS_FILE.as_posix()} names " + " and ".join(found) + f"; each starts `{HOOK_PROGRAM} "
+                    "scripts/gvidanto.py hook ...`, which acts only for the session that holds the run",
+                    data={"events": found},
+                ))
+            else:
+                report.add(Capability(
+                    "recovery.hooks", "recovery", title, FAIL,
+                    problem + ": a usage limit is then recorded by hand (`gvidanto limit`)", data={"events": found},
+                ))
+            report.add(Capability(
+                "recovery.hooks_fired", "recovery", "The host runs the hooks", NOT_RUN,
+                "never observed by the module: whether this host fires StopFailure and SessionStart for a plugin, "
+                "and for which kinds of session, shows only in a live session. A limit can always be recorded by "
+                "hand (`gvidanto limit`)",
+                unverified=True,
+            ))
+            try:
+                program = self._which(HOOK_PROGRAM)
+            except OSError:
+                program = None
+            if program:
+                report.add(Capability(
+                    "recovery.python3", "recovery", "python3 for the hook command", PASS,
+                    f"{program} (found on PATH, not started); the session of the host may see another PATH",
+                    data={"path": program},
+                ))
+            else:
+                report.add(Capability(
+                    "recovery.python3", "recovery", "python3 for the hook command", FAIL,
+                    f"no program named {HOOK_PROGRAM} on PATH: the hook command fails and the host ignores it, so "
+                    "nothing is recorded automatically. A usage limit is then recorded by hand (`gvidanto limit`)",
+                    data={"path": None},
+                ))
+        report.add(Capability(
+            "recovery.usage_credits", "recovery", "Paid usage credits", NOT_RUN,
+            "not readable by a plugin: whether extra usage is switched on is the owner's setting (Claude settings, "
+            "Usage; `/usage-credits` in Claude Code). Gvidanto never enables, requests or spends paid credits, and a "
+            "model that would need them is passed over for the rest of the run when it is recorded (`limit --model "
+            "ALIAS --reason paid`)",
+            unverified=True,
+        ))
+        template = self._plugin_root / SCHEDULE_TEMPLATE
+        if template.is_file():
+            report.add(Capability("recovery.manual", "recovery", "Manual recovery steps", PASS,
+                                  manual + " (the template is in this copy)", data={"template": True}))
+        else:
+            report.add(Capability(
+                "recovery.manual", "recovery", "Manual recovery steps", FAIL,
+                manual + f"; {SCHEDULE_TEMPLATE.as_posix()} is missing from this copy, the two commands work without it",
+                data={"template": False},
+            ))
 
     # -- project -----------------------------------------------------------
 

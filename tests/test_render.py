@@ -25,7 +25,7 @@ SHA_TWO = "3333333ccccccccccccccccccccccccccccccccc"
 
 def base():
     return {
-        "schema": 6, "project_id": "reports-export", "revision": 0, "created_at": T0, "updated_at": T0,
+        "schema": 7, "project_id": "reports-export", "revision": 0, "created_at": T0, "updated_at": T0,
         "language": None, "timezone": None,
         "repo": {"host": None, "slug": None, "target": "main", "backend": "none", "push": False},
         "request": {"text": "Add report export", "plan_source": None, "plan_only": False, "requester": None,
@@ -39,6 +39,9 @@ def base():
         "loop_limits": {"same_error": 2, "fix_rounds": 3, "after_analysis": 1}, "issued": None, "limit": None,
         "answers": [],
         "wakeups": {"observed": 0, "last_at": None, "complete": True},
+        "policy": None,
+        "recovery": {"skipped": {}, "attempts": 0, "last_attempt_at": None, "exhausted": False, "manager": None,
+                     "last_models": {}},
     }
 
 
@@ -1499,7 +1502,8 @@ class DistinctWaitTest(Base):
         value = self.issued()
         value["wait"] = {"state": "WAIT_LIMIT", "since": T0, "observation": "the Claude usage limit was reached",
                          "next_step": "run /gvidanto:resume when the limit resets", "wake": "none", "actor": "owner", "deadline": None}
-        value["limit"] = {"at": T0, "until": None, "revision": 4}
+        value["limit"] = {"at": T0, "until": None, "revision": 4, "scope": "unknown", "source": "owner",
+                          "session": None}
         lines = self.text(value)
         self.assertEqual(lines[2], "The usage limit resets: unknown; run /gvidanto:resume when the limit resets.")
         self.assertEqual(lines[-1], render.NO_WAKEUP)
@@ -1838,6 +1842,192 @@ class OutsideWaitLineTest(Base):
         text = render.status_text(value)
         self.assertIn(render.NO_WAKEUP, text)
         self.assertNotIn(render.WAKEUP_AGREED, text)
+
+
+
+def with_policy(value: dict, **changes) -> dict:
+    """``value`` as a run started with a model policy: the built-in one with what a test changes."""
+    from gvidanto import models
+
+    policy = models.default_policy()
+    for key in ("mode", "priority", "return_preferred"):
+        if key in changes:
+            policy["models"][key] = changes.pop(key)
+    for key in ("auto", "max_attempts", "cooldown_minutes"):
+        if key in changes:
+            policy["recovery"][key] = changes.pop(key)
+    policy["roles"].update(changes)
+    value["policy"] = policy
+    return value
+
+
+class ModelStatusTest(unittest.TestCase):
+    """The model policy, the models passed over and the way out of a usage limit, from recorded facts."""
+
+    GRANT = {"kind": "background", "decision": "granted", "question_id": "G-background", "quote": "Yes.",
+             "scope": {"project_id": "reports-export", "repo": None, "branch": "main"}, "at": T0,
+             "expires_at": "2030-01-08T00:00:00Z"}
+
+    def a_run(self, agreed: str | None = "granted", **policy) -> dict:
+        value = with_policy(at_stage("IMPLEMENT"), **policy)
+        if agreed is not None:
+            value["grants"] = [dict(self.GRANT, decision=agreed,
+                                    expires_at=self.GRANT["expires_at"] if agreed == "granted" else None)]
+        return value
+
+    def limited(self, value: dict, **limit) -> dict:
+        value["wait"] = {"state": "WAIT_LIMIT", "since": T0, "observation": "the Claude usage limit was reached",
+                         "next_step": "run /gvidanto:resume when the limit resets", "wake": "none", "actor": "owner",
+                         "deadline": None}
+        value["limit"] = {"at": T0, "until": None, "revision": 4, "scope": "unknown", "source": "owner",
+                          "session": None, **limit}
+        return value
+
+    def lines(self, value: dict, now: str | None = None) -> list[str]:
+        state.validate_state(copy.deepcopy(value))
+        return render.status_text(value, now=now)[:-1].split("\n")
+
+    def test_a_run_without_a_policy_says_nothing_about_models(self):
+        value = at_stage("IMPLEMENT")
+        self.assertIsNone(value["policy"])
+        self.assertEqual(render.model_lines(value), [])
+        text = render.status_text(value)
+        for word in ("Models", "Recovery after", "Manager's model", "limit covers"):
+            self.assertNotIn(word, text)
+        self.assertEqual(sorted(render.waiting(value)), ["condition", "continue_with", "issued", "limit_until",
+                                                         "next_step", "observation", "since", "state", "wake_up"])
+        self.assertEqual(self.lines(self.limited(at_stage("IMPLEMENT")))[-1], render.NO_WAKEUP)
+
+    def test_the_policy_is_named_as_the_owner_set_it(self):
+        self.assertIn("Models: automatic order fable, opus, sonnet. The Manager's model is not known.",
+                      self.lines(self.a_run()))
+        self.assertIn("Models: custom order opus, haiku. The Manager's model is not known.",
+                      self.lines(self.a_run(mode="custom", priority=["opus", "haiku"])))
+        strict = self.lines(self.a_run(mode="strict", priority=["opus"], reviewer=["fable"]))
+        self.assertIn("Models: strict: opus; no other model is used. The Manager's model is not known and cannot "
+                      "be verified.", strict)
+        self.assertNotIn("Own lists", "\n".join(strict))  # a strict policy overrides the lists of the roles
+        own = self.lines(self.a_run(reviewer=["opus", "sonnet"], manager=["fable"]))
+        self.assertIn("Models: automatic order fable, opus, sonnet. Own lists: manager fable; reviewer opus, sonnet. "
+                      "The Manager's model is not known.", own)
+
+    def test_models_passed_over_and_the_manager_s_model_are_shown_as_recorded(self):
+        value = self.a_run()
+        value["recovery"].update(
+            skipped={"fable": {"reason": "limit", "at": T0, "until": T5, "tries": 0},
+                     "opus": {"reason": "limit", "at": T0, "until": None, "tries": 1},
+                     "sonnet": {"reason": "paid", "at": T0, "until": None, "tries": 0},
+                     "haiku": {"reason": "unavailable", "at": T0, "until": None, "tries": 0}},
+            manager={"model": "opus", "source": "hook", "session": "session-0001", "at": T0},
+        )
+        (line,) = [item for item in self.lines(value) if item.startswith("Models:")]
+        self.assertEqual(
+            line,
+            "Models: automatic order fable, opus, sonnet. Passed over: fable (usage limit, reset 2030-01-01 09:30 UTC "
+            "as recorded; recorded 2030-01-01 00:00 UTC); haiku (not available here; recorded 2030-01-01 00:00 UTC); "
+            "opus (usage limit, reset time unknown; recorded 2030-01-01 00:00 UTC); sonnet (only on paid usage "
+            "credits, which Gvidanto never spends; recorded 2030-01-01 00:00 UTC). The Manager's model: opus, seen by "
+            "a hook, not verified.",
+        )
+        value["recovery"]["manager"] = {"model": "other", "source": "reported", "session": None, "at": T0}
+        self.assertIn("The Manager's model: outside the supported families, reported by the session, not verified.",
+                      "\n".join(self.lines(value)))
+        data = render.waiting(value)["models"]
+        self.assertEqual((data["mode"], data["priority"], data["roles"], data["manager"]),
+                         ("auto", ["fable", "opus", "sonnet"], {}, {"model": "other", "source": "reported"}))
+        self.assertEqual(sorted(data["skipped"]), ["fable", "haiku", "opus", "sonnet"])
+
+    def test_recovery_is_automatic_only_within_an_agreement_that_is_in_force(self):
+        automatic = "Recovery after a usage limit: automatic within the wake-up agreement."
+        cases = (
+            (self.a_run(), None, automatic),
+            (self.a_run(), "2030-01-07T23:59:59Z", automatic),
+            (self.a_run(), "2030-01-08T00:00:00Z",
+             "Recovery after a usage limit: manual (the agreement to wake-ups ended); only /gvidanto:resume continues."),
+            (self.a_run(agreed="refused"), None,
+             "Recovery after a usage limit: manual (the owner chose manual operation); only /gvidanto:resume "
+             "continues."),
+            (self.a_run(agreed=None), None,
+             "Recovery after a usage limit: manual (no agreement to wake-ups is recorded); only /gvidanto:resume "
+             "continues."),
+            (self.a_run(auto=False), None,
+             "Recovery after a usage limit: manual (it is switched off for this run); only /gvidanto:resume "
+             "continues."),
+        )
+        for value, now, expected in cases:
+            with self.subTest(expected=expected, now=now):
+                self.assertIn(expected, self.lines(value, now))
+                mode = "automatic" if expected == automatic else "manual"
+                self.assertEqual(render.waiting(value, now)["recovery"]["mode"], mode)
+                self.assertEqual(render.manual_recovery(value, now) is None, mode == "automatic")
+        used = self.a_run(max_attempts=5)
+        used["recovery"].update(attempts=2, last_attempt_at=T0)
+        self.assertIn("Recovery after a usage limit: automatic within the wake-up agreement; automatic attempts "
+                      "used: 2 of 5.", self.lines(used))
+        used["recovery"].update(attempts=5, exhausted=True)
+        self.assertIn("Recovery after a usage limit: manual (automatic recovery was tried 5 times without a result); "
+                      "only /gvidanto:resume continues; automatic attempts used: 5 of 5.", self.lines(used))
+        self.assertEqual(render.waiting(used)["recovery"],
+                         {"mode": "manual", "reason": "automatic recovery was tried 5 times without a result",
+                          "attempts": 5, "max_attempts": 5, "exhausted": True})
+
+    def test_a_limit_names_what_it_covers_and_only_ways_out_that_exist(self):
+        resume = "/gvidanto:resume at any time"
+        unknown = self.lines(self.limited(self.a_run()))
+        self.assertIn(f"The limit covers: not known which models; the whole run waits. It can end by: {resume}; or a "
+                      "wake-up of the scheduled task you created, tried at most 3 times, 60 minutes apart.", unknown)
+        self.assertEqual(unknown[-1], render.LIMIT_WAKEUP)
+        self.assertNotIn(render.NO_WAKEUP, unknown)
+        dated = self.lines(self.limited(self.a_run(), until=T5, scope="shared"))
+        self.assertIn("The usage limit resets: 2030-01-01 09:30 UTC (as recorded).", dated)
+        self.assertIn(f"The limit covers: every model of the account. It can end by: {resume}; or a wake-up of the "
+                      "scheduled task you created once the recorded time has passed.", dated)
+        models_only = self.lines(self.limited(self.a_run(), scope="model", until=T5))
+        self.assertIn(f"The limit covers: the models of this run's policy. It can end by: {resume}; or a wake-up of "
+                      "the scheduled task you created once the recorded time has passed.", models_only)
+        # A wait for models with no time on record cannot end by itself: nothing is promised.
+        stuck = self.limited(self.a_run(), scope="model")
+        lines = self.lines(stuck)
+        self.assertIn(f"The limit covers: the models of this run's policy. It can end by: {resume}.", lines)
+        self.assertIn("Recovery after a usage limit: manual (no model of the run's policy has a recorded time at "
+                      "which it can be tried again); only /gvidanto:resume continues.", lines)
+        self.assertEqual(lines[-1], render.NO_WAKEUP)
+        self.assertIn("nothing watches this run", render.waiting(stuck)["wake_up"])
+        self.assertIn("- Wake-up: none: no automatic wake-up is configured or possible", render.status_md(stuck))
+        hook = self.lines(self.limited(self.a_run(), source="hook", session="session-0001"))
+        self.assertTrue(any(line.endswith("; or the session that reached it, when it goes on by itself.")
+                            for line in hook))
+        # Without the agreement, with recovery switched off, or after it gave up: only the owner's resume.
+        for value in (self.a_run(agreed="refused"), self.a_run(agreed=None), self.a_run(auto=False)):
+            lines = self.lines(self.limited(value))
+            self.assertIn(f"The limit covers: not known which models; the whole run waits. It can end by: {resume}.",
+                          lines)
+            self.assertEqual(lines[-1], render.NO_WAKEUP)
+            self.assertNotIn("Next check", "\n".join(lines))
+            self.assertIn("nothing watches this run", render.waiting(self.limited(value))["wake_up"])
+        # A time that passed the end of the agreement: nothing promises a wake-up any more.
+        late = self.lines(self.limited(self.a_run(), until=T5), now="2030-01-09T00:00:00Z")
+        self.assertEqual(late[-1], render.NO_WAKEUP)
+        # The data of the same facts, and the file of the run.
+        value = self.limited(self.a_run(), until=T5, scope="shared")
+        waiting_data = render.waiting(value)
+        self.assertEqual((waiting_data["condition"], waiting_data["limit_scope"], waiting_data["limit_until"]),
+                         ("WAIT_LIMIT", "shared", T5))
+        self.assertIn("while the agreement to wake-ups lasts, a wake-up of the owner's scheduled task tries again "
+                      "once the limit is over as recorded", waiting_data["wake_up"])
+        # The file of the run has no clock: its line holds while the agreement lasts, and names its end.
+        self.assertIn("- Wake-up: none by Gvidanto: while the agreement to wake-ups lasts (it ends 2030-01-08 00:00 "
+                      "UTC), a wake-up of the scheduled task you created tries again once the limit is over as "
+                      "recorded", render.status_md(value))
+        self.assertIn("while the agreement to wake-ups lasts", render.LIMIT_WAKEUP)
+        self.assertEqual(self.lines(value)[-1], render.LIMIT_WAKEUP)
+        self.assertIn("- Wake-up: none: no automatic wake-up is configured or possible",
+                      render.status_md(self.limited(self.a_run(auto=False))))
+
+    def test_a_finished_run_says_nothing_about_models(self):
+        value = with_policy(planned())
+        value["prep"] = "DONE"
+        self.assertNotIn("Models:", render.status_text(value))
 
 
 if __name__ == "__main__":

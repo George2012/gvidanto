@@ -10,7 +10,10 @@ Code on the web against a private sandbox repository. The schedule itself
 started the sessions; one of them continued and finished a run whose first
 session had been stopped, and the others refused as described below
 (`docs/VERIFICATION.md`, section 7). Pull-request events as triggers were not
-tried, and a local scheduled task was not run.
+tried, and a local scheduled task was not run. Since version 0.3.0 a wake-up
+may also continue a run that waits at a Claude usage limit; that recovery
+was exercised with a simulated clock only, and no schedule has continued a
+run from a real limit (`docs/VERIFICATION.md`, section 12).
 
 ## What the task does
 
@@ -20,9 +23,19 @@ module command, `gvidanto.py continue`, which checks its authority first:
 
 - a run of Gvidanto is active in this repository (never a new one: the handler
   has no way to start a run, and it never changes a permission);
-- the run is not archived, not paused by the owner and not waiting for a
-  Claude usage limit;
+- the run is not archived and not paused by the owner;
+- a run that waits at a Claude usage limit is continued only when it
+  recovers automatically (the default of a run started with 0.3.0 or later;
+  off with `--recovery manual` or the setting `recovery.auto`), the owner's
+  agreement to wake-ups is in force, and the limit may be tried again as
+  recorded: the recorded reset time has passed, or, with none recorded, the
+  cooldown (60 minutes by default). This is tried a bounded number of times
+  in a row (3 by default); after that only the owner continues, with
+  `/gvidanto:resume`. A run started with an earlier version is never
+  continued at a limit;
 - no other session holds the run (its lease is free or expired);
+- the session of the wake-up is not known to run on a model outside the
+  run's model order (see "The model of the task");
 - the run belongs to this repository (its recorded repository is the origin
   of the checkout);
 - the module runs from the installed plugin, not from the checked-out project.
@@ -64,12 +77,49 @@ must be and changes nothing.
    exists: a session opened on the head of another pull request (a fork) may
    load that head's `.claude/` hooks, skills and `CLAUDE.md`, which Gvidanto
    cannot prevent.
-2. A fallback check every hour while the project is active (for example the
-   cron expression `0 * * * *`), so that a missed event delays the run by at
-   most an hour.
+2. A check every hour while the project is active (for example the cron
+   expression `0 * * * *`). Hourly is the recommendation: a missed event, or
+   a usage limit that has reset, then delays the run by at most an hour.
+   Claude Code documents hourly as the shortest interval of a schedule.
 
-Wake-ups cost usage of your Claude plan. Choose the fallback interval
-accordingly; a longer one is fine for a slow project.
+A longer interval is fine for a slow project. Gvidanto has no setting for
+the interval, because it creates and controls no schedule.
+
+## The model of the task
+
+A scheduled task runs on **one** model, which you pin when you create it.
+That has consequences Gvidanto cannot work around:
+
+- **Pin a backup, not the first choice.** When the run's order starts with
+  `fable` (the default order is `fable`, `opus`, `sonnet`), pin `opus` or
+  `sonnet`. The wake-ups then still work while the first model is at its
+  limit, and the agents are given the first usable model of the run's order
+  whatever the task runs on.
+- **The pinned model must be in the run's order.** When the session of a
+  wake-up is known to run on a model the run does not list, the handler
+  continues nothing and says so. A run with a strict model
+  (`--strict-model`, `models.strict`) needs the task pinned to exactly that
+  model.
+- **One pinned model is not a fallback chain.** While the task's own model
+  is at its limit, no wake-up of that task can do anything. The run then
+  waits for the next wake-up after the reset, or for `/gvidanto:resume`.
+  Change the task's model yourself when that is what you want; Gvidanto
+  cannot see or change it.
+
+Which model a session runs on is known to Gvidanto only as far as the
+session reports it or a hook of the plugin saw it; it is never verified.
+
+## Costs
+
+Every wake-up opens a session and uses usage of your Claude plan, also one
+that finds nothing to do. Gvidanto never enables or spends paid usage
+credits and never switches to API credentials, but it cannot read the
+billing settings of your account. Before you leave a task running
+unattended, check them: `/usage-credits` in Claude Code opens Settings >
+Usage on claude.ai (in a team or enterprise organisation, the
+administrator's usage settings). If extra usage is switched on there, the
+account goes on at a cost when the plan's limit is reached, and nothing in
+Gvidanto can notice or stop that; switch it off there.
 
 ## Create it
 
@@ -78,7 +128,8 @@ page of Claude Code on the web) with:
 
 - **Repository:** the repository of the project, with the Gvidanto plugin
   installed for the session.
-- **Triggers:** the pull-request events above, plus the hourly fallback.
+- **Model:** one model of the run's order, as described above.
+- **Triggers:** the pull-request events above, plus the hourly check.
 - **Prompt** (copy it as it is; it contains no project text):
 
   ```text
@@ -108,8 +159,8 @@ the owner names, or 7 days after the answer. A refusal is manual operation.
 ## Disable it
 
 When the run is done, archived or paused for long, disable or delete the task
-on the same page or with `/schedule`. A paused run stays paused: wake-ups only
-report that the owner paused it.
+on the same page or with `/schedule`. A paused run stays paused, also after
+a usage limit has reset: wake-ups only report that the owner paused it.
 
 ## What Gvidanto reports at completion
 

@@ -25,6 +25,7 @@ listed separately in the [verification report](VERIFICATION.md).
 | P7 Scheduled recovery in the cloud | Recovery by a real schedule done (run A, version 0.1.1); the remaining live refusals, the manual recovery in a fresh clone and the shutdown of the schedule done with version 0.1.3 (`docs/VERIFICATION.md`, section 9); Linux on the commit of version 0.1.4 (section 10) | A run started and stopped by the owner in a cloud session was taken over by a session the hourly schedule started, in a fresh checkout, and finished with every write made once (`docs/VERIFICATION.md`, section 7); what the cloud runs showed is fixed or listed; version 0.1.2 |
 | P8 Hardening | Implemented, with regressions; the live re-check of the affected P6 and P7 scenarios made with version 0.1.3 (section 9, with what it did not show); the Linux run made on the commit of version 0.1.4 (section 10) | Waits for checks and for a review with deadlines, the owner's decision about wake-ups at the start, the checks of the merge commit, the Planner on the target as fetched, refused results and a blocked Implementer recorded, a usage limit that ends the lease, two stops that name the ways on, state schema 6; version 0.1.3. Version 0.1.4 adds the skill `version` and three corrections of the waits (D-104) |
 | P9 Release and directory submission | Release part implemented (version 0.2.0, on top of the fixes of version 0.1.5). The submission to the directory has not been made: it needs the owner's fresh, explicit approval (D-112) | The source passes the local checks of the plugin directory in the strict profile; the listing data, the privacy and the security page; the README as the listing with three examples run live, and version 0.2.0 with the upgrade and the roll-back checked, both on commits of the phase made before its rebase onto version 0.1.5; the texts and the one stop that said something untrue corrected (D-109); the acceptance and the verdicts, on the tree before the rebase (`docs/VERIFICATION.md`, section 11) |
+| P10 Model recovery and configuration (version 0.3.0) | Implemented, simulated; live checks not run (`docs/VERIFICATION.md`, section 12) | A model policy per run with the default order `fable`, `opus`, `sonnet`, a model named for every agent action, limits recorded by their reach, a wait only when no permitted model is left, automatic recovery by a wake-up inside the owner's agreement and bounded, hooks that record a rate limit and the session's model, optional settings with `/gvidanto:config`, state schema 7 |
 
 ## P0 criteria
 
@@ -219,6 +220,25 @@ branch.
 | P9-AC4 | Done on Windows on `fdaa34f` (four Python versions) and on `2d031c1` (Python 3.13, in the acceptance), commits of the branch before its rebase onto version 0.1.5; the suite on the rebased release head, Linux and GitHub are to be recorded outside this commit | Section 11: the suite on Python 3.12, 3.13, 3.14 and 3.15.0rc2, the packaging tests, `demo --handover`, `acceptance` with its four scenarios, the package built twice with identical bytes and its contents read, the package installed in a clean profile and compared with a clone's installation. To be recorded with the pull request and on the build-notes branch, because they follow the last commit: the same commands on the merged head, the run on Linux, and the installation from GitHub compared with the package |
 | P9-AC5 | Done | Section 11, "Verdicts": supervised local use GO; unattended merges GO for a repository without branch rules, as in the trials, NO-GO beyond; scheduled recovery GO for the scope of the trial; CI handling NO-GO as proven behaviour; readiness for the directory GO for the submission, which needs the owner's fresh, explicit approval (D-112) |
 
+## P10 criteria
+
+**Every row is simulated**: scripted roles, a fake clock, synthetic hook
+events, the simulator of GitHub and local origins, on Linux in the cloud
+session that developed the version. No usage limit was reached, no host
+fired a hook, no scheduled task was created for it, the plugin of this
+version drove no run, and nothing ran in a terminal, desktop or background
+session or on Windows or macOS (`docs/VERIFICATION.md`, section 12, with the
+steps for each live check).
+
+| ID | State | Evidence |
+| --- | --- | --- |
+| P10-AC1 | Done (simulated) | D-117. `gvidanto/models.py`, `gvidanto/recovery.py` (`_choice`, `_model_inputs`, `_apply_manager`, `_strict_problem`), `gvidanto/guide.py` (`_model`), the options `--models`, `--strict-model`, `--manager-model` and `submit --model`; `tests/test_models.py`, `tests/test_engine_recovery.py` (`ModelDirectiveTest`, `ManagerModelTest`), `tests/test_guide.py`, `tests/test_definitions.py`. Not shown: that a host accepts the alias, or which model ran |
+| P10-AC2 | Done (simulated) | D-118. `gvidanto/state.py` (schema 7: `policy`, `recovery`, the scope, source and session of `limit`), `gvidanto/recovery.py` (`limit`, `_limit_model`, `models_ready`, `record_hold`); `tests/test_engine_recovery.py` (`ModelDirectiveTest`, `HeldResultTest`, `EarlierRunTest`), `tests/test_state.py`, `tests/test_cli.py` |
+| P10-AC3 | Done (simulated: the wake-up is the test calling `continue`; no schedule existed) | D-119. `gvidanto/engine.py` (`continue_run`), `gvidanto/recovery.py` (`_recovery_allowed`, `_limit_ready`, `_recover`), `gvidanto/survey.py` (the question about wake-ups says what it covers), `gvidanto/render.py`; `tests/test_engine_recovery.py` (`WakeUpRecoveryTest`, `RaceTest`, `FreshCloneTest`, `StageTest`), `tests/test_survey.py`, `tests/test_render.py` |
+| P10-AC4 | Done (simulated with synthetic events: no host fired a hook) | D-120. `hooks/hooks.json`, `gvidanto/hooks.py`, the command `hook`, `gvidanto/recovery.py` (`hook_stop_failure`, `hook_session_start`, `_native_recovery`); `tests/test_hooks.py` |
+| P10-AC5 | Done (Linux; the Windows and macOS locations were not run; the skill was not invoked in a session) | D-121. `gvidanto/config.py`, `gvidanto/configcli.py`, `skills/config/SKILL.md`; `tests/test_config.py`, `tests/test_configcli.py`, `tests/test_engine_recovery.py` (`StartSettingsTest`), `tests/test_definitions.py`; `tests/_support.py` sets `GVIDANTO_CONFIG_HOME`, so no test reads the developer's own settings |
+| P10-AC6 | Done (simulated; the documents) | D-122, D-123. `gvidanto/report.py`, `gvidanto/doctor.py`, `gvidanto/render.py` (`model_lines`); `tests/test_report.py`, `tests/test_doctor.py`, `tests/test_render.py`, `tests/test_engine_recovery.py` (`NoPaidContinuationTest`); `README.md`, `docs/GUIDE.md` ("Models, usage limits and recovery", "Settings"), `templates/scheduled-task.md`, `docs/VERIFICATION.md` (section 12), checked by `tests/test_docs.py` |
+
 ## Known gaps
 
 - macOS was not available. Linux and Python 3.11 ran in one cloud session
@@ -280,9 +300,30 @@ branch.
   pull request that somebody re-opened after the run's merge is not looked at
   again.
 - The Claude usage limit is not observed by the module: it is recorded with
-  `gvidanto limit` (no skill runs that command), and its reset time is shown
-  only when one was given. A real usage limit was not exercised; the tests
-  simulate the clock (`docs/CAPABILITIES.md`).
+  `gvidanto limit` by the owner, by the Manager when an action names the
+  command for a model the host refused (the skills `start`, `resume` and,
+  since 0.3.0, `continue` approve it), or by the plugin's hook after a turn
+  that ended with a rate-limit error. Its reset time is known only when one
+  was given: the host documents none that a program can read. A real usage
+  limit was not exercised; the tests simulate the clock
+  (`docs/CAPABILITIES.md`).
+- Models (0.3.0): the module names an alias for a subagent and cannot select
+  or verify any model. Which model an agent or the Manager ran on is recorded
+  as reported or as seen by a hook. Where an organisation blocks a model the
+  host may use another one without the module knowing. The Manager's own
+  model is switched only by the owner.
+- Automatic recovery (0.3.0) depends on a scheduled task the owner creates
+  and the module cannot see; a task has one pinned model. Recovery from a
+  usage limit by a real schedule, the hooks fired by a host, and a session
+  that goes on by itself at the reset were not run live.
+- The hooks exist only in the plugin: not in the fallback installation, and
+  not where `python3` is not on `PATH`.
+- Settings (0.3.0) are files of the user's account: a process with
+  unrestricted shell access under that account can edit them. They do not
+  travel to a cloud session. Their locations on Windows and macOS were not
+  run.
+- Billing is outside the plugin: it cannot read whether paid usage credits
+  are on, and `doctor` reports the item as `NOT_RUN`.
 - The expert's independence is checked by identifiers: the module refuses a
   report from the Reviewer or the Implementer of the phase, but that the
   Manager really launched a new subagent rests on the skills' instruction.
@@ -518,7 +559,10 @@ branch.
 
 ## Next step
 
-P8 and its follow-up are merged (0.1.4). The live checks that were open in
+Version 0.3.0 (P10) adds the model policy, recovery after a usage limit and
+the optional settings; its evidence is simulated, and its live checks are
+listed in `docs/VERIFICATION.md`, section 12, for the owner to run or to
+leave. P8 and its follow-up are merged (0.1.4). The live checks that were open in
 P7 and the live re-check of P8 were made in one supervised run with version
 0.1.3, the owner disabled the schedule at its end, and the suite ran on
 Linux on the commit of 0.1.4, where `/gvidanto:version` was tried in a live

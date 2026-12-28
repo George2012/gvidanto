@@ -381,5 +381,129 @@ class WholeCatalogueTest(unittest.TestCase):
                     self.assertNotIn(word, text)
 
 
+
+class ModelDirectiveTest(unittest.TestCase):
+    """An agent action that names a model: what the Manager passes, records and never does."""
+
+    #: The guide of an agent action that names no model, as every earlier version gave it, word for word.
+    BEFORE = [
+        "Launch a NEW subagent of type `gvidanto:planner` for the planner (use `gvidanto-planner` when the plugin's "
+        "agents are not listed). Never reuse a subagent of an earlier action.",
+        "Give it exactly the text of `inputs.prompt` as its task and nothing else: no summary, no opinion, no "
+        "expected result and nothing of this conversation.",
+        "When it has finished, write its final message unchanged to the file `inputs.result_file`. Do not correct, "
+        "shorten or complete it.",
+        'Run exactly this command and nothing else: python3 "${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py" submit '
+        '--repo "${CLAUDE_PROJECT_DIR}" --action SURVEY --revision 3 --result-file '
+        ".gvidanto/run/demo-1/results/survey-r1.json --json",
+        "If the shell answers that python3 does not exist, repeat the command with python, then with py -3.",
+        "Then follow the guide of the answer.",
+        "If the module refuses the result, show the reason and launch a new subagent with the same prompt; do not "
+        "repair the result yourself. The module counts the refusals: when it answers that the run is stopped for "
+        "the owner, launch nothing more and show the stop.",
+    ]
+
+    @staticmethod
+    def records(*names: str) -> dict[str, Any]:
+        return {name: {reason: ["limit", "--model", name, "--reason", reason, "--json"]
+                       for reason in ("limit", "unavailable", "paid")} for name in names}
+
+    def directed(self, **changes: Any) -> dict[str, Any]:
+        values = {"model": "fable", "model_fallbacks": ["opus", "sonnet"], "model_policy": "auto",
+                  "model_preferred": "fable", "limit_args": self.records("fable", "opus", "sonnet")}
+        values.update(changes)
+        return agent(**values)
+
+    def test_an_action_without_a_model_has_the_guide_it_always_had(self) -> None:
+        self.assertEqual(guide.for_action(agent()), self.BEFORE)
+        # A model without the commands to record a refusal, or the other way round, names nothing either.
+        self.assertEqual(guide.for_action(agent(model="opus")), self.BEFORE)
+        self.assertEqual(guide.for_action(agent(limit_args=self.records("opus"))), self.BEFORE)
+        self.assertEqual(guide.for_action(agent(model="opus", limit_args={"fable": {}})), self.BEFORE)
+
+    def test_the_model_is_passed_and_a_refusal_is_recorded_not_worked_around(self) -> None:
+        lines = guide.for_action(self.directed(), session="session-one")
+        text = "\n".join(lines)
+        self.assertEqual(lines[0], self.BEFORE[0])
+        self.assertIn("Pass `inputs.model` (fable) as the `model` parameter of the agent tool for this subagent.",
+                      lines[1])
+        self.assertIn("do not pick a model yourself", lines[1])
+        self.assertIn("do not try it again and do not choose another model yourself", lines[2])
+        launcher = 'python3 "${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py" limit --repo "${CLAUDE_PROJECT_DIR}" '
+        for reason, said in (("limit", "When the usage limit of fable is reached"),
+                             ("unavailable", "When fable is not offered to this account, organisation or host"),
+                             ("paid", "When fable could only be used on paid usage credits")):
+            self.assertIn(f"{said}, run exactly this command: {launcher}--session session-one --model fable "
+                          f"--reason {reason} --json", lines)
+        self.assertIn(guide.NO_PAID_USAGE, lines)
+        self.assertIn("The module falls back in this order when a model is recorded: opus, sonnet. The commands for "
+                      "those models are in `inputs.limit_args`; use them the same way.", lines)
+        # The result is handed in with the command of every action, and one option may be added to it.
+        (submit,) = [line for line in lines if " submit " in line]
+        self.assertTrue(submit.startswith("Run exactly this command. You may add one thing at its end and nothing "
+                                          "else: `--model <alias>`"), submit)
+        self.assertIn("Leave it out when you cannot tell; never guess:", submit)
+        self.assertTrue(submit.endswith("--result-file .gvidanto/run/demo-1/results/survey-r1.json --json"))
+        self.assertEqual(lines[-1], self.BEFORE[-1])
+        for word in ("accept the prompt", "enable extra usage to continue", "buy", "upgrade"):
+            self.assertNotIn(word, text.lower())
+
+    def test_a_strict_policy_and_a_last_model_have_no_fallback(self) -> None:
+        strict = guide.for_action(self.directed(model="opus", model_fallbacks=[], model_policy="strict",
+                                                model_preferred="opus", limit_args=self.records("opus")))
+        self.assertIn("The policy of this run is strict: only opus is used and there is no fallback. When it cannot "
+                      "be used, the run waits; never launch the subagent on another model.", strict)
+        self.assertNotIn("falls back", "\n".join(strict))
+        last = guide.for_action(self.directed(model="sonnet", model_fallbacks=[], limit_args=self.records("sonnet")))
+        self.assertIn("No other model of the policy can be used now: when sonnet cannot be used, the run waits.", last)
+
+    def test_a_command_that_cannot_be_trusted_is_not_printed(self) -> None:
+        records = self.records("fable")
+        records["fable"]["paid"] = ["limit", "--model", "fable; rm -rf /", "--json"]
+        lines = guide.for_action(self.directed(model_fallbacks=[], limit_args=records))
+        self.assertEqual(len([line for line in lines if " limit " in line and "exactly this command" in line]), 2)
+        self.assertNotIn("rm -rf", "\n".join(lines))
+
+    def test_a_run_with_a_policy_is_told_where_the_manager_s_model_may_be_added(self) -> None:
+        """The skills name the option for their own command; for every later one the guide does."""
+        plain = guide.for_action(agent(), manager_option=True)
+        self.assertEqual(plain[3], "Run exactly this command; nothing may be added to it but the option the next "
+                         "sentence names:" + self.BEFORE[3][len("Run exactly this command and nothing else:"):])
+        self.assertEqual(plain[4], guide.MANAGER_OPTION)
+        self.assertEqual(plain[:3] + plain[5:], self.BEFORE[:3] + self.BEFORE[4:])
+        self.assertIn("only when your system prompt or the host states the model", guide.MANAGER_OPTION)
+        self.assertIn("never guess", guide.MANAGER_OPTION)
+        directed = guide.for_action(self.directed(), manager_option=True)
+        (submit,) = [line for line in directed if " submit " in line]
+        self.assertTrue(submit.startswith("Run exactly this command. Only two things may be added at its end: the "
+                                          "option the next sentence names, and `--model <alias>`"), submit)
+        self.assertEqual(directed[directed.index(submit) + 1], guide.MANAGER_OPTION)
+        self.assertNotIn("and nothing else:", submit)
+        # Every command for step and submit says so, and no other command does: limit, answer and order
+        # take no such option.
+        for action in (make("PREPARE_PHASE", phase_id="P1"), make("SHOW_PLAN", {"submit_args": SUBMIT}),
+                       make("ASK_OWNER", {"submit_args": SUBMIT, "questions": []})):
+            lines = guide.for_action(action, manager_option=True)
+            self.assertEqual(lines.count(guide.MANAGER_OPTION), 1, action["action"])
+            self.assertFalse(any("and nothing else:" in line for line in lines))
+            self.assertNotIn(guide.MANAGER_OPTION, guide.for_action(action))
+        for action in (make("NONE"), make("ESCALATE", {"evidence": [], "recommendation": "r", "question": "q",
+                                                       "resume_rechecks": True})):
+            self.assertEqual(guide.for_action(action, manager_option=True), guide.for_action(action))
+        self.assertEqual(guide.for_action(self.directed(), manager_option=True).count(guide.MANAGER_OPTION), 1)
+
+    def test_the_notice_about_the_session_s_model_is_shown_once_before_everything_else(self) -> None:
+        notice = "This session runs on opus; the run prefers fable for the Manager."
+        for action in (self.directed(model_notice=notice), make("NONE", {"model_notice": notice}),
+                       make("ESCALATE", {"model_notice": notice, "evidence": [], "recommendation": "r",
+                                         "question": "q", "resume_rechecks": True})):
+            lines = guide.for_action(action)
+            self.assertEqual(lines[0], "Tell the user what `inputs.model_notice` says, once. Do not change the model "
+                             "yourself.")
+            plain = copy.deepcopy(action)
+            del plain["inputs"]["model_notice"]
+            self.assertEqual(lines[1:], guide.for_action(plain))
+
+
 if __name__ == "__main__":
     unittest.main()

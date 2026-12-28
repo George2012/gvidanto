@@ -7,7 +7,8 @@ the scheduled recovery of phase P7 in section 7, for the hardening of
 phase P8 in section 8, for the supervised live run of version 0.1.3 in
 section 9, for Linux on the commit of version 0.1.4 in section 10 and for
 phase P9 (version 0.2.0, on the tree before its rebase onto version
-0.1.5) in section 11. The P4
+0.1.5) in section 11 and for the models, usage limits and settings of
+version 0.3.0 in section 12. The P4
 tables are checks that
 ran for real, checks that ran against simulations, and scenarios that were not
 run, with the exact steps to run them. A simulation is never counted as a live
@@ -571,3 +572,106 @@ what carries them over.
 | Scheduled recovery in the cloud | GO for the scope of the trial: an hourly schedule the owner creates, with an agreement that ends, and a run kept on a service branch. NO-GO as a general promise | Shown live: a session started by the schedule took a stopped run over and finished it without a second pull request or a second merge (version 0.1.1, section 7); four wake-ups that had to refuse did refuse, and the owner switched the schedule off (version 0.1.3, section 9). Not shown live: a wake-up that continues a run and is counted with version 0.1.3 or later, two wake-ups at the same moment, and any cloud session with version 0.2.0 |
 | CI handling: waiting for checks, required checks, the checks of a merge commit | NO-GO as proven behaviour | Implemented and covered by regressions (D-099, D-100, D-103), but no hosted CI system ever ran against a commit of a run, and no live repository required a check (section 8). Use it supervised, and read the first waits yourself |
 | Readiness for the directory | GO for the submission, which needs the owner's fresh, explicit approval (D-112) | The local checks of the directory pass in the strict profile, the checklist was read against the tree, the README is the listing, says what the plugin is for with the limits beside the promises (D-111), and names what the plugin runs, sends and stores; the privacy, support and security pages exist. Open and outside this repository: the directory's own scan and review; the owner's answers and acknowledgements in the portal; private vulnerability reporting in the repository's settings |
+
+## 12. Version 0.3.0: models, usage limits, recovery and settings
+
+**Almost everything in this section is simulated.** Version 0.3.0 was
+developed on 2026-12-27 (UTC) in one cloud session (Claude Code on the web,
+Claude Code 2.1.358) on Ubuntu 24.04.5 with Python 3.11.18, 3.12.3 and
+3.13.18 and Git 2.43.0, on a checkout of this repository. The plugin under
+development was not installed in a session and drove no run. No Claude usage
+limit was reached, on purpose or otherwise. No host fired a hook of the
+plugin. No scheduled task was created. No session ran in a terminal, in the
+desktop application or in the background for this change, and nothing ran on
+Windows or macOS.
+
+The four words below are used exactly so:
+
+- **LIVE VERIFIED**: the behaviour was observed with a real host, service or
+  session.
+- **SIMULATED**: the real module ran, against scripted roles, a fake clock,
+  synthetic hook events, the simulator of GitHub or local origins. It shows
+  what the module does with a given input and nothing about the host.
+- **NOT RUN**: not exercised; the note says what is known from documentation.
+- **UNSUPPORTED**: the environment or the design does not offer it.
+
+### Environment matrix
+
+Rows are where a run is driven; columns are the behaviours of 0.3.0. The
+first row is the module under its test suite, which is the only place where
+most of this ran; every other row is a real environment.
+
+| Environment | Model directive to subagents | Model-specific fallback | Shared-limit wait | Automatic recovery by a wake-up | Native continuation | Hook recording | Config command |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| The module under the test suite (Linux, the cloud development session) | SIMULATED | SIMULATED | SIMULATED | SIMULATED | SIMULATED | SIMULATED | SIMULATED (the launcher ran against temporary directories; see "Run by hand") |
+| Interactive CLI (terminal) | NOT RUN | NOT RUN | NOT RUN | NOT RUN | NOT RUN | NOT RUN | NOT RUN |
+| Desktop application | NOT RUN | NOT RUN | NOT RUN | NOT RUN | NOT RUN | NOT RUN | NOT RUN |
+| Background session on a local machine | NOT RUN | NOT RUN | NOT RUN | NOT RUN | NOT RUN | NOT RUN | NOT RUN |
+| Cloud session (Claude Code on the web) | TO BE FILLED BY THE INTEGRATOR: LIVE VERIFIED or NOT RUN, from whether the agent tool of the cloud development session accepted a `model` alias | NOT RUN | NOT RUN for 0.3.0 (a plain recorded limit and the owner's resume ran live with 0.1.3, section 9) | NOT RUN | NOT RUN | NOT RUN | NOT RUN as a skill; settings of another device are not there by design |
+| Scheduled task in the cloud | NOT RUN | NOT RUN | NOT RUN | NOT RUN (a schedule finished a stopped run with 0.1.1, section 7; never from a usage limit) | UNSUPPORTED: every wake-up is a new session, and only the limited session itself can go on | NOT RUN | UNSUPPORTED by design: the skill runs only when the owner types it; that a scheduled prompt cannot invoke it was not observed |
+| Local scheduled task | NOT RUN | NOT RUN | NOT RUN | NOT RUN | UNSUPPORTED, as above | NOT RUN | UNSUPPORTED by design, as above; not observed |
+| Plugin hooks fired by a host, on any surface | not applicable | not applicable | not applicable | not applicable | NOT RUN | NOT RUN | not applicable |
+| The fallback installation | NOT RUN | NOT RUN | NOT RUN | UNSUPPORTED: wake-ups need the plugin (D-076) | UNSUPPORTED: it has no hooks | UNSUPPORTED: it has no hooks | NOT RUN |
+
+### LIVE VERIFIED
+
+| Check | What ran | Result |
+| --- | --- | --- |
+| The suite on Linux on the commit of this version | TO BE FILLED BY THE INTEGRATOR: the command, the commit, and for each of Python 3.11, 3.12 and 3.13 the number of tests, failures, errors and skipped tests | TO BE FILLED BY THE INTEGRATOR |
+| The manifest, the marketplace file and the hooks file | TO BE FILLED BY THE INTEGRATOR: `claude plugin validate .` with `CLAUDE_CONFIG_DIR` in a temporary directory, and its result | TO BE FILLED BY THE INTEGRATOR |
+| A model alias given to the agent tool | TO BE FILLED BY THE INTEGRATOR: whether the agent tool of the cloud development session accepted a `model` alias for a subagent, which alias, and what the session could and could not see of the model that ran | TO BE FILLED BY THE INTEGRATOR |
+
+The suite passing is a live fact about the module on Linux, not about any
+host behaviour: its content is the simulations below. Nothing else of this
+version was verified live.
+
+### Run by hand
+
+In the development session, in a shell, with `GVIDANTO_CONFIG_HOME` pointing
+at a directory that did not exist and a new temporary Git repository with a
+synthetic GitHub origin as `<project>`:
+
+| Check | What ran | Result |
+| --- | --- | --- |
+| The read-only forms of `config` | `python3 scripts/gvidanto.py config --repo <project>`, then `config validate`, `config diff` and `config menu 7` with the same `--repo` | Each printed its text; the first screen is the one shown in the guide ("Settings"), with the paths shortened there. `validate` answered "Result: valid" for two empty layers. Afterwards the settings directory still did not exist: reading created nothing |
+
+This is the launcher on Linux, not the skill in a session. Changing a
+setting was exercised only by the tests.
+
+### SIMULATED
+
+| Behaviour | What ran | What it shows, and what it does not |
+| --- | --- | --- |
+| The model directive (D-117) | `tests/test_engine_recovery.py` (`ModelDirectiveTest`, `ManagerModelTest`), `tests/test_models.py`, `tests/test_guide.py`, `tests/test_definitions.py` | Every agent action names the model, the fallbacks and the commands for a refusal; the guide tells the Manager to pass the model and never to choose one; a strict run names no fallback and refuses a session known to be on another model. The roles are scripted: no host was given an alias, and which model would run is not shown |
+| Fallback to the next model and back (D-118) | `ModelDirectiveTest`, with a fake clock | `fable`, then `opus`, then `sonnet`, and `fable` again after the recorded reset; with the return switched off the fallback stays; an unavailable or paid model does not come back by itself; a role whose own list is used up waits. The limits are records typed into the module, not limits of an account |
+| The result that is out when a model or a limit is recorded | `HeldResultTest`, `tests/test_state.py` | It is accepted once, for the revision it was issued at, and refused after a later save |
+| The wait at a shared or unknown limit, and recovery by a wake-up (D-119) | `WakeUpRecoveryTest`, `RaceTest`, `FreshCloneTest`, `StageTest`, `EarlierRunTest`; `tests/test_survey.py`, `tests/test_render.py` | A wake-up ends an eligible limit and nothing else: not before the recorded reset or the cooldown, not without the agreement, not in manual recovery, not while paused, not behind a decision of the owner, not past the bound on attempts; two wake-ups at once recover once; a session in a fresh clone recovers a run on a service branch; a limit at each stage of a phase is recovered without a second push, pull request or merge; a run of schema 6 is left as it was. The clock is fake, GitHub is the simulator, the origin is local, and the "wake-up" is the test calling `continue`: no schedule existed |
+| Native continuation and the hooks (D-120) | `tests/test_hooks.py` | A synthetic `StopFailure` event with `rate_limit` for the lease holder's session records a limit once; other error kinds are no limit; a hook of another session, a stale one or another project changes nothing; the family of the model is kept; the limited session ends its own limit when it calls the module again, bounded; the command never fails. **A synthetic event proves only the module's side of the path**: that a host sends such an event for a plugin hook, in which sessions, with which fields, and that an interactive session really continues at the reset, is taken from the Claude Code documentation and was not observed |
+| Settings (D-121) | `tests/test_config.py`, `tests/test_configcli.py`, `StartSettingsTest`, `tests/test_cli.py` | The closed vocabulary, the layers, the model choice as one unit, the project identity, a foreign and a damaged file, the lock, the reset with its token, the menu, untrusted words refused, a start that stores the resolved values or refuses unreadable settings before anything is written. Real files in temporary directories on Linux; `tests/_support.py` sets `GVIDANTO_CONFIG_HOME`, so no test reads the developer's own settings. The Windows and macOS locations are computed in code that never ran on those systems |
+| No paid usage (D-123) | `NoPaidContinuationTest` | No source of the module sets, reads or spends paid usage, and the guide tells the Manager never to accept it. This is a check of the sources, not of an account |
+| The report and the doctor (D-122) | `tests/test_report.py`, `tests/test_doctor.py` | The block "Models and recovery" from stored records, and the doctor's rows for the settings, the policy of the next run, the hooks and usage credits (always `NOT_RUN`) |
+
+### NOT RUN, and why
+
+| Scenario | Why it was not run | How to run it |
+| --- | --- | --- |
+| A real usage limit, of one model or of the account | Reaching one means using up a subscription on purpose, and where extra usage is on it can cost money. Neither is done without the owner | In a throw-away project, start a run and work until the host reports a limit; note what the host shows, whether the hook recorded it (`/gvidanto:status`), and what continues the run |
+| A hook fired by a host | It needs the plugin of this version installed in a session and a turn that ends with an API error | Install this version, start a run in an interactive session, and compare the journal of the run with what the session showed after such a turn |
+| Recovery from a limit by a real scheduled task | No schedule is created without the owner's approval, and it needs a real limit | A run on a service branch with wake-ups agreed, one task from `templates/scheduled-task.md`, a recorded limit with `--until` a few minutes ahead, then the next firing of the task |
+| Native continuation in a terminal or desktop session | It needs a real limit in an interactive session | As the first row, in an interactive session that is left open until the reset |
+| A scheduled task pinned to another model than the run's first | No schedule was created | The same as the third row, with the task pinned to a model of the run's order, and once to a model outside it (expected: refused) |
+| `/gvidanto:config` typed in a session, and Claude not invoking it on its own | The plugin of this version was not installed in a session | Install it, type `/gvidanto:config`, then ask for a setting change in words without the command (expected: nothing is changed) |
+| The settings locations on Windows and macOS | No such machine was used | `python scripts/gvidanto.py config` on each, then `config set recovery.auto off` and `config reset recovery.auto`, and look at the path it names |
+| Interactive CLI, desktop application and background sessions | None was started for this change | A run with `--simulate` in each, as in "How to check the Manager and the subagents yourself" of `CAPABILITIES.md` |
+| The whole suite on Windows for this version | The workstation of the earlier sections was not used | `py -3.12 -m unittest discover -s tests` and the other installed versions |
+
+### UNSUPPORTED
+
+- Reading or guaranteeing the billing settings of an account, usage credits
+  included: the plugin has no access to them.
+- Selecting or verifying the model of the Manager's session: no variable or
+  substitution of the host names it, and only the owner switches it.
+- A fallback chain inside one scheduled task: a task runs on the one model
+  pinned for it.
+- A cloud task continuing a run kept in the local store of a machine.
+- Hooks in the fallback installation.

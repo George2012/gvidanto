@@ -9,6 +9,11 @@ and agents:
     module, the launcher, the skills, the agents, the template, the README
     and the licence). This is the explicit module location: every installed
     skill starts ``"${CLAUDE_PROJECT_DIR}/.claude/gvidanto/scripts/gvidanto.py"``.
+    The plugin's ``hooks/`` directory is left out: Claude Code loads hooks
+    from an installed plugin, not from this copy, so the file would sit
+    there without effect. A fallback has no hooks; the diagnostics say so,
+    and a usage limit is recorded by hand. An installation that an earlier
+    run of this command made with the file loses it on the next run.
 ``.claude/gvidanto/fallback.json``
     The record of the installation: every file with its SHA-256 and the
     directories that the installation created. Nothing else writes it.
@@ -59,6 +64,8 @@ MODULE_ROOT = "${CLAUDE_PROJECT_DIR}/" + MODULE_DIR
 PLUGIN_NAME = "gvidanto"
 
 _SCHEMA = 1
+#: The directory of the plugin that the fallback does not install.
+HOOKS_DIR = "hooks"
 _PLUGIN_ROOT = "${CLAUDE_PLUGIN_ROOT}"
 _NAMESPACED = re.compile(r"\bgvidanto:(?=[a-z<])")
 _NAME_LINE = re.compile(r"^name: *([a-z0-9-]+) *$", re.MULTILINE)
@@ -173,7 +180,9 @@ def _planned(sources: Mapping[str, bytes]) -> dict[str, bytes]:
     for needed in (paths.MANIFEST_RELATIVE.as_posix(), "scripts/gvidanto.py", "gvidanto/cli.py"):
         if needed not in sources:
             raise FallbackRefused(f"the plugin is incomplete: {needed} is missing; nothing was installed")
-    files = {f"{MODULE_DIR}/{name}": data for name, data in sources.items()}
+    # Without the hooks: they work only in an installed plugin (see the module's description).
+    files = {f"{MODULE_DIR}/{name}": data for name, data in sources.items()
+             if PurePosixPath(name).parts[0] != HOOKS_DIR}
     for name, data in sources.items():
         parts = PurePosixPath(name).parts
         if parts[0] == "skills" and len(parts) >= 3:

@@ -8,7 +8,11 @@ control. It comes back to you when a decision is yours, or when it has to
 wait for something outside the run.
 
 Free and open source (MIT). It runs inside your own Claude Code session, on
-the plan you already have: no API key, no server, no extra service.
+the plan you already have: no API key, no server, no extra service. It
+works without any configuration: it names a model for each agent from a
+default order, goes on with the next model when one reaches its usage limit,
+and recovers from a limit where the host makes that possible.
+`/gvidanto:config` is optional and only changes preferences for the next run.
 
 [Quick start](https://github.com/George2012/gvidanto#the-first-five-minutes) ·
 [How a run works](https://github.com/George2012/gvidanto#how-a-run-works) ·
@@ -18,7 +22,7 @@ the plan you already have: no API key, no server, no extra service.
 [Privacy](https://github.com/George2012/gvidanto/blob/main/docs/PRIVACY.md) ·
 [User guide](https://github.com/George2012/gvidanto/blob/main/docs/GUIDE.md)
 
-> **Version 0.2.0.** Install it straight from this repository; there is
+> **Version 0.3.0.** Install it straight from this repository; there is
 > no tag and no GitHub release. A submission to the official Claude plugin
 > directory is prepared, but needs the owner's fresh approval (D-112, which
 > withdraws the authorisation of D-090); whether the plugin is listed is
@@ -27,6 +31,32 @@ the plan you already have: no API key, no server, no extra service.
 > [docs/VERIFICATION.md](https://github.com/George2012/gvidanto/blob/main/docs/VERIFICATION.md);
 > the state of every criterion is in
 > [docs/STATUS.md](https://github.com/George2012/gvidanto/blob/main/docs/STATUS.md).
+> New in 0.3.0: a default model order with fallback, recovery after a usage
+> limit, and optional settings. All of it was checked against simulations
+> only: no real usage limit was reached and no host fired a hook
+> (verification report, section 12).
+
+## First run
+
+Install the plugin (the other routes are under "Install" below):
+
+```
+/plugin marketplace add George2012/gvidanto
+/plugin install gvidanto@gvidanto
+```
+
+Start a new session in a repository of yours and give the goal:
+
+```
+/gvidanto:start Add CSV export of the report, with tests and documentation
+```
+
+That is the whole setup. There is no configuration file to write, no setup
+wizard and no question about models. The Manager asks what it needs to know
+about the work and which rights you give (push, pull request, merge,
+wake-ups), in one message, and then carries the plan out phase by phase. The
+run uses the defaults listed under "Defaults" below; nothing has to be
+configured before or after.
 
 ## The first five minutes
 
@@ -528,6 +558,99 @@ where they are. The guide lists what a run leaves behind and how to delete
 it:
 [disabling and removal](https://github.com/George2012/gvidanto/blob/main/docs/GUIDE.md#disabling-and-removal).
 
+## Optional configuration
+
+`/gvidanto:config` shows what the next run would use and where each value
+comes from, with a short numbered menu. Every setting can also be changed
+directly:
+
+```
+/gvidanto:config set models.priority opus,sonnet
+/gvidanto:config set models.strict opus --project
+/gvidanto:config set recovery.auto off
+/gvidanto:config reset models.priority
+```
+
+Options of a run win over your override for the project, which wins over
+your preference for every project, which wins over the built-in defaults;
+the policies of your Claude account and organisation always apply. The
+settings live in a private directory of your user account, outside the
+project and outside the plugin, so they are never committed and survive an
+update of the plugin. A change applies to the **next** run: a run under way
+keeps what it started with. A setting never grants a right.
+
+Settings saved on one device do not configure a cloud session: it runs on
+another machine and finds no settings file. Give the choice with the run
+there instead: `/gvidanto:start --models opus,sonnet …`,
+`--strict-model opus` or `--recovery manual`. The
+[guide](https://github.com/George2012/gvidanto/blob/main/docs/GUIDE.md#settings-gvidantoconfig)
+lists every key.
+
+## Defaults
+
+What a run uses when you configure nothing:
+
+| What | Default |
+| --- | --- |
+| Model order for the agents | `fable`, then `opus`, then `sonnet`. `haiku` is used only when you name it |
+| The Manager's own model | The model your session runs on. Gvidanto cannot switch or verify it; when the session says it runs on another model than the preferred one, you are told once, and you can change it with `/model` |
+| One model reaches its own usage limit, or is not offered to your account | That model is passed over and the next one of the order is used. After its recorded reset the preferred model is used again |
+| A usage limit that covers every model, or whose reach is not known | The run saves its state and waits |
+| Recovery after a usage limit | Automatic, and only inside the agreement to wake-ups you gave at the start: a scheduled wake-up continues once the limit is over as recorded, at most 3 times in a row, 60 minutes apart when no reset time is known. Without that agreement, and always possible: `/gvidanto:resume` |
+| Costs | Plan usage only. Gvidanto never enables or spends paid usage credits and never switches to API credentials; a model that could only run on paid credits is passed over |
+| Merge method | The first of squash, merge and rebase that the repository allows |
+| Loop protection | Another diagnostic method after the same error twice, an independent analysis after 3 fix rounds, then 1 more round |
+| Report detail | `standard` |
+
+The module names a model for each agent it asks the Manager to launch; the
+host decides what really runs. What a run records about models is what the
+session reported or what a hook of the plugin saw, never a verified fact.
+
+## An overnight run
+
+1. Start the run with its state on a service branch, so that another session
+   can find it: `/gvidanto:start --store-branch Add CSV export of the report`.
+2. When the Manager asks, with the other rights, whether a scheduled or
+   background session may continue the run, agree. The agreement ends at the
+   time you name, or after 7 days.
+3. Create **one** scheduled task yourself from
+   [templates/scheduled-task.md](templates/scheduled-task.md), with a check
+   every hour. A task runs on one model that you pin: choose one from the
+   run's order that is not the first, `opus` or `sonnet`, so that the
+   wake-ups have a backup when the first model is at its limit. Gvidanto
+   never creates, changes or deletes a scheduled task.
+4. What happens at a usage limit: when one model reaches its own limit, the
+   agents go on with the next model of the order. When the limit covers every
+   model, or its reach is not known, the run saves a checkpoint and waits; the
+   next wake-up that comes after the recorded reset (or after the cooldown)
+   continues it, a bounded number of times. The module cannot see your usage:
+   it acts on what the session or a hook recorded.
+5. In the morning: `/gvidanto:status` says where the run stands and what it
+   waits for; `/gvidanto:report` says what it did, including model switches
+   and recoveries.
+6. To stop: `/gvidanto:pause` keeps every wake-up from continuing the run
+   until you type `/gvidanto:resume`, also after a limit has reset. Disable
+   the scheduled task when the run is done.
+
+This sequence was exercised with a simulated clock and scripted sessions
+only. A real schedule finished a stopped run in the cloud with an earlier
+version (verification report, section 7); the recovery of a run from a usage
+limit by a schedule was not run live.
+
+### Check that paid usage credits are off
+
+Gvidanto cannot read, change or guarantee the billing settings of your
+account. It never enables paid usage credits, never accepts a prompt to
+spend them and never switches to API credentials. Whether your account
+bills extra usage by itself is decided in your account alone:
+
+- In Claude Code, `/usage-credits` opens Settings > Usage on claude.ai. In a
+  team or enterprise organisation the administrator's usage settings decide.
+- If extra usage is switched on there, so that the account goes on at a cost
+  without asking when the plan's limit is reached, switch it off there before
+  you leave a run unattended. A session that keeps working on paid credits
+  never shows Gvidanto a limit, so nothing in the plugin can stop it.
+
 ## Commands
 
 | Skill | What it does |
@@ -540,23 +663,27 @@ it:
 | `/gvidanto:continue` | The continuation handler for wake-ups: continues only a run you already started and permitted |
 | `/gvidanto:version` | Read-only: the version of the plugin this session runs and the state schema it reads and writes |
 | `/gvidanto:report` | Read-only: what a run did - phases merged and checked, review rounds and findings, fix rounds, waits, owner interventions, recovery. `--last N` compares up to 10 runs; `--share` prints a summary of counts, codes, the version and the kind of system that you may share |
+| `/gvidanto:config` | Optional: show the settings the next run would use, or change one. Never starts, pauses or resumes a run and never grants a right |
 
-`start`, `pause` and `resume` run only when you type them; Claude never
-invokes them on its own. The other five may also be asked for in words, such
-as "run the Gvidanto doctor".
+`start`, `pause`, `resume` and `config` run only when you type them; Claude
+never invokes them on its own. The other five may also be asked for in words,
+such as "run the Gvidanto doctor".
 
 Options of `/gvidanto:start`: `--plan FILE`, `--target BRANCH`, `--plan-only`,
 `--simulate` (no push; stops at the merge gate), `--store-branch`,
 `--store-public` and `--store-deploy-unknown` (keep the run on a service
 branch), `--merge-method
 merge|squash|rebase`, `--target-checks required` (wait for the remote checks
-of every merge commit on the target branch), and the loop counters `--same-error N`, `--fix-rounds N`
-and `--after-analysis N`.
+of every merge commit on the target branch), the loop counters `--same-error N`, `--fix-rounds N`
+and `--after-analysis N`, and the model choice of this one run: `--models
+LIST` (an order of `fable`, `opus`, `sonnet`, `haiku`), `--strict-model
+ALIAS` (only that model, never another) and `--recovery auto|manual`.
 
 The launcher `scripts/gvidanto.py` has more commands for use by hand, among
-them `answer` (your answer to a stop that needs you), `limit` (the Claude
-usage limit was reached), `observe` (a read-only look at a pull request),
-`package`, `acceptance` and the fallback commands. The
+them `answer` (your answer to a stop that needs you), `limit` (a Claude
+usage limit was reached, for every model or for one), `config`, `observe` (a
+read-only look at a pull request), `package`, `acceptance` and the fallback
+commands. The
 [command reference](https://github.com/George2012/gvidanto/blob/main/docs/GUIDE.md#command-reference)
 lists them all.
 
@@ -685,7 +812,7 @@ of a public repository.
 
 | Document | Content |
 | --- | --- |
-| [docs/GUIDE.md](https://github.com/George2012/gvidanto/blob/main/docs/GUIDE.md) | The user guide: both input modes, the first survey, architecture, permissions, recovery, waits, limitations, removal |
+| [docs/GUIDE.md](https://github.com/George2012/gvidanto/blob/main/docs/GUIDE.md) | The user guide: both input modes, the first survey, architecture, permissions, recovery, waits, models and usage limits, settings, limitations, removal |
 | [docs/PRIVACY.md](https://github.com/George2012/gvidanto/blob/main/docs/PRIVACY.md) | What the plugin runs, sends and stores, and how to remove it |
 | [docs/VERIFICATION.md](https://github.com/George2012/gvidanto/blob/main/docs/VERIFICATION.md) | Live checks, simulations and scenarios that were not run, separately |
 | [docs/SPEC.md](https://github.com/George2012/gvidanto/blob/main/docs/SPEC.md) | What the plugin must do, with requirement IDs |
@@ -713,9 +840,25 @@ of a public repository.
   for real only in a private repository without branch rules: merge
   queues, a required linear history and signed merge commits were not met
   live.
-- The usage limit is not noticed by the module; you record it with `limit`.
 - No comment is written into a pull request: the review stays in the records
   of the run.
+- Everything about models and usage limits in 0.3.0 ran against simulations
+  only: the model named for an agent, the fallback to the next model, the
+  wait at a shared limit, the recovery by a wake-up, the hooks and the
+  session that goes on by itself. No hook was fired by a host, no scheduled
+  task was created for it, and the settings paths ran on Linux only.
+- The module cannot see your usage or select a model. A limit is recorded
+  by the Manager when the host reports one, by the plugin's hook when a turn
+  ends with a rate-limit error, or by you with `limit`. Which model an agent
+  or the Manager really ran on is recorded as reported, never verified.
+- No unattended operation is guaranteed. Recovery needs a scheduled task
+  that you create and that Gvidanto cannot see; a task has one pinned model,
+  so it is no fallback chain of its own; the Manager's own model is yours to
+  switch (`/model`). A local-store run is invisible to a cloud task.
+- The fallback installation has no hooks, and hooks need `python3` on
+  `PATH`; without them a limit is recorded by the Manager or by you.
+- Billing is outside the plugin: it cannot see whether paid usage credits
+  are on (see "Check that paid usage credits are off").
 
 The known limitations are listed in the
 [guide](https://github.com/George2012/gvidanto/blob/main/docs/GUIDE.md#known-limitations).

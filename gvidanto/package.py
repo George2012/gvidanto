@@ -31,7 +31,7 @@ from gvidanto.errors import ProjectError, UsageError
 from gvidanto.gitio import Git
 
 #: Directories that belong to the package, relative to the plugin root.
-INCLUDED_DIRECTORIES = (".claude-plugin", "agents", "gvidanto", "scripts", "skills", "templates")
+INCLUDED_DIRECTORIES = (".claude-plugin", "agents", "gvidanto", "hooks", "scripts", "skills", "templates")
 #: Single files that belong to the package.
 INCLUDED_FILES = ("LICENSE", "README.md")
 #: Names that never belong to it, wherever they appear.

@@ -444,7 +444,7 @@ class EarlierSchemaTest(Scenario):
         result = self.implement(again, {"app.py": APP + BYE})
         self.assertEqual(result.action["action"], "REVIEW")
         state = self.state()
-        self.assertEqual(state["schema"], 6)
+        self.assertEqual(state["schema"], 7)
         # Nothing is guessed about the time before: no wake-up counted, and the count marked as partial.
         self.assertEqual(state["wakeups"], {"observed": 0, "last_at": None, "complete": False})
         self.assertIsNone(state["execution"]["phases"]["P1"]["waiting"])
@@ -460,7 +460,7 @@ class EarlierSchemaTest(Scenario):
         resumed = self.note(self.engine().resume())
         self.assertEqual((resumed.action["action"], resumed.action["expected_revision"] > result.action["expected_revision"]),
                          ("IMPLEMENT", True))
-        self.assertEqual(self.state()["schema"], 6)
+        self.assertEqual(self.state()["schema"], 7)
 
 
 class LeaseTest(Scenario):
@@ -640,7 +640,9 @@ class ContinueTest(Scenario):
         self.refused_wake("is paused", "only the owner continues it")
         self.note(self.engine().resume())
         self.engine().limit()
-        self.refused_wake("waits for the Claude usage limit")
+        # Nothing says when the limit ends: a wake-up tries again only after the cooldown of the policy.
+        self.refused_wake("waits at a Claude usage limit", "it is tried again from", "as recorded",
+                          "/gvidanto:resume")
         self.note(self.engine().resume())
         self.clock.advance(leases_module.AGENT_SECONDS + 1)
         # Free: the same action is issued again, to the session of the wake-up, which holds the run now.

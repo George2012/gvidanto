@@ -118,6 +118,35 @@ _RIGHTS: dict[str, tuple[str, str, str]] = {
 }
 
 
+#: What the question about wake-ups says about a Claude usage limit, by the policy of the run: added to
+#: the question, to the consequence of a grant and to the consequence of a refusal. No second question
+#: is asked, and no default is read as a permission: without the agreement nothing recovers by itself.
+RECOVERY_AUTOMATIC = (
+    "Within that agreement a wake-up also continues the run after a Claude usage limit, once the limit is over as "
+    "recorded (automatic recovery: on by default for new runs; switch it off before a start with /gvidanto:config "
+    "set recovery.auto off, or for one run with --recovery manual). It never uses paid usage credits and never "
+    "uses a model outside the policy of this run.",
+    "After a Claude usage limit, a wake-up within the agreement continues the run once the limit is over as "
+    "recorded, a bounded number of times, never on paid usage credits and never on a model outside the policy "
+    "of this run.",
+    "This holds after a Claude usage limit as well: nothing recovers by itself, and you continue with "
+    "/gvidanto:resume.",
+)
+RECOVERY_MANUAL = (
+    "Recovery after a Claude usage limit is manual for this run: a wake-up never ends a limit, and you continue "
+    "with /gvidanto:resume when it is over.",
+    "A Claude usage limit is not ended by a wake-up in this run: recovery after a limit is manual, with "
+    "/gvidanto:resume.",
+    "After a Claude usage limit as well, you continue with /gvidanto:resume.",
+)
+
+
+def _recovery_text(state: dict[str, Any]) -> tuple[str, str, str]:
+    policy = state.get("policy")
+    automatic = isinstance(policy, dict) and policy["recovery"]["auto"] is True
+    return RECOVERY_AUTOMATIC if automatic else RECOVERY_MANUAL
+
+
 # -- small validators ---------------------------------------------------------
 
 
@@ -499,6 +528,10 @@ def permission_questions(
             continue
         decision = grant_for(state, kind)
         question, granted, refused = (part.format(**names) for part in _RIGHTS[kind])
+        if kind == "background":
+            question, granted, refused = (
+                f"{text} {more}" for text, more in zip((question, granted, refused), _recovery_text(state))
+            )
         if kind == "run_checks":
             pending = [vector for vector in vectors if vector not in state["agreed_checks"]]
             if not pending or (decision is not None and decision["decision"] == "refused"):

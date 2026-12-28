@@ -26,7 +26,7 @@ review.
 | R-GOAL-3 | One guarded path to merge, implemented in testable code. Counters, allowed transitions, permission checks, SHA comparison, locking and GitHub calls live in the Python module, not in prompts. |
 | R-GOAL-4 | Resumable. A new session, or another environment, continues from stored state plus fresh GitHub facts. The old chat is not needed. |
 | R-GOAL-5 | Subscription only. Every role is run by Claude Code itself. No Anthropic API key, third-party AI service, VPS, external database or CI-based orchestrator is required. |
-| R-GOAL-6 | Neutral. Nothing is tied to a particular owner, language, time zone, plan, repository, target-branch name, model or publication right. |
+| R-GOAL-6 | Neutral. Nothing is tied to a particular owner, language, time zone, plan, repository, target-branch name, model or publication right. The built-in model order (R-MODEL-1) is a default the owner can replace; no part of Gvidanto requires a particular model. |
 
 ### 1.2 Out of scope for 0.1
 
@@ -45,7 +45,7 @@ rights.
 | R-ENV-2 | The control module is Python 3.11+, standard library only, plus `git` and `gh api`. A dependency is allowed only with a written justification in [DECISIONS.md](DECISIONS.md). |
 | R-ENV-3 | Paths with spaces, UTF-8 text and Windows path rules MUST work. No command is built by string concatenation and passed to a shell; external programs are started with argument vectors. |
 | R-ENV-4 | The plugin MUST run from any current directory. Its own files are resolved relative to the plugin installation directory; the user's project path is passed separately and validated. The plugin MUST NOT confuse its own repository with the target project. |
-| R-ENV-5 | Gvidanto MUST NOT enable paid overage, a paid service or a new paid CI run without a matching permission, and MUST NOT switch the user's model or billing mode. |
+| R-ENV-5 | Gvidanto MUST NOT enable paid overage, a paid service or a new paid CI run without a matching permission, and MUST NOT switch the user's model or billing mode. Naming a model alias for a subagent from the policy of the run (section 10.1) is not a switch of the user's model: the session's own model is never changed by Gvidanto, and paid usage credits are never enabled, accepted or spent, with or without a permission. |
 | R-ENV-6 | Session length and quota are finite. Whenever a new launch is needed to continue, Gvidanto says so and gives the exact command. |
 | R-ENV-7 | No global setting is changed. Permission prompts are never disabled globally. Local hooks, permission settings or a `permissionMode` in a plugin agent definition are not relied on as a universal safeguard. |
 
@@ -64,6 +64,7 @@ instruction.
 /gvidanto:status
 /gvidanto:pause
 /gvidanto:resume
+/gvidanto:config
 ```
 
 | ID | Command | Behaviour |
@@ -76,6 +77,7 @@ instruction.
 | R-CMD-6 | simulation | A simulation mode performs no remote writes. The demo mode contacts no real service and runs no command of a user project. |
 | R-CMD-7 | safety | An external command with side effects is never started automatically from arbitrary text of a pull request, a file or a branch name. |
 | R-CMD-8 | language and time | The Manager answers in the language of the request unless the user chose another. Times use the configured time zone, or UTC when unknown. A time is shown only when a process is really running or a wake-up is really configured; otherwise Gvidanto says so and gives the exact continuation command. When a wait crosses midnight, the date and time zone are shown. |
+| R-CMD-9 | `config` | Optional. Shows what the next run of the project would use and where each value comes from, or changes one setting (section 3.1). The read-only forms create no file and no directory. It never starts, pauses or resumes a run, grants no right and changes no run under way. It runs only on the owner's explicit invocation. |
 
 Example progress message (illustrative values):
 
@@ -85,6 +87,21 @@ Fixed the lost first CSV line. Review passed, 18 local tests passed.
 Waiting for the Windows check. The manager will look at GitHub at 12:20 UTC.
 After a successful check: merge and verification of the main branch. Nothing is needed from you.
 ```
+
+### 3.1 Settings
+
+Gvidanto MUST work with no settings at all. Settings are preferences of the
+owner for the next run.
+
+| ID | Requirement |
+| --- | --- |
+| R-CONFIG-1 | No configuration is needed and none is created by a start: with no settings file a run uses the built-in defaults. No setup step, wizard or model question precedes the first run; the survey of section 6 is unchanged. |
+| R-CONFIG-2 | A setting is one key of a closed list with a value of a closed vocabulary: model aliases, `on` or `off`, a word of a short list, or a whole number inside fixed bounds. No setting holds a command, a path, an address, a credential or free text. An unknown key, an unknown value or a value outside its bounds is refused, and nothing is written. The keys cover the model order, a strict model, the return to the preferred model, a list per role, automatic recovery with its attempts and cooldown, the merge method, the checks of the target, the loop counters of R-WAIT-9 and the detail of reports. There is no setting for a schedule. |
+| R-CONFIG-3 | Precedence, from the lowest to the highest: built-in defaults, the owner's preferences for every project, the owner's override for one project, the explicit options of one run. Policies of the host, the account and the organisation always apply. The model choice (mode with its order or its strict model) is decided as one unit by the highest layer that makes it. The display names the origin of every value. |
+| R-CONFIG-4 | Settings are stored in a private directory of the user, outside every project and outside the plugin directory, with access for that user only where the system supports it; a location inside the project or the plugin is refused. They are never committed, packaged or sent anywhere. A project override is bound to the identity of its project (the GitHub repository of `origin` as Git reports it locally, else the real path of the Git top level) and is not applied to another one. Reading never creates a file or a directory; a write validates first, is atomic, and two writers cannot interleave. |
+| R-CONFIG-5 | A run takes a snapshot of the resolved settings at its start and keeps it: a later change takes effect for the next run only. The snapshot holds the modes and values, never a path of the settings. A run started in an environment without the owner's settings uses the defaults and the options given with the start. |
+| R-CONFIG-6 | A settings file that cannot be read, is damaged, holds an unknown key or value, was written by a later schema, names another project, or is an override saved from this checkout under an identity the project no longer has (its origin was added or changed) is not replaced by the defaults: a start is refused before anything is written, with a remedy that works for that case, because defaults could widen a strict or a manual policy without the owner knowing. Display commands show the problem instead of failing. |
+| R-CONFIG-7 | Only the owner changes a setting: through the explicitly invoked command or by running the launcher. No action of a run, no agent result, no content of a pull request or of a project file, no scheduled prompt and no wake-up changes one; the skill puts only words of the closed forms on a command line. Removing a whole layer needs a preview and a confirmation bound to that preview. A setting never grants a right and never weakens a rule of the repository or of the host. The documentation states the limit: a process with unrestricted shell access under the owner's account can edit the files. |
 
 ## 4. Roles and trust boundaries
 
@@ -104,16 +121,16 @@ After a successful check: merge and verification of the main branch. Nothing is 
 | R-ROLE-4 | The Reviewer receives a prepared, verified snapshot of the diff and of the files at the reviewed commit, so that it needs no shell. It does **not** receive the Implementer's conversation or an expected verdict. |
 | R-ROLE-5 | The Implementer may read and edit files in the phase work tree. Checks, push, pull-request creation and merge are performed by the Manager through controlled module operations. |
 | R-ROLE-6 | A prohibition written in a prompt is not treated as a control when an unrestricted shell is available. Roles in one session do not create separate GitHub accounts or a physical security boundary; the remaining limits are documented and the tool lists are verified in practice. |
-| R-ROLE-7 | By default every role uses the model available in the current session. Model and effort MAY be configured per role, with a compatibility check. No role requires a particular model or a paid API. When a per-role effort is not supported by the client, the supported setting is inherited and `doctor` reports the limit. |
+| R-ROLE-7 | The Manager uses the model of the current session. For every other role a run names a model alias from its policy (section 10.1; by default the order of R-MODEL-1), which the Manager passes to the agent tool; a run started before model policies existed names none, and every role then inherits the session's model. No agent definition names a model. Models MAY be configured per role (section 3.1); effort MAY be configured per role, with a compatibility check, and is not configurable in this version. No role requires a particular model or a paid API. When a per-role effort is not supported by the client, the supported setting is inherited and `doctor` reports the limit. |
 
 Recommended profile for ordinary development (a recommendation, not a requirement):
 
 | Role | Default model | Recommended effort |
 | --- | --- | --- |
 | Manager | The current Claude Code session | Keep the user's level; `medium` is enough for ordinary coordination |
-| Planner | Inherits the Manager's model | `high` when designing, `medium` when checking ready phases |
-| Implementer | Inherits the Manager's model | `medium` for a typical task, `high` for complex logic and regression fixes |
-| Reviewer | The same available model, in a new context | `high` for every round |
+| Planner | The first usable model of the run's order | `high` when designing, `medium` when checking ready phases |
+| Implementer | The first usable model of the run's order | `medium` for a typical task, `high` for complex logic and regression fixes |
+| Reviewer | The first usable model of the run's order, in a new context | `high` for every round |
 | Verifier | Python, Git and test commands | No model call; a fresh expert at `high` for a hard dispute |
 
 ## 5. Control module contract
@@ -337,7 +354,7 @@ Files in the project folder on the service branch:
 | `PLAN.md` | Goal, boundaries, phases, dependencies, criteria, tests and links to the source plan. |
 | `DECISIONS.md` | Decision, reason, scope, who decided, expiry or revocation condition, open questions. |
 | `STATUS.md` | Current phase, pull request, SHA, checks, blocker, who acts next and when. |
-| `state.json` | Schema version, project, revision, mode `GOAL` or `PLAN`, preparation stage, IDs of open and resolved questions, plan version, execution state, counters and operations. |
+| `state.json` | Schema version, project, revision, mode `GOAL` or `PLAN`, preparation stage, IDs of open and resolved questions, plan version, execution state, counters and operations; since schema 7 the model policy of the run (absent for a run started before it), the models passed over, the count of automatic recoveries, and what a recorded limit covers and who recorded it. |
 | `reviews/<phase>/<head>/<round>.json` | Review reports, findings and their resolution. |
 | `events.jsonl` | Journal of material transitions with UTC time, operation identifiers and results. |
 
@@ -348,13 +365,30 @@ Files in the project folder on the service branch:
 | R-WAIT-1 | A working state always has a next actor and a concrete action. A ready pull request goes to the Reviewer at once; findings go back to the Implementer at once. The Manager does not wait for a message from an agent it has not assigned. |
 | R-WAIT-2 | The states `WAIT_CHECKS`, `WAIT_EXTERNAL_REVIEW`, `WAIT_LIMIT`, `WAIT_PERMISSION`, `NEEDS_OWNER`, `PAUSED`, `BLOCKED` and `DONE` are distinct. Each stores the last observation, the next step and the way to wake up. A bounded wait has a deadline and an action on expiry. New data is processed idempotently. A network error does not require a product decision. |
 | R-WAIT-3 | A short wait for CI uses bounded polling in Python with a growing interval and no model call per poll, respecting GitHub rate limits and `Retry-After`. A long wait saves a continuation point. |
-| R-WAIT-4 | When the Claude limit is exhausted, Gvidanto does not switch to a paid API and does not count on one last model call. A sudden stop is recoverable from the last saved point without a final message. The documentation explains how to check that paid usage credits are off; the plugin cannot guarantee billing settings it cannot see. |
-| R-WAIT-5 | Locally, an active session is supported and a background Claude Code session is documented where the feature exists; sleep and shutdown of the machine are taken into account. In the cloud, an ordinary session with GitHub connected is used. For long pauses a ready instruction or template for a standard Claude Code scheduled task is provided: start on supported pull-request events plus a fallback check, for example hourly, while the project is active. Feature availability and plan limits are stated. Completion of CI is not assumed to be an available trigger. |
+| R-WAIT-4 | When a Claude limit is exhausted, Gvidanto does not switch to a paid API or to paid usage credits and does not count on one last model call. A sudden stop is recoverable from the last saved point without a final message. A limit of one model moves the run to the next model its policy permits; a limit that covers every model, or whose reach is not known, makes the run wait. A wait at a limit ends automatically only inside the owner's agreement (R-WAIT-8, R-MODEL-6), and at any time by the owner's `resume`. The documentation explains how to check that paid usage credits are off; the plugin cannot read or guarantee billing settings. |
+| R-WAIT-5 | Locally, an active session is supported and a background Claude Code session is documented where the feature exists; sleep and shutdown of the machine are taken into account. In the cloud, an ordinary session with GitHub connected is used. For long pauses a ready instruction or template for a standard Claude Code scheduled task is provided: start on supported pull-request events plus a fallback check, for example hourly, while the project is active. Feature availability and plan limits are stated, among them that a scheduled task runs on one pinned model and so provides no fallback chain of its own. Completion of CI is not assumed to be an available trigger. |
 | R-WAIT-6 | One pull request has exactly one performer. Simultaneous fixes through an automatic fixer and competing Manager launches are excluded. |
-| R-WAIT-7 | A scheduled wake-up reconciles with fresh GitHub data and continues **only an already permitted** project. It never starts a new project, never changes permissions and never trusts the text of the event. It does not rely on the automatic start of a skill that is declared for explicit user invocation only: a model-invocable continuation handler with an authority check is provided. Policy and control code are loaded from the trusted installation, because a pull-request event may open a cloud session on the head of that pull request. |
-| R-WAIT-8 | Wake-ups are agreed at the very start. At completion Gvidanto disables the wake-ups it created, within its rights, or reports exactly what remains enabled. Without a real wake-up mechanism it keeps `resume` and an honest status and never simulates monitoring after the session ended. |
-| R-WAIT-9 | Defaults, all configurable: after two repetitions of the same error without progress the diagnostic method changes; after three unsuccessful fix rounds an independent analysis is requested and further attempts are capped. A limit never becomes automatic approval. The remaining blocker is escalated with evidence, a recommendation and a minimal question. |
+| R-WAIT-7 | A scheduled wake-up reconciles with fresh GitHub data and continues **only an already permitted** project. It never starts a new project, never changes permissions, never ends a pause, never answers for the owner and never trusts the text of the event. It MAY end a wait at a usage limit of an already permitted run, under the conditions of R-MODEL-6 only. It does not rely on the automatic start of a skill that is declared for explicit user invocation only: a model-invocable continuation handler with an authority check is provided. Policy and control code are loaded from the trusted installation, because a pull-request event may open a cloud session on the head of that pull request. |
+| R-WAIT-8 | Wake-ups are agreed at the very start; the agreement states that it covers the automatic recovery after a usage limit when the run recovers automatically, and no second question and no default stands in for it. At completion Gvidanto disables the wake-ups it created, within its rights, or reports exactly what remains enabled. Without a real wake-up mechanism it keeps `resume` and an honest status and never simulates monitoring after the session ended. |
+| R-WAIT-9 | Defaults, all configurable through the settings (section 3.1) and the options of a run, always inside fixed finite bounds: after two repetitions of the same error without progress the diagnostic method changes; after three unsuccessful fix rounds an independent analysis is requested and further attempts are capped. Automatic recoveries from a usage limit are capped the same way (R-MODEL-6). A limit never becomes automatic approval. The remaining blocker is escalated with evidence, a recommendation and a minimal question. |
 | R-WAIT-10 | After phase zero the owner is interrupted only for an unforeseen material decision, a missing right or access, a mandatory personal check, a new risk, or exhaustion of reasonable recovery. Otherwise there are brief messages about a finished phase, a significant wait or the end of the project. The final message contains a table of phases, pull-request links, confirmed SHAs, checks, open limits and document links. |
+
+### 10.1 Models and usage limits
+
+The module calls no model and cannot select or verify the model of a
+session. It names a model for a subagent, records what is reported to it and
+decides from those records.
+
+| ID | Requirement |
+| --- | --- |
+| R-MODEL-1 | Defaults with no configuration: the model order for subagents is `fable`, `opus`, `sonnet`; `haiku` is used only when the owner names it; a model passed over for its limit is used again after its recorded reset; recovery after a usage limit is automatic inside the agreement to wake-ups, with at most 3 automatic attempts in a row and 60 minutes between attempts when no reset time is known; paid usage is never used. Models are named by the host's aliases only. |
+| R-MODEL-2 | The policy of a run is one of: the built-in order, the owner's own order, or one strict model. A role MAY have its own list and then uses nothing outside it. Every agent action names the model to use and the permitted fallbacks; the Manager passes the model to the agent tool and never chooses one itself. A run started before model policies existed has no policy: no model is named and nothing about its limits changes. |
+| R-MODEL-3 | A strict policy never uses another model: no fallback is named, the run waits while the strict model cannot be used, and a Manager session known to run on another model does not move the run. A session whose model is unknown is not refused, and the status says that the model cannot be verified. |
+| R-MODEL-4 | A recorded limit states what it covers: one model, every model of the account, or unknown. Only a record for one model lets the run go on with another; an unknown reach is treated as covering everything. A model is passed over for one of three reasons: its usage limit, not being offered to the account or host, or being usable only on paid usage. A model passed over as paid is not used again in that run; the other two are tried again on the owner's `resume`, and a limit also after its recorded reset or the cooldown, unless the owner switched that return off. A record never closes, deletes or undoes anything, and the result of the action that was out is still accepted once. |
+| R-MODEL-5 | What is known about models is recorded with its source: named by the module, reported by the Manager, or seen by a hook of the host. Nothing is shown as verified. A recorded reset time is when the module tries again, never proof that a limit is over. The model of the Manager's session is never switched by Gvidanto; the owner is told once when it is not the preferred one. |
+| R-MODEL-6 | A wake-up ends a wait at a usage limit only when all of this holds: the run has a policy with automatic recovery on; the owner's agreement to wake-ups is recorded and in force; the run is not paused and waits for no decision of the owner; no other session holds it; the session of the wake-up is not known to run on a model outside the run's lists; the limit may be tried again as recorded (the recorded reset has passed, or with no recorded time the cooldown has passed); and fewer automatic attempts than the bound were made since the last accepted result. After the bound only the owner continues. The session that a hook recorded as limited MAY end that record itself when it runs again, under the same bound and never while paused. No recovery repeats an external write. |
+| R-MODEL-7 | Hooks of the host are used only to record: a turn that ended with a rate-limit error as a limit of unknown reach, any other error by its kind alone, and the family of a session's model. A hook acts only for the session that holds the live lease of an active run with a policy, stores no text of the host, never starts a run, grants nothing, ends no pause and never makes a session fail. Hooks are not relied on as a safeguard (R-ENV-7): without them a limit is recorded by the Manager or the owner. |
+| R-MODEL-8 | The status, the run report and `doctor` show the policy, the models passed over with their reasons, the recorded limit with its reach and what can end it, the automatic attempts used, and model switches and recoveries when a run recorded any. Settings choose only how much of this a report displays; the journal records the same events whatever they say. A shareable summary holds only counts and fixed words. `doctor` reports usage credits as not checkable. |
 
 Example text for a cloud wake-up (repository, branch, identifier and the path
 to the trusted instruction are substituted at set-up time):
@@ -403,3 +437,9 @@ English); a short architecture description; the permission model; crash
 recovery; the rules of isolation between tasks; a verification report that
 separates live checks, simulations and scenarios that were not run; and the
 known limitations.
+
+Added with version 0.3.0: the settings command (`/gvidanto:config`), the
+hooks file of the plugin (`hooks/hooks.json`), their documentation in the
+README and the guide, and an environment matrix in the verification report
+that separates what was verified live, simulated, not run and unsupported
+for models, usage limits and recovery.

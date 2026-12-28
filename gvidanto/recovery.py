@@ -1,0 +1,691 @@
+"""Models and usage limits of a run: the part of the engine that chooses, records and recovers.
+
+:class:`Recovery` is mixed into :class:`gvidanto.engine.Engine`. It holds
+what the engine does about the model policy of a run (which model an agent
+action names, which model the Manager's session reported), about a recorded
+usage limit (``limit``, the hooks of the host) and about leaving one again
+(a wake-up within the owner's agreement, the session that goes on by itself).
+The rules themselves are pure and live in :mod:`gvidanto.models`.
+
+Nothing here selects or verifies a model: the module names one for an agent,
+records what the Manager or a hook reported, and decides from recorded facts
+alone. A recorded reset time is when the module tries again, never proof
+that the limit is over. Nothing here enables, spends or looks at paid usage.
+"""
+
+from __future__ import annotations
+
+import copy
+import re
+from typing import Any, Mapping
+
+from gvidanto import actions, models, render
+from gvidanto import lease as leases
+from gvidanto.branchstore import BranchStore
+from gvidanto.clock import is_time, seconds_between, shifted
+from gvidanto.state import grant_for
+from gvidanto.errors import NotContinued, StateError, StoreConflict, ValidationError
+
+#: What the Manager may pass as the model of its session: an identifier of the host, never free text.
+MODEL_TEXT = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/\[\]-]{0,79}\Z")
+
+#: The errors a ``StopFailure`` hook names (the Claude Code documentation); anything else is ``unknown``.
+#: Only ``rate_limit`` is a usage limit. None of them carries a text of the host into the journal.
+INTERRUPTION_KINDS = (
+    "rate_limit", "authentication_failed", "oauth_org_not_allowed", "account_on_hold", "billing_error",
+    "invalid_request", "model_not_found", "server_error", "max_output_tokens", "cloud_credential_error", "unknown",
+)
+
+
+def held_from(state: dict[str, Any]) -> int | None:
+    """The revision the action a run waits for was issued at, while a result for it can still be answered.
+
+    A record that moves the revision without touching the work that is out
+    keeps it: a pause, a limit, a model that is passed over, the model of the
+    Manager's session. ``None`` when something else was saved since the first
+    such record (the result is in already), or when no action was out.
+    """
+    counters = state["counters"]
+    held = counters.get("held_from")
+    if counters.get("held_at") != state["revision"] or isinstance(held, bool) or not isinstance(held, int):
+        return None
+    return held
+
+
+def record_hold(new: dict[str, Any], state: dict[str, Any]) -> None:
+    """Before a pause or limit record is saved: keep the revision the waited-for action was issued at.
+
+    The first record keeps the stored revision. A later one keeps what the
+    first kept, as long as every save since was such a record, whatever their
+    order (a limit, its reset time, a pause, review round 2 of P3, F2).
+    """
+    counters = new["counters"]
+    kept = held_from(state)
+    if kept is not None:
+        # A chain of such records that is still unbroken keeps its origin, also on a run that
+        # is neither paused nor limited (a model was passed over while an agent worked).
+        counters["held_from"] = kept
+    elif not state["pause_requested"] and state["limit"] is None:
+        counters["held_from"] = state["revision"]
+    else:
+        counters.pop("held_from", None)
+    counters.pop("paused_from", None)
+    counters["held_at"] = state["revision"] + 1
+
+
+_SKIP_TEXT = {
+    "limit": "its usage limit was reached",
+    "unavailable": "not available to this account or host",
+    "paid": "usable only on paid usage credits, which Gvidanto never spends",
+}
+
+
+def _agent_roles(waited: str) -> list[str]:
+    """The roles whose models the run needs to go on: the role of the agent action it waits for, or every agent role."""
+    spec = actions.spec_for(waited)
+    if spec.actor == actions.ACTOR_AGENT and spec.role is not None:
+        return [spec.role]
+    return list(actions.ROLES)
+
+
+def models_ready(state: dict[str, Any], waited: str, now: str) -> tuple[bool, str | None]:
+    """Whether a model of the run's policy can be used for the action ``waited`` (the one the run waits for).
+
+    The second value is the recorded time from which one can, when known.
+
+    A role selects from its own list when it has one (a strict policy
+    overrides every list). A role whose list is passed over completely waits,
+    even while the order of the run still has a model: the owner chose that
+    list for the role, so nothing outside it is used. The time is the
+    earliest recorded one at which every waited-for role has a model again;
+    ``None`` when a role has none on record.
+    """
+    policy, recovery = state["policy"], state["recovery"]
+    if policy is None:
+        return True, None
+    waiting = [role for role in _agent_roles(waited) if not models.eligible(policy, recovery, role, now)]
+    if not waiting:
+        return True, None
+    times = [models.next_eligible_at(policy, recovery, role, now) for role in waiting]
+    return False, (max(times) if all(item is not None for item in times) else None)  # type: ignore[type-var]
+
+
+def _passed_over(state: dict[str, Any]) -> str:
+    """The models of the run's policy that are passed over, each with why, from recorded facts alone."""
+    policy, skipped = state["policy"], state["recovery"]["skipped"]
+    order: list[str] = []
+    for role in ("manager", *actions.ROLES):
+        order += [name for name in models.effective_priority(policy, role) if name not in order]
+    parts = []
+    for name in order:
+        skip = skipped.get(name)
+        if skip is None:
+            continue
+        text = _SKIP_TEXT[skip["reason"]]
+        if skip["reason"] == "limit":
+            text += f", reset at {skip['until']} as recorded" if skip["until"] is not None else ", reset time unknown"
+        parts.append(f"{name} ({text})")
+    return ", ".join(parts) or "none is recorded as passed over"
+
+
+def limit_observation(state: dict[str, Any]) -> str:
+    limit = state["limit"]
+    until = limit["until"]
+    if limit["scope"] == "model" and state["policy"] is not None:
+        strict = state["policy"]["models"]["mode"] == "strict"
+        return (
+            f"no model of this run's policy can be used now: {_passed_over(state)}; "
+            + ("the policy is strict: no other model is used" if strict
+               else "no other model of the run's policy is eligible")
+            + (f"; the earliest recorded reset is {until}, as recorded" if until is not None else "")
+        )
+    if until is not None:
+        return f"the Claude usage limit was reached; it resets at {until} as recorded"
+    return "the Claude usage limit was reached; the time it resets is unknown"
+
+
+class Recovery:
+    """What :class:`gvidanto.engine.Engine` does about models and usage limits (see the module text).
+
+    The engine supplies the rest: ``store``, ``clock``, ``next_action``,
+    ``_settle``, ``_step``, ``status``, the lease helpers and ``_safe``.
+    """
+
+    def _models_ready(self, state: dict[str, Any], now: str) -> tuple[bool, str | None]:
+        return models_ready(state, self.next_action(state, ignore_pause=True).name, now)
+
+    def _resolve_settings(self, explicit: Mapping[str, Any]) -> Any:
+        """The settings of a start: the options of this run over the saved preferences over the defaults."""
+        if self._settings is not None:
+            return self._settings(self.project, dict(explicit))
+        from gvidanto import config
+
+        return config.resolve(self.project, explicit=dict(explicit), runner=self.runner, plugin_root=self.plugin_root)
+
+    @staticmethod
+    def _choice(state: dict[str, Any], pending: Any, now: str) -> tuple[str, dict[str, Any]] | None:
+        """The role of an agent action and the model the policy gives it now; ``None`` without a policy."""
+        spec = actions.spec_for(pending.name)
+        if state["policy"] is None or spec.actor != actions.ACTOR_AGENT or spec.role is None:
+            return None
+        return spec.role, models.choose(state["policy"], state["recovery"], spec.role, now)
+
+    def _note_model(self, state: dict[str, Any], now: str) -> list[dict[str, Any]]:
+        """Before a save: keep which model the agent action that comes next is issued with (``last_models``).
+
+        The event when the model of a role changes: ``fallback`` when a
+        model was passed over, ``returned`` when a model higher in the
+        role's order can be used again. A paused or limited run issues
+        nothing, so nothing is noted.
+        """
+        found = self._choice(state, self.next_action(state), now)
+        if found is None or found[1]["model"] is None:
+            return []
+        role, choice = found
+        last = state["recovery"]["last_models"]
+        before, model = last.get(role), choice["model"]
+        if before == model:
+            return []
+        last[role] = model
+        if before is None and model == choice["preferred"]:
+            return []
+        order = models.effective_priority(state["policy"], role)
+        was = before if before is not None else choice["preferred"]
+        returned = was not in order or order.index(model) < order.index(was)
+        return [{"event": "model_switched", "role": role, "from": was, "to": model,
+                 "reason": "returned" if returned else "fallback"}]
+
+    def _manager_seen(self, state: dict[str, Any]) -> tuple[str | None, str | None]:
+        """The model family this session runs on as far as it is known, and who said so.
+
+        What a hook saw for this session outranks what the Manager says;
+        what was recorded for another session says nothing about this one.
+        """
+        stored = state["recovery"]["manager"]
+        mine = stored is not None and self._session is not None and stored["session"] == self._session
+        if mine and stored["source"] == "hook":
+            return stored["model"], "hook"
+        if self._manager_model is not None:
+            return self._manager_model, "reported"
+        if mine:
+            return stored["model"], stored["source"]
+        return None, None
+
+    @staticmethod
+    def _strict_text(strict: str, seen: str, *, started: bool = True) -> str:
+        named = "a model outside the supported families" if seen == models.OTHER else seen
+        return (
+            f"the policy of this run is strict: only the model {strict} is used, and this session runs on {named}; "
+            f"nothing was {'changed' if started else 'started'}. Gvidanto cannot switch the model of a session: "
+            f"switch it yourself with /model {strict} and "
+            + (f"run {render.RESUME_COMMAND}" if started else "start again")
+            + ", or start a run with another model policy"
+        )
+
+    def _strict_problem(self, state: dict[str, Any]) -> str | None:
+        """Why this session may not move a run with a strict policy, or ``None``. An unknown model is not refused."""
+        policy = state["policy"]
+        if policy is None or policy["models"]["mode"] != "strict":
+            return None
+        seen, _ = self._manager_seen(state)
+        strict = policy["models"]["priority"][0]
+        if seen is None or seen == strict:
+            return None
+        return self._strict_text(strict, seen)
+
+    def _refuse_strict(self, state: dict[str, Any]) -> None:
+        problem = self._strict_problem(state)
+        if problem is not None:
+            raise StateError(problem)
+
+    def _apply_manager(self, state: dict[str, Any], now: str) -> list[dict[str, Any]]:
+        """Before a save: record the model the Manager named for its session, when it is news.
+
+        Recorded as reported, never as verified. The notice is kept for the
+        answer of this call only, and only when the model is not the one the
+        run prefers for the Manager.
+        """
+        policy, model = state["policy"], self._manager_model
+        if policy is None or model is None:
+            return []
+        stored = state["recovery"]["manager"]
+        if stored is not None and stored["session"] == self._session and (
+            stored["model"] == model or (stored["source"] == "hook" and self._session is not None)
+        ):
+            return []
+        preferred = models.effective_priority(policy, "manager")[0]
+        state["recovery"]["manager"] = {"model": model, "source": "reported", "session": self._session, "at": now}
+        if model != preferred:
+            named = "a model outside the supported families" if model == models.OTHER else model
+            self._notice = (
+                f"This session runs on {named}; the run prefers {preferred} for the Manager. Gvidanto cannot "
+                f"switch the model of a session: the owner can, with /model {preferred}. The run continues on "
+                f"{named}."
+            )
+        return [{"event": "manager_model", "model": model, "source": "reported", "preferred": preferred,
+                 "applied": model == preferred}]
+
+    def _record_manager(self, state: dict[str, Any], now: str) -> bool:
+        """Save the model of the Manager's session by itself, when no other save of this call carried it."""
+        new = copy.deepcopy(state)
+        events = self._apply_manager(new, now)
+        if not events:
+            return False
+        record_hold(new, state)  # a result that is out is still taken once
+        self.store.save(new, expected_revision=state["revision"], events=events)
+        return True
+
+    def _model_inputs(self, choice: dict[str, Any], mode: str) -> dict[str, Any]:
+        """What an agent action says about its model: the one to pass, the fallbacks, and how to record a refusal."""
+        names = [choice["model"], *choice["fallbacks"]]
+        return {
+            "model": choice["model"],
+            "model_fallbacks": list(choice["fallbacks"]),
+            "model_policy": mode,
+            "model_preferred": choice["preferred"],
+            "limit_args": {
+                name: {reason: self._safe(["limit", "--model", name, "--reason", reason, "--json"])
+                       for reason in models.SKIP_REASONS}
+                for name in names
+            },
+        }
+
+    def _wait_for_models(self, state: dict[str, Any], now: str) -> None:
+        """No model of the policy can be used for the action that comes next: the run waits (``WAIT_LIMIT``)."""
+        new = copy.deepcopy(state)
+        for key in ("held_from", "held_at", "paused_from"):
+            new["counters"].pop(key, None)
+        _, until = self._models_ready(state, now)
+        new["limit"] = {"at": now, "until": until, "revision": state["revision"], "scope": "model",
+                        "source": "owner", "session": None}
+        released = self._give_back(new, now, "limit")
+        self._settle(new, now)
+        event = {"event": "limit_recorded", "until": until, "scope": "model", "source": "owner", "derived": True}
+        self.store.save(new, expected_revision=state["revision"], events=[event, *released])
+
+    def _native_recovery(self, state: dict[str, Any], now: str) -> bool:
+        """End a limit a hook recorded for this very session, which is running again (native continuation).
+
+        The session calls the module, so its model answers. Only with
+        automatic recovery on, never while paused, never for a run whose
+        owner refused wake-ups (manual operation), never for another
+        session, and bounded like every automatic recovery: after the
+        attempts the policy allows the run stays limited for the owner.
+        A result that was out when the turn ended is still taken once.
+        """
+        limit, policy = state["limit"], state["policy"]
+        if limit is None or policy is None or state["pause_requested"]:
+            return False
+        if limit["source"] != "hook" or self._session is None or limit["session"] != self._session:
+            return False
+        recovery = state["recovery"]
+        if not policy["recovery"]["auto"] or recovery["exhausted"]:
+            return False
+        decided = grant_for(state, "background")
+        if decided is not None and decided["decision"] != "granted":
+            # The owner chose manual operation and was told that nothing recovers by itself then.
+            return False
+        if recovery["attempts"] >= policy["recovery"]["max_attempts"]:
+            return False
+        new = copy.deepcopy(state)
+        record_hold(new, state)
+        events = self._end_limit(new, now, "native")
+        events += self._take_lease(new, now)
+        self._settle(new, now)
+        events += self._hold_for_agent(new, now)
+        self.store.save(new, expected_revision=state["revision"], events=events)
+        return True
+
+    @staticmethod
+    def _end_limit(new: dict[str, Any], now: str, path: str) -> list[dict[str, Any]]:
+        """Clear the recorded limit of ``new`` as an automatic recovery, counted; the event of the journal."""
+        limit, recovery = new["limit"], new["recovery"]
+        recovery["attempts"] += 1
+        recovery["last_attempt_at"] = now
+        new["limit"] = None
+        if new["wait"] is not None and new["wait"]["state"] == "WAIT_LIMIT":
+            new["wait"] = None
+        return [{
+            "event": "limit_recovered", "path": path, "attempt": recovery["attempts"], "scope": limit["scope"],
+            "source": limit["source"], "waited_seconds": max(0, int(seconds_between(limit["at"], now))),
+            "until_recorded": limit["until"] is not None,
+        }]
+
+    def limit(self, until: Any = None, *, shared: bool = False, model: Any = None, reason: Any = None) -> Any:
+        """Record that a Claude usage limit was reached, or that one model cannot be used.
+
+        Like a pause it can be recorded from any session; nothing is closed,
+        deleted or undone. ``until`` is the reset time when one is known, as
+        UTC ``YYYY-MM-DDTHH:MM:SSZ``; without it the time is shown as
+        unknown. A recorded time is when the module tries again, never proof
+        that the limit is over.
+
+        Without ``model`` the whole run waits (``WAIT_LIMIT``): the scope is
+        not known, or every model of the account when ``shared``. With
+        ``model`` only that model is passed over, for ``reason`` (its usage
+        limit, not available to this account or host, usable only on paid
+        credits): the run goes on with the next model of its policy and
+        waits only when none is left.
+        """
+        if model is not None:
+            if shared:
+                raise ValidationError(
+                    "a limit covers every model or one model; nothing was recorded",
+                    problems=["give --shared or --model, not both"],
+                )
+            return self._limit_model(model, reason, until)
+        if reason is not None:
+            raise ValidationError(
+                "a reason belongs to the record of one model; nothing was recorded",
+                problems=["reason: give it together with --model, or leave it out"],
+            )
+        self._record_limit(until, scope="shared" if shared else "unknown", source="owner", session=None)
+        return self.status()
+
+    @staticmethod
+    def _check_until(until: Any, now: str | None = None) -> None:
+        if until is not None and not is_time(until):
+            raise ValidationError(
+                "the reset time is not valid; nothing was recorded",
+                problems=["until: expected a UTC time such as 2030-01-31T18:00:00Z, or nothing when it is unknown"],
+            )
+        if until is not None and now is not None and seconds_between(now, until) <= 0:
+            raise ValidationError(
+                "the reset time has passed; nothing was recorded",
+                problems=[f"until: {until} is not after {now}; run resume instead"],
+            )
+
+    def _record_limit(self, until: Any, *, scope: str, source: str, session: str | None) -> bool:
+        """Store a limit of the whole run; ``False`` when the same one is recorded already."""
+        self._check_until(until)
+        state = self.store.load(self._active())
+        now = self.clock()
+        self._check_until(until, now)
+        if source == "hook" and (
+            state["policy"] is None or session is None or leases.status(state, session, now) != leases.MINE
+        ):
+            # Checked on the very state the record is saved on: a hook writes only while its own
+            # session holds the lease, and never ends the lease of another one.
+            return False
+        new = copy.deepcopy(state)
+        earlier = state["limit"]
+        if earlier is not None and (earlier["until"], earlier["scope"]) == (until, scope):
+            return False  # recorded already: nothing changes
+        record_hold(new, state)
+        issued = new["counters"].get("held_from")
+        new["limit"] = {
+            "at": earlier["at"] if earlier is not None else now,
+            "until": until,
+            "revision": issued if isinstance(issued, int) else state["revision"],
+            "scope": scope,
+            "source": source,
+            "session": session,
+        }
+        # The session that reached the limit cannot give the run back itself,
+        # and this command may be typed in a terminal: the lease ends whoever
+        # holds it, so that after the reset any session continues (P7, D-095).
+        released = self._give_back(new, now, "limit")
+        self._settle(new, now)
+        if new == state:
+            return False
+        events = [{"event": "limit_recorded", "until": until, "scope": scope, "source": source}, *released]
+        self.store.save(new, expected_revision=state["revision"], events=events)
+        return True
+
+    def _limit_model(self, model: Any, reason: Any, until: Any) -> Any:
+        """Pass one model over (``limit --model``); the run waits only when its policy has no other one."""
+        alias = model.strip().lower() if isinstance(model, str) else None
+        if alias not in models.ALIASES:
+            raise ValidationError(
+                "the model is not a supported alias; nothing was recorded",
+                problems=[f"model: expected one of {', '.join(models.ALIASES)}"],
+            )
+        reason = "limit" if reason is None else reason
+        if reason not in models.SKIP_REASONS:
+            raise ValidationError(
+                "the reason is not one a model is passed over for; nothing was recorded",
+                problems=[f"reason: expected one of {', '.join(models.SKIP_REASONS)}"],
+            )
+        if until is not None and reason != "limit":
+            raise ValidationError(
+                "only a usage limit has a reset time; nothing was recorded",
+                problems=["until: give it with --reason limit, or leave it out"],
+            )
+        self._check_until(until)
+        state = self.store.load(self._active())
+        now = self.clock()
+        self._check_until(until, now)
+        policy = state["policy"]
+        if policy is None:
+            raise StateError(
+                "this run was started before model policies existed, so it names no model; nothing was recorded. "
+                "Record the limit without --model"
+            )
+        new = copy.deepcopy(state)
+        skipped = new["recovery"]["skipped"]
+        known = skipped.get(alias)
+        if known is not None and known["reason"] == "paid" and reason != "paid":
+            # A model that needs paid credits stays passed over for the whole run: no later record
+            # of another kind brings it back into the reach of a reset time, a cooldown or resume.
+            return self._shown()
+        # Whether the model was in use again: its limit was over as recorded and a role could select it.
+        over = known is not None and any(
+            alias in models.eligible(policy, state["recovery"], role, now) for role in models.ROLES
+        )
+        if known is not None and not over and (known["reason"], known["until"]) == (reason, until):
+            return self._shown()  # recorded already: nothing changes
+        if known is None:
+            entry = {"reason": reason, "at": now, "until": until, "tries": 0}
+        elif reason == "paid":
+            entry = {"reason": "paid", "at": known["at"], "until": None, "tries": known["tries"]}
+        elif over:
+            # The model was tried again after its limit should have been over, and it still does not answer.
+            entry = {"reason": reason, "at": now, "until": until, "tries": known["tries"] + 1}
+        else:
+            entry = {"reason": reason, "at": known["at"], "until": until, "tries": known["tries"]}
+        skipped[alias] = entry
+        events: list[dict[str, Any]] = [
+            {"event": "model_skipped", "model": alias, "reason": reason, "until": until, "tries": entry["tries"]}
+        ]
+        record_hold(new, state)
+        ready, again = self._models_ready(new, now)
+        limit = new["limit"]
+        # While the run goes on, the model of the action that is out stays the one it was issued with
+        # (``last_models``): the switch is journalled when the action is issued with the next model, so
+        # a result that still comes for the first one names what it really ran on.
+        if limit is not None:
+            # The run waits already: the model is recorded, and a wait for models gets its new time.
+            if limit["scope"] == "model":
+                limit["until"] = again
+        elif not ready:
+            issued = new["counters"].get("held_from")
+            new["limit"] = {
+                "at": now, "until": again, "revision": issued if isinstance(issued, int) else state["revision"],
+                "scope": "model", "source": "owner", "session": None,
+            }
+            events.append({"event": "limit_recorded", "until": again, "scope": "model", "source": "owner"})
+            events += self._give_back(new, now, "limit")
+        self._settle(new, now)
+        self.store.save(new, expected_revision=state["revision"], events=events)
+        return self._shown()
+
+    def _recovery_allowed(self, state: dict[str, Any], active: str, agreement: str) -> None:
+        """:class:`NotContinued` unless a wake-up may end the recorded limit of this run at all.
+
+        Automatic recovery is the owner's decision twice over: the policy
+        the run was started with, and the recorded agreement to wake-ups. A
+        run started before policies existed has neither, and no default is
+        read as a permission.
+        """
+        policy = state["policy"]
+        if policy is None:
+            raise NotContinued(
+                f"the run {active!r} waits for the Claude usage limit to reset; the owner continues it with "
+                "/gvidanto:resume"
+            )
+        if not policy["recovery"]["auto"]:
+            raise NotContinued(
+                f"the run {active!r} waits at a Claude usage limit, and recovery is manual for this run: a "
+                "wake-up continues nothing; the owner continues it with /gvidanto:resume"
+            )
+        if agreement != "agreed":
+            raise NotContinued(
+                f"the run {active!r} waits at a Claude usage limit, and no agreement to wake-ups is recorded for "
+                "it: automatic recovery needs that agreement; the owner continues it with /gvidanto:resume"
+            )
+        if state["recovery"]["exhausted"]:
+            raise NotContinued(
+                f"the run {active!r} waits at a Claude usage limit, and automatic recovery was tried "
+                f"{state['recovery']['attempts']} times without an accepted result: it is not tried again; only "
+                "the owner continues the run, with /gvidanto:resume"
+            )
+
+    def _manager_problem(self, state: dict[str, Any], active: str) -> str | None:
+        """Why the session of this wake-up does not drive the run, by its model; ``None`` when it may or is unknown."""
+        policy = state["policy"]
+        if policy is None:
+            return None
+        strict = self._strict_problem(state)
+        if strict is not None:
+            return f"nothing was continued: {strict}"
+        seen, _ = self._manager_seen(state)
+        order = models.effective_priority(policy, "manager")
+        if seen is None or seen in order:
+            return None
+        named = "a model outside the supported families" if seen == models.OTHER else seen
+        return (
+            f"the session of this wake-up runs on {named}, which is not among the models of the run {active!r} "
+            f"({', '.join(order)}); nothing was continued. Pin the scheduled task to one of them, or continue "
+            "with /gvidanto:resume"
+        )
+
+    def _limit_ready(self, state: dict[str, Any], now: str) -> tuple[bool, str | None]:
+        """Whether the recorded limit may be tried now, and the recorded time from which it may (``None``: unknown)."""
+        limit, policy, recovery = state["limit"], state["policy"], state["recovery"]
+        if limit["scope"] == "model":
+            return self._models_ready(state, now)
+        if limit["until"] is not None:
+            return seconds_between(limit["until"], now) >= 0, limit["until"]
+        since = limit["at"]
+        last = recovery["last_attempt_at"]
+        if last is not None and seconds_between(since, last) > 0:
+            since = last
+        again = shifted(since, policy["recovery"]["cooldown_minutes"] * 60)
+        return seconds_between(again, now) >= 0, again
+
+    def _recovery_due(self, state: dict[str, Any], active: str, now: str) -> None:
+        """:class:`NotContinued` while the recorded limit may not be tried yet; nothing is written.
+
+        A recorded time is when the module tries again, never proof that
+        the limit is over.
+        """
+        ready, again = self._limit_ready(state, now)
+        if not ready:
+            when = (
+                f"it is tried again from {again}, as recorded (a recorded time is when Gvidanto tries again, not "
+                "proof that the limit is over)" if again is not None
+                else "no time is recorded at which it could be tried again"
+            )
+            raise NotContinued(
+                f"the run {active!r} waits at a Claude usage limit: {when}; nothing was continued. The owner can "
+                "continue at any time with /gvidanto:resume"
+            )
+
+    def _recover(self, state: dict[str, Any], new: dict[str, Any], active: str, now: str) -> list[dict[str, Any]]:
+        """End the recorded limit in ``new``, counted as one automatic attempt; the event of the journal.
+
+        After the attempts the policy allows nothing is tried again: that
+        is recorded once, :class:`NotContinued` is raised, and only the
+        owner continues.
+        """
+        recovery, policy = state["recovery"], state["policy"]
+        if recovery["attempts"] >= policy["recovery"]["max_attempts"]:
+            gave_up = copy.deepcopy(state)
+            gave_up["recovery"]["exhausted"] = True
+            record_hold(gave_up, state)  # the one result a limited run still takes stays taken once
+            try:
+                self.store.save(gave_up, expected_revision=state["revision"],
+                                events=[{"event": "recovery_exhausted", "attempts": recovery["attempts"]}])
+            except StoreConflict:
+                pass  # another session saved first; what it wrote stands
+            raise NotContinued(
+                f"the run {active!r} waits at a Claude usage limit, and automatic recovery was tried "
+                f"{recovery['attempts']} times without an accepted result: it is not tried again; only the owner "
+                "continues the run, with /gvidanto:resume"
+            )
+        for key in ("held_from", "held_at", "paused_from"):
+            new["counters"].pop(key, None)
+        return self._end_limit(new, now, "wake-up")
+
+    # -- what a hook of the host reports -------------------------------------------
+
+    def _hook_state(self) -> tuple[str, dict[str, Any]] | None:
+        """The active run a hook of this session may write to, or ``None``.
+
+        Only a run with a model policy whose lease is in force and held by
+        exactly this session: a hook of an unrelated session, of a session
+        whose lease ended or was taken over, or of another project changes
+        nothing.
+        """
+        if self._session is None or self._refused():
+            return None
+        active = self.store.active_project()
+        if active is None:
+            return None
+        state = self.store.load(active)
+        if state["policy"] is None or leases.status(state, self._session, self.clock()) != leases.MINE:
+            return None
+        return active, state
+
+    def hook_stop_failure(self, error: Any) -> str:
+        """A turn of this session ended with an API error (``StopFailure``); what was done, as one word.
+
+        ``rate_limit`` is recorded like ``limit`` without a scope: a
+        refused request does not say which quota was used up. Every other
+        error is no usage limit: its kind goes into the journal and nothing
+        else changes. No text of the event is stored.
+        """
+        found = self._hook_state()
+        if found is None:
+            return "ignored"
+        active, _ = found
+        kind = error if isinstance(error, str) and error in INTERRUPTION_KINDS else "unknown"
+        if kind != "rate_limit":
+            self.store.append_event(active, {"event": "interruption_recorded", "kind": kind, "source": "hook"})
+            return "interruption_recorded"
+        try:
+            recorded = self._record_limit(None, scope="unknown", source="hook", session=self._session)
+        except StoreConflict:
+            return "ignored"  # somebody saved in between: what they wrote stands
+        return "limit_recorded" if recorded else "ignored"
+
+    def hook_session_start(self, model: Any) -> str:
+        """A session started or resumed (``SessionStart``): keep the family of its model; what was done."""
+        family = models.family_of(model) if isinstance(model, str) and MODEL_TEXT.match(model) else None
+        if family is None or isinstance(self.store, BranchStore):
+            # A run on a service branch is read with a fetch and saved with a push: a session start does neither.
+            return "ignored"
+        found = self._hook_state()
+        if found is None:
+            return "ignored"
+        _, state = found
+        stored = state["recovery"]["manager"]
+        if stored is not None and (stored["model"], stored["source"], stored["session"]) == (
+            family, "hook", self._session
+        ):
+            return "unchanged"
+        new = copy.deepcopy(state)
+        now = self.clock()
+        new["recovery"]["manager"] = {"model": family, "source": "hook", "session": self._session, "at": now}
+        preferred = models.effective_priority(state["policy"], "manager")[0]
+        record_hold(new, state)  # a result that is out is still taken once
+        self.store.save(new, expected_revision=state["revision"], events=[
+            {"event": "manager_model", "model": family, "source": "hook", "preferred": preferred,
+             "applied": family == preferred}
+        ])
+        return "manager_recorded"
+
+
+__all__ = [
+    "INTERRUPTION_KINDS", "MODEL_TEXT", "Recovery", "held_from", "limit_observation", "models_ready", "record_hold",
+]

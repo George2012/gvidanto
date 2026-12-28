@@ -2,11 +2,35 @@
 name: start
 description: Start a Gvidanto project in this repository, or show the one that already exists without continuing it. Use when the user runs /gvidanto:start, or asks Gvidanto to build, add or change something through phases, pull requests and independent review, or hands over a plan to carry out.
 disable-model-invocation: true
-argument-hint: "<what to build> | --plan FILE [--target BRANCH] [--plan-only] [--simulate] [--store-branch] [--store-public] [--store-deploy-unknown] [--merge-method merge|squash|rebase] [--target-checks required] [--same-error N] [--fix-rounds N] [--after-analysis N]"
+argument-hint: "<what to build> | --plan FILE [--target BRANCH] [--plan-only] [--simulate] [--store-branch] [--store-public] [--store-deploy-unknown] [--merge-method merge|squash|rebase] [--target-checks required] [--same-error N] [--fix-rounds N] [--after-analysis N] [--models LIST] [--strict-model ALIAS] [--recovery auto|manual]"
 allowed-tools:
-  - Bash(python3 "${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py" *)
-  - Bash(python "${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py" *)
-  - Bash(py -3 "${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py" *)
+  - Bash(python3 "${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py" start *)
+  - Bash(python "${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py" start *)
+  - Bash(py -3 "${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py" start *)
+  - Bash(python3 "${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py" step *)
+  - Bash(python "${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py" step *)
+  - Bash(py -3 "${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py" step *)
+  - Bash(python3 "${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py" submit *)
+  - Bash(python "${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py" submit *)
+  - Bash(py -3 "${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py" submit *)
+  - Bash(python3 "${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py" resume *)
+  - Bash(python "${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py" resume *)
+  - Bash(py -3 "${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py" resume *)
+  - Bash(python3 "${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py" answer *)
+  - Bash(python "${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py" answer *)
+  - Bash(py -3 "${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py" answer *)
+  - Bash(python3 "${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py" order *)
+  - Bash(python "${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py" order *)
+  - Bash(py -3 "${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py" order *)
+  - Bash(python3 "${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py" archive *)
+  - Bash(python "${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py" archive *)
+  - Bash(py -3 "${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py" archive *)
+  - Bash(python3 "${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py" limit *)
+  - Bash(python "${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py" limit *)
+  - Bash(py -3 "${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py" limit *)
+  - Bash(python3 "${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py" status *)
+  - Bash(python "${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py" status *)
+  - Bash(py -3 "${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py" status *)
 ---
 
 # Gvidanto start
@@ -36,8 +60,11 @@ these fields:
   "store_public": false,
   "store_deploy_unknown": false,
   "merge_method": null,
-  "target_checks": "auto",
+  "target_checks": null,
   "loop": null,
+  "model_priority": null,
+  "model_strict": null,
+  "recovery": null,
   "language": "en"
 }
 ```
@@ -45,7 +72,8 @@ these fields:
 - `text`: what the user asks for, in their own words, unchanged and
   untranslated. The options `--plan FILE`, `--target BRANCH`, `--plan-only`,
   `--simulate`, `--store-branch`, `--store-public`, `--store-deploy-unknown`,
-  `--merge-method`, `--target-checks`, `--same-error`, `--fix-rounds` and `--after-analysis` are
+  `--merge-method`, `--target-checks`, `--same-error`, `--fix-rounds`, `--after-analysis`,
+  `--models`, `--strict-model` and `--recovery` are
   not part of the request: leave them out of `text` and set the fields below instead. With
   `--plan FILE` and no other text, use a short sentence such as "Carry out
   the plan in FILE".
@@ -71,11 +99,23 @@ these fields:
   or `"rebase"`), else `null`.
 - `target_checks`: `"required"` only when the user gave
   `--target-checks required` (the run then waits for a result of the remote
-  checks on every merge commit of the target branch), else `"auto"`.
+  checks on every merge commit of the target branch), `"auto"` only when the
+  user gave `--target-checks auto`, else `null` (the saved setting, or `auto`).
 - `loop`: `null`, or an object with only the counters the user gave:
   `"same_error"` from `--same-error N`, `"fix_rounds"` from `--fix-rounds N`,
   `"after_analysis"` from `--after-analysis N`, each a whole number, for
   example `{"fix_rounds": 5}`.
+- `model_priority`: `null`, or the list after `--models`, as the user gave
+  it, for example `"opus,sonnet"`: the order of models for this run. The
+  aliases are `fable`, `opus`, `sonnet` and `haiku`.
+- `model_strict`: `null`, or the one alias after `--strict-model`: the run
+  uses only that model and waits when it cannot be used. Never set both
+  `model_priority` and `model_strict`.
+- `recovery`: `null`, or `"auto"` or `"manual"` after `--recovery`: whether
+  a wake-up the owner agreed to may continue the run after a Claude usage
+  limit. Set these three only from an option the user gave; `null` means the
+  saved setting, or the default (the order fable, opus, sonnet, and automatic
+  recovery within the wake-up agreement).
 - `language`: the language the user writes in, as a tag such as `en` or `ru`.
 
 Then run exactly this command. Start with `python3`; only if the shell answers
@@ -84,6 +124,14 @@ that the command does not exist, repeat it with `python`, then with `py -3`.
 ```
 python3 "${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py" start --repo "${CLAUDE_PROJECT_DIR}" --session "${CLAUDE_SESSION_ID}" --request-json .gvidanto/run/inbox/request.json --json
 ```
+
+If your system prompt or the host states which model this session runs on,
+add `--manager-model` with that identifier (for example
+`--manager-model claude-opus-5-6`) before `--json`. Leave the option out when
+the model is not stated; never guess. The module records it as reported: it
+cannot switch or verify the model of a session. For the later commands of the
+run, `guide` says where the same option may be added; add nothing else to a
+command `guide` names.
 
 ## 2. Follow the answer
 
@@ -123,6 +171,11 @@ Rules that hold for every action:
   or background work.
 - When the module rejects a submission, show the reason. Do not edit the
   state files and do not retry with invented content.
+- An agent action may name a model (`inputs.model`): pass it to the agent
+  tool as `guide` says and never pick a model yourself. When the host refuses
+  that model or says its usage limit is reached, run the command `guide`
+  names for that case and follow its answer. Never accept a prompt to enable
+  or spend paid usage credits.
 
 ## 3. When the project already has a run
 
