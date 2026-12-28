@@ -391,5 +391,96 @@ class ChangeTest(PlanScenario):
         self.assert_refused(StateError, lambda: self.engine().replan(self.state()["revision"], payload), "paused")
 
 
+class EvidenceTest(PlanScenario):
+    """F06: the changed files decide what a phase has to show."""
+
+    push = True
+    check_plans = True
+
+    def run_phase(self, result: Any, files: dict[str, str]) -> Any:
+        phase = result.action["phase_id"]
+        result = self.implement(result, files)
+        while result.action["action"] == "REVIEW" and result.action["phase_id"] == phase:
+            result = self.submit(result, report(result.action["inputs"], phase_id=phase))
+        return result
+
+    def test_code_then_documents_without_a_command_are_both_merged(self) -> None:
+        """The case that was refused: the second phase names no command, and the run has agreed ones."""
+        plan = two_phase_plan()
+        plan["phases"][0]["type"], plan["phases"][1]["type"] = "code", "docs"
+        plan["phases"][1]["checks"] = []
+        result = self.submit(self.submit(self.to_plan(permissions=("push", "pull_request", "merge")), plan), {})
+        result = self.run_phase(result, {"app.py": APP + BYE, "tests/test_bye.py": BYE_TEST})
+        self.assertEqual((result.action["action"], result.action["phase_id"]), ("IMPLEMENT", "P2"))
+        result = self.run_phase(result, {"README.md": "# Example reports\n\nThe app says bye: [app](app.py).\n"})
+        self.assertEqual((result.action["action"], self.state()["prep"]), ("NONE", "DONE"))
+        record = self.state()["execution"]["phases"]["P2"]
+        checked = record["verifications"][0]
+        self.assertEqual((checked["status"], checked["kinds"], checked["remote_needed"]), ("PASS", ["docs"], False))
+        self.assertEqual([item["id"] for item in checked["checks"]], ["module-docs"])
+        self.assertEqual((record["post_merge"]["status"], record["post_merge"]["checks"][0]["id"]), ("PASS", "module-docs"))
+
+    def test_a_broken_link_goes_back_to_the_implementer(self) -> None:
+        plan = plan_payload(checks=())
+        plan["phases"][0]["type"] = "docs"
+        result = self.implement(self.submit(self.submit(self.to_plan(), plan), {}), {"README.md": "[x](gone.md)\n"})
+        self.assertEqual((result.action["action"], result.action["inputs"]["kind"]), ("IMPLEMENT", "fix"))
+        failure, = result.action["inputs"]["failures"]
+        self.assertIn("README.md: the link gone.md leads to no file", failure["excerpt"])
+
+    def test_code_without_a_command_stops_whatever_the_plan_calls_it(self) -> None:
+        plan = plan_payload(checks=())
+        plan["phases"][0]["type"] = "docs"
+        self.to_plan()
+        result = self.submit(self.submit(self.step(), plan), {})
+        result = self.implement(result, {"app.py": APP + BYE, "README.md": "# Example\n"})
+        self.assertEqual(result.action["action"], "ESCALATE")
+        self.assertIn("the phase changes code or settings, and nothing checks them", result.action["reason"])
+        self.assertIn('"app.py"', result.action["reason"])
+        self.assertEqual(self.pulls(), [])
+        self.assertEqual(self.engine().resume().action["action"], "ESCALATE")
+        # The way on that the stop names: a check is added, and nothing already done is lost.
+        engine = self.engine()
+        now = engine.plan_now()
+        now["plan"]["phases"][0]["checks"] = [copy.deepcopy(CHECK)]
+        result = self.note(engine.replan(now["revision"], {"reason": "the code needs a check", "plan": now["plan"]}))
+        self.assertEqual(result.action["action"], "REVIEW")
+        self.assertEqual(self.state()["execution"]["phases"]["P1"]["verifications"][-1]["status"], "PASS")
+
+    def test_a_refused_right_to_run_commands_stops_the_code_too(self) -> None:
+        self.push = False
+        result = self.submit(self.submit(self.answer(self.to_ask(), rights="refuse"), plan_payload()), {})
+        result = self.implement(result, {"app.py": APP + BYE})
+        self.assertIn("nothing checks them", result.action["reason"])
+        self.assertIn("start one that is given it", result.action["inputs"]["recommendation"])
+
+    def test_remote_checks_stand_in_for_a_command_only_when_they_succeed(self) -> None:
+        from gvidanto.sim import SimGitHub
+
+        plan = plan_payload(checks=(), permissions=("push", "pull_request", "merge"))
+        result = self.submit(self.submit(self.to_plan(permissions=("push", "pull_request", "merge")), plan), {})
+        sim = SimGitHub(self.root / "sim" / "pulls.json", self.project, self.runner)
+        sim.set_automation(workflows=["ci"])
+        sim.set_repo(private=False)
+        result = self.implement(result, {"app.py": APP + BYE})
+        self.assertEqual(result.action["action"], "REVIEW")
+        self.assertIs(self.state()["execution"]["phases"]["P1"]["verifications"][0]["remote_needed"], True)
+        inputs = result.action["inputs"]
+        result = self.submit(result, report(inputs))
+        self.assertEqual(result.action["action"], "ESCALATE")  # the workflow reported nothing
+        sim.set_check_runs(inputs["head_sha"], [{"name": "tests"}])
+        result = self.note(self.engine().resume())
+        self.assertEqual(self.pulls()[0]["merged"], True, result.action)
+
+    def test_a_phase_that_says_code_names_a_command(self) -> None:
+        plan = plan_payload(checks=())
+        self.to_plan()
+        for kind in ("code", "config", "mixed"):
+            plan["phases"][0]["type"] = kind
+            self.assert_refused(ValidationError, lambda: self.submit(self.step(), plan), "needs at least one command")
+        plan["phases"][0]["type"] = "poem"
+        self.assert_refused(ValidationError, lambda: self.submit(self.step(), plan), "phases[0].type")
+
+
 if __name__ == "__main__":
     unittest.main()

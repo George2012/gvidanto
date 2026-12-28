@@ -17,6 +17,7 @@ from gvidanto import lease as leases
 from gvidanto.blocks import _block, _short
 from gvidanto.clock import seconds_between, shifted
 from gvidanto.errors import GitError, GitHubError
+from gvidanto.evidence import awaits_remote
 from gvidanto.gitio import Git
 from gvidanto.state import MERGE_METHODS, phase_plan
 from gvidanto.textutil import quoted_names
@@ -274,10 +275,12 @@ class Merging:
         verification = None
         if checked is not None and checked["status"] != verify.STATUS_ABSENT:
             verification = gate.VerificationFact(sha=checked["sha"], passed=checked["status"] == verify.STATUS_PASS)
+        module_checked = verification is not None and "kinds" in checked
         expected = gate.Expected(
             project_id=state["project_id"], repo=name, target=state["repo"]["target"], phase_id=phase_id,
             pr_number=int(record["pr"]), head_ref=record["branch"], review=review_fact, verification=verification,
-            local_checks_agreed=bool(state["agreed_checks"]),
+            local_checks_agreed=module_checked or bool(state["agreed_checks"]) and not awaits_remote(record),
+            remote_needed=awaits_remote(record),
             lease_held=leases.status(state, self.owner, now) == leases.MINE,
             paused=state["pause_requested"],
             permits=rights.permits(state, repo=slug, branch=state["repo"]["target"], now=now),
@@ -684,17 +687,7 @@ class Merging:
             seen = f"no result was reported, and the owner asked for one ({results.reason})" if silent else results.reason
             return [_outside_wait(state, record, "target_checks", waited, now=now, detail=f"{where}: {seen}")]
         remote = {"sha": merge_sha, "outcome": results.outcome, "reason": results.reason, "required": required}
-        planned = phase_plan(state, phase_id)["checks"]
-        agreed = [check for check in planned if check["argv"] in state["agreed_checks"]]
-        verification = verify.run_checks(
-            self.project,
-            target_sha,
-            agreed,
-            agreed=state["agreed_checks"],
-            workdir=self.store.run_dir(state["project_id"]) / "verify",
-            runner=self.runner,
-            clock=self.clock,
-        )
+        verification, _ = self._phase_checks(state, phase_id, target_sha)
         full = verification.to_dict()
         full["phase_id"] = phase_id
         full["after_merge"] = {"pr": number, "merge_sha": merge_sha, "target": target, "target_checks": remote}

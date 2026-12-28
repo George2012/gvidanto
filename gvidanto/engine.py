@@ -78,6 +78,7 @@ from gvidanto.errors import (
 )
 from gvidanto.gitio import Git, is_branch_name
 from gvidanto import planflow
+from gvidanto.evidence import Evidence
 from gvidanto.planflow import PlanFlow
 from gvidanto.merging import CHECKS_WAIT_SECONDS, REVIEW_WAIT_SECONDS, Merging, _names  # noqa: F401 - part of the interface
 from gvidanto.rounds import Rounds, _to_answer, contest
@@ -624,7 +625,7 @@ def _tracked_error(found: list[str], unknown: str | None = None) -> StateTracked
     )
 
 
-class Engine(recovering.Recovery, PlanFlow, Merging, Rounds):
+class Engine(recovering.Recovery, PlanFlow, Evidence, Merging, Rounds):
     """One project directory and the run stored in it."""
 
     def __init__(
@@ -2393,18 +2394,14 @@ class Engine(recovering.Recovery, PlanFlow, Merging, Rounds):
         head = record["head_sha"]
         planned = phase_plan(state, phase_id)["checks"]
         agreed = [check for check in planned if check["argv"] in state["agreed_checks"]]
-        verification = verify.run_checks(
-            self.project,
-            head,
-            agreed,
-            agreed=state["agreed_checks"],
-            workdir=self.store.run_dir(state["project_id"]) / "verify",
-            runner=self.runner,
-            clock=self.clock,
-        )
+        verification, change = self._phase_checks(state, phase_id, head)
+        remote, unchecked = self._unchecked_code(state, change, verification)
         full = verification.to_dict()
         full["phase_id"] = phase_id
         full["not_agreed"] = [check["id"] for check in planned if check not in agreed]
+        if change is not None:
+            full["kinds"] = {kind: change.of(kind) for kind in change.kinds()}
+            full["remote_needed"] = remote
         path = self.store.write_verification(state["project_id"], phase_id, head, full)
         record["verifications"].append(
             {
@@ -2418,6 +2415,7 @@ class Engine(recovering.Recovery, PlanFlow, Merging, Rounds):
                     {key: check[key] for key in ("id", "title", "argv", "cwd", "exit_code", "timed_out", "counts")}
                     for check in verification.checks
                 ],
+                **({"kinds": change.kinds(), "remote_needed": remote} if change is not None else {}),
             }
         )
         events = [{"event": "verified", "phase": phase_id, "sha": head, "status": verification.status}]
@@ -2435,6 +2433,9 @@ class Engine(recovering.Recovery, PlanFlow, Merging, Rounds):
                 for check in failures
             ]
             events += self._failed(state, phase_id, source="verify", errors=errors, now=now)
+        elif unchecked is not None:
+            # Code nobody ran anything on is not reviewed as if it had passed (F06).
+            events.append(_block(state, "code_unchecked", now=now, detail=f"phase {phase_id}: {unchecked}", recheck=True))
         else:
             # ABSENT is not a pass: it is recorded as what it is, and the
             # review sees that no check ran.
