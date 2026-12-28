@@ -380,6 +380,22 @@ class ConflictTest(Updates):
                     self.assertEqual(result.action["action"], "REVIEW", result.action)
                     self.assertEqual(self.git(self.origin, "show", f"{self.record()['head_sha']}:tests/test_bye.py"), BYE_TEST)
 
+    def test_a_conflict_is_laid_out_again_where_the_work_tree_does_not_have_it(self) -> None:
+        """Another checkout restores the phase at its published commit, without the conflict."""
+        for method in ("rebase", "merge"):
+            with self.subTest(method):
+                self.setUp()
+                self.settings = FakeSettings({"workflow.update_method": method})
+                self.before_the_pass(self.THEIRS)
+                record = self.record()
+                worktree = self.project / record["worktree"]
+                real_git(self.project, "worktree", "remove", "--force", str(worktree))
+                real_git(self.project, "branch", "-D", record["branch"])
+                result = self.note(self.engine().resume())
+                self.assertEqual(result.action["inputs"].get("conflicts"), ["app.py"], result.action)
+                write(worktree / "app.py", self.BOTH)
+                self.assertEqual(self.submit(result, {"summary": "kept both"}).action["action"], "REVIEW")
+
     def test_an_owner_who_resolves_it_first_is_taken_over_and_the_open_work_is_kept(self) -> None:
         result = self.before_the_pass(self.THEIRS)
         write(Path(result.action["inputs"]["worktree"]) / "app.py", "half done\n")

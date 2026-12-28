@@ -405,6 +405,14 @@ class Updating:
         record = state["execution"]["phases"].get(current) if current is not None else None
         if record is None or record["pr"] is None or record["stage"] not in _WATCHED:
             return []
+        fix, active = record["pending_fix"] or {}, record["updates"]["active"]
+        if record["stage"] == "FIX" and fix.get("source") == "conflict" and self._as_before(record, active):
+            # Another checkout, or a work tree somebody put back: the conflict is not laid out here. The gate reads
+            # the facts again and brings the phase up to date from the start.
+            record["updates"]["active"] = record["pending_fix"] = None
+            record["stage"] = "MERGE_CHECK"
+            return [{"event": "update_started", "phase": str(current), "method": active["method"], "from": active["from"],
+                     "base": active["base"], "step": "again"}]
         try:
             pull = self._hub(state).get_pull(int(record["pr"]))
         except GitHubError:
@@ -412,6 +420,15 @@ class Updating:
                 raise
             return []  # read again before anything is sent
         return self._outside(state, str(current), pull, now) or []
+
+    def _as_before(self, record: dict[str, Any], active: dict[str, Any]) -> bool:
+        """Whether the phase work tree is exactly as it was before the update ``active``."""
+        worktree = self._worktree(record)
+        return (
+            workspace.head_sha(worktree, runner=self.runner) == active["from"]
+            and gitupdate.merge_started(worktree, runner=self.runner) is None
+            and not workspace.tree_reader(worktree, self.runner).dirty_paths()
+        )
 
     def _outside(
         self, state: dict[str, Any], phase_id: str, pull: PullRequest, now: str

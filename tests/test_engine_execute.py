@@ -282,7 +282,8 @@ class ExecutionTest(Scenario):
         # Resuming looks again. While the later commit is there the run says so, instead of
         # sending a Reviewer to a commit whose report cannot count.
         again = self.note(self.engine().resume())
-        self.assertEqual((again.action["action"], again.state["wait"]), ("ESCALATE", "BLOCKED"))
+        self.assertEqual((again.action["action"], again.state["wait"]), ("ESCALATE", "NEEDS_OWNER"))
+        self.assertIn("late.txt", again.action["reason"])
         self.assertEqual(self.state()["execution"]["phases"]["P1"]["reviews"], [])
         # With the branch back at the verified commit the review goes on, and its report counts.
         real_git(worktree, "reset", "--quiet", "--hard", verified)

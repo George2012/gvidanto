@@ -1458,11 +1458,12 @@ def _differences(state: Mapping[str, Any], resolved: Resolved) -> list[dict[str,
     checks = request.get("target_checks")
     add("target checks", (checks, checks) if checks in TARGET_CHECKS else None,
         (resolved.target_checks(),) * 2)
-    updates = state.get("workflow")
-    if updates is None:
-        updates = {**WORKFLOW_DEFAULTS, "auto_update": False, "auto_recover": False}
-    add("updates", None if workflow_problems(updates) else (dict(updates), workflow_text(updates)),
-        (resolved.workflow(), workflow_text(resolved.workflow())))
+    if "workflow" in state:
+        updates = state["workflow"]
+        if updates is None:  # started by an earlier version: neither happens by itself
+            updates = {**WORKFLOW_DEFAULTS, "auto_update": False, "auto_recover": False}
+        add("updates", None if workflow_problems(updates) else (dict(updates), workflow_text(updates)),
+            (resolved.workflow(), workflow_text(resolved.workflow())))
     limits = state.get("loop_limits")
     good = isinstance(limits, dict) and set(limits) == set(LOOP_DEFAULTS) and all(
         isinstance(limits[name], int) and not isinstance(limits[name], bool)

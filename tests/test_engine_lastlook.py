@@ -9,7 +9,7 @@ from unittest import mock
 
 import _support  # noqa: F401
 from _engine_support import (  # noqa: F401 - setUpModule makes the shared sandbox
-    APP, BYE, BYE_TEST, MergeScenario, plan_payload, setUpModule, survey_payload,
+    APP, BYE, BYE_TEST, FakeSettings, MergeScenario, plan_payload, setUpModule, survey_payload,
 )
 
 from gvidanto import journal
@@ -80,14 +80,23 @@ class LastLookTest(LongLeaseScenario):
             "merge method could be chosen": lambda sim, head: sim.set_repo(
                 allow_squash_merge=False, allow_merge_commit=False, allow_rebase_merge=False),
         }
+        #: What the run says when it goes on from the change itself (D-136, D-137).
+        said = {"head_moved": "files the phase did not touch", "pr_closed": "closed without a merge"}
+        self.settings = FakeSettings({"workflow.auto_update": False})  # the gate's own stop for a moved base
         for code, change in cases.items():
             with self.subTest(code=code):
                 self.setUp()
-                self.assert_nothing_merged(self.changed_after_the_intent(change), code)
+                self.assert_nothing_merged(self.changed_after_the_intent(change), said.get(code, code))
                 (event,) = self.events("merge_not_sent")
                 self.assertIn("a fact changed since the gate decided" if "method" not in code else "merge method",
                               event["reason"])
                 self.doCleanups()
+
+    def test_a_base_that_moved_before_the_request_is_followed_and_reviewed_again(self) -> None:
+        result = self.changed_after_the_intent(lambda sim, head: self.move_the_base())
+        self.assertEqual((result.action["action"], self.record()["round"]), ("REVIEW", 2), result.action)
+        self.assertFalse(self.pulls()[0]["merged"])
+        self.assertEqual(self.merges()[0]["status"], journal.FAILED)
 
     def test_a_method_that_stopped_being_allowed_gives_way_to_another_one_only_through_the_gate(self) -> None:
         result = self.changed_after_the_intent(lambda sim, head: sim.set_repo(allow_squash_merge=False))
@@ -214,9 +223,9 @@ class EndingRightsTest(LongLeaseScenario):
         self.assertIn("right_expired", result.action["reason"])
         self.assertEqual((self.pulls()[0]["merged"], self.merges()), (False, []))
         # Given again, the gate reads every fact anew: a base that moved meanwhile is not covered by it.
-        self.move_the_base()
+        moved = self.move_the_base()
         result = self.renew(result, "merge")
-        self.assertIn("base_moved", result.action["reason"])
+        self.assertEqual((result.action["action"], result.action["inputs"]["base_sha"]), ("REVIEW", moved))
         self.assertFalse(self.pulls()[0]["merged"])
 
     def test_a_renewal_is_kept_with_its_words_its_scope_and_its_end(self) -> None:

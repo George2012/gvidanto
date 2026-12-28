@@ -67,6 +67,8 @@ def minimal() -> dict:
         },
         "recovery": {"skipped": {}, "attempts": 0, "last_attempt_at": None, "exhausted": False, "manager": None,
                      "last_models": {}},
+        "workflow": None,
+        "technical": {},
     }
 
 
@@ -149,6 +151,8 @@ def phase_record(stage: str = "READY") -> dict:
                  "analysis": None, "analyses": [], "owner_rounds": 0, "owner_since": None},
         "disputes": {"pending": None, "results": [], "contested": [], "count": 0},
         "waiting": None,
+        "updates": {"count": 0, "active": None, "published": None, "unchanged": None, "asked": None, "analyses": [],
+                    "foreign": None, "merged_by": None, "target_failed": []},
         "routing": None,
         "review_limit": None,
     }
@@ -245,7 +249,8 @@ class ValidFormsTest(Base):
         self.assertEqual(state.SCHEMA, 9)
         self.assertEqual(
             state.PERMISSION_KINDS,
-            ("state_write", "push", "pull_request", "merge", "comment", "deploy", "paid", "background", "run_checks"),
+            ("state_write", "push", "pull_request", "merge", "comment", "deploy", "paid", "background", "run_checks",
+             "rewrite"),
         )
         self.assertEqual(state.PREP_STAGES, ("SURVEY", "ASK", "PLAN", "SHOW", "ORDER", "EXEC", "DONE"))
         self.assertEqual(
@@ -323,6 +328,8 @@ class TopLevelTest(Base):
             "wakeups": [],
             "policy": [],
             "recovery": None,
+            "workflow": [],
+            "technical": [],
         }
         self.assertEqual(set(wrong), set(minimal()))
         for key, bad in wrong.items():
@@ -332,6 +339,34 @@ class TopLevelTest(Base):
                 found = self.problems(value)
                 self.assertEqual(len(found), 1, found)
                 self.assertTrue(found[0].startswith(f"{key}: expected "), found[0])
+
+    def test_how_a_run_updates_its_branches_is_checked(self):
+        good = dict(state.WORKFLOW_DEFAULTS)
+        for change, problem in (
+            ({"auto_update": 1}, "workflow.auto_update"), ({"update_method": "squash"}, "workflow.update_method"),
+            ({"max_updates": 4}, "workflow.max_updates"), ({"max_recoveries": 0}, "workflow.max_recoveries"),
+            ({"more": 1}, "workflow: expected exactly"),
+        ):
+            with self.subTest(change=change):
+                value = minimal()
+                value["workflow"] = {**good, **change}
+                self.assert_one_problem(value, problem)
+        value = minimal()
+        value["workflow"], value["technical"] = good, {"gate_wait": 3}
+        state.validate_state(copy.deepcopy(value))
+        for wrong in ({"other": 1}, {"gate_wait": 0}, {"gate_wait": True}):
+            value["technical"] = wrong
+            self.assert_one_problem(value, "technical: expected")
+
+    def test_a_run_of_schema_8_gets_no_update_and_no_attempt_by_itself(self):
+        old = before_schema_9(copy.deepcopy(minimal()))
+        old["schema"] = 8
+        old["execution"]["phases"]["P1"] = {"stage": "REVIEW"}
+        new = state.upgrade(copy.deepcopy(old))
+        self.assertEqual((new["schema"], new["workflow"], new["technical"]), (9, None, {}))
+        self.assertEqual(new["execution"]["phases"]["P1"]["updates"], state.new_updates())
+        old["technical"] = {}
+        self.assertEqual(state.upgrade(copy.deepcopy(old))["schema"], 8)  # what does not fit is not guessed at
 
     def test_true_and_false_are_not_numbers(self):
         for key in ("schema", "revision", "plan_version"):

@@ -68,6 +68,8 @@ def new_state(project_id: str = PROJECT, target: str = "main") -> dict:
         "policy": None,
         "recovery": {"skipped": {}, "attempts": 0, "last_attempt_at": None, "exhausted": False, "manager": None,
                      "last_models": {}},
+        "workflow": None,
+        "technical": {},
     }
 
 

@@ -42,6 +42,8 @@ def base():
         "policy": None,
         "recovery": {"skipped": {}, "attempts": 0, "last_attempt_at": None, "exhausted": False, "manager": None,
                      "last_models": {}},
+        "workflow": None,
+        "technical": {},
     }
 
 
@@ -71,6 +73,8 @@ def record(stage="READY", **changes):
                      "analysis": None, "analyses": [], "owner_rounds": 0,
                      "owner_since": None},
             "disputes": {"pending": None, "results": [], "contested": [], "count": 0}, "waiting": None,
+            "updates": {"count": 0, "active": None, "published": None, "unchanged": None, "asked": None, "analyses": [],
+                        "foreign": None, "merged_by": None, "target_failed": []},
             "routing": None, "review_limit": None}
     if stage == "DISPUTE" and "disputes" not in changes:
         # A phase in DISPUTE always holds the open dispute.
@@ -387,7 +391,7 @@ merge (refused), the owner's words:
 
 > Do not merge yet.
 
-No decision yet, and therefore not granted: state_write, comment, deploy, paid, background, run_checks.
+No decision yet, and therefore not granted: state_write, comment, deploy, paid, background, run_checks, rewrite.
 
 ## Agreed checks
 
@@ -569,7 +573,7 @@ class ExactTextTest(Base):
             "## Answers\n\nNo question has been answered yet.\n\n"
             "## Rights\n\n"
             "No decision yet, and therefore not granted: state_write, push, pull_request, merge, comment, "
-            "deploy, paid, background, run_checks.\n\n"
+            "deploy, paid, background, run_checks, rewrite.\n\n"
             "## Agreed checks\n\nNo local check command has been agreed.\n\n"
             "## Assumptions\n\nNo assumption was made.\n\n"
             "## Open questions\n\nNone.\n",
@@ -1210,7 +1214,7 @@ class DecisionsViewTest(Base):
         value["grants"] = [grant("push", "granted", "Yes."), grant("merge", "refused", "No.")]
         self.assertIn(
             "No decision yet, and therefore not granted: state_write, pull_request, comment, deploy, paid, "
-            "background, run_checks.\n",
+            "background, run_checks, rewrite.\n",
             render.decisions_md(value),
         )
         value["grants"] = [grant(kind, "refused", "No.") for kind in state.PERMISSION_KINDS]

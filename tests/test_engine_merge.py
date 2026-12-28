@@ -114,7 +114,9 @@ class GateTest(MergeScenario):
         self.approve()
         result = self.note(self.engine().resume())
         self.assertEqual(result.action["action"], "ESCALATE")
-        self.assertIn("head_moved", result.action["reason"])
+        # The commit changes a file the phase did not touch: only the owner's word takes it over (D-136).
+        self.assertTrue(result.action["reason"].startswith(BLOCKS["head_unexpected"].reason), result.action["reason"])
+        self.assertIn("head_moved", [item["code"] for item in self.events("gate_checked")[-1]["refusals"]])
         self.assertEqual((self.pulls()[0]["merged"], self.merges(), self.first_parents()), (False, [], []))
 
     def test_each_state_of_the_remote_results_and_rules(self) -> None:
