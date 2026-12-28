@@ -58,3 +58,24 @@ change, and two reviews by agents are no security audit. What always blocks a
 merge (critical and major findings, and every finding about a required
 criterion, security, rights or lost data) is checked by the module and cannot
 be switched off by a setting.
+
+Since version 0.5.0 a `start`, a `resume` and `doctor --fix` repair what
+interrupted commands of the plugin left behind. They touch only what the
+module noted as its own, move it aside or roll it back instead of deleting
+it, and log it. A `start` and a `resume` do so only when the process is
+proven to have ended and Git does not track what is judged; what only its
+age speaks for waits for `doctor --fix`. Rolling a cut-off installation of
+the fallback back restores its files under `.claude/` of your project. The skill of the doctor does not
+pre-approve `--fix`. That proof is as good as what the system says about a
+process: a program with your account's rights can write such a note itself.
+
+Since version 0.5.0 an Expert may propose a test in a dispute. The module runs
+it only as a check the owner agreed to, inside `bwrap` with no network and
+nothing of the user in reach, and tries the isolation before every use, with a probe that also searches every process
+it can see for a variable the sandbox was started with. Memory, processes and
+the size of one file are limited; the number of files is not, so an experiment
+can fill the disk until its time ends, and a copy that could not be removed is
+named in the status. The kernel is shared, so a fault in it is a way out. A way
+out of that copy, or an experiment that runs where the isolation was not
+proven, is a vulnerability. The files an Implementer asks to rename or delete
+are moved by the module inside the work tree of the phase only.

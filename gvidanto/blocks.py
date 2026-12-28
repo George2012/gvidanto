@@ -258,8 +258,17 @@ BLOCKS: Mapping[str, Block] = {
     ),
     "review_blocked": Block(
         "the Reviewer could not verify the change",
-        "The review report names what could not be checked. Provide what is missing.",
+        "The review report names what could not be checked. Provide what is missing, then resume: another Reviewer, on "
+        "another permitted model where there is one, makes the same review of the same round again, with files made "
+        "anew and with what you wrote in your own words. This uses up no review round.",
         "Can you provide what the Reviewer could not check?",
+    ),
+    "reviewer_unavailable": Block(
+        "no Reviewer returned a report",
+        "The module asked another Reviewer each time, on another permitted model where there is one, and stops after "
+        "two such retries. Nothing was judged and no review round was used up. Look whether subagents work in this "
+        "session, then resume: a new Reviewer is asked.",
+        "Do you want to ask a new Reviewer once more?",
     ),
     "paid_push": Block(
         "publishing the phase may start paid workflows, and the right for paid resources is not granted",

@@ -50,6 +50,15 @@ REVIEW_DEFAULTS: dict[str, Any] = {
     "routing": "adaptive", "prefer_different": True, "second_pass": True, "max_rounds": 4, "minor_rounds": 2,
     "suggestions": "report", "style": "ignore",
 }
+#: How much an expert is asked to think: a level of the host, or ``inherit`` for the level of the session. The
+#: module can only name it; whether the host offers it for a subagent is not known here.
+EFFORTS = ("inherit", "low", "medium", "high", "xhigh", "max")
+SPECIALIZATIONS = ("auto", "off")
+EXPERT_BOUNDS = {"max_per_dispute": (1, 2), "experiment_minutes": (1, 15)}
+EXPERT_DEFAULTS: dict[str, Any] = {
+    "effort": "max", "specialization": "auto", "prefer_different": True, "max_per_dispute": 2,
+    "experiments": True, "experiment_minutes": 15,
+}
 #: Why a model is passed over: its own usage limit, not offered to this account or host, or usable
 #: only on paid credits.
 SKIP_REASONS = ("limit", "unavailable", "paid")
@@ -77,7 +86,7 @@ REPORT_DEFAULTS: dict[str, Any] = {"detail": "standard", "model_switches": True,
 OTHER = "other"
 MANAGER_SOURCES = ("hook", "reported")
 
-_POLICY_KEYS = {"models", "roles", "recovery", "reports", "review"}
+_POLICY_KEYS = {"models", "roles", "recovery", "reports", "review", "expert"}
 _REVIEW_KEYS = {*REVIEW_DEFAULTS, "tiers", "basis"}
 _MODELS_KEYS = {"mode", "priority", "return_preferred"}
 _RECOVERY_KEYS = {"skipped", "attempts", "last_attempt_at", "exhausted", "manager", "last_models", "since", "step",
@@ -129,6 +138,7 @@ def default_policy() -> dict[str, Any]:
         "recovery": {**RECOVERY_DEFAULTS, "intervals": list(RECOVERY_DEFAULTS["intervals"])},
         "reports": dict(REPORT_DEFAULTS),
         "review": default_review(),
+        "expert": dict(EXPERT_DEFAULTS),
     }
 
 
@@ -487,6 +497,25 @@ def policy_problems(value: Any, where: str = "policy") -> list[str]:
                 problems.append(f"{where}.reports.{key}: expected true or false")
     if value["review"] is not None:  # a run of an earlier version has none: it reviews as it was started
         problems.extend(review_problems(value["review"], f"{where}.review"))
+    if value["expert"] is not None:  # neither has a run of version 0.4.0
+        problems.extend(expert_problems(value["expert"], f"{where}.expert"))
+    return problems
+
+
+def expert_problems(value: Any, where: str = "expert") -> list[str]:
+    """What is wrong with the expert part of a policy snapshot; empty when it is valid."""
+    if not isinstance(value, dict) or set(value) != set(EXPERT_DEFAULTS):
+        return [f"{where}: expected exactly {', '.join(sorted(EXPERT_DEFAULTS))}"]
+    problems: list[str] = []
+    for key, words in (("effort", EFFORTS), ("specialization", SPECIALIZATIONS)):
+        if value[key] not in words:
+            problems.append(f"{where}.{key}: expected {', '.join(words)}")
+    for key in ("prefer_different", "experiments"):
+        if not isinstance(value[key], bool):
+            problems.append(f"{where}.{key}: expected true or false")
+    for key, (low, high) in EXPERT_BOUNDS.items():
+        if not _whole(value[key]) or not low <= value[key] <= high:
+            problems.append(f"{where}.{key}: expected a whole number from {low} to {high}")
     return problems
 
 
@@ -580,7 +609,9 @@ def recovery_problems(value: Any, where: str = "recovery") -> list[str]:
 
 
 __all__ = [
-    "ALIASES", "BUILTIN_PRIORITY", "INTERVALS_MOST", "INTERVAL_BOUNDS", "LIMIT_SCOPES", "LIMIT_SOURCES", "MANAGER_SOURCES", "MODES", "OTHER",
+    "ALIASES", "BUILTIN_PRIORITY", "INTERVALS_MOST", "INTERVAL_BOUNDS", "EFFORTS", "EXPERT_BOUNDS", "EXPERT_DEFAULTS", "SPECIALIZATIONS",
+    "expert_problems",
+    "LIMIT_SCOPES", "LIMIT_SOURCES", "MANAGER_SOURCES", "MODES", "OTHER",
     "RECOVERY_BOUNDS", "RECOVERY_DEFAULTS", "REPORT_DEFAULTS", "REPORT_DETAILS", "REVIEW_BOUNDS", "REVIEW_DEFAULTS",
     "ROLES", "ROLE_DEFAULTS", "ROUTINGS", "SKIP_REASONS", "STYLE_WORDS", "SUGGESTION_WORDS", "TIER_BASES",
     "TIER_DEFAULTS", "after_success", "choose", "default_policy", "default_review", "effective_priority", "eligible",

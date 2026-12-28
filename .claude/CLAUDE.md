@@ -41,6 +41,9 @@ A Claude Code plugin. The repository root is the plugin root.
 | `models.py`, `recovery.py`, `hooks.py` | The model policy of a run as pure rules (aliases, the built-in orders of the roles and risks, modes, when a passed-over model is used again); the part of the engine that names a model for an agent action, records limits by scope and recovers from them (mixed into `Engine`); what a hook of the host tells the module. The module never selects or verifies a model and never touches billing (D-117 to D-120, D-123). |
 | `holding.py` | Keeping the lease while the module works for long, through the beat of `proc.heartbeat` (mixed into `Engine`, D-151). |
 | `config.py`, `configcli.py` | The owner's settings: the closed list of keys and values, the layers (defaults, user, project, run options), the private store outside the project and the plugin, and the snapshot a start takes; the `config` command (D-121, D-127). |
+| `defects.py` | Pure rules: when a disputed defect was decided before, by the defect, the code and the evidence, and what opens it again (D-156). |
+| `experiments.py` | The proof of isolation and the run of an expert's experiment: an agreed check in `bwrap`, or nothing (D-158). |
+| `fileops.py` | Renaming and deleting files for the Implementer: checks, all or none, undone after an interruption (D-154). |
 | `loop.py`, `expert.py` | Loop protection: failures with their fingerprints, diagnostic methods, the counters and what follows them; validation of the expert's dispute and analysis reports. |
 | `actions.py` | The closed list of actions and who performs each. |
 | `state.py`, `store.py`, `branchstore.py`, `render.py` | State schema (9 since 0.5.0); the local store under `<project>/.gvidanto/`; the store on a service branch; the generated `PLAN.md`, `DECISIONS.md`, `STATUS.md`. |
@@ -52,6 +55,9 @@ A Claude Code plugin. The repository root is the plugin root.
 | `gitio.py`, `proc.py`, `paths.py` | Read-only Git, starting programs, locating the plugin and the project. |
 | `scripted.py`, `demo.py`, `handover.py` | Scripted stand-ins for the roles, the offline demo of two merged phases, and the handover of a run to a fresh clone and a new session. |
 | `package.py`, `acceptance.py` | The reproducible zip of the plugin; the offline acceptance scenarios with the network guard of `proc.py` on. |
+| `locks.py` | Who holds a lock file: a running, an ended, a remote or an unknown process (D-161). |
+| `quarantine.py`, `partial.py`, `repair.py` | Leftovers of interrupted commands: directories noted while they are made and moved aside; a phase work tree whose creation was cut off; the scan and the repairs of `doctor --fix` and of a start or resume (D-162, D-166). |
+| `transaction.py` | One change of the files of an installation as a whole, with a journal and a roll-back, and when two files count as the same (D-163, D-164). |
 | `report.py` | The read-only run report (`report`, `/gvidanto:report`) and its shareable summary, built from an allowlist (D-091). |
 | `fallback.py` | The fallback installation into a project's `.claude/` (`install-fallback`, `uninstall-fallback`) and the check that the plugin is not enabled as well. |
 | `doctor.py`, `clock.py`, `textutil.py`, `errors.py` | Diagnostics and small shared helpers. |
@@ -103,10 +109,12 @@ is kept and what two sessions of one checkout leave to each other,
 `test_engine_waits.py` for the times a limit is tried again and the lease
 during long work, and
 `test_engine_review.py` for the choice of the reviewer, two reviews in a
-round and the ceiling of rounds (`-p "test_engine_*.py"` runs all eleven);
+round and the ceiling of rounds (`-p "test_engine_*.py"` runs all twelve);
 their scenarios and doubles are in `tests/_engine_support.py`. The model
 rules are tested in `tests/test_models.py`, the risk of a change in `tests/test_risk.py`, the
-rules of review rounds in `tests/test_routing.py`, the settings in
+rules of review rounds in `tests/test_routing.py`, disputes, replaced reviewers
+and file operations in `tests/test_engine_disputes.py`, `tests/test_defects.py`,
+`tests/test_experiments.py` and `tests/test_fileops.py`, the settings in
 `tests/test_config.py` and `tests/test_configcli.py`, the hooks in
 `tests/test_hooks.py`. A new engine
 test goes into the module of its behaviour, and no source file reaches 256 KiB: the plugin directory flags

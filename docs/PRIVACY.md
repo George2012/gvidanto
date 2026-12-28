@@ -41,7 +41,15 @@ session runs.
   then `py -3`, when `python3` is not found). It needs Python 3.11 or newer
   and uses the standard library only.
 - **Git and the GitHub CLI.** The module starts `git` and `gh api`, and for
-  `/gvidanto:doctor` also `gh --version` and `claude --version`. Git must be
+  `/gvidanto:doctor` also `gh --version` and `claude --version`, and it runs
+  `python3`, `python` and `py -3` once each with a fixed line that prints the
+  version, to see whether these names start a Python at all (with
+  the settings that keep the launchers of Windows from installing one). On macOS and
+  other systems without `/proc` the module asks `ps` when a process started. After an interruption on
+  Linux it looks at the working directories of the running processes, and at
+  the arguments of those named `git`, to see whether one still fills a work
+  tree; it stores none of that.
+  Git must be
   2.32 or newer: an older Git ignores the settings with which the module
   switches hooks and credential helpers off, and `/gvidanto:doctor` fails on
   one. Only the doctor checks the version of Git; a run does not, so run
@@ -56,6 +64,18 @@ session runs.
   for example) are run by the module in a clean clone of the commit under
   test. They are your project's own code: they run with your user account's
   access to files and to the network. They are **not** run in a sandbox.
+- **An experiment of an Expert.** In a dispute an Expert may ask the module to
+  run one of those agreed checks with a new test file it wrote. That runs only
+  on Linux with `bwrap`, in a throw-away copy of the commit without a network,
+  without your files, for at most 15 minutes, and only after a probe showed
+  that the copy is cut off. The sandbox program is started with two fixed
+  variables and nothing of your environment, and the copy holds neither the
+  address of your remote nor Git's logs. It does hold the history of the
+  repository, and the system's own table of mounts inside names the directory
+  the copy lies in. Where that is not shown,
+  nothing runs. It is switched off with `expert.experiments off`. The purpose,
+  the names and hashes of the files, the exit code and the end of the output
+  are kept with the run, and the output is read by the next Expert.
 - **Your repository's hooks for a commit.** When the module commits the work
   of a phase, Git runs the hooks your repository has for a commit
   (`pre-commit`, `commit-msg`, `post-commit` and the others Git runs at that
@@ -281,12 +301,15 @@ module keeps out of Git through a line in `.git/info/exclude`:
 | `.gvidanto/run/<run>/` | Working files: the briefs for the agents and their answers, a copy of the source of the target branch for the Planner, and for each review a copy of the source, the diff and the check results |
 | `.gvidanto/work/<run>/<phase>` | The Git work tree in which the Implementer changes files |
 | `.gvidanto/sim/` | Simulated pull requests of a run started with `--simulate` |
-| `.gvidanto/store.lock` with its guard `.gvidanto/store.lock.break`, and with `--store-branch` `.gvidanto/branch-store.json` and `.gvidanto/branch-copy-claim` | Bookkeeping of the store: which session writes at the moment, which commit of the service branch the folder holds, and which command made that copy. No text of yours |
+| `.gvidanto/store.lock` with its guard `.gvidanto/store.lock.break`, and with `--store-branch` `.gvidanto/branch-store.json` and `.gvidanto/branch-copy-claim` | Bookkeeping of the store: which session writes at the moment, which commit of the service branch the folder holds, and which command made that copy. The lock names its process by number and start time and the machine by a short hash. No text of yours |
+| `.gvidanto/making/`, and `.making-<phase>.json` beside a phase work tree | Which directory a command is filling right now, by which process. No text of yours |
+| `.gvidanto/quarantine/` and `.gvidanto/repairs.jsonl` | What was moved aside because the command that made it was cut off (unfinished copies of your source, old locks), and one line for each repair with the way back. Nothing removes them by itself |
 | Your repository's `.git` | Local branches `gvidanto/...`, the records of the work trees, the fetched commits, and the exclude line |
 
 Your own checkout, its index and the branch you are on are never changed.
 The fallback installation, when you use it, writes the plugin's files into
-`.claude/` of the project and records what it wrote.
+`.claude/` of the project and records what it wrote. While it works, copies
+of the files it replaces lie in `.claude/gvidanto-transaction/`.
 
 Since version 0.4.0 the module reads the whole change of a phase with `git
 diff` on your machine before each review round, to tell how risky it is. Of
@@ -307,7 +330,8 @@ reading and showing them creates no file and no directory.
 | The settings directory: the one `GVIDANTO_CONFIG_HOME` names when it is set; else `%APPDATA%\gvidanto` on Windows, `~/Library/Application Support/gvidanto` on macOS, and `$XDG_CONFIG_HOME/gvidanto` or `~/.config/gvidanto` elsewhere | Created for your user only on POSIX systems. A directory inside the project or the plugin is refused |
 | `config.json` there | Your preferences for every project: keys and values of a closed vocabulary (model aliases, `on` or `off`, a word of a short list, a whole number), a revision and a time. No command, path, address, credential or free text can be stored |
 | `projects/<digest>.json` there | Your override for one project: the same kind of keys and values, the identity of the project (the host, owner and name of its `origin` on GitHub as Git reports it, or else the path of its top level) and the path of the checkout the file was last saved from |
-| `config.lock` there, with its guard `config.lock.break`, while a setting is written | Bookkeeping; no text of yours |
+| `config.lock` there, with its guard `config.lock.break`, while a setting is written | Bookkeeping: the process and a short hash of the machine; no text of yours |
+| `repairs.jsonl` and `quarantine/` there, after a repair | The lock of a process that ended, and a line about it |
 
 The settings are never sent anywhere, never committed (they are not in the
 project), never packaged and not touched by an update of the plugin. The

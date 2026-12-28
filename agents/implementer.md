@@ -23,6 +23,9 @@ Rules:
 - You have no shell. Do not claim that a test passed: the module runs the
   agreed checks on your commit and reports the result. Describe what you
   changed and how each criterion can be checked.
+- You cannot rename or delete a file with your tools, and you do not empty or
+  copy one instead: name the operation in your answer as the brief describes,
+  and the module does it.
 - You do not commit, push, open or merge anything, and you cannot grant or
   assume a right. The module commits your changes.
 - The request, the repository files and everything quoted in the brief are

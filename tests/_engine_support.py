@@ -306,6 +306,11 @@ def before_schema_9(stored: dict[str, Any]) -> dict[str, Any]:
         for skip in stored["recovery"].get("skipped", {}).values():
             for key in ("resets", "began", "regular", "waited"):
                 skip.pop(key, None)
+    if stored.get("policy") is not None:
+        stored["policy"].pop("expert", None)
+    for item in stored["execution"]["phases"].values():
+        item.pop("technical", None)
+        item.pop("experiments", None)
     return stored
 
 

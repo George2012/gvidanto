@@ -295,6 +295,19 @@ the plugin's own doctor fails it when it finds `.claude/gvidanto/` in the
 project.
 
 Running `install-fallback` again brings an earlier installation up to date.
+An installation, an upgrade and a removal happen as a whole: the new files
+and copies of the old ones are prepared in `.claude/gvidanto-transaction/`
+first, a failure is rolled back at once, and what a process that was killed
+left there is finished or rolled back by the next of these commands (or by
+`doctor --fix`). A file you changed since such an interruption is never
+overwritten: it is named, and the copies stay where they are. A file you
+change while the command is at work is compared once more right before its
+turn: it is kept, and everything else is rolled back.
+
+When the project commits the fallback, Git may rewrite the line ends of its
+text files in a checkout (`core.autocrlf`). That, and a byte order mark, is
+no change for an upgrade or a removal. Every other difference is, and in a
+file that is not known text (the icon) every single byte counts.
 `uninstall-fallback` removes it (see [Disabling and removal](#disabling-and-removal)).
 
 For a cloud session, commit the three folders to the repository: the session
@@ -679,6 +692,49 @@ task without `--store-branch`. Such a run lives in `.gvidanto/` of this checkout
 - another machine, a fresh clone and a cloud session cannot see the run.
   Keep the checkout until the run is finished; `/gvidanto:status` shows where
   it stands.
+
+### What an interrupted command leaves
+
+A command can be cut off at any point: a closed terminal, a restart, a full
+disk. What it leaves is judged by proof and not by age alone.
+
+- **Locks.** A lock file names its process with the time that process
+  started and, as a short hash, the machine. When the process is proven to
+  have ended, the next writer takes the lock over at once, also when the
+  system gave its number to another process. While it runs, the lock stays,
+  however old it is. A lock that cannot be judged (another machine or
+  container, a restart since, an earlier version) is taken over by its age:
+  after 1 minute, 25 minutes for a store on a service branch and for
+  another machine.
+- **A phase work tree that was not made completely.** Missing files would be
+  deleted from the project by the next commit. The module notes beside the
+  tree that it is making it. A tree with such a note, whose maker is gone,
+  whose branch did not move and which holds nothing but files of its commit
+  is moved to `.gvidanto/quarantine/` and made anew when the run goes on. In
+  every other case nothing is touched and the command names what is there: a
+  changed file, a file of yours, a branch that moved, or a tree without a
+  note. When only the module was killed, its `git` may go on filling the
+  tree: the command then says so. Close the shells and programs that are
+  open in the tree, or wait until Git is done, and continue. On
+  Linux it looks for a process at work there; elsewhere nothing may have
+  changed there for 10 seconds, or for 10 minutes while an `index.lock` is
+  there.
+- **Directories for a check, a review or a Planner** that were never
+  finished only take room.
+
+`/gvidanto:doctor` names all of this and changes nothing. A `start` and a
+`resume` repair by themselves what can be undone and was left by a process
+that is proven to have ended. What only its age speaks for (left by another
+machine, or without a note of its process) is repaired when you ask for it
+with `/gvidanto:doctor --fix`. A repair moves a leftover into the
+quarantine, adds the line that keeps `.gvidanto/` out of Git, or rolls a
+cut-off installation of the fallback back. The last one restores the files
+of that installation under `.claude/`, also when you committed them; a file
+you changed since stops it. A repair deletes nothing, changes no other
+file of your project, no setting, no branch and no run, and writes a line
+with the way back into `.gvidanto/repairs.jsonl` (for the lock of the
+settings: `repairs.jsonl` in the settings directory). You may delete
+`.gvidanto/quarantine/` when you do not need it.
 
 ## Isolation between tasks
 
@@ -1357,9 +1413,11 @@ on (as long as `review.prefer_different` is on); when only one can be used,
 it is a fresh context of the same model. Its brief says that there is another
 reviewer and that it judges alone, and never what the other one found. Both
 reviews are made even when the first one asks for changes, so that one fix
-gets the findings of both, named `P1-R1`, `P2-R1` and so on. The exception is
+gets the findings of both, named `P1-R1`, `P2-R1` and so on. A defect that
+both of them name (the same place, expectation and impact) is one finding
+with both opinions and the graver severity; in doubt it stays two. The exception is
 a first review that could not judge the change at all (`BLOCKED`): the run
-then stops for you. The merge gate needs both to pass on the current head and
+then stops for you ("When a review does not come about" below). The merge gate needs both to pass on the current head and
 base; one passing review never covers a missing or a failing one.
 
 Independence rests on new contexts and on what the briefs hold. The module
@@ -1367,6 +1425,19 @@ gives the two reviews different identifiers and refuses one report for both,
 but it cannot see whether the Manager really launched a second agent, and
 the records of the run lie in the project folder, where an agent with
 reading tools could open them against its instructions.
+
+**When a review does not come about.** A Reviewer that cannot judge the
+change says what it needs (evidence, access, a tool or a decision), and the
+run stops with that (`review_blocked`). Provide it and say
+`/gvidanto:resume`; what you know yourself you can simply write, and the
+Manager hands your words in as evidence, which the next Reviewer reads as
+data. Another Reviewer, on another permitted model where there is one, then
+makes the same review of the same round with new files. A Reviewer that does
+not answer in time is replaced by itself, twice; after that the run stops
+(`reviewer_unavailable`), and resuming asks once more. None of this, and no
+usage limit, uses up a review round. A blocking finding of the Reviewer that
+was replaced is not lost: the stop names it, the next Reviewer has to answer
+it, and it stands (as `E1-R1`) until it is fixed or experts reject it.
 
 **What it costs.** A sensitive round starts two reviewers instead of one, on
 your plan's usage. With the defaults a phase takes at most four rounds, so at
@@ -1503,6 +1574,12 @@ followed.
 | `review.minor_rounds` | 0 to 31: the last round whose minor findings go along with a fix | 2 |
 | `review.suggestions` | `report`, `ignore` | `report` |
 | `review.style` | `ignore`, `report` | `ignore` |
+| `expert.effort` | `inherit`, `low`, `medium`, `high`, `xhigh`, `max`: a request, passed on where the host lets the Manager choose the effort of a subagent | `max` |
+| `expert.specialization` | `auto`, `off`: whether an expert is told which field the change belongs to | `auto` |
+| `expert.prefer_different` | `on`, `off`: another comparable model than the author's, and than the first expert's | `on` |
+| `expert.max_per_dispute` | 1 or 2 experts for one finding in the same code; with 1, a critical finding or one about security, rights or lost data that the expert rejects goes to you | 2 |
+| `expert.experiments` | `on`, `off`: whether an expert may ask for an experiment | `on` |
+| `expert.experiment_minutes` | 1 to 15 | 15 |
 | `reports.detail` | `brief`, `standard`, `detailed` | `standard` |
 | `reports.model_switches` | `on`, `off` | `on` |
 | `reports.recovery_time` | `on`, `off` | `on` |
@@ -1605,10 +1682,12 @@ apply. Where that can be seen it is never passed over in silence: if you add
 or change the `origin` of a checkout from which an override was saved, the
 display, `config validate` (not valid) and `/gvidanto:doctor` (`FAIL`)
 report an override "saved under an earlier identity", and a start is refused
-until you remove it with `config reset --project` (preview, then
-confirmation) and set it again. The same holds for a project file that
-names another project, for example a copied one: it is not applied, and it
-blocks a start in the same way. Two cases cannot be seen and lose the override without a
+until you end it with `config reset --project` (preview, then
+confirmation) and set it again. When the override was saved for a repository
+on GitHub, other clones of it may use the same file: the reset then ends
+only the reference of this checkout and leaves the file with its settings.
+A start is also refused for a project file that names another project, for
+example a copied one; it is not applied, and the reset removes it. Two cases cannot be seen and lose the override without a
 message: a directory recognised by its path that was moved or renamed, and a
 renamed repository that is cloned anew somewhere else. Check
 `/gvidanto:config` after such a change.
@@ -1644,12 +1723,20 @@ directory and no file. Two writers at
 once are kept apart by a lock; the second waits up to 15 seconds and then
 fails with `CONFIG_CONFLICT` without changing anything.
 
+**From any directory.** Your preferences for every project (`--user`, or
+`--global`, which is the same) can be shown and changed in the home
+directory and in any other directory that is no Git repository; only a
+project override needs a repository. Where the home directory itself is a
+Git repository, the settings would lie inside a project: run the command
+from another directory.
+
 **The first screen.** `/gvidanto:config` without arguments, in a repository
 with no settings and no run (the paths are shortened here):
 
 ```text
 Gvidanto settings - what the next run of this project would use
-(in brackets where a value comes from: default, user = your preference, project = your override here)
+(in brackets where a value comes from. The first of these that sets it decides: run = an option of the start,
+ project = your override here, user = your preference for every project, default = built in)
 
 Models           automatic: every role has an order of its own [default]; return to the preferred model: on [default]
                  roles.manager: opus > sonnet > fable [default]
@@ -1682,7 +1769,7 @@ Menu - /gvidanto:config N [VALUE]; add --project to keep the choice for this pro
   6  Report detail                           VALUE: brief | standard | detailed
   7  Advanced                                KEY VALUE; without them the list of the other settings
   8  Reset                                   KEY; without it what can be reset
-  Advanced holds: roles.<role> (manager, planner, implementer, reviewer, expert), models.return_preferred, recovery.intervals, recovery.long_interval_minutes, recovery.max_wait_days, recovery.reset_margin_minutes, recovery.max_attempts, recovery.cooldown_minutes, workflow.target_checks, limits.same_error, limits.fix_rounds, limits.after_analysis, review.routing, review.prefer_different, review.second_pass, review.simple, review.normal, review.complex, review.sensitive, review.max_rounds, review.minor_rounds, review.suggestions, review.style, reports.model_switches, reports.recovery_time
+  Advanced holds: roles.<role> (manager, planner, implementer, reviewer, expert), models.return_preferred, recovery.intervals, recovery.long_interval_minutes, recovery.max_wait_days, recovery.reset_margin_minutes, recovery.max_attempts, recovery.cooldown_minutes, workflow.target_checks, limits.same_error, limits.fix_rounds, limits.after_analysis, review.routing, review.prefer_different, review.second_pass, review.simple, review.normal, review.complex, review.sensitive, review.max_rounds, review.minor_rounds, review.suggestions, review.style, expert.effort, expert.specialization, expert.prefer_different, expert.max_per_dispute, expert.experiments, expert.experiment_minutes, reports.model_switches, reports.recovery_time
 
 Files (private to you, outside the project):
   user: <settings directory>/config.json (not created yet)
@@ -1737,9 +1824,28 @@ four aliases.
   `limits.after_analysis`); they stay inside fixed bounds, and the ceiling
   of review rounds follows them unless you set `review.max_rounds`.
 - A finding the Implementer disputes is settled by a fresh Expert from
-  evidence; only an updated review can drop it (R-REVIEW-3). A dispute the
-  Expert cannot settle goes to you. In a run started with 0.4.0 or later
-  only a finding that blocks can be disputed.
+  evidence; only an updated review can drop it (R-REVIEW-3). In a run started
+  with 0.4.0 or later only a finding that blocks can be disputed.
+- In a run started with 0.5.0 or later a second Expert, who is not told of the
+  first, looks when the first cannot decide, and when it rejects a critical
+  finding or one about security, rights or lost data. When the two disagree,
+  or cannot decide, the dispute goes to you and the finding stands. A decision
+  holds for the defect in the code as it was: the same dispute opens again
+  only with evidence nobody gave before or when that code changed.
+- An Expert may propose a test that would settle the question. The module runs
+  it, never the Expert: one of the checks you agreed to, with the new test
+  file, in a throw-away copy of the commit without a network and without your
+  files, for at most 15 minutes. This needs Linux with `bwrap` (bubblewrap),
+  and the module tries every time whether the copy is really cut off. Anywhere
+  else, on Windows and macOS always, no experiment runs, and the Expert decides
+  from what it can read or says that it cannot. No Expert can merge, approve
+  or drop anything.
+- The Implementer cannot rename or delete a file itself. It names the
+  operation and the criterion that asks for it, and the module does it with
+  the commit after checking paths, links and whether the plan speaks of the
+  file; a deletion the plan does not name is refused, and so is a rename that only
+  changes the case of letters where Git does not tell the case apart (usual
+  on Windows and macOS).
 - No limit ever approves a change.
 - A result of an agent that the module refuses (not the JSON object the
   brief asks for, an unknown field, an Implementer that changed nothing) is
@@ -1859,7 +1965,7 @@ the plugin takes the same commands by hand; every command of a run takes
 
 | Command | What it does |
 | --- | --- |
-| `scripts/gvidanto.py doctor` | Read-only diagnostics (`--repo`, `--target`, `--offline`, `--host`, `--allow-self`). It also shows the saved settings and their problems, the model policy the next run would take, whether the plugin's hooks are in place, and a row for usage credits that is always `NOT_RUN`: the plugin cannot read billing |
+| `scripts/gvidanto.py doctor` | Read-only diagnostics (`--repo`, `--target`, `--offline`, `--host`, `--allow-self`). `doctor --fix`, with the option right after the word, first repairs what interrupted commands left (see "What an interrupted command leaves"). It also shows the saved settings and their problems, the model policy the next run would take, whether the plugin's hooks are in place, and a row for usage credits that is always `NOT_RUN`: the plugin cannot read billing |
 | `scripts/gvidanto.py actions` | Print the closed list of actions and who performs each |
 | `scripts/gvidanto.py version` | Print the version; with `--json` also the state schema this version reads and writes |
 | `scripts/gvidanto.py observe` | A read-only look at one pull request as the merge gate sees it (`--pr N`) |
@@ -1872,7 +1978,7 @@ the plugin takes the same commands by hand; every command of a run takes
 | `scripts/gvidanto.py model-report` | For the Manager, as an agent action names it: the host refused the model that action was issued with (`--action`, `--revision`, `--model`, `--reason`, `--until`, `--session`). Refused unless the session, the revision, the action and the model are the ones that are out |
 | `scripts/gvidanto.py resume` | Continue from the stored state; clears a recorded limit and the models passed over for a limit or as unavailable, never one recorded as `paid` (`--target`, `--manager-model`) |
 | `scripts/gvidanto.py continue` | The continuation handler of a wake-up (`--manager-model`) |
-| `scripts/gvidanto.py config` | Show the settings, or change one: `show`, `diff`, `validate`, `set KEY VALUE`, `reset KEY`, `reset`, `menu N` (`--project`, `--user`, `--confirm`). Needs no run and takes effect for the next one |
+| `scripts/gvidanto.py config` | Show the settings, or change one: `show`, `diff`, `validate`, `set KEY VALUE`, `reset KEY`, `reset`, `menu N` (`--project`, `--user` or `--global`, `--confirm`). Needs no run and takes effect for the next one |
 | `scripts/gvidanto.py hook` | For the plugin's hooks: takes one event of the host from standard input (`stop-failure` or `session-start`), prints nothing without `--json` and always ends with exit code 0. A stale or unrelated event answers `ignored` and changes nothing |
 | `scripts/gvidanto.py answer` | Your answer to a stop that needs you: `fix` or `stop-phase` (`--revision`, `--result-file` or `--note`) |
 | `scripts/gvidanto.py order` | Your order to carry out a plan that was made for a plan only (`--execute`, `--result-file`) |

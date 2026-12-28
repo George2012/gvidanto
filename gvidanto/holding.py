@@ -18,7 +18,7 @@ from typing import Any, Callable, Iterator
 from gvidanto import actions, proc
 from gvidanto import lease as leases
 from gvidanto.clock import seconds_between
-from gvidanto.errors import GvidantoError, LeaseHeld, StoreUnwritable, WorkStopped
+from gvidanto.errors import GvidantoError, LeaseHeld, WorkHalted, WorkStopped
 from gvidanto.recovery import record_hold
 
 
@@ -70,15 +70,15 @@ class Holding:
     def _renew(self, state: dict[str, Any], saved: dict[str, Any]) -> None:
         """Save the lease alone when less than half of it is left; ``state`` follows to the new revision.
 
-        :class:`WorkStopped` when the stored run moved since the work began,
-        and :class:`LeaseHeld` when another manager holds it: the caller
-        stops, and what it computed is not saved. A store that cannot be
+        :class:`WorkHalted`, with :class:`WorkStopped` when the stored run
+        moved since the work began and with :class:`LeaseHeld` when another
+        manager holds it: the engine stops, and what it computed is not
+        saved. A store that cannot be
         read or written now (a remote that does not answer, a busy lock)
         says neither: the lease is not renewed yet, and the next beat tries
         again for as long as it is in force. When the lease ends meanwhile,
-        :class:`StoreUnwritable` carries the last error of the store to the
-        engine, which raises that: on its own it would be taken for an error
-        of the program that is running.
+        the last error of the store is carried to the engine the same way:
+        on its own it would be taken for one of the program that is running.
         """
         now = self.clock()
         held = {"lease": saved["lease"]}
@@ -89,15 +89,15 @@ class Holding:
             return
         try:
             self._save_lease(state, saved, now)
-        except (WorkStopped, LeaseHeld):
-            raise
+        except (WorkStopped, LeaseHeld) as error:
+            raise WorkHalted(error) from error
         except (GvidantoError, OSError) as error:
             # The lease on record decides; one that was taken for this work and is not on record yet, as it was taken.
             on_record = saved["lease"] or {}
             last = on_record if on_record.get("generation") == leases.generation(state) else state["lease"]
             if leases.status({"lease": last}, self.owner, self.clock()) != leases.MINE:
                 # Going on would record nothing and doing the work again would end here again.
-                raise StoreUnwritable(error) from error
+                raise WorkHalted(error) from error
 
     def _save_lease(self, state: dict[str, Any], saved: dict[str, Any], now: str) -> None:
         fresh = self.store.load(state["project_id"])
@@ -126,9 +126,9 @@ class Holding:
         self._follow(state, saved, fresh)
         return True
 
-    @staticmethod
-    def _follow(state: dict[str, Any], saved: dict[str, Any], new: dict[str, Any]) -> None:
+    def _follow(self, state: dict[str, Any], saved: dict[str, Any], new: dict[str, Any]) -> None:
         saved.update(lease=copy.deepcopy(new["lease"]), tried=None)
+        self._stored_lease = copy.deepcopy(new["lease"])  # for the next block of the same work
         for key in ("revision", "updated_at", "views"):
             state[key] = copy.deepcopy(new[key])
         state["lease"] = copy.deepcopy(new["lease"])

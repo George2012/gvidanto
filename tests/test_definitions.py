@@ -147,9 +147,11 @@ class SkillDefinitionsTest(unittest.TestCase):
     def test_read_only_skills_approve_only_their_own_subcommand(self) -> None:
         for name in ("doctor", "status", "pause", "report", "version", "config"):
             fields, _ = definition(ROOT / "skills" / name / "SKILL.md")
+            # The one option of the doctor that writes, --fix, comes before --repo: it is never pre-approved.
+            words = "doctor --repo" if name == "doctor" else name
             for launcher, rule in zip(LAUNCHERS, fields["allowed-tools"]):
                 with self.subTest(skill=name, launcher=launcher):
-                    self.assertEqual(rule, f"Bash({launcher} {MODULE} {name} *)")
+                    self.assertEqual(rule, f"Bash({launcher} {MODULE} {words} *)")
 
     def test_the_command_in_the_body_matches_the_approved_text(self) -> None:
         for name in SKILLS:
@@ -214,7 +216,7 @@ class SkillDefinitionsTest(unittest.TestCase):
         # The forms the skill may run are forms the command has, and the keys it names are all the keys.
         (forms,) = [block.split() and block.strip().splitlines() for block in fenced_blocks(body) if MODULE not in block]
         self.assertEqual({form.split()[0] for form in forms}, set(configcli.ACTIONS))
-        named = set(re.findall(r"`((?:models|roles|recovery|workflow|limits|review|reports)\.[a-z_]+)`", body))
+        named = set(re.findall(r"`((?:models|roles|recovery|workflow|limits|review|expert|reports)\.[a-z_]+)`", body))
         self.assertEqual(named, set(config.KEYS))
         # The arguments are named outside every command, and the hint names only options the command has.
         self.assertEqual(body.count("$ARGUMENTS"), 1)

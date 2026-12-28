@@ -132,19 +132,18 @@ class StoreConflict(StateError):
 
 
 class WorkStopped(StoreConflict):
-    """The run moved while the module worked on it: the work ends, and the run is read again.
-
-    Raised from the beat of a running program (``gvidanto.holding``). No
-    check and no request to GitHub catches it, so it is never read as a
-    failure of the program it stopped.
-    """
+    """The run moved while the module worked on it: the work ends, and the run is read again."""
 
 
-class StoreUnwritable(Exception):
-    """The lease ended because the store refused every save meanwhile; ``error`` is what the store said.
+class WorkHalted(Exception):
+    """The work of the module cannot go on while a program runs for it; ``error`` says why.
 
-    It only carries that error past the running program, and is no expected
-    failure itself: the engine raises ``error`` in its place.
+    The run moved (:class:`WorkStopped`), another manager holds it
+    (:class:`LeaseHeld`), or the lease ended because the store refused every
+    save (the error of the store). It carries that past whatever started the
+    program: it is no :class:`GvidantoError` on purpose, so nobody on the way
+    records it as a result of the program. The engine raises ``error`` in its
+    place.
     """
 
     def __init__(self, error: BaseException) -> None:

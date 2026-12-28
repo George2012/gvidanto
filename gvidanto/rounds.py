@@ -15,11 +15,12 @@ from __future__ import annotations
 import copy
 from typing import Any
 
-from gvidanto import expert, review, routing, risk, workspace
+from gvidanto import defects, experiments, expert, review, routing, risk, workspace
 from gvidanto import loop as loops
-from gvidanto.blocks import DATA_LABEL, _block, _data, _quoted, _short
+from gvidanto.blocks import BLOCKS, DATA_LABEL, _block, _data, _quoted, _short
 from gvidanto.errors import GitError, ToolTimeout, ValidationError
-from gvidanto.state import phase_plan
+from gvidanto.paths import is_inside
+from gvidanto.state import is_granted, phase_plan
 from gvidanto.submissions import _clean, _secret_places
 from gvidanto.textutil import read_json
 
@@ -45,7 +46,8 @@ def contest(record: dict[str, Any], item: dict[str, Any]) -> None:
     """
     record["disputes"]["contested"].append({
         key: copy.deepcopy(item[key])
-        for key in ("finding", "fingerprint", "n", "round", "sha", "explanation", "evidence", "agent")
+        for key in ("finding", "fingerprint", "n", "round", "sha", "explanation", "evidence", "agent", "claim")
+        if key in item
     })
 
 
@@ -66,8 +68,56 @@ def _twins(record: dict[str, Any], items: list[dict[str, Any]]) -> list[dict[str
                 named.add(finding["id"])
                 found.append({"id": finding["id"], "fingerprint": review.finding_fingerprint(finding),
                               "note": f"(said about {item['id']}, which names the same) {item['note']}",
+                              "new_evidence": item.get("new_evidence"),
                               "finding": copy.deepcopy(finding)})
     return found
+
+
+#: The stops of a review that another Reviewer may end once the owner resumes the run.
+REVIEW_STOPS = ("review_blocked", "results_refused", "reviewer_unavailable")
+
+
+def may_try(open_dispute: dict[str, Any]) -> list[str] | None:
+    """The checks the expert that is asked now may build an experiment on; ``None`` for none. Once for each expert."""
+    offer = open_dispute.get("offer") or {}
+    return offer["checks"] if offer.get("checks") and not open_dispute.get("tried") else None
+
+
+def _about(item: dict[str, Any]) -> dict[str, Any]:
+    """What a decision is about, so that it is found again: the defect, the code and the evidence (F42)."""
+    finding = item["finding"]
+    return {
+        "path": str(finding.get("path") or ""), "line": finding.get("line") or 0, "code": item["code"],
+        "also": defects.fingerprints(finding)[1:],
+        "evidence_keys": [defects.evidence_key(text) for text in (item["note"], item.get("new_evidence")) if text],
+        "expected": str(finding.get("expected") or ""), "impact": str(finding.get("impact") or ""),
+        "claim": defects.evidence_key(f"{finding.get('reproduce')}\n{finding.get('impact')}"),
+    }
+
+
+def _experts(item: dict[str, Any], results: list[dict[str, Any]], number: int) -> int:
+    """How many experts judged this finding: in this dispute, and before in the same code."""
+    found = [entry for entry in results if entry["n"] == number and entry["finding"] == item["id"]]
+    if "code" in item:
+        found += defects.decisions_on(item["finding"], item["code"], results)
+    return len({entry["agent"] for entry in found})
+
+
+def _settled(said: list[str], *, second: bool) -> str | None:
+    """Why the outcomes of a dispute settle nothing yet, as a text with ``{names}``; ``None`` when they do.
+
+    ``second``: the finding is grave, so one expert alone does not reject it.
+    """
+    firm = [item for item in said if item != "inconclusive"]
+    if len(set(firm)) > 1:
+        return "experts disagree about {names}"
+    if said[-1] == "inconclusive":
+        return ("two experts could not decide {names}" if len(said) > 1 and not firm else
+                "one expert rejected {names} and another could not decide it, which is not enough for a grave finding"
+                if firm else "the expert could not decide {names}")
+    if second and firm[-1] == "rejected" and len(firm) < 2:
+        return "only one expert rejected {names}, which is not enough for a grave finding"
+    return None
 
 
 class Rounds:
@@ -126,6 +176,7 @@ class Rounds:
             round=record["round"],
             criteria=phase["criteria"],
             review_pass=routing.next_pass(record) if routed else None,
+            carried=[item["id"] for item in routing.carried(record, turn=routing.next_pass(record))] if routed else (),
         )
         # The report is about one commit. It counts only while the pull
         # request still points at that commit.
@@ -149,6 +200,9 @@ class Rounds:
         entry = _clean(report)
         entry["review_run"] = record["review_run"]
         entry["at"] = now
+        attempts = routing.technical(record)
+        if attempts["asked"]:
+            entry["attempt"] = attempts["asked"]  # the report of a Reviewer that replaced another one
         if state["policy"] is not None:
             entry["model"] = self._used_model(state, "reviewer")
         if routed:
@@ -159,6 +213,8 @@ class Rounds:
             }
         record["reviews"].append(entry)
         verdict = report["verdict"]
+        # What a review needed that could not judge goes with it, until one did.
+        record["technical"] = attempts if verdict == "BLOCKED" else None
         events = [
             {
                 "event": "review_recorded",
@@ -180,39 +236,110 @@ class Rounds:
                 # so that one fix gets the findings of both. Nothing is decided before.
                 record["review_run"] = self._ids()
                 return events
-            found = review.combine(entries)
+            found = review.combine(entries, routing.carried(record))
             mandatory = {item["id"] for item in phase["criteria"] if item["mandatory"]}
             found["criteria"] = [item for item in found["criteria"] if item["id"] in mandatory]
             verdict = found["verdict"]
             limits = routing.review_policy(state) or {}
             given = review.to_fix(found["findings"], with_minor=record["round"] <= limits["minor_rounds"])
+        elif routing.carried(record):
+            found = review.combine([entry], routing.carried(record))
+            verdict, given = found["verdict"], found["findings"]
+        said = {item["id"]: item for one in routing.round_reviews(record) for item in one.get("carried") or []}
+        for item in given:
+            if item["id"] in said:
+                item["checked"] = {key: said[item["id"]][key] for key in ("holds", "evidence")}
         # The evidence an expert found against a finding was given to this
         # review; the report decides, and the evidence is not given again.
         # When the review keeps changes requested on the head an expert's
         # rejection was about, the rejection settled nothing: that is an
         # unsuccessful round (D-063, D-066).
-        after_rejection = any(item["sha"] == record["head_sha"] for item in record["disputes"]["contested"])
-        record["disputes"]["contested"] = []
+        contested = [item for item in record["disputes"]["contested"] if item["sha"] == record["head_sha"]]
+        after_rejection = bool(contested)
+        if verdict != "BLOCKED":  # a review that could not judge weighed no evidence: the next one is given it
+            record["disputes"]["contested"] = []
         if verdict == "PASS":
             record["open_findings"] = []
             record["stage"] = "MERGE_CHECK"
         elif verdict == "CHANGES_REQUESTED":
             record["open_findings"] = given
+            # Said again word for word although an expert rejected it on this commit: nobody is asked to fix it
+            # beside what else has to be fixed, and nobody but the owner settles it when nothing else is left.
+            kept = [item["id"] for item in given if item.get("blocking") and routing.expert_policy(state) is not None
+                    and defects.kept_without_evidence(item, contested)]
+            alone = bool(kept) and not any(item.get("blocking") and item["id"] not in kept for item in given)
             record["pending_fix"] = {
                 "source": "review",
                 "round": record["round"],
-                "findings": [item["id"] for item in given],
+                "findings": [item["id"] for item in given if alone or item["id"] not in kept],
             }
             record["fix_rounds"] += 1
             record["stage"] = "FIX"
             errors = review.errors_of(found)
             events += self._failed(state, phase_id, source="review", errors=errors, now=now, round=record["round"],
                                    after_rejection=after_rejection)
+            if alone and record["stage"] == "FIX" and state["wait"] is None:
+                detail = (f"{phase_id}: the review keeps {', '.join(kept)} without new evidence, and an expert rejected "
+                          f"it on the same commit {record['head_sha']}")
+                events.append(_block(state, "dispute_unsettled", now=now, detail=detail))
         else:
             # The Reviewer wrote these lines: the Manager reads them as data (review round 4 of P3, F4).
-            events.append(_block(state, "review_blocked", now=now,
-                                 detail="; ".join(_data(item) for item in found["unverified"])))
+            needs = [f"needs {item['kind']}: {_data(item['what'])}" for item in entry.get("needs") or []]
+            events.append(_block(state, "review_blocked", now=now, recheck=True,
+                                 detail="; ".join([*needs, *(_data(item) for item in found["unverified"]), *(
+                                     f"found and kept ({item['severity']}, blocking) {item['id']} at "
+                                     f"{_quoted(item.get('path') or 'no file')}: {_data(item['impact'])}"
+                                     for item in found["findings"] if item.get("blocking") is True)])))
         return events
+
+    # -- a review that did not come about (F08) ----------------------------------------------
+
+    def _replace_reviewer(
+        self, state: dict[str, Any], phase_id: str, reason: str, *, failures: int, evidence: str | None = None
+    ) -> dict[str, Any]:
+        """Ask another Reviewer for the review that is due: the same round, a new agent, another model where possible.
+
+        A report that could not judge the change is kept and no longer
+        counted. Nothing here completes or begins a review round.
+        """
+        record = state["execution"]["phases"][phase_id]
+        entries = routing.round_reviews(record)
+        if entries and entries[-1]["verdict"] == "BLOCKED":
+            entries[-1]["replaced"] = True
+        attempts = routing.technical(record)
+        used = state["recovery"]["last_models"].get("reviewer")
+        if used is not None:
+            attempts["avoid"] = [name for name in attempts["avoid"] if name != used] + [used]
+        attempts.update(asked=attempts["asked"] + 1, failures=failures)
+        if evidence is not None:
+            attempts["evidence"] = evidence
+        record["technical"] = attempts
+        record["review_run"] = self._ids()
+        return {"event": "reviewer_replaced", "phase": phase_id, "round": attempts["round"], "pass": attempts["pass"],
+                "asked": attempts["asked"], "reason": reason}
+
+    def _review_resumed(self, state: dict[str, Any], observation: str, evidence: str | None) -> list[dict[str, Any]]:
+        """The owner resumes a review that was blocked, or whose results were refused: another Reviewer is asked."""
+        current = state["execution"]["current"]
+        record = state["execution"]["phases"].get(current) if current is not None else None
+        if record is None or record["stage"] != "REVIEW":
+            return []
+        for code in REVIEW_STOPS:
+            if observation.startswith(BLOCKS[code].reason):
+                return [self._replace_reviewer(state, str(current), code, failures=0, evidence=evidence)]
+        return []
+
+    def _review_overdue(self, state: dict[str, Any], now: str) -> list[dict[str, Any]]:
+        """No report came in time: another Reviewer is asked twice, then the owner. The round is not used up."""
+        waited = self.next_action(state)
+        if waited.name != "REVIEW" or routing.review_policy(state) is None:
+            return []
+        phase_id = str(waited.phase_id)
+        failures = routing.technical(state["execution"]["phases"][phase_id])["failures"] + 1
+        if failures <= routing.TECHNICAL_RETRIES:
+            return [self._replace_reviewer(state, phase_id, "no_result", failures=failures)]
+        return [_block(state, "reviewer_unavailable", now=now, recheck=True,
+                       detail=f"{phase_id}: {failures} Reviewers in a row returned no report in time")]
 
     # -- loop protection, disputes and analyses (R-WAIT-9, R-REVIEW-3) ---------------------
 
@@ -342,6 +469,7 @@ class Rounds:
             detail = f"{phase_id}: disputed again after the owner's answer {owner} to fix them: {named}"
             return [_block(state, "dispute_unsettled", now=now, detail=detail)]
         disputes = record["disputes"]
+        chosen = routing.expert_policy(state)
         findings = {item["id"]: item for item in record["open_findings"]}
         items = []
         for answer in disputed:
@@ -351,12 +479,17 @@ class Rounds:
                     "id": answer["id"],
                     "fingerprint": review.finding_fingerprint(finding),
                     "note": answer["note"],
+                    "new_evidence": answer.get("new_evidence"),
                     "finding": copy.deepcopy(finding),
                 }
             )
         items += _twins(record, items)
+        if chosen is not None:
+            stop = self._decided_before(state, phase_id, items, chosen["max_per_dispute"], now)
+            if stop is not None:
+                return [stop]
         decided = {entry["fingerprint"]: entry for entry in disputes["results"]}
-        again = [item for item in items if item["fingerprint"] in decided]
+        again = [item for item in items if item["fingerprint"] in decided] if chosen is None else []
         if again:
             named = ", ".join(
                 f"{item['id']} (earlier: {decided[item['fingerprint']]['outcome']} in dispute "
@@ -365,7 +498,7 @@ class Rounds:
             )
             return [_block(state, "dispute_unsettled", now=now, detail=f"{phase_id}: disputed again: {named}")]
         head = record["head_sha"]
-        earlier = [entry for entry in disputes["results"] if entry["sha"] == head]
+        earlier = [entry for entry in disputes["results"] if entry["sha"] == head] if chosen is None else []
         if earlier:
             # The Reviewer and the Implementer still disagree about this commit
             # after an expert decided: rewording a finding does not open a new round.
@@ -390,6 +523,7 @@ class Rounds:
             "summary": result["summary"],
             "agent": self._ids(),
             "at": now,
+            "offer": self._experiment_offer(state, phase_id, now),
         }
         record["stage"] = "DISPUTE"
         return [
@@ -402,23 +536,122 @@ class Rounds:
             }
         ]
 
+    def _decided_before(
+        self, state: dict[str, Any], phase_id: str, items: list[dict[str, Any]], most: int, now: str
+    ) -> dict[str, Any] | None:
+        """Stop a dispute about a defect an expert already decided on in this code; ``None`` when it may be asked.
+
+        It is asked again only when the code changed or the Implementer names
+        new evidence, and never of more experts than the run allows (F42).
+        """
+        record = state["execution"]["phases"][phase_id]
+        head, results = record["head_sha"], record["disputes"]["results"]
+        named, near = [], []
+        for item in items:
+            item["code"] = self._code_of(state, phase_id, item["finding"])
+            earlier = defects.decisions_on(item["finding"], item["code"], results)
+            earlier += [entry for entry in results if "path" not in entry and entry["sha"] == head
+                        and entry not in earlier]  # decided by an earlier version, which bound a commit
+            if not earlier or defects.may_reopen(earlier, item["new_evidence"], most):
+                continue
+            last = earlier[-1]
+            text = f"{item['id']} (earlier: {last['outcome']} in dispute {last['n']})"
+            (named if set(defects.fingerprints(item["finding"])) & {last["fingerprint"], *last.get("also", [])}
+             else near).append(text)
+        if named:
+            detail = f"{phase_id}: disputed again: {', '.join(named + near)}, in the same code and without new evidence"
+        elif near:
+            detail = (f"{phase_id}: a second dispute on the same head {head}, about the same place and without new "
+                      f"evidence: {', '.join(near)}")
+        else:
+            return None
+        if any(item["new_evidence"] for item in items):
+            detail += f" that may be asked about (at most {most} experts for one finding in the same code)"
+        return _block(state, "dispute_unsettled", now=now, detail=detail)
+
+    def _code_of(self, state: dict[str, Any], phase_id: str, finding: dict[str, Any]) -> dict[str, str | None]:
+        """The code of the head a finding is about, read from the snapshot the review was given."""
+        tree = self._ensure_snapshot(state, phase_id) / "tree"
+        name = str(finding.get("path") or "").replace("\\", "/")
+        data = None
+        if name and is_inside(tree / name, tree) and (tree / name).is_file():
+            data = (tree / name).read_bytes()
+        return defects.code_of(data, finding.get("line") or 0)
+
+    # -- experiments of an expert ------------------------------------------------------------
+
+    def _experiment_offer(self, state: dict[str, Any], phase_id: str, now: str) -> dict[str, Any]:
+        """The agreed checks the next expert may build an experiment on, or why there is none."""
+        chosen = routing.expert_policy(state)
+        checks = [check["id"] for check in phase_plan(state, phase_id)["checks"] if check["argv"] in state["agreed_checks"]]
+        reason = None
+        if chosen is None or not chosen["experiments"]:
+            reason = "experiments are switched off for this run"
+        elif not checks or not is_granted(state, "run_checks", now=now):
+            reason = "the owner agreed to no check that could be run"
+        elif not experiments.offered():
+            reason = f"{experiments.UNPROVEN}: this machine has no {experiments.SANDBOX}"
+        return {"checks": [] if reason else checks, "reason": reason}
+
+    def _experiment(self, state: dict[str, Any], pending: Any, now: str) -> list[dict[str, Any]]:
+        """Run what an expert asked for and hand the results to a fresh expert of the same dispute.
+
+        The follow-up is no second opinion: the one before it decided
+        nothing. What cannot be isolated is not run, and that is recorded.
+        """
+        phase_id = str(pending.phase_id)
+        record = state["execution"]["phases"][phase_id]
+        open_dispute = record["disputes"]["pending"]
+        chosen = routing.expert_policy(state) or {}
+        workdir = self.store.run_dir(state["project_id"]) / "experiment"
+        planned = {check["id"]: check for check in phase_plan(state, phase_id)["checks"]
+                   if check["argv"] in state["agreed_checks"]}
+        refused = None
+        if not chosen.get("experiments") or not is_granted(state, "run_checks", now=now):
+            refused = "the right to run checks is not in force now"
+        else:
+            with self._held(state):
+                refused = experiments.isolation_problem(workdir, runner=self.runner)
+        events = []
+        for asked in open_dispute.pop("requested"):
+            check = planned.get(asked["check"])
+            if refused is not None or check is None:
+                found = {"status": experiments.REFUSED, "reason": refused or "the check is not agreed to any more",
+                         "check": asked["check"], "files": [], "exit_code": None, "timed_out": False, "counts": None,
+                         "excerpt": "", "at": now}
+            else:
+                with self._held(state):
+                    found = experiments.run(self.project, open_dispute["sha"], check, asked["files"],
+                                            minutes=chosen["experiment_minutes"], workdir=workdir,
+                                            runner=self.runner, clock=self.clock)
+            entry = {**found, "n": len(record["experiments"]) + 1, "dispute": open_dispute["n"],
+                     "finding": asked["finding"], "purpose": asked["purpose"], "sha": open_dispute["sha"]}
+            record["experiments"].append(entry)
+            events.append({"event": "experiment_recorded", "phase": phase_id, "dispute": open_dispute["n"],
+                           "experiment": entry["n"], "status": entry["status"], "exit_code": entry["exit_code"]})
+        open_dispute["attempt"] += 1
+        open_dispute["agent"] = self._ids()
+        return events
+
     def _recorded_outputs(self, state: dict[str, Any], phase_id: str, sha: str) -> dict[str, str]:
         """The output of every check the module ran on ``sha``, by check id: what an expert may quote."""
         record = state["execution"]["phases"][phase_id]
+        tried = {f"experiment-{item['n']}": item["excerpt"] for item in record["experiments"]
+                 if item["sha"] == sha and item["status"] == experiments.RAN}
         for item in reversed(record["verifications"]):
             if item["sha"] != sha:
                 continue
             try:
                 stored = read_json(self.store.project_dir(state["project_id"]) / item["file"])
             except (OSError, ValueError):
-                return {}
+                return tried
             checks = stored.get("checks", []) if isinstance(stored, dict) else []
-            return {
+            return tried | {
                 str(check.get("id")): f"{check.get('excerpt') or ''}\n{check.get('error') or ''}"
                 for check in checks
                 if isinstance(check, dict)
             }
-        return {}
+        return tried
 
     def _on_dispute(self, state: dict[str, Any], pending: Any, obj: dict[str, Any], now: str) -> list[dict[str, Any]]:
         phase_id = str(pending.phase_id)
@@ -439,6 +672,7 @@ class Rounds:
             agent=open_dispute["agent"],
             others=self._identities(record, phase_id),
             checks=self._recorded_outputs(state, phase_id, open_dispute["sha"]),
+            experiments_on=may_try(open_dispute),
         )
         pull = self._hub(state).get_pull(open_dispute["pr"])
         if pull.head_sha != open_dispute["sha"] or pull.state != "open" or pull.merged:
@@ -452,6 +686,11 @@ class Rounds:
             raise ValidationError(
                 "the expert's report holds what looks like a credential; it was not recorded", problems=places
             )
+        if report.get("experiments"):
+            # Nothing is decided yet: the module runs what was asked for, and a fresh expert reads the result.
+            open_dispute.update(requested=report["experiments"], tried=True)
+            return [{"event": "experiment_requested", "phase": phase_id, "dispute": open_dispute["n"],
+                     "count": len(report["experiments"]), "agent": report["agent"]}]
         by_id = {item["id"]: item for item in open_dispute["findings"]}
         events: list[dict[str, Any]] = []
         for result in report["results"]:
@@ -468,6 +707,10 @@ class Rounds:
                 "round": open_dispute["round"],
                 "at": now,
             }
+            if state["policy"] is not None:
+                entry["model"] = self._used_model(state, "expert")
+            if "code" in by_id[result["finding"]]:
+                entry.update(_about(by_id[result["finding"]]))
             disputes["results"].append(entry)
             events.append(
                 {"event": "dispute_decided", "phase": phase_id, "dispute": open_dispute["n"],
@@ -475,29 +718,33 @@ class Rounds:
             )
         # What this report decided is kept before anything else, also when the dispute ends here undecided
         # (review round 2 of P4, F1): an owner's ``fix`` then fixes no finding an expert rejected.
-        open_dispute["decided"] += [item for item in disputes["results"][-len(report["results"]):]
-                                    if item["outcome"] != "inconclusive"]
-        inconclusive = [item for item in report["results"] if item["outcome"] == "inconclusive"]
-        twice = [
-            item["finding"]
-            for item in inconclusive
-            # Two reviews of one round may name the same fault: what counts are the experts, not the findings.
-            if len({
-                entry["agent"]
-                for entry in disputes["results"]
-                if entry["fingerprint"] == by_id[item["finding"]]["fingerprint"] and entry["outcome"] == "inconclusive"
-            })
-            >= 2
-        ]
-        if twice:
-            detail = f"{phase_id}: two experts could not decide {', '.join(twice)} on {open_dispute['sha']}"
+        chosen = routing.expert_policy(state)
+        most = chosen["max_per_dispute"] if chosen is not None else 2
+        ask_again, unsettled = [], []
+        for entry in disputes["results"][-len(report["results"]):]:
+            item = by_id[entry["finding"]]
+            said = [one["outcome"] for one in disputes["results"]
+                    if one["n"] == open_dispute["n"] and one["fingerprint"] == entry["fingerprint"]
+                    and one["finding"] == entry["finding"]]
+            state_of = _settled(said, second=chosen is not None and defects.grave(item["finding"]))
+            if state_of is None:
+                open_dispute["decided"].append(entry)
+            elif state_of.startswith("experts disagree") or _experts(item, disputes["results"], open_dispute["n"]) >= most:
+                unsettled.append((entry["finding"], state_of))
+            else:
+                ask_again.append(item)
+        if unsettled:
+            texts = {why: [name for name, one in unsettled if one == why] for _, why in unsettled}
+            detail = "; ".join(why.format(names=", ".join(names)) for why, names in texts.items())
+            detail = f"{phase_id}: {detail} on {open_dispute['sha']}"
             events.append(_block(state, "dispute_unsettled", now=now, detail=detail))
             return events
-        if inconclusive:
-            # Another fresh expert looks at what the first one could not decide.
-            open_dispute["findings"] = [by_id[item["finding"]] for item in inconclusive]
+        if ask_again:
+            # Another fresh expert looks at what one alone could not settle, and is not told what the first said.
+            open_dispute["findings"] = ask_again
             open_dispute["attempt"] += 1
             open_dispute["agent"] = self._ids()
+            open_dispute.update(tried=False, offer=self._experiment_offer(state, phase_id, now))
             events.append({"event": "dispute_retried", "phase": phase_id, "dispute": open_dispute["n"],
                            "attempt": open_dispute["attempt"]})
             return events

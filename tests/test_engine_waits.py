@@ -40,6 +40,7 @@ from gvidanto.errors import (
     StoreConflict,
     ToolMissing,
     ToolTimeout,
+    WorkHalted,
     WorkStopped,
 )
 from gvidanto.state import is_granted
@@ -570,16 +571,16 @@ class StoppedWorkTest(unittest.TestCase):
     def test_what_stops_the_work_is_read_as_no_result_by_anybody(self) -> None:
         """Neither a check nor a request to GitHub nor a wait for results takes it for an answer of its own."""
         def stopped(*args: Any, **options: Any) -> Any:
-            raise WorkStopped("the run moved")
+            raise WorkHalted(WorkStopped("the run moved"))
 
-        with self.assertRaises(WorkStopped):
+        with self.assertRaises(WorkHalted):
             verify._run_one({"id": "x", "title": "x", "argv": ["x"], "cwd": ".", "timeout": 5}, Path.cwd(), "1" * 40, {},
                             {}, stopped, StillClock(), time.monotonic)
         transport = ghapi.GhTransport("github.com", runner=stopped)
-        with self.assertRaises(WorkStopped):
+        with self.assertRaises(WorkHalted):
             transport.request("GET", "repos/example/reports")
         github = mock.Mock(list_check_runs=stopped)
-        with self.assertRaises(WorkStopped):
+        with self.assertRaises(WorkHalted):
             ciwait.read_once(github, "1" * 40)
 
 
