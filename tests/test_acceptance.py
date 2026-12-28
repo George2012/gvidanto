@@ -95,6 +95,10 @@ class AcceptanceRunTest(unittest.TestCase):
         self.assertEqual(env["HTTPS_PROXY"], acceptance.CLOSED_PROXY)
         self.assertEqual((env[proc.OFFLINE_VARIABLE], env[proc.NETWORK_LOG_VARIABLE]), ("1", "network.log"))
         self.assertEqual((env["GIT_ALLOW_PROTOCOL"], env["GH_CONFIG_DIR"]), ("file", "gh"))
+        # Neither the settings of whoever runs it nor a variable that names them reaches a child (F21).
+        base["GVIDANTO_CONFIG_HOME"] = "/somebody/settings"
+        env = acceptance.guarded_env(Path("network.log"), Path("gh"), base)
+        self.assertEqual(env["GVIDANTO_CONFIG_HOME"], "gh-settings")
 
 
 class AcceptanceCommandTest(unittest.TestCase):

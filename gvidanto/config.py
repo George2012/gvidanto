@@ -340,6 +340,9 @@ def home(env: Mapping[str, str] | None = None) -> Path:
     return user_home / ".config" / "gvidanto"
 
 
+_NO_REPOSITORY = "not a Git repository"
+
+
 def _git_facts(project: Path, runner: proc.Runner) -> tuple[str | None, dict[str, str] | None, str | None]:
     """The real path of the Git top level, the identity of the project, and why there is none."""
     from gvidanto.ghapi import RepoRef
@@ -354,7 +357,7 @@ def _git_facts(project: Path, runner: proc.Runner) -> tuple[str | None, dict[str
     except (ToolTimeout, GvidantoError, OSError):
         return None, None, "Git could not be asked"
     if not top:
-        return None, None, "not a Git repository"
+        return None, None, _NO_REPOSITORY
     top = os.path.realpath(top)
     if url:
         try:
@@ -403,6 +406,8 @@ class Layer:
     digest: str | None = None
     note: str | None = None
     remedy: str | None = None
+    #: For an orphaned override: whether other clones of the repository it was saved for may still use it.
+    shared: bool = False
 
     @property
     def applied(self) -> bool:
@@ -577,7 +582,7 @@ def _orphan(place: "_Place") -> Layer | None:
                 "origin was added, changed or renamed since); it no longer applies, and the defaults are not "
                 "taken in its place"
             ],
-            remedy=_reset_remedy("project", again=True),
+            remedy=_reset_remedy("project", again=True), shared=value["identity"]["kind"] == "remote",
         )
     return None
 
@@ -611,8 +616,14 @@ def _place(project: Path, config_home: Path | None, runner: proc.Runner, plugin_
         return _Place(None, identity, no_project, "the settings directory must be an absolute path", top, True)
     root = plugin_root if plugin_root is not None else paths.plugin_root()
     refused = None
-    if paths.is_inside(found, top or project) or paths.is_inside(found, project):
-        refused = "the settings directory lies inside the project; settings are kept outside it"
+    # A directory outside Git, such as the home directory, is no project: the owner's own preferences are
+    # looked at and changed from there although they lie below it (F39).
+    around = [item for item in (top, project if no_project != _NO_REPOSITORY else None) if item is not None]
+    if any(paths.is_inside(found, item) for item in around):
+        refused = (
+            "the settings directory lies inside the project; settings are kept outside it. Where the home directory "
+            "itself is a Git repository, run this command from another directory"
+        )
     elif paths.is_inside(found, root):
         refused = "the settings directory lies inside the plugin; settings are kept outside it"
     return _Place(found, identity, no_project, refused, top)
@@ -832,6 +843,20 @@ def resolve(
     _apply(values, origins, run_options, "run")
     _derive(values, origins)
     return Resolved(values, origins, problems, layers)
+
+
+def builtin(project: Path, explicit: dict[str, Any] | None = None) -> Resolved:
+    """The built-in defaults and the options of one run, without looking for any settings of the owner.
+
+    For the offline demo, which behaves the same on every machine (F21).
+    """
+    values: dict[str, Any] = {key: (list(value) if isinstance(value, list) else value)
+                              for key, value in DEFAULTS.items()}
+    origins = {key: "default" for key in KEYS}
+    _apply(values, origins, _checked_explicit(dict(explicit) if explicit else None), "run")
+    _derive(values, origins)
+    return Resolved(values, origins, [], {name: Layer(name, None, "unavailable", note="not read here")
+                                          for name in LAYERS})
 
 
 def _derive(values: dict[str, Any], origins: dict[str, str]) -> None:
@@ -1254,6 +1279,31 @@ def reset_key(
     return _change("reset", key, layer, Path(project), home, runner, plugin_root, clock, change)
 
 
+def _shared(layer: Layer) -> bool:
+    """Whether other checkouts may use this file: an override of a repository this checkout no longer names (F38).
+
+    The file belongs to the repository, not to this checkout: every clone
+    whose origin still names it goes on using it.
+    """
+    return layer.status == "orphaned" and layer.shared
+
+
+def _detach(path: Path, data: bytes) -> None:
+    """Take the name of this checkout out of an override that others may use; its settings stay as they are."""
+    value, problems = _parse_layer("project", data)
+    if value is None:
+        raise ConfigError(CONFLICT, "the settings changed while they were being reset; nothing was changed",
+                          problems=problems)
+    value.pop("checkout", None)
+    value["revision"] += 1
+    try:
+        _write_private(path, dump_json(value))
+    except OSError as error:
+        raise ConfigError(
+            REFUSED, f"the settings file cannot be written ({error.strerror or type(error).__name__})"
+        ) from None
+
+
 def reset_layer(
     *,
     layer: str = "user",
@@ -1301,7 +1351,7 @@ def reset_layer(
     if confirm is None:
         result: dict[str, Any] = {
             "ok": True, "action": "reset-layer", "layer": layer, "path": str(seen.path), "preview": True,
-            "removed": False, "exists": found.digest is not None, "damaged": found.status not in ("ok", "absent"),
+            "removed": False, "detached": _shared(found), "exists": found.digest is not None, "damaged": found.status not in ("ok", "absent"),
             "state": found.status, "settings": dict(found.settings), "problems": list(found.problems),
             "token": found.digest[:16] if found.digest else None, "set_again": again,
         }
@@ -1313,10 +1363,14 @@ def reset_layer(
         data, trouble = _read_file(write.path)
         if trouble is not None or data is None or sha256_bytes(data) != found.digest:
             raise ConfigError(CONFLICT, "the settings changed while they were being removed; nothing was removed")
-        _remove(write.path)
+        detached = _shared(found)
+        if detached:
+            _detach(write.path, data)
+        else:
+            _remove(write.path)
         result = {
             "ok": True, "action": "reset-layer", "layer": layer, "path": str(write.path), "preview": False,
-            "removed": True, "exists": False, "damaged": found.status != "ok", "state": found.status,
+            "removed": not detached, "detached": detached, "exists": detached, "damaged": found.status != "ok", "state": found.status,
             "settings": dict(found.settings), "problems": [], "token": None, "command": None,
             "takes_effect": TAKES_EFFECT, "set_again": again,
         }
@@ -1448,6 +1502,18 @@ def _differences(state: Mapping[str, Any], resolved: Resolved) -> list[dict[str,
     return found
 
 
+def _sources(store: Any, active: str) -> dict[str, str] | None:
+    """Which settings of the run were not built in, as the journal of its start names them; ``None`` when unknown."""
+    try:
+        event = next((item for item in store.events(active) if item.get("event") == "policy_recorded"), None)
+    except (GvidantoError, OSError):
+        return None
+    origins = event.get("origins") if event is not None else None
+    if not isinstance(origins, dict):
+        return None
+    return {key: origins[key] for key in KEYS if origins.get(key) in ("user", "project", "run")}
+
+
 def run_view(project: Path, resolved: Resolved, *, clock: Clock = utc_now) -> dict[str, Any]:
     """What the active run of this checkout uses, beside what a new run would get. Never fails, reads only."""
     root = Path(project) / ".gvidanto"
@@ -1469,7 +1535,7 @@ def run_view(project: Path, resolved: Resolved, *, clock: Clock = utc_now) -> di
     except Exception as error:  # noqa: BLE001 - the display never fails because of a run
         view["note"] = f"the run of this checkout cannot be read ({type(error).__name__}); see /gvidanto:status"
         return view
-    view = {"visible": True, "note": None}
+    view = {"visible": True, "note": None, "sources": _sources(store, active)}
     view["differences"] = _differences(state, resolved)
     view["differs"] = bool(view["differences"])
     now = clock()
@@ -1596,6 +1662,12 @@ def _run_lines(view: Mapping[str, Any]) -> list[str]:
     if not view["visible"]:
         return ["Active run: " + str(view["note"])]
     lines: list[str] = []
+    if view["sources"] is not None:
+        words = {"run": "the options of its start", "project": "your project override", "user": "your preference"}
+        given = [f"{word}: {', '.join(keys)}" for origin, word in words.items()
+                 if (keys := [key for key in KEYS if view["sources"].get(key) == origin])]
+        lines.append("Active run - where its settings came from: " + "; ".join([*given, "everything else is built in"
+                                                                                if given else "all are built in"]))
     if view["differs"]:
         lines.append("Active run - it keeps what it started with; a new run would differ in:")
         for item in view["differences"]:
@@ -1616,7 +1688,8 @@ def render_show(found: Mapping[str, Any], *, menu: bool) -> str:
     resolved: Resolved = found["resolved"]
     lines = [
         "Gvidanto settings - what the next run of this project would use",
-        "(in brackets where a value comes from: default, user = your preference, project = your override here)",
+        "(in brackets where a value comes from. The first of these that sets it decides: run = an option of the start,",
+        " project = your override here, user = your preference for every project, default = built in)",
         "",
         *_group_lines(resolved),
         "",
@@ -1788,6 +1861,13 @@ def render_reset(result: Mapping[str, Any]) -> str:
         f" The override is gone: set it again for the project as it is now (config set KEY VALUE --{name})."
         if result.get("set_again") else ""
     )
+    if result.get("detached") and not result["preview"]:
+        return (
+            f"This checkout no longer refers to the override {result['path']}. The file stays with its settings for "
+            "other clones of the repository it was saved for. Takes effect: next run. No run, no schedule and not "
+            f"the other layer was touched. Set the override again for the project as it is now (config set KEY VALUE "
+            f"--{name}).\n"
+        )
     if result["removed"]:
         return (
             f"Removed the {name} layer ({result['path']}). Takes effect: next run. "
@@ -1796,13 +1876,19 @@ def render_reset(result: Mapping[str, Any]) -> str:
     if not result["exists"]:
         return f"The {name} layer has no file: there is nothing to reset.\n"
     lines = [f"Preview - resetting the {name} layer would remove {result['path']}:"]
+    if result.get("detached"):
+        lines = [
+            f"Preview - the override {result['path']} was saved for a repository this checkout no longer names. Other "
+            "clones of that repository may use it, so its settings stay; the reset only ends the reference of this "
+            "checkout to it:"
+        ]
     if result["damaged"]:
         lines.append("  the file is not applied as it is, and its content is not listed:")
         lines += [f"  - {problem}" for problem in result["problems"]]
     lines += [f"  {key} = {format_value(value)}" for key, value in result["settings"].items()]
     lines += [
         "Nothing was removed. No run, no schedule and not the other layer would be touched.",
-        f"To remove it, the owner confirms with: {result['command']}",
+        f"To {'reset' if result.get('detached') else 'remove'} it, the owner confirms with: {result['command']}",
     ]
     if result.get("set_again"):
         lines.append("Afterwards the override is set again for the project as it is now.")
@@ -1811,7 +1897,7 @@ def render_reset(result: Mapping[str, Any]) -> str:
 
 __all__ = [
     "ADVANCED_KEYS", "ConfigError", "DEFAULTS", "KEYS", "LAYERS", "Layer", "MENU", "REVIEW_KEYS", "Resolved", "SCHEMA",
-    "SPEC", "TIER_KEYS", "coherence", "review_text",
+    "SPEC", "TIER_KEYS", "builtin", "coherence", "review_text",
     "advanced", "diff", "expected", "format_value", "home", "parse_value", "policy_line", "project_file",
     "project_identity", "read_layers", "reset_key", "reset_layer", "resettable", "resolve", "run_view", "set_value",
     "show", "validate",

@@ -1605,7 +1605,8 @@ with no settings and no run (the paths are shortened here):
 
 ```text
 Gvidanto settings - what the next run of this project would use
-(in brackets where a value comes from: default, user = your preference, project = your override here)
+(in brackets where a value comes from. The first of these that sets it decides: run = an option of the start,
+ project = your override here, user = your preference for every project, default = built in)
 
 Models           automatic: every role has an order of its own [default]; return to the preferred model: on [default]
                  roles.manager: opus > sonnet > fable [default]

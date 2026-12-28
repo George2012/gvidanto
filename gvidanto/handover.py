@@ -28,7 +28,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, TextIO
 
-from gvidanto import proc, scripted, workspace
+from gvidanto import config, proc, scripted, workspace
 from gvidanto.clock import Clock, shifted, utc_now
 from gvidanto.demo import LocalOnly, _module_line, _perform, _submit
 from gvidanto.engine import DONE_REASON, Engine
@@ -200,7 +200,7 @@ def run(
         # A new engine for every call, as every call of the command line makes one. "GitHub"
         # keeps its pull requests outside the checkout, as the real one does.
         return Engine(project, runner=guard, clock=when, ids=ids, session=session,
-                      github=SimGitHub(pulls_file, project, guard))
+                      github=SimGitHub(pulls_file, project, guard), settings=config.builtin)
 
     request = {"text": scripted.REQUEST, "simulate": True, "project": PROJECT_ID, "store": "branch",
                "target": "main"}
