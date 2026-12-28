@@ -7,6 +7,7 @@ import os
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 import unittest
 from pathlib import Path
@@ -14,12 +15,22 @@ from typing import Any
 from unittest import mock
 
 from _support import ROOT, real_git
-from test_workspace import BRANCH, PHASE_ID, PROJECT_ID, RepositoryCase, rev, write
 
 from gvidanto import locks, partial, quarantine, workspace
 from gvidanto.errors import GitError, ProjectError
 
+PROJECT_ID, PHASE_ID = "demo-1", "P1"
+BRANCH = "gvidanto/demo-1/p1"
 DEAD = {"pid": 1, "started": "ticks:0", "host": locks.host(), "boot": locks.boot()}
+
+
+def write(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(text.encode("utf-8"))
+
+
+def rev(repo: Path, name: str) -> str:
+    return real_git(repo, "rev-parse", "--verify", name).strip()
 
 
 def content(top: Path) -> dict[str, bytes]:
@@ -28,11 +39,31 @@ def content(top: Path) -> dict[str, bytes]:
 
 
 @unittest.skipUnless(locks.holder(locks.stamp()) == locks.LIVE, "this system does not say when a process started")
-class PartialCase(RepositoryCase):
+class PartialCase(unittest.TestCase):
+    """A project with a space and non-ASCII letters in its name, and a bare remote."""
+
     def setUp(self) -> None:
-        super().setUp()
+        tmp = tempfile.TemporaryDirectory(prefix="gvidanto partial ")
+        self.addCleanup(tmp.cleanup)
+        self.base = Path(tmp.name).resolve()
+        origin, self.project = self.base / "origin.git", self.base / "reports проект with space"
+        origin.mkdir()
+        self.project.mkdir()
+        real_git(origin, "init", "--quiet", "--bare", "--initial-branch=main")
+        real_git(self.project, "init", "--quiet", "--initial-branch=main")
+        for name, text in (("README.md", "one\n"), ("src/app.py", "VALUE = 1\n"), ("src/old.py", "OLD = True\n")):
+            write(self.project / name, text)
+        real_git(self.project, "add", "-A")
+        real_git(self.project, "commit", "--quiet", "-m", "first")
+        real_git(self.project, "remote", "add", "origin", str(origin))
+        real_git(self.project, "push", "--quiet", "origin", "main")
+        self.first = rev(self.project, "HEAD")
+        self.tree = self.project / ".gvidanto" / "work" / PROJECT_ID / PHASE_ID
         self.note = self.tree.with_name(f".making-{PHASE_ID}.json")
         self.root = self.project / ".gvidanto"
+
+    def prepare(self) -> workspace.PhaseWork:
+        return workspace.prepare_phase(self.project, project_id=PROJECT_ID, phase_id=PHASE_ID, target="main")
 
     def begun(self, **fields: Any) -> None:
         """The note of a process that made the work tree and is gone."""
@@ -252,8 +283,7 @@ class LeftAloneTest(PartialCase):
 
 class RestoreTest(PartialCase):
     def restore(self) -> workspace.PhaseWork:
-        return workspace.restore_phase(self.project, project_id=PROJECT_ID, phase_id=PHASE_ID, sha=self.first,
-                                       runner=self.runner)
+        return workspace.restore_phase(self.project, project_id=PROJECT_ID, phase_id=PHASE_ID, sha=self.first)
 
     def test_an_interrupted_restore_goes_on(self) -> None:
         self.stopped()
@@ -299,8 +329,6 @@ class LeftoverTest(PartialCase):
             with self.subTest(path=relative):
                 self.assertEqual(list(quarantine.leftovers(self.root)), [])
 
-
-del RepositoryCase
 
 if __name__ == "__main__":
     unittest.main()
