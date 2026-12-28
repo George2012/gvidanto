@@ -1071,8 +1071,8 @@ session calls the module again, its model evidently answers: the module ends
 that limit when all of this holds: recovery is automatic for the run
 (`recovery.auto`), the limit was recorded by the hook for exactly this
 session, the run is not paused, fewer automatic attempts than
-`recovery.max_attempts` were made, and you did not refuse wake-ups at the
-start. A refusal is manual operation, and in manual operation nothing
+`recovery.max_attempts` were made, a model of the role that acts next can be
+used, and you did not refuse wake-ups at the start. A refusal is manual operation, and in manual operation nothing
 recovers by itself, this path included. No wake-up is involved, so the
 agreement does not have to be granted or still in force: a run whose
 agreement has ended, or that was never asked, goes on this way. It counts

@@ -680,26 +680,35 @@ def model_lines(state: dict[str, Any], now: str | None = None) -> list[str]:
     else:
         text = f"Recovery after a usage limit: manual ({why})"
         if _model_wait(state)[0] != "paid":
+            goes_on = _session_goes_on(state, now)
             text += f"; only {RESUME_COMMAND} continues" + (
-                ", or the limited session when it goes on by itself" if _session_goes_on(state, now) else "")
+                f", or the limited session {goes_on}" if goes_on else "")
     attempts = recovery.get("attempts", 0)
     if isinstance(attempts, int) and attempts > 0:
         text += f"; automatic attempts used: {attempts} of {policy['recovery']['max_attempts']}"
     return [" ".join(parts), text + "."]
 
 
-def _session_goes_on(state: dict[str, Any], now: str | None) -> bool:
-    """Whether the session a hook recorded the limit for may end that record itself (``_native_recovery``)."""
-    kind, at = _model_wait(state)
-    if kind is not None and not (is_time(at) and is_time(now) and parse_time(str(now)) >= parse_time(str(at))):
-        return False  # it would only come to wait for a model
+def _session_goes_on(state: dict[str, Any], now: str | None) -> str | None:
+    """When the session a hook recorded the limit for may end that record itself (``_native_recovery``).
+
+    The words a person reads, or ``None`` when it may not, or when nothing
+    says that a model of the next step can be used again.
+    """
     policy, limit, recovery = _policy(state), _dict(state.get("limit")), _dict(state.get("recovery"))
     attempts = recovery.get("attempts", 0)
-    return (
+    if not (
         policy is not None and limit.get("source") == "hook" and policy["recovery"]["auto"]
         and not recovery.get("exhausted") and not state["pause_requested"] and isinstance(attempts, int)
         and attempts < policy["recovery"]["max_attempts"] and _not_refused(state)
-    )
+    ):
+        return None
+    from gvidanto.recovery import models_back  # the recovery module writes with this one
+
+    ready, at = models_back(state, now)
+    if ready:
+        return "when it goes on by itself"
+    return f"when it goes on by itself from {_when(at)}, when a model may be used again" if is_time(at) else None
 
 
 def _limit_lines(state: dict[str, Any], now: str | None) -> list[str]:
@@ -722,10 +731,11 @@ def _limit_lines(state: dict[str, Any], now: str | None) -> list[str]:
                 f"{_plural(policy['recovery']['max_attempts'], 'time')}, {policy['recovery']['cooldown_minutes']} "
                 "minutes apart"
             )
-    if _session_goes_on(state, now):
+    goes_on = _session_goes_on(state, now)
+    if goes_on:
         # The session whose turn ended at the limit undoes its own record when it runs again: that needs
         # no wake-up, so it does not depend on the agreement to wake-ups.
-        ways.append("the session that reached it, when it goes on by itself")
+        ways.append(f"the session that reached it, {goes_on}")
     return [f"The limit covers: {_SCOPE_WORDS.get(limit.get('scope'), 'not known')}. It can end by: "
             + "; or ".join(ways) + "."]
 

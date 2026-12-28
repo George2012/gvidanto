@@ -669,6 +669,31 @@ class HeldResultTest(Runs):
                         write(Path(out.action["inputs"]["worktree"]) / "app.py", APP + BYE)
                         self.engine().submit("IMPLEMENT", out.action["expected_revision"], json.dumps({"summary": "x"}))
 
+    def test_the_limited_session_goes_on_only_when_a_model_can_be_used(self) -> None:
+        """Before that its step changes nothing and uses up no attempt, and the status names the time."""
+        one, by_itself = "session-one", "the session that reached it, when it goes on by itself"
+        for name, args, reason in (("sooner than the cooldown", ("2030-01-01T00:30:00Z",), "limit"),
+                                   ("later", (T5,), "limit"), ("never", (), "unavailable")):
+            with self.subTest(model=name):
+                self.setUp()
+                self.note(self.engine(session=one).start(
+                    {"text": "Add a farewell function", "simulate": True, "project": "demo-1",
+                     "model_priority": ["opus", "sonnet"]}))
+                self.engine(session="a-terminal").limit(*args, model="sonnet", reason=reason)
+                self.engine(session=one).hook_stop_failure("rate_limit")
+                self.engine(session="a-terminal").limit(*args, model="opus", reason=reason)
+                before = self.state()
+                shown = self.engine(session=one).status().text
+                self.assertEqual(by_itself in shown, name != "never", shown)
+                if name != "never":
+                    self.assertIn(f"{by_itself} from 2030-01-01 0", shown)
+                self.assertEqual(self.engine(session=one).step().state["wait"], "WAIT_LIMIT")
+                self.assertEqual(self.state(), before)
+                self.clock.advance(6 * HOUR)
+                later = self.engine(session=one).step()
+                self.assertEqual(later.action["action"], "NONE" if name == "never" else "SURVEY")
+                self.assertEqual(self.state()["recovery"]["attempts"], 0 if name == "never" else 1)
+
     def test_a_native_step_into_a_wait_for_models_keeps_the_result_that_is_out(self) -> None:
         one = "session-one"
         first = self.note(self.engine(session=one).start(

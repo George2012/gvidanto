@@ -202,6 +202,18 @@ def limit_retry(state: dict[str, Any]) -> tuple[str, str | None]:
     return waited if seconds_between(whole[1], waited[1]) > 0 else whole
 
 
+def models_back(state: dict[str, Any], now: str | None) -> tuple[bool, str | None]:
+    """Whether the next step has a model, whatever limit is recorded, or the time from which it may have one.
+
+    Without ``now`` a time on record is taken as still ahead.
+    """
+    policy, skipped, roles = state["policy"], state["recovery"]["skipped"], _waited_roles(state)
+    if not roles or any(name not in skipped for name in models.effective_priority(policy, roles[0])):
+        return True, None
+    at = model_wait(state)[1]
+    return (at is not None and now is not None and seconds_between(at, now) >= 0), at
+
+
 def recorded_reset(state: dict[str, Any]) -> str | None:
     """The reset time of a wait for models, only when one was recorded for a model the run waits for."""
     kind, at = model_wait(state)
@@ -427,6 +439,9 @@ class Recovery:
         session, and bounded like every automatic recovery: after the
         attempts the policy allows the run stays limited for the owner.
         A result that was out when the turn ended is still taken once.
+        While every model of the next step is passed over the record stays:
+        the run could only wait for a model, with an attempt used up, and
+        the session goes on once one can be used again.
         """
         limit, policy = state["limit"], state["policy"]
         if limit is None or policy is None or state["pause_requested"]:
@@ -440,7 +455,7 @@ class Recovery:
         if decided is not None and decided["decision"] != "granted":
             # The owner chose manual operation and was told that nothing recovers by itself then.
             return False
-        if recovery["attempts"] >= policy["recovery"]["max_attempts"]:
+        if recovery["attempts"] >= policy["recovery"]["max_attempts"] or not self._models_ready(state, now)[0]:
             return False
         new = copy.deepcopy(state)
         record_hold(new, state)
@@ -902,5 +917,5 @@ class Recovery:
 
 __all__ = [
     "INTERRUPTION_KINDS", "MODEL_TEXT", "Recovery", "held_from", "limit_observation", "model_wait", "models_ready",
-    "limit_retry", "record_hold", "recorded_reset", "still_taken",
+    "limit_retry", "models_back", "record_hold", "recorded_reset", "still_taken",
 ]
