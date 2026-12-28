@@ -299,6 +299,8 @@ class OwnerActionTest(unittest.TestCase):
         lines = guide.for_action(make("ESCALATE", inputs, phase_id="P1"), session="session-1")
         text = "\n".join(lines)
         self.assertIn("never renew a right on your own", text)
+        self.assertIn("ask whether, and until when", text)
+        self.assertIn("when the user named neither, ask", text)
         self.assertIn("/gvidanto:resume checks again", text)
         (found,) = command_lines(lines)
         self.assertTrue(found.startswith("Only when the user gives the right merge again in a real message"))

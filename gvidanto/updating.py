@@ -377,7 +377,7 @@ class Updating:
         there = remote()
         if there == old:
             self._before_send(state, key)
-            stop = self._ended_before(state, key)
+            stop = self._stopped_before(state, key)
             if stop is not None:
                 return [stop]
             try:

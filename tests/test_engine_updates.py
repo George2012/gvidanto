@@ -27,7 +27,7 @@ from gvidanto import lease as leases
 from gvidanto.blocks import BLOCKS
 from gvidanto.engine import Engine
 from gvidanto.errors import GitError, NotContinued, ServerError, StaleRevision, StateError, ValidationError
-from gvidanto.state import ANSWER_OFFERS
+from gvidanto.state import STOP_CHOICES
 
 
 class Updates(MergeScenario):
@@ -776,7 +776,7 @@ class NoAbsorbingStopTest(unittest.TestCase):
     """Every stop has a way on: it is read again on resume, takes an answer, or says to close the run."""
 
     #: Stops the code records without a recheck, and how each one goes on.
-    ANSWERED = {"loop", "dispute_unsettled", "update_conflict", "head_unexpected", "merged_unreviewed"}
+    ANSWERED = {"loop", "target_unconfirmed", "dispute_unsettled", "update_conflict", "head_unexpected", "merged_unreviewed"}
     ENDS = {"merge_without_push", "simulation_end", "no_adapter", "right_refused", "right_undecided", "dependency",
             "not_converged", "phase_stopped", "inconsistent", "not_supported"}
     #: Recorded without a recheck: named, so that nothing new joins them unseen.
@@ -794,7 +794,7 @@ class NoAbsorbingStopTest(unittest.TestCase):
         self.assertLessEqual(set(calls), set(BLOCKS))
         for code in BLOCKS:
             with self.subTest(code):
-                if code in ANSWER_OFFERS:
+                if code in STOP_CHOICES:
                     self.assertIn(code, self.ANSWERED)
                 elif code not in self.ENDS | self.KNOWN and code in calls:
                     self.assertTrue(all(calls[code]), f"{code} is recorded somewhere without a second look")

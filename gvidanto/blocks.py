@@ -197,11 +197,22 @@ BLOCKS: Mapping[str, Block] = {
         "results of the merge commit again.",
         "Do you want to repair the target branch, or run the check again?",
     ),
+    "target_unconfirmed": Block(
+        "the checks of the target branch could not be confirmed on the merge commit",
+        "The merge is on the target branch. What GitHub shows for the merge commit is no pass and no failure: a "
+        "workflow that should have started has not, a check has not ended, or two results contradict each other. A "
+        "commit message with [skip ci], GitHub Actions that are switched off, or a merge by a token that starts no "
+        "workflow explains the first. Start or run the checks again on GitHub, then resume: the results are read "
+        "again. Or, when you looked at the target yourself, answer that the phase is to be recorded as done with "
+        "\"target checks not confirmed\". A failed check is never set aside this way.",
+        "Do you want to run the checks on GitHub, or record the phase as done without them?",
+        wait_state="NEEDS_OWNER",
+    ),
     "target_checks_unclear": Block(
         "the checks of the target branch disagree on the merge commit",
         "The merge is on the target branch. A check of the merge commit failed and passed, and GitHub does not show "
-        "that the later result is a new attempt of the same job, so neither is taken for the answer. The next phase "
-        "does not start. Look at both results on GitHub; when the target branch is in order, run the failed workflow "
+        "that the later result is a new attempt of the same job, so neither is taken for the answer. This run was "
+        "started to require a result on the target, so the next phase does not start. Look at both results on GitHub; when the target branch is in order, run the failed workflow "
         "again there, then resume: the results of the merge commit are read again.",
         "Do you want to look at the two results on GitHub?",
     ),

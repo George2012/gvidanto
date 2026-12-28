@@ -114,8 +114,6 @@ class Expected:
     paused: bool
     #: The answer for every right, already compared with scope and time (``gvidanto/grants.py``).
     permits: Mapping[str, Permit]
-    #: The owner decided that a commit nobody reported on needs no remote result.
-    allow_unreported: bool = False
     #: Who opened the pull request, as the run recorded it when it opened it; ``None`` when not recorded.
     author: str | None = None
 
@@ -327,8 +325,6 @@ def decide(expected: Expected, observed: Observed) -> Decision:
         elif outcome == ciwait.NOT_REPORTED:
             if observed.automation is None:
                 pass  # nobody knows whether workflows exist; the unread fact is already a refusal
-            elif expected.allow_unreported and local_ok:
-                notes.append("workflows exist but none reported; the owner decided that this needs no remote result")
             else:
                 refuse(CI_NOT_REPORTED, results.reason)
         elif outcome == ciwait.REQUIRED_MISSING:

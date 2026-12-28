@@ -226,16 +226,18 @@ _LOOP_KEYS = {
 #: An answer is recorded and applied in one save: it is never kept for later.
 _OWNER_ANSWER_KEYS = {"n", "phase", "stop", "choice", "quote", "observation", "revision", "at"}
 #: The stops an answer of the owner fits, and what the owner can answer.
-ANSWER_STOPS = ("loop", "dispute_unsettled", "update_conflict", "head_unexpected", "merged_unreviewed")
-ANSWER_CHOICES = ("fix", "stop-phase", "accept")
-#: What the owner can answer at each stop. ``accept`` is about exactly one commit somebody else made.
-ANSWER_OFFERS = {
+STOP_CHOICES = {
     "loop": ("fix", "stop-phase"),
     "dispute_unsettled": ("fix", "stop-phase"),
+    # The merge is done and no result of the target can be had: the phase ends with that said (D-129).
+    "target_unconfirmed": ("accept-unconfirmed",),
     "update_conflict": ("fix", "stop-phase"),
+    # ``accept`` is about exactly one commit somebody else made.
     "head_unexpected": ("accept", "stop-phase"),
     "merged_unreviewed": ("accept", "stop-phase"),
 }
+ANSWER_STOPS = tuple(STOP_CHOICES)
+ANSWER_CHOICES = ("fix", "stop-phase", "accept-unconfirmed", "accept")
 #: What a phase keeps of its disputes: the open one, the settled results, and the
 #: findings an expert rejected that wait for an updated verdict.
 _DISPUTE_KEYS = {"pending", "results", "contested", "count"}
@@ -946,8 +948,8 @@ def _check_answer(problems: list[str], where: str, item: Any, number: int, phase
         problems.append(f"{where}.phase: expected a phase of the run")
     if item["stop"] not in ANSWER_STOPS:
         problems.append(f"{where}.stop: expected one of {', '.join(ANSWER_STOPS)}")
-    if item["choice"] not in ANSWER_CHOICES:
-        problems.append(f"{where}.choice: expected one of {', '.join(ANSWER_CHOICES)}")
+    elif item["choice"] not in STOP_CHOICES[item["stop"]]:
+        problems.append(f"{where}.choice: expected one of {', '.join(STOP_CHOICES[item['stop']])}")
     for key in ("quote", "observation"):
         if not isinstance(item[key], str) or not item[key].strip():
             problems.append(f"{where}.{key}: expected text")

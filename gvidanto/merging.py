@@ -9,6 +9,7 @@ outside the run has a deadline here (R-WAIT-2).
 
 from __future__ import annotations
 
+import contextlib
 from typing import TYPE_CHECKING, Any
 
 from gvidanto import ciwait, gate, journal, routing, triggers, verify, workspace
@@ -62,6 +63,13 @@ BLOCKED_SETTLE_SECONDS = 10.0
 _RIGHT_ADVICE = (
     "The right to merge is never added to a run under way; one you gave and that ended you can give again. Once the "
     "other reasons are gone, merge the pull request yourself, or close this run and start a new run with the right."
+)
+
+#: Added to a wait for the checks of the target that ran out, when the run was started to require them.
+_REQUIRED_ADVICE = (
+    "This run was started to require a result on the target branch (--target-checks required), so it never goes on "
+    "without one, whoever asks for it: run the checks for the merge commit on GitHub (run the workflow again, or start it "
+    "by hand for the target branch), then resume. When none can come, close this run; the merge stays."
 )
 
 #: The same place in a run that pushes nothing: no pull request exists outside this checkout.
@@ -130,7 +138,8 @@ def _beside_a_kept_wait(observed: gate.Observed) -> frozenset[str]:
 
 
 def _outside_wait(
-    state: dict[str, Any], record: dict[str, Any], kind: str, waited: dict[str, Any] | None, *, now: str, detail: str
+    state: dict[str, Any], record: dict[str, Any], kind: str, waited: dict[str, Any] | None, *, now: str, detail: str,
+    advice: str = "",
 ) -> dict[str, Any]:
     """Record that a phase waits for something outside the run, or that this wait ran out (R-WAIT-2).
 
@@ -149,7 +158,7 @@ def _outside_wait(
             f"the wait for {_WAIT_NAMES[kind]}, begun at {waiting['since']}, ended at {waiting['deadline']}; "
             f"seen last: {detail}"
         )
-        return _block(state, "wait_expired", now=now, detail=text, recheck=True)
+        return _block(state, "wait_expired", now=now, detail=text, recheck=True, advice=advice)
     record["waiting"] = waiting
     return _block(state, _WAIT_BLOCK[kind], now=now, detail=detail, recheck=True, since=waiting["since"],
                   deadline=waiting["deadline"])
@@ -245,12 +254,12 @@ class Merging:
             author=self._pr_author(state, phase_id, int(record["pr"])),
         )
 
-    def _scope_of(self, state: dict[str, Any], phase_id: str) -> Any:
+    def _scope_of(self, state: dict[str, Any], phase_id: str, hub: Any) -> Any:
         """Which workflows can report for the head of the phase's pull request, as the gate asks for it."""
         record = state["execution"]["phases"][phase_id]
 
         def scope(automation: Any, pull: Any) -> triggers.Scope:
-            return self._workflow_scope(automation, head=pull.head_sha, branch=record["branch"],
+            return self._workflow_scope(hub, automation, head=pull.head_sha, branch=record["branch"],
                                         base=record["base_sha"], target=state["repo"]["target"])
 
         return scope
@@ -299,7 +308,7 @@ class Merging:
             read.append(found)
             return found
 
-        scope = self._scope_of(state, phase_id)
+        scope = self._scope_of(state, phase_id, hub)
         observed = gate.observe(hub, expected, results=results, scope=scope)
         decision = self._decide_now(state, phase_id, name, observed)
         earlier: list[dict[str, Any]] = []
@@ -392,21 +401,27 @@ class Merging:
         return [*earlier, event, _block(state, "gate_refused", now=now, detail=reasons, recheck=True, advice=advice)]
 
     def _workflow_scope(
-        self, automation: Any, *, head: str, branch: str, base: str | None = None, target: str | None = None
+        self, hub: Any, automation: Any, *, head: str, branch: str, base: str | None = None, target: str | None = None
     ) -> triggers.Scope:
-        """Which active workflows can report for ``head``, by their files at the commit (``gvidanto.triggers``).
+        """Which workflows can report for ``head``, by their files at the commit (``gvidanto.triggers``).
 
-        The files are read from Git, never from the checkout. A file that
-        cannot be read leaves its workflow possible.
+        GitHub's list of workflows does not have one that the change itself
+        adds, and that one runs too: every workflow file in the tree of
+        ``head`` counts, listed or not, unless GitHub lists it as switched
+        off. The files are read from Git, never from the checkout. A file
+        that cannot be read leaves its workflow possible.
         """
         git = Git(str(self.project), runner=self.runner)
         listed: dict[str, set[str] | None] = {}
 
-        def read_file(commit: str, path: str) -> str | None:
+        def names_at(commit: str) -> set[str] | None:
             if commit not in listed:
-                done = git.read_raw(["ls-tree", "-r", "--name-only", commit, "--", ".github/workflows"])
-                listed[commit] = set(done.stdout.splitlines()) if done.ok else None
-            names = listed[commit]
+                done = git.read_raw(["ls-tree", "-r", "-z", "--name-only", commit, "--", ".github/workflows"])
+                listed[commit] = {name for name in done.stdout.split("\0") if name} if done.ok else None
+            return listed[commit]
+
+        def read_file(commit: str, path: str) -> str | None:
+            names = names_at(commit)
             if names is None:
                 return None
             if path not in names:
@@ -414,9 +429,45 @@ class Merging:
             done = git.read_raw(["cat-file", "-p", f"{commit}:{path}"])
             return done.stdout if done.ok and done.stdout else None
 
+        tips: list[str | None] = []
+
+        def default() -> str | None:
+            """The tip of the default branch, fetched when this checkout does not have it; read at most once."""
+            if not tips:
+                tips.append(self._default_tip(hub, git, base if target is not None else head, target or branch))
+            return tips[0]
+
         names, places = automation.workflows, automation.workflow_paths
         known = places if len(places) == len(names) else ("",) * len(names)
-        return triggers.scope(list(zip(names, known)), read_file, head=head, branch=branch, base=base, target=target)
+        found = list(zip(names, known))
+        added = names_at(head)
+        if added is None:
+            found.append((".github/workflows", ""))  # what is there cannot be read, so something may run
+        for path in sorted(added or ()):
+            inside = path.removeprefix(".github/workflows/")
+            if "/" not in inside and inside.endswith((".yml", ".yaml")) and path not in (*known, *automation.disabled_paths):
+                found.append((path, path))
+        return triggers.scope(found, read_file, head=head, branch=branch, base=base, target=target, default=default)
+
+    def _default_tip(self, hub: Any, git: Git, known: str | None, known_branch: str) -> str | None:
+        """The commit of the default branch, in this repository's object store; ``None`` when it cannot be had.
+
+        ``known`` is the commit of ``known_branch`` the caller already works
+        with: when that is the default branch, nothing else is read.
+        """
+        try:
+            name = hub.repo_facts().default_branch
+            if name == known_branch:
+                return known
+            tip = hub.branch_sha(name)
+            if tip is None:
+                return None
+            if not git.read_raw(["cat-file", "-e", f"{tip}^{{commit}}"]).ok:
+                with contextlib.suppress(GitError):  # a narrowed clone gets the commit and not the tracking ref
+                    workspace.fetch_target(self.project, name, runner=self.runner)
+            return tip if git.read_raw(["cat-file", "-e", f"{tip}^{{commit}}"]).ok else None
+        except (GitHubError, GitError, ValueError):
+            return None
 
     def _target_results(self, hub: Any, merge_sha: str, target: str) -> ciwait.Results:
         """The remote results of one commit of the target, read with the bounds of every wait for results.
@@ -427,7 +478,7 @@ class Merging:
         """
         workflows: Any
         try:
-            workflows = self._workflow_scope(hub.automation(), head=merge_sha, branch=target)
+            workflows = self._workflow_scope(hub, hub.automation(), head=merge_sha, branch=target)
         except GitHubError:
             workflows = True
         return ciwait.wait(hub, merge_sha, required=(), workflows=workflows, limit=self.wait_limit, sleep=self._sleep)
@@ -632,7 +683,7 @@ class Merging:
         the merge.
         """
         expected = self._expected(state, phase_id, name, self.clock())
-        observed = gate.observe(hub, expected, scope=self._scope_of(state, phase_id))
+        observed = gate.observe(hub, expected, scope=self._scope_of(state, phase_id, hub))
         decision = self._decide_now(state, phase_id, name, observed)
         if not decision.allowed:
             reasons = "; ".join(f"{item.code}: {item.text}" for item in decision.refusals)
@@ -785,13 +836,25 @@ class Merging:
             basis, results = "successor", later
         elif results.outcome == ciwait.SUCCESS and known:
             basis = "rerun"
-        if results.outcome == ciwait.AMBIGUOUS:
+        unconfirmed = results.outcome in (ciwait.PENDING, ciwait.AMBIGUOUS)
+        accepted = unconfirmed and not required and any(
+            item["stop"] == "target_unconfirmed" and item["phase"] == phase_id for item in state["answers"]
+        )
+        over = waited is not None and seconds_between(waited["deadline"], now) >= 0
+        if unconfirmed and not required and not accepted and (over or results.outcome == ciwait.AMBIGUOUS):
+            # Waiting longer brings nothing: the owner sees the facts once and decides. The wait keeps its
+            # deadline, so that a ``resume`` reads the results again and starts no new wait (D-129).
+            record["waiting"] = waited
+            return [_block(state, "target_unconfirmed", now=now, detail=f"{where}: {results.reason}", recheck=True)]
+        if results.outcome == ciwait.AMBIGUOUS and not accepted:
             return [_block(state, "target_checks_unclear", now=now, detail=f"{where}: {results.reason}", recheck=True)]
         silent = results.outcome != ciwait.SUCCESS and results.outcome != ciwait.PENDING
-        if results.outcome == ciwait.PENDING or (silent and required):
+        if (results.outcome == ciwait.PENDING and not accepted) or (silent and required):
             seen = f"no result was reported, and the owner asked for one ({results.reason})" if silent else results.reason
-            return [_outside_wait(state, record, "target_checks", waited, now=now, detail=f"{where}: {seen}")]
-        remote = {"sha": merge_sha, "outcome": results.outcome, "reason": results.reason, "required": required}
+            return [_outside_wait(state, record, "target_checks", waited, now=now, detail=f"{where}: {seen}",
+                                  advice=_REQUIRED_ADVICE if required else "")]
+        remote = {"sha": merge_sha, "outcome": "not_confirmed" if accepted else results.outcome,
+                  "reason": results.reason, "required": required}
         if basis != "merge_commit":
             # The check failed on the merge first: it was run again there, or a later commit repaired it (D-138).
             remote.update(basis=basis, verified_sha=target_sha if basis == "successor" else merge_sha,
@@ -824,7 +887,9 @@ class Merging:
                 {key: check[key] for key in ("id", "title", "argv", "exit_code", "timed_out", "counts")}
                 for check in verification.checks
             ],
-            "reason": verification.reason,
+            "reason": "; ".join(item for item in (
+                "target checks not confirmed, accepted by the owner" if accepted else "", verification.reason or ""
+            ) if item) or verification.reason,
         }
         events: list[dict[str, Any]] = [{
             "event": "post_merge_checked", "phase": phase_id, "merge_sha": merge_sha, "target_sha": target_sha,
@@ -852,6 +917,8 @@ class Merging:
         }
         if unchecked:
             done["unchecked"] = unchecked
+        if accepted:
+            done["target_checks"] = "not_confirmed"
         events.append(done)
         return events
 

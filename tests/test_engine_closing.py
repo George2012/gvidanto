@@ -188,6 +188,85 @@ class ClosedUnderWayTest(MergeScenario):
             self.store().save(state, expected_revision=state["revision"])
         self.store().save(state, expected_revision=state["revision"], closed=True)
 
+    def test_no_request_is_sent_for_a_run_that_was_closed_paused_or_changed_right_before_it(self) -> None:
+        """Every write asks again with nothing between the question and the request, whatever was read before."""
+        code = "def greet(name):\n    return 'Hello, ' + name\n\n\nX = 1\n"
+        real = Engine._before_send
+        for write in ("push", "create", "update", "merge"):
+            for change in ("closed", "paused"):
+                with self.subTest(write=write, change=change):
+                    self.setUp()
+                    kind = {"create": "pull_request", "update": "pull_request"}.get(write, write)
+                    seen: list[str] = []
+                    test = self
+
+                    def change_now() -> None:
+                        if change == "closed":  # noqa: B023 - used inside the loop only
+                            # Only the list of runs changes: no lookup, no save, no new revision.
+                            store = test.store()
+                            store.archive(store.active_project())
+                        else:
+                            test.engine(session="another-session").pause()
+
+                    def ask(engine: Engine, state: Any, key: str) -> None:
+                        seen.append(key.split(":", 1)[0])
+                        if seen.count(kind) == 2 and key.startswith(kind) and change_now is not None:  # noqa: B023
+                            change_now()  # noqa: B023
+                        real(engine, state, key)
+
+                    calls = self.requests()
+                    with calls[1], mock.patch.object(Engine, "_before_send", ask):
+                        if write == "merge":
+                            self.to_gate()
+                        else:
+                            self.to_implement_with_rights()
+                            if write == "update":
+                                # The pull request exists and the journal does not know: its text is written again.
+                                record = self.record()
+                                self.open_beforehand = record["branch"]
+                            self.implement(self.last, {"app.py": code})
+                    self.assertGreaterEqual(seen.count(kind), 2, "the write was not guarded a second time")
+                    self.assertNotIn(write, calls[0])
+                    self.doCleanups()
+                    self.open_beforehand = None
+
+    open_beforehand: str | None = None
+
+    def requests(self) -> Any:
+        """Which writes reach the remote; with ``open_beforehand`` a pull request is found for the branch."""
+        import contextlib
+
+        from gvidanto import workspace
+        from gvidanto.sim import SimGitHub
+
+        made: list[str] = []
+        test = self
+
+        def noting(name: str, real: Any) -> Any:
+            def call(*args: Any, **options: Any) -> Any:
+                made.append(name)
+                return real(*args, **options)
+            return call
+
+        def find(hub: Any, head: str, base: str, *, closed: bool = False) -> Any:
+            found = real_find(hub, head, base, closed=closed)
+            if found is None and test.open_beforehand == head:
+                return real_create(hub, head, base, "Opened before", "")
+            return found
+
+        real_find, real_create = SimGitHub.find_pull, SimGitHub.create_pull
+
+        @contextlib.contextmanager
+        def patched() -> Any:
+            with mock.patch.object(workspace, "push_branch", noting("push", workspace.push_branch)), \
+                    mock.patch.object(SimGitHub, "create_pull", noting("create", real_create)), \
+                    mock.patch.object(SimGitHub, "update_pull", noting("update", SimGitHub.update_pull)), \
+                    mock.patch.object(SimGitHub, "merge_pull", noting("merge", SimGitHub.merge_pull)), \
+                    mock.patch.object(SimGitHub, "find_pull", find):
+                yield
+
+        return made, patched()
+
 
 class ClosedOnBranchTest(MergeScenario):
     """The same for a run on a service branch, closed from another clone of the repository."""

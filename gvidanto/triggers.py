@@ -37,6 +37,14 @@ _KEY = re.compile(r"^(?P<key>[a-z_-]+)\s*:(?:\s+(?P<rest>.*))?$")
 _PLAIN = re.compile(r"^[A-Za-z0-9_./][A-Za-z0-9_./*+?!-]*\Z")
 #: The longest file that is read as a workflow, in characters.
 MAX_FILE = 256 * 1024
+#: Line breaks and controls some YAML readers know and others do not: with one of them a line may hide another.
+_ODD_BREAK = re.compile("[\x00-\x08\x0b-\x1f\x7f\x85\u2028\u2029]")
+#: Workflows GitHub defines itself that never run for a pull request. The list is closed: every other one,
+#: code scanning for example, may.
+_NEVER_FOR_PULLS = frozenset({"dynamic/dependabot/dependabot-updates", "dynamic/pages/pages-build-deployment"})
+#: Events whose definition GitHub takes from the pushed commit or the pull request. For every other event,
+#: ``pull_request_target`` included, it takes the file of the default branch.
+_FROM_THE_COMMIT = frozenset({"push", "pull_request", "create", "delete", "merge_group"})
 
 YES, NO, MAYBE = "yes", "no", "maybe"
 
@@ -62,12 +70,12 @@ class _Unclear(Exception):
 
 
 def _bare(line: str) -> str:
-    """``line`` without its comment and its trailing spaces."""
+    """``line`` without its comment and its trailing spaces. A quote opens only where a value starts."""
     quote = ""
     for at, char in enumerate(line):
         if quote:
             quote = "" if char == quote else quote
-        elif char in "\"'":
+        elif char in "\"'" and (at == 0 or (line[at - 1] in " \t[,{" and line[:at].rstrip()[-1:] in ("", ":", "-", "[", ",", "{"))):
             quote = char
         elif char == "#" and (at == 0 or line[at - 1] in " \t"):
             line = line[:at]
@@ -135,7 +143,10 @@ def _filters(lines: list[str]) -> dict[str, list[str]]:
 
 def _block(text: str) -> tuple[str, list[str]]:
     """What stands behind ``on:`` on its line, and the lines below it."""
-    lines = text.lstrip("\ufeff").replace("\r\n", "\n").split("\n")
+    text = text.lstrip("\ufeff").replace("\r\n", "\n")
+    if _ODD_BREAK.search(text):
+        raise _Unclear
+    lines = text.split("\n")
     rest: str | None = None
     below: list[str] = []
     inside = began = False
@@ -165,6 +176,42 @@ def _block(text: str) -> tuple[str, list[str]]:
     return rest, below
 
 
+def _events(raw: list[str]) -> dict[str, dict[str, list[str]] | None] | None:
+    """The events written below ``on:``, each with its filters."""
+    if not raw or not _bare(raw[0]):
+        return None
+    level = _indent(raw[0])
+    events: dict[str, dict[str, list[str]] | None] = {}
+    if raw[0].strip().startswith("- "):
+        for line in map(_bare, raw):
+            if _indent(line) != level or not line.strip().startswith("- "):
+                return None
+            events[_scalar(line.strip()[2:])] = {}
+        return events
+    blocks: list[tuple[str, str, list[str]]] = []
+    for line in raw:
+        if _indent(line) > level and blocks:
+            blocks[-1][2].append(line)
+            continue
+        bare = _bare(line)
+        match = _KEY.match(bare.strip())
+        if _indent(line) != level or "\t" in bare or match is None or any(match["key"] == name for name, _, _ in blocks):
+            return None
+        blocks.append((match["key"], (match["rest"] or "").strip(), []))
+    for name, rest, below in blocks:
+        if name in _ELSEWHERE:
+            events[name] = {}  # whatever is written below it: the event starts nothing for this commit
+            continue
+        try:
+            lines = [line for line in map(_bare, below) if line]
+            if rest not in ("", "{}", "null", "~") or (rest and lines) or any("\t" in line for line in lines):
+                raise _Unclear
+            events[name] = _filters(lines)
+        except _Unclear:
+            events[name] = None
+    return events
+
+
 def read(text: str) -> dict[str, dict[str, list[str]] | None] | None:
     """The events of a workflow file with their filters, or ``None`` when they are not understood in full.
 
@@ -178,39 +225,7 @@ def read(text: str) -> dict[str, dict[str, list[str]] | None] | None:
             if raw:
                 return None
             return {name: {} for name in _values(rest)} or None
-        if any("\t" in line for line in raw):
-            return None
-        lines = [line for line in (_bare(item) for item in raw) if line]
-        if not lines:
-            return None
-        level = _indent(lines[0])
-        events: dict[str, dict[str, list[str]] | None] = {}
-        if lines[0].strip().startswith("- "):
-            for line in lines:
-                if _indent(line) != level or not line.strip().startswith("- "):
-                    return None
-                events[_scalar(line.strip()[2:])] = {}
-            return events
-        blocks: list[tuple[str, list[str]]] = []
-        for line in lines:
-            if _indent(line) == level:
-                match = _KEY.match(line.strip())
-                if match is None or match["rest"] or any(match["key"] == name for name, _ in blocks):
-                    return None
-                blocks.append((match["key"], []))
-            elif _indent(line) < level:
-                return None
-            else:
-                blocks[-1][1].append(line)
-        for name, below in blocks:
-            if name in _ELSEWHERE:
-                events[name] = {}
-                continue
-            try:
-                events[name] = _filters(below)
-            except _Unclear:
-                events[name] = None
-        return events
+        return _events(raw)
     except _Unclear:
         return None
 
@@ -225,8 +240,10 @@ def _matches(patterns: Sequence[str], name: str) -> str:
         parts = re.split(r"(\*\*|\*)", pattern)
         regex = "".join({"**": ".*", "*": "[^/]*"}.get(part, re.escape(part)) for part in parts)
         if re.fullmatch(regex, name):
-            # A later pattern may take the name out again; only "!" does that, and it is unclear above.
+            # A later pattern with "!" may take the name out again.
             return MAYBE if unclear or any("!" in item for item in patterns) else YES
+        # For GitHub "**/" may also stand for nothing: "**/main" is "main" too.
+        unclear = unclear or "**/" in pattern
     return MAYBE if unclear else NO
 
 
@@ -278,36 +295,42 @@ def _answers(text: str | None, only: Callable[[str], bool], **where: Any) -> dic
 
 def scope(
     workflows: Sequence[tuple[str, str]], read_file: Reader, *, head: str, branch: str,
-    base: str | None = None, target: str | None = None,
+    base: str | None = None, target: str | None = None, default: Callable[[], str | None] | None = None,
 ) -> Scope:
-    """What the active ``workflows`` (name, path) mean for the commit ``head`` of ``branch``.
+    """What the ``workflows`` (name, path) mean for the commit ``head`` of ``branch``.
 
     With ``base`` and ``target`` the commit is the head of a pull request. A
     workflow is then excluded only when its file says so at the base as well:
-    a change cannot take a check away from itself. ``pull_request_target``
-    follows the file of the base, every other event the file of the head.
+    a change cannot take a check away from itself. ``default`` gives the tip
+    of the default branch, or ``None`` when it cannot be read: GitHub takes
+    ``pull_request_target``, and every event that is no push and no pull
+    request, from the file there, whatever the target is.
     """
     expected: list[tuple[str, str]] = []
     possible: list[str] = []
     excluded: list[str] = []
     for name, path in workflows:
+        if base is not None and path in _NEVER_FOR_PULLS:
+            excluded.append(name)
+            continue
         if not _WORKFLOW_FILE.match(path):
             possible.append(name)  # a workflow GitHub itself defines: its triggers are nowhere to be read
             continue
-        texts = [read_file(head, path)] + ([read_file(base, path)] if base is not None else [])
         where = {"branch": branch, "target": target}
-        at_head = _answers(texts[0], lambda event: event != "pull_request_target" or base is None, **where)
-        at_base = _answers(texts[-1], lambda event: True, **where) if base is not None else at_head
-        if at_head is None or at_base is None or not any(texts):
-            possible.append(name)
-            continue
-        runs = [(path, event) for event, answer in at_head.items() if answer == YES]
-        if base is not None and at_base.get("pull_request_target") == YES:
+        found = [_answers(read_file(head, path), lambda event: event != "pull_request_target", **where)]
+        if base is not None:
+            found.append(_answers(read_file(base, path), lambda event: event != "pull_request_target", **where))
+        tip = default() if default is not None else None
+        there = read_file(tip, path) if tip is not None else None
+        found.append(_answers(there, lambda event: event not in _FROM_THE_COMMIT, **where))
+        runs = [(path, event) for event, answer in (found[0] or {}).items() if answer == YES]
+        if (found[-1] or {}).get("pull_request_target") == YES:
             runs.append((path, "pull_request_target"))
-        expected += runs
-        if any(answer != NO for answer in (*at_head.values(), *at_base.values())) and not runs:
+        if runs:
+            expected += runs
+        elif any(answers is None or any(answer != NO for answer in answers.values()) for answers in found):
             possible.append(name)
-        elif not runs:
+        else:
             excluded.append(name)
     return Scope(tuple(sorted(expected)), tuple(possible), tuple(excluded))
 

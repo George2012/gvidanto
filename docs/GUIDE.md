@@ -503,7 +503,8 @@ shell, and GitHub is read and written only through REST with `gh api`.
   ended while the checks ran stops the push or the merge.
 - **A right that ended can be given again, by you alone.** When you gave a
   right with an end and that time has passed, the stop names it. Say in the
-  session that you give it again, with a new end if you like; the Manager
+  session that you give it again and until when, or that it has no end now
+  ("continue" is not enough); the Manager
   records your words with the command `renew`. It holds for this run, its
   repository and its target branch, and every fact is read again before
   anything is sent. A wake-up, a setting or an agent cannot do it.
@@ -603,7 +604,15 @@ the results of one commit the same way:
   One that starts only for tags, on a schedule or by hand is not waited for:
   when no workflow applies, your agreed local checks decide. Triggers written
   in a way the module does not understand in full prove nothing, and a change
-  that removes a trigger does not remove the check for itself.
+  that removes a trigger does not remove the check for itself. A workflow the
+  change adds counts too, although GitHub does not list it yet.
+- A job that was skipped, or ended as neutral, checked nothing. When every
+  result is of that kind, your agreed local checks decide.
+- A run that was cancelled counts as failed. A concurrency group with
+  `cancel-in-progress` cancels the earlier of two runs, sometimes both for one
+  commit (`push` and `pull_request`): run the cancelled one again on GitHub, or
+  give the group a name that differs for the two events, then
+  `/gvidanto:resume`.
 
 **The checks of the target branch after a merge.** A green pull request says
 nothing about the commit the merge made: it is another commit. So after a
@@ -617,9 +626,20 @@ later commit on the target:
 | Checks are running | The run waits (`WAIT_CHECKS`), up to 24 hours; `/gvidanto:resume` or an agreed wake-up reads them again, in any session |
 | A check failed or was cancelled | The run stops; the next phase does not start. Repair the target or run the check again on GitHub, then `/gvidanto:resume` |
 | The results could not be read (no answer, a rate limit, no access) | The run stops and names what was not read; unread results never count as passed |
-| A check failed and passed, without proof of a re-run | The run stops; look at both results, run the failed workflow again on GitHub, then `/gvidanto:resume` |
-| A workflow that a push to the target starts has not appeared | The run waits for it, as for a running check |
+| A check failed and passed, without proof of a re-run | The run stops; look at both results, then run the failed workflow again on GitHub and `/gvidanto:resume`, or answer the stop (see below) |
+| A workflow that a push to the target starts has not appeared | The run waits for it, as for a running check. After 24 hours it stops and shows what is missing (see below) |
 | Nothing was reported, and no workflow is known to start for it | By default the phase goes on and the journal says that no result was reported. With `--target-checks required` the run waits for a result and never takes silence for a pass |
+
+**When the checks of the target never come.** A merge commit can stay without
+its checks: its message holds `[skip ci]`, GitHub Actions are switched off, or
+the token that merged starts no workflow. After the wait the run stops once
+with what it saw. Start the checks on GitHub and type `/gvidanto:resume`; or,
+when you looked at the target yourself, say that the phase is to be recorded as
+done without them. The Manager records your words with the answer
+`accept-unconfirmed`; the module reads the results once more, runs your agreed
+checks on the target, and records the phase as done with "target checks not
+confirmed". It never does that by itself, never over a failed check, and not in
+a run you started with `--target-checks required`.
 
 The module knows only the workflows of GitHub Actions and what their files
 say. Of another CI service it sees what has been reported when the commit is
@@ -1918,8 +1938,8 @@ the plugin takes the same commands by hand; every command of a run takes
 | `scripts/gvidanto.py continue` | The continuation handler of a wake-up (`--manager-model`) |
 | `scripts/gvidanto.py config` | Show the settings, or change one: `show`, `diff`, `validate`, `set KEY VALUE`, `reset KEY`, `reset`, `menu N` (`--project`, `--user`, `--confirm`). Needs no run and takes effect for the next one |
 | `scripts/gvidanto.py hook` | For the plugin's hooks: takes one event of the host from standard input (`stop-failure` or `session-start`), prints nothing without `--json` and always ends with exit code 0. A stale or unrelated event answers `ignored` and changes nothing |
-| `scripts/gvidanto.py answer` | Your answer to a stop that needs you: `fix` or `stop-phase` (`--revision`, `--result-file` or `--note`) |
-| `scripts/gvidanto.py renew` | You give a right again that ended: `push`, `pull_request`, `merge`, `deploy`, `paid` or another one this run had (`--revision`, `--result-file` or `--note`). A right that was refused or never asked about is not added |
+| `scripts/gvidanto.py answer` | Your answer to a stop that needs you: `fix` or `stop-phase`, or `accept-unconfirmed` for a merged phase whose checks of the target never came (`--revision`, `--result-file` or `--note`) |
+| `scripts/gvidanto.py renew` | You give a right again that ended: `push`, `pull_request`, `merge`, `deploy`, `paid` or another one this run had (`--revision`, `--result-file`, or `--note` with `--until TIME` or `--until none`). A right that was refused or never asked about is not added |
 | `scripts/gvidanto.py order` | Your order to carry out a plan that was made for a plan only (`--execute`, `--result-file`) |
 | `scripts/gvidanto.py archive` | Close the active run on your word (`--result-file`, `--target`); deletes nothing |
 | `scripts/gvidanto.py report` | What the runs did; changes nothing (`--last N`, `--share`, `--at`, `--target`) |

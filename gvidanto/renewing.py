@@ -28,6 +28,9 @@ from gvidanto.textutil import redact
 #: reason beside the right comes back with that reason.
 RENEWED_STOPS = ("right_ended", "merge_right", "gate_right", "gate_refused", "paid_push", "deploy_push", "update_right")
 
+#: What stands for "no end" in a renewal. It has to be said: the right had an end before.
+NO_END = "none"
+
 
 def ended_rights(state: dict[str, Any], now: str) -> list[str]:
     """The rights the owner gave this run for its repository and branch, and whose time has passed."""
@@ -44,8 +47,10 @@ class Renewing:
     def renew(self, kind: Any, revision: Any, payload: Any) -> Any:
         """Record the owner's renewal of one ended right, then read every fact again.
 
-        ``payload`` holds ``quote``, the owner's own words, and may hold
-        ``expires_at``, a new end. Whatever does not fit is refused before a
+        ``payload`` holds ``quote``, the owner's own words, and
+        ``expires_at``: a new end, or the word ``none`` when the owner said
+        that there is none. The right had an end, so its absence is never
+        guessed. Whatever does not fit is refused before a
         byte changes: a right that is in force, refused, undecided or given
         for something else, a stale revision, a paused or limited run, and a
         run another manager holds.
@@ -60,19 +65,19 @@ class Renewing:
         if isinstance(payload, str):
             payload, _ = agentio.parse_result(payload)
         if (
-            not isinstance(payload, dict) or not {"quote"} <= set(payload) <= {"quote", "expires_at"}
-            or not _is_text(payload["quote"])
+            not isinstance(payload, dict) or set(payload) != {"quote", "expires_at"} or not _is_text(payload["quote"])
         ):
             raise ValidationError(
                 "the renewal is not valid; nothing was recorded",
-                problems=["renewal: expected quote, with the owner's own words, and optionally expires_at"],
+                problems=["renewal: expected quote, with the owner's own words, and expires_at: the new end the owner "
+                          f"named, or {NO_END} when the owner said that the right has no end"],
             )
         now = self.clock()
-        end = payload.get("expires_at")
-        if end is not None and (not is_time(end) or seconds_between(now, end) <= 0):
+        end = payload["expires_at"] if payload["expires_at"] != NO_END else None
+        if payload["expires_at"] != NO_END and (not is_time(end) or seconds_between(now, end) <= 0):
             raise ValidationError(
                 "the renewal is not valid; nothing was recorded",
-                problems=["expires_at: expected a time in the future such as 2030-01-01T00:00:00Z, or null"],
+                problems=[f"expires_at: expected a time in the future such as 2030-01-01T00:00:00Z, or {NO_END}"],
             )
         state = self.store.load(self._active())
         self._refuse_strict(state)
@@ -114,7 +119,7 @@ class Renewing:
         self._settle(new, now)
         events += self._hold_for_agent(new, now)
         self.store.save(new, expected_revision=state["revision"], events=events)
-        return self._step({"renewed": kind})
+        return self._step({"renewed": kind, "renewed_until": granted["expires_at"] or NO_END})
 
     @staticmethod
     def _stops_of_rights() -> list[Any]:
@@ -123,4 +128,4 @@ class Renewing:
         return [BLOCKS[code] for code in RENEWED_STOPS]
 
 
-__all__ = ["RENEWED_STOPS", "Renewing", "ended_rights"]
+__all__ = ["NO_END", "RENEWED_STOPS", "Renewing", "ended_rights"]

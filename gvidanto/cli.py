@@ -291,9 +291,11 @@ def build_parser() -> argparse.ArgumentParser:
         commands,
         "answer",
         "record the owner's answer to a stop that needs the owner",
-        "For a run stopped by loop protection, by a dispute or a conflict that could not be settled, or by a commit "
-        "somebody else made. fix gives the Implementer one more fix round for what is open; stop-phase ends the "
-        "phase and leaves its pull request as it is; accept goes on from exactly the commit the stop names. No answer approves a change, allows a merge, drops a finding or grants a right.",
+        "For a run stopped by loop protection, or by a dispute or a conflict that could not be settled: fix gives the "
+        "Implementer one more fix round for what is open, stop-phase ends the phase and leaves its pull request as it "
+        "is. For a commit or a merge somebody else made: accept goes on from exactly the commit the stop names. For a "
+        "merged phase whose checks of the target branch never came: accept-unconfirmed records it as done with that "
+        "said, never over a failed check. No answer approves a change, allows a merge, drops a finding or grants a right.",
     )
     cmd.add_argument("choice", choices=ANSWER_CHOICES, help="what the owner decided")
     cmd.add_argument("--revision", metavar="N", required=True, type=_revision, help="the revision of the stop")
@@ -316,9 +318,10 @@ def build_parser() -> argparse.ArgumentParser:
     words = cmd.add_mutually_exclusive_group(required=True)
     words.add_argument(
         "--result-file", metavar="FILE",
-        help='a JSON file inside the project: {"quote": "the owner\'s words"}, and "expires_at" for a new end',
+        help='a JSON file inside the project: {"quote": "the owner\'s words", "expires_at": "the new end, or none"}',
     )
-    words.add_argument("--note", metavar="TEXT", help="the owner's words (for use by hand)")
+    words.add_argument("--note", metavar="TEXT", help="the owner's words (for use by hand, with --until)")
+    cmd.add_argument("--until", metavar="TIME", help="with --note: the new end in UTC, or none for no end")
 
     cmd = _run_parser(
         commands,
@@ -662,8 +665,11 @@ def _run_answer(args: argparse.Namespace, project: Path) -> Any:
 
 
 def _run_renew(args: argparse.Namespace, project: Path) -> Any:
+    if (args.note is None) != (args.until is None):
+        raise UsageError("--note and --until go together: a right that ended is given again with an end, or with none")
     payload: Any = (
-        {"quote": args.note} if args.note is not None else _read_input(project, args.result_file, "renewal file")
+        {"quote": args.note, "expires_at": args.until}
+        if args.note is not None else _read_input(project, args.result_file, "renewal file")
     )
     return _engine(project, args).renew(args.right, args.revision, payload)
 

@@ -97,8 +97,8 @@ from gvidanto.submissions import (  # noqa: F401 - part of the engine's interfac
 )
 from gvidanto.state import (
     ANSWER_CHOICES,
-    ANSWER_OFFERS,
     ANSWER_STOPS,
+    STOP_CHOICES,
     GRANT_DECISIONS,
     MERGE_METHODS,
     TARGET_CHECKS,
@@ -153,6 +153,9 @@ ANSWER_TEXT: Mapping[str, str] = {
     "accept": "The run goes on from exactly the commit the stop names. A commit on the phase branch is checked and "
     "reviewed like any other. A merge nobody reviewed for the run is recorded as accepted by the owner without a "
     "review, and the target branch is checked as after any merge.",
+    "accept-unconfirmed": "The phase is recorded as done with the words \"target checks not confirmed\", once the "
+    "agreed local checks pass on the target. The results are read once more first: a failed one stops the run again, "
+    "and nothing makes it count as passed.",
 }
 
 AGENT_PREFIX = "gvidanto:"
@@ -307,7 +310,11 @@ def answerable(state: dict[str, Any]) -> tuple[str, str] | None:
         # About exactly one commit somebody else made; the stop recorded it.
         if wait["observation"].startswith(BLOCKS[code].reason):
             return (code, str(current)) if record["updates"]["foreign"] is not None else None
-    if wait["state"] != "NEEDS_OWNER" or record["pending_fix"] is None:
+    if wait["state"] != "NEEDS_OWNER":
+        return None
+    if wait["observation"].startswith(BLOCKS["target_unconfirmed"].reason):
+        return ("target_unconfirmed", str(current)) if record["stage"] == "POST_MERGE" else None
+    if record["pending_fix"] is None:
         return None
     for code in ANSWER_STOPS:
         if wait["observation"].startswith(BLOCKS[code].reason):
@@ -333,8 +340,8 @@ def _owner_need(state: dict[str, Any]) -> tuple[str, str] | None:
     if found is not None:
         return (
             BLOCKS[found[0]].reason,
-            f"the owner's answer, {' or '.join(ANSWER_OFFERS[found[0]])}, given in a session (/gvidanto:resume shows the stop and the "
-            "command of each answer)",
+            f"the owner's answer, {' or '.join(STOP_CHOICES[found[0]])}, given in a session (/gvidanto:resume shows "
+            "the stop and the command of each answer)",
         )
     if pending.name == "ASK_OWNER":
         return "open questions", "the owner's answers to the open questions, given in a session (/gvidanto:resume)"
@@ -1810,6 +1817,7 @@ class Engine(recovering.Recovery, Merging, Updating, Closing, Renewing, Rounds):
     def answer(self, choice: Any, revision: Any, payload: Any) -> Result:
         """The owner's answer to a stop that needs one decision of the owner (P4-AC9).
 
+        Each stop takes its own choices (``state.STOP_CHOICES``).
         ``fix`` gives the Implementer one more fix round for what is open;
         ``stop-phase`` ends the phase without a merge and leaves its pull
         request open. The owner's words are stored as data. The answer is
@@ -1853,9 +1861,9 @@ class Engine(recovering.Recovery, Merging, Updating, Closing, Renewing, Rounds):
                 "dispute, an unresolved conflict or a commit from outside); nothing was recorded"
             )
         code, phase_id = found
-        if choice not in ANSWER_OFFERS[code]:
+        if choice not in STOP_CHOICES[code]:
             raise StateError(
-                f"this stop takes {' or '.join(ANSWER_OFFERS[code])}, not {choice}; nothing was recorded"
+                f"this stop takes {' or '.join(STOP_CHOICES[code])}, and {choice} does not fit it; nothing was recorded"
             )
         new = copy.deepcopy(state)
         number = len(new["answers"]) + 1
@@ -1880,6 +1888,11 @@ class Engine(recovering.Recovery, Merging, Updating, Closing, Renewing, Rounds):
             new["wait"] = None
             new["counters"].pop("recheck", None)
             events += self._accept(new, phase_id, code, now)
+        elif choice == "accept-unconfirmed":
+            # Kept with the answers of the run; the check after the merge reads every result again first.
+            record["waiting"] = None
+            new["wait"] = None
+            new["counters"].pop("recheck", None)
         elif choice == "fix":
             fix = record["pending_fix"]
             if record["stage"] == "DISPUTE":
@@ -2571,15 +2584,19 @@ class Engine(recovering.Recovery, Merging, Updating, Closing, Renewing, Rounds):
             entry = journal.find(state, key)
             if entry is None or entry["status"] != journal.DONE:
                 self._intend(state, key, "push", phase_id, {"branch": branch, "sha": head}, self.clock())
-                stop = self._ended_before(state, key)
+                rest = state["repo"]["backend"] == "rest"
+                replaced = record["updates"]["published"]
+                arrived = replaced is None and rest and journal.find(state, key)["attempts"] > 1 and (
+                    hub.branch_sha(branch) == head)
+                # A push that replaces the branch reads the remote first and is stopped right before it is sent.
+                stop = None if arrived or replaced is not None else self._stopped_before(state, key)
                 if stop is not None:
                     return [stop]
-                rest = state["repo"]["backend"] == "rest"
-                if record["updates"]["published"] is not None:
+                if replaced is not None:
                     stopped = self._push_replacing(state, phase_id, key, hub, now)
                     if stopped is not None:
                         return stopped
-                elif rest and journal.find(state, key)["attempts"] > 1 and hub.branch_sha(branch) == head:
+                elif arrived:
                     # The earlier attempt arrived; its answer was lost. Nothing is sent again.
                     pass
                 elif rest:
@@ -2626,7 +2643,7 @@ class Engine(recovering.Recovery, Merging, Updating, Closing, Renewing, Rounds):
                 return [_block(state, "pr_closed_earlier", now=now, detail=detail, recheck=True)]
         created = pull is None
         if journal.find(state, key)["status"] != journal.DONE:
-            stop = self._ended_before(state, key)
+            stop = self._stopped_before(state, key)
             if stop is not None:
                 return [stop]
         if pull is None:
@@ -2711,8 +2728,15 @@ class Engine(recovering.Recovery, Merging, Updating, Closing, Renewing, Rounds):
             self._needed += ("deploy",)
         return None
 
-    def _ended_before(self, state: dict[str, Any], key: str) -> dict[str, Any] | None:
-        """A block when a right the write ``key`` needs ended since its intent was stored; nothing is sent then."""
+    def _stopped_before(self, state: dict[str, Any], key: str) -> dict[str, Any] | None:
+        """The last guard of the write ``key``, called with nothing between it and the request.
+
+        Reading GitHub after the intent took time: a run that was closed,
+        paused or changed since, or whose lock is lost, sends nothing
+        (:meth:`_before_send` raises). A right that ended is returned as a
+        block.
+        """
+        self._before_send(state, key)
         ended = self._ended_right(state, self._needed)
         if ended is None:
             return None
@@ -3262,18 +3286,18 @@ class Engine(recovering.Recovery, Merging, Updating, Closing, Renewing, Rounds):
             inputs["recommendation"] = wait.get("next_step") or block.recommendation
             inputs["question"] = block.question
             inputs["resume_rechecks"] = bool(counters.get("recheck"))
-            if answerable(state) is not None:
+            stopped = answerable(state)
+            if stopped is not None:
                 result = run / "results" / f"{ANSWER_RESULT_NAME}-{len(state['answers']) + 1}.json"
                 relative = self._relative(result)
                 inputs["result_file"] = str(result)
                 inputs["answer_format"] = {"quote": "the owner's own words that give the answer"}
-                offers = ANSWER_OFFERS[answerable(state)[0]]
-                inputs["answer_choices"] = {choice: ANSWER_TEXT[choice] for choice in offers}
+                inputs["answer_choices"] = {choice: ANSWER_TEXT[choice] for choice in STOP_CHOICES[stopped[0]]}
                 inputs["answer_args"] = {
                     choice: self._safe(
                         ["answer", choice, "--revision", str(revision), "--result-file", relative, "--json"]
                     )
-                    for choice in offers
+                    for choice in STOP_CHOICES[stopped[0]]
                 }
             ended = ended_rights(state, self.clock())
             if ended and block in self._stops_of_rights():

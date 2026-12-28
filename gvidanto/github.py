@@ -267,6 +267,8 @@ class Automation:
     unreadable: tuple[str, ...] = ()
     #: Where each of ``workflows`` is defined, in the same order; empty when that is not known.
     workflow_paths: tuple[str, ...] = ()
+    #: Where the workflows are defined that somebody or GitHub switched off: their files start nothing.
+    disabled_paths: tuple[str, ...] = ()
 
     @property
     def may_deploy(self) -> bool:
