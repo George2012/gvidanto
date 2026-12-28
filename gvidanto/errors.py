@@ -131,6 +131,15 @@ class StoreConflict(StateError):
     code = "STORE_CONFLICT"
 
 
+class WorkStopped(StoreConflict):
+    """The run moved, or its lease ended, while the module worked on it: the work ends and is not recorded.
+
+    Raised from the beat of a running program (``gvidanto.holding``). No
+    check and no request to GitHub catches it, so it is never read as a
+    failure of the program it stopped.
+    """
+
+
 class LeaseHeld(StateError):
     """Another manager holds the lock of the run and it has not expired."""
 

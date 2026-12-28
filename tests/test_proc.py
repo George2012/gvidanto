@@ -724,6 +724,31 @@ class HeartbeatTest(unittest.TestCase):
             time.sleep(0.4)
             self.assertEqual(mark.stat().st_size, size, "the helper process survived")
 
+    def test_any_error_of_the_beat_stops_the_program(self) -> None:
+        """Not only the module's own errors: nothing it started may go on without it."""
+        for error in (OSError("disk"), KeyboardInterrupt()):
+            with self.subTest(error=type(error).__name__), tempfile.TemporaryDirectory(
+                    ignore_cleanup_errors=True) as name:
+                mark = Path(name) / "mark"
+                code = ("import sys, time\nwhile True:\n    open(sys.argv[1], 'a').write('x')\n"
+                        "    time.sleep(0.05)\n")
+
+                def beat() -> None:
+                    if mark.exists():
+                        raise error
+
+                with proc.heartbeat(beat), self.assertRaises(type(error)):
+                    proc.run([sys.executable, "-c", code, str(mark)], timeout=60.0)
+                time.sleep(0.3)
+                size = mark.stat().st_size
+                time.sleep(0.3)
+                self.assertEqual(mark.stat().st_size, size, "the program survived")
+
+    def test_a_slow_beat_is_not_the_time_of_the_program(self) -> None:
+        with proc.heartbeat(lambda: time.sleep(1.5)):
+            done = proc.run([sys.executable, "-c", "import time; time.sleep(0.5); print('ended')"], timeout=1.2)
+        self.assertEqual(done.stdout.strip(), "ended")
+
     def test_many_short_programs_give_a_beat_between_them(self) -> None:
         beats: list[int] = []
         with proc.heartbeat(lambda: beats.append(1)):

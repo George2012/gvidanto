@@ -18,7 +18,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping, Protocol, Sequence
 
-from gvidanto.errors import GvidantoError, NetworkOff, ToolMissing, ToolTimeout
+from gvidanto.errors import NetworkOff, ToolMissing, ToolTimeout
 from gvidanto.textutil import redact
 
 DEFAULT_TIMEOUT = 60.0
@@ -759,7 +759,11 @@ def _communicate(child: "subprocess.Popen[Any]", input: Any, timeout: float | No
             if ends is not None and time.monotonic() >= ends:
                 raise
         input = None  # it is on its way since the first call
+        began = time.monotonic()
         _give_beat(now=True)
+        if ends is not None:
+            # A slow beat is not the program's: one that ended meanwhile must not count as out of time.
+            ends += time.monotonic() - began
 
 
 def run(
@@ -859,8 +863,9 @@ def _run(
         except (subprocess.TimeoutExpired, OSError, ValueError):
             pass  # a survivor still holds the pipes; the readers are daemon threads
         raise ToolTimeout(f"{argv[0]} did not finish within {timeout} seconds") from exc
-    except GvidantoError:
-        # The beat refused to go on: what runs is stopped before the caller hears of it.
+    except BaseException:
+        # The beat refused to go on or failed, or the wait was interrupted: what runs is stopped before the
+        # caller hears of it, whatever kind of error it is.
         _kill_tree(child)
         with contextlib.suppress(subprocess.TimeoutExpired, OSError, ValueError):
             child.communicate(timeout=KILL_GRACE)

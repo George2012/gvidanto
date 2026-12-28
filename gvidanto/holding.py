@@ -18,7 +18,7 @@ from typing import Any, Callable, Iterator
 from gvidanto import actions, proc
 from gvidanto import lease as leases
 from gvidanto.clock import seconds_between
-from gvidanto.errors import StoreConflict
+from gvidanto.errors import GvidantoError, LeaseHeld, WorkStopped
 from gvidanto.recovery import record_hold
 
 
@@ -44,7 +44,7 @@ class Holding:
         for the lock that save holds.
         """
         # What is on record counts, not the lease in ``state``, which may be taken and not saved yet.
-        saved = {"lease": copy.deepcopy(self._stored_lease)}
+        saved: dict[str, Any] = {"lease": copy.deepcopy(self._stored_lease), "tried": None}
 
         def beat() -> None:
             self._renew(state, saved)
@@ -65,9 +65,14 @@ class Holding:
     def _renew(self, state: dict[str, Any], saved: dict[str, Any]) -> None:
         """Save the lease alone when less than half of it is left; ``state`` follows to the new revision.
 
-        :class:`StoreConflict` when the stored run moved since the work
-        began, and :class:`LeaseHeld` when another manager holds it: the
-        caller stops, and what it computed is not saved.
+        :class:`WorkStopped` when the stored run moved since the work began,
+        and :class:`LeaseHeld` when another manager holds it: the caller
+        stops, and what it computed is not saved. A store that cannot be
+        read or written now (a remote that does not answer, a busy lock)
+        says neither: the lease is not renewed yet, and the next beat tries
+        again for as long as it is in force. No error of the store itself
+        leaves here, because the caller would take it for one of the program
+        that is running.
         """
         now = self.clock()
         held = {"lease": saved["lease"]}
@@ -76,9 +81,28 @@ class Holding:
             and seconds_between(now, saved["lease"]["expires_at"]) >= self.lease_seconds / 2
         ):
             return
+        try:
+            self._save_lease(state, saved, now)
+        except (WorkStopped, LeaseHeld):
+            raise
+        except (GvidantoError, OSError) as error:
+            # The lease on record decides; one that was taken for this work and is not on record yet, as it was taken.
+            on_record = saved["lease"] or {}
+            last = on_record if on_record.get("generation") == leases.generation(state) else state["lease"]
+            if leases.status({"lease": last}, self.owner, self.clock()) != leases.MINE:
+                raise WorkStopped(
+                    "the lease of the run ended and could not be renewed; the work is not recorded and is done again"
+                ) from error
+
+    def _save_lease(self, state: dict[str, Any], saved: dict[str, Any], now: str) -> None:
         fresh = self.store.load(state["project_id"])
+        if saved["tried"] is not None and fresh["revision"] == state["revision"] + 1 and (
+            _content(fresh) == _content(saved["tried"])
+        ):
+            self._follow(state, saved, fresh)  # the save before arrived; only its answer was lost
+            return
         if fresh["revision"] != state["revision"] or self.store.active_project() != state["project_id"]:
-            raise StoreConflict(
+            raise WorkStopped(
                 "the run changed while the module worked on it; the work is not recorded and is done again on the "
                 "run as it is now",
                 detail={"stored": fresh["revision"], "expected": state["revision"]},
@@ -87,11 +111,21 @@ class Holding:
         leases.acquire(new, self.owner, now, seconds=self.lease_seconds)
         if actions.spec_for(self.next_action(new, ignore_pause=True).name).actor == actions.ACTOR_AGENT:
             record_hold(new, fresh)  # the result that is being taken is still the one of its action
+        saved["tried"] = copy.deepcopy(new)
         self.store.save(new, expected_revision=fresh["revision"])
-        saved["lease"] = copy.deepcopy(new["lease"])
+        self._follow(state, saved, new)
+
+    @staticmethod
+    def _follow(state: dict[str, Any], saved: dict[str, Any], new: dict[str, Any]) -> None:
+        saved.update(lease=copy.deepcopy(new["lease"]), tried=None)
         for key in ("revision", "updated_at", "views"):
             state[key] = copy.deepcopy(new[key])
         state["lease"] = copy.deepcopy(new["lease"])
+
+
+def _content(state: dict[str, Any]) -> dict[str, Any]:
+    """A state without what the store sets with a save."""
+    return {key: value for key, value in state.items() if key not in ("revision", "updated_at", "views")}
 
 
 __all__ = ["Holding"]
