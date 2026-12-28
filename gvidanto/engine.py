@@ -2680,6 +2680,7 @@ class Engine(recovering.Recovery, Merging, Rounds):
         texts = [phase["title"], phase["result"], *(item["text"] for item in phase["criteria"]),
                  *(str(item.get(key) or "") for item in record["open_findings"] for key in ("impact", "expected"))]
         fileops.refuse(fileops.check(worktree, operations, tracked=tracked, new=new, texts=texts))
+        fileops.refuse(fileops.ignored(git, operations))
         with fileops.applied(worktree, operations, self._operations_dir(state, phase_id)):
             head, before, moved = self._commit_result(state, phase_id, result, operations, tracked, kind, git, before)
         record["head_sha"] = head
@@ -2766,7 +2767,8 @@ class Engine(recovering.Recovery, Merging, Rounds):
             message = f"{phase_id}: fix the failed checks"
         # ``None`` when the work tree is clean: the change was committed
         # before an interruption and is adopted instead of repeated.
-        head = workspace.commit_all(worktree, _CONTROL.sub(" ", message), runner=self.runner) or before
+        head = workspace.commit_all(worktree, _CONTROL.sub(" ", message), runner=self.runner, accept=(
+            lambda names: fileops.refuse(fileops.not_recorded(operations, names))) if operations else None) or before
         if head == recorded:
             raise ValidationError(
                 "the Implementer changed nothing", problems=["the work tree has no change to commit"]

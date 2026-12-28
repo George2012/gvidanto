@@ -18,6 +18,7 @@ import contextlib
 import os
 import re
 import tempfile
+import unicodedata
 from pathlib import Path
 from typing import Any, Iterator, Mapping, Sequence
 from urllib.parse import unquote
@@ -35,8 +36,28 @@ _PROTECTED = frozenset({".git", ".gvidanto"})
 #: The largest tracked file that is searched for the old path, and how many places are named.
 _READ_LIMIT = 1_000_000
 NAMED = 10
+#: The longest name and path that is used, and the short form of a name on Windows (``git~1``).
+_NAME_BYTES = 240
+_PATH_BYTES = 1000
+_SHORT_NAME = re.compile(r"~[0-9]+(?:\.[^.]*)?$")
 _DOCUMENTS = (".md", ".markdown", ".html", ".htm")
 _LINK = re.compile(r"""\]\(\s*<?([^)\s>]+)>?(?:\s+["'][^)]*)?\)|\b(?:href|src)\s*=\s*["']([^"']+)["']""", re.IGNORECASE)
+
+
+def unusable_name(name: str) -> str | None:
+    """Why a path is not used although it is relative: a name another system reads as a different one, or none can hold."""
+    for part in name.split("/"):
+        try:
+            size = len(part.encode("utf-8"))
+        except UnicodeEncodeError:
+            return "the name holds a character that UTF-8 cannot"
+        if size > _NAME_BYTES:
+            return f"a name in the path is longer than {_NAME_BYTES} bytes"
+        if part[-1] in " ." or part[0] == " " or ":" in part or _SHORT_NAME.search(part):
+            return f"{part!r} is read as another name on some systems (a space or dot at its end, a colon, a short form)"
+        if any(unicodedata.category(char) in ("Cc", "Cf", "Cs") for char in part):
+            return "the name holds an invisible character"
+    return None if len(name.encode("utf-8")) <= _PATH_BYTES else f"the path is longer than {_PATH_BYTES} bytes"
 
 
 def validate(value: Any, problems: list[str], *, criteria: Sequence[str], relative: Any) -> list[dict[str, Any]]:
@@ -63,6 +84,8 @@ def validate(value: Any, problems: list[str], *, criteria: Sequence[str], relati
             name = relative(item[key])
             if name is None:
                 problems.append(f"{place}.{key}: expected the path of a file relative to the work tree")
+            elif unusable_name(name) is not None:
+                problems.append(f"{place}.{key}: {unusable_name(name)}")
             elif _PROTECTED & {part.lower() for part in name.split("/")}:
                 problems.append(f"{place}.{key}: {name} belongs to Git or to Gvidanto and is never touched")
             else:
@@ -92,8 +115,12 @@ def facts(git: Any, recorded: str, base: str) -> tuple[set[str], set[str]]:
 # -- the checks against the work tree -----------------------------------------------------
 
 
-def _problem_of_place(tree: Path, name: str, *, exists: bool) -> str | None:
-    """Why ``name`` is no plain file of the tree (or no free place in it); links are never followed."""
+def _problem_of_place(tree: Path, name: str, *, exists: bool, same: Path | None = None) -> str | None:
+    """Why ``name`` is no plain file of the tree (or no free place in it); links are never followed.
+
+    ``same`` is the file itself in a change of case only: that it is there
+    already is then no problem.
+    """
     current = tree
     parts = name.split("/")
     for part in parts[:-1]:
@@ -106,7 +133,9 @@ def _problem_of_place(tree: Path, name: str, *, exists: bool) -> str | None:
     if exists:
         if target.is_symlink() or not target.is_file():
             return f"{name}: not a file of the work tree; directories and links are not supported"
-    elif os.path.lexists(target):
+    elif os.path.lexists(target) and not (
+        same is not None and not target.is_symlink() and os.path.samefile(same, target)
+    ):
         return f"{name}: something is there already, and nothing is overwritten"
     return None
 
@@ -135,9 +164,10 @@ def check(
     lower = {name.lower(): name for name in tracked}
     for item in operations:
         name = item["path"]
-        found = _problem_of_place(tree, name, exists=True)
-        if found is None and name not in tracked:
-            found = f"{name}: Git does not track it, so a deletion could not be undone from the history"
+        if name not in tracked:
+            found = f"{name}: Git tracks no such file, so it could not be brought back from the history"
+        else:
+            found = _problem_of_place(tree, name, exists=True)
         if found is None and item["op"] == "delete" and name not in new and not _spoken_of(name, texts):
             found = (f"{name}: neither the phase, its criteria nor an open finding names it, and this phase did not add "
                      "it; its content would be lost. Report the work as blocked when it has to go")
@@ -145,8 +175,7 @@ def check(
             target = item["to"]
             case_only = target.lower() == name.lower()
             taken = lower.get(target.lower())
-            if not case_only:
-                found = _problem_of_place(tree, target, exists=False)
+            found = _problem_of_place(tree, target, exists=False, same=tree / name if case_only else None)
             if found is None and taken is not None and taken != name and taken not in gone:
                 found = f"{target}: differs from the tracked file {taken} only in the case of its letters"
         if found is not None:
@@ -299,15 +328,36 @@ def applied(tree: Path, operations: Sequence[Mapping[str, Any]], directory: Path
     planned = [{**item, "kept": str(index)} for index, item in enumerate(operations)]
     write_text_atomic(journal, dump_json({"area": str(area), "operations": planned}))
     try:
-        for item in planned:
-            source = tree / item["path"]
-            _move(source, area / item["kept"] if item["op"] == "delete" else tree / item["to"])
-            _drop_empty(source.parent, tree)
+        try:
+            for item in planned:
+                source = tree / item["path"]
+                _move(source, area / item["kept"] if item["op"] == "delete" else tree / item["to"])
+                _drop_empty(source.parent, tree)
+        except OSError as error:
+            # Two operations of one result can stand in each other's way, and a file system has rules of its own.
+            refuse([f"the file system refuses {item['op']} {item['path']} ({type(error).__name__})"])
         yield
     except BaseException:
         undo(journal, tree)
         raise
     _forget(journal, area)
+
+
+def ignored(git: Any, operations: Sequence[Mapping[str, Any]]) -> list[str]:
+    """New places Git would ignore: a commit would then only show that the file is gone."""
+    return [
+        f"rename {item['path']}: Git ignores {item['to']}, so the file would be lost from the history"
+        for item in operations
+        if item["op"] == "rename" and git.read_raw(["check-ignore", "-q", item["to"]]).returncode != 1
+    ]
+
+
+def not_recorded(operations: Sequence[Mapping[str, Any]], names: set[str]) -> list[str]:
+    """What the commit would not show, given the files Git is about to record: a move into a place Git ignores."""
+    found = [f"rename {item['path']}: Git would not record {item['to']}, so the file would be lost from the history"
+             for item in operations if item["op"] == "rename" and item["to"] not in names]
+    return found + [f"{item['op']} {item['path']}: Git would still record it" for item in operations
+                    if item["path"] in names]
 
 
 def refuse(problems: Sequence[str]) -> None:
@@ -317,5 +367,5 @@ def refuse(problems: Sequence[str]) -> None:
 
 
 __all__ = [
-    "JOURNAL_NAME", "MAX_OPERATIONS", "NAMED", "OPERATIONS", "applied", "check", "facts", "forget", "references", "refuse", "undo", "validate",
+    "JOURNAL_NAME", "MAX_OPERATIONS", "NAMED", "OPERATIONS", "applied", "check", "facts", "forget", "ignored", "not_recorded", "references", "refuse", "undo", "unusable_name", "validate",
 ]

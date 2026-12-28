@@ -91,7 +91,7 @@ class CheckTest(Files):
 
     def test_only_tracked_plain_files_in_free_places(self) -> None:
         for operation, part in (
-            (rename("none.py", "x.py"), "not a file"), (rename("legacy", "x"), "not a file"),
+            (rename("none.py", "x.py"), "tracks no such file"), (rename("legacy", "x"), "tracks no such file"),
             (rename("old.py", "app.py"), "nothing is overwritten"), (rename("old.py", "app.py/x.py"), "app.py is a file"),
             (rename("old.py", "APP.py"), "only in the case"),
         ):
@@ -99,7 +99,7 @@ class CheckTest(Files):
                 if operation["to"] == "APP.py" and os.path.exists(self.tree / "APP.py"):
                     part = "nothing is overwritten"
                 self.assertIn(part, self.check(operation)[0])
-        self.assertIn("does not track it", self.check(rename("old.py", "x.py"), tracked=["app.py"])[0])
+        self.assertIn("tracks no such file", self.check(rename("old.py", "x.py"), tracked=["app.py"])[0])
         self.assertEqual(self.check(rename("old.py", "Old.py")), [])
         self.assertEqual(self.check(rename("old.py", "new/deep/old.py")), [])
 
@@ -112,6 +112,10 @@ class CheckTest(Files):
         tracked = [*FILES, "way/x.py", "also.py"]
         self.assertIn("way is a link", self.check(delete("way/x.py"), tracked=tracked, new=tracked)[0])
         self.assertIn("way is a link", self.check(rename("old.py", "way/y.py"))[0])
+        # A change of case is no way around it: the directory of the new name can be a link of its own.
+        os.symlink(self.base / "outside", self.tree / "Docs")
+        problems = self.check(rename("docs/guide.md", "Docs/guide.md"), tracked=[*FILES, "Docs"])
+        self.assertIn("Docs is a link", problems[0])
         self.assertIn("not a file", self.check(delete("also.py"), tracked=tracked, new=tracked)[0])
 
 
@@ -130,11 +134,22 @@ class ApplyTest(Files):
                 fileops.applied(self.tree, [rename("old.py", "lib/new.py"), delete("app.py")], self.area):
             raise ValidationError("no")
         self.assertEqual(tree_of(self.tree), self.before)
-        with self.assertRaises(OSError), \
+        with self.assertRaises(ValidationError), \
                 fileops.applied(self.tree, [delete("app.py"), rename("none.py", "lib/x.py")], self.area):
             self.fail("the block was entered")
         self.assertEqual(tree_of(self.tree), self.before)
         self.assertEqual(list(self.area.iterdir()), [])
+
+    def test_operations_that_stand_in_each_others_way_are_refused_and_change_nothing(self) -> None:
+        for operations in ([rename("old.py", "d"), rename("app.py", "d/e.py")],
+                           [rename("old.py", "d/e.py"), rename("app.py", "d")],
+                           [rename("app.py", "z.py"), rename("old.py", "n" * 300)]):
+            with self.subTest(operations=str(operations)[:80]):
+                with self.assertRaises(ValidationError) as caught, fileops.applied(self.tree, operations, self.area):
+                    self.fail("the block was entered")
+                self.assertIn("the file system refuses rename", caught.exception.problems[0])
+                self.assertEqual(tree_of(self.tree), self.before)
+                self.assertEqual(list(self.area.iterdir()), [])
 
     def test_what_a_dead_process_left_is_taken_back(self) -> None:
         """The process dies after each of its moves in turn; the next result starts from the tree as it was."""
