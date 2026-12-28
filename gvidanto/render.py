@@ -81,10 +81,20 @@ WAKEUP_AGREED = (
     "Gvidanto watches nothing by itself: a wake-up of the scheduled task you created reads the facts again, and "
     "so does " + RESUME_COMMAND
 )
+#: A usage limit in a run that recovers automatically: still nothing of Gvidanto watches it.
+LIMIT_WAKEUP = (
+    "Gvidanto watches nothing by itself: while the agreement to wake-ups lasts, a wake-up of the scheduled task "
+    "you created tries again once the limit is over as recorded, and " + RESUME_COMMAND + " continues at any time"
+)
 #: Who acts next on a wait that is not the owner's (``state.WAIT_ACTORS``).
 _ACTOR_NAMES = {"checks": "the checks of the repository", "reviewer": "a reviewer on GitHub", "service": "GitHub"}
 #: The reset time of a usage limit that was recorded without one.
 LIMIT_UNKNOWN = f"unknown; run {RESUME_COMMAND} when the limit resets"
+#: A wait nothing in the run can end: ``paid`` is final (D-123), so not even ``resume`` does.
+PAID_WAIT = (
+    f"the next step can use only models that need paid usage credits, which Gvidanto never spends. {RESUME_COMMAND} "
+    "does not end this wait"
+)
 
 _ORIGIN_MEANING = {"source": "from the source plan", "added": "added by the Planner"}
 
@@ -405,7 +415,7 @@ def _next(state: dict[str, Any]) -> tuple[str, str]:
     if _finished(state):
         return _PREP_NEXT["DONE"]
     if wait is not None:
-        step = _line(wait["next_step"])
+        step = paid_way_out(state) if _paid_wait(state) else _line(wait["next_step"])
         if wait["state"] == "PAUSED":
             return "owner", step or f"the run is paused; continue with {RESUME_COMMAND}"
         if wait.get("actor") in _ACTOR_NAMES:
@@ -507,6 +517,264 @@ def _read_again(state: dict[str, Any]) -> bool:
     return wait is not None and wait["state"] != "WAIT_LIMIT" and wait["wake"] == "none" and _wakeups_agreed(state)
 
 
+# -- the model policy and recovery after a usage limit ---------------------------
+
+_SKIP_WORDS = {
+    "limit": "usage limit",
+    "unavailable": "not available here",
+    "paid": "only on paid usage credits, which Gvidanto never spends",
+}
+_SOURCE_WORDS = {"hook": "seen by a hook", "reported": "reported by the session"}
+_SCOPE_WORDS = {
+    "unknown": "not known which models; the whole run waits",
+    "shared": "every model of the account",
+    "model": "the models of this run's policy",
+}
+_AGENT_ROLES = ("planner", "implementer", "reviewer", "expert")
+
+
+def _policy(state: dict[str, Any]) -> dict[str, Any] | None:
+    policy = state.get("policy")
+    return policy if isinstance(policy, dict) else None
+
+
+def manual_recovery(state: dict[str, Any], now: str | None = None) -> str | None:
+    """Why a usage limit of this run is left only by the owner, or ``None`` when a wake-up may end it.
+
+    Automatic recovery needs the policy of the run and the recorded
+    agreement to wake-ups, in force. Without ``now`` the end of the agreement
+    is not compared with the time.
+    """
+    policy = _policy(state)
+    if policy is None:
+        return "the run was started before automatic recovery existed"
+    if not policy["recovery"]["auto"]:
+        return "it is switched off for this run"
+    grant = None
+    for item in state["grants"]:
+        if item["kind"] == "background":
+            grant = item
+    if grant is None:
+        return "no agreement to wake-ups is recorded"
+    if grant["decision"] != "granted":
+        return "the owner chose manual operation"
+    end = grant.get("expires_at")
+    if is_time(end) and is_time(now) and parse_time(str(now)) >= parse_time(end):
+        return "the agreement to wake-ups ended"
+    if state["prep"] != "EXEC":
+        return "the run is still being prepared with the owner"
+    if state["pause_requested"]:
+        return "the run is paused"
+    recovery = _dict(state.get("recovery"))
+    attempts = int(recovery.get("attempts", 0))
+    if recovery.get("exhausted") or (state.get("limit") and attempts >= policy["recovery"]["max_attempts"]):
+        return f"automatic recovery was tried {_plural(attempts, 'time')} without a result"
+    if _model_wait(state)[0] in ("none", "paid"):
+        # Nothing on record can end this wait: no reset time, and no retry that is still allowed.
+        return "no model the next step may use has a time at which it is tried again"
+    return None
+
+
+def _model_wait(state: dict[str, Any]) -> tuple[str | None, str | None]:
+    """What ends a wait for models (``recovery.model_wait``); ``(None, None)`` for any other wait.
+
+    A limit of the whole run may be recorded on top of models that are all
+    passed over. When they are what the run waits for longest, or what
+    nothing on record ends, that is named whatever the limit covers.
+    """
+    limit = state.get("limit")
+    if _policy(state) is None or not isinstance(limit, dict):
+        return None, None
+    from gvidanto.recovery import limit_retry, model_wait  # the recovery module writes with this one
+
+    found = model_wait(state)
+    return found if limit.get("scope") == "model" or found[0] == "paid" or limit_retry(state) == found else (None, None)
+
+
+def _paid_wait(state: dict[str, Any]) -> bool:
+    """Whether the run waits (not paused) for models that all need paid credits: nothing in the run ends that."""
+    wait = state["wait"]
+    return wait is not None and wait["state"] == "WAIT_LIMIT" and _model_wait(state)[0] == "paid"
+
+
+def _result_out(state: dict[str, Any]) -> bool:
+    """Whether the result of the agent action that was out is still accepted (``recovery.held_from``)."""
+    from gvidanto.recovery import held_from
+
+    return isinstance(state.get("issued"), dict) and held_from(state) is not None
+
+
+def paid_way_out(state: dict[str, Any]) -> str:
+    """What the owner of a run in such a wait does. It depends on the moment, so it is never stored."""
+    close = "close this run and start another one with a different model order"
+    if _result_out(state):
+        return (
+            f"the result of the {_line(state['issued'].get('action'))} action that is out is still accepted and may "
+            f"end this wait; if that agent is no longer at work, {close}"
+        )
+    return close
+
+
+def limit_next(state: dict[str, Any]) -> str:
+    """The next step of the owner while a recorded limit holds the run."""
+    if _model_wait(state)[0] == "paid":
+        return "see the status of the run: a resume does not end this wait"
+    if _model_wait(state)[0] == "none":
+        return f"run {RESUME_COMMAND} when a model of this run can be used again; the same action is issued again"
+    return f"run {RESUME_COMMAND} when the limit resets; the same action is issued again"
+
+
+def _not_refused(state: dict[str, Any]) -> bool:
+    """Whether the owner's last decision about wake-ups is anything but a refusal (manual operation)."""
+    decided = [item["decision"] for item in state["grants"] if item["kind"] == "background"]
+    return not decided or decided[-1] == "granted"
+
+
+def _agreement_end(state: dict[str, Any]) -> str | None:
+    """The recorded end of the agreement to wake-ups, when it has one."""
+    end = None
+    for item in state["grants"]:
+        if item["kind"] == "background":
+            end = item.get("expires_at") if item["decision"] == "granted" else None
+    return end if is_time(end) else None
+
+
+def _skip_text(name: str, skip: dict[str, Any]) -> str:
+    text = _SKIP_WORDS.get(skip.get("reason"), "passed over")
+    if skip.get("reason") == "limit":
+        until = skip.get("until")
+        text += f", reset {_when(until)} as recorded" if is_time(until) else ", reset time unknown"
+    return f"{name} ({text}; recorded {_when(skip.get('at'))})"
+
+
+def model_lines(state: dict[str, Any], now: str | None = None) -> list[str]:
+    """The model policy of the run and how a usage limit is left, from recorded facts; empty without a policy."""
+    policy = _policy(state)
+    if policy is None:
+        return []
+    chosen, recovery = policy["models"], _dict(state.get("recovery"))
+    order = ", ".join(chosen["priority"])
+    strict = chosen["mode"] == "strict"
+    if strict:
+        parts = [f"Models: strict: {order}; no other model is used."]
+    else:
+        parts = [f"Models: {'automatic' if chosen['mode'] == 'auto' else 'custom'} order {order}."]
+        own = [f"{role} {', '.join(policy['roles'][role])}" for role in ("manager", *_AGENT_ROLES)
+               if policy["roles"].get(role)]
+        if own:
+            parts.append(f"Own lists: {'; '.join(own)}.")
+    skipped = _dict(recovery.get("skipped"))
+    if skipped:
+        parts.append("Passed over: " + "; ".join(_skip_text(name, _dict(skipped[name])) for name in sorted(skipped))
+                     + ".")
+    manager = recovery.get("manager")
+    if isinstance(manager, dict):
+        named = "outside the supported families" if manager.get("model") == "other" else _line(manager.get("model"))
+        parts.append(f"The Manager's model: {named}, {_SOURCE_WORDS.get(manager.get('source'), 'recorded')}, "
+                     "not verified.")
+    else:
+        parts.append("The Manager's model is not known" + (" and cannot be verified." if strict else "."))
+    why = manual_recovery(state, now)
+    if why is None:
+        text = "Recovery after a usage limit: automatic within the wake-up agreement"
+    else:
+        text = f"Recovery after a usage limit: manual ({why})"
+        if _model_wait(state)[0] != "paid":
+            goes_on = _session_goes_on(state, now)
+            text += f"; only {RESUME_COMMAND} continues" + (
+                f", or the limited session {goes_on}" if goes_on else "")
+    attempts = recovery.get("attempts", 0)
+    if isinstance(attempts, int) and attempts > 0:
+        text += f"; automatic attempts used: {attempts} of {policy['recovery']['max_attempts']}"
+    return [" ".join(parts), text + "."]
+
+
+def _session_goes_on(state: dict[str, Any], now: str | None) -> str | None:
+    """When the session a hook recorded the limit for may end that record itself (``_native_recovery``).
+
+    The words a person reads, or ``None`` when it may not, or when nothing
+    says that a model of the next step can be used again.
+    """
+    policy, limit, recovery = _policy(state), _dict(state.get("limit")), _dict(state.get("recovery"))
+    attempts = recovery.get("attempts", 0)
+    if not (
+        policy is not None and limit.get("source") == "hook" and policy["recovery"]["auto"]
+        and not recovery.get("exhausted") and not state["pause_requested"] and isinstance(attempts, int)
+        and attempts < policy["recovery"]["max_attempts"] and _not_refused(state)
+    ):
+        return None
+    from gvidanto.recovery import models_back  # the recovery module writes with this one
+
+    ready, at = models_back(state, now)
+    if ready:
+        return "when it goes on by itself"
+    return f"when it goes on by itself from {_when(at)}, when a model may be used again" if is_time(at) else None
+
+
+def _limit_lines(state: dict[str, Any], now: str | None) -> list[str]:
+    """What a recorded limit covers and what can end it; empty without a policy."""
+    policy, limit = _policy(state), _dict(state.get("limit"))
+    if policy is None or not limit:
+        return []
+    kind, _ = _model_wait(state)
+    if kind == "paid":
+        return [f"The limit covers: {_SCOPE_WORDS.get(limit.get('scope'), 'not known')}. {PAID_WAIT[0].upper()}{PAID_WAIT[1:]}: {paid_way_out(state)}."]
+    ways = [f"{RESUME_COMMAND} at any time"]
+    if manual_recovery(state, now) is None:
+        if kind == "cooldown":
+            ways.append("a wake-up of the scheduled task you created from the time it is tried again")
+        elif kind == "reset" or is_time(limit.get("until")):
+            ways.append("a wake-up of the scheduled task you created once the recorded time has passed")
+        else:
+            ways.append(
+                "a wake-up of the scheduled task you created, tried at most "
+                f"{_plural(policy['recovery']['max_attempts'], 'time')}, {policy['recovery']['cooldown_minutes']} "
+                "minutes apart"
+            )
+    goes_on = _session_goes_on(state, now)
+    if goes_on:
+        # The session whose turn ended at the limit undoes its own record when it runs again: that needs
+        # no wake-up, so it does not depend on the agreement to wake-ups.
+        ways.append(f"the session that reached it, {goes_on}")
+    return [f"The limit covers: {_SCOPE_WORDS.get(limit.get('scope'), 'not known')}. It can end by: "
+            + "; or ".join(ways) + "."]
+
+
+def _limit_recovers(state: dict[str, Any], now: str | None = None) -> bool:
+    """A usage limit that a wake-up within the agreement may end."""
+    wait = state["wait"]
+    return (wait is not None and wait["state"] == "WAIT_LIMIT" and _policy(state) is not None
+            and manual_recovery(state, now) is None)
+
+
+def _models_data(state: dict[str, Any], now: str | None) -> dict[str, Any]:
+    """The same facts as data, for ``status --json``; empty without a policy."""
+    policy = _policy(state)
+    if policy is None:
+        return {}
+    recovery, limit = _dict(state.get("recovery")), state.get("limit")
+    manager = recovery.get("manager")
+    why = manual_recovery(state, now)
+    return {
+        "models": {
+            "mode": policy["models"]["mode"],
+            "priority": list(policy["models"]["priority"]),
+            "roles": {role: list(names) for role, names in policy["roles"].items() if names},
+            "skipped": {name: dict(skip) for name, skip in _dict(recovery.get("skipped")).items()},
+            "manager": ({"model": manager.get("model"), "source": manager.get("source")}
+                        if isinstance(manager, dict) else None),
+        },
+        "recovery": {
+            "mode": "automatic" if why is None else "manual",
+            "reason": why,
+            "attempts": recovery.get("attempts", 0),
+            "max_attempts": policy["recovery"]["max_attempts"],
+            "exhausted": bool(recovery.get("exhausted")),
+        },
+        "limit_scope": limit.get("scope") if isinstance(limit, dict) else None,
+    }
+
+
 def _issued_line(issued: dict[str, Any]) -> str:
     again = issued.get("count", 1) - 1
     times = f", issued again {_plural(again, 'time')}" if again > 0 else ""
@@ -517,9 +785,24 @@ def _issued_line(issued: dict[str, Any]) -> str:
     )
 
 
-def _limit_until(state: dict[str, Any]) -> str:
+def _limit_until(state: dict[str, Any], now: str | None = None) -> str:
+    kind, at = _model_wait(state)
     limit = _dict(state.get("limit"))
-    until = limit.get("until")
+    if kind == "cooldown":
+        # A limit of the whole run may have a reset time while the models behind it have none.
+        own = f"{_when(limit['until'])} (as recorded)" if limit.get("scope") != "model" and is_time(
+            limit.get("until")) else None
+        if manual_recovery(state, now) is not None:
+            return own or LIMIT_UNKNOWN  # nothing tries again here, so no other time is named
+        if own:
+            return (f"{own}, but for the models of the next step no reset time is known; a wake-up may try again "
+                    f"from {_when(at)}, which is a waiting time and no reset time")
+        return f"unknown; a wake-up may try again from {_when(at)}, which is a waiting time and no reset time"
+    if kind == "paid":
+        return "does not matter here: the models need paid usage credits"
+    if kind == "none":
+        return f"no time is expected; {RESUME_COMMAND} tries the models again"
+    until = at if kind == "reset" else limit.get("until")
     return f"{_when(until)} (as recorded)" if is_time(until) else LIMIT_UNKNOWN
 
 
@@ -553,6 +836,13 @@ def waiting(state: dict[str, Any], now: str | None = None) -> dict[str, Any]:
         wake_up = f"none: run {RESUME_COMMAND}; it issues the same action again"
     elif _read_again(state):
         wake_up = f"none by Gvidanto: a wake-up of the owner's scheduled task, or {RESUME_COMMAND}, reads the facts again"
+    elif _limit_recovers(state, now):
+        wake_up = (
+            "none by Gvidanto: while the agreement to wake-ups lasts, a wake-up of the owner's scheduled task "
+            f"tries again once the limit is over as recorded, or {RESUME_COMMAND} at any time"
+        )
+    elif _paid_wait(state):
+        wake_up = f"none: {PAID_WAIT}: {paid_way_out(state)}"
     elif _no_wakeup(wait):
         wake_up = f"none: nothing watches this run; run {RESUME_COMMAND}"
     else:
@@ -567,7 +857,8 @@ def waiting(state: dict[str, Any], now: str | None = None) -> dict[str, Any]:
         "wake_up": wake_up,
         "issued": dict(issued) if isinstance(issued, dict) else None,
         "limit_until": (limit or {}).get("until") if isinstance(limit, dict) else None,
-        "continue_with": None if _finished(state) else RESUME_COMMAND,
+        "continue_with": None if _finished(state) or _paid_wait(state) else RESUME_COMMAND,
+        **_models_data(state, now),
     }
 
 
@@ -590,7 +881,8 @@ def status_text(state: dict[str, Any], now: str | None = None) -> str:
         if is_time(wait.get("deadline")):
             lines.append(f"The wait ends: {_when(wait['deadline'])}; after that the owner decides.")
     if wait is not None and wait["state"] == "WAIT_LIMIT":
-        lines.append(f"The usage limit resets: {_limit_until(state)}.")
+        lines.append(f"The usage limit resets: {_limit_until(state, now)}.")
+        lines += _limit_lines(state, now)
     if state["pause_requested"] and not (wait is not None and wait["state"] == "PAUSED"):
         lines.append("A pause is requested: the run stops before its next external action.")
     issued = state.get("issued")
@@ -606,6 +898,8 @@ def status_text(state: dict[str, Any], now: str | None = None) -> str:
     agreed = wakeups_line(state, now)
     if agreed is not None:
         lines.append(agreed)
+    if not _finished(state):
+        lines += model_lines(state, now)
     if _finished(state):
         lines.append("The run is finished. Nothing is running in the background.")
         outcome = summary_line(state)
@@ -616,6 +910,10 @@ def status_text(state: dict[str, Any], now: str | None = None) -> str:
         lines.append(f"Next check: {_when(wait['wake'])}.")
     elif _read_again(state):
         lines.append(WAKEUP_AGREED)
+    elif _limit_recovers(state, now):
+        lines.append(LIMIT_WAKEUP)
+    elif _paid_wait(state):
+        lines.append("Gvidanto watches nothing by itself, and neither a wake-up nor " + RESUME_COMMAND + " ends this wait.")
     elif _no_wakeup(wait):
         lines.append(NO_WAKEUP)
     else:
@@ -966,6 +1264,16 @@ def status_md(state: dict[str, Any]) -> str:
                 "none by Gvidanto: a wake-up of the scheduled task you created reads the facts again, and so does "
                 + RESUME_COMMAND
             )
+        elif _limit_recovers(state):
+            wake = (
+                # A file has no clock: the line holds for as long as the agreement lasts, and says so.
+                "none by Gvidanto: while the agreement to wake-ups lasts"
+                + (f" (it ends {_when(_agreement_end(state))})" if _agreement_end(state) else "")
+                + ", a wake-up of the scheduled task you created tries again once the limit is over as recorded, "
+                "and " + RESUME_COMMAND + " continues at any time"
+            )
+        elif _paid_wait(state):
+            wake = f"none: {PAID_WAIT}: {paid_way_out(state)}"
         elif _no_wakeup(wait):
             wake = (
                 "none: no automatic wake-up is configured or possible; nothing watches this run. Continue with "
@@ -977,7 +1285,7 @@ def status_md(state: dict[str, Any]) -> str:
             f"- State: {wait['state']}",
             f"- Since: {_when(wait['since'])}",
             f"- Last observation: {_line(wait['observation']) or '-'}",
-            f"- Next step: {_line(wait['next_step']) or '-'}",
+            f"- Next step: {(paid_way_out(state) if _paid_wait(state) else _line(wait['next_step'])) or '-'}",
             f"- Wake-up: {wake}",
         ]
         if wait.get("actor") in _ACTOR_NAMES:

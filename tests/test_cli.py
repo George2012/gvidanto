@@ -673,6 +673,134 @@ class RunCommandTest(unittest.TestCase):
         self.assertEqual((code, out), (cli.EXIT_USAGE, ""))
         self.assertIn("--merge-method", err)
 
+    def stored(self) -> dict[str, Any]:
+        path = self.project / ".gvidanto" / "projects" / "demo-1" / "state.json"
+        return json.loads(path.read_text(encoding="utf-8"))
+
+    def journal(self, name: str) -> list[dict[str, Any]]:
+        path = self.project / ".gvidanto" / "projects" / "demo-1" / "events.jsonl"
+        lines = path.read_text(encoding="utf-8").splitlines()
+        return [item for item in map(json.loads, lines) if item["event"] == name]
+
+    def test_the_model_policy_is_part_of_the_request(self) -> None:
+        answer = self.start("--models", "Opus, sonnet", "--recovery", "manual")
+        self.assertEqual((answer["action"]["inputs"]["model"], answer["action"]["inputs"]["model_fallbacks"]),
+                         ("opus", ["sonnet"]))
+        policy = self.stored()["policy"]
+        self.assertEqual((policy["models"]["mode"], policy["models"]["priority"], policy["recovery"]["auto"]),
+                         ("custom", ["opus", "sonnet"], False))
+        (recorded,) = self.journal("policy_recorded")
+        self.assertEqual((recorded["mode"], recorded["recovery"], recorded["origins"]),
+                         ("custom", "manual",
+                          {"models.mode": "run", "models.priority": "run", "models.strict": "run", "recovery.auto": "run"}))
+        self.assertIn("Models: custom order opus, sonnet.", answer["text"])
+
+    def test_a_strict_model_is_part_of_the_request_and_excludes_an_order(self) -> None:
+        both = self.refused("INVALID", "start", "--text", REQUEST, "--simulate", "--models", "opus,sonnet",
+                            "--strict-model", "fable")
+        self.assertIn("not both", " ".join(both["problems"]))
+        for option, value in (("--models", "gpt"), ("--models", ""), ("--strict-model", "opus,sonnet")):
+            with self.subTest(option=option, value=value):
+                self.refused("INVALID", "start", "--text", REQUEST, "--simulate", option, value)
+        code, out, err = self.run_cli("start", "--repo", str(self.project), "--text", REQUEST, "--simulate",
+                                      "--recovery", "sometimes", "--json")
+        self.assertEqual((code, out), (cli.EXIT_USAGE, ""))
+        self.assertFalse((self.project / ".gvidanto" / "projects").exists())
+        answer = self.start("--strict-model", "opus")
+        self.assertEqual((answer["action"]["inputs"]["model"], answer["action"]["inputs"]["model_fallbacks"],
+                          answer["action"]["inputs"]["model_policy"]), ("opus", [], "strict"))
+        # A request file carries these options itself.
+        self.usage("start", "--repo", str(self.project), "--request-json", "request.json", "--models", "opus")
+        self.usage("start", "--repo", str(self.project), "--request-json", "request.json", "--strict-model", "opus")
+        self.usage("start", "--repo", str(self.project), "--request-json", "request.json", "--recovery", "auto")
+
+    def usage(self, *args: str) -> str:
+        code, out, err = self.run_cli(*args, "--json")
+        self.assertEqual((code, out), (cli.EXIT_USAGE, ""), err)
+        return err
+
+    def test_a_model_is_recorded_as_limited_unavailable_or_paid_and_the_answer_goes_on(self) -> None:
+        first = self.start("--session", "session-one")
+        printed = first["action"]["inputs"]["model_report_args"]["limit"]
+        # The command the guide printed: from another session it is refused, from the Manager's it is taken.
+        self.refused("LEASE_HELD", *printed[:1], "--session", "session-two", *printed[1:-1])
+        self.assertEqual(self.stored()["recovery"]["skipped"], {})
+        on_opus = self.call(*printed[:1], "--session", "session-one", *printed[1:-1])
+        self.assertEqual((on_opus["action"]["action"], on_opus["action"]["inputs"]["model"]), ("SURVEY", "opus"))
+        on_sonnet = self.call("limit", "--session", "session-one", "--model", "opus", "--reason", "unavailable")
+        self.assertEqual(on_sonnet["action"]["inputs"]["model"], "sonnet")
+        waiting = self.call("limit", "--session", "session-one", "--model", "sonnet", "--reason", "paid")
+        self.assertEqual((waiting["action"]["action"], waiting["state"]["wait"]), ("NONE", "WAIT_LIMIT"))
+        self.assertEqual(waiting["state"]["waiting"]["limit_scope"], "model")
+        skipped = self.stored()["recovery"]["skipped"]
+        self.assertEqual({name: item["reason"] for name, item in skipped.items()},
+                         {"fable": "limit", "opus": "unavailable", "sonnet": "paid"})
+        # What the options do not allow together is refused before anything is read.
+        for args in (("--model", "gpt"), ("--model", "opus", "--reason", "tired"), ("--shared", "--model", "opus")):
+            self.usage("limit", "--repo", str(self.project), *args)
+        self.refused("INVALID", "limit", "--reason", "paid")
+        self.refused("INVALID", "limit", "--model", "opus", "--reason", "paid", "--until", "2099-01-31T18:00:00Z")
+
+    def test_a_limit_of_every_model_is_recorded_as_shared(self) -> None:
+        self.start("--session", "session-one")
+        limited = self.call("limit", "--shared", "--until", "2099-01-31T18:00:00Z")
+        self.assertEqual((limited["state"]["wait"], limited["state"]["waiting"]["limit_scope"]),
+                         ("WAIT_LIMIT", "shared"))
+        self.assertIn("The limit covers: every model of the account.", limited["text"])
+        self.assertEqual(self.stored()["limit"]["source"], "owner")
+
+    def test_the_result_of_an_agent_may_name_the_model_it_ran_on(self) -> None:
+        first = self.start("--session", "session-one")
+        result = self.project / ".gvidanto" / "run" / "inbox" / "survey.json"
+        result.parent.mkdir(parents=True, exist_ok=True)
+        result.write_text(json.dumps(SURVEY), encoding="utf-8")
+        args = ["--session", "session-one", "--action", "SURVEY", "--revision",
+                str(first["action"]["expected_revision"]), "--result-file", str(result)]
+        self.usage("submit", "--repo", str(self.project), *args, "--model", "gpt")
+        asked = self.call("submit", *args, "--model", "opus")
+        self.assertEqual(asked["action"]["action"], "ASK_OWNER")
+        (used,) = self.journal("model_used")
+        self.assertEqual((used["action"], used["role"], used["requested"], used["model"], used["source"]),
+                         ("SURVEY", "planner", "fable", "opus", "reported"))
+
+    def test_the_manager_may_say_which_model_its_session_runs_on(self) -> None:
+        first = self.start("--session", "session-one", "--manager-model", "claude-sonnet-5-6")
+        self.assertIn("This session runs on sonnet", first["action"]["inputs"]["model_notice"])
+        self.assertIn("inputs.model_notice", first["guide"][0])
+        again = self.call("step", "--session", "session-one", "--manager-model", "claude-sonnet-5-6")
+        self.assertNotIn("model_notice", again["action"]["inputs"])
+        self.assertEqual(self.stored()["recovery"]["manager"]["model"], "sonnet")
+        for command in ("resume", "continue", "submit"):
+            self.assertIn("--manager-model", self.help_of(command))
+        for command in ("status", "pause", "limit", "answer", "order", "archive"):
+            self.assertNotIn("--manager-model", self.help_of(command))
+        # What cannot be an identifier of a model is a wrong use of the command.
+        self.usage("step", "--repo", str(self.project), "--manager-model", "the model; rm -rf /")
+
+    def help_of(self, command: str) -> str:
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), self.assertRaises(SystemExit):
+            cli.build_parser().parse_args([command, "--help"])
+        return out.getvalue()
+
+    def test_the_hook_command_ends_with_zero_and_says_only_what_json_asks_for(self) -> None:
+        self.start("--session", "session-one")
+        event = json.dumps({"session_id": "session-one", "cwd": str(self.project), "hook_event_name": "StopFailure",
+                            "error": "server_error", "error_details": "do not keep this"})
+        for args, expected in ((["hook", "stop-failure"], ""), (["hook", "no-such-event"], "")):
+            with mock.patch("sys.stdin", io.StringIO(event)):
+                code, out, err = self.run_cli(*args)
+            self.assertEqual((code, out, err), (cli.EXIT_OK, expected, ""))
+        with mock.patch("sys.stdin", io.StringIO(event)):
+            code, out, err = self.run_cli("hook", "stop-failure", "--json")
+        self.assertEqual((code, json.loads(out), err),
+                         (cli.EXIT_OK, {"hook": "stop-failure", "done": "interruption_recorded"}, ""))
+        self.assertEqual([item["kind"] for item in self.journal("interruption_recorded")],
+                         ["server_error", "server_error"])
+        self.assertIsNone(self.stored()["limit"])
+        text = (self.project / ".gvidanto" / "projects" / "demo-1" / "events.jsonl").read_text(encoding="utf-8")
+        self.assertNotIn("do not keep this", text)
+
     def test_the_target_checks_are_part_of_the_request(self) -> None:
         answer = self.start("--target-checks", "required")
         self.assertEqual(answer["action"]["action"], "SURVEY")
@@ -766,10 +894,10 @@ class RunCommandTest(unittest.TestCase):
         text = cli.build_parser().format_help()
         for name in ("start", "step", "submit", "status", "pause", "limit", "resume", "order", "doctor", "actions",
                      "version", "demo", "archive", "answer", "continue", "package", "acceptance", "install-fallback",
-                     "uninstall-fallback", "report"):
+                     "uninstall-fallback", "report", "hook"):
             self.assertIn(name, text)
         self.assertEqual(sorted(cli._COMMANDS), sorted(
-            ["acceptance", "actions", "answer", "archive", "continue", "demo", "doctor", "limit", "observe", "order",
+            ["acceptance", "actions", "answer", "archive", "config", "continue", "demo", "doctor", "hook", "limit", "model-report", "observe", "order",
              "package", "pause", "report", "resume", "start", "status", "step", "submit", "version",
              "install-fallback", "uninstall-fallback"]
         ))

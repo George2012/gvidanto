@@ -33,3 +33,20 @@ end, is described in [docs/PRIVACY.md](docs/PRIVACY.md) and in
 Among the limits stated there: the checks of your project are not run in a
 sandbox, and the Implementer is kept to its work tree by instruction, not by
 a technical barrier.
+
+Since version 0.3.0 the plugin also ships two hooks (`SessionStart` and
+`StopFailure`) and keeps optional settings in a private directory of your
+user account. The hooks only record, for the session that holds the lease
+of a run, and store no text of the host's event; the settings are a closed
+vocabulary and grant no right. Two limits stated in those documents belong
+here as well: the host's hook event carries no time or number of its own, so
+a late event of the session that still holds the run cannot be told from a
+fresh one; and the settings are ordinary files, which any process with
+unrestricted shell access under your account, a session you allowed to run
+arbitrary commands included, can edit. The skills pre-approve fixed lists of
+the launcher's commands, not the whole launcher; only `/gvidanto:config`
+pre-approves `config`, and none pre-approves `limit`, which any session may run
+and which ends the lease of the session that holds the run whenever it makes
+the run wait. What the Manager reports about a refused model goes through
+`model-report`: the module takes it only from the session that holds the run, at
+the revision, for the agent action and for the model that are out.

@@ -10,7 +10,7 @@
     {
       "name": "gvidanto",
       "source": "./",
-      "description": "Autonomous multi-agent development manager: plans a task in phases, implements it, runs your checks, reviews every pull request independently, and merges only with your permission.",
+      "description": "Autonomous multi-agent development manager: plans a task in phases, implements it, runs your checks, reviews every pull request independently, and merges only with your permission. Supports model fallback and scheduled recovery where the host allows it.",
       "category": "development"
     }
   ]

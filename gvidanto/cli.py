@@ -21,7 +21,7 @@ import sys
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
-from gvidanto import __version__, actions, doctor, paths
+from gvidanto import __version__, actions, configcli, doctor, models, paths
 from gvidanto.errors import GvidantoError, ProjectError, SourceMissing, UsageError, ValidationError
 
 EXIT_OK = 0
@@ -39,8 +39,14 @@ ACCEPTANCE_SCENARIOS = ("unit", "demo", "handover", "package")
 #: a request file carries them itself.
 _REQUEST_OPTIONS = (
     "plan", "target", "project", "language", "plan_only", "simulate", "store", "store_public", "store_deploy_unknown",
-    "merge_method", "target_checks",
+    "merge_method", "target_checks", "model_priority", "model_strict", "recovery",
 )
+#: The commands that take ``--manager-model``: those a Manager session calls while it drives a run.
+_MANAGER_COMMANDS = ("start", "step", "submit", "resume", "continue")
+
+
+_ALIASES = tuple(models.ALIASES)
+_SKIP_REASONS = tuple(models.SKIP_REASONS)
 
 
 class _Parser(argparse.ArgumentParser):
@@ -146,6 +152,25 @@ def build_parser() -> argparse.ArgumentParser:
         "reported; required waits for one and never takes silence for a pass",
     )
     cmd.add_argument(
+        "--models",
+        dest="model_priority",
+        metavar="LIST",
+        help="the order of models for this run, as aliases separated by commas (fable, opus, sonnet, haiku); "
+        "default: the saved setting, else fable,opus,sonnet",
+    )
+    cmd.add_argument(
+        "--strict-model",
+        dest="model_strict",
+        metavar="ALIAS",
+        help="use only this model for this run and never another one; the run waits when it cannot be used",
+    )
+    cmd.add_argument(
+        "--recovery",
+        choices=("auto", "manual"),
+        help="after a Claude usage limit: auto lets a wake-up within the agreement continue the run, manual "
+        "leaves it to resume (default: the saved setting, else auto)",
+    )
+    cmd.add_argument(
         "--allow-self",
         action="store_true",
         help="accept the plugin's own repository as the project (for developing Gvidanto itself)",
@@ -169,6 +194,13 @@ def build_parser() -> argparse.ArgumentParser:
     result = cmd.add_mutually_exclusive_group(required=True)
     result.add_argument("--result-file", metavar="FILE", help="the result as a file inside the project")
     result.add_argument("--empty", action="store_true", help="the action has no result (SHOW_PLAN)")
+    cmd.add_argument(
+        "--model",
+        metavar="ALIAS",
+        choices=_ALIASES,
+        help="the model the agent of this action ran on, as the Manager reports it (" + ", ".join(_ALIASES)
+        + "); leave it out when it is not known",
+    )
 
     cmd = _run_parser(
         commands,
@@ -183,14 +215,52 @@ def build_parser() -> argparse.ArgumentParser:
         commands,
         "limit",
         "record that the Claude usage limit was reached",
-        "The run waits in WAIT_LIMIT: nothing new is issued and nothing wakes it up by itself. Run resume when "
-        "the limit resets; the same action is issued again.",
+        "Without --model the run waits in WAIT_LIMIT: nothing new is issued, and Gvidanto watches nothing. "
+        "resume continues at any time; a wake-up the owner agreed to continues once the limit is over as "
+        "recorded, when the run recovers automatically. With --model only that model is passed over: the run "
+        "goes on with the next model of its policy and waits only when none is left.",
     )
     cmd.add_argument(
         "--until",
         metavar="TIME",
         help="when the limit resets, as a UTC time such as 2030-01-31T18:00:00Z; leave it out when it is unknown",
     )
+    scope = cmd.add_mutually_exclusive_group()
+    scope.add_argument(
+        "--shared",
+        action="store_true",
+        help="the limit covers every model of the account (default: not known which)",
+    )
+    scope.add_argument(
+        "--model",
+        metavar="ALIAS",
+        choices=_ALIASES,
+        help="only this model cannot be used (" + ", ".join(_ALIASES) + ")",
+    )
+    cmd.add_argument(
+        "--reason",
+        choices=_SKIP_REASONS,
+        help="with --model: limit (its usage limit, the default), unavailable (not offered to this account or "
+        "host) or paid (usable only on paid usage credits, which Gvidanto never spends)",
+    )
+    cmd = _run_parser(
+        commands,
+        "model-report",
+        "report that the host refused the model of the agent action that is out",
+        "For the Manager, as the guide of an agent action names it; the owner records a limit with limit. It is "
+        "taken only from the session that holds the run, for the agent action and revision that are out and the "
+        "model that action was issued with. Only that model is passed over; the run goes on with the next model "
+        "of its policy, or waits when none is left.",
+    )
+    cmd.add_argument("--action", metavar="NAME", required=True, help="the agent action that is out")
+    cmd.add_argument("--revision", metavar="N", required=True, type=_revision, help="the revision of that action")
+    cmd.add_argument("--model", metavar="ALIAS", required=True, choices=_ALIASES,
+                     help="the model the action was issued with")
+    cmd.add_argument("--reason", required=True, choices=_SKIP_REASONS,
+                     help="limit (its usage limit), unavailable (not offered to this account or host) or paid "
+                     "(usable only on paid usage credits, which Gvidanto never spends)")
+    cmd.add_argument("--until", metavar="TIME",
+                     help="with limit: when the host says it resets, as a UTC time such as 2030-01-31T18:00:00Z")
     cmd = _run_parser(
         commands,
         "resume",
@@ -210,8 +280,9 @@ def build_parser() -> argparse.ArgumentParser:
         "continue",
         "continue the run after a wake-up; never starts one",
         "The continuation handler of a scheduled wake-up. It goes on only with an active run of this repository "
-        "that is in execution, not paused, not at a usage limit and not held by another session; otherwise it "
-        "changes nothing and says why. It takes no text of the event that woke it, never starts a run, never "
+        "that is in execution, not paused and not held by another session; a recorded usage limit is ended only "
+        "when the run recovers automatically, the owner agreed to wake-ups and the limit may be tried again as "
+        "recorded. Otherwise it changes nothing and says why. It takes no text of the event that woke it, never starts a run, never "
         "changes a right and answers no question of the owner.",
     )
 
@@ -252,6 +323,20 @@ def build_parser() -> argparse.ArgumentParser:
     cmd.add_argument(
         "--result-file", metavar="FILE", required=True, help='a JSON file inside the project: {"quote": "..."}'
     )
+
+    configcli.register(commands)
+
+    cmd = commands.add_parser(
+        "hook",
+        help="take one event of a Claude Code hook from standard input",
+        description="For the plugin's hooks (hooks/hooks.json). stop-failure records a usage limit when a turn "
+        "of the session that holds the run ended with a rate limit, and only notes the kind of any other "
+        "error; session-start keeps the family of that session's model. It does nothing for a session that "
+        "does not hold the lease of an active run, prints nothing without --json and always ends with exit "
+        "code 0.",
+    )
+    cmd.add_argument("event", metavar="EVENT", help="stop-failure or session-start")
+    cmd.add_argument("--json", action="store_true", help="print what was done as JSON")
 
     cmd = commands.add_parser(
         "report",
@@ -372,6 +457,13 @@ def _run_parser(commands: Any, name: str, summary: str, description: str) -> arg
         metavar="ID",
         help="identifier of the Claude Code session that manages the run; it holds the run's lease",
     )
+    if name in _MANAGER_COMMANDS:
+        cmd.add_argument(
+            "--manager-model",
+            metavar="MODEL",
+            help="the model this session runs on, as the host names it; pass it only when it is stated, never "
+            "a guess. Gvidanto records it as reported and cannot switch or verify it",
+        )
     cmd.add_argument("--json", action="store_true", help="print JSON instead of text")
     return cmd
 
@@ -450,7 +542,7 @@ def _engine(project: Path, args: argparse.Namespace) -> Any:
         # A skill that passes an empty value did not receive its session: two sessions
         # would then share the manager of the checkout and both hold the run.
         raise UsageError("--session is empty: the session identifier was not passed; leave the option out or name it")
-    return Engine(project, session=session)
+    return Engine(project, session=session, manager_model=getattr(args, "manager_model", None))
 
 
 def _request(args: argparse.Namespace, project: Path) -> Any:
@@ -476,6 +568,9 @@ def _request(args: argparse.Namespace, project: Path) -> Any:
         "store_deploy_unknown": args.store_deploy_unknown,
         "merge_method": args.merge_method,
         "target_checks": args.target_checks,
+        "model_priority": args.model_priority,
+        "model_strict": args.model_strict,
+        "recovery": args.recovery,
     }
 
 
@@ -517,7 +612,7 @@ def _run_step(args: argparse.Namespace, project: Path) -> Any:
 
 def _run_submit(args: argparse.Namespace, project: Path) -> Any:
     payload: Any = {} if args.empty else _read_input(project, args.result_file, "result file")
-    return _engine(project, args).submit(args.action, args.revision, payload)
+    return _engine(project, args).submit(args.action, args.revision, payload, model=args.model)
 
 
 def _run_status(args: argparse.Namespace, project: Path) -> Any:
@@ -529,7 +624,11 @@ def _run_pause(args: argparse.Namespace, project: Path) -> Any:
 
 
 def _run_limit(args: argparse.Namespace, project: Path) -> Any:
-    return _engine(project, args).limit(args.until)
+    return _engine(project, args).limit(args.until, shared=args.shared, model=args.model, reason=args.reason)
+
+
+def _run_model_report(args: argparse.Namespace, project: Path) -> Any:
+    return _engine(project, args).model_report(args.action, args.revision, args.model, args.reason, args.until)
 
 
 def _run_resume(args: argparse.Namespace, project: Path) -> Any:
@@ -615,6 +714,23 @@ def _cmd_report(args: argparse.Namespace) -> int:
             _write("Shareable summary (printed here and sent nowhere; share it only if you choose to):\n" + _dump(summary))
         return EXIT_OK
     _write(_dump({"ok": True, "report": found, "text": report.render(found)}) if args.json else report.render(found))
+    return EXIT_OK
+
+
+def _cmd_hook(args: argparse.Namespace) -> int:
+    """One event of a hook, from standard input. Always exit code 0: a hook never breaks a session."""
+    try:
+        from gvidanto import hooks
+
+        stream = getattr(sys.stdin, "buffer", sys.stdin)
+        data = stream.read(hooks.MAX_INPUT_BYTES + 1)
+        if isinstance(data, str):
+            data = data.encode("utf-8", "replace")
+        done = hooks.handle(args.event, data)
+        if args.json:
+            _write(_dump(done))
+    except BaseException:  # noqa: BLE001 - whatever happens, the session goes on
+        pass
     return EXIT_OK
 
 
@@ -723,12 +839,15 @@ _COMMANDS: dict[str, Callable[[argparse.Namespace], int]] = {
     "status": _cmd_run(_run_status),
     "pause": _cmd_run(_run_pause),
     "limit": _cmd_run(_run_limit),
+    "model-report": _cmd_run(_run_model_report),
     "resume": _cmd_run(_run_resume),
     "continue": _cmd_run(_run_continue),
     "answer": _cmd_run(_run_answer),
     "order": _cmd_run(_run_order),
     "archive": _cmd_run(_run_archive),
     "report": _cmd_report,
+    "hook": _cmd_hook,
+    "config": configcli.run,
     "demo": _cmd_demo,
     "package": _cmd_package,
     "acceptance": _cmd_acceptance,

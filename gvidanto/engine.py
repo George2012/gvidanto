@@ -34,15 +34,17 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping
 
-from gvidanto import actions, agentio, briefs, ciwait, gate, ghapi, ghrest, guide, intake, journal, paths, proc, render
+from gvidanto import actions, agentio, briefs, ciwait, gate, ghapi, ghrest, guide, intake, journal, models, paths, proc
+from gvidanto import render
 from gvidanto import expert
 from gvidanto import grants as rights
 from gvidanto import lease as leases
 from gvidanto import loop as loops
 from gvidanto import plan as planning
+from gvidanto import recovery as recovering
 from gvidanto import review, survey, verify, workspace
 from gvidanto.branchstore import MARKER_NAME, BranchStore
-from gvidanto.clock import Clock, is_time, parse_time, seconds_between, shifted, utc_now
+from gvidanto.clock import Clock, parse_time, seconds_between, shifted, utc_now
 from gvidanto.errors import (
     ActionMismatch,
     Conflict,
@@ -64,6 +66,16 @@ from gvidanto.errors import (
 )
 from gvidanto.gitio import Git, is_branch_name
 from gvidanto.sim import SimGitHub
+from gvidanto.submissions import (  # noqa: F401 - part of the engine's interface
+    _CONTROL,
+    _LANGUAGE,
+    _REQUEST_KEYS,
+    RECOVERY_MODES,
+    STORE_KINDS,
+    _is_text,
+    validate_implementation,
+    validate_request,
+)
 from gvidanto.state import (
     ANSWER_CHOICES,
     ANSWER_STOPS,
@@ -85,6 +97,8 @@ from gvidanto.state import (
     phase_plan,
     set_wait,
 )
+from gvidanto.recovery import MODEL_TEXT, held_from, limit_observation, model_wait, still_taken
+from gvidanto.recovery import record_hold as _record_hold
 from gvidanto.store import INDEX_NAME, LocalStore
 from gvidanto.textutil import (
     dump_json,
@@ -134,28 +148,14 @@ ORDER_REASON = "the plan is ready; execution was not ordered"
 DONE_REASON = "every phase is done"
 NO_RUN_REASON = "there is no Gvidanto run in this project"
 
-_REQUEST_KEYS = {
-    "text", "plan_file", "target", "project", "language", "plan_only", "simulate", "grants", "store", "store_public",
-    "store_deploy_unknown", "merge_method", "loop", "target_checks",
-}
 #: The order in which a merge method is chosen when the plan and the request name none
 #: the repository allows (D-056).
 MERGE_PREFERENCE = ("squash", "merge", "rebase")
 
-#: Where a run is kept: the directory of this checkout, or a service branch of the repository.
-STORE_KINDS = ("local", "branch")
-_GRANT_KEYS = {"kind", "decision", "quote"}
-_RESULT_REQUIRED = {"summary"}
-_RESULT_OPTIONAL = {"criteria", "findings", "proposed_checks", "blocked"}
-_BLOCKED_KEYS = {"reason", "needs"}
-_RESOLUTIONS = ("fixed", "disputed")
-
-_LANGUAGE = re.compile(r"^[A-Za-z]{2,8}(?:-[A-Za-z0-9]{1,8})*\Z")
 _TRANSPORT_HELPER = re.compile(r"^[A-Za-z0-9+.-]+::")
 # What an argument handed to the Manager may consist of. A value that does
 # not fit is never passed on: the action is refused instead.
 _SAFE_ARGUMENT = re.compile(r"^[A-Za-z0-9._/-]+\Z")
-_CONTROL = re.compile(r"[\x00-\x1f\x7f]")
 
 _EMPTY_SUMMARY = {
     "project_id": None, "revision": None, "mode": None, "prep": None, "wait": None, "language": None, "waiting": None,
@@ -803,10 +803,6 @@ def _say(error: BaseException, note: str | None) -> None:
         error.args = (error.message,)
 
 
-def _is_text(value: Any) -> bool:
-    return isinstance(value, str) and bool(value.strip())
-
-
 def _language_payload(payload: Any) -> str | None:
     """The language of ``{"language": tag}``; ``None`` when no switch is named."""
     if isinstance(payload, str):
@@ -867,212 +863,6 @@ def _existing_run_options(state: dict[str, Any], *, branch: str | None = None, s
     )
 
 
-def validate_request(request: Any) -> dict[str, Any]:
-    """The request of ``start`` with every optional field filled in."""
-    if not isinstance(request, dict):
-        raise ValidationError("the request is not a JSON object", problems=["request: expected an object"])
-    problems: list[str] = []
-    unknown = sorted(str(key) for key in set(request) - _REQUEST_KEYS)
-    if unknown:
-        problems.append(f"request: unknown {', '.join(unknown)}")
-    if not _is_text(request.get("text")):
-        problems.append("request.text: expected the request in the user's own words")
-    for key in ("plan_file", "target", "project", "language"):
-        value = request.get(key)
-        if value is not None and not _is_text(value):
-            problems.append(f"request.{key}: expected a text or null")
-    for key in ("plan_only", "simulate", "store_public", "store_deploy_unknown"):
-        if not isinstance(request.get(key, False), bool):
-            problems.append(f"request.{key}: expected true or false")
-    if request.get("store", "local") not in STORE_KINDS:
-        problems.append(f"request.store: expected {' or '.join(STORE_KINDS)}")
-    if request.get("merge_method") is not None and request.get("merge_method") not in MERGE_METHODS:
-        problems.append(f"request.merge_method: expected {', '.join(MERGE_METHODS)} or null")
-    if request.get("target_checks") is not None and request.get("target_checks") not in TARGET_CHECKS:
-        problems.append(f"request.target_checks: expected {' or '.join(TARGET_CHECKS)}")
-    if request.get("loop") is not None:
-        problems.extend(loop_limit_problems(request["loop"], "request.loop"))
-    target, project, language = request.get("target"), request.get("project"), request.get("language")
-    if _is_text(target) and not is_branch_name(target):
-        problems.append(f"request.target: not a valid branch name: {target!r}")
-    if _is_text(project) and not is_project_id(project):
-        problems.append("request.project: expected lower-case letters, digits and dashes")
-    if _is_text(language) and (len(language) > 35 or not _LANGUAGE.match(language)):
-        problems.append("request.language: expected a language tag such as en or pt-BR")
-    grants = request.get("grants", [])
-    seen: set[str] = set()
-    if not isinstance(grants, list):
-        problems.append("request.grants: expected a list")
-        grants = []
-    for index, item in enumerate(grants):
-        place = f"request.grants[{index}]"
-        if not isinstance(item, dict) or set(item) != _GRANT_KEYS:
-            problems.append(f"{place}: expected exactly kind, decision and quote")
-            continue
-        if item["kind"] not in PERMISSION_KINDS:
-            problems.append(f"{place}.kind: unknown right {item['kind']!r}")
-        elif item["kind"] in seen:
-            problems.append(f"{place}.kind: {item['kind']} is decided twice")
-        else:
-            seen.add(item["kind"])
-        if item["decision"] not in GRANT_DECISIONS:
-            problems.append(f"{place}.decision: expected granted or refused")
-        if not _is_text(item["quote"]):
-            problems.append(f"{place}.quote: the owner's own words are required")
-    if problems:
-        raise ValidationError("the request is not valid; nothing was started", problems=problems)
-    return {
-        "text": request["text"],
-        "plan_file": request.get("plan_file"),
-        "target": target,
-        "project": project,
-        "language": language,
-        "plan_only": request.get("plan_only", False),
-        "simulate": request.get("simulate", False),
-        "grants": [dict(item) for item in grants],
-        "store": request.get("store", "local"),
-        "store_public": request.get("store_public", False),
-        "store_deploy_unknown": request.get("store_deploy_unknown", False),
-        "merge_method": request.get("merge_method"),
-        "target_checks": request.get("target_checks") or "auto",
-        "loop": state_loop_limits(request.get("loop")),
-    }
-
-
-def _relative_file(value: Any) -> str | None:
-    """``value`` as a normal relative path with forward slashes, or ``None``."""
-    if not _is_text(value) or _CONTROL.search(value):
-        return None
-    text = value.strip().replace("\\", "/")
-    if text.startswith("/") or re.match(r"^[A-Za-z]:", text):
-        return None
-    parts = text.split("/")
-    if any(part in ("", ".", "..") for part in parts):
-        return None
-    return "/".join(parts)
-
-
-def validate_implementation(
-    obj: Any,
-    *,
-    criteria_ids: list[str],
-    findings: list[dict[str, Any]],
-) -> dict[str, Any]:
-    """A normalised copy of the Implementer's result, or every problem at once.
-
-    ``findings`` are the review findings this result has to answer; it is
-    empty for a first implementation and for a fix of failed checks. A
-    result may report a block instead of a change (``blocked``): what stops
-    the work inside the phase, and what would have to change outside it.
-    """
-    if not isinstance(obj, dict):
-        raise ValidationError("the result is not a JSON object", problems=["result: expected an object"])
-    problems: list[str] = []
-    missing = sorted(_RESULT_REQUIRED - set(obj))
-    unknown = sorted(str(key) for key in set(obj) - _RESULT_REQUIRED - _RESULT_OPTIONAL)
-    if missing:
-        problems.append(f"result: missing {', '.join(missing)}")
-    if unknown:
-        problems.append(f"result: unknown {', '.join(unknown)}")
-    if "summary" in obj and not _is_text(obj["summary"]):
-        problems.append("result.summary: say what was changed")
-
-    criteria: list[dict[str, str]] = []
-    raw_criteria = obj.get("criteria", [])
-    if not isinstance(raw_criteria, list):
-        problems.append("result.criteria: expected a list")
-        raw_criteria = []
-    seen: set[str] = set()
-    for index, item in enumerate(raw_criteria):
-        place = f"result.criteria[{index}]"
-        if not isinstance(item, dict) or set(item) != {"id", "how"}:
-            problems.append(f"{place}: expected exactly id and how")
-            continue
-        if item["id"] not in criteria_ids:
-            problems.append(f"{place}.id: {item['id']!r} is not a criterion of this phase")
-        elif item["id"] in seen:
-            problems.append(f"{place}.id: {item['id']} is listed twice")
-        else:
-            seen.add(item["id"])
-        if not _is_text(item["how"]):
-            problems.append(f"{place}.how: say how the criterion can be checked")
-        else:
-            criteria.append({"id": item["id"], "how": item["how"].strip()})
-
-    known = {item["id"]: item for item in findings}
-    answers: list[dict[str, Any]] = []
-    raw_findings = obj.get("findings", [])
-    if not isinstance(raw_findings, list):
-        problems.append("result.findings: expected a list")
-        raw_findings = []
-    answered: set[str] = set()
-    for index, item in enumerate(raw_findings):
-        place = f"result.findings[{index}]"
-        if not isinstance(item, dict) or not {"id", "resolution"} <= set(item):
-            problems.append(f"{place}: expected id and resolution, optionally regression_test and note")
-            continue
-        extra = sorted(str(key) for key in set(item) - {"id", "resolution", "regression_test", "note"})
-        if extra:
-            problems.append(f"{place}: unknown {', '.join(extra)}")
-        identifier = item["id"]
-        if not isinstance(identifier, str) or identifier not in known:
-            problems.append(f"{place}.id: {identifier!r} is not an open finding of this phase")
-        elif identifier in answered:
-            problems.append(f"{place}.id: {identifier} is answered twice")
-        else:
-            answered.add(identifier)
-        resolution = item["resolution"]
-        if resolution not in _RESOLUTIONS:
-            problems.append(f"{place}.resolution: expected one of {', '.join(_RESOLUTIONS)}")
-        test = item.get("regression_test")
-        if test is not None and _relative_file(test) is None:
-            problems.append(f"{place}.regression_test: expected a file path relative to the work tree, or null")
-        note = item.get("note")
-        if note is not None and not isinstance(note, str):
-            problems.append(f"{place}.note: expected a text or null")
-        elif resolution == "disputed" and not _is_text(note):
-            problems.append(f"{place}.note: a disputed finding needs the evidence against it")
-        answers.append(
-            {
-                "id": identifier,
-                "resolution": resolution,
-                "regression_test": _relative_file(test) if test is not None else None,
-                "note": note.strip() if isinstance(note, str) and note.strip() else None,
-            }
-        )
-    blocked: dict[str, str | None] | None = None
-    raw_blocked = obj.get("blocked")
-    if raw_blocked is not None:
-        if not isinstance(raw_blocked, dict):
-            problems.append("result.blocked: expected an object with reason, optionally needs")
-        else:
-            extra = sorted(str(key) for key in set(raw_blocked) - _BLOCKED_KEYS)
-            if extra:
-                problems.append(f"result.blocked: unknown {', '.join(extra)}")
-            if not _is_text(raw_blocked.get("reason")):
-                problems.append("result.blocked.reason: say what stops the work, with the evidence")
-            needs = raw_blocked.get("needs")
-            if needs is not None and not isinstance(needs, str):
-                problems.append("result.blocked.needs: expected a text or null")
-            if not problems:
-                blocked = {
-                    "reason": raw_blocked["reason"].strip(),
-                    "needs": needs.strip() if isinstance(needs, str) and needs.strip() else None,
-                }
-    for identifier, finding in known.items():
-        # A report of a block answers no finding: the owner decides first.
-        if finding.get("blocking") is True and identifier not in answered and raw_blocked is None:
-            problems.append(f"result.findings: the blocking finding {identifier} is not answered")
-    checks = survey.validate_checks(obj.get("proposed_checks", []), problems=problems, where="result.proposed_checks")
-    if problems:
-        raise ValidationError("the result of the Implementer is not valid", problems=problems)
-    return {
-        "summary": obj["summary"].strip(),
-        "criteria": criteria,
-        "findings": answers,
-        "proposed_checks": checks,
-        "blocked": blocked,
-    }
 
 
 # -- small helpers ----------------------------------------------------------------
@@ -1277,35 +1067,6 @@ def _to_answer(record: dict[str, Any]) -> list[dict[str, Any]]:
     return [item for item in record["open_findings"] if wanted is None or item["id"] in wanted]
 
 
-def _held_from(state: dict[str, Any]) -> int | None:
-    """The revision the action a paused or limited run waits for was issued at, while it can still be answered.
-
-    ``None`` when something other than a pause or limit record was saved since
-    the first of them (the result is in already), or when no action was out.
-    """
-    counters = state["counters"]
-    held = counters.get("held_from")
-    if counters.get("held_at") != state["revision"] or isinstance(held, bool) or not isinstance(held, int):
-        return None
-    return held
-
-
-def _record_hold(new: dict[str, Any], state: dict[str, Any]) -> None:
-    """Before a pause or limit record is saved: keep the revision the waited-for action was issued at.
-
-    The first record keeps the stored revision. A later one keeps what the
-    first kept, as long as every save since was such a record, whatever their
-    order (a limit, its reset time, a pause, review round 2 of P3, F2).
-    """
-    counters = new["counters"]
-    if not state["pause_requested"] and state["limit"] is None:
-        counters["held_from"] = state["revision"]
-    elif _held_from(state) is None:
-        counters.pop("held_from", None)
-    counters.pop("paused_from", None)
-    counters["held_at"] = state["revision"] + 1
-
-
 def settle(state: dict[str, Any], now: str) -> None:
     """Make the recorded wait state say what the run is waiting for."""
     if state["prep"] == "EXEC" and state["plan"] is not None and next_phase(state) is None:
@@ -1332,18 +1093,12 @@ def settle(state: dict[str, Any], now: str) -> None:
                 wake=block.wake,
             )
     elif pending.name == "NONE" and pending.reason == LIMIT_REASON:
-        limit = state["limit"]
-        until = limit["until"]
         set_wait(
             state,
             "WAIT_LIMIT",
             now=now,
-            observation=(
-                f"the Claude usage limit was reached; it resets at {until} as recorded"
-                if until is not None
-                else "the Claude usage limit was reached; the time it resets is unknown"
-            ),
-            next_step=f"run {render.RESUME_COMMAND} when the limit resets; the same action is issued again",
+            observation=limit_observation(state),
+            next_step=render.limit_next(state),
             wake="none",
         )
     elif pending.name == "NONE":
@@ -1404,7 +1159,7 @@ def _tracked_error(found: list[str], unknown: str | None = None) -> StateTracked
     )
 
 
-class Engine:
+class Engine(recovering.Recovery):
     """One project directory and the run stored in it."""
 
     def __init__(
@@ -1421,9 +1176,16 @@ class Engine:
         wait_limit: float = 240.0,
         sleep: Callable[[float], None] = time.sleep,
         lease_seconds: int = leases.DEFAULT_SECONDS,
+        settings: Callable[[Path, dict[str, Any]], Any] | None = None,
+        manager_model: str | None = None,
     ) -> None:
         if session is not None and not is_owner_id(session):
             raise UsageError("a session identifier has 6 to 64 letters, digits, dots, dashes or underscores")
+        if manager_model is not None and (not isinstance(manager_model, str) or not MODEL_TEXT.match(manager_model)):
+            raise UsageError(
+                "the model of the session is an identifier of the host such as opus or claude-opus-5-6; leave the "
+                "option out when the model is not known"
+            )
         self.project = Path(os.path.abspath(str(project)))
         self.root = self.project / workspace.RUN_DIRECTORY
         self.runner = runner
@@ -1448,6 +1210,13 @@ class Engine:
         self.clock = clock
         self.plugin_root = Path(plugin_root) if plugin_root is not None else paths.plugin_root()
         self._ids = ids if ids is not None else (lambda: secrets.token_hex(8))
+        #: How the settings of a start are resolved: ``(project, explicit) -> Resolved``. Tests pass their own.
+        self._settings = settings
+        #: The family of the model the Manager said its session runs on (``other`` for none of the aliases),
+        #: or ``None`` when it said nothing. The module cannot select or verify it.
+        self._manager_model = models.family_of(manager_model)
+        #: Said once, in the answer of the call that recorded a model of the session the run does not prefer.
+        self._notice: str | None = None
         #: The gate decision this engine made and saved in the current step:
         #: (run, phase, head, revision of that save). A merge is sent only on
         #: it, and only while the stored run is still at that revision (D-057).
@@ -1458,6 +1227,7 @@ class Engine:
 
     #: The pure rule of the engine, also reachable from an instance.
     next_action = staticmethod(next_action)
+    _settle = staticmethod(settle)
 
     @property
     def github(self) -> Any:
@@ -1559,7 +1329,7 @@ class Engine:
         agent = actions.spec_for(next_action(state).name).actor == actions.ACTOR_AGENT
         seconds = self._agent_seconds() if agent else self.lease_seconds
         leases.fit(state, self.owner, now, seconds)
-        return self._track_issued(state, now)
+        return self._track_issued(state, now) + self._note_model(state, now)
 
     def _track_issued(self, state: dict[str, Any], now: str) -> list[dict[str, Any]]:
         """Record which agent action is out, since when, and until when a result is expected.
@@ -1580,6 +1350,9 @@ class Engine:
             issued = state["issued"] = None
         if state["pause_requested"] or state["limit"] is not None or is_stop(state["wait"]):
             return []
+        found = self._choice(state, waited, now)
+        if found is not None and found[1]["model"] is None:
+            return []  # no model is left for it: the run waits next, and nothing is handed out
         deadline = shifted(now, self._agent_seconds())
         if issued is None:
             state["issued"] = {
@@ -1646,6 +1419,22 @@ class Engine:
                 "it in a separate clone, which keeps it locally"
             )
 
+        # The settings of this start, before the first file is written: saved preferences that cannot be
+        # read refuse the start, because the defaults could be wider than what the owner saved.
+        resolved = self._resolve_settings(wanted["explicit"])
+        policy = resolved.policy()
+        problems = models.policy_problems(policy)
+        if resolved.merge_method() is not None and resolved.merge_method() not in MERGE_METHODS:
+            problems.append(f"workflow.merge_method: expected {', '.join(MERGE_METHODS)} or auto")
+        if resolved.target_checks() not in TARGET_CHECKS:
+            problems.append(f"workflow.target_checks: expected {' or '.join(TARGET_CHECKS)}")
+        problems.extend(loop_limit_problems(resolved.loop(), "limits", complete=True))
+        if problems:
+            raise ValidationError("the settings of this start are not valid; nothing was started", problems=problems)
+        strict = policy["models"]["priority"][0] if policy["models"]["mode"] == "strict" else None
+        if strict is not None and self._manager_model not in (None, strict):
+            raise StateError(self._strict_text(strict, self._manager_model, started=False))
+
         plan_text: str | None = None
         source: dict[str, Any] | None = None
         if wanted["plan_file"] is not None:
@@ -1695,9 +1484,10 @@ class Engine:
                 plan_source=source,
                 plan_only=wanted["plan_only"],
                 language=wanted["language"],
-                merge_method=wanted["merge_method"],
-                loop=wanted["loop"],
-                target_checks=wanted["target_checks"],
+                merge_method=resolved.merge_method(),
+                loop=resolved.loop(),
+                target_checks=resolved.target_checks(),
+                policy=policy,
             )
             for item in wanted["grants"]:
                 # A decision given with the request is stored like an answer:
@@ -1714,6 +1504,7 @@ class Engine:
                     }
                 )
             lease_events = self._take_lease(state, now)
+            lease_events += self._apply_manager(state, now)
             settle(state, now)
             lease_events += self._hold_for_agent(state, now)
 
@@ -1736,8 +1527,18 @@ class Engine:
                 "plan_only": wanted["plan_only"],
                 "grants": [f"{item['kind']}={item['decision']}" for item in wanted["grants"]],
             }
+            recorded = {
+                "event": "policy_recorded",
+                "mode": policy["models"]["mode"],
+                "recovery": "auto" if policy["recovery"]["auto"] else "manual",
+                # Where a setting came from, never its value: only settings that are not the built-in default.
+                "origins": {
+                    str(key): str(origin) for key, origin in sorted(dict(resolved.origins).items())
+                    if origin in ("user", "project", "run")
+                },
+            }
             try:
-                self.store.create(state, events=[event, *lease_events])
+                self.store.create(state, events=[event, recorded, *lease_events])
             except BaseException:
                 self._drop_exchange(project_id)
                 raise
@@ -1755,19 +1556,32 @@ class Engine:
         """Perform the module's own actions and return the first one for somebody else."""
         return self._step({})
 
-    def submit(self, action_name: Any, expected_revision: Any, payload: Any) -> Result:
+    def submit(self, action_name: Any, expected_revision: Any, payload: Any, *, model: Any = None) -> Result:
         """Hand in the result of the pending action.
 
         The result must name the pending action and the revision it was
         issued for. Anything else is refused before a single byte changes.
+        ``model`` is the alias of the model the Manager says the agent ran
+        on; it is journalled as reported and never taken as verified.
         """
         if not isinstance(action_name, str):
             raise ValidationError("the action name is not a text")
         actions.spec_for(action_name)
         if isinstance(expected_revision, bool) or not isinstance(expected_revision, int) or expected_revision < 0:
             raise ValidationError("the revision is a whole number from 0")
+        if model is not None and model not in models.ALIASES:
+            raise ValidationError(
+                "the model is not a supported alias; nothing was recorded",
+                problems=[f"model: expected one of {', '.join(models.ALIASES)}, or nothing when it is not known"],
+            )
         state = self.store.load(self._active())
+        self._refuse_strict(state)
         accepted = state["revision"]
+        if still_taken(state, expected_revision):
+            # Records that left the work alone moved the revision (a model that was passed over, the
+            # model of the Manager's session, a pause): the result of the action that is out is taken once,
+            # for whichever revision of them it was issued at.
+            accepted = expected_revision
         if state["pause_requested"] or state["limit"] is not None:
             # A paused or limited run takes one thing: the result of the
             # action that was issued just before the first pause or limit
@@ -1782,9 +1596,6 @@ class Engine:
                     f"the run is {why}: no action is issued, so no result is recorded until it is resumed",
                     detail={"pending": "NONE", "submitted": action_name},
                 )
-            held = _held_from(state)
-            if held is not None:
-                accepted = held
         if expected_revision != accepted:
             raise StaleRevision(
                 f"the result was made for revision {expected_revision}, but the run is at revision "
@@ -1800,6 +1611,22 @@ class Engine:
         handler = self._handlers().get(action_name)
         if handler is None:
             raise ActionMismatch(f"nothing can be submitted for {action_name} in this version")
+        role = actions.spec_for(action_name).role
+        by_agent = actions.spec_for(action_name).actor == actions.ACTOR_AGENT
+        if model is not None:
+            if state["policy"] is None or not by_agent or role is None:
+                raise ValidationError(
+                    "a model is named only with the result of an agent action of a run that has a model policy; "
+                    "nothing was recorded",
+                    problems=["model: leave the option out"],
+                )
+            order = models.effective_priority(state["policy"], role)
+            if model not in order:
+                raise ValidationError(
+                    f"the model {model} is not one this run issues for the {role}; nothing was recorded. "
+                    "Hand the same result in again without --model; the subagent need not run again",
+                    problems=[f"model: expected one of {', '.join(order)}, or nothing when it is not known"],
+                )
         new = copy.deepcopy(state)
         now = self.clock()
         try:
@@ -1819,6 +1646,17 @@ class Engine:
             raise
         if notes:
             events.append({"event": "result_repaired", "action": action_name, "notes": notes})
+        if by_agent and new["policy"] is not None:
+            # An agent answered: the run made progress, so a later limit starts a new row of attempts.
+            new["recovery"].update(attempts=0, exhausted=False)
+            if model is not None:
+                events.append({
+                    "event": "model_used", "id": action_key(state, pending) or action_name, "action": action_name,
+                    "role": role, "requested": state["recovery"]["last_models"].get(role), "model": model,
+                    "source": "reported",
+                })
+        events += self._apply_manager(new, now)
+        events += self._review_model_wait(new, now)
         settle(new, now)
         events += self._hold_for_agent(new, now)
         if new["limit"] is not None:
@@ -1950,53 +1788,21 @@ class Engine:
             _record_hold(new, state)
             settle(new, self.clock())
             self.store.save(new, expected_revision=state["revision"], events=[{"event": "pause_requested"}])
+        return self._shown()
+
+    def _shown(self) -> Result:
+        """The next step after a record anybody may make (a pause, a limit), or only the status.
+
+        The owner may record from any session: while another manager holds
+        the run, or when this session may not move it (a strict policy and
+        another model), the record stands and the status is shown.
+        """
+        if self._strict_problem(self.store.load(self._active())) is not None:
+            return self.status()
         try:
             return self._step({})
         except LeaseHeld:
-            # The owner may ask for a pause from any session; the manager that holds the run sees it next.
             return self.status()
-
-    def limit(self, until: Any = None) -> Result:
-        """Record that the Claude usage limit was reached (``WAIT_LIMIT``).
-
-        Like a pause it can be recorded from any session; nothing is closed,
-        deleted or undone, and nothing new is issued until ``resume``.
-        ``until`` is the reset time when one is known, as UTC
-        ``YYYY-MM-DDTHH:MM:SSZ``; without it the time is shown as unknown.
-        Nothing wakes the run at that time: ``resume`` continues it.
-        """
-        if until is not None and not is_time(until):
-            raise ValidationError(
-                "the reset time is not valid; nothing was recorded",
-                problems=["until: expected a UTC time such as 2030-01-31T18:00:00Z, or nothing when it is unknown"],
-            )
-        state = self.store.load(self._active())
-        now = self.clock()
-        if until is not None and seconds_between(now, until) <= 0:
-            raise ValidationError(
-                "the reset time has passed; nothing was recorded",
-                problems=[f"until: {until} is not after {now}; run resume instead"],
-            )
-        new = copy.deepcopy(state)
-        earlier = state["limit"]
-        if earlier is not None and earlier["until"] == until:
-            return self.status()  # recorded already: nothing changes
-        _record_hold(new, state)
-        issued = new["counters"].get("held_from")
-        new["limit"] = {
-            "at": earlier["at"] if earlier is not None else now,
-            "until": until,
-            "revision": issued if isinstance(issued, int) else state["revision"],
-        }
-        # The session that reached the limit cannot give the run back itself,
-        # and this command may be typed in a terminal: the lease ends whoever
-        # holds it, so that after the reset any session continues (P7, D-095).
-        released = self._give_back(new, now, "limit")
-        settle(new, now)
-        if new != state:
-            events = [{"event": "limit_recorded", "until": until}, *released]
-            self.store.save(new, expected_revision=state["revision"], events=events)
-        return self.status()
 
     @staticmethod
     def _give_back(state: dict[str, Any], now: str, reason: str) -> list[dict[str, Any]]:
@@ -2023,22 +1829,44 @@ class Engine:
         state = self.store.load(active)
         now = self.clock()
         self._lease_free(state, now)  # refused while another manager holds the run
+        self._owner_resumes = True
+        self._refuse_strict(state)
         for event in self._restore_work(state):
             # Only this checkout changed: the journal says so, the state stays as it is.
             self.store.append_event(active, event)
         new = copy.deepcopy(state)
         events: list[dict[str, Any]] = []
+        # The manager of a run that goes on resumes it, for example to state the model of its session: the
+        # agent stays at work, so what is recorded here keeps its result like any other such record.
+        at_work = (
+            leases.status(state, self.owner, now) == leases.MINE and not self._overdue(state, now)
+            and state["limit"] is None
+            and actions.spec_for(next_action(state).name).actor == actions.ACTOR_AGENT
+        )
         if language is not None and language != new["language"]:
             new["language"] = language
             events.append({"event": "language_changed", "language": language})
         if new["pause_requested"]:
             new["pause_requested"] = False
             events.append({"event": "resumed"})
-        for key in ("held_from", "held_at", "paused_from"):
-            new["counters"].pop(key, None)
         if new["limit"] is not None:
             new["limit"] = None
             events.append({"event": "limit_cleared"})
+        if new["policy"] is not None:
+            # The owner says: try again. Models passed over for a limit or as unavailable are tried
+            # again; one that would need paid credits stays passed over for the whole run.
+            recovery = new["recovery"]
+            cleared = sorted(name for name, skip in recovery["skipped"].items() if skip["reason"] != "paid")
+            for name in cleared:
+                del recovery["skipped"][name]
+            recovery.update(attempts=0, last_attempt_at=None, exhausted=False)
+            if cleared:
+                events.append({"event": "skips_cleared", "models": cleared})
+            events += self._apply_manager(new, now)
+            if held_from(state) is not None and model_wait(new)[0] == "paid":
+                at_work = True  # nothing can be issued again: the result that is out is all that moves the run on
+        for key in () if at_work else ("held_from", "held_at", "paused_from"):
+            new["counters"].pop(key, None)
         wait = new["wait"]
         if wait is not None and wait["state"] in ("PAUSED", "WAIT_LIMIT"):
             new["wait"] = None
@@ -2059,6 +1887,8 @@ class Engine:
         if new != state or self._overdue(new, now):
             events += self._take_lease(new, now)
             events += self._hold_for_agent(new, now)
+            if at_work and not is_stop(new["wait"]):
+                _record_hold(new, state)
             self.store.save(new, expected_revision=state["revision"], events=events)
         return self._step({})
 
@@ -2078,9 +1908,13 @@ class Engine:
 
         It goes on with a run only when the owner already started and
         permitted it here: an active run of this repository, in execution, not
-        archived, not paused, not at a usage limit, not waiting for the owner,
-        and no other manager's lease in force. Otherwise nothing changes and
-        :class:`NotContinued` says why. It never starts a run, never changes a
+        archived, not paused, not waiting for the owner, and no other
+        manager's lease in force. A recorded usage limit is ended only for a
+        run with a model policy that recovers automatically, whose owner
+        agreed to wake-ups, and only once the limit may be tried again as
+        recorded, a bounded number of times (``gvidanto.recovery``); a session
+        whose known model the run does not list drives nothing. Otherwise
+        nothing changes and :class:`NotContinued` says why. It never starts a run, never changes a
         right, takes no text of the event that woke it, and answers no
         question of the owner. The policy comes from the installed plugin,
         never from the project, and the state never from a run directory that
@@ -2155,12 +1989,16 @@ class Engine:
             )
         if state["pause_requested"]:
             raise NotContinued(f"the run {active!r} is paused; only the owner continues it, with /gvidanto:resume")
-        if state["limit"] is not None:
-            raise NotContinued(
-                f"the run {active!r} waits for the Claude usage limit to reset; the owner continues it with "
-                "/gvidanto:resume"
-            )
-        waiting = _owner_need(state)
+        limited = state["limit"] is not None
+        probe = state
+        if limited:
+            self._recovery_allowed(state, active, agreement[0])
+            # What the run waits for behind the limit: a decision of the owner is not answered by a wake-up.
+            probe = copy.deepcopy(state)
+            probe["limit"] = None
+            if probe["wait"] is not None and probe["wait"]["state"] == "WAIT_LIMIT":
+                probe["wait"] = None
+        waiting = _owner_need(probe)
         if waiting is not None:
             raise NotContinued(
                 f"the run {active!r} waits for the owner ({waiting[0]}); it needs {waiting[1]}. A wake-up answers "
@@ -2174,6 +2012,11 @@ class Engine:
                 f"another session holds the run {active!r} until {holder.get('expires_at')}; this wake-up did "
                 "nothing"
             ) from None
+        problem = self._manager_problem(state, active)
+        if problem is not None:
+            raise NotContinued(problem)
+        if limited:
+            self._recovery_due(state, active, now)
         if on_branch:
             # Continuing writes the copy of the branch into the checkout: it stays out of Git.
             workspace.ensure_excluded(self.project, runner=self.runner)
@@ -2184,9 +2027,12 @@ class Engine:
                     "continued, the next wake-up reads it again"
                 )
             state = loaded
-        restored = self._restore_work(state)
+        recovered: list[dict[str, Any]] = []
         new = copy.deepcopy(state)
-        events: list[dict[str, Any]] = []
+        if limited:
+            recovered = self._recover(state, new, active, now)
+        restored = self._restore_work(state)
+        events: list[dict[str, Any]] = list(recovered)
         wait = new["wait"]
         if is_stop(wait) and block_for(wait["observation"]).wake == "none" and new["counters"].get("recheck"):
             # Only a fact outside can end this stop, and a wake-up is the moment to read it again.
@@ -2208,8 +2054,15 @@ class Engine:
             # and counted: only a wake-up that was seen shows that a schedule exists (P8-AC2).
             new["wakeups"] = {**new["wakeups"], "observed": new["wakeups"]["observed"] + 1, "last_at": now}
             events = [*restored, {"event": "continued", "session": self._session}, *events, *lease_events]
+            events += self._apply_manager(new, now)
             events += self._hold_for_agent(new, now)
-            self.store.save(new, expected_revision=state["revision"], events=events)
+            try:
+                self.store.save(new, expected_revision=state["revision"], events=events)
+            except StoreConflict:
+                raise NotContinued(
+                    f"the run {active!r} was changed by another session while this wake-up read it; nothing was "
+                    "continued, the next wake-up reads it again"
+                ) from None
         else:
             for event in restored:
                 # Only this checkout changed: the journal says so, the state stays as it is.
@@ -2447,6 +2300,7 @@ class Engine:
                 problems=["order: expected exactly quote, with the owner's own words"],
             )
         state = self.store.load(self._active())
+        self._refuse_strict(state)
         if state["prep"] != "ORDER":
             raise StateError("no plan of this run waits for an order to execute; nothing was recorded")
         new = copy.deepcopy(state)
@@ -2487,6 +2341,7 @@ class Engine:
                 problems=["answer: expected exactly quote, with the owner's own words"],
             )
         state = self.store.load(self._active())
+        self._refuse_strict(state)
         now = self.clock()
         self._lease_free(state, now)  # refused while another manager holds the run
         if state["pause_requested"] or state["limit"] is not None:
@@ -2609,18 +2464,35 @@ class Engine:
             state = self.store.load(active)
             # Issuing an action changes nothing, so the lease is taken only by
             # a save; but no action is shown while another manager holds the run.
-            free = self._lease_free(state, self.clock())
+            seen = self.clock()
+            free = self._lease_free(state, seen)
+            self._refuse_strict(state)
+            try:
+                if self._native_recovery(state, seen) or self._record_manager(state, seen):
+                    continue
+            except StoreConflict:
+                continue  # somebody saved first, a wake-up for example: the run is read again
             pending = next_action(state)
             agent = actions.spec_for(pending.name).actor == actions.ACTOR_AGENT
-            if agent and (free or self._overdue(state, self.clock())):
+            found = self._choice(state, pending, seen)
+            if found is not None and found[1]["model"] is None:
+                # Every model the policy gives this role is passed over: the run waits, nothing is issued.
+                self._wait_for_models(state, seen)
+                continue
+            moved = found is not None and state["recovery"]["last_models"].get(found[0]) != found[1]["model"]
+            if agent and (free or moved or self._overdue(state, self.clock())):
                 # An agent's work is handed to one manager only: the lease is taken
                 # and saved first, so a second manager is refused (D-046). An
                 # action whose result did not come in time is issued again here:
-                # the same identifier, recorded once more (R-WAIT-2).
+                # the same identifier, recorded once more (R-WAIT-2). A model that
+                # changed since the action was issued (a reset time passed) is
+                # recorded the same way, before the action names it.
                 taken = copy.deepcopy(state)
                 now = self.clock()
                 events = self._take_lease(taken, now)
                 events += self._hold_for_agent(taken, now)
+                if moved and not free:
+                    _record_hold(taken, state)  # the result of the agent that is out is still taken once
                 self.store.save(taken, expected_revision=state["revision"], events=events)
                 continue
             if actions.spec_for(pending.name).actor == actions.ACTOR_MODULE:
@@ -2635,7 +2507,7 @@ class Engine:
                 continue
             if pending.name in READS_TARGET and not self._target_ready(state, pending):
                 continue
-            return self._issue(state, pending, extra)
+            return self._issue(state, pending, extra, found[1] if found is not None else None)
         raise StateError("the run does not reach an action for anybody; the stored state needs a look")
 
     def _perform(self, state: dict[str, Any], pending: Pending) -> None:
@@ -4684,8 +4556,14 @@ class Engine:
             "fresh_context": True,
         }
 
-    def _issue(self, state: dict[str, Any], pending: Pending, extra: dict[str, Any]) -> Result:
-        """The action as the Manager gets it. Writes a file only when it is missing or differs."""
+    def _issue(
+        self, state: dict[str, Any], pending: Pending, extra: dict[str, Any], choice: dict[str, Any] | None = None
+    ) -> Result:
+        """The action as the Manager gets it. Writes a file only when it is missing or differs.
+
+        ``choice`` is the model the policy gives the role of an agent action
+        (``models.choose``); a run without a policy names none.
+        """
         name, revision = pending.name, state["revision"]
         project_id = state["project_id"]
         run = self.store.run_dir(project_id)
@@ -4815,6 +4693,10 @@ class Engine:
             inputs = {**self._agent_inputs(role, brief, result), **inputs}
             inputs["action_id"] = stem
             inputs["submit_args"] = self._submit_args(name, revision, result)
+            if choice is not None:
+                if choice["model"] is None:
+                    raise StateError("no model of the run's policy can be used for this action; nothing is issued")
+                inputs.update(self._model_inputs(choice, state["policy"]["models"]["mode"], name, revision))
             _write_if_changed(brief, brief_text)
         elif name == "ASK_OWNER":
             result = run / "results" / f"{stem}.json"
@@ -4826,6 +4708,8 @@ class Engine:
             (run / "results").mkdir(parents=True, exist_ok=True)
         self._ensure_records(state)
         inputs.update(extra)
+        if self._notice is not None:
+            inputs["model_notice"], self._notice = self._notice, None
 
         action = actions.make_action(
             name, pending.reason, phase_id=pending.phase_id, expected_revision=revision, inputs=inputs
@@ -4834,7 +4718,8 @@ class Engine:
             action,
             actions.actor_of(action),
             actions.role_of(action),
-            guide.for_action(action, launcher_hint=guide.launcher_for(self.plugin_root), session=self._session),
+            guide.for_action(action, launcher_hint=guide.launcher_for(self.plugin_root), session=self._session,
+                             manager_option=state["policy"] is not None),
             render.status_text(state, now=self.clock()),
             _summary(state, self.clock()),
         )

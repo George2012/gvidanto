@@ -865,7 +865,7 @@ class EarlierPauseTest(Scenario):
         taken = self.implement(result, {"app.py": APP + BYE})
         self.assertEqual((taken.action["action"], taken.state["wait"]), ("NONE", "PAUSED"))
         state = self.state()
-        self.assertEqual(state["schema"], 6)
+        self.assertEqual(state["schema"], 7)
         self.assertNotIn("paused_from", state["counters"])
         self.assertEqual(len(state["execution"]["phases"]["P1"]["commits"]), 1)
         # Once only: the same result again, or another one, is refused.
@@ -933,15 +933,22 @@ class LimitTest(Scenario):
         limited = self.note(self.engine().limit())
         self.assertEqual((limited.action["action"], limited.state["wait"]), ("NONE", "WAIT_LIMIT"))
         self.assertIn("The usage limit resets: unknown; run /gvidanto:resume when the limit resets.", limited.text)
-        self.assertIn(render.NO_WAKEUP, limited.text)
+        # The owner agreed to wake-ups and the run recovers automatically: a wake-up may end the limit, and
+        # still nothing of Gvidanto watches the run (the manual case is LimitTest of test_engine_recovery).
+        self.assertIn(render.LIMIT_WAKEUP, limited.text)
+        self.assertNotIn(render.NO_WAKEUP, limited.text)
         self.assertIn("Issued: IMPLEMENT of phase P1", limited.text)
         waiting = limited.state["waiting"]
         self.assertEqual((waiting["condition"], waiting["limit_until"]), ("WAIT_LIMIT", None))
-        self.assertEqual(waiting["wake_up"], "none: nothing watches this run; run /gvidanto:resume")
+        self.assertEqual(waiting["wake_up"], "none by Gvidanto: while the agreement to wake-ups lasts, a wake-up of "
+                         "the owner's scheduled task tries again once the limit is over as recorded, or "
+                         "/gvidanto:resume at any time")
         status_md = (self.root / "projects" / result.state["project_id"] / "STATUS.md").read_text(encoding="utf-8")
         self.assertIn("- State: WAIT_LIMIT", status_md)
         self.assertIn("- The usage limit resets: unknown; run /gvidanto:resume when the limit resets", status_md)
-        self.assertIn("- Wake-up: none: no automatic wake-up is configured or possible", status_md)
+        self.assertIn("- Wake-up: none by Gvidanto: while the agreement to wake-ups lasts (it ends 2030-01-08 00:00 "
+                      "UTC), a wake-up of the scheduled task you created tries again",
+                      status_md)
         # Nothing new is issued, and nothing is taken for the current revision.
         self.assertEqual(self.step().action["action"], "NONE")
         self.assert_refused(ActionMismatch, lambda: self.engine().submit(

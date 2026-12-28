@@ -813,7 +813,7 @@ class EarlierDisputeStopTest(Scenario):
         resumed = self.note(self.engine().resume())
         self.assertEqual((resumed.action["action"], resumed.action["inputs"]["kind"]), ("IMPLEMENT", "fix"))
         self.assertEqual([item["id"] for item in resumed.action["inputs"]["findings"]], ["R1"])
-        self.assertEqual(self.state()["schema"], 6)
+        self.assertEqual(self.state()["schema"], 7)
         write(Path(resumed.action["inputs"]["worktree"]) / "tests" / "test_bye.py", BYE_TEST)
         disputing = self.submit(resumed, disputed())
         self.assertEqual((disputing.action["action"], disputing.role), ("DISPUTE", "expert"))

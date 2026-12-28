@@ -121,7 +121,7 @@ class BuildTest(unittest.TestCase):
         copy = self.tmp / "unpacked"
         shutil.copytree(self.plugin, copy, ignore=shutil.ignore_patterns(".git"))
         self.assertEqual(sorted(package.INCLUDED_DIRECTORIES),
-                         [".claude-plugin", "agents", "gvidanto", "scripts", "skills", "templates"])
+                         [".claude-plugin", "agents", "gvidanto", "hooks", "scripts", "skills", "templates"])
         for root in (self.plugin, copy):
             for name in package.INCLUDED_DIRECTORIES:
                 for target in (root / name, root / name / "dist", root / name / "a" / "b"):

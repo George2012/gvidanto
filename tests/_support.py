@@ -20,6 +20,17 @@ if str(ROOT) not in sys.path:
 
 from gvidanto.proc import Completed  # noqa: E402
 
+# The suite never reads or writes the preferences of whoever runs it: every test, and every
+# process a test starts, uses an empty private directory unless the test names another one.
+if "GVIDANTO_CONFIG_HOME" not in os.environ:
+    import atexit
+    import shutil
+    import tempfile
+
+    _CONFIG_HOME = tempfile.mkdtemp(prefix="gvidanto-test-config-")
+    os.environ["GVIDANTO_CONFIG_HOME"] = _CONFIG_HOME
+    atexit.register(shutil.rmtree, _CONFIG_HOME, True)
+
 LAUNCHER = ROOT / "scripts" / "gvidanto.py"
 GIT_PREFIX_LENGTH = 6  # git -C <dir> --no-optional-locks -c core.quotepath=false
 

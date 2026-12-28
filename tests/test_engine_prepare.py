@@ -44,7 +44,7 @@ from _engine_support import (  # noqa: F401  (setUpModule is called by unittest)
     write,
 )
 
-from gvidanto import render
+from gvidanto import models, render
 from gvidanto import lease as leases_module
 from gvidanto.clock import seconds_between
 from gvidanto import errors as errors_module
@@ -244,7 +244,8 @@ class NextActionTest(unittest.TestCase):
 
     def test_a_recorded_limit_issues_nothing_and_a_wait_nothing_watches_says_so(self) -> None:
         state = planned_state("IMPLEMENT")
-        state["limit"] = {"at": NOW, "until": None, "revision": 3}
+        state["limit"] = {"at": NOW, "until": None, "revision": 3, "scope": "unknown", "source": "owner",
+                          "session": None}
         self.assertEqual(next_action(state).name, "NONE")
         self.assertEqual(next_action(state).reason, engine_module.LIMIT_REASON)
         self.assertEqual(self.name(state, ignore_pause=True), ("IMPLEMENT", "P1"))
@@ -288,8 +289,41 @@ class ValidatorTest(unittest.TestCase):
                 "plan_only": False, "simulate": False, "grants": [], "store": "local", "store_public": False,
                 "store_deploy_unknown": False, "merge_method": None, "target_checks": "auto",
                 "loop": {"same_error": 2, "fix_rounds": 3, "after_analysis": 1},
+                "model_priority": None, "model_strict": None, "recovery": None, "explicit": {},
             },
         )
+
+    def test_a_request_names_only_what_the_owner_gave_for_this_run(self) -> None:
+        """What a request leaves out comes from the saved settings or the defaults, not from the request."""
+        self.assertEqual(validate_request({"text": "Do it", "target_checks": None, "merge_method": None,
+                                           "loop": None, "model_priority": None, "model_strict": None,
+                                           "recovery": None})["explicit"], {})
+        given = validate_request({
+            "text": "Do it", "target_checks": "auto", "merge_method": "rebase", "loop": {"fix_rounds": 5},
+            "model_priority": " Opus, sonnet,opus ", "recovery": "manual",
+        })
+        self.assertEqual(given["explicit"], {
+            "workflow.target_checks": "auto", "workflow.merge_method": "rebase", "limits.fix_rounds": 5,
+            "models.priority": ["opus", "sonnet"], "recovery.auto": False,
+        })
+        self.assertEqual((given["model_priority"], given["recovery"]), (["opus", "sonnet"], "manual"))
+        strict = validate_request({"text": "Do it", "model_strict": "Opus", "recovery": "auto"})
+        self.assertEqual(strict["explicit"], {"models.strict": "opus", "recovery.auto": True})
+        self.assertEqual(validate_request({"text": "Do it", "model_priority": ["haiku"]})["model_priority"], ["haiku"])
+        cases = (
+            ({"model_priority": "gpt"}, "request.model_priority"),
+            ({"model_priority": ""}, "request.model_priority"),
+            ({"model_priority": 3}, "request.model_priority"),
+            ({"model_strict": "opus,sonnet"}, "request.model_strict"),
+            ({"model_strict": ["opus"]}, "request.model_strict"),
+            ({"model_strict": "opus", "model_priority": "sonnet"}, "not both"),
+            ({"recovery": "on"}, "request.recovery"),
+            ({"recovery": True}, "request.recovery"),
+        )
+        for extra, fragment in cases:
+            with self.subTest(extra=extra), self.assertRaises(ValidationError) as caught:
+                validate_request({"text": "Do it", **extra})
+            self.assertIn(fragment, " ".join(caught.exception.problems))
 
     def test_the_loop_limits_of_a_request(self) -> None:
         """P3-AC6: the counters of loop protection come from the request, checked for type and bounds."""
@@ -1237,8 +1271,20 @@ class StartTest(Scenario):
                 "next_step": "the Planner reads the task and the repository and prepares the questions",
                 "wake_up": "the result of the issued action, submitted by the Manager", "issued": issued,
                 "limit_until": None, "continue_with": "/gvidanto:resume",
+                "models": {"mode": "auto", "priority": ["fable", "opus", "sonnet"], "roles": {}, "skipped": {},
+                           "manager": None},
+                # No agreement to wake-ups is recorded yet: nothing recovers by itself.
+                "recovery": {"mode": "manual", "reason": "no agreement to wake-ups is recorded", "attempts": 0,
+                             "max_attempts": 3, "exhausted": False},
+                "limit_scope": None,
             },
         })
+        self.assertEqual(state["policy"], models.default_policy())
+        self.assertEqual(state["recovery"], {**models.new_recovery(), "last_models": {"planner": "fable"}})
+        self.assertEqual(self.events("policy_recorded"),
+                         [{**self.events("policy_recorded")[0], "mode": "auto", "recovery": "auto", "origins": {}}])
+        self.assertEqual((result.action["inputs"]["model"], result.action["inputs"]["model_fallbacks"]),
+                         ("fable", ["opus", "sonnet"]))
         self.assertEqual((issued["id"], issued["action"], issued["phase_id"], issued["count"]),
                          ("survey-r1", "SURVEY", None, 1))
         self.assertEqual(seconds_between(issued["at"], issued["deadline"]), leases_module.AGENT_SECONDS)

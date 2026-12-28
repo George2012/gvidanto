@@ -7,13 +7,15 @@ module does no input or output.
 
 from __future__ import annotations
 
+import copy
 import re
 from typing import Any
 
+from gvidanto import models
 from gvidanto.clock import compact, is_time, parse_time, seconds_between
 from gvidanto.errors import StateError, ValidationError
 
-SCHEMA = 6
+SCHEMA = 7
 #: The highest number the store gives a journal entry (``seq``); a larger one was not written by the store.
 MAX_SEQ = 2**53
 
@@ -129,6 +131,8 @@ _TOP_LEVEL = {
     "limit": (dict, type(None)),
     "answers": list,
     "wakeups": dict,
+    "policy": (dict, type(None)),
+    "recovery": dict,
 }
 
 #: Loop protection (R-WAIT-9): the defaults and the bounds of each counter.
@@ -198,7 +202,10 @@ ANSWER_CHOICES = ("fix", "stop-phase")
 #: findings an expert rejected that wait for an updated verdict.
 _DISPUTE_KEYS = {"pending", "results", "contested", "count"}
 _ISSUED_KEYS = {"id", "action", "phase_id", "at", "last_at", "deadline", "count"}
-_LIMIT_KEYS = {"at", "until", "revision"}
+#: A recorded usage limit: when it was recorded, the reset time when one is known, the revision of
+#: the action that was out, what it covers (``models.LIMIT_SCOPES``), who recorded it
+#: (``models.LIMIT_SOURCES``) and, for a record of a hook, the session whose turn ended.
+_LIMIT_KEYS = {"at", "until", "revision", "scope", "source", "session"}
 #: What a phase record keeps of its merge, once the gate allowed it.
 _MERGE_KEYS = {"head", "base", "method", "merge_sha", "merged_at", "external"}
 #: What a phase record keeps of the check after its merge.
@@ -333,8 +340,14 @@ def new_state(
     merge_method: str | None = None,
     loop: dict[str, Any] | None = None,
     target_checks: str = "auto",
+    policy: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """The state of a run that has just been started."""
+    """The state of a run that has just been started.
+
+    ``policy`` is the snapshot of the settings the run was started with
+    (``gvidanto.models``); without one the run gets the built-in policy.
+    Only a run of an earlier schema has none.
+    """
     state: dict[str, Any] = {
         "schema": SCHEMA,
         "project_id": project_id,
@@ -373,6 +386,8 @@ def new_state(
         "limit": None,
         "answers": [],
         "wakeups": {"observed": 0, "last_at": None, "complete": True},
+        "policy": copy.deepcopy(policy) if policy is not None else models.default_policy(),
+        "recovery": models.new_recovery(),
     }
     return validate_state(state)
 
@@ -873,6 +888,10 @@ def upgrade(value: Any) -> Any:
     wait nor a deadline, kept no wait of a phase and counted no wake-up: a
     stored wait gets the actor of its state and no deadline, every phase no
     wait, and the count of wake-ups starts at zero, marked as incomplete.
+    Schema 6 had no model policy and no record of models passed over: the
+    run gets no policy (``None``: no model is named for an agent and a usage
+    limit is left only by ``resume``, as before) and an empty record; a
+    recorded limit covers an unknown scope and was recorded by the owner.
     Anything else is returned as it is, for :func:`validate_state` to judge.
     """
     if isinstance(value, dict) and value.get("schema") == 1 and "operations" not in value and "lease" not in value:
@@ -998,6 +1017,19 @@ def upgrade(value: Any) -> Any:
                 was = wait.get("state")
                 actor = _WAIT_ACTOR.get(was, "owner") if isinstance(was, str) else "owner"
                 value["wait"] = {**wait, "actor": actor, "deadline": None}
+    if isinstance(value, dict) and value.get("schema") == 6:
+        limit = value.get("limit")
+        if (
+            not {"policy", "recovery"} & set(value)
+            and (limit is None or (isinstance(limit, dict) and not {"scope", "source", "session"} & set(limit)))
+        ):
+            value = dict(value)
+            value["schema"] = 7
+            # Nothing is added to a run under way: it names no model and recovers from no limit by itself.
+            value["policy"] = None
+            value["recovery"] = models.new_recovery()
+            if limit is not None:
+                value["limit"] = {**limit, "scope": "unknown", "source": "owner", "session": None}
     return value
 
 
@@ -1135,6 +1167,21 @@ def validate_state(value: Any) -> dict[str, Any]:
             problems.append("limit.until: expected a time or null")
         if not _is(limit["revision"], int) or limit["revision"] < 0:
             problems.append("limit.revision: expected a number from 0")
+        if limit["scope"] not in models.LIMIT_SCOPES:
+            problems.append(f"limit.scope: expected one of {', '.join(models.LIMIT_SCOPES)}")
+        if limit["source"] not in models.LIMIT_SOURCES:
+            problems.append(f"limit.source: expected one of {', '.join(models.LIMIT_SOURCES)}")
+        if limit["session"] is not None and not is_owner_id(limit["session"]):
+            problems.append("limit.session: expected a session identifier or null")
+        elif limit["source"] == "hook" and limit["session"] is None:
+            problems.append("limit.session: a limit recorded by a hook names the session whose turn ended")
+        if limit["scope"] == "model" and value["policy"] is None:
+            problems.append("limit.scope: a run without a model policy records no limit of a model")
+    if value["policy"] is not None:
+        problems.extend(models.policy_problems(value["policy"]))
+    problems.extend(models.recovery_problems(value["recovery"]))
+    if value["policy"] is None and value["recovery"] != models.new_recovery():
+        problems.append("recovery: a run without a model policy records nothing here")
 
     seen_keys: set[str] = set()
     for index, item in enumerate(value["operations"]):

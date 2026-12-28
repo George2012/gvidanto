@@ -23,7 +23,7 @@ import unittest.mock
 from pathlib import Path
 
 import _support  # noqa: F401
-from gvidanto import cli, demo, handover, report
+from gvidanto import cli, demo, handover, models, report
 from gvidanto import state as state_module
 from gvidanto.clock import seconds_between, shifted
 from gvidanto.engine import BLOCKS, Engine
@@ -316,6 +316,352 @@ class RecordsTest(RecordsCase):
         run = self.run_of(snapshot)
         self.assertEqual(run["recovery"]["duplicate_merges"], 1)
         self.assertIn("duplicate_merges", [item["code"] for item in run["observations"]])
+
+
+class ModelsAndRecoveryTest(RecordsCase):
+    """The model and recovery records of a run: counted from the journal, shown as the run's own policy
+    snapshot asks, and shared as counts and fixed words only."""
+
+    EVENTS = (
+        {"event": "limit_recorded", "until": None, "scope": "unknown", "source": "hook"},
+        {"event": "limit_recovered", "path": "wake-up", "attempt": 1, "scope": "unknown", "source": "hook",
+         "waited_seconds": 4200, "until_recorded": False},
+        {"event": "model_skipped", "model": "fable", "reason": "limit", "until": "2030-01-01T11:00:00Z", "tries": 1},
+        {"event": "model_switched", "role": "implementer", "from": "fable", "to": "opus", "reason": "fallback"},
+        {"event": "model_used", "id": "a1", "action": "IMPLEMENT", "role": "implementer", "requested": "opus",
+         "model": "opus", "source": "reported"},
+        {"event": "model_switched", "role": "implementer", "from": "opus", "to": "fable", "reason": "returned"},
+        {"event": "interruption_recorded", "kind": "server_error", "source": "hook"},
+        {"event": "limit_recorded", "until": None, "scope": "shared", "source": "owner"},
+        {"event": "limit_cleared"},
+    )
+
+    def with_events(self, events: tuple = EVENTS, **reports: object) -> dict:
+        """The demo's records with ``events`` put before its last entry, numbered like the store numbers."""
+        snapshot = self.snapshot()
+        lines = [json.loads(line) for line in self.lines(snapshot)]
+        last = lines.pop()
+        for event in events:
+            lines.append({**event, "at": last["at"], "v": last["v"], "revision": last["revision"]})
+        lines.append(last)
+        for number, entry in enumerate(lines, start=1):
+            entry["seq"] = number
+        snapshot["files"]["events.jsonl"] = b"".join(json.dumps(entry).encode() + b"\n" for entry in lines)
+        state = json.loads(snapshot["files"]["state.json"])
+        state["policy"]["reports"].update(reports)
+        state["recovery"]["manager"] = {"model": "opus", "source": "reported", "session": "s-1", "at": NOW}
+        snapshot["files"]["state.json"] = json.dumps(state).encode()
+        return snapshot
+
+    def text(self, snapshot: dict) -> str:
+        return report.render(report.build([snapshot], now=NOW, version="0.1.0"))
+
+    def test_a_run_without_such_events_reads_as_it_did_before(self) -> None:
+        found = report.build([self.snapshot()], now=NOW, version="0.1.0")
+        run = found["runs"][0]
+        self.assertEqual(run["models"]["policy"], {"mode": "auto", "recovery": "auto"})
+        self.assertEqual(run["display"], {"detail": "standard", "model_switches": True, "recovery_time": True})
+        text = report.render(found)
+        self.assertNotIn("Models and recovery", text)
+        self.assertNotIn("Model and recovery events", text)
+        # The text without the new records at all is the text of before: nothing was added to it.
+        before = copy.deepcopy(found)
+        for key in ("models", "display"):
+            del before["runs"][0][key]
+        self.assertEqual(report.render(before), text)
+        # Asking for every detail adds nothing either, as there is nothing to list.
+        detailed = self.with_events((), detail="detailed")
+        self.assertEqual(self.text(detailed), text)
+
+    def test_the_counts_come_from_the_journal(self) -> None:
+        section = self.run_of(self.with_events())["models"]
+        self.assertTrue(section["complete"])
+        self.assertEqual(section["switches"], {"fallback": 1, "returned": 1})
+        self.assertEqual(section["skipped"], {"limit": 1, "unavailable": 0, "paid": 0})
+        self.assertEqual(section["limits"], {"recorded": 2, "by_scope": {"unknown": 1, "shared": 1, "model": 0},
+                                             "by_source": {"owner": 1, "hook": 1, "derived": 0}})
+        self.assertEqual(section["recoveries"], {"wake_up": 1, "native": 0, "owner_resume": 1, "result": 0})
+        self.assertEqual((section["recovery_attempts"], section["exhausted"]), (1, False))
+        self.assertEqual(section["limit_wait"], {"seconds": 4200, "basis": "recoveries"})
+        self.assertEqual(section["interruptions"], {"total": 1, "by_kind": {"server_error": 1}})
+        self.assertEqual(section["used"], {"evidence": "reported", "reports": 1, "differs_from_requested": 0,
+                                           "by_role": [{"role": "implementer", "model": "opus", "count": 1}]})
+        self.assertEqual(section["manager"], {"model": "opus", "source": "reported"})
+        self.assertEqual(section["owner"], {"manual_limit_records": 1, "resumes_ending_limit": 1})
+        self.assertEqual([item["event"] for item in section["events"]],
+                         ["limit_recorded", "limit_recovered", "model_skipped", "model_switched", "model_switched",
+                          "interruption_recorded", "limit_recorded", "limit_cleared"])
+        self.assertNotIn("verified", json.dumps(section))
+
+    def test_the_measured_wait_is_used_and_never_added_to_the_recoveries(self) -> None:
+        state = json.loads(self.snapshot()["files"]["state.json"])
+        entries = [{"event": "limit_recovered", "path": "native", "attempt": 1, "waited_seconds": 4200}]
+        measured = report._models(state, entries, {"waits": {"WAIT_LIMIT": 3600}}, complete=True)
+        self.assertEqual(measured["limit_wait"], {"seconds": 3600, "basis": "waits"})
+        self.assertEqual(measured["recoveries"]["native"], 1)
+        nothing = report._models(state, [], {"waits": {}}, complete=True)
+        self.assertEqual(nothing["limit_wait"], {"seconds": 0, "basis": "waits"})
+
+    def test_what_a_partial_journal_does_not_show_is_unknown_not_zero(self) -> None:
+        snapshot = self.with_events()
+        lines = self.lines(snapshot)
+        snapshot["files"]["events.jsonl"] = b"\n".join(lines[2:]) + b"\n"  # the first lines were lost
+        section = self.run_of(snapshot)["models"]
+        self.assertFalse(section["complete"])
+        self.assertEqual(section["switches"], {"fallback": 1, "returned": 1})  # what was seen is counted
+        self.assertEqual(section["skipped"], {"limit": 1, "unavailable": None, "paid": None})
+        self.assertIsNone(section["recoveries"]["native"])
+        missing = self.snapshot()
+        del missing["files"]["events.jsonl"]
+        section = self.run_of(missing)["models"]
+        self.assertEqual(section["limits"]["recorded"], None)
+        self.assertEqual((section["recovery_attempts"], section["exhausted"]), (None, None))
+        self.assertEqual(section["limit_wait"], {"seconds": None, "basis": None})
+        self.assertEqual(section["policy"]["mode"], "auto")  # the state still says what was chosen
+        report.share(report.build([missing], now=NOW, version="0.1.0"))
+
+    def test_exhausted_recovery_is_read_from_the_journal_or_the_state(self) -> None:
+        snapshot = self.with_events(({"event": "recovery_exhausted", "attempts": 3},))
+        section = self.run_of(snapshot)["models"]
+        self.assertTrue(section["exhausted"])
+        self.assertEqual(section["events"][0], {"event": "recovery_exhausted", "at": section["events"][0]["at"],
+                                                "attempts": 3})
+        self.assertNotIn("Models and recovery", self.text(snapshot))  # nothing else happened: no block
+        state = json.loads(self.snapshot()["files"]["state.json"])
+        state["recovery"]["exhausted"] = True
+        self.assertTrue(report._models(state, [], {"waits": {}}, complete=False)["exhausted"])
+
+    def test_a_run_from_before_the_policy_shows_nothing_new(self) -> None:
+        snapshot = self.with_events()
+        state = json.loads(snapshot["files"]["state.json"])
+        state["policy"] = None
+        state["recovery"] = models.new_recovery()  # a run without a policy records nothing there
+        snapshot["files"]["state.json"] = json.dumps(state).encode()
+        run = self.run_of(snapshot)
+        self.assertTrue(run["readable"])
+        self.assertEqual(run["models"]["policy"], {"mode": "none", "recovery": None})
+        self.assertIsNone(run["models"]["exhausted"])
+        self.assertEqual(run["display"]["detail"], "standard")
+        self.assertEqual(run["models"]["limits"]["recorded"], 2)  # the JSON form still counts what is recorded
+        self.assertNotIn("Models and recovery", self.text(snapshot))
+        plain = self.with_events(())
+        plain["files"]["state.json"] = snapshot["files"]["state.json"]
+        self.assertEqual([line for line in self.text(snapshot).splitlines() if not line.startswith("Journal:")],
+                         [line for line in self.text(plain).splitlines() if not line.startswith("Journal:")])
+
+    def test_an_old_limit_record_without_scope_or_source(self) -> None:
+        section = self.run_of(self.with_events(({"event": "limit_recorded", "until": None},)))["models"]
+        self.assertEqual(section["limits"]["by_scope"], {"unknown": 1, "shared": 0, "model": 0})
+        self.assertEqual(section["limits"]["by_source"], {"owner": 0, "hook": 0, "derived": 0})
+        self.assertEqual(section["owner"]["manual_limit_records"], 1)
+
+    def test_a_wait_for_models_that_a_result_ended_is_shown_as_ended(self) -> None:
+        events = ({"event": "limit_recorded", "until": None, "scope": "model", "source": "owner"},
+                  {"event": "model_wait_ended"})
+        snapshot = self.with_events(events, detail="detailed")
+        section = self.run_of(snapshot)["models"]
+        self.assertEqual(section["recoveries"], {"wake_up": 0, "native": 0, "owner_resume": 0, "result": 1})
+        self.assertEqual(section["owner"]["resumes_ending_limit"], 0)
+        text = self.text(snapshot)
+        self.assertIn("the result that was out 1;", text)
+        self.assertIn("usage limit ended by the result that was out.", text)
+        self.assertIn("1 usage limit(s) recorded, 1 ended", self.text(self.with_events(events, detail="brief")))
+
+    def test_a_wait_the_module_derived_is_no_record_of_the_owner(self) -> None:
+        derived = {"event": "limit_recorded", "until": None, "scope": "model", "source": "owner", "derived": True}
+        section = self.run_of(self.with_events((derived,)))["models"]
+        self.assertEqual(section["limits"]["by_source"], {"owner": 0, "hook": 0, "derived": 1})
+        self.assertEqual(section["owner"]["manual_limit_records"], 0)
+
+    def test_the_standard_text(self) -> None:
+        text = self.text(self.with_events())
+        self.assertIn("Models and recovery (a model is shown as the Manager or a hook reported it; Gvidanto "
+                      "cannot verify it):", text)
+        self.assertIn("- Policy: model choice auto, recovery after a usage limit auto.", text)
+        self.assertIn("- Models: 1 switch(es) to a fallback, 1 back to the preferred model; passed over: 1 for a "
+                      "usage limit, 0 as unavailable, 0 as needing paid credits. Reported as used: implementer "
+                      "opus (1). Manager session: opus (reported).", text)
+        self.assertIn("- Usage limits: 2 recorded (scope: 1 unknown, 1 shared, 0 model; recorded by: 1 owner, "
+                      "1 hook, 0 derived); ended by: a wake-up 1, the session itself 0, the owner's resume 1, "
+                      "the result that was out 0; 1 automatic "
+                      "attempt(s), automatic recovery not given up. Waited at usage limits: 1 h 10 min.", text)
+        self.assertIn("- Interruptions noted: 1 server_error.", text)
+        self.assertNotIn("Model and recovery events", text)
+        self.assertIn("| Phase | Stage |", text)
+        self.assertLess(text.index("Models and recovery"), text.index("Journal:"))
+
+    def test_the_brief_text(self) -> None:
+        text = self.text(self.with_events(detail="brief"))
+        self.assertIn("- Class: simulation. Outcome: successful.", text)
+        self.assertIn("- Phases: 2 of 2 done", text)
+        self.assertIn("- Models and recovery (as reported, not verified): 2 model switch(es), 1 model(s) passed "
+                      "over, 2 usage limit(s) recorded, 2 ended, waited 1 h 10 min, 1 interruption(s) noted.", text)
+        for absent in ("| Phase |", "Journal:", "- Reviews:", "- Time:", "Observed:", "- Policy:"):
+            self.assertNotIn(absent, text)
+        plain = self.text(self.with_events((), detail="brief"))
+        self.assertNotIn("Models and recovery", plain)
+        # The stop and the next step stay in the brief text.
+        stopped = RecordsTest.stopped(self)
+        state = json.loads(stopped["files"]["state.json"])
+        state["policy"]["reports"]["detail"] = "brief"
+        stopped["files"]["state.json"] = json.dumps(state).encode()
+        text = self.text(stopped)
+        self.assertIn("Stopped (BLOCKED, code merge_right). Next: the owner.", text)
+        self.assertIn(BLOCKS["merge_right"].recommendation, text)
+        self.assertNotIn("CANARY", text)
+
+    def test_the_detailed_text_lists_the_events_in_order(self) -> None:
+        text = self.text(self.with_events(detail="detailed"))
+        self.assertIn("- Models: 1 switch(es) to a fallback", text)
+        listed = text[text.index("Model and recovery events, in the order of the journal:"):text.index("Journal:")]
+        expected = (
+            "usage limit recorded, scope unknown, by hook.",
+            "usage limit ended by a wake-up, attempt 1, scope unknown, after 1 h 10 min.",
+            "fable passed over (limit), try 1, recorded reset 2030-01-01T11:00:00Z.",
+            "implementer switched from fable to opus (fallback).",
+            "implementer switched from opus to fable (returned).",
+            "interruption noted: server_error.",
+            "usage limit recorded, scope shared, by owner.",
+            "usage limit ended by the owner's resume.",
+        )
+        places = [listed.index(item) for item in expected]
+        self.assertEqual(places, sorted(places))
+        self.assertEqual(listed.count("\n- "), len(expected))
+
+    def test_the_display_choices_hide_lines_and_never_change_the_records(self) -> None:
+        full = self.run_of(self.with_events())
+        quiet = self.with_events(detail="detailed", model_switches=False, recovery_time=False)
+        text = self.text(quiet)
+        for absent in ("- Models:", "switched from", "passed over", "Waited at usage limits", "after 1 h",
+                       "Manager session", "Reported as used"):
+            self.assertNotIn(absent, text)
+        self.assertIn("- Usage limits: 2 recorded", text)
+        self.assertIn("usage limit ended by a wake-up, attempt 1, scope unknown.", text)
+        run = self.run_of(quiet)
+        self.assertEqual(run["display"], {"detail": "detailed", "model_switches": False, "recovery_time": False})
+        self.assertEqual(run["models"], full["models"])  # the JSON form holds everything either way
+        brief = self.text(self.with_events(detail="brief", model_switches=False, recovery_time=False))
+        self.assertIn("- Models and recovery (as reported, not verified): 2 usage limit(s) recorded, 2 ended, "
+                      "1 interruption(s) noted.", brief)
+        # Only switches were recorded and their lines are off: there is nothing left to show.
+        only = self.text(self.with_events(self.EVENTS[2:6], model_switches=False))
+        self.assertNotIn("Models and recovery", only)
+        self.assertIn("Models and recovery", self.text(self.with_events(self.EVENTS[2:6])))
+
+    def test_display_values_nobody_expected_fall_back_to_the_standard(self) -> None:
+        state = json.loads(self.snapshot()["files"]["state.json"])
+        for reports in ("x", None, {"detail": CANARY, "model_switches": "no", "recovery_time": 0}):
+            state["policy"] = {**state["policy"], "reports": reports}
+            self.assertEqual(report._display(state),
+                             {"detail": "standard", "model_switches": True, "recovery_time": True})
+
+    def test_each_run_of_a_comparison_uses_its_own_snapshot(self) -> None:
+        found = report.build([self.with_events(detail="brief"), self.with_events(detail="detailed"),
+                              self.with_events()], now=NOW, version="0.1.0")
+        self.assertEqual([run["display"]["detail"] for run in found["runs"]], ["brief", "detailed", "standard"])
+        first, second, third = report.render(found).split("\n## Run ")[1:]
+        self.assertNotIn("| Phase |", first)
+        self.assertIn("Model and recovery events", second)
+        self.assertIn("- Usage limits:", third)
+        self.assertNotIn("Model and recovery events", third)
+
+    def test_values_outside_the_vocabularies_are_dropped(self) -> None:
+        """Nothing a record holds is repeated unless it is a fixed word: a field somebody wrote is data."""
+        snapshot = self.with_events((
+            {"event": "model_switched", "role": CANARY, "from": CANARY, "to": "opus", "reason": CANARY, "note": CANARY},
+            {"event": "model_skipped", "model": CANARY, "reason": "limit", "until": CANARY, "tries": CANARY},
+            {"event": "limit_recorded", "scope": CANARY, "source": CANARY, "until": CANARY},
+            {"event": "limit_recovered", "path": CANARY, "attempt": CANARY, "scope": ["x"], "waited_seconds": -5},
+            {"event": "limit_recovered", "path": ["wake-up"], "waited_seconds": True},
+            {"event": "interruption_recorded", "kind": CANARY, "source": CANARY},
+            {"event": "model_used", "role": CANARY, "model": CANARY, "requested": CANARY},
+            {"event": "model_used", "role": "reviewer", "model": "customer-model-x", "requested": "opus"},
+            {"event": "recovery_exhausted", "attempts": CANARY},
+        ), detail="detailed")
+        found = report.build([snapshot], now=NOW, version="0.1.0")
+        run = found["runs"][0]
+        self.assertTrue(run["readable"])
+        section = run["models"]
+        self.assertEqual(section["switches"], {"fallback": 0, "returned": 0})
+        self.assertEqual(section["skipped"]["limit"], 1)
+        self.assertEqual(section["limits"]["by_scope"], {"unknown": 0, "shared": 0, "model": 0})
+        self.assertEqual(section["recoveries"], {"wake_up": 0, "native": 0, "owner_resume": 0, "result": 0})
+        self.assertEqual(section["interruptions"], {"total": 0, "by_kind": {}})
+        self.assertEqual((section["used"]["by_role"], section["used"]["reports"]), ([], 2))
+        self.assertEqual(section["limit_wait"]["seconds"], 0)
+        # The state is validated before it is read; a record of the Manager's model that is not of the
+        # vocabulary is still not shown, should one ever get there.
+        state = json.loads(snapshot["files"]["state.json"])
+        state["recovery"]["manager"] = {"model": CANARY, "source": "reported", "session": CANARY, "at": NOW}
+        self.assertIsNone(report._models(state, [], {"waits": {}}, complete=True)["manager"])
+        for text in (report.render(found), json.dumps(found), json.dumps(report.share(found))):
+            self.assertNotIn("CANARY", text)
+            self.assertNotIn("customer-model-x", text)
+
+    def test_a_long_journal_lists_a_bounded_number_of_events(self) -> None:
+        many = tuple({"event": "interruption_recorded", "kind": "server_error", "source": "hook"}
+                     for _ in range(report.MAX_MODEL_EVENTS + 7))
+        snapshot = self.with_events(many, detail="detailed")
+        section = self.run_of(snapshot)["models"]
+        self.assertEqual((len(section["events"]), section["events_omitted"]), (report.MAX_MODEL_EVENTS, 7))
+        self.assertEqual(section["interruptions"]["total"], report.MAX_MODEL_EVENTS + 7)
+        self.assertIn("- 7 later event(s) are not listed.", self.text(snapshot))
+
+    def test_the_summary_shares_counts_and_fixed_words_only(self) -> None:
+        snapshot = self.with_events()
+        state = json.loads(snapshot["files"]["state.json"])
+        state["policy"]["models"] = {"mode": "custom", "priority": ["haiku", "sonnet"], "return_preferred": True}
+        state["policy"]["roles"]["reviewer"] = ["haiku"]
+        snapshot["files"]["state.json"] = json.dumps(state).encode()
+        found = report.build([snapshot], now=NOW, version="0.1.0")
+        self.assertEqual(found["runs"][0]["models"]["policy"]["mode"], "custom")
+        summary = report.share(found, env={"os": "linux", "python": "3.12"})
+        report.check_shareable(summary)
+        shared = summary["runs"][0]["models"]
+        self.assertEqual(shared, {
+            "switches": {"fallback": 1, "returned": 1},
+            "skipped": {"limit": 1, "unavailable": 0, "paid": 0},
+            "limits": {"recorded": 2, "by_scope": {"unknown": 1, "shared": 1, "model": 0},
+                       "by_source": {"owner": 1, "hook": 1, "derived": 0}},
+            "recoveries": {"wake_up": 1, "native": 0, "owner_resume": 1, "result": 0},
+            "recovery_attempts": 1,
+            "exhausted": False,
+            "limit_wait": "1-6 h",
+            "interruptions": {"total": 1, "by_kind": {"server_error": 1}},
+            "used_reports": 1,
+            "owner": {"manual_limit_records": 1, "resumes_ending_limit": 1},
+        })
+        text = json.dumps(summary)
+        # No alias, no order, no list of a role, no model of the Manager, no display choice, no time.
+        for word in ("fable", "opus", "sonnet", "haiku", "custom", "priority", "reviewer", "manager",
+                     "detail", "2030-", "4200"):
+            self.assertNotIn(word, text)
+
+    def test_a_summary_with_an_alias_or_free_text_is_refused(self) -> None:
+        summary = report.share(report.build([self.with_events()], now=NOW, version="0.1.0"))
+        shared = summary["runs"][0]["models"]
+        for change in (
+            {"preferred": "opus"},                      # an alias as a value
+            {"order": ["fable", "opus"]},               # the configured order
+            {"used": {"opus": 2}},                      # an alias as a field name
+            {"roles": {"reviewer": 1}},                 # a role as a field name
+            {"note": "the limit came back at noon"},    # free text
+            {"mode": "custom"},                         # a word of the private settings
+            {"recovery": "manual"},                     # the same: how the owner set recovery
+            {"limit_wait": "about an hour"},            # a duration that is not a bucket
+            {"limit_wait": 3600.5},
+        ):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                report.check_shareable({**summary, "runs": [{**summary["runs"][0], "models": {**shared, **change}}]})
+
+    def test_the_cli_carries_the_whole_section_whatever_the_display(self) -> None:
+        code, out = self.cli("--repo", str(self.demo_project), "--at", NOW, "--json")
+        self.assertEqual(code, cli.EXIT_OK)
+        run = json.loads(out)["report"]["runs"][0]
+        self.assertEqual(set(run["models"]), {
+            "policy", "complete", "switches", "skipped", "limits", "recoveries", "recovery_attempts", "exhausted",
+            "limit_wait", "interruptions", "used", "manager", "owner", "events", "events_omitted"})
+        self.assertEqual(set(run["display"]), {"detail", "model_switches", "recovery_time"})
 
 
 class ReviewFindingsTest(RecordsCase):
@@ -626,7 +972,7 @@ class ReviewRoundFourTest(RecordsCase):
         snapshot = self.snapshot()
         state = json.loads(snapshot["files"]["state.json"])
         state["schema"] = 3
-        for key in ("loop_limits", "issued", "limit", "answers", "wakeups"):
+        for key in ("loop_limits", "issued", "limit", "answers", "wakeups", "policy", "recovery"):
             state.pop(key, None)
         state["request"].pop("target_checks", None)
         for key in ("actor", "deadline"):
@@ -672,7 +1018,7 @@ class ReviewRoundFiveTest(RecordsCase):
         snapshot = self.snapshot()
         state = json.loads(snapshot["files"]["state.json"])
         state["schema"] = 3
-        for key in ("loop_limits", "issued", "limit", "answers", "wakeups"):
+        for key in ("loop_limits", "issued", "limit", "answers", "wakeups", "policy", "recovery"):
             state.pop(key, None)
         state["request"].pop("target_checks", None)
         for key in ("actor", "deadline"):

@@ -9,7 +9,8 @@ A Claude Code plugin. The repository root is the plugin root.
 | `.claude-plugin/plugin.json` | Plugin manifest. Its version equals `gvidanto.__version__`; it names the author, the icon and the links of the listing (D-105). |
 | `.claude-plugin/marketplace.json` | The repository as a marketplace named `gvidanto` with the one plugin (D-081). |
 | `.claude-plugin/icon.png` | Plugin icon (D-088), named by the manifest (D-105). |
-| `skills/<name>/SKILL.md` | User commands, invoked as `/gvidanto:<name>`. |
+| `skills/<name>/SKILL.md` | User commands, invoked as `/gvidanto:<name>`. `start`, `pause`, `resume` and `config` run only when the user types them. Each skill pre-approves a fixed list of launcher commands, never the whole launcher; only `config` approves `config` (D-121), and a test pins the lists. |
+| `hooks/hooks.json` | The plugin's hooks: `StopFailure` and `SessionStart`, each running `gvidanto hook` (D-120). They only record, for the session that holds a run, and ignore an event of a subagent or teammate. `docs/PRIVACY.md` lists the fields they use; it changes with them. |
 | `agents/<name>.md` | Role definitions, launched as `gvidanto:<name>`: `planner`, `implementer`, `reviewer`, and `expert` for disputes and analyses. |
 | `gvidanto/` | Control module: Python 3.11+, standard library only. |
 | `scripts/gvidanto.py` | Launcher. Skills call it through `${CLAUDE_PLUGIN_ROOT}`. |
@@ -30,11 +31,14 @@ A Claude Code plugin. The repository root is the plugin root.
 
 | Module | Role |
 | --- | --- |
-| `cli.py` | Commands: `doctor`, `actions`, `start`, `step`, `submit`, `status`, `pause`, `limit`, `resume`, `continue`, `answer`, `order`, `archive`, `report`, `demo`, `observe`, `package`, `acceptance`, `version`, `install-fallback`, `uninstall-fallback`. `start` takes `--merge-method`, `--store-public` and `--store-deploy-unknown` among its options; `limit` takes `--until`; `demo --handover` runs the handover scenario. |
+| `cli.py` | Commands: `doctor`, `actions`, `version`, `start`, `step`, `submit`, `status`, `pause`, `limit`, `model-report`, `resume`, `continue`, `answer`, `order`, `archive`, `report`, `demo`, `observe`, `package`, `acceptance`, `install-fallback`, `uninstall-fallback`, `config`, `hook`. `start` takes `--merge-method`, `--store-public`, `--store-deploy-unknown`, `--models`, `--strict-model` and `--recovery` among its options; `limit` takes `--until`, `--shared`, `--model` and `--reason`; `submit` takes `--model`; `start`, `step`, `submit`, `resume` and `continue` take `--manager-model`; `demo --handover` runs the handover scenario. |
 | `engine.py` | The pure rule `next_action`, the handlers of submissions, the module's own actions (push, pull request, merge gate, merge, check after the merge), the lease, pause, the usage limit, the identifiers of issued actions and recovery. |
+| `submissions.py` | The validators of a start request and of the Implementer's result, moved out of `engine.py` to keep it under the size limit. |
+| `models.py`, `recovery.py`, `hooks.py` | The model policy of a run as pure rules (aliases, the built-in order, modes, when a passed-over model is used again); the part of the engine that names a model for an agent action, records limits by scope and recovers from them (mixed into `Engine`); what a hook of the host tells the module. The module never selects or verifies a model and never touches billing (D-117 to D-120, D-123). |
+| `config.py`, `configcli.py` | The owner's settings: the closed list of keys and values, the layers (defaults, user, project, run options), the private store outside the project and the plugin, and the snapshot a start takes; the `config` command (D-121). |
 | `loop.py`, `expert.py` | Loop protection: failures with their fingerprints, diagnostic methods, the counters and what follows them; validation of the expert's dispute and analysis reports. |
 | `actions.py` | The closed list of actions and who performs each. |
-| `state.py`, `store.py`, `branchstore.py`, `render.py` | State schema; the local store under `<project>/.gvidanto/`; the store on a service branch; the generated `PLAN.md`, `DECISIONS.md`, `STATUS.md`. |
+| `state.py`, `store.py`, `branchstore.py`, `render.py` | State schema (7 since 0.3.0); the local store under `<project>/.gvidanto/`; the store on a service branch; the generated `PLAN.md`, `DECISIONS.md`, `STATUS.md`. |
 | `intake.py`, `survey.py`, `plan.py`, `review.py`, `agentio.py` | Mode detection; questions, answers and rights; plan and review-report validation; reading an agent's result. |
 | `briefs.py`, `guide.py` | Texts for the agents and for the Manager. |
 | `workspace.py`, `verify.py` | The allowed Git writes, the phase work tree, clean checkouts; running the agreed checks. |
@@ -89,10 +93,13 @@ into `tests/test_engine_prepare.py`, `test_engine_execute.py`,
 `test_engine_merge.py`, `test_engine_store.py` and `test_engine_loop.py`,
 with `test_engine_modes.py`, `test_engine_storage.py` and
 `test_engine_concurrency.py` for what a second `start` may do, where a task
-is kept and what two sessions of one checkout leave to each other
-(`-p "test_engine_*.py"` runs all eight); their scenarios and doubles are in
-`tests/_engine_support.py`. A new engine test goes into the module of its
-behaviour, and no source file reaches 256 KiB: the plugin directory flags
+is kept and what two sessions of one checkout leave to each other,
+and `test_engine_recovery.py` for models, limits and recovery
+(`-p "test_engine_*.py"` runs all nine); their scenarios and doubles are in
+`tests/_engine_support.py`. The model rules are tested in
+`tests/test_models.py`, the settings in `tests/test_config.py` and
+`tests/test_configcli.py`, the hooks in `tests/test_hooks.py`. A new engine
+test goes into the module of its behaviour, and no source file reaches 256 KiB: the plugin directory flags
 such a file for review, and a test keeps the limit.
 
 ## Rules of this repository
@@ -110,6 +117,9 @@ such a file for review, and a test keeps the limit.
   of its own (D-062).
 - What a user wrote travels in files. A command line holds only values the
   module made itself.
+- Settings are a closed vocabulary (`gvidanto/config.py`), stored outside the
+  repository and the plugin. No test may read the developer's own settings:
+  `tests/_support.py` sets `GVIDANTO_CONFIG_HOME` to a temporary directory.
 - Every handler of the engine works on a copy and saves once; a refused
   submission changes no byte of the run. Every module action can be repeated
   after an interruption.

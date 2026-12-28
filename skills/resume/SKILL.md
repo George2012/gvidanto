@@ -3,9 +3,33 @@ name: resume
 description: Continue the Gvidanto project of this repository from its saved state. Use when the user runs /gvidanto:resume, or asks to continue, resume or wake up the Gvidanto project, also in a new session.
 disable-model-invocation: true
 allowed-tools:
-  - Bash(python3 "${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py" *)
-  - Bash(python "${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py" *)
-  - Bash(py -3 "${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py" *)
+  - Bash(python3 "${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py" start *)
+  - Bash(python "${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py" start *)
+  - Bash(py -3 "${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py" start *)
+  - Bash(python3 "${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py" step *)
+  - Bash(python "${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py" step *)
+  - Bash(py -3 "${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py" step *)
+  - Bash(python3 "${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py" submit *)
+  - Bash(python "${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py" submit *)
+  - Bash(py -3 "${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py" submit *)
+  - Bash(python3 "${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py" resume *)
+  - Bash(python "${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py" resume *)
+  - Bash(py -3 "${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py" resume *)
+  - Bash(python3 "${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py" answer *)
+  - Bash(python "${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py" answer *)
+  - Bash(py -3 "${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py" answer *)
+  - Bash(python3 "${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py" order *)
+  - Bash(python "${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py" order *)
+  - Bash(py -3 "${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py" order *)
+  - Bash(python3 "${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py" archive *)
+  - Bash(python "${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py" archive *)
+  - Bash(py -3 "${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py" archive *)
+  - Bash(python3 "${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py" model-report *)
+  - Bash(python "${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py" model-report *)
+  - Bash(py -3 "${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py" model-report *)
+  - Bash(python3 "${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py" status *)
+  - Bash(python "${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py" status *)
+  - Bash(py -3 "${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py" status *)
 ---
 
 # Gvidanto resume
@@ -28,6 +52,14 @@ python3 "${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py" resume --repo "${CLAUDE_PROJ
 When the answer says that several service branches hold a run and asks for
 `--target`, ask the user which one, then add `--target` with that name, taken
 from the list in the message, to the same command.
+
+If your system prompt or the host states which model this session runs on,
+add `--manager-model` with that identifier (for example
+`--manager-model "claude-opus-5-6"`, in double quotes) before `--json`. Leave the option out when
+the model is not stated; never guess. The module records it as reported: it
+cannot switch or verify the model of a session. For the later commands
+of the run, `guide` says where the same option may be added; add nothing else
+to a command `guide` names.
 
 The module answers with one JSON object.
 
@@ -81,3 +113,8 @@ Rules that hold for every action:
   or background work.
 - When the module rejects a submission, show the reason. Do not edit the
   state files and do not retry with invented content.
+- An agent action may name a model (`inputs.model`): pass it to the agent
+  tool as `guide` says and never pick a model yourself. When the host refuses
+  that model or says its usage limit is reached, run the command `guide`
+  names for that case and follow its answer. Never accept a prompt to enable
+  or spend paid usage credits.

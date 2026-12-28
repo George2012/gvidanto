@@ -29,12 +29,12 @@ from unittest import mock
 import _support  # noqa: F401
 from _support import ROOT, FakeClock, real_git
 
-from gvidanto import actions, proc, workspace
+from gvidanto import actions, models, proc, workspace
 from gvidanto.branchstore import BranchStore
 from gvidanto.errors import GvidantoError, StateError
 from gvidanto import engine as engine_module
 from gvidanto.engine import Engine
-from gvidanto.state import new_phase_exec, new_state, validate_state
+from gvidanto.state import LOOP_DEFAULTS, new_phase_exec, new_state, validate_state
 from gvidanto.store import LocalStore
 
 #: Git settings that keep the user's and the machine's configuration out of a test.
@@ -233,11 +233,75 @@ class FlakyStore(LocalStore):
         return super().save(state, **options)
 
 
+class FakeResolved:
+    """The settings of one start, with the interface the engine uses of ``gvidanto.config.Resolved``."""
+
+    def __init__(self, values: dict[str, Any], origins: dict[str, str]) -> None:
+        self.values, self.origins, self.problems = values, origins, []
+
+    def policy(self) -> dict[str, Any]:
+        policy = models.default_policy()
+        values = self.values
+        if "models.strict" in values:
+            policy["models"].update(mode="strict", priority=[values["models.strict"]])
+        elif "models.priority" in values:
+            policy["models"].update(mode="custom", priority=list(values["models.priority"]))
+        if "models.return_preferred" in values:
+            policy["models"]["return_preferred"] = values["models.return_preferred"]
+        for role in models.ROLES:
+            if f"roles.{role}" in values:
+                policy["roles"][role] = list(values[f"roles.{role}"])
+        for key in ("auto", "max_attempts", "cooldown_minutes"):
+            if f"recovery.{key}" in values:
+                policy["recovery"][key] = values[f"recovery.{key}"]
+        return policy
+
+    def merge_method(self) -> str | None:
+        found = self.values.get("workflow.merge_method", "auto")
+        return None if found == "auto" else found
+
+    def target_checks(self) -> str:
+        return self.values.get("workflow.target_checks", "auto")
+
+    def loop(self) -> dict[str, int]:
+        return {name: self.values.get(f"limits.{name}", default) for name, default in LOOP_DEFAULTS.items()}
+
+
+class FakeSettings:
+    """Stands in for ``gvidanto.config.resolve``: saved settings under the options of one start.
+
+    ``saved`` maps a setting to its value; ``origin`` is the layer they come
+    from. ``error`` is raised instead, as a settings file that cannot be read.
+    """
+
+    def __init__(self, saved: dict[str, Any] | None = None, origin: str = "user",
+                 error: BaseException | None = None) -> None:
+        self.saved, self.origin, self.error = dict(saved or {}), origin, error
+        self.calls: list[tuple[Path, dict[str, Any]]] = []
+
+    def __call__(self, project: Path, explicit: dict[str, Any]) -> FakeResolved:
+        self.calls.append((Path(project), copy.deepcopy(explicit)))
+        if self.error is not None:
+            raise self.error
+        origins = {**{key: self.origin for key in self.saved}, **{key: "run" for key in explicit}}
+        return FakeResolved({**copy.deepcopy(self.saved), **copy.deepcopy(explicit)}, origins)
+
+
 # -- the doubles of the roles ------------------------------------------------------
 
 
+def before_schema_7(stored: dict[str, Any]) -> dict[str, Any]:
+    """A stored state without what schema 7 added, as schema 6 left it: no model policy, no record of models."""
+    stored.pop("policy", None)
+    stored.pop("recovery", None)
+    for key in ("scope", "source", "session"):
+        (stored["limit"] or {}).pop(key, None)
+    return stored
+
+
 def before_schema_6(stored: dict[str, Any]) -> dict[str, Any]:
-    """A stored state without what schema 6 added, as schema 5 and every earlier one left it."""
+    """A stored state without what schemas 6 and 7 added, as schema 5 and every earlier one left it."""
+    before_schema_7(stored)
     stored.pop("wakeups", None)
     stored["request"].pop("target_checks", None)
     for key in ("actor", "deadline"):
@@ -459,6 +523,8 @@ class Scenario(unittest.TestCase):
     push = False
     #: The owner's answer about wake-ups when the rights are granted: ``grant``, or ``refuse`` for manual operation.
     wakeups = "grant"
+    #: The saved settings every engine of the scenario resolves a start with (``FakeSettings``); ``None``: the defaults.
+    settings: Any = None
 
     def setUp(self) -> None:
         self.base = Path(tempfile.mkdtemp(prefix="gvidanto тест é ")).resolve()
@@ -484,6 +550,8 @@ class Scenario(unittest.TestCase):
         options.setdefault("wait_limit", 0.0)
         options.setdefault("sleep", lambda seconds: None)
         options.setdefault("plugin_root", ROOT)
+        if self.settings is not None:
+            options.setdefault("settings", self.settings)
         return Engine(self.project, clock=self.clock, ids=self.ids, **options)
 
     def github_origin(self, url: str = "https://github.com/example/reports.git") -> None:

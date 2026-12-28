@@ -19,6 +19,14 @@ fixed codes, and the shareable summary (:func:`share`) shows only counts,
 fixed codes, the version, the class of the environment and duration
 buckets. A run on a service branch is read through Git from one commit of
 the branch, as ``status`` reads it.
+
+The models, usage limits and recoveries of a run are counted from the same
+records (``models`` of a run). A model is shown as the Manager or a hook
+reported it, never as verified. How much of this the text shows is the
+choice the run's own policy snapshot holds (brief, standard or detailed,
+with or without the model lines and the waiting times); the JSON form
+holds all of it either way, and the shareable summary only its counts and
+fixed words: no model order, no list of a role, no alias.
 """
 
 from __future__ import annotations
@@ -28,6 +36,7 @@ import re
 import sys
 from typing import Any, Iterable
 
+from gvidanto import models as model_rules
 from gvidanto.clock import is_time, seconds_between
 from gvidanto.state import MAX_SEQ, upgrade, validate_state
 
@@ -103,17 +112,43 @@ EVENT_NAMES = frozenset({
     "answers_recorded", "archived", "block_rechecked", "blocked", "continued", "diagnostic_method_assigned",
     "dispute_decided", "dispute_opened", "dispute_retried", "execution_ordered", "failure_recorded",
     "fix_round_granted", "gate_checked", "implemented", "implementer_blocked", "language_changed",
-    "lease_released", "lease_taken", "limit_cleared", "limit_recorded", "manual_edit_preserved",
-    "merge_found", "merge_not_sent", "merged", "owner_answered", "pause_requested", "phase_done",
-    "phase_prepared", "plan_recorded", "plan_shown", "post_merge_checked", "pr_opened", "pr_updated",
-    "questions_asked", "result_refused", "result_repaired", "resumed", "review_recorded",
-    "review_requested_again", "run_started", "survey_recorded", "target_read", "verified",
+    "interruption_recorded", "lease_released", "lease_taken", "limit_cleared", "limit_recorded",
+    "limit_recovered", "manager_model", "manual_edit_preserved",
+    "merge_found", "merge_not_sent", "merged", "model_skipped", "model_switched", "model_used", "model_wait_ended",
+    "owner_answered", "pause_requested", "phase_done",
+    "phase_prepared", "plan_recorded", "plan_shown", "policy_recorded", "post_merge_checked", "pr_opened",
+    "pr_updated", "questions_asked", "recovery_exhausted", "result_refused", "result_repaired", "resumed",
+    "review_recorded", "review_requested_again", "run_started", "skips_cleared", "survey_recorded",
+    "target_read", "verified",
     "wait_changed",
     "work_not_restored", "work_restored", "write_intended",
 })
 #: The results of the agreed checks (``gvidanto.verify``): ``ABSENT`` when no check was agreed.
 CHECK_STATUSES = ("PASS", "FAIL", "ABSENT")
 VERDICTS = ("PASS", "CHANGES_REQUESTED", "BLOCKED")
+
+#: The closed vocabularies of the model and recovery records. A value outside them is not shown.
+POLICY_MODES = (*model_rules.MODES, "none")  # ``none``: a run started before the model policy existed
+RECOVERY_MODES = ("auto", "manual")
+#: Where a recorded limit came from: the owner, a hook, or the module itself.
+LIMIT_ORIGINS = (*model_rules.LIMIT_SOURCES, "derived")
+SWITCH_REASONS = ("fallback", "returned")
+#: How a recorded limit ended, as field names: a wake-up, the session itself (native continuation of
+#: the host), or the owner's resume.
+RECOVERY_PATHS = {"wake-up": "wake_up", "native": "native"}
+RECOVERY_ENDS = ("wake_up", "native", "owner_resume", "result")
+#: The kinds of interruption a hook may note (``gvidanto.recovery.INTERRUPTION_KINDS``).
+INTERRUPTION_KINDS = (
+    "rate_limit", "authentication_failed", "oauth_org_not_allowed", "account_on_hold", "billing_error",
+    "invalid_request", "model_not_found", "server_error", "max_output_tokens", "cloud_credential_error", "unknown",
+)
+USED_MODELS = (*model_rules.ALIASES, model_rules.OTHER)
+#: A model is never verified by the module: every record of one says who reported it.
+MODEL_EVIDENCE = "reported"
+#: The most model and recovery events one run lists; the counts cover every event.
+MAX_MODEL_EVENTS = 200
+_MODEL_EVENTS = ("model_switched", "model_skipped", "limit_recorded", "limit_recovered", "limit_cleared",
+                 "model_wait_ended", "recovery_exhausted", "interruption_recorded")
 
 _SHA = re.compile(r"^[0-9a-f]{40}(?:[0-9a-f]{24})?\Z")
 _PROJECT = re.compile(r"^[a-z0-9][a-z0-9-]{0,47}\Z")
@@ -488,6 +523,182 @@ def _recovery(state: dict[str, Any], entries: list[dict[str, Any]], *, from_star
     }
 
 
+def _word(value: Any, words: Iterable[str]) -> str | None:
+    """``value`` when it is one of the fixed ``words``; anything else is not shown."""
+    return value if isinstance(value, str) and value in tuple(words) else None
+
+
+def _display(state: dict[str, Any]) -> dict[str, Any]:
+    """How the owner asked this run to be shown (``reports`` of its policy snapshot). A choice of display
+    only: the records and the JSON form hold everything either way. A run without a policy, or with
+    values nobody expected, is shown the standard way."""
+    policy = state.get("policy")
+    reports = policy.get("reports") if isinstance(policy, dict) and isinstance(policy.get("reports"), dict) else {}
+    defaults = model_rules.REPORT_DEFAULTS
+    return {
+        "detail": _word(reports.get("detail"), model_rules.REPORT_DETAILS) or defaults["detail"],
+        "model_switches": reports["model_switches"] if isinstance(reports.get("model_switches"), bool)
+        else defaults["model_switches"],
+        "recovery_time": reports["recovery_time"] if isinstance(reports.get("recovery_time"), bool)
+        else defaults["recovery_time"],
+    }
+
+
+def _model_event(entry: dict[str, Any]) -> dict[str, Any]:
+    """One model or recovery event with its fixed fields; a field outside its vocabulary is ``None``."""
+    name = entry["event"]
+    item: dict[str, Any] = {"event": name, "at": entry.get("at") if is_time(entry.get("at")) else None}
+    if name == "model_switched":
+        item.update(role=_word(entry.get("role"), model_rules.ROLES), reason=_word(entry.get("reason"), SWITCH_REASONS))
+        item["from"] = _word(entry.get("from"), model_rules.ALIASES)
+        item["to"] = _word(entry.get("to"), model_rules.ALIASES)
+    elif name == "model_skipped":
+        item.update(model=_word(entry.get("model"), model_rules.ALIASES),
+                    reason=_word(entry.get("reason"), model_rules.SKIP_REASONS),
+                    until=entry.get("until") if is_time(entry.get("until")) else None,
+                    tries=_int(entry.get("tries")))
+    elif name == "limit_recorded":
+        item.update(scope=_word(entry.get("scope", "unknown"), model_rules.LIMIT_SCOPES),
+                    source=_word(entry.get("source"), model_rules.LIMIT_SOURCES),
+                    until=entry.get("until") if is_time(entry.get("until")) else None,
+                    derived=entry.get("derived") is True)
+    elif name == "limit_recovered":
+        waited = _int(entry.get("waited_seconds"))
+        item.update(path=RECOVERY_PATHS.get(entry.get("path")) if isinstance(entry.get("path"), str) else None,
+                    attempt=_int(entry.get("attempt")),
+                    scope=_word(entry.get("scope"), model_rules.LIMIT_SCOPES),
+                    source=_word(entry.get("source"), model_rules.LIMIT_SOURCES),
+                    waited_seconds=waited if waited is not None and waited >= 0 else None)
+    elif name == "limit_cleared":
+        item.update(path="owner_resume")
+    elif name == "model_wait_ended":
+        item.update(path="result")
+    elif name == "recovery_exhausted":
+        item.update(attempts=_int(entry.get("attempts")))
+    elif name == "interruption_recorded":
+        item.update(kind=_word(entry.get("kind"), INTERRUPTION_KINDS), source=_word(entry.get("source"), ("hook",)))
+    return item
+
+
+def _models(
+    state: dict[str, Any], entries: list[dict[str, Any]], timing: dict[str, Any], *, complete: bool
+) -> dict[str, Any]:
+    """What the records show about models, usage limits and recovery.
+
+    Built from the journal and the state alone. Every word comes from a
+    closed vocabulary; a model is shown as it was reported, never as
+    verified. A count is a number only where the records can give it: in a
+    journal that is not whole (``complete`` false) an event that was seen
+    is counted, and one that was not seen is unknown (``None``), not zero.
+    """
+    policy = state.get("policy") if isinstance(state.get("policy"), dict) else None
+    record = state.get("recovery") if isinstance(state.get("recovery"), dict) else {}
+
+    def known(count: int) -> int | None:
+        return count if complete or count else None
+
+    def tally(items: list[dict[str, Any]], key: str, words: Iterable[str], default: Any = None) -> dict[str, Any]:
+        counts = {word: 0 for word in words}
+        for item in items:
+            word = _word(item.get(key, default), counts)
+            if word is not None:
+                counts[word] += 1
+        return {word: known(count) for word, count in counts.items()}
+
+    mode = recovery_mode = None
+    if policy is not None:
+        chosen = policy.get("models") if isinstance(policy.get("models"), dict) else {}
+        mode = _word(chosen.get("mode"), model_rules.MODES)
+        auto = policy.get("recovery", {}).get("auto") if isinstance(policy.get("recovery"), dict) else None
+        recovery_mode = ("auto" if auto else "manual") if isinstance(auto, bool) else None
+    limits = _events_of(entries, "limit_recorded")
+    recovered = _events_of(entries, "limit_recovered")
+    resumed = _events_of(entries, "limit_cleared")
+    ends = {word: 0 for word in RECOVERY_ENDS}
+    for entry in recovered:
+        path = RECOVERY_PATHS.get(entry.get("path")) if isinstance(entry.get("path"), str) else None
+        if path is not None:
+            ends[path] += 1
+    ends["owner_resume"] = len(resumed)
+    ends["result"] = len(_events_of(entries, "model_wait_ended"))
+    # The time at usage limits: the waits of the journal measure it (a limit the owner ended too); only
+    # where they show none is the time the recoveries recorded used. Never both: they overlap.
+    measured = timing["waits"].get("WAIT_LIMIT")
+    by_recovery = [value for value in (_int(entry.get("waited_seconds")) for entry in recovered)
+                   if value is not None and value >= 0]
+    if measured:
+        waited, basis = measured, "waits"
+    elif by_recovery:
+        waited, basis = sum(by_recovery), "recoveries"
+    elif complete:
+        waited, basis = 0, "waits"
+    else:
+        waited, basis = None, None
+    exhausted = None
+    if policy is not None:
+        if _events_of(entries, "recovery_exhausted") or record.get("exhausted") is True:
+            exhausted = True
+        elif complete:
+            exhausted = False
+    used: dict[tuple[str, str], int] = {}
+    used_events = _events_of(entries, "model_used")
+    differs = 0
+    for entry in used_events:
+        role, model = _word(entry.get("role"), model_rules.ROLES), _word(entry.get("model"), USED_MODELS)
+        if role is None or model is None:
+            continue
+        used[(role, model)] = used.get((role, model), 0) + 1
+        requested = _word(entry.get("requested"), model_rules.ALIASES)
+        if requested is not None and requested != model:
+            differs += 1
+    manager = record.get("manager") if isinstance(record.get("manager"), dict) else None
+    manager_view = None
+    if manager is not None and _word(manager.get("model"), USED_MODELS) and _word(
+            manager.get("source"), model_rules.MANAGER_SOURCES):
+        manager_view = {"model": manager["model"], "source": manager["source"]}
+    listed = _events_of(entries, *_MODEL_EVENTS)
+    noted = tally(_events_of(entries, "interruption_recorded"), "kind", INTERRUPTION_KINDS)
+    return {
+        "policy": {"mode": mode if policy is not None else "none", "recovery": recovery_mode},
+        "complete": complete,
+        "switches": tally(_events_of(entries, "model_switched"), "reason", SWITCH_REASONS),
+        "skipped": tally(_events_of(entries, "model_skipped"), "reason", model_rules.SKIP_REASONS),
+        "limits": {
+            "recorded": known(len(limits)),
+            # An entry from before the scope was recorded made the whole run wait: its scope is not known.
+            "by_scope": tally(limits, "scope", model_rules.LIMIT_SCOPES, "unknown"),
+            "by_source": tally(
+                # A wait the module derived when a role was left without a model is nobody's record.
+                [{**entry, "source": "derived"} if entry.get("derived") is True else entry for entry in limits],
+                "source", LIMIT_ORIGINS),
+        },
+        "recoveries": {word: known(count) for word, count in ends.items()},
+        "recovery_attempts": known(len(recovered)),
+        "exhausted": exhausted,
+        "limit_wait": {"seconds": waited, "basis": basis},
+        # Only the kinds that were noted; the total is unknown where the journal is not whole and shows none.
+        "interruptions": {"total": known(sum(count or 0 for count in noted.values())),
+                          "by_kind": {kind: count for kind, count in noted.items() if count}},
+        "used": {
+            "evidence": MODEL_EVIDENCE,
+            "reports": known(len(used_events)),
+            "differs_from_requested": known(differs),
+            "by_role": [{"role": role, "model": model, "count": used[(role, model)]}
+                        for role in model_rules.ROLES for model in USED_MODELS if (role, model) in used],
+        },
+        "manager": manager_view,
+        "owner": {
+            # ``limit`` of the owner. A wait the module derived, because a report of the Manager or an
+            # earlier record left a role without a model, is not one.
+            "manual_limit_records": known(sum(
+                1 for entry in limits if entry.get("source", "owner") == "owner" and entry.get("derived") is not True)),
+            "resumes_ending_limit": known(len(resumed)),
+        },
+        "events": [_model_event(entry) for entry in listed[:MAX_MODEL_EVENTS]],
+        "events_omitted": max(0, len(listed) - MAX_MODEL_EVENTS),
+    }
+
+
 def _next(state: dict[str, Any], status: str) -> dict[str, Any] | None:
     if status != "active":
         return None
@@ -573,6 +784,7 @@ def _analyse(
     owner_answers = len(set().union(*answers.values())) if answers else 0
     # A resume is written only after a pause: the two are one intervention.
     interventions = owner_answers + len(_events_of(entries, "pause_requested"))
+    timing = _time(state, entries, final=final, now=now, from_start=coverage["from_start"])
     report = {
         **base,
         "readable": True,
@@ -614,8 +826,10 @@ def _analyse(
             ),
             "completed": len(completed),
         },
-        "time": _time(state, entries, final=final, now=now, from_start=coverage["from_start"]),
+        "time": timing,
         "recovery": _recovery(state, entries, from_start=coverage["from_start"]),
+        "models": _models(state, entries, timing, complete=coverage["from_start"]),
+        "display": _display(state),
         "journal": {**coverage, "fields": _fields(coverage)},
         "block": _block(state, status),
         "next": _next(state, status),
@@ -703,7 +917,172 @@ def _count(value: int | None) -> str:
     return "unknown" if value is None else str(value)
 
 
+_END_WORDS = {"wake_up": "a wake-up", "native": "the session itself", "owner_resume": "the owner's resume",
+              "result": "the result that was out"}
+_SKIP_WORDS = {"limit": "for a usage limit", "unavailable": "as unavailable", "paid": "as needing paid credits"}
+
+
+def _any(*counts: Any) -> bool:
+    return any(isinstance(count, int) and count > 0 for count in counts)
+
+
+def _model_view(run: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any], bool, bool] | None:
+    """The model section of a run, its display choices and what there is to show; ``None`` for nothing.
+
+    A run without a policy (started before the model policy existed) shows
+    nothing here, and so does a run that recorded no switch, no model
+    passed over, no limit, no recovery and no interruption: its text is
+    what it was before these records existed.
+    """
+    section, display = run.get("models"), run.get("display")
+    if not isinstance(section, dict) or not isinstance(display, dict) or section["policy"]["mode"] == "none":
+        return None
+    about_models = display["model_switches"] and _any(*section["switches"].values(), *section["skipped"].values())
+    about_limits = _any(section["limits"]["recorded"], *section["recoveries"].values(),
+                        section["interruptions"]["total"], section["recovery_attempts"])
+    if not about_models and not about_limits:
+        return None
+    return section, display, about_models, about_limits
+
+
+def _exhausted(value: bool | None) -> str:
+    return {True: "given up", False: "not given up"}.get(value, "unknown whether given up")
+
+
+def _model_block(run: dict[str, Any]) -> list[str]:
+    """The block of the standard text; empty when the run has nothing of it to show."""
+    view = _model_view(run)
+    if view is None:
+        return []
+    section, display, _, _ = view
+    policy, limits, ends = section["policy"], section["limits"], section["recoveries"]
+    lines = [
+        "",
+        "Models and recovery (a model is shown as the Manager or a hook reported it; Gvidanto cannot verify it):",
+        f"- Policy: model choice {policy['mode'] or 'unknown'}, recovery after a usage limit "
+        f"{policy['recovery'] or 'unknown'}.",
+    ]
+    if display["model_switches"]:
+        switches, skipped, used = section["switches"], section["skipped"], section["used"]
+        text = (
+            f"- Models: {_count(switches['fallback'])} switch(es) to a fallback, {_count(switches['returned'])} back "
+            f"to the preferred model; passed over: "
+            + ", ".join(f"{_count(skipped[reason])} {_SKIP_WORDS[reason]}" for reason in model_rules.SKIP_REASONS)
+            + "."
+        )
+        if used["by_role"]:
+            text += " Reported as used: " + ", ".join(
+                f"{item['role']} {item['model']} ({item['count']})" for item in used["by_role"]) + "."
+        if section["manager"] is not None:
+            text += f" Manager session: {section['manager']['model']} ({section['manager']['source']})."
+        lines.append(text)
+    text = (
+        f"- Usage limits: {_count(limits['recorded'])} recorded (scope: "
+        + ", ".join(f"{_count(limits['by_scope'][scope])} {scope}" for scope in model_rules.LIMIT_SCOPES)
+        + "; recorded by: "
+        + ", ".join(f"{_count(limits['by_source'][source])} {source}" for source in LIMIT_ORIGINS)
+        + "); ended by: "
+        + ", ".join(f"{_END_WORDS[word]} {_count(ends[word])}" for word in RECOVERY_ENDS)
+        + f"; {_count(section['recovery_attempts'])} automatic attempt(s), automatic recovery "
+        f"{_exhausted(section['exhausted'])}."
+    )
+    if display["recovery_time"]:
+        text += f" Waited at usage limits: {_duration(section['limit_wait']['seconds'])}."
+    lines.append(text)
+    if section["interruptions"]["by_kind"]:
+        lines.append("- Interruptions noted: " + ", ".join(
+            f"{count} {kind}" for kind, count in section["interruptions"]["by_kind"].items()) + ".")
+    return lines
+
+
+def _model_line(run: dict[str, Any]) -> list[str]:
+    """The one line of the brief text; empty when the run has nothing of it to show."""
+    view = _model_view(run)
+    if view is None:
+        return []
+    section, display, _, _ = view
+    parts = []
+    if display["model_switches"]:
+        switches, skipped = section["switches"], section["skipped"]
+        parts.append(f"{sum(count or 0 for count in switches.values())} model switch(es)")
+        parts.append(f"{sum(count or 0 for count in skipped.values())} model(s) passed over")
+    ends = section["recoveries"]
+    parts.append(f"{_count(section['limits']['recorded'])} usage limit(s) recorded")
+    parts.append(f"{sum(count or 0 for count in ends.values())} ended")
+    if display["recovery_time"]:
+        parts.append(f"waited {_duration(section['limit_wait']['seconds'])}")
+    if section["interruptions"]["by_kind"]:
+        parts.append(f"{section['interruptions']['total']} interruption(s) noted")
+    if section["exhausted"]:
+        parts.append("automatic recovery given up")
+    return ["- Models and recovery (as reported, not verified): " + ", ".join(parts) + "."]
+
+
+def _model_events(run: dict[str, Any]) -> list[str]:
+    """The events of the detailed text, in the order of the journal."""
+    view = _model_view(run)
+    if view is None:
+        return []
+    section, display, _, _ = view
+    lines = []
+    for item in section["events"]:
+        name, when = item["event"], item["at"] or "time unknown"
+        if name == "model_switched":
+            if not display["model_switches"]:
+                continue
+            text = (f"{item['role'] or 'a role'} switched from {item['from'] or '?'} to {item['to'] or '?'} "
+                    f"({item['reason'] or 'reason unknown'})")
+        elif name == "model_skipped":
+            if not display["model_switches"]:
+                continue
+            text = f"{item['model'] or 'a model'} passed over ({item['reason'] or 'reason unknown'})"
+            if item["tries"] is not None:
+                text += f", try {item['tries']}"
+            if item["until"]:
+                text += f", recorded reset {item['until']}"
+        elif name == "limit_recorded":
+            text = f"usage limit recorded, scope {item['scope'] or 'unknown'}, by {item['source'] or 'unknown'}"
+            if item["derived"]:
+                text += " (derived: no model of the role was left)"
+            if item["until"]:
+                text += f", recorded reset {item['until']}"
+        elif name == "limit_recovered":
+            text = f"usage limit ended by {_END_WORDS.get(item['path'], 'an unknown path')}"
+            if item["attempt"] is not None:
+                text += f", attempt {item['attempt']}"
+            if item["scope"]:
+                text += f", scope {item['scope']}"
+            if display["recovery_time"] and item["waited_seconds"] is not None:
+                text += f", after {_duration(item['waited_seconds'])}"
+        elif name in ("limit_cleared", "model_wait_ended"):
+            text = f"usage limit ended by {_END_WORDS[item['path']]}"
+        elif name == "recovery_exhausted":
+            text = f"automatic recovery given up after {_count(item['attempts'])} attempt(s)"
+        else:
+            text = f"interruption noted: {item['kind'] or 'unknown'}"
+        lines.append(f"- {when}: {text}.")
+    if not lines and not section["events_omitted"]:
+        return []
+    if section["events_omitted"]:
+        lines.append(f"- {section['events_omitted']} later event(s) are not listed.")
+    return ["", "Model and recovery events, in the order of the journal:"] + lines
+
+
+def _stop_lines(run: dict[str, Any]) -> list[str]:
+    lines: list[str] = []
+    if run["block"] is not None:
+        block = run["block"]
+        lines += ["", f"Stopped ({block['wait']}, code {block['code'] or 'unknown'}). Next: the owner."]
+        if block["next_step"]:
+            lines.append(block["next_step"])
+    if run["next"] is not None and run["time"]["open"]:
+        nxt = run["next"]
+        lines += ["", f"Next action: {nxt['action']} ({nxt['actor']})."]
+    return lines
+
+
 def render_run(run: dict[str, Any]) -> list[str]:
+    """One run as text, in the detail its own policy snapshot asks for (brief, standard or detailed)."""
     title = run["project_id"] or "(unnamed run)"
     lines = [f"## Run {title} ({run['status']})", ""]
     if not run["readable"]:
@@ -711,6 +1090,16 @@ def render_run(run: dict[str, Any]) -> list[str]:
         return lines
     completion, review, autonomy, recovery = run["completion"], run["review"], run["autonomy"], run["recovery"]
     timing = run["time"]
+    detail = run["display"]["detail"] if isinstance(run.get("display"), dict) else "standard"
+    if detail == "brief":
+        return lines + [
+            f"- Class: {run['class']}. Outcome: {run['outcome']}.",
+            f"- Phases: {completion['done']} of {completion['planned']} done, {completion['verified_merges']} merged "
+            f"by the module and checked after the merge, {completion['external_merges']} merged outside, "
+            f"{completion['stopped']} stopped, {completion['open']} open.",
+            *_model_line(run),
+            *_stop_lines(run),
+        ]
     lines += [
         f"- Class: {run['class']}. Outcome: {run['outcome']}.",
         f"- Read from {_source(run)}, state revision {run['revision']} of {run['updated_at']}"
@@ -751,14 +1140,10 @@ def render_run(run: dict[str, Any]) -> list[str]:
             f"{phase['first_check'] or '-'} | {verdicts} | {phase['fix_rounds']} | {merged} | "
             f"{phase['post_merge'] or '-'} |"
         )
-    if run["block"] is not None:
-        block = run["block"]
-        lines += ["", f"Stopped ({block['wait']}, code {block['code'] or 'unknown'}). Next: the owner."]
-        if block["next_step"]:
-            lines.append(block["next_step"])
-    if run["next"] is not None and run["time"]["open"]:
-        nxt = run["next"]
-        lines += ["", f"Next action: {nxt['action']} ({nxt['actor']})."]
+    lines += _stop_lines(run)
+    lines += _model_block(run)
+    if detail == "detailed":
+        lines += _model_events(run)
     journal_view = run["journal"]
     lines += [
         "",
@@ -876,6 +1261,7 @@ def share(report: dict[str, Any], *, env: dict[str, str] | None = None) -> dict[
             runs.append({"readable": False, "outcome": "unknown"})
             continue
         block = run["block"]
+        section = run["models"]
         runs.append({
             "readable": True,
             "status": run["status"],
@@ -888,6 +1274,23 @@ def share(report: dict[str, Any], *, env: dict[str, str] | None = None) -> dict[
             "autonomy": {key: run["autonomy"][key] for key in (
                 "expected_approvals", "unplanned_interventions", "completed_without_rescue", "completed")},
             "recovery": {key: value for key, value in run["recovery"].items()},
+            # Counts and fixed words only: no model order, no list of a role, no alias and no model of the
+            # Manager's session, which are the owner's own settings.
+            "models": {
+                "switches": dict(section["switches"]),
+                "skipped": dict(section["skipped"]),
+                "limits": {"recorded": section["limits"]["recorded"],
+                           "by_scope": dict(section["limits"]["by_scope"]),
+                           "by_source": dict(section["limits"]["by_source"])},
+                "recoveries": dict(section["recoveries"]),
+                "recovery_attempts": section["recovery_attempts"],
+                "exhausted": section["exhausted"],
+                "limit_wait": bucket(section["limit_wait"]["seconds"]),
+                "interruptions": {"total": section["interruptions"]["total"],
+                                  "by_kind": dict(section["interruptions"]["by_kind"])},
+                "used_reports": section["used"]["reports"],
+                "owner": dict(section["owner"]),
+            },
             "time": {"elapsed": bucket(run["time"]["elapsed_seconds"]), "open": run["time"]["open"],
                      "longest_silence": bucket(run["time"]["longest_silence_seconds"]),
                      "waits": {key: bucket(value) for key, value in run["time"]["waits"].items()}},
@@ -920,6 +1323,8 @@ def check_shareable(value: Any, *, path: str = "summary") -> None:
         for key, item in value.items():
             if not isinstance(key, str) or not _CODE.match(key.lower()):
                 raise ValueError(f"{path}: a key that is not a field name")
+            if key.lower() in model_rules.ALIASES or key.lower() in model_rules.ROLES:
+                raise ValueError(f"{path}: a key that names a model or a role")
             check_shareable(item, path=f"{path}.{key}")
     elif isinstance(value, list):
         for item in value:

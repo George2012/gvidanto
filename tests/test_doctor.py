@@ -24,7 +24,7 @@ from _support import (
     route_gh,
 )
 
-from gvidanto import doctor, errors, workspace
+from gvidanto import config, doctor, errors, workspace
 from gvidanto.errors import UsageError
 from gvidanto.gitio import is_read_only
 
@@ -81,6 +81,11 @@ class Scenario:
         environment = mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(config)})
         environment.start()
         test.addCleanup(environment.stop)
+        # Nor are the Gvidanto settings of whoever runs the suite: every scenario has a settings directory of
+        # its own, which does not exist until a test makes it.
+        self.base = Path(tmp.name)
+        self.config_home = Path(tmp.name) / "gvidanto settings"
+        self.python3: str | None = "/usr/bin/python3"
         self.routes = default_routes()
         self.remote_url: str | None = "https://github.com/octo/demo.git"
         self.toplevel: str | None = str(self.project)
@@ -118,10 +123,11 @@ class Scenario:
     def run(self, env: dict[str, str] | None = None, plugin_root: Path | None = None, **options: Any) -> doctor.Report:
         instance = doctor.Doctor(
             runner=self.runner,
-            env=env or {},
+            env={config.HOME_VARIABLE: str(self.config_home), **(env or {})},
             plugin_root=plugin_root or ROOT,
             clock=lambda: "2026-01-01T00:00:00Z",
             python_version=(3, 12, 1),
+            which=lambda name: self.python3,
         )
         return instance.run(str(self.project), **options)
 
@@ -219,6 +225,374 @@ class NoMutationTest(unittest.TestCase):
         self.assertEqual([c for c in scenario.runner.calls if is_gh_api(c.argv)], [])
         self.assertFalse(any(git_args(c.argv)[:1] == ["ls-remote"] for c in scenario.runner.calls if is_git(c.argv)))
         self.assertEqual(cap(report, "github.offline").status, doctor.NOT_RUN)
+
+
+def tree(base: Path) -> dict[str, bytes | None]:
+    """Every directory (``None``) and every file (its bytes) below ``base``."""
+    return {
+        item.relative_to(base).as_posix(): (item.read_bytes() if item.is_file() else None)
+        for item in sorted(base.rglob("*"))
+    }
+
+
+IDENTITY = {"kind": "remote", "value": "github.com/octo/demo"}
+SECRET = "CANARY-do-not-repeat"
+NEW_IDS = (
+    "settings.home", "settings.user", "settings.project", "models.policy", "models.access", "recovery.hooks",
+    "recovery.hooks_fired", "recovery.python3", "recovery.usage_credits", "recovery.manual",
+)
+
+
+def layer_text(settings: dict[str, Any], identity: dict[str, str] | None = None) -> str:
+    value: dict[str, Any] = {"schema": 1, "revision": 1, "updated_at": "2030-01-01T00:00:00Z", "settings": settings}
+    if identity is not None:
+        value["identity"] = identity
+    return json.dumps(value)
+
+
+class SettingsTest(unittest.TestCase):
+    """The private settings and the model policy of the next run: read, never created, never guessed."""
+
+    def save(self, scenario: Scenario, name: str, text: str) -> Path:
+        path = (scenario.config_home / config.USER_FILE if name == "user"
+                else config.project_file(scenario.config_home, IDENTITY))
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+        return path
+
+    def test_without_any_file_the_defaults_apply_and_nothing_is_created(self) -> None:
+        for options in ({}, {"offline": True}):
+            scenario = Scenario(self)
+            before = tree(scenario.base)
+            report = scenario.run(**options)
+            with self.subTest(options=options):
+                self.assertEqual(tree(scenario.base), before)
+                self.assertFalse(scenario.config_home.exists())
+                home = cap(report, "settings.home")
+                self.assertEqual((home.status, home.data), (doctor.PASS, {"path": str(scenario.config_home),
+                                                                         "exists": False}))
+                self.assertIn("not created yet", home.detail)
+                for name in ("user", "project"):
+                    layer = cap(report, f"settings.{name}")
+                    self.assertEqual((layer.status, layer.data["layer"]), (doctor.PASS, "absent"))
+                    self.assertIn("built-in defaults", layer.detail)
+                policy = cap(report, "models.policy")
+                self.assertEqual(policy.status, doctor.PASS)
+                self.assertIn("automatic order fable > opus > sonnet", policy.detail)
+                self.assertIn("automatic recovery on (3 attempts, 60 min apart)", policy.detail)
+                self.assertIn("cannot select or verify the model of a session", policy.detail)
+                self.assertIn("records what the Manager or a hook reports", policy.detail)
+                self.assertEqual(policy.data, {"mode": "auto", "priority": ["fable", "opus", "sonnet"],
+                                               "return_preferred": True, "recovery": "auto", "ignored_roles": [],
+                                               "unenforced_roles": [], "origins": {}})
+                self.assertEqual(report.blocking, [])
+                self.assertTrue(set(NEW_IDS) <= {item.id for item in report.capabilities})
+
+    def test_the_new_checks_start_no_program_and_send_nothing(self) -> None:
+        scenario = Scenario(self)
+        report = scenario.run(offline=True)
+        self.assertEqual([c for c in scenario.runner.calls if is_gh_api(c.argv)], [])
+        for call in scenario.runner.calls:
+            if len(call.argv) == 2 and call.argv[1] == "--version":
+                self.assertIn(call.argv[0], ("git", "gh", "claude"))  # python3 is looked up, never started
+            else:
+                self.assertTrue(is_git(call.argv), call.argv)
+                self.assertIn(git_args(call.argv), EXPECTED_GIT_CALLS, call.argv)
+                self.assertIn("--no-optional-locks", call.argv)
+                self.assertEqual(call.env["GIT_TERMINAL_PROMPT"], "0")
+        self.assertEqual(report.to_dict()["mutations"], 0)
+
+    def test_saved_settings_are_read_from_both_layers(self) -> None:
+        scenario = Scenario(self)
+        self.save(scenario, "user", layer_text({"recovery.auto": False, "reports.detail": "brief"}))
+        self.save(scenario, "project", layer_text(
+            {"models.mode": "custom", "models.priority": ["opus", "haiku"], "roles.manager": ["opus"],
+             "roles.reviewer": ["haiku"]}, IDENTITY))
+        before = tree(scenario.base)
+        report = scenario.run(offline=True)
+        self.assertEqual(tree(scenario.base), before)
+        self.assertIn("exists", cap(report, "settings.home").detail)
+        user, project = cap(report, "settings.user"), cap(report, "settings.project")
+        self.assertEqual((user.status, user.data["layer"]), (doctor.PASS, "ok"))
+        self.assertIn("2 setting(s) saved, revision 1", user.detail)
+        self.assertEqual((project.status, project.data["layer"]), (doctor.PASS, "ok"))
+        policy = cap(report, "models.policy")
+        self.assertEqual(policy.status, doctor.PASS)
+        self.assertIn("your order opus > haiku", policy.detail)
+        self.assertIn("reviewer haiku", policy.detail)
+        self.assertIn("automatic recovery off", policy.detail)
+        self.assertIn("the model list of the manager cannot be enforced", policy.detail)
+        self.assertEqual((policy.data["mode"], policy.data["recovery"]), ("custom", "manual"))
+        self.assertEqual((policy.data["ignored_roles"], policy.data["unenforced_roles"]), ([], ["manager"]))
+        self.assertEqual(policy.data["origins"]["recovery.auto"], "user")
+        self.assertEqual(policy.data["origins"]["models.priority"], "project")
+
+    def test_a_strict_model_ignores_the_role_lists(self) -> None:
+        scenario = Scenario(self)
+        self.save(scenario, "user", layer_text(
+            {"models.mode": "strict", "models.strict": "opus", "roles.manager": ["sonnet"],
+             "roles.reviewer": ["haiku"]}))
+        policy = cap(scenario.run(offline=True), "models.policy")
+        self.assertEqual(policy.status, doctor.PASS)
+        self.assertIn("strict: opus only", policy.detail)
+        self.assertIn("the saved model lists of manager, reviewer are ignored under the strict model", policy.detail)
+        self.assertEqual((policy.data["ignored_roles"], policy.data["unenforced_roles"]),
+                         (["manager", "reviewer"], []))
+        self.assertEqual(policy.data["priority"], ["opus"])
+
+    def test_a_damaged_settings_file_fails_with_its_remedy_and_is_left_alone(self) -> None:
+        cases = {
+            "not JSON": "{not json " + SECRET,
+            "not an object": json.dumps([SECRET]),
+            "unknown key": layer_text({SECRET: "x"}),
+            "bad value": layer_text({"models.strict": SECRET, "models.mode": "strict"}),
+            "later schema": json.dumps({"schema": 99, "note": SECRET}),
+        }
+        for name in ("user", "project"):
+            for label, text in cases.items():
+                scenario = Scenario(self)
+                if name == "project" and label in ("unknown key", "bad value"):
+                    text = layer_text(json.loads(text)["settings"], IDENTITY)
+                path = self.save(scenario, name, text)
+                before = tree(scenario.base)
+                report = scenario.run(offline=True)
+                with self.subTest(layer=name, case=label):
+                    self.assertEqual(tree(scenario.base), before)
+                    self.assertEqual(path.read_text(encoding="utf-8"), text)
+                    layer = cap(report, f"settings.{name}")
+                    self.assertEqual((layer.status, layer.blocking, layer.data["layer"]),
+                                     (doctor.FAIL, True, "unreadable"))
+                    self.assertIn(f"config reset --{name}", layer.detail)
+                    self.assertIn("A run is not started with it", layer.detail)
+                    self.assertIn(f"settings.{name}", report.blocking)
+                    other = cap(report, "settings.project" if name == "user" else "settings.user")
+                    self.assertEqual(other.status, doctor.PASS)
+                    policy = cap(report, "models.policy")
+                    self.assertEqual(policy.status, doctor.NOT_RUN)  # never the defaults in its place
+                    self.assertIn(f"{name} layer", policy.detail)
+                    # What the file holds is data: none of it is repeated.
+                    self.assertNotIn(SECRET, json.dumps(report.to_dict()))
+                    self.assertNotIn(SECRET, doctor.render_text(report))
+
+    def test_the_start_refuses_what_the_diagnostics_call_blocking(self) -> None:
+        """The failure is not stricter than the module: the same file makes the settings unusable for a run."""
+        scenario = Scenario(self)
+        self.save(scenario, "user", "{")
+        with self.assertRaises(config.ConfigError) as caught:
+            config.resolve(scenario.project, home=scenario.config_home, runner=scenario.runner, plugin_root=ROOT)
+        self.assertEqual(caught.exception.code, config.UNREADABLE)
+        self.assertIn("settings.user", scenario.run(offline=True).blocking)
+
+    def test_a_file_of_another_project_blocks_as_the_start_does(self) -> None:
+        """Display, check, diagnostics and start agree: the file is not applied and a run is refused."""
+        scenario = Scenario(self)
+        self.save(scenario, "project", layer_text({"recovery.auto": False},
+                                                  {"kind": "remote", "value": "github.com/octo/other"}))
+        report = scenario.run(offline=True)
+        project = cap(report, "settings.project")
+        self.assertEqual((project.status, project.blocking, project.data["layer"]), (doctor.FAIL, True, "foreign"))
+        self.assertIn("is not applied", project.detail)
+        self.assertIn("`config reset --project` (a preview, then the confirmation); then set the override again",
+                      project.detail)
+        self.assertEqual(cap(report, "models.policy").status, doctor.NOT_RUN)
+        self.assertEqual(report.blocking, ["settings.project"])
+        with self.assertRaises(config.ConfigError):
+            config.resolve(scenario.project, home=scenario.config_home, runner=scenario.runner, plugin_root=ROOT)
+
+    def test_an_override_left_behind_by_a_new_identity_blocks(self) -> None:
+        """A strict override saved before the origin changed is not replaced by the defaults in silence."""
+        scenario = Scenario(self)
+        old = {"kind": "path", "value": os.path.realpath(scenario.project)}
+        value = json.loads(layer_text({"models.mode": "strict", "models.strict": "opus"}, old))
+        value["checkout"] = os.path.realpath(scenario.project)
+        path = config.project_file(scenario.config_home, old)
+        path.parent.mkdir(parents=True)
+        path.write_text(json.dumps(value), encoding="utf-8")
+        before = tree(scenario.base)
+        report = scenario.run(offline=True)
+        self.assertEqual(tree(scenario.base), before)
+        project = cap(report, "settings.project")
+        self.assertEqual((project.status, project.blocking, project.data["layer"]), (doctor.FAIL, True, "orphaned"))
+        self.assertIn("while the project had another identity", project.detail)
+        self.assertIn("`config reset --project`", project.detail)
+        self.assertIn("then set the override again", project.detail)
+        self.assertEqual(cap(report, "models.policy").status, doctor.NOT_RUN)
+        self.assertIn("settings.project", report.blocking)
+
+    def test_outside_a_repository_there_is_no_project_layer(self) -> None:
+        scenario = Scenario(self)
+        scenario.toplevel = None
+        report = scenario.run()
+        project = cap(report, "settings.project")
+        self.assertEqual((project.status, project.blocking), (doctor.NOT_RUN, False))
+        self.assertIn("not a Git repository", project.detail)
+        self.assertEqual(cap(report, "settings.user").status, doctor.PASS)
+        self.assertEqual(cap(report, "models.policy").status, doctor.PASS)
+
+    def test_a_settings_directory_that_is_not_absolute_blocks(self) -> None:
+        scenario = Scenario(self)
+        report = scenario.run(env={config.HOME_VARIABLE: "relative/place"}, offline=True)
+        home = cap(report, "settings.home")
+        self.assertEqual((home.status, home.blocking), (doctor.FAIL, True))
+        self.assertIn(config.HOME_VARIABLE, home.detail)
+        self.assertEqual(cap(report, "models.policy").status, doctor.NOT_RUN)
+        self.assertNotIn("settings.user", [item.id for item in report.capabilities])
+        self.assertFalse((Path.cwd() / "relative").exists())
+
+    def test_a_settings_directory_inside_the_project_is_not_read(self) -> None:
+        scenario = Scenario(self)
+        inside = scenario.project / "settings"
+        report = scenario.run(env={config.HOME_VARIABLE: str(inside)}, offline=True)
+        user = cap(report, "settings.user")
+        self.assertEqual((user.status, user.blocking), (doctor.NOT_RUN, False))
+        self.assertIn("inside the project", user.detail)
+        self.assertEqual(cap(report, "models.policy").status, doctor.PASS)  # nothing there: the defaults apply
+        self.assertFalse(inside.exists())
+        inside.mkdir()
+        (inside / config.USER_FILE).write_text(layer_text({"recovery.auto": False}), encoding="utf-8")
+        report = scenario.run(env={config.HOME_VARIABLE: str(inside)}, offline=True)
+        user = cap(report, "settings.user")
+        self.assertEqual((user.status, user.blocking), (doctor.FAIL, True))
+        self.assertIn("move the settings out of there", user.detail)  # the step that works here
+        self.assertNotIn("config reset", user.detail)
+        self.assertEqual(cap(report, "models.policy").status, doctor.NOT_RUN)
+
+    def test_a_refused_target_reads_no_settings(self) -> None:
+        scenario = Scenario(self)
+        scenario.toplevel = str(ROOT)
+        self.save(scenario, "user", "{")
+        report = scenario.run()
+        self.assertEqual(report.blocking, ["project.identity"])
+        self.assertEqual(cap(report, "settings.home").status, doctor.NOT_RUN)
+        self.assertEqual(cap(report, "models.policy").status, doctor.NOT_RUN)
+        self.assertNotIn("settings.user", [item.id for item in report.capabilities])
+
+    def test_whether_the_account_can_use_a_model_is_never_claimed(self) -> None:
+        for options in ({}, {"offline": True}):
+            access = cap(Scenario(self).run(**options), "models.access")
+            self.assertEqual((access.status, access.unverified, access.blocking), (doctor.NOT_RUN, True, False))
+            self.assertIn("diagnostics send none", access.detail)
+            self.assertIn("cannot select or verify the model of a session", access.detail)
+
+
+class RecoveryMeansTest(unittest.TestCase):
+    """What recovery after a usage limit rests on: the hooks of this copy, python3, and the manual steps."""
+
+    def plugin(self, scenario: Scenario, hooks: Any = "real", template: bool = True, fallback: bool = False) -> Path:
+        root = scenario.base / "a plugin"
+        (root / ".claude-plugin").mkdir(parents=True)
+        (root / ".claude-plugin" / "plugin.json").write_text(
+            json.dumps({"name": "gvidanto", "version": "0.1.0"}), encoding="utf-8")
+        if hooks is not None:
+            (root / "hooks").mkdir()
+            text = (ROOT / "hooks" / "hooks.json").read_text(encoding="utf-8") if hooks == "real" else hooks
+            (root / "hooks" / "hooks.json").write_text(text, encoding="utf-8")
+        if template:
+            (root / "templates").mkdir()
+            (root / "templates" / "scheduled-task.md").write_text("wake up\n", encoding="utf-8")
+        if fallback:
+            (root / "fallback.json").write_text("{}", encoding="utf-8")
+        return root
+
+    def test_the_shipped_hooks_are_found_and_never_said_to_fire(self) -> None:
+        report = Scenario(self).run(offline=True)
+        hooks = cap(report, "recovery.hooks")
+        self.assertEqual((hooks.status, hooks.data), (doctor.PASS, {"events": ["StopFailure", "SessionStart"]}))
+        self.assertIn("hooks/hooks.json names StopFailure and SessionStart", hooks.detail)
+        fired = cap(report, "recovery.hooks_fired")
+        self.assertEqual((fired.status, fired.unverified), (doctor.NOT_RUN, True))
+        self.assertIn("never observed by the module", fired.detail)
+        python = cap(report, "recovery.python3")
+        self.assertEqual((python.status, python.data), (doctor.PASS, {"path": "/usr/bin/python3"}))
+        self.assertIn("not started", python.detail)
+
+    def test_missing_or_damaged_hooks_fail_without_blocking(self) -> None:
+        one = json.dumps({"hooks": {"StopFailure": [{"hooks": [
+            {"type": "command", "command": 'python3 "${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py" hook stop-failure'}]}]}})
+        other = json.dumps({"hooks": {
+            "StopFailure": [{"hooks": [{"type": "command", "command": "python3 x hook stop-failure"}]}],
+            "SessionStart": [{"hooks": [{"type": "command", "command": "sh something-else " + SECRET}]}]}})
+        cases = {
+            "missing": (None, "is missing from this copy", []),
+            "not JSON": ("{" + SECRET, "is not JSON text", []),
+            "not an object": (json.dumps([1, 2]), "does not start the module for StopFailure, SessionStart", []),
+            "one event": (one, "does not start the module for SessionStart", ["StopFailure"]),
+            "another command": (other, "does not start the module for SessionStart", ["StopFailure"]),
+            "too large": (" " * (doctor.MAX_HOOKS_BYTES + 1), "is larger than", []),
+        }
+        for label, (text, expected, events) in cases.items():
+            scenario = Scenario(self)
+            root = self.plugin(scenario, hooks=text)
+            before = tree(scenario.base)
+            report = scenario.run(offline=True, plugin_root=root)
+            with self.subTest(case=label):
+                self.assertEqual(tree(scenario.base), before)
+                hooks = cap(report, "recovery.hooks")
+                self.assertEqual((hooks.status, hooks.blocking, hooks.data), (doctor.FAIL, False, {"events": events}))
+                self.assertIn(expected, hooks.detail)
+                self.assertIn("recorded by hand (`gvidanto limit`)", hooks.detail)
+                self.assertNotIn("recovery.hooks", report.blocking)
+                self.assertEqual(cap(report, "recovery.hooks_fired").status, doctor.NOT_RUN)
+                self.assertNotIn(SECRET, doctor.render_text(report))
+
+    def test_a_fallback_installation_has_no_hooks(self) -> None:
+        scenario = Scenario(self)
+        root = self.plugin(scenario, hooks=None, fallback=True)
+        report = scenario.run(offline=True, plugin_root=root)
+        hooks = cap(report, "recovery.hooks")
+        self.assertEqual((hooks.status, hooks.blocking), (doctor.UNSUPPORTED, False))
+        self.assertIn("a fallback installation has no hooks", hooks.detail)
+        ids = [item.id for item in report.capabilities]
+        self.assertNotIn("recovery.hooks_fired", ids)
+        self.assertNotIn("recovery.python3", ids)
+        self.assertEqual(cap(report, "recovery.usage_credits").status, doctor.NOT_RUN)
+        manual = cap(report, "recovery.manual")
+        self.assertEqual(manual.status, doctor.PASS)
+        self.assertIn("a wake-up continues nothing in a fallback installation", manual.detail)
+        self.assertNotIn("wakes the run", manual.detail)
+        self.assertIn("wakes the run", cap(Scenario(self).run(offline=True), "recovery.manual").detail)
+
+    def test_python3_missing_from_the_path_fails_without_blocking(self) -> None:
+        scenario = Scenario(self)
+        scenario.python3 = None
+        report = scenario.run(offline=True)
+        python = cap(report, "recovery.python3")
+        self.assertEqual((python.status, python.blocking, python.data), (doctor.FAIL, False, {"path": None}))
+        self.assertIn("the hook command fails and the host ignores it", python.detail)
+        self.assertEqual(report.blocking, [])
+        self.assertEqual([c.argv[0] for c in scenario.runner.calls if c.argv[0].startswith("python")], [])
+
+    def test_python3_is_looked_up_with_the_lookup_of_the_module(self) -> None:
+        from gvidanto import proc
+
+        # No shell and no lookup in the current directory: the same function finds git and gh.
+        self.assertIs(doctor.Doctor.__init__.__kwdefaults__["which"], proc.which)
+
+    def test_usage_credits_are_never_read(self) -> None:
+        for options in ({}, {"offline": True}):
+            credits = cap(Scenario(self).run(**options), "recovery.usage_credits")
+            self.assertEqual((credits.status, credits.unverified, credits.blocking), (doctor.NOT_RUN, True, False))
+            self.assertIn("/usage-credits", credits.detail)
+            self.assertIn("Gvidanto never enables, requests or spends paid credits", credits.detail)
+
+    def test_the_manual_steps_are_named(self) -> None:
+        manual = cap(Scenario(self).run(offline=True), "recovery.manual")
+        self.assertEqual((manual.status, manual.data), (doctor.PASS, {"template": True}))
+        for step in ("/gvidanto:resume", "gvidanto limit [--until TIME] [--shared | --model ALIAS]",
+                     "templates/scheduled-task.md", "only the owner creates it"):
+            self.assertIn(step, manual.detail)
+        scenario = Scenario(self)
+        report = scenario.run(offline=True, plugin_root=self.plugin(scenario, template=False))
+        manual = cap(report, "recovery.manual")
+        self.assertEqual((manual.status, manual.blocking, manual.data), (doctor.FAIL, False, {"template": False}))
+        self.assertIn("/gvidanto:resume", manual.detail)
+        self.assertIn("is missing from this copy", manual.detail)
+
+    def test_the_text_form_shows_the_new_lines(self) -> None:
+        text = doctor.render_text(Scenario(self).run(offline=True))
+        for cap_id in NEW_IDS:
+            self.assertIn(cap_id, text)
+        self.assertIn("Nothing was changed.", text)
 
 
 class ReportShapeTest(unittest.TestCase):

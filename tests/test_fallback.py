@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -83,11 +84,17 @@ class InstallTest(FallbackCase):
         self.assertEqual(outcome.skills, [f"/gvidanto-{name}" for name in SKILLS])
         self.assertEqual(outcome.agents, [f"gvidanto-{name}" for name in AGENTS])
         # The module copy holds exactly the files of the package, byte for byte: in a checkout, those of HEAD.
+        # The hooks are the exception: only an installed plugin runs them, so the copy has none.
         sources = fallback.plugin_sources(ROOT)[0]
         self.assertEqual(sorted(sources), sorted(package.build(self.tmp / "dist", root=ROOT).files))
+        self.assertIn("hooks/hooks.json", sources)
         for name, data in sources.items():
             with self.subTest(file=name):
+                if name.startswith("hooks/"):
+                    continue
                 self.assertEqual((self.project / ".claude" / "gvidanto" / name).read_bytes(), data)
+        self.assertFalse((self.project / ".claude" / "gvidanto" / "hooks").exists())
+        self.assertEqual([name for name in fallback.planned_files(ROOT) if "hooks" in name.split("/")], [])
         self.assertTrue(paths.is_fallback_copy(self.project / ".claude" / "gvidanto"))
         self.assertFalse(paths.is_fallback_copy(ROOT))
         for name in SKILLS:
@@ -205,6 +212,35 @@ class InstallTest(FallbackCase):
         updated = self.install()
         self.assertEqual(updated.removed, [stale])
         self.assertFalse((self.project / stale).exists())
+
+    def test_an_installation_that_still_holds_the_hooks_file_is_brought_up_to_date_and_removed(self) -> None:
+        """An earlier run of this command copied ``hooks/hooks.json``; the next one takes it away again."""
+        self.install()
+        module = self.project / ".claude" / "gvidanto"
+        record_path = module / "fallback.json"
+        data = (ROOT / "hooks" / "hooks.json").read_bytes()
+
+        def as_before() -> None:
+            (module / "hooks").mkdir()
+            (module / "hooks" / "hooks.json").write_bytes(data)
+            record = json.loads(record_path.read_text(encoding="utf-8"))
+            record["files"][".claude/gvidanto/hooks/hooks.json"] = hashlib.sha256(data).hexdigest()
+            record["created_dirs"] = sorted(set(record["created_dirs"]) | {".claude/gvidanto/hooks"})
+            record_path.write_text(json.dumps(record), encoding="utf-8")
+
+        as_before()
+        outcome = self.install()
+        self.assertEqual(outcome.removed, [".claude/gvidanto/hooks/hooks.json"])
+        self.assertFalse((module / "hooks").exists())
+        self.assertNotIn(".claude/gvidanto/hooks", record_path.read_text(encoding="utf-8"))
+        self.assertTrue(paths.is_fallback_copy(module))
+        # Removal works from either state: with the file of the earlier installation, and without it.
+        as_before()
+        fallback.uninstall(self.project, root=ROOT)
+        self.assertFalse((self.project / ".claude").exists())
+        self.install()
+        fallback.uninstall(self.project, root=ROOT)
+        self.assertFalse((self.project / ".claude").exists())
 
     def test_an_interrupted_installation_is_still_its_own(self) -> None:
         self.install()
@@ -347,6 +383,9 @@ class LauncherTest(FallbackCase):
                                 env=env, launcher=launcher)
             report = json.loads(done.stdout.decode("utf-8"))
             (item,) = [item for item in report["capabilities"] if item["id"] == "plugin.copies"]
+            # The copy is still recognised as a fallback, and it has no hooks.
+            (hooks,) = [found for found in report["capabilities"] if found["id"] == "recovery.hooks"]
+            self.assertEqual(hooks["status"], "UNSUPPORTED")
             return item
 
         self.assertEqual(copies()["status"], "PASS")

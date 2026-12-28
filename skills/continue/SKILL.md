@@ -11,6 +11,9 @@ allowed-tools:
   - Bash(python3 "${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py" step *)
   - Bash(python "${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py" step *)
   - Bash(py -3 "${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py" step *)
+  - Bash(python3 "${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py" model-report *)
+  - Bash(python "${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py" model-report *)
+  - Bash(py -3 "${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py" model-report *)
 ---
 
 # Gvidanto continue
@@ -31,11 +34,20 @@ the command does not exist, repeat it with `python`, then with `py -3`.
 python3 "${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py" continue --repo "${CLAUDE_PROJECT_DIR}" --session "${CLAUDE_SESSION_ID}" --json
 ```
 
+If your system prompt or the host states which model this session runs on,
+add `--manager-model` with that identifier (for example
+`--manager-model "claude-opus-5-6"`, in double quotes) before `--json`. Leave the option out when
+the model is not stated; never guess. The module records it as reported: it
+cannot switch or verify the model of a session. For the later commands
+of the run, `guide` says where the same option may be added; add nothing else
+to a command `guide` names.
+
 The module answers with one JSON object.
 
 1. If `ok` is `false`, the module did not continue: report `error.message`
    and stop. A missing run, a run of another repository, an archived or paused
-   run, a usage limit or another session holding the run all end here. Do not
+   run, a usage limit that may not be ended yet, a session on a model the
+   run does not use or another session holding the run all end here. Do not
    work around it, and do not run any other command of Gvidanto.
 2. Otherwise you are the **Manager** of that run, exactly as with
    `/gvidanto:resume`: do what `guide` says for the action in `action`, one
@@ -43,6 +55,9 @@ The module answers with one JSON object.
    only `inputs.prompt`. An owner action means: stop and report it; only a real
    message of the user is an answer, and a wake-up is not one.
 3. Never write product code, review it, or run Git or `gh` yourself. Only
-   the commands `continue`, `submit` and `step` of the module are approved for
-   this skill: a command `guide` names for the owner (an order, an answer) is
-   the owner's, in a session of the owner.
+   the commands `continue`, `submit`, `step` and `model-report` of the module are
+   approved for this skill: a command `guide` names for the owner (an order,
+   an answer) is the owner's, in a session of the owner. Run `model-report` only
+   as `guide` names it, when the host refuses the model of the agent action or
+   reports its usage limit: the module takes it only for the action that is out,
+   and the run then goes on with the next model of its policy or waits.

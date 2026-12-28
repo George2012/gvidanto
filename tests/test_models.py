@@ -1,0 +1,284 @@
+"""The model policy as pure rules: which model a role is given, and when a passed-over model is tried again."""
+
+from __future__ import annotations
+
+import copy
+import unittest
+
+import _support  # noqa: F401
+
+from gvidanto import models
+from gvidanto.errors import ValidationError
+
+T0 = "2030-01-01T00:00:00Z"
+T30 = "2030-01-01T00:30:00Z"
+T60 = "2030-01-01T01:00:00Z"
+T61 = "2030-01-01T01:01:00Z"
+T5H = "2030-01-01T05:00:00Z"
+T6H = "2030-01-01T06:00:00Z"
+
+
+def policy(**changes) -> dict:
+    """The built-in policy with what a test changes: ``mode``, ``priority``, ``return_preferred``, roles, recovery."""
+    found = models.default_policy()
+    for key in ("mode", "priority", "return_preferred"):
+        if key in changes:
+            found["models"][key] = changes.pop(key)
+    for key in ("auto", "max_attempts", "cooldown_minutes"):
+        if key in changes:
+            found["recovery"][key] = changes.pop(key)
+    found["roles"].update(changes)
+    return found
+
+
+def recovery(**skipped) -> dict:
+    """An empty runtime record with models passed over: ``name=(reason, at, until, tries)``."""
+    found = models.new_recovery()
+    for name, (reason, at, until, tries) in skipped.items():
+        found["skipped"][name] = {"reason": reason, "at": at, "until": until, "tries": tries}
+    return found
+
+
+class VocabularyTest(unittest.TestCase):
+    def test_the_documented_lists(self) -> None:
+        self.assertEqual(models.ALIASES, ("fable", "opus", "sonnet", "haiku"))
+        self.assertEqual(models.BUILTIN_PRIORITY, ("fable", "opus", "sonnet"))  # haiku only when the owner names it
+        self.assertEqual(models.MODES, ("auto", "strict", "custom"))
+        self.assertEqual(models.ROLES, ("manager", "planner", "implementer", "reviewer", "expert"))
+        self.assertEqual(models.SKIP_REASONS, ("limit", "unavailable", "paid"))
+        self.assertEqual(models.LIMIT_SCOPES, ("unknown", "shared", "model"))
+        self.assertEqual(models.LIMIT_SOURCES, ("owner", "hook"))
+        self.assertEqual(models.RECOVERY_DEFAULTS, {"auto": True, "max_attempts": 3, "cooldown_minutes": 60})
+        self.assertEqual(models.RECOVERY_BOUNDS, {"max_attempts": (1, 10), "cooldown_minutes": (15, 1440)})
+
+    def test_the_default_policy_and_the_empty_record_are_valid_and_fresh(self) -> None:
+        first, second = models.default_policy(), models.default_policy()
+        self.assertEqual(models.policy_problems(first), [])
+        self.assertEqual(first["models"], {"mode": "auto", "priority": ["fable", "opus", "sonnet"],
+                                           "return_preferred": True})
+        self.assertEqual(first["roles"], {role: None for role in models.ROLES})
+        first["models"]["priority"].append("haiku")
+        first["recovery"]["auto"] = False
+        self.assertEqual(second, models.default_policy())  # no shared list or object
+        record = models.new_recovery()
+        self.assertEqual(models.recovery_problems(record), [])
+        record["skipped"]["opus"] = {}
+        self.assertEqual(models.new_recovery()["skipped"], {})
+
+    def test_parse_models(self) -> None:
+        self.assertEqual(models.parse_models("Fable, opus ,SONNET"), ["fable", "opus", "sonnet"])
+        self.assertEqual(models.parse_models(["opus", "opus", "haiku"]), ["opus", "haiku"])  # in order, once each
+        self.assertEqual(models.parse_models(("sonnet",)), ["sonnet"])
+        for bad in ("", " , ", "gpt", "opus,", ["opus", 3], [], None, 7, {"opus": 1}, "opus;sonnet"):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValidationError) as caught:
+                    models.parse_models(bad, where="request.model_priority")
+                self.assertTrue(caught.exception.problems[0].startswith("request.model_priority:"))
+
+    def test_family_of(self) -> None:
+        cases = {
+            "claude-opus-5-6": "opus", "opus[1m]": "opus", "Claude-Fable-5-2": "fable", "sonnet": "sonnet",
+            "claude-haiku-5-5": "haiku", "gpt-9": "other", "default": "other",
+        }
+        for identifier, family in cases.items():
+            self.assertEqual(models.family_of(identifier), family, identifier)
+        for nothing in (None, "", "   ", 5, ["opus"]):
+            self.assertIsNone(models.family_of(nothing))
+
+
+class PriorityTest(unittest.TestCase):
+    def test_a_role_uses_its_own_list_else_the_order_of_the_run(self) -> None:
+        chosen = policy(mode="custom", priority=["opus", "sonnet"], reviewer=["fable", "opus"])
+        self.assertEqual(models.effective_priority(chosen, "reviewer"), ["fable", "opus"])
+        self.assertEqual(models.effective_priority(chosen, "implementer"), ["opus", "sonnet"])
+        self.assertEqual(models.effective_priority(chosen, "manager"), ["opus", "sonnet"])
+
+    def test_strict_overrides_every_role_list(self) -> None:
+        chosen = policy(mode="strict", priority=["opus"], reviewer=["fable", "sonnet"], manager=["haiku"])
+        for role in models.ROLES:
+            self.assertEqual(models.effective_priority(chosen, role), ["opus"])
+            found = models.choose(chosen, models.new_recovery(), role, T0)
+            self.assertEqual(found, {"model": "opus", "fallbacks": [], "preferred": "opus", "reason": "preferred"})
+
+    def test_the_lists_returned_are_copies(self) -> None:
+        chosen = policy(reviewer=["opus"])
+        models.effective_priority(chosen, "reviewer").append("haiku")
+        models.effective_priority(chosen, "planner").append("haiku")
+        self.assertEqual(chosen, policy(reviewer=["opus"]))
+
+
+class ChoiceTest(unittest.TestCase):
+    def test_fable_then_opus_then_sonnet(self) -> None:
+        chosen = policy()
+        self.assertEqual(models.choose(chosen, recovery(), "implementer", T0),
+                         {"model": "fable", "fallbacks": ["opus", "sonnet"], "preferred": "fable",
+                          "reason": "preferred"})
+        one = recovery(fable=("limit", T0, T5H, 0))
+        self.assertEqual(models.choose(chosen, one, "implementer", T30),
+                         {"model": "opus", "fallbacks": ["sonnet"], "preferred": "fable", "reason": "fallback"})
+        two = recovery(fable=("limit", T0, T5H, 0), opus=("unavailable", T0, None, 0))
+        self.assertEqual(models.choose(chosen, two, "implementer", T30),
+                         {"model": "sonnet", "fallbacks": [], "preferred": "fable", "reason": "fallback"})
+        three = recovery(fable=("limit", T0, T5H, 0), opus=("unavailable", T0, None, 0), sonnet=("paid", T0, None, 0))
+        self.assertEqual(models.choose(chosen, three, "implementer", T30),
+                         {"model": None, "fallbacks": [], "preferred": "fable", "reason": "none_eligible"})
+
+    def test_the_preferred_model_returns_when_its_recorded_reset_passed(self) -> None:
+        chosen = policy()
+        record = recovery(fable=("limit", T0, T5H, 0))
+        self.assertEqual(models.eligible(chosen, record, "reviewer", T30), ["opus", "sonnet"])
+        self.assertEqual(models.eligible(chosen, record, "reviewer", T5H), ["fable", "opus", "sonnet"])  # at the time
+        self.assertEqual(models.choose(chosen, record, "reviewer", T6H)["model"], "fable")
+        self.assertEqual(models.next_eligible_at(chosen, record, "reviewer", T30), T5H)
+
+    def test_with_return_preferred_off_no_skip_ends_by_itself(self) -> None:
+        chosen = policy(return_preferred=False)
+        for skip in (("limit", T0, T5H, 0), ("limit", T0, None, 0)):
+            record = recovery(fable=skip)
+            self.assertEqual(models.eligible(chosen, record, "planner", "2031-01-01T00:00:00Z"), ["opus", "sonnet"])
+            self.assertIsNone(models.next_eligible_at(chosen, record, "planner", T0))
+
+    def test_with_return_preferred_off_a_role_without_any_model_gets_one_back_at_its_reset(self) -> None:
+        """Off only stops moving up the order while a lower model is usable; it never makes a role wait for ever."""
+        strict = policy(mode="strict", priority=["opus"], return_preferred=False)
+        record = recovery(opus=("limit", T0, T5H, 0))
+        self.assertEqual(models.eligible(strict, record, "implementer", T30), [])
+        self.assertEqual(models.next_eligible_at(strict, record, "implementer", T30), T5H)
+        self.assertEqual(models.choose(strict, record, "implementer", T5H)["model"], "opus")
+        chosen = policy(return_preferred=False)
+        every = recovery(fable=("limit", T0, T6H, 0), opus=("limit", T0, T5H, 0), sonnet=("limit", T0, None, 0))
+        self.assertEqual(models.eligible(chosen, every, "planner", T30), [])
+        self.assertEqual(models.next_eligible_at(chosen, every, "planner", T30), T60)
+        self.assertEqual(models.eligible(chosen, every, "planner", T61), ["sonnet"])
+        self.assertEqual(models.eligible(chosen, every, "planner", T6H), ["fable", "opus", "sonnet"])
+        # The retries of an unknown reset stay bounded, and what never resets never comes back.
+        spent = recovery(fable=("paid", T0, None, 0), opus=("unavailable", T0, None, 0), sonnet=("limit", T0, None, 3))
+        self.assertEqual(models.eligible(chosen, spent, "planner", "2031-01-01T00:00:00Z"), [])
+        self.assertIsNone(models.next_eligible_at(chosen, spent, "planner", T0))
+
+    def test_with_return_preferred_off_the_role_stays_on_the_fallback_that_remains(self) -> None:
+        chosen = policy(return_preferred=False)
+        record = recovery(fable=("limit", T0, T5H, 0), opus=("limit", T0, None, 0))
+        for now in (T30, T6H, "2031-01-01T00:00:00Z"):
+            self.assertEqual(models.eligible(chosen, record, "reviewer", now), ["sonnet"])
+            self.assertEqual(models.choose(chosen, record, "reviewer", now),
+                             {"model": "sonnet", "fallbacks": [], "preferred": "fable", "reason": "fallback"})
+            self.assertIsNone(models.next_eligible_at(chosen, record, "reviewer", now))
+        # A role with its own list is judged by that list alone.
+        own = policy(return_preferred=False, reviewer=["fable", "opus"])
+        self.assertEqual(models.eligible(own, record, "reviewer", T30), [])
+        self.assertEqual(models.eligible(own, record, "reviewer", T6H), ["fable", "opus"])
+        self.assertEqual(models.eligible(own, record, "implementer", T6H), ["sonnet"])
+
+    def test_reset_over_is_the_recorded_rule_whatever_the_policy_says_about_returning(self) -> None:
+        for flag in (True, False):
+            chosen = policy(return_preferred=flag)
+            self.assertTrue(models.reset_over(chosen, {"reason": "limit", "at": T0, "until": T5H, "tries": 0}, T5H))
+            self.assertFalse(models.reset_over(chosen, {"reason": "limit", "at": T0, "until": T5H, "tries": 0}, T30))
+            self.assertFalse(models.reset_over(chosen, {"reason": "paid", "at": T0, "until": None, "tries": 0}, T6H))
+            self.assertEqual(models.skip_over(chosen, {"reason": "limit", "at": T0, "until": T5H, "tries": 0}, T5H), flag)
+
+    def test_an_unknown_reset_is_tried_after_the_cooldown_a_bounded_number_of_times(self) -> None:
+        chosen = policy(cooldown_minutes=60, max_attempts=2)
+        record = recovery(fable=("limit", T0, None, 0))
+        self.assertFalse(models.skip_over(chosen, record["skipped"]["fable"], T30))
+        self.assertTrue(models.skip_over(chosen, record["skipped"]["fable"], T60))
+        self.assertEqual(models.next_eligible_at(chosen, record, "expert", T30), T60)
+        tried = recovery(fable=("limit", T60, None, 1))
+        self.assertFalse(models.skip_over(chosen, tried["skipped"]["fable"], T61))
+        self.assertTrue(models.skip_over(chosen, tried["skipped"]["fable"], "2030-01-01T02:00:00Z"))
+        spent = recovery(fable=("limit", T60, None, 2))
+        self.assertFalse(models.skip_over(chosen, spent["skipped"]["fable"], "2031-01-01T00:00:00Z"))
+        self.assertIsNone(models.next_eligible_at(chosen, spent, "expert", T61))
+        # A recorded reset time is not bounded by the tries: it is a fact the owner gave.
+        dated = recovery(fable=("limit", T0, T5H, 9))
+        self.assertTrue(models.skip_over(chosen, dated["skipped"]["fable"], T5H))
+
+    def test_unavailable_and_paid_models_never_come_back_by_themselves(self) -> None:
+        chosen = policy()
+        for reason in ("unavailable", "paid"):
+            record = recovery(fable=(reason, T0, None, 0))
+            self.assertEqual(models.eligible(chosen, record, "implementer", "2040-01-01T00:00:00Z"),
+                             ["opus", "sonnet"], reason)
+            self.assertIsNone(models.next_eligible_at(chosen, record, "implementer", T0))
+
+    def test_a_strict_policy_waits_and_names_no_fallback(self) -> None:
+        chosen = policy(mode="strict", priority=["opus"])
+        record = recovery(opus=("limit", T0, T5H, 0))
+        self.assertEqual(models.choose(chosen, record, "implementer", T30),
+                         {"model": None, "fallbacks": [], "preferred": "opus", "reason": "none_eligible"})
+        self.assertEqual(models.next_eligible_at(chosen, record, "implementer", T30), T5H)
+        self.assertEqual(models.choose(chosen, record, "implementer", T5H)["model"], "opus")
+        # A skip of a model the policy does not use changes nothing.
+        other = recovery(fable=("limit", T0, None, 0))
+        self.assertEqual(models.choose(chosen, other, "implementer", T0)["model"], "opus")
+
+    def test_a_role_whose_own_list_is_passed_over_waits_while_the_run_order_has_a_model(self) -> None:
+        chosen = policy(reviewer=["opus"])
+        record = recovery(opus=("limit", T0, T5H, 0))
+        self.assertEqual(models.choose(chosen, record, "reviewer", T30)["model"], None)
+        self.assertEqual(models.choose(chosen, record, "implementer", T30)["model"], "fable")
+        self.assertEqual(models.next_eligible_at(chosen, record, "reviewer", T30), T5H)
+        self.assertEqual(models.eligible(chosen, record, "manager", T30), ["fable", "sonnet"])
+
+    def test_the_earliest_known_time_of_several(self) -> None:
+        chosen = policy()
+        record = recovery(fable=("limit", T0, T6H, 0), opus=("limit", T0, T5H, 0), sonnet=("limit", T0, None, 0))
+        self.assertEqual(models.next_eligible_at(chosen, record, "planner", T0), T60)  # the cooldown of sonnet
+        record = recovery(fable=("limit", T0, T6H, 0), opus=("limit", T0, T5H, 0), sonnet=("paid", T0, None, 0))
+        self.assertEqual(models.next_eligible_at(chosen, record, "planner", T0), T5H)
+
+    def test_nothing_is_changed_by_a_choice(self) -> None:
+        chosen, record = policy(reviewer=["opus", "fable"]), recovery(fable=("limit", T0, T5H, 0))
+        before = copy.deepcopy((chosen, record))
+        for role in models.ROLES:
+            models.choose(chosen, record, role, T30)
+            models.eligible(chosen, record, role, T30)
+            models.next_eligible_at(chosen, record, role, T30)
+        self.assertEqual((chosen, record), before)
+
+
+class ProblemsTest(unittest.TestCase):
+    def test_a_policy_names_every_part(self) -> None:
+        for bad in (None, [], {}, {**models.default_policy(), "billing": {}}):
+            self.assertEqual(len(models.policy_problems(bad)), 1, bad)
+        broken = models.default_policy()
+        broken["models"] = {"mode": "auto"}
+        broken["roles"] = {}
+        broken["recovery"] = {"auto": True}
+        broken["reports"] = []
+        found = models.policy_problems(broken)
+        self.assertEqual([item.split(":")[0] for item in found],
+                         ["policy.models", "policy.roles", "policy.recovery", "policy.reports"])
+
+    def test_the_bounds_of_recovery(self) -> None:
+        for key, (low, high) in models.RECOVERY_BOUNDS.items():
+            for good in (low, high):
+                chosen = models.default_policy()
+                chosen["recovery"][key] = good
+                self.assertEqual(models.policy_problems(chosen), [], (key, good))
+            for bad in (low - 1, high + 1, True, "3", 2.0):
+                chosen = models.default_policy()
+                chosen["recovery"][key] = bad
+                self.assertEqual(len(models.policy_problems(chosen)), 1, (key, bad))
+
+    def test_a_record_names_every_part(self) -> None:
+        for bad in (None, [], {}, {**models.new_recovery(), "credits": 1}):
+            self.assertEqual(len(models.recovery_problems(bad)), 1, bad)
+        full = models.new_recovery()
+        full.update(
+            skipped={"fable": {"reason": "limit", "at": T0, "until": T5H, "tries": 1},
+                     "haiku": {"reason": "paid", "at": T0, "until": None, "tries": 0}},
+            attempts=2, last_attempt_at=T30, exhausted=True,
+            manager={"model": "other", "source": "hook", "session": "session-0001", "at": T0},
+            last_models={"planner": "opus", "manager": "fable"},
+        )
+        self.assertEqual(models.recovery_problems(full), [])
+        full["skipped"]["fable"]["tries"] = -1
+        full["manager"]["at"] = "now"
+        full["last_models"]["planner"] = "gpt"
+        self.assertEqual(len(models.recovery_problems(full, "r")), 3)
+
+
+if __name__ == "__main__":
+    unittest.main()

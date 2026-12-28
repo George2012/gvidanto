@@ -968,5 +968,60 @@ class ApplyAnswersTest(unittest.TestCase):
         state.validate_state(made)
 
 
+
+class RecoveryInTheWakeUpQuestionTest(unittest.TestCase):
+    """The question about wake-ups says what happens after a Claude usage limit; no second question is asked."""
+
+    def asked(self, made: dict[str, Any]) -> tuple[str, str, str]:
+        (question,) = survey.permission_questions(made, ["background"], [])
+        self.assertEqual((question["id"], question["permission"]), ("G-background", "background"))
+        grant, refuse = question["options"]
+        self.assertEqual((grant["id"], refuse["id"]), (survey.GRANT, survey.REFUSE))
+        return question["text"], grant["consequence"], refuse["consequence"]
+
+    def test_a_run_that_recovers_automatically_says_so_in_the_one_question(self) -> None:
+        made = make_state()
+        self.assertIs(made["policy"]["recovery"]["auto"], True)
+        text, granted, refused = self.asked(made)
+        for part in ("May a scheduled or background session continue this run",
+                     "a wake-up also continues the run after a Claude usage limit, once the limit is over as recorded",
+                     "on by default for new runs", "/gvidanto:config set recovery.auto off", "--recovery manual",
+                     "never uses paid usage credits", "never uses a model outside the policy of this run"):
+            self.assertIn(part, text)
+        for part in ("After a Claude usage limit, a wake-up within the agreement continues the run",
+                     "a bounded number of times", "never on paid usage credits"):
+            self.assertIn(part, granted)
+        self.assertIn("Manual operation", refused)
+        self.assertIn("after a Claude usage limit as well: nothing recovers by itself", refused)
+        self.assertIn("/gvidanto:resume", refused)
+        # One question about wake-ups, whatever else is asked: recovery is no right of its own.
+        every = survey.permission_questions(made, state.PERMISSION_KINDS, [CHECK])
+        self.assertEqual([item["permission"] for item in every].count("background"), 1)
+        self.assertNotIn("recovery", state.PERMISSION_KINDS)
+
+    def test_a_run_with_manual_recovery_and_a_run_without_a_policy_say_that_a_limit_stays_with_the_owner(self) -> None:
+        manual = make_state()
+        manual["policy"]["recovery"]["auto"] = False
+        earlier = make_state()
+        earlier["policy"] = None
+        for made in (manual, earlier):
+            text, granted, refused = self.asked(state.validate_state(made))
+            self.assertIn("Recovery after a Claude usage limit is manual for this run: a wake-up never ends a limit",
+                          text)
+            self.assertIn("A Claude usage limit is not ended by a wake-up in this run", granted)
+            self.assertIn("After a Claude usage limit as well, you continue with /gvidanto:resume.", refused)
+            for part in (text, granted, refused):
+                self.assertNotIn("automatic recovery", part)
+                self.assertNotIn("also continues the run after a Claude usage limit", part)
+
+    def test_the_other_questions_are_as_they_were(self) -> None:
+        made = make_state()
+        bare = make_state()
+        bare["policy"] = None
+        kinds = [kind for kind in state.PERMISSION_KINDS if kind != "background"]
+        self.assertEqual(survey.permission_questions(made, kinds, [CHECK]),
+                         survey.permission_questions(bare, kinds, [CHECK]))
+
+
 if __name__ == "__main__":
     unittest.main()

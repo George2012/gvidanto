@@ -41,6 +41,7 @@ decisions are in [DECISIONS.md](DECISIONS.md).
 | P7 Scheduled recovery in the cloud | A run kept on a service branch, continued by a scheduled cloud session in a fresh checkout | A real scheduled session does exactly the next action once; the negative cases refuse |
 | P8 Hardening | Distinct check and review waits, recorded wake-up consent, CI on the merge commit, the guard of the branch store, recovery cases | Regressions and the affected live checks pass; fixture-based CI evidence is labelled; nothing tied to a particular product, language or platform |
 | P9 Release and directory submission | Directory preflight, all criteria reconciled on the release revision, reproducible release evidence, then, only with the owner's fresh approval (D-112), the submission and the publication of the first approved version | The release revision installs cleanly from GitHub; after launch the public listing installs in a clean profile; GO/NO-GO per mode of use |
+| P10 Model recovery and configuration | A default model order with fallback, limits recorded by their reach, automatic recovery inside the agreement to wake-ups, hooks that record, optional settings; version 0.3.0 | Regressions for every rule against simulations; nothing reported as live that was not; no configuration needed for a first run |
 
 ### P0 Environment check
 
@@ -275,6 +276,23 @@ pull requests, the owner's personal confirmations, the review, the
 publication of the approved version, and a clean-profile installation through
 the public listing. The state of the submission is recorded on the progress
 branch, not in the repository's documents.
+
+### P10 Model recovery and configuration
+
+Scope: what a run does about models and about a Claude usage limit, with no
+configuration needed, and an optional settings command (version 0.3.0,
+D-117 to D-123). The module still calls no model, selects none and verifies
+none; it creates no schedule and touches no billing. Evidence is simulated
+and labelled so; the live checks are listed as not run with their steps.
+
+| ID | Criterion | Spec |
+| --- | --- | --- |
+| P10-AC1 | A run started with no settings names a model for every agent action from the order `fable`, `opus`, `sonnet`, never `haiku` unless named; a custom order, a list per role and a strict model work; strict never names or accepts another model. What is known about models is recorded with its source and shown as not verified. | R-MODEL-1, R-MODEL-2, R-MODEL-3, R-MODEL-5 |
+| P10-AC2 | A limit is recorded with its reach. A limit of one model moves the run to the next permitted model and back after the recorded reset; a shared or unknown limit makes the run wait; unavailable and paid models are passed over and paid ones never return in the run. The result that was out is accepted once. Runs of the earlier schema are migrated and behave as before. | R-WAIT-4, R-MODEL-4 |
+| P10-AC3 | A wake-up ends a wait at a limit only under every condition of R-MODEL-6, a bounded number of times, never for a paused run, a run waiting for the owner or a run without the agreement, and without repeating an external write, also in a fresh clone and with two wake-ups at once. | R-WAIT-7, R-WAIT-8, R-MODEL-6 |
+| P10-AC4 | The hooks only record, only for the session that holds the run, store no text of the host and never fail a session; the limited session may go on by itself within the same bound. | R-MODEL-7 |
+| P10-AC5 | The settings are a closed vocabulary, stored privately outside the project and the plugin, layered with a stated precedence, bound to the project, snapshotted at the start; unreadable settings refuse a start; only the owner's explicit command changes one. | R-CONFIG-1, R-CONFIG-2, R-CONFIG-3, R-CONFIG-4, R-CONFIG-5, R-CONFIG-6, R-CONFIG-7, R-WAIT-9 |
+| P10-AC6 | The status, the report and `doctor` show the policy, the limits and the recoveries from recorded facts; no source enables or spends paid usage; the documents show the first run without configuration, the defaults, an overnight example, how to check usage credits, and an environment matrix that separates live, simulated, not run and unsupported. | R-MODEL-8, R-ENV-5, R-WAIT-5 |
 
 ## Continuing in a new session
 

@@ -7,7 +7,7 @@ import unittest
 
 import _support  # noqa: F401
 
-from gvidanto import state
+from gvidanto import models, state
 from gvidanto.errors import StateError, ValidationError
 
 NOW = "2030-01-01T00:00:00Z"
@@ -19,7 +19,7 @@ SHA_B = "2" * 40
 def minimal() -> dict:
     """A valid state written out by hand, so that it does not depend on ``new_state``."""
     return {
-        "schema": 6,
+        "schema": 7,
         "project_id": "reports-export",
         "revision": 0,
         "created_at": NOW,
@@ -50,6 +50,14 @@ def minimal() -> dict:
         "limit": None,
         "answers": [],
         "wakeups": {"observed": 0, "last_at": None, "complete": True},
+        "policy": {
+            "models": {"mode": "auto", "priority": ["fable", "opus", "sonnet"], "return_preferred": True},
+            "roles": {"manager": None, "planner": None, "implementer": None, "reviewer": None, "expert": None},
+            "recovery": {"auto": True, "max_attempts": 3, "cooldown_minutes": 60},
+            "reports": {"detail": "standard", "model_switches": True, "recovery_time": True},
+        },
+        "recovery": {"skipped": {}, "attempts": 0, "last_attempt_at": None, "exhausted": False, "manager": None,
+                     "last_models": {}},
     }
 
 
@@ -214,7 +222,7 @@ class ValidFormsTest(Base):
             state.validate_state(value)
 
     def test_the_constants_are_the_documented_lists(self):
-        self.assertEqual(state.SCHEMA, 6)
+        self.assertEqual(state.SCHEMA, 7)
         self.assertEqual(
             state.PERMISSION_KINDS,
             ("state_write", "push", "pull_request", "merge", "comment", "deploy", "paid", "background", "run_checks"),
@@ -293,6 +301,8 @@ class TopLevelTest(Base):
             "limit": True,
             "answers": {},
             "wakeups": [],
+            "policy": [],
+            "recovery": None,
         }
         self.assertEqual(set(wrong), set(minimal()))
         for key, bad in wrong.items():
@@ -333,7 +343,7 @@ class TopLevelTest(Base):
         self.assertEqual(len(found), 3)
 
     def test_another_schema_is_refused(self):
-        for schema in (0, 1, 2, 3, 4, 5, 7):
+        for schema in (0, 1, 2, 3, 4, 5, 6, 8):
             with self.subTest(schema=schema):
                 value = minimal()
                 value["schema"] = schema
@@ -1205,8 +1215,19 @@ class IdentifierTest(unittest.TestCase):
         self.assertNotEqual(first, second)
 
 
+def before_schema_7(value: dict) -> dict:
+    """``value`` without the fields schema 7 added: the model policy, the runtime record, what a limit covers."""
+    value.pop("policy", None)
+    value.pop("recovery", None)
+    if isinstance(value.get("limit"), dict):
+        for key in ("scope", "source", "session"):
+            value["limit"].pop(key, None)
+    return value
+
+
 def before_schema_6(value: dict) -> dict:
-    """``value`` without the fields schema 6 added: the wake-ups, who acts on a wait and by when, a phase's wait."""
+    """``value`` without the fields schemas 6 and 7 added: the wake-ups, who acts on a wait and by when, a phase's wait."""
+    before_schema_7(value)
     value.pop("wakeups", None)
     if isinstance(value.get("request"), dict):
         value["request"].pop("target_checks", None)
@@ -1223,6 +1244,15 @@ def migrated(value: dict) -> dict:
     """``value`` as a run of an earlier schema arrives: its earlier wake-ups were not counted."""
     value = copy.deepcopy(value)
     value["wakeups"] = {"observed": 0, "last_at": None, "complete": False}
+    return without_policy(value)
+
+
+def without_policy(value: dict) -> dict:
+    """``value`` as a run of schema 6 arrives: it has no model policy, and nothing is added to it."""
+    value = copy.deepcopy(value)
+    value["policy"] = None
+    value["recovery"] = {"skipped": {}, "attempts": 0, "last_attempt_at": None, "exhausted": False,
+                         "manager": None, "last_models": {}}
     return value
 
 
@@ -1254,7 +1284,7 @@ def lease(**changes) -> dict:
     return value
 
 
-class OperationsAndLeaseTest(unittest.TestCase):
+class OperationsAndLeaseTest(Base):
     def problems(self, value: dict) -> list[str]:
         with self.assertRaises(ValidationError) as caught:
             state.validate_state(value)
@@ -1345,7 +1375,7 @@ class OperationsAndLeaseTest(unittest.TestCase):
         before = copy.deepcopy(old)
         new = state.upgrade(old)
         self.assertEqual(old, before)  # the value that was read is left as it is
-        self.assertEqual((new["schema"], new["operations"], new["lease"]), (6, [], None))
+        self.assertEqual((new["schema"], new["operations"], new["lease"]), (7, [], None))
         self.assertEqual(state.validate_state(new), migrated(minimal()))
 
     def test_a_state_of_the_second_schema_gets_an_empty_merge_record(self):
@@ -1593,7 +1623,8 @@ class OperationsAndLeaseTest(unittest.TestCase):
         value["execution"] = {"current": "P1", "phases": {"P1": phase_record("FIX")}}
         value["issued"] = {"id": "P1-implement-1", "action": "IMPLEMENT", "phase_id": "P1", "at": NOW,
                            "last_at": NOW, "deadline": NOW, "count": 1}
-        value["limit"] = {"at": NOW, "until": None, "revision": 0}
+        value["limit"] = {"at": NOW, "until": None, "revision": 0, "scope": "unknown", "source": "owner",
+                          "session": None}
         state.validate_state(value)
         cases = [
             ({"loop_limits": {"same_error": 2, "fix_rounds": 3}}, "loop_limits: missing after_analysis"),
@@ -1710,6 +1741,135 @@ class OperationsAndLeaseTest(unittest.TestCase):
             with self.assertRaises(ValidationError):
                 state.validate_state(odd)
 
+    def test_a_state_of_the_sixth_schema_gets_no_policy_and_keeps_none(self):
+        """A run started before model policies: nothing is added to it, and its limit is the owner's, scope unknown."""
+        current = minimal()
+        for limit in (None, {"at": NOW, "until": None, "revision": 3}, {"at": NOW, "until": LATER, "revision": 0}):
+            with self.subTest(limit=limit):
+                old = before_schema_7(copy.deepcopy(current))
+                old["schema"] = 6
+                old["limit"] = copy.deepcopy(limit)
+                before = copy.deepcopy(old)
+                new = state.upgrade(old)
+                self.assertEqual(old, before)  # the value that was read is left as it is
+                expected = without_policy(current)
+                if limit is not None:
+                    expected["limit"] = {**limit, "scope": "unknown", "source": "owner", "session": None}
+                self.assertEqual(state.validate_state(new), expected)
+                self.assertIsNone(new["policy"])
+                self.assertEqual(new["recovery"], models.new_recovery())
+                # Brought forward once more, or stored and read again, it stays as it is: the policy stays None.
+                self.assertIs(state.upgrade(new), new)
+                self.assertIsNone(state.validate_state(state.upgrade(copy.deepcopy(new)))["policy"])
+        # A schema-6 state that already carries a field of schema 7 is not guessed at.
+        plain = before_schema_7(copy.deepcopy(current))
+        plain["schema"] = 6
+        plain["limit"] = {"at": NOW, "until": None, "revision": 0}
+        for change in (
+            lambda odd: odd.update(policy=None),
+            lambda odd: odd.update(recovery=models.new_recovery()),
+            lambda odd: odd["limit"].update(scope="unknown"),
+            lambda odd: odd["limit"].update(source="owner"),
+            lambda odd: odd["limit"].update(session=None),
+        ):
+            odd = copy.deepcopy(plain)
+            change(odd)
+            self.assertIs(state.upgrade(odd), odd)
+            with self.assertRaises(ValidationError):
+                state.validate_state(odd)
+
+    def test_every_earlier_schema_arrives_without_a_policy(self):
+        old = minimal()
+        old["schema"] = 1
+        before_schema_5(old)
+        del old["operations"], old["lease"], old["request"]["merge_method"]
+        del old["loop_limits"], old["issued"], old["limit"]
+        new = state.validate_state(state.upgrade(old))
+        self.assertEqual((new["schema"], new["policy"], new["recovery"]), (7, None, models.new_recovery()))
+
+    def test_a_new_run_stores_the_policy_it_was_started_with(self):
+        detection = {"mode": "GOAL", "stages": [], "evidence": [], "ambiguous_order": False}
+        options = dict(project_id="reports-export", request_text="Add report export", mode="GOAL",
+                       detection=detection, target="main", now=NOW)
+        value = state.new_state(**options)
+        self.assertEqual(value["policy"], models.default_policy())
+        self.assertEqual(value["recovery"], models.new_recovery())
+        strict = models.default_policy()
+        strict["models"].update(mode="strict", priority=["opus"])
+        strict["recovery"]["auto"] = False
+        value = state.new_state(**options, policy=strict)
+        self.assertEqual(value["policy"], strict)
+        strict["models"]["priority"].append("haiku")  # the stored snapshot is a copy
+        self.assertEqual(value["policy"]["models"]["priority"], ["opus"])
+        broken = models.default_policy()
+        broken["models"]["priority"] = ["gpt"]
+        with self.assertRaises(ValidationError):
+            state.new_state(**options, policy=broken)
+
+    def test_the_policy_and_the_runtime_record_are_checked(self):
+        def changed(change) -> dict:
+            value = minimal()
+            change(value)
+            return value
+
+        cases = (
+            (lambda v: v["policy"]["models"].update(mode="fast"), "policy.models.mode:"),
+            (lambda v: v["policy"]["models"].update(priority=[]), "policy.models.priority:"),
+            (lambda v: v["policy"]["models"].update(priority=["opus", "opus"]), "policy.models.priority:"),
+            (lambda v: v["policy"]["models"].update(priority=["opus"]), "policy.models.priority:"),  # auto has its order
+            (lambda v: v["policy"]["models"].update(mode="strict"), "policy.models.priority:"),  # strict names one
+            (lambda v: v["policy"]["models"].update(return_preferred=1), "policy.models.return_preferred:"),
+            (lambda v: v["policy"]["roles"].update(reviewer=["gpt"]), "policy.roles.reviewer:"),
+            (lambda v: v["policy"]["roles"].pop("expert"), "policy.roles:"),
+            (lambda v: v["policy"]["recovery"].update(max_attempts=0), "policy.recovery.max_attempts:"),
+            (lambda v: v["policy"]["recovery"].update(cooldown_minutes=5), "policy.recovery.cooldown_minutes:"),
+            (lambda v: v["policy"]["recovery"].update(auto="on"), "policy.recovery.auto:"),
+            (lambda v: v["policy"]["reports"].update(detail="long"), "policy.reports.detail:"),
+            (lambda v: v["policy"].update(billing={}), "policy:"),
+            (lambda v: v["recovery"].update(attempts=-1), "recovery.attempts:"),
+            (lambda v: v["recovery"].update(exhausted=0), "recovery.exhausted:"),
+            (lambda v: v["recovery"].update(last_attempt_at="soon"), "recovery.last_attempt_at:"),
+            (lambda v: v["recovery"].update(skipped={"gpt": {}}), "recovery.skipped.gpt:"),
+            (lambda v: v["recovery"].update(skipped={"opus": {"reason": "tired", "at": NOW, "until": None,
+                                                              "tries": 0}}), "recovery.skipped.opus.reason:"),
+            (lambda v: v["recovery"].update(skipped={"opus": {"reason": "limit", "at": NOW, "until": "x",
+                                                              "tries": 0}}), "recovery.skipped.opus.until:"),
+            (lambda v: v["recovery"].update(manager={"model": "gpt", "source": "hook", "session": None, "at": NOW}),
+             "recovery.manager.model:"),
+            (lambda v: v["recovery"].update(manager={"model": "opus", "source": "guess", "session": None,
+                                                     "at": NOW}), "recovery.manager.source:"),
+            (lambda v: v["recovery"].update(last_models={"owner": "opus"}), "recovery.last_models:"),
+            (lambda v: v["recovery"].pop("skipped"), "recovery:"),
+        )
+        for change, fragment in cases:
+            with self.subTest(fragment=fragment):
+                self.assert_one_problem(changed(change), fragment)
+        # A run without a policy records nothing about models.
+        bare = without_policy(minimal())
+        state.validate_state(bare)
+        bare["recovery"]["attempts"] = 1
+        self.assert_one_problem(bare, "recovery: a run without a model policy")
+
+    def test_what_a_limit_covers_and_who_recorded_it_are_checked(self):
+        def limited(**changes) -> dict:
+            value = minimal()
+            value["limit"] = {"at": NOW, "until": None, "revision": 0, "scope": "unknown", "source": "owner",
+                              "session": None, **changes}
+            return value
+
+        for scope in ("unknown", "shared", "model"):
+            state.validate_state(limited(scope=scope))
+        state.validate_state(limited(source="hook", session="session-0001"))
+        self.assert_one_problem(limited(scope="some"), "limit.scope:")
+        self.assert_one_problem(limited(source="agent"), "limit.source:")
+        self.assert_one_problem(limited(session="x"), "limit.session:")
+        self.assert_one_problem(limited(source="hook"), "limit.session:")
+        value = limited()
+        del value["limit"]["scope"]
+        self.assert_one_problem(value, "limit: missing scope")
+        bare = without_policy(limited(scope="model"))
+        self.assert_one_problem(bare, "limit.scope: a run without a model policy")
+
     def test_a_damaged_wait_of_the_fifth_schema_is_refused_by_the_validation_not_by_a_crash(self):
         """Review round 1 of P8, R4: the state of a wait that is no text reached a lookup that needs one."""
         old = before_schema_6(minimal())
@@ -1755,7 +1915,7 @@ class OperationsAndLeaseTest(unittest.TestCase):
         detection = {"mode": "GOAL", "stages": [], "evidence": [], "ambiguous_order": False}
         value = state.new_state(project_id="reports-export", request_text="Add report export", mode="GOAL",
                                 detection=detection, target="main", now=NOW)
-        self.assertEqual((value["schema"], value["operations"], value["lease"]), (6, [], None))
+        self.assertEqual((value["schema"], value["operations"], value["lease"]), (7, [], None))
         self.assertEqual(value["wakeups"], {"observed": 0, "last_at": None, "complete": True})
         self.assertEqual(value["loop_limits"], state.LOOP_DEFAULTS)
         self.assertIsNone(value["issued"])

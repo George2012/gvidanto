@@ -1,8 +1,8 @@
 {
   "name": "gvidanto",
   "displayName": "Gvidanto",
-  "version": "0.2.0",
-  "description": "Autonomous multi-agent development manager: plans a task in phases, implements it, runs your checks, reviews every pull request independently, and merges only with your permission.",
+  "version": "0.3.0",
+  "description": "Autonomous multi-agent development manager: plans a task in phases, implements it, runs your checks, reviews every pull request independently, and merges only with your permission. Supports model fallback and scheduled recovery where the host allows it.",
   "author": {
     "name": "George2012",
     "url": "https://github.com/George2012"
@@ -20,7 +20,9 @@
     "planning",
     "github",
     "subagents",
-    "automation"
+    "automation",
+    "model-fallback",
+    "recovery"
   ],
   "icon": "./.claude-plugin/icon.png",
   "documentationUrl": "https://github.com/George2012/gvidanto/blob/main/docs/GUIDE.md",
