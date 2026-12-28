@@ -27,6 +27,7 @@ PULL_KEYS = [
 PULL_OPTIONAL: dict[str, Any] = {
     "head_repo": None, "base_repo": None, "mergeable": None, "mergeable_state": "unknown", "merge_commit_sha": None,
     "author": None,
+    "merged_by": None,
 }
 STORED_KEYS = ["base_ref", "body", "draft", "head_ref", "merged", "number", "state", "title"]
 METHODS = [
@@ -112,6 +113,7 @@ def pull(
     for key, value in {
         "head_repo": "simulated/project", "base_repo": "simulated/project", "mergeable": True if is_open else None,
         "mergeable_state": "clean" if is_open else "unknown", "merge_commit_sha": None, "author": "gvidanto-sim",
+        "merged_by": None,
     }.items():
         expected.setdefault(key, value)
     return expected
