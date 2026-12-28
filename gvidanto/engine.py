@@ -165,6 +165,8 @@ ORDER_REASON = "the plan is ready; execution was not ordered"
 DONE_REASON = "every phase is done"
 NO_RUN_REASON = "there is no Gvidanto run in this project"
 
+#: How a request, a survey or a plan names workflow files of GitHub Actions.
+_WORKFLOW_WORDS = re.compile(r"\.github/workflows|github[\s_-]+actions?\b|\bworkflow[\s_-]+(?:files?|ya?ml)\b", re.I)
 _TRANSPORT_HELPER = re.compile(r"^[A-Za-z0-9+.-]+::")
 # What an argument handed to the Manager may consist of. A value that does
 # not fit is never passed on: the action is refused instead.
@@ -2295,11 +2297,21 @@ class Engine(recovering.Recovery, Merging, Closing, Renewing, Rounds):
         except GitHubError:
             return {"paid", "deploy"}
         wanted: set[str] = set()
-        if automation.workflows and facts.private is not False:
+        if (automation.workflows or self._names_workflows(state)) and facts.private is not False:
             wanted.add("paid")
         if automation.may_deploy or facts.pages:
             wanted.add("deploy")
         return wanted
+
+    @staticmethod
+    def _names_workflows(state: dict[str, Any]) -> bool:
+        """Whether the request, the survey or the plan speaks of workflow files, so that a phase may add one.
+
+        This only decides whether the right for paid resources is asked
+        early. What is really published is judged from the files.
+        """
+        told = dump_json({"request": state["request"]["text"], "survey": state["survey"], "plan": state["plan"]})
+        return bool(_WORKFLOW_WORDS.search(told))
 
     def _to_execution(self, state: dict[str, Any]) -> None:
         """Leave preparation: ask every undecided right of the whole plan first."""
@@ -2534,7 +2546,7 @@ class Engine(recovering.Recovery, Merging, Closing, Renewing, Rounds):
             # Every way here ends before with the owner; no round begins past the limit in any case.
             return [self._loop_stop(state, phase_id, now)]
         hub = self._hub(state)
-        stop = self._publishing_stop(state, hub, now)
+        stop = self._publishing_stop(state, hub, now, phase_id)
         if stop is not None:
             return [stop]
         if state["repo"]["push"]:
@@ -2559,7 +2571,7 @@ class Engine(recovering.Recovery, Merging, Closing, Renewing, Rounds):
                 journal.complete(state, key, result={"branch": branch, "sha": head}, now=now)
                 # The push took its time and may have started something: the rights, the signs of cost and of
                 # a deployment are read again before the pull request.
-                stop = self._publishing_stop(state, hub, self.clock())
+                stop = self._publishing_stop(state, hub, self.clock(), phase_id)
                 if stop is not None:
                     return [stop]
         title = squeeze(f"{phase_id}: {phase['title']}")
@@ -2634,12 +2646,14 @@ class Engine(recovering.Recovery, Merging, Closing, Renewing, Rounds):
             *routed,
         ]
 
-    def _publishing_stop(self, state: dict[str, Any], hub: Any, now: str) -> dict[str, Any] | None:
+    def _publishing_stop(self, state: dict[str, Any], hub: Any, now: str, phase_id: str) -> dict[str, Any] | None:
         """A block when publishing the phase is not allowed now; ``None`` when it is.
 
         Checked right before every push and pull-request write, fix rounds
         included: the rights in force now (D-043), the push target (D-053),
         and whether a push may start paid workflows or a deployment (D-050).
+        A workflow the change itself adds is not in GitHub's list and starts
+        all the same: the files of the commit are read for it.
         """
         slug, target = state["repo"]["slug"], state["repo"]["target"]
         self._needed = MODULE_KINDS if state["repo"]["push"] else ()
@@ -2656,10 +2670,19 @@ class Engine(recovering.Recovery, Merging, Closing, Renewing, Rounds):
             facts, automation = hub.repo_facts(), hub.automation()
         except GitHubError as error:
             return _block(state, "costs_unknown", now=now, detail=error.message, recheck=True)
-        if automation.workflows and facts.private is not False:
+        unlisted = (
+            self._unlisted(state, hub, automation, head=state["execution"]["phases"][phase_id]["head_sha"],
+                           phase_id=phase_id)
+            if facts.private is not False else ()
+        )
+        if (automation.workflows or unlisted) and facts.private is not False:
             answer = rights.permit(state, "paid", repo=slug, branch=target, now=now)
             if not answer.ok:
-                detail = f"{answer.text}; active workflows: {_names(automation.workflows)}"
+                detail = answer.text
+                if automation.workflows:
+                    detail += f"; active workflows: {_names(automation.workflows)}"
+                if unlisted:
+                    detail += f"; workflow files in the commit that may start: {_names(unlisted)}"
                 return _block(state, "paid_push", now=now, detail=detail, recheck=True)
             self._needed += ("paid",)
         if automation.may_deploy or facts.pages:

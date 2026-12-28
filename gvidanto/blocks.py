@@ -282,10 +282,13 @@ BLOCKS: Mapping[str, Block] = {
     ),
     "paid_push": Block(
         "publishing the phase may start paid workflows, and the right for paid resources is not granted",
-        "The repository is private and has active workflows, which a push or a pull request may start. "
-        "Nothing more is published. Disable the workflows and resume, or close this run and start a new run that is given the "
-        "right for paid resources. A right you gave and that ended you can give again.",
-        "Do you want to disable the workflows of the repository for this project?",
+        "The repository is private, or its visibility is not known, and it has active workflows, or the commit "
+        "holds workflow files, which a push or a pull request may start. Nothing more is published. Active workflows you can "
+        "disable, then resume. When the change itself adds the file, or you were never asked about this right: close "
+        "this run and start a new run that is given the right for paid resources, or a new run whose task leaves the "
+        "workflow file out; the work so far stays on the phase branch in this checkout. A right you gave and that "
+        "ended you can give again.",
+        "Do you want to disable the workflows of the repository, or start a new run with the right for paid resources?",
     ),
     "right_ended": Block(
         "a right that publishing the phase needs is not in force now",

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import unittest
 import unittest.mock
 from typing import Any
@@ -16,6 +17,7 @@ from gvidanto import engine as engine_module
 from gvidanto import report as run_report
 from gvidanto.blocks import BLOCKS
 from gvidanto.errors import NotContinued, StateError
+from gvidanto.gitio import Git
 
 LINT = ".github/workflows/lint.yml"
 ON_PULLS = "name: Lint\non: pull_request\njobs:\n  lint:\n    runs-on: ubuntu-latest\n"
@@ -32,6 +34,7 @@ def run(number: int, event: str, path: str = CI, **changes: Any) -> dict[str, An
 class WorkflowScenario(MergeScenario):
     def workflows(self, files: dict[str, str]) -> None:
         self.push_to_target(files)
+        self.sim().set_repo(private=False)  # paid minutes are the subject of another test
         self.names = [text.split("\n", 1)[0].removeprefix("name: ") for text in files.values()]
         self.paths = list(files)
 
@@ -119,11 +122,10 @@ class ReviewedDefectsTest(WorkflowScenario):
             self.push_to_target(listed)
         result = self.answer(self.submit(self.start(), survey_payload(permissions=self.rights)))
         result = self.submit(self.submit(result, plan_payload(permissions=self.rights)), {})
+        self.sim().set_repo(private=False)
         result = self.implement(result, {"app.py": APP + BYE, "tests/test_bye.py": BYE_TEST, CI: ON_MAIN})
         self.head = result.action["inputs"]["head_sha"]
-        sim = self.sim()
-        sim.set_repo(private=False)
-        sim.set_automation(**automation)
+        self.sim().set_automation(**automation)
         return result
 
     def reviewed(self, result: Any) -> Any:
@@ -258,6 +260,84 @@ class ReviewedDefectsTest(WorkflowScenario):
         self.assertNotIn("answer_args", result.action["inputs"])
         self.assert_refused(StateError, lambda: self.engine().answer(
             "accept-unconfirmed", self.state()["revision"], {"quote": "yes"}))
+
+
+class PaidWorkflowOfTheChangeTest(MergeScenario):
+    """F03: a workflow the change adds starts at the push, and on a private repository it may cost money."""
+
+    def to_code(self, permissions: Any = None, text: str | None = None) -> Any:
+        asked = permissions or self.rights
+        result = self.start(text) if text is not None else self.start()
+        result = self.answer(self.submit(result, survey_payload(permissions=asked)))
+        return self.submit(self.submit(result, plan_payload(permissions=asked)), {})
+
+    def publish(self, files: dict[str, str], **options: Any) -> Any:
+        return self.implement(self.to_code(**options), {"app.py": APP + BYE, "tests/test_bye.py": BYE_TEST, **files})
+
+    def assert_nothing_sent(self, result: Any, *parts: str) -> None:
+        self.assertTrue(result.action["reason"].startswith(BLOCKS["paid_push"].reason), result.action["reason"])
+        for part in parts:
+            self.assertIn(part, result.action["reason"])
+        self.assertEqual((self.state()["operations"], self.pulls()), ([], []))
+        self.assertEqual([name for name in self.branches(self.origin) if name.startswith("gvidanto/")], [])
+
+    def test_the_first_workflow_added_to_a_private_repository_needs_the_right_before_anything_is_sent(self) -> None:
+        result = self.publish({CI: ON_MAIN})
+        self.assert_nothing_sent(result, "the owner has not decided about it", f'"{CI}"')
+        for part in ("close this run and start a new run that is given the right", "leaves the workflow file out"):
+            self.assertIn(part, " ".join(result.action["inputs"]["recommendation"].split()))
+        self.assertNotIn("renew_args", result.action["inputs"])
+
+    def test_with_the_right_the_same_change_is_published(self) -> None:
+        self.assertEqual(self.publish({CI: ON_MAIN}, permissions=(*self.rights, "paid")).action["action"], "REVIEW")
+
+    def test_a_public_repository_and_a_workflow_that_starts_elsewhere_need_no_right(self) -> None:
+        self.sim().set_repo(private=False)
+        self.assertEqual(self.publish({CI: ON_MAIN}).action["action"], "REVIEW")
+        self.doCleanups()
+        self.setUp()
+        self.assertEqual(self.publish({RELEASE: ON_TAGS}).action["action"], "REVIEW")
+
+    def test_triggers_that_are_not_understood_and_a_tree_that_cannot_be_read_may_start_something(self) -> None:
+        self.assert_nothing_sent(self.publish({CI: "name: CI\non: {push: {tags: ['v*']}}\n"}), f'"{CI}"')
+        self.doCleanups()
+        self.setUp()
+        real = Git.read_raw
+
+        def unread(git: Git, args: Any, **options: Any) -> Any:
+            done = real(git, args, **options)
+            return dataclasses.replace(done, returncode=128, stdout="") if args[0] == "ls-tree" else done
+
+        with unittest.mock.patch.object(Git, "read_raw", unread):
+            result = self.publish({})
+        self.assert_nothing_sent(result, '".github/workflows"')
+
+    def test_a_workflow_that_only_the_merge_starts_needs_the_right_at_the_gate(self) -> None:
+        on_push_to_main = "name: CI\non:\n  push:\n    branches: [main]\njobs: {}\n"
+        result = self.publish({CI: on_push_to_main})
+        self.assertEqual(result.action["action"], "REVIEW", result.action["reason"])
+        while result.action["action"] == "REVIEW":
+            result = self.submit(result, report(result.action["inputs"]))
+        self.assertIn("paid_ci_unapproved", result.action["reason"])
+        self.assertEqual((self.pulls()[0]["merged"], self.merges()), (False, []))
+
+    def test_the_right_is_asked_before_the_first_phase_when_the_task_speaks_of_workflow_files(self) -> None:
+        text = "Add a farewell and a workflow file .github/workflows/ci.yml that runs the tests"
+        for private, asked in ((True, True), (False, False)):
+            with self.subTest(private=private):
+                self.setUp()
+                self.sim().set_repo(private=private)
+                self.submit(self.start(text), survey_payload(permissions=self.rights))
+                self.assertEqual("G-paid" in [item["id"] for item in self.state()["questions"]], asked)
+                self.doCleanups()
+        # Only the plan says it: the right is asked once the plan was shown, before anything is implemented.
+        self.setUp()
+        result = self.answer(self.submit(self.start(), survey_payload(permissions=self.rights)))
+        plan = plan_payload(permissions=self.rights)
+        plan["phases"][0]["title"] = "Say goodbye, checked by GitHub Actions"
+        result = self.submit(self.submit(result, plan), {})
+        self.assertEqual(result.action["action"], "ASK_OWNER", result.action)
+        self.assertEqual([item["permission"] for item in result.action["inputs"]["questions"]], ["paid"])
 
 
 if __name__ == "__main__":

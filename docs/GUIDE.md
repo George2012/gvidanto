@@ -520,7 +520,11 @@ shell, and GitHub is read and written only through REST with `gh api`.
 - **Signs of cost or publication are asked about.** Before the first push the
   module reads the repository's visibility, workflows and deployments: a push
   that may start paid workflows needs the right `paid`, one that may deploy
-  needs `deploy` (D-050, D-054). GitHub Pages counts as a sign of a
+  needs `deploy` (D-050, D-054). A workflow file that a phase adds to a private
+  repository starts with the push, before GitHub lists it, so it needs `paid`
+  too. The question comes at the start when your task or the plan speaks of
+  workflow files; otherwise the run stops before the push, and you start a new
+  run with the right or leave the file out. GitHub Pages counts as a sign of a
   deployment, and environments and deployments that GitHub refuses to show
   count as possibly present: both need `deploy` too (D-092).
 - **GitHub's own rules stay in force.** Required checks, approvals and branch

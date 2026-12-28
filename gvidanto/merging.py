@@ -10,6 +10,7 @@ outside the run has a deadline here (R-WAIT-2).
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 from typing import TYPE_CHECKING, Any
 
 from gvidanto import ciwait, gate, journal, routing, triggers, verify, workspace
@@ -269,12 +270,41 @@ class Merging:
 
         return scope
 
-    def _decide_now(self, state: dict[str, Any], phase_id: str, name: str, observed: gate.Observed) -> gate.Decision:
+    def _decide_now(
+        self, state: dict[str, Any], phase_id: str, name: str, observed: gate.Observed, hub: Any
+    ) -> gate.Decision:
         """The decision on facts read just now, with the rights and the lock as they are at this moment.
 
         Reading may have waited for checks: a right that ended meanwhile has ended.
         """
+        if observed.pull is not None and observed.automation is not None:
+            started = self._unlisted(state, hub, observed.automation, head=observed.pull.head_sha, merging=True)
+            observed = dataclasses.replace(observed, unlisted=started)
         return gate.decide(self._expected(state, phase_id, name, self.clock()), observed)
+
+    def _unlisted(
+        self, state: dict[str, Any], hub: Any, automation: Any, *, head: str, merging: bool = False,
+        phase_id: str | None = None,
+    ) -> tuple[str, ...]:
+        """Workflow files GitHub does not list and that publishing ``head`` may start (D-131).
+
+        A push of the phase branch and its pull request start what the files
+        of ``head`` say, a merge what they say for a push to the target.
+        What is not understood or cannot be read may start. A run that pushes
+        nothing starts nothing.
+        """
+        if not state["repo"]["push"]:
+            return ()
+        target = state["repo"]["target"]
+        if merging:
+            found = self._workflow_scope(hub, automation, head=head, branch=target)
+        else:
+            record = state["execution"]["phases"][phase_id]
+            found = self._workflow_scope(hub, automation, head=head, branch=record["branch"], base=record["base_sha"],
+                                         target=target)
+        listed = (*automation.workflows, *automation.workflow_paths)
+        names = dict.fromkeys([*(path for path, _ in found.expected), *found.possible])
+        return tuple(name for name in names if name not in listed)
 
     def _merge_check(self, state: dict[str, Any], pending: Pending, now: str) -> list[dict[str, Any]]:
         """Evaluate the merge gate on facts read now and record the decision.
@@ -324,7 +354,7 @@ class Merging:
 
         scope = self._scope_of(state, phase_id, hub)
         observed = gate.observe(hub, expected, results=results, scope=scope)
-        decision = self._decide_now(state, phase_id, name, observed)
+        decision = self._decide_now(state, phase_id, name, observed, hub)
         earlier: list[dict[str, Any]] = []
         if self.wait_limit > 0 and {item.code for item in decision.refusals if item.right is None} == {
             gate.GITHUB_BLOCKED
@@ -339,7 +369,7 @@ class Merging:
             self._sleep(min(self.wait_limit, BLOCKED_SETTLE_SECONDS))
             read.clear()
             observed = gate.observe(hub, expected, results=results, scope=scope)
-            decision = self._decide_now(state, phase_id, name, observed)
+            decision = self._decide_now(state, phase_id, name, observed, hub)
         self._rules_read = observed.rules
         event = {"event": "gate_checked", "phase": phase_id, "pr": record["pr"], **decision.to_dict()}
         reasons = "; ".join(f"{item.code}: {item.text}" for item in decision.refusals)
@@ -696,7 +726,7 @@ class Merging:
         """
         expected = self._expected(state, phase_id, name, self.clock())
         observed = gate.observe(hub, expected, scope=self._scope_of(state, phase_id, hub))
-        decision = self._decide_now(state, phase_id, name, observed)
+        decision = self._decide_now(state, phase_id, name, observed, hub)
         if not decision.allowed:
             reasons = "; ".join(f"{item.code}: {item.text}" for item in decision.refusals)
             return (), f"a fact changed since the gate decided; {reasons}"
@@ -708,7 +738,8 @@ class Merging:
         kinds = ["merge"]
         if observed.automation.may_deploy or observed.repo.pages:
             kinds.append("deploy")
-        if observed.automation.workflows and observed.repo.private:
+        started = self._unlisted(state, hub, observed.automation, head=str(decision.head), merging=True)
+        if (observed.automation.workflows or started) and observed.repo.private is not False:
             kinds.append("paid")
         return tuple(kinds), None
 
