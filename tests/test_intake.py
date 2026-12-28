@@ -1,13 +1,15 @@
 """Input-mode detection and the plan file (P1-AC2, R-ZERO-3, R-ZERO-4).
 
 Expected modes, identifiers, labels and criteria are written out by hand:
-no expectation is computed with the module under test.
+no expectation is computed with the module under test, except those of
+``plan_corpus.json``, which record what was read and then checked by eye.
 """
 
 from __future__ import annotations
 
 import dataclasses
 import hashlib
+import json
 import os
 import tempfile
 import unittest
@@ -16,7 +18,7 @@ from pathlib import Path
 import _support
 from _support import FakeRunner, Reply, git_args, real_git
 
-from gvidanto import intake, proc, state
+from gvidanto import intake, proc, stagewords, state
 from gvidanto.errors import SourceMissing, ToolMissing, ValidationError
 
 EXAMPLE_TABLE = """The plan for the report export:
@@ -482,12 +484,14 @@ class StageTest(unittest.TestCase):
             "## P1 Export\nDetails.\n\nDone when:\n- The list criterion\n\n## P2 Button\nMore.\n\n## P3 Unknown\n"
         )
         found = intake.detect(text)
-        self.assertEqual([stage.id for stage in found.stages], ["P1", "P2"])
+        # The sections hold every stage of the table and one more, so they are the stages and the table is an overview.
+        self.assertEqual([(stage.id, stage.title) for stage in found.stages],
+                         [("P1", "Export"), ("P2", "Button"), ("P3", "Unknown")])
         self.assertEqual(found.stages[0].criteria, ["The table criterion", "The list criterion"])
         self.assertEqual(found.stages[1].criteria, ["Another one"])
         self.assertIn("Details.", found.stages[0].body)
-        self.assertTrue(any("line 6: heading 'P1' names stage P1 again" in item for item in found.evidence))
-        self.assertTrue(any(item.startswith("line 15: heading 'P3' looks like a stage marker") for item in found.evidence))
+        self.assertTrue(any(
+            "line 3: table row 'P1' names stage P1, which follows" in item for item in found.evidence))
 
     def test_to_dict_is_what_the_state_stores(self) -> None:
         found = intake.detect(HEADINGS_EN)
@@ -972,7 +976,7 @@ class UnreadCriteriaTest(unittest.TestCase):
 
     def test_everything_under_a_heading_of_criteria_belongs_to_them(self) -> None:
         self.assertEqual(self.read("### Acceptance criteria\n#### Functional\n- f1\n\n#### Speed\n- s1\n\nSecurity:\n- x"),
-                         (["f1", "s1", "x"], []))
+                         (["f1", "s1"], ["Security: x"]))
         self.assertEqual(self.read("### Acceptance criteria\n| # | Criterion |\n|---|---|\n| 1 | one |\n| 2 | two |"),
                          (["one", "two"], []))
         self.assertEqual(self.read("### Acceptance criteria\nThe page loads.\n\nThe button works."),
@@ -1046,6 +1050,59 @@ class AmbiguousStagesTest(unittest.TestCase):
                 self.assertEqual((found.ambiguous, found.alternative), ([], []))
                 self.assertNotIn("ambiguous", found.to_dict())
 
+
+
+class CorpusTest(unittest.TestCase):
+    """Whole documents and what is read of them: stages with their criteria, questions, and what is not understood.
+
+    ``plan_corpus.json`` was written from the results after they were read
+    one by one. A change of a rule that changes an entry has to be meant.
+    """
+
+    def test_every_document_is_read_as_recorded(self) -> None:
+        with open(Path(__file__).with_name("plan_corpus.json"), encoding="utf-8") as handle:
+            corpus = json.load(handle)
+        self.assertGreater(len(corpus), 180)
+        for entry in corpus:
+            with self.subTest(document=entry["name"]):
+                found = intake.detect(entry["text"])
+
+                def listed(stages: list[intake.Stage]) -> list[list[object]]:
+                    return [[stage.id, stage.title, stage.criteria] for stage in stages]
+
+                self.assertEqual((found.mode, listed(found.stages)), (entry["mode"], entry["stages"]))
+                self.assertEqual([item["text"] for item in found.unread], entry.get("unread", []))
+                self.assertEqual([item["label"] for item in found.ambiguous], entry.get("asked", []))
+                self.assertEqual(listed(found.alternative), entry.get("alternative", []))
+                self.assertEqual(found.recommended if found.ambiguous else "phases", entry.get("recommended", "phases"))
+
+    def test_every_listed_word_is_found_again(self) -> None:
+        for word in stagewords.ORDINAL_WORDS:
+            with self.subTest(word=word):
+                for text in (word, word.capitalize(), word.upper()):
+                    found = intake._ordinal_marker(f"{text} Phase: X") or intake._word_marker(f"{text} Phase: X", strong=True)
+                    self.assertIsNotNone(found)
+        for word, plurals in stagewords.STAGE_WORDS.items():
+            for text in (word, word.upper(), *plurals):
+                self.assertEqual(intake._HEADER_FAMILY[text.casefold()], word)
+            self.assertEqual(intake._word_marker(f"{word.upper()} 7: X", strong=True)[:2], (word, "P7"))
+        for names in (stagewords.STRONG_NAMES, stagewords.WEAK_NAMES, stagewords.NEUTRAL, stagewords.NO_NAMES,
+                      stagewords.TOTALS):
+            self.assertEqual({name.casefold() for name in names}, names)
+        self.assertIsNone(intake._ordinal_marker("F\u0131nal phase: X"))  # a letter a pattern takes for an i
+
+    def test_the_time_grows_with_the_size_and_not_with_its_square(self) -> None:
+        import time
+
+        size = 200_000
+        begin = time.monotonic()
+        for text in (
+            "## Phase 1" + " " * size + "x", "# a" + " " * size + "b", "```x\n" * (size // 5),
+            "## Phase 1: A\nCriteria:\n" + "- a\n" * (size // 4), "## Phase 1: A\nCriteria:\n- a\n" + "b\n" * (size // 2),
+            "| Phase | b |\n|---|---|\n" + "| x y | c |\n" * (size // 12), "<!-- a\n" * (size // 7),
+        ):
+            intake.detect(text)
+        self.assertLess(time.monotonic() - begin, 40)
 
 
 if __name__ == "__main__":

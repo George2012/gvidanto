@@ -10,6 +10,11 @@ other stages, is not noticed by these rules: the check of the plan looks for it.
 from __future__ import annotations
 
 import re
+from typing import Iterable
+
+def _folded(words: Iterable[str]) -> frozenset[str]:
+    return frozenset(word.casefold() for word in words)
+
 
 #: Words that name a stage, each with the plurals accepted as a table header.
 STAGE_WORDS: dict[str, tuple[str, ...]] = {
@@ -101,7 +106,12 @@ _ORDINAL_FORMS: dict[int, str] = {
           "finale dernière dernier letzte letzter letztes finaler finales abschließende ostatni ostatnia końcowy "
           "końcowa laatste",
 }
-ORDINALS: dict[str, int] = {word: number for number, words in _ORDINAL_FORMS.items() for word in words.split()}
+#: The keys are folded like every text that is looked up in them (``str.casefold``: "abschließende" has "ss" there).
+ORDINALS: dict[str, int] = {word.casefold(): number for number, words in _ORDINAL_FORMS.items() for word in words.split()}
+#: The same words for a pattern, as they are written and folded ("ABSCHLIESSENDE").
+ORDINAL_WORDS = tuple(dict.fromkeys(
+    form for words in _ORDINAL_FORMS.values() for word in words.split() for form in (word, word.casefold())
+))
 CJK_NUMBERS: dict[str, int] = {sign: number for number, sign in enumerate("一二三四五六七八九十", start=1)}
 
 
@@ -119,7 +129,7 @@ CJK_LAST = ("最终", "最後の", "最终的", "最后", "最後", "最終")
 
 #: Names stages often have when nothing numbers them. A strong name is hardly the title of an ordinary section;
 #: a weak one often is, and counts only beside a strong one.
-STRONG_NAMES = frozenset({
+STRONG_NAMES = _folded({
     "discovery", "kickoff", "kick-off", "user testing", "usability testing", "user acceptance testing", "uat", "beta",
     "beta test", "beta testing", "pilot", "launch", "soft launch", "rollout", "roll-out", "go-live", "go live",
     "handover", "development", "прототип", "пилот", "запуск", "внедрение", "пользовательское тестирование", "пілот",
@@ -129,7 +139,7 @@ STRONG_NAMES = frozenset({
     "einführung", "entwicklung", "odkrywanie", "uruchomienie", "wdrożenie", "testy użytkowników", "调研", "开发",
     "用户测试", "上线", "发布", "ディスカバリー", "開発", "ユーザーテスト", "ローンチ", "リリース",
 })
-WEAK_NAMES = frozenset({
+WEAK_NAMES = _folded({
     "research", "analysis", "planning", "design", "prototype", "prototyping", "implementation", "build", "testing",
     "test", "qa", "integration", "release", "deployment", "review", "maintenance", "support", "polish", "анализ",
     "исследование", "дизайн", "проектирование", "разработка", "реализация", "тестирование", "релиз", "аналіз",
@@ -139,7 +149,7 @@ WEAK_NAMES = frozenset({
     "implementacja", "testy", "设计", "实现", "测试", "分析", "設計", "実装", "テスト",
 })
 #: Words before a stage word that name no stage: "the next phase".
-NO_NAMES = frozenset({
+NO_NAMES = _folded({
     "the", "this", "that", "each", "every", "next", "current", "another", "one", "any", "per", "in", "a", "an", "all",
     "эта", "этот", "каждый", "следующий", "следующая", "la", "el", "le", "die", "der", "das", "diese", "jede",
     "nächste", "cette", "chaque", "ogni", "cada", "esta", "este",
@@ -159,15 +169,27 @@ CRITERIA_WORDS = (
 )
 
 #: Labels and sections that are certainly about something else than criteria or a stage of the work.
-NEUTRAL = frozenset({
+NEUTRAL = _folded({
     "note", "notes", "task", "tasks", "to do", "todo", "deliverables", "deliverable", "output", "outputs", "owner",
     "owners", "duration", "estimate", "timeline", "schedule", "budget", "dependencies", "depends on", "risk", "risks",
     "out of scope", "scope", "non-goals", "goals", "goal", "overview", "summary", "introduction", "background",
     "context", "references", "links", "appendix", "glossary", "open questions", "questions", "assumptions", "team",
+    "files", "file", "files to touch", "files to change", "commands", "command",
+    "verification commands", "commands to run", "rollback", "rollback plan", "roll back", "deliverables and files",
+    "goal", "architecture", "implementation", "implementation notes", "approach", "technical notes", "future work",
+    "файлы", "команды", "откат", "файли", "команди", "відкат", "archivos", "comandos", "arquivos", "file da modificare",
+    "comandi", "fichiers", "commandes", "dateien", "befehle", "pliki", "polecenia",
     "contents", "table of contents", "changelog", "stakeholders", "задачи", "примечание", "примечания", "риски",
     "введение", "обзор", "задачі", "примітка", "примітки", "ризики", "notas", "nota", "tareas", "riesgos", "resumen",
     "tarefas", "riscos", "resumo", "attività", "rischi", "tâches", "risques", "remarque", "aufgaben", "hinweis",
     "risiken", "überblick", "zadania", "uwagi", "ryzyka",
+})
+#: The last row of a table that adds up the others. It is no stage.
+TOTALS = _folded({
+    "total", "totals", "sum", "subtotal", "grand total", "overall", "in total", "всего", "итого", "итог", "разом",
+    "усього", "всього", "підсумок", "suma", "total general", "soma", "totale", "somma", "somme", "au total", "summe",
+    "gesamt", "gesamtsumme", "insgesamt", "razem", "łącznie", "ogółem", "totaal", "合计", "总计", "小计", "合計", "総計",
+    "計", "σ", "∑",
 })
 #: Words of a report about a defect.
 DEFECT = re.compile(
@@ -197,6 +219,6 @@ ACTUAL = re.compile(
 )
 
 __all__ = [
-    "ACTUAL", "CJK_LAST", "CJK_NUMBERS", "CJK_WORDS", "CRITERIA_WORDS", "DEFECT", "EXPECTED", "LAST", "NEUTRAL", "NO_NAMES", "ORDINALS",
-    "REPRODUCE", "STAGE_WORDS", "STEP_WORDS", "STRONG_NAMES", "WEAK_NAMES", "cjk_number",
+    "ACTUAL", "CJK_LAST", "CJK_NUMBERS", "CJK_WORDS", "CRITERIA_WORDS", "DEFECT", "EXPECTED", "LAST", "NEUTRAL", "NO_NAMES", "ORDINALS", "ORDINAL_WORDS",
+    "REPRODUCE", "STAGE_WORDS", "STEP_WORDS", "STRONG_NAMES", "TOTALS", "WEAK_NAMES", "cjk_number",
 ]
