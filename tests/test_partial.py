@@ -222,6 +222,7 @@ class RebuildTest(PartialCase):
         with self.assertRaises(ProjectError) as caught:
             self.prepare()
         self.assertIn("a process still works in it", caught.exception.message)
+        self.assertIn(f"Close every shell and program that is open in {self.tree}", caught.exception.message)
         self.assertFalse((self.root / quarantine.QUARANTINE).exists())
         while partial._workers(self.tree) and time.monotonic() < deadline:
             time.sleep(0.1)

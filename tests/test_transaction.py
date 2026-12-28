@@ -256,6 +256,27 @@ class RefusalTest(TransactionCase):
         self.assertEqual((base / transaction._CLAIM).read_bytes(), b"theirs")
         self.assertEqual(sorted(os.listdir(base)), [transaction._CLAIM])
 
+    def test_a_look_at_a_change_that_begins_or_ends_at_this_moment(self) -> None:
+        base_of = lambda project: project / transaction.DIRECTORY  # noqa: E731
+        real = os.listdir
+        for ends in (False, True):
+            with self.subTest(ends=ends):
+                project = self.interrupted()
+                base = base_of(project)
+                journal = (base / transaction.JOURNAL).read_bytes()
+                (base / transaction.JOURNAL).unlink()
+
+                def listed(path: Any) -> list[str]:
+                    if Path(path) == base and ends:
+                        shutil.rmtree(base)
+                    elif Path(path) == base:
+                        (base / transaction.JOURNAL).write_bytes(journal)
+                    return real(path)
+
+                with mock.patch.object(transaction.os, "listdir", listed):
+                    found = transaction.find(project, fallback._own_path)
+                self.assertEqual(found.action if found is not None else None, None if ends else "install-fallback")
+
     def test_what_is_kept_is_on_the_disk_before_the_change_begins(self) -> None:
         events: list[str] = []
         real = os.fsync

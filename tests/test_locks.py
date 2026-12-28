@@ -109,6 +109,70 @@ class StoreLockTest(unittest.TestCase):
             self.assertEqual(json.loads(self.lock.read_text())["pid"], os.getpid())
         self.assertFalse(self.lock.exists())
 
+    def test_a_lock_taken_since_the_look_is_never_out_of_its_place(self) -> None:
+        """B judges the dead lock, A takes it over, and C comes while B looks again: only A may hold it."""
+        child = Child()
+        child.end()
+        self.hold(child.stamp)
+        one, two, three = (store.LocalStore(self.root, FakeClock(T0)) for _ in range(3))
+        create, rename, held = store._create_exclusive, os.rename, []
+
+        def late(path: Path, data: bytes) -> bool:
+            if path.name == store.LOCK_GUARD_NAME and not held:
+                held.append("A")
+                one._acquire(T0)
+            return create(path, data)
+
+        def renamed(source: Path, target: Path) -> None:
+            rename(source, target)
+            if held == ["A"] and Path(source) == self.lock and child.stamp["pid"] != json.loads(
+                    Path(target).read_bytes())["pid"]:
+                three._acquire(T0)
+                held.append("C")
+
+        with mock.patch.object(store, "_create_exclusive", late), mock.patch.object(locks.os, "rename", renamed), \
+                self.assertRaises(StoreConflict):
+            two._acquire(T0)
+        self.assertEqual(held, ["A"])
+        self.assertEqual(json.loads(self.lock.read_text())["pid"], os.getpid())
+        self.assertEqual([item.name for item in self.root.iterdir()], [store.LOCK_NAME])
+
+    def test_many_writers_that_die_never_hold_a_lock_together(self) -> None:
+        """Eight processes for a few seconds; every second holder leaves the lock of an ended process behind."""
+        child = Child()
+        child.end()
+        dead = json.dumps({**child.stamp, "created_at": T0, "token": "x", "stale_seconds": 60})
+        code = (
+            "import contextlib, os, sys, time; sys.path.insert(0, sys.argv[1])\n"
+            "from pathlib import Path\nfrom gvidanto import config, store\nfrom gvidanto.errors import GvidantoError\n"
+            "root, kind, dead, me = Path(sys.argv[2]), sys.argv[3], sys.argv[4].encode(), os.getpid()\n"
+            "name = store.LOCK_NAME if kind == 'store' else config.LOCK_NAME\n"
+            "made = over = 0; end = time.time() + 3\n"
+            "while time.time() < end:\n"
+            "    holding = store.LocalStore.guard(root, lambda: '2030-01-01T00:00:00Z') if kind == 'store' "
+            "else config._locked(root)\n"
+            "    try:\n"
+            "        with holding:\n"
+            "            made += 1\n"
+            "            try: os.close(os.open(root / 'inside', os.O_CREAT | os.O_EXCL)); mine = True\n"
+            "            except FileExistsError: over += 1; mine = False\n"
+            "            time.sleep(0.001)\n"
+            "            if mine: os.unlink(root / 'inside')\n"
+            "            if mine and made % 2: (root / f'{me}').write_bytes(dead); os.replace(root / f'{me}', root / name)\n"
+            "    except GvidantoError: time.sleep(0.0005)\n"
+            "print(made, over)\n"
+        )
+        for kind in ("store", "settings"):
+            with self.subTest(kind=kind):
+                top = self.root / kind
+                top.mkdir()
+                running = [subprocess.Popen([sys.executable, "-c", code, str(ROOT), str(top), kind, dead],
+                                            stdout=subprocess.PIPE, text=True) for _ in range(8)]
+                counts = [tuple(int(item) for item in process.communicate()[0].split()) for process in running]
+                self.assertTrue(all(process.returncode == 0 for process in running))
+                self.assertGreater(sum(made for made, _ in counts), 8)
+                self.assertEqual(sum(over for _, over in counts), 0, counts)
+
     def test_the_lock_of_a_running_process_is_never_taken_however_old(self) -> None:
         child = Child()
         self.addCleanup(child.end)

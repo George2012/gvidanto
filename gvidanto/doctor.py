@@ -660,11 +660,13 @@ class Doctor:
                        "not resolved: the saved settings cannot be used (" + ", ".join(unreadable) + " layer)")
             return
         values = resolved.values
-        notes = config.coherence(values, resolved.origins)
+        conflicts = config.without_effect(values, resolved.origins)
+        notes = [item for item in config.coherence(values, resolved.origins) if item not in conflicts]
         report.add(Capability(
-            "settings.conflicts", "settings", "Every setting has an effect", FAIL if notes else PASS,
-            "; ".join(notes) + ". A run starts all the same: the combination is valid" if notes
-            else "no setting leaves another without effect", data={"notes": notes},
+            "settings.conflicts", "settings", "Every setting has an effect", FAIL if conflicts else PASS,
+            "; ".join(conflicts) + ". A run starts all the same: the combination is valid" if conflicts
+            else "; ".join(["no setting you made is left without effect", *(f"note: {item}" for item in notes)]),
+            data={"conflicts": conflicts, "notes": notes},
         ))
         policy = resolved.policy()
         strict = values["models.mode"] == "strict"

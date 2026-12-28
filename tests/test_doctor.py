@@ -323,14 +323,24 @@ class SettingsTest(unittest.TestCase):
         self.assertEqual(report.to_dict()["mutations"], 0)
 
     def test_a_setting_without_effect_is_a_finding_that_blocks_nothing(self) -> None:
-        scenario = Scenario(self)
-        self.assertEqual(cap(scenario.run(offline=True), "settings.conflicts").status, doctor.PASS)
-        config.set_value("review.max_rounds", "2", project=scenario.project, home=scenario.config_home,
-                         runner=scenario.runner)
-        report = scenario.run(offline=True)
-        found = cap(report, "settings.conflicts")
-        self.assertEqual((found.status, found.blocking, report.blocking), (doctor.FAIL, False, []))
-        self.assertIn("review.max_rounds 2 ends a phase before the expert's analysis", found.detail)
+        for settings, text in (
+            ({}, None), ({"review.max_rounds": "10"}, None), ({"limits.after_analysis": "0"}, None),
+            ({"review.max_rounds": "2"}, None),
+            ({"review.max_rounds": "2", "limits.after_analysis": "3"}, "limits.after_analysis (review.max_rounds 2"),
+            ({"review.max_rounds": "2", "limits.fix_rounds": "3"}, "limits.fix_rounds (review.max_rounds 2"),
+            ({"review.routing": "fixed", "review.simple": "opus"}, "review.simple (review.routing is fixed)"),
+            ({"models.strict": "opus", "roles.planner": "fable"}, "roles.planner (strict uses one model)"),
+        ):
+            with self.subTest(settings=settings):
+                scenario = Scenario(self)
+                for key, value in settings.items():
+                    config.set_value(key, value, project=scenario.project, home=scenario.config_home,
+                                     runner=scenario.runner)
+                report = scenario.run(offline=True)
+                found = cap(report, "settings.conflicts")
+                self.assertEqual((found.status, found.blocking, report.blocking),
+                                 (doctor.PASS if text is None else doctor.FAIL, False, []), found.detail)
+                self.assertIn(text or "no setting you made is left without effect", found.detail)
 
     def test_saved_settings_are_read_from_both_layers(self) -> None:
         scenario = Scenario(self)

@@ -212,8 +212,8 @@ def _valid(journal: Any, allowed: Callable[[str], bool]) -> bool:
     )
 
 
-def find(project: Path, allowed: Callable[[str], bool]) -> Found | None:
-    """The unfinished change of this project, or ``None``. Reads only."""
+def find(project: Path, allowed: Callable[[str], bool], *, retry: bool = True) -> Found | None:
+    """The unfinished change of this project, or ``None``. Reads only, also while another process is at it."""
     base = Path(project) / DIRECTORY
     if not os.path.lexists(base):
         return None
@@ -231,7 +231,12 @@ def find(project: Path, allowed: Callable[[str], bool]) -> Found | None:
     # The claim follows the directory at once: a directory without one was left between the two.
     abandoned = locks.left_behind(fields, age, STALE_SECONDS if fields else UNCLAIMED_SECONDS)
     if data is None:
-        strange = sorted(set(os.listdir(base)) - {_CLAIM, _NEXT, JOURNAL + ".tmp"})
+        try:
+            strange = sorted(set(os.listdir(base)) - {_CLAIM, _NEXT, JOURNAL + ".tmp"})
+        except FileNotFoundError:
+            return None  # finished and cleared between the two looks
+        if strange and retry and (JOURNAL in strange or os.path.lexists(base / JOURNAL) or not base.is_dir()):
+            return find(project, allowed, retry=False)  # its journal was written, or cleared, in between
         if strange:
             raise TransactionError(f"{DIRECTORY} holds files this command did not write; nothing was changed",
                                    problems=[f"{DIRECTORY}/{name}" for name in strange])

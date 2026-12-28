@@ -714,7 +714,8 @@ disk. What it leaves is judged by proof and not by age alone.
   every other case nothing is touched and the command names what is there: a
   changed file, a file of yours, a branch that moved, or a tree without a
   note. When only the module was killed, its `git` may go on filling the
-  tree: the command then says so and asks you to continue in a while. On
+  tree: the command then says so. Close the shells and programs that are
+  open in the tree, or wait until Git is done, and continue. On
   Linux it looks for a process at work there; elsewhere nothing may have
   changed there for 10 seconds, or for 10 minutes while an `index.lock` is
   there.

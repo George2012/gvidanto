@@ -872,6 +872,40 @@ def _derive(values: dict[str, Any], origins: dict[str, str]) -> None:
         values[MAX_ROUNDS], origins[MAX_ROUNDS] = needed, "derived"
 
 
+def without_effect(values: Mapping[str, Any], origins: Mapping[str, str]) -> list[str]:
+    """The settings somebody set that another setting leaves without any effect, each with the reason.
+
+    A value that is only never reached, or that shortens something nobody
+    set, is no conflict: :func:`coherence` notes it.
+    """
+    def chosen(key: str) -> bool:
+        return origins.get(key) in ("user", "project", "run")
+
+    found: list[str] = []
+
+    def add(keys: list[str], why: str) -> None:
+        if keys:
+            found.append(f"without effect: {', '.join(keys)} ({why})")
+
+    strict = values["models.mode"] == "strict"
+    if strict:
+        add([key for key in ROLE_KEYS if chosen(key)], "strict uses one model")
+    tiers = [key for key in TIER_KEYS.values() if chosen(key)]
+    if strict:
+        add(tiers, "strict uses one model")
+    elif chosen("roles.reviewer"):
+        add(tiers, "roles.reviewer is set and comes first")
+    elif values["review.routing"] == "fixed":
+        add(tiers, "review.routing is fixed")
+    most, fixes, after = values[MAX_ROUNDS], values["limits.fix_rounds"], values["limits.after_analysis"]
+    if most <= fixes:
+        add([key for key in ("limits.fix_rounds",) if chosen(key)], f"{MAX_ROUNDS} {most} ends a phase before it")
+    if after and most <= fixes + 1:
+        add([key for key in ("limits.after_analysis",) if chosen(key)],
+            f"{MAX_ROUNDS} {most} ends a phase before the expert's analysis")
+    return found
+
+
 def coherence(values: Mapping[str, Any], origins: Mapping[str, str]) -> list[str]:
     """What the review settings mean together where one of them leaves another without effect."""
     found: list[str] = []
@@ -1898,7 +1932,7 @@ def render_reset(result: Mapping[str, Any]) -> str:
 
 __all__ = [
     "ADVANCED_KEYS", "ConfigError", "DEFAULTS", "KEYS", "LAYERS", "Layer", "MENU", "REVIEW_KEYS", "Resolved", "SCHEMA",
-    "SPEC", "TIER_KEYS", "builtin", "coherence", "review_text",
+    "SPEC", "TIER_KEYS", "builtin", "coherence", "without_effect", "review_text",
     "advanced", "diff", "expected", "format_value", "home", "parse_value", "policy_line", "project_file",
     "project_identity", "read_layers", "reset_key", "reset_layer", "resettable", "resolve", "run_view", "set_value",
     "show", "validate",

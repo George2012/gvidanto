@@ -191,12 +191,21 @@ def left_behind(fields: Mapping[str, Any], age: float, stale_seconds: float) -> 
 def remove_if(path: Path, seen: bytes) -> bool:
     """Remove a file that still holds ``seen``; ``False``, with the file in place, when it holds something else.
 
-    Between a look and a removal another process may put its own file there.
-    So the file is renamed first, which one process only can do, then read,
-    and put back when it is not the one that was judged.
+    A file that is another one by now is not touched. Between that look and
+    the removal another process may still put its own file there, so the file
+    is renamed first, which one process only can do, read again, and put
+    back when it is not the one that was judged.
+
+    What remains, only where nothing keeps others from replacing the file in
+    that instant (the guard of a lock): its name is free until it is put
+    back, so a third process can take it; and a file whose owner removed it
+    in that time comes back although it was released. It then counts as
+    left behind once that owner has ended.
     """
     aside = path.with_name(f"{path.name}.{secrets.token_hex(6)}.gone")
     try:
+        if path.read_bytes() != seen:
+            return False
         os.rename(path, aside)
     except OSError:
         return False
@@ -212,7 +221,10 @@ def remove_if(path: Path, seen: bytes) -> bool:
 
 
 def put_back(aside: Path, path: Path) -> None:
-    """Give a renamed file its name again, unless somebody took the name meanwhile."""
+    """Give a renamed file its name again, unless somebody took the name meanwhile.
+
+    It cannot be told whether its owner released it since (:func:`remove_if`).
+    """
     try:
         os.link(aside, path)  # never replaces
     except FileExistsError:

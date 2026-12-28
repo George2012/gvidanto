@@ -718,6 +718,10 @@ class LocalStore:
                 locks.remove_if(guard, abandoned)
             raise StoreConflict("another writer is replacing a stale lock; retry")
         try:
+            # Another writer may have replaced the stale lock before this one had the guard. Its lock is never
+            # renamed, not even for a moment: a third writer would find the name free.
+            if _read_bytes(path) not in (None, seen):
+                raise StoreConflict("another writer took the lock of the store first")
             if not locks.remove_if(path, seen) and _read_bytes(path) is not None:
                 raise StoreConflict("another writer took the lock of the store first")
             if not _create_exclusive(path, data):

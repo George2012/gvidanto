@@ -263,7 +263,8 @@ def settle(project: str, worktree: Path, branch: str, runner: proc.Runner) -> di
     registered = admin is not None
     working = _git_at_work(admin, worktree)
     if working is not None:
-        raise ProjectError(f"{where} is not ready: {working}; nothing was changed. Continue in a while")
+        raise ProjectError(f"{where} is not ready: {working}; nothing was changed. Close every shell and program that is "
+                           f"open in {worktree}, or wait until Git is done there, then continue")
     present = os.path.lexists(worktree)
     if present and (worktree.is_symlink() or not worktree.is_dir()):
         raise ProjectError(f"{where} is not a directory" + advice)
