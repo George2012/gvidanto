@@ -18,7 +18,7 @@ from typing import Any
 from gvidanto import expert, review, routing, risk, workspace
 from gvidanto import loop as loops
 from gvidanto.blocks import DATA_LABEL, _block, _data, _quoted, _short
-from gvidanto.errors import GitError, ValidationError
+from gvidanto.errors import GitError, ToolTimeout, ValidationError
 from gvidanto.state import phase_plan
 from gvidanto.submissions import _clean, _secret_places
 from gvidanto.textutil import read_json
@@ -40,20 +40,34 @@ def _to_answer(record: dict[str, Any]) -> list[dict[str, Any]]:
 def contest(record: dict[str, Any], item: dict[str, Any]) -> None:
     """Keep the evidence of an expert who rejected a finding for the next review; the finding stays open until then.
 
-    The two reviews of a round may name the same fault. What was decided
-    holds for the fault: a twin the Implementer did not dispute is not
-    ordered to be fixed against the expert's evidence.
+    Only the finding the expert was asked about: another one that reads
+    alike is another fault until an expert looked at it.
     """
-    disputes = record["disputes"]
-    keys = ("finding", "fingerprint", "n", "round", "sha", "explanation", "evidence", "agent")
-    kept = {key: copy.deepcopy(item[key]) for key in keys}
-    known = {entry["finding"] for entry in disputes["contested"]}
-    own = {entry["finding"] for entry in disputes["results"] if entry["n"] == item["n"]}
-    if item["finding"] not in known:
-        disputes["contested"].append(kept)
-    for finding in record["open_findings"]:
-        if finding["id"] not in known | own and review.finding_fingerprint(finding) == item["fingerprint"]:
-            disputes["contested"].append({**copy.deepcopy(kept), "finding": finding["id"]})
+    record["disputes"]["contested"].append({
+        key: copy.deepcopy(item[key])
+        for key in ("finding", "fingerprint", "n", "round", "sha", "explanation", "evidence", "agent")
+    })
+
+
+def _twins(record: dict[str, Any], items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The findings of the other review of the round that name exactly what is disputed: file, line and expectation.
+
+    The expert is asked about them as well and decides each by its name.
+    Otherwise the Implementer would be told to fix what an expert rejected.
+    """
+    named = {item["id"] for item in items}
+    found = []
+    for finding in record["open_findings"] if routing.passes(record) > 1 else []:
+        for item in items:
+            other = item["finding"]
+            if finding["id"] not in named and finding["id"].split("-")[0] != item["id"].split("-")[0] and all(
+                finding[key] == other[key] for key in ("path", "line", "expected")
+            ):
+                named.add(finding["id"])
+                found.append({"id": finding["id"], "fingerprint": review.finding_fingerprint(finding),
+                              "note": f"(said about {item['id']}, which names the same) {item['note']}",
+                              "finding": copy.deepcopy(finding)})
+    return found
 
 
 class Rounds:
@@ -89,7 +103,7 @@ class Rounds:
                 # The whole of every changed file, so that the definitions a line stands in are seen.
                 workspace.diff_text(self.project, base, head, runner=self.runner, context=workspace.WHOLE_FILES),
             )
-        except GitError:
+        except (GitError, ToolTimeout):
             found = risk.unreadable()
         plan = record["routing"] = routing.plan_round(state, record, found)
         return [{
@@ -340,6 +354,7 @@ class Rounds:
                     "finding": copy.deepcopy(finding),
                 }
             )
+        items += _twins(record, items)
         decided = {entry["fingerprint"]: entry for entry in disputes["results"]}
         again = [item for item in items if item["fingerprint"] in decided]
         if again:

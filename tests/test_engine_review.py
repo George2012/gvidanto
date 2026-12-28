@@ -13,6 +13,7 @@ import json
 import unittest
 from pathlib import Path
 from typing import Any, Sequence
+from unittest import mock
 
 from _engine_support import (  # noqa: F401  (setUpModule is called by unittest)
     APP,
@@ -38,7 +39,7 @@ from _support import ROOT, real_git
 from gvidanto import engine as engine_module
 from gvidanto import routing
 from gvidanto.engine import BLOCKS, Engine
-from gvidanto.errors import LeaseHeld, StaleRevision, StoreConflict, ValidationError
+from gvidanto.errors import LeaseHeld, StaleRevision, StoreConflict, ToolTimeout, ValidationError
 
 #: A change about access: two reviews in every round.
 LOGIN = BYE + "\n\ndef login(name, password):\n    return bool(name and password)\n"
@@ -363,21 +364,50 @@ class SensitivePairTest(Reviews):
         self.reviewed(second, "PASS")
         self.assertEqual(self.record()["disputes"]["contested"], [])
 
-    def test_what_an_expert_rejected_holds_for_the_same_fault_of_the_other_review(self) -> None:
-        for dispute_both in (False, True):
-            with self.subTest(both=dispute_both):
+    def test_a_dispute_takes_the_same_finding_of_the_other_review_along(self) -> None:
+        result = self.reviewed(self.to_pair(), "CHANGES_REQUESTED", "CHANGES_REQUESTED")
+        result = self.submit(result, {"summary": "wrong", "findings": [
+            {"id": "P1-R1", "resolution": "disputed", "note": "tests/test_bye.py calls bye"},
+            {"id": "P2-R1", "resolution": "fixed"}]})
+        self.assertEqual(result.action["inputs"]["findings"], ["P1-R1", "P2-R1"])
+        self.assertIn("(said about P1-R1, which names the same)", brief(result))
+        result = self.submit(result, expert_report(result.action["inputs"], "rejected"))
+        self.assertEqual((result.action["action"], result.action["inputs"]["round"]), ("REVIEW", 2))
+        self.assertEqual([item["finding"] for item in self.record()["disputes"]["contested"]], ["P1-R1", "P2-R1"])
+        self.assertIn("- P2-R1 (major", brief(result))
+        self.assertEqual(self.reviewed(result, "PASS", "PASS").action["action"], "NONE")
+
+    def test_a_rejection_never_covers_a_finding_the_expert_was_not_asked_about(self) -> None:
+        """Review round 3: two faults of one file with the same expectation are two faults."""
+        one = dict(FINDING, category="security", line=10, impact="role is put into the SQL", expected="it is a parameter")
+        two = dict(one, line=90, impact="the name of a user is put into the SQL")
+        for findings, names in (([[one, dict(two, id="R2")], []], ["P1-R1", "P1-R2"]), ([[one], [two]], ["P1-R1", "P2-R1"])):
+            with self.subTest(names=names):
                 self.setUp()
-                result = self.reviewed(self.to_pair(), "CHANGES_REQUESTED", "CHANGES_REQUESTED")
-                names = ["P1-R1", "P2-R1"]
-                result = self.submit(result, {"summary": "wrong", "findings": [
-                    {"id": name, "resolution": "disputed" if name == "P1-R1" or dispute_both else "fixed",
-                     "note": "tests/test_bye.py calls bye"} for name in names]})
+                result = self.reviewed(self.to_pair(), "CHANGES_REQUESTED",
+                                       "CHANGES_REQUESTED" if findings[1] else "PASS", findings=findings)
+                result = self.submit(result, {"summary": "x", "findings": [
+                    {"id": names[0], "resolution": "disputed", "note": "role is a constant"},
+                    {"id": names[1], "resolution": "fixed"}]})
+                self.assertEqual(result.action["inputs"]["findings"], names[:1])
                 result = self.submit(result, expert_report(result.action["inputs"], "rejected"))
-                # Nothing is left to fix: the same commit is reviewed again, and both reviewers see the evidence.
-                self.assertEqual((result.action["action"], result.action["inputs"]["round"]), ("REVIEW", 2))
-                self.assertEqual([item["finding"] for item in self.record()["disputes"]["contested"]], names)
-                self.assertEqual([item["id"] for item in self.record()["open_findings"]], names)
-                self.assertEqual(self.reviewed(result, "PASS", "PASS").action["action"], "NONE")
+                # The other one is ordered to be fixed, and nobody reads that it was refuted.
+                self.assertEqual((result.action["action"], result.action["inputs"]["kind"]), ("IMPLEMENT", "fix"))
+                self.assertEqual([item["id"] for item in result.action["inputs"]["findings"]], names[1:])
+                self.assertEqual([item["finding"] for item in self.record()["disputes"]["contested"]], names[:1])
+                self.assertEqual(self.record()["round"], 1)
+
+    def test_a_change_git_cannot_read_in_time_is_sensitive(self) -> None:
+        real = engine_module.workspace.diff_text
+
+        def slow(*args: Any, **options: Any) -> str:
+            if options.get("context") is not None:
+                raise ToolTimeout("git did not finish within 60 seconds")
+            return real(*args, **options)
+
+        with mock.patch.object(engine_module.workspace, "diff_text", slow):
+            result = self.to_first_review()
+        self.assertEqual((result.action["inputs"]["risk"], result.action["inputs"]["passes"]), ("sensitive", 2))
 
     def test_the_same_fault_named_by_both_reviews_is_one_question_for_two_experts(self) -> None:
         result = self.reviewed(self.to_pair(), "CHANGES_REQUESTED", "CHANGES_REQUESTED")

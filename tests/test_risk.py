@@ -548,6 +548,11 @@ class ReviewFindingsTest(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertEqual(self.risk_of(path, "about the password"), "simple")
 
+    def test_a_text_in_a_folder_of_the_pipeline_is_the_pipeline(self) -> None:
+        for path in (".github/workflows/triage.md", ".github/actions/x/README.md"):
+            self.assertEqual(self.risk_of(path, "Do this."), "sensitive")
+        self.assertEqual(self.risk_of(".github/PULL_REQUEST_TEMPLATE.md", "What changed"), "simple")
+
     def test_lists_of_dependencies_under_docs(self) -> None:
         for path in ("docs/requirements.txt", "docs/requirements-dev.txt", "docs/requirements/base.txt",
                      "docs/constraints-3.txt"):

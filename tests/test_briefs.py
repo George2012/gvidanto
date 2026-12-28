@@ -839,7 +839,7 @@ class RoutedReviewBriefTest(unittest.TestCase):
         for turn in (1, 2):
             self.assertIn(f"Round 1, review {turn} of 2, on commit {OLD_HEAD}:", earlier)
             self.assertIn(f"fix number {turn}", earlier)
-        self.assertIn("- R1 (major, defect, blocking) at app.py:5", earlier)
+        self.assertIn("- P1-R1 (major, defect, blocking) at app.py:5", earlier)
         self.assertIn("The whole change is reviewed again, not only what was fixed.", earlier)
 
     def test_how_findings_are_weighed_follows_the_settings(self) -> None:

@@ -932,7 +932,9 @@ def review(state: dict[str, Any], phase_id: str, paths: Mapping[str, Any]) -> st
             which = f", review {entry['pass']} of {of}," if of > 1 else ""
             lines.append(f"Round {entry['round']}{which} on commit {entry['head_sha']}:")
             for finding in entry["findings"]:
-                lines.extend(_finding_lines(finding))
+                # With two reviews in the round the finding has the name the fix and a dispute gave it.
+                name = f"P{entry['pass']}-{finding['id']}" if of > 1 else finding["id"]
+                lines.extend(_finding_lines({**finding, "id": name}))
             if not entry["findings"]:
                 lines.append("- no finding")
         lines.append("")

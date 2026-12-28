@@ -346,7 +346,8 @@ def _of_file(item: ChangedFile) -> set[str]:
     special = any(mode not in _REGULAR for mode in modes) or (
         item.new_mode == "100755" and item.old_mode != "100755"
     )
-    program = "100755" in modes or any(line.startswith("#!") for line in item.lines)
+    pipeline = any(place in "/" + lower for place in ("/" + known for known in _PIPELINE_PLACES))
+    program = pipeline or "100755" in modes or any(line.startswith("#!") for line in item.lines)
     if not special and not program and _documentation(parts, name):
         return {"documentation"}
     prose = name.endswith(_DOC_SUFFIXES)
@@ -361,7 +362,7 @@ def _of_file(item: ChangedFile) -> set[str]:
         found.add("payment_path")
     if words & _DATA_PATH or name.endswith(".sql"):
         found.add("data_path")
-    if name.replace(".yaml", ".yml") in _PIPELINE_NAMES or any(place in "/" + lower for place in ("/" + known for known in _PIPELINE_PLACES)):
+    if name.replace(".yaml", ".yml") in _PIPELINE_NAMES or pipeline:
         found.add("pipeline")
     if name.endswith(_INFRASTRUCTURE_SUFFIXES) or words & _INFRASTRUCTURE_WORDS:
         found.add("infrastructure")
