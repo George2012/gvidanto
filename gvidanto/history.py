@@ -39,6 +39,7 @@ from typing import Any, Iterable, Protocol
 from gvidanto import __version__, report, review, zones
 from gvidanto.clock import compact, is_time, parse_time, seconds_between
 from gvidanto.errors import StoreConflict
+from gvidanto.experiments import RAN
 from gvidanto.state import upgrade, validate_state
 from gvidanto.textutil import dump_json, markdown, redact, replace_file, sha256_bytes, squeeze, table_cell, visible
 
@@ -207,16 +208,27 @@ def completed_at(state: dict[str, Any], entries: list[dict[str, Any]]) -> str | 
 def _story(state: dict[str, Any], entries: list[dict[str, Any]]) -> dict[str, Any]:
     """What a history adds to the run report: how experts decided, conflicts, updates of branches, costs."""
     disputes: dict[str, int] = {}
-    analyses = 0
-    for record in state["execution"]["phases"].values():
+    analyses = replaced = 0
+    experiments = {"ran": 0, "refused": 0}
+    asked: dict[tuple[str, Any, Any], int] = {}
+    for phase_id, record in state["execution"]["phases"].items():
         for item in _list((record.get("disputes") or {}).get("results")):
             word = _name(item.get("outcome")).lower()
             disputes[word] = disputes.get(word, 0) + 1
+            key = (phase_id, item.get("n"), item.get("finding"))
+            asked[key] = asked.get(key, 0) + 1
+        for item in _list(record.get("experiments")):
+            experiments["ran" if item.get("status") == RAN else "refused"] += 1
+        replaced += sum(1 for item in _list(record.get("reviews")) if item.get("replaced") is True)
         analyses += len(_list((record.get("loop") or {}).get("analyses")))
     names = [str(entry.get("event")) for entry in entries]
     return {
         "titles": {str(item.get("id")): str(item.get("title") or "") for item in _list((state["plan"] or {}).get("phases"))},
         "disputes_decided": dict(sorted(disputes.items())),
+        # Findings more than one expert was asked about in the same dispute.
+        "second_opinions": sum(1 for count in asked.values() if count > 1),
+        "experiments": experiments,
+        "replaced_reviews": replaced,
         "analyses": analyses,
         "branch_updates": sum(1 for name in names if _UPDATES.search(name)),
         "conflicts": sum(1 for name in names if _CONFLICTS.search(name)),
@@ -233,13 +245,26 @@ def _records(state: dict[str, Any], *, full: bool) -> dict[str, bytes]:
         for entry in _list(record.get("reviews")):
             passes = (entry.get("routing") or {}).get("passes", 1)
             turn = f"-p{entry.get('pass')}" if isinstance(passes, int) and passes > 1 else ""
-            found[f"reviews/{place}-r{entry.get('round')}{turn}.json"] = _json(review.report_of(entry))
+            stem, report_ = f"reviews/{place}-r{entry.get('round')}{turn}", review.report_of(entry)
+            if entry.get("replaced") is True:
+                # It could not judge, and another Reviewer took its place in the round: both are kept.
+                number = 1
+                while f"{stem}-replaced-{number}.json" in found:
+                    number += 1
+                stem, report_ = f"{stem}-replaced-{number}", {**report_, "replaced": True}
+            found[f"{stem}.json"] = _json(report_)
         for item in _list((record.get("disputes") or {}).get("results")):
             stem = f"experts/{place}-dispute-{item.get('n')}-{_name(item.get('finding'))}"
             number, name = 2, f"{stem}.json"
             while name in found:  # a second expert decided the same finding
                 name, number = f"{stem}-{number}.json", number + 1
             found[name] = _json(item)
+        for item in _list(record.get("experiments")):
+            # What an expert asked the module to try, and what came of it. A command line and an output may name
+            # places on the computer: only the full detail has them.
+            left_out = () if full else ("argv", "cwd", "excerpt")
+            found[f"experts/{place}-experiment-{_name(item.get('n'))}.json"] = _json(
+                {key: value for key, value in item.items() if key not in left_out})
         for item in _list((record.get("loop") or {}).get("analyses")):
             found[f"experts/{place}-analysis-{item.get('analysis')}.json"] = _json(item)
         keys = ("id", "title", "exit_code", "timed_out", "counts", *(("argv", "cwd") if full else ()))
@@ -497,7 +522,10 @@ def story_lines(value: dict[str, Any]) -> list[str]:
     decided = ", ".join(f"{count} {name}" for name, count in story["disputes_decided"].items()) or "none"
     lines += [
         "",
-        f"Experts: disputed findings decided: {decided}; analyses: {story['analyses']}.",
+        f"Experts: disputed findings decided: {decided}; second opinions: {story['second_opinions']}; analyses: "
+        f"{story['analyses']}; experiments: {story['experiments']['ran']} run, {story['experiments']['refused']} not "
+        "run.",
+        f"Reviews that could not judge and were replaced: {story['replaced_reviews']}.",
         f"Branches: {story['branch_updates']} update(s) and {story['conflicts']} conflict(s) recorded.",
         "Costs: not known. Gvidanto sees no bill and no token count, and estimates nothing.",
     ]

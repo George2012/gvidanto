@@ -21,6 +21,7 @@ from pathlib import Path
 from unittest import mock
 
 import _support  # noqa: F401
+from _engine_support import before_schema_9
 from _support import FakeClock, real_git
 from gvidanto import cli, history, state as state_module
 from gvidanto.branchstore import BranchStore
@@ -146,6 +147,12 @@ class ExportTest(HistoryCase):
         decided = {"n": 1, "round": 1, "sha": "2" * 40, "agent": "a", "finding": "R1", "outcome": "upheld",
                    "explanation": TOKEN, "evidence": "e", "fingerprint": "f"}
         record["disputes"]["results"] = [decided, {**decided, "agent": "b", "outcome": "rejected"}]
+        record["reviews"].insert(0, {**record["reviews"][0], "verdict": "BLOCKED", "findings": [], "replaced": True})
+        record["experiments"] = [
+            {"n": 1, "dispute": 1, "finding": "R1", "purpose": "try it", "status": "ran", "exit_code": 1,
+             "argv": ["python", "/home/somebody/x"], "cwd": ".", "excerpt": "at /home/somebody/x", "sha": "2" * 40},
+            {"n": 2, "dispute": 1, "finding": "R1", "purpose": "again", "status": "refused", "reason": "no isolation"},
+        ]
         record["loop"]["analyses"] = [{"analysis": 1, "agent": "c", "head_sha": "2" * 40, "root_cause": "x"}]
         record["verifications"] = [{"sha": "2" * 40, "status": "FAIL", "at": T0, "reason": None, "checks": [
             {"id": "C1", "title": "tests", "argv": ["python", "/home/somebody/x"], "cwd": ".", "exit_code": 1,
@@ -159,7 +166,13 @@ class ExportTest(HistoryCase):
                     _, made, value = history.files_of(json.dumps(state).encode(), b"", status="active", now=T0)
                 self.assertLessEqual({"reviews/P1-r1.json", "experts/P1-dispute-1-R1.json",
                                       "experts/P1-dispute-1-R1-2.json", "experts/P1-analysis-1.json",
-                                      "diagnostics/P1-checks.json"}, set(made))
+                                      "experts/P1-experiment-1.json", "experts/P1-experiment-2.json",
+                                      "reviews/P1-r1-replaced-1.json", "diagnostics/P1-checks.json"}, set(made))
+                self.assertEqual(json.loads(made["reviews/P1-r1.json"])["verdict"], "CHANGES_REQUESTED")
+                self.assertEqual(json.loads(made["reviews/P1-r1-replaced-1.json"])["replaced"], True)
+                self.assertEqual((value["story"]["experiments"], value["story"]["replaced_reviews"],
+                                  value["story"]["second_opinions"]), ({"ran": 1, "refused": 1}, 1, 1))
+                self.assertIn("experiments: 1 run, 1 not run", made["REPORT.md"].decode("utf-8"))
                 everything = b"".join(made.values())
                 self.assertNotIn(TOKEN.encode(), everything)
                 self.assertEqual(b"/home/somebody" in everything, shown)  # a command may name a place on the computer
@@ -447,8 +460,7 @@ class MigrationTest(HistoryCase):
             self.store.archive("reports")
         path = self.root / "projects" / "reports" / "state.json"
         state = json.loads(path.read_text(encoding="utf-8"))
-        state["schema"] = 8
-        state.pop("history")
+        state = {**before_schema_9(state), "schema": 8}
         path.write_text(json.dumps(state), encoding="utf-8")
         self.assertFalse((self.root / "history").exists())
 
@@ -676,8 +688,7 @@ class StateTest(unittest.TestCase):
                 with self.assertRaises(ValidationError):
                     state_module.validate_state(broken)
         old = copy.deepcopy(state)
-        old["schema"] = 8
-        old.pop("history")
+        old = {**before_schema_9(old), "schema": 8}
         self.assertEqual(state_module.upgrade(old)["history"], state_module.HISTORY_DEFAULTS)
         self.assertEqual((state_module.HISTORY_DEFAULTS["upload"], state_module.HISTORY_DEFAULTS["records_public"]),
                          ("no", False))

@@ -20,7 +20,9 @@ from __future__ import annotations
 import copy
 from typing import Any, Mapping, Sequence
 
+from gvidanto import experiments
 from gvidanto.errors import ValidationError
+from gvidanto.submissions import _relative_file
 from gvidanto.textutil import squeeze
 
 OUTCOMES = ("upheld", "rejected", "inconclusive")
@@ -145,17 +147,30 @@ def validate_dispute(
     agent: str,
     others: Mapping[str, Sequence[str | None]],
     checks: Mapping[str, str],
+    experiments_on: Sequence[str] | None = None,
 ) -> dict[str, Any]:
     """A copy of a valid dispute report; otherwise every problem at once.
 
     ``binding`` holds the values the report must repeat (project, phase,
     pull request, head, round, dispute); ``findings`` the disputed ids,
     each of which needs exactly one result; ``checks`` the recorded output
-    of the checks the module ran on the head, by check id.
+    of the checks the module ran on the head, by check id. ``experiments_on``
+    are the agreed checks an experiment may use (``gvidanto.experiments``);
+    ``None`` when this expert may ask for none. A report that asks for one
+    decides nothing yet, so all its results are ``inconclusive``.
     """
     if not isinstance(obj, dict):
         raise ValidationError("the expert's report is not a JSON object", problems=["report: expected an object"])
     problems: list[str] = []
+    asked: list[dict[str, Any]] = []
+    if "experiments" in obj:
+        if experiments_on is None:
+            problems.append("report.experiments: this expert cannot ask for an experiment; decide from what the brief "
+                            "names, or say inconclusive")
+        else:
+            asked = experiments.validate(obj["experiments"], problems, checks=experiments_on, findings=findings,
+                                         relative=_relative_file)
+        obj = {key: value for key, value in obj.items() if key != "experiments"}
     if not _keys(problems, "report", obj, DISPUTE_KEYS):
         raise ValidationError("the expert's report does not have exactly the agreed fields", problems=problems)
     _bind(problems, obj, binding)
@@ -183,6 +198,9 @@ def validate_dispute(
             if outcome not in OUTCOMES:
                 problems.append(f"{where}.outcome: expected one of {', '.join(OUTCOMES)}")
                 continue
+            if asked and outcome != "inconclusive":
+                problems.append(f"{where}.outcome: a report that asks for an experiment is inconclusive; the decision "
+                                "follows with its result")
             if not _is_text(item["explanation"]):
                 problems.append(f"{where}.explanation: say why, in words")
             evidence = _evidence(problems, f"{where}.evidence", item["evidence"], checks)
@@ -204,6 +222,8 @@ def validate_dispute(
         raise ValidationError("the expert's report is not valid", problems=problems)
     report = {key: copy.deepcopy(obj[key]) for key in sorted(DISPUTE_KEYS) if key != "results"}
     report["results"] = results
+    if asked:
+        report["experiments"] = asked
     return report
 
 

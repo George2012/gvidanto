@@ -105,6 +105,16 @@ class ReadOnlyFormsTest(CliCase):
             self.assertEqual(configcli.main(["config", "show", "--json"]), 0)
         self.assertEqual(json.loads(out.getvalue())["layers"]["project"]["status"], "absent")
 
+    def test_the_preference_for_every_project_is_set_from_a_directory_that_is_no_project(self) -> None:
+        elsewhere = self.home.parent
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = configcli.main(["config", "set", "reports.detail", "brief", "--global", "--repo", str(elsewhere),
+                                   "--json"])
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(out.getvalue())["layer"], "user")
+        self.assertEqual(self.json("show")["settings"]["reports.detail"], {"value": "brief", "origin": "user"})
+
     def test_a_change_that_stores_nothing_creates_nothing(self) -> None:
         """A refused or empty change on a clean installation leaves no settings directory behind."""
         before = tree(self.tmp)
@@ -311,7 +321,7 @@ class ChangeFormsTest(CliCase):
         parser = argparse.ArgumentParser(prog="x")
         added = configcli.register(parser.add_subparsers(dest="command"))
         self.assertEqual({option for action in added._actions for option in action.option_strings},
-                         {"-h", "--help", "--repo", "--project", "--user", "--confirm", "--json"})
+                         {"-h", "--help", "--repo", "--project", "--user", "--global", "--confirm", "--json"})
         args = parser.parse_args(["config", "set", "reports.detail", "brief", "--repo", str(self.repo), "--json"])
         out = io.StringIO()
         with contextlib.redirect_stdout(out):

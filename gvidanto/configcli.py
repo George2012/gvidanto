@@ -62,7 +62,8 @@ def register(commands: Any) -> argparse.ArgumentParser:
     cmd.add_argument("--repo", metavar="PATH", help="project directory (default: the current directory)")
     layer = cmd.add_mutually_exclusive_group()
     layer.add_argument("--project", action="store_true", help="change the override of this project only")
-    layer.add_argument("--user", action="store_true", help="change your preference for every project (the default)")
+    layer.add_argument("--user", "--global", dest="user", action="store_true",
+                       help="change your preference for every project (the default); works in any directory")
     cmd.add_argument(
         "--confirm", metavar="TOKEN",
         help="with reset of a whole layer: the token its preview printed; without it only the preview is shown",

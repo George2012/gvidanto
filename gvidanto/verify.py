@@ -18,13 +18,12 @@ import os
 import platform
 import re
 import shlex
-import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path, PureWindowsPath
 from typing import Any, Callable, Iterable, Sequence
 
-from gvidanto import proc, workspace
+from gvidanto import proc, quarantine, workspace
 from gvidanto.clock import Clock, utc_now
 from gvidanto.errors import (
     GitError,
@@ -301,7 +300,7 @@ def failure_label(check: dict[str, Any]) -> str:
     return f"check {check.get('id')}: {how}"
 
 
-def _remove(path: Path) -> str | None:
+def remove(path: Path) -> str | None:
     """Delete the temporary directory; the reason when it cannot be deleted."""
     reason = "unknown error"
     for attempt in range(REMOVE_ATTEMPTS):
@@ -340,7 +339,7 @@ def run_checks(
         return Verification(STATUS_ABSENT, sha, [], NO_CHECKS_REASON)
     workdir = Path(workdir)
     workdir.mkdir(parents=True, exist_ok=True)
-    temporary = Path(tempfile.mkdtemp(prefix="verify-", dir=workdir))
+    temporary = quarantine.make("verify-", workdir)
     try:
         checkout = workspace.clean_checkout(repo, sha, temporary / "checkout", keep_git=True, runner=runner)
         config_dir = temporary / "gh-config"
@@ -349,9 +348,12 @@ def run_checks(
         tools = _tools(repo, runner)
         records = [_run_one(check, checkout, sha, env, tools, runner, clock, timer) for check in planned]
     except BaseException:
-        _remove(temporary)  # the first failure is the one to report
+        if remove(temporary) is None:  # the first failure is the one to report
+            quarantine.made(temporary)
         raise
-    leftover = _remove(temporary)
+    leftover = remove(temporary)
+    if leftover is None:
+        quarantine.made(temporary)
     if leftover is not None:
         raise ProjectError(f"the temporary checkout {temporary} could not be removed: {leftover}")
     failed = [record["id"] for record in records if record["exit_code"] != 0]

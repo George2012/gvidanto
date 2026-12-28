@@ -1321,7 +1321,9 @@ class StartTest(Scenario):
         self.assertEqual(self.events("run_started")[0]["backend"], "sim")
         # Nothing outside .gvidanto/ changed, and Git does not see the directory.
         self.assert_untouched()
-        self.assertEqual(sorted(path.name for path in self.root.iterdir()), ["HISTORY.md", "gvidanto.json", "history", "projects", "run"])
+        self.assertEqual(sorted(path.name for path in self.root.iterdir()),
+                         ["HISTORY.md", "gvidanto.json", "history", "making", "projects", "run"])
+        self.assertEqual(list((self.root / "making").iterdir()), [])  # a note only while a directory is made
         inputs = result.action["inputs"]
         self.assertEqual(inputs["agent"], "gvidanto:planner")
         self.assertEqual(inputs["agent_fallback"], "gvidanto-planner")

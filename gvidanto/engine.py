@@ -28,14 +28,13 @@ import copy
 import os
 import re
 import secrets
-import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping
 
-from gvidanto import actions, agentio, briefs, ghapi, ghrest, guide, intake, journal, models, paths, proc
-from gvidanto import render, zones
+from gvidanto import actions, agentio, briefs, ghapi, ghrest, guide, intake, journal, models, partial, paths, proc
+from gvidanto import fileops, quarantine, render, zones
 from gvidanto import grants as rights
 from gvidanto import lease as leases
 from gvidanto import loop as loops
@@ -233,6 +232,8 @@ def _phase_action(state: dict[str, Any]) -> Pending:
     if stage == "DISPUTE":
         pending = record["disputes"]["pending"]
         names = ", ".join(item["id"] for item in pending["findings"])
+        if pending.get("requested"):
+            return Pending("EXPERIMENT", current, f"an expert asked for an experiment about {names}")
         return Pending(
             "DISPUTE",
             current,
@@ -399,6 +400,8 @@ def action_key(state: dict[str, Any], pending: Pending) -> str | None:
     if name == "REVIEW":
         # Each pass of a round is an action of its own, with its own brief and result file.
         suffix = f"-p{routing.next_pass(record)}" if routing.passes(record) > 1 else ""
+        asked = routing.technical(record)["asked"]
+        suffix += f"-t{asked}" if asked else ""  # another Reviewer took the place of one that could not work
         return f"{phase_id}-review-r{record['round']}{suffix}"
     if name == "DISPUTE":
         open_dispute = record["disputes"]["pending"]
@@ -416,6 +419,30 @@ def _say(error: BaseException, note: str | None) -> None:
     if note is not None and isinstance(error, GvidantoError):
         error.message = f"{error.message}. Note: {note}"
         error.args = (error.message,)
+
+
+#: The most words of the owner that a resumed review is given.
+EVIDENCE_CHARS = 4000
+
+
+def _resume_payload(payload: Any) -> tuple[str | None, str | None]:
+    """The language and the evidence for a blocked review that ``resume`` may be given; nothing else."""
+    if isinstance(payload, str):
+        with contextlib.suppress(ValidationError):
+            payload, _ = agentio.parse_result(payload)
+    evidence = None
+    if isinstance(payload, dict) and "evidence" in payload:
+        evidence = payload["evidence"]
+        payload = {**{key: value for key, value in payload.items() if key != "evidence"}}
+        payload.setdefault("language", None)
+        if not _is_text(evidence) or len(evidence) > EVIDENCE_CHARS:
+            raise ValidationError("the evidence is not valid; nothing was recorded",
+                                  problems=[f"evidence: expected a text of at most {EVIDENCE_CHARS} characters"])
+        if looks_secret(evidence):
+            raise ValidationError("the evidence holds what looks like a credential; nothing was recorded",
+                                  problems=_secret_places(evidence, "evidence"))
+        evidence = evidence.strip()
+    return _language_payload(payload), evidence
 
 
 def _language_payload(payload: Any) -> str | None:
@@ -982,6 +1009,7 @@ class Engine(recovering.Recovery, Merging, Rounds):
             lease_events += self._hold_for_agent(state, now)
 
             workspace.ensure_excluded(self.project, runner=self.runner)
+            self._repair()
             first = next_action(state)
             if first.name in READS_TARGET:
                 # What the first Planner reads is made before the run exists: a target that
@@ -1335,14 +1363,17 @@ class Engine(recovering.Recovery, Merging, Rounds):
         the one the start asks for, for a repository that was opened since.
 
         ``payload`` may name the language the user writes in now, as
-        ``{"language": tag}``; nothing else can be handed in here.
+        ``{"language": tag}``, and give what a blocked review said it needs
+        as ``{"evidence": text}``; nothing else can be handed in here. The
+        evidence is data for the next Reviewer and settles nothing.
         """
-        language = _language_payload(payload) if payload is not None else None
+        language, evidence = _resume_payload(payload) if payload is not None else (None, None)
+        self._repair()
         with self._found_store(target=target):
             self._for_command("resume", store_public)
             if store_public:
                 self._accept_public_records()
-            return self._resume(language)
+            return self._resume(language, evidence)
 
     def _accept_public_records(self) -> None:
         """Record the owner's consent to records in a public repository, before anything else of a resume."""
@@ -1356,7 +1387,7 @@ class Engine(recovering.Recovery, Merging, Rounds):
             _record_hold(new, state)  # the result of the agent that is out is still taken once
         self.store.save(new, expected_revision=state["revision"], events=events)
 
-    def _resume(self, language: str | None) -> Result:
+    def _resume(self, language: str | None, evidence: str | None = None) -> Result:
         self._refuse_two_copies()
         active = self._active()
         state = self.store.load(active)
@@ -1364,6 +1395,10 @@ class Engine(recovering.Recovery, Merging, Rounds):
         self._lease_free(state, now)  # refused while another manager holds the run
         self._owner_resumes = True
         self._refuse_strict(state)
+        if evidence is not None and not (
+            is_stop(state["wait"]) and state["wait"]["observation"].startswith(BLOCKS["review_blocked"].reason)
+        ):
+            raise StateError("no review of this run waits for evidence; nothing was recorded")
         for event in self._restore_work(state):
             # Only this checkout changed: the journal says so, the state stays as it is.
             self.store.append_event(active, event)
@@ -1403,10 +1438,13 @@ class Engine(recovering.Recovery, Merging, Rounds):
         wait = new["wait"]
         if wait is not None and wait["state"] in ("PAUSED", "WAIT_LIMIT"):
             new["wait"] = None
-        elif is_stop(wait) and new["counters"].get("recheck"):
-            new["wait"] = None
-            new["counters"].pop("recheck", None)
-            events.append({"event": "block_rechecked", "observation": wait["observation"]})
+        elif is_stop(wait):
+            replaced = self._review_resumed(new, wait["observation"], evidence)
+            if replaced or new["counters"].get("recheck"):
+                new["wait"] = None
+                new["counters"].pop("recheck", None)
+                events.append({"event": "block_rechecked", "observation": wait["observation"]})
+                events += replaced
         missing = self._missing_work(new)
         blocked = is_stop(new["wait"])
         if missing and not blocked:
@@ -1580,6 +1618,9 @@ class Engine(recovering.Recovery, Merging, Rounds):
                 moved = self._moved_head(new)
                 if moved is not None:
                     events.append(_block(new, "pr_head", now=now, detail=moved, recheck=True))
+                elif not limited and self._overdue(new, now):
+                    # A Reviewer the usage limit stopped did not fail: the same review goes on.
+                    events += self._review_overdue(new, now)
         settle(new, now)
         lease_events = self._take_lease(new, now)
         if new != state or self._overdue(new, now):
@@ -1769,14 +1810,18 @@ class Engine(recovering.Recovery, Merging, Rounds):
         record = state["execution"]["phases"].get(current) if current is not None else None
         if record is None or record["branch"] is None or record["stage"] in ("READY", "DONE", "STOPPED"):
             return []
-        if len(self._missing_work(state)) != 2:
+        if len(self._missing_work(state)) != 2 and partial.noted(self._worktree(record)) is None:
             return []  # one of them is here: what is missing is named, not recreated (missing_work)
         sha = record["head_sha"] or record["base_sha"]
         try:
-            workspace.restore_phase(self.project, project_id=state["project_id"], phase_id=str(current), sha=sha,
-                                    runner=self.runner)
+            work = workspace.restore_phase(self.project, project_id=state["project_id"], phase_id=str(current),
+                                           sha=sha, runner=self.runner)
         except (GitError, ProjectError) as error:
+            if partial.noted(self._worktree(record)) is not None:
+                raise  # an incomplete work tree that is not replaced: the owner is told what is there (F17)
             return [{"event": "work_not_restored", "phase": current, "reason": error.message}]
+        if not work.created:
+            return []
         return [{"event": "work_restored", "phase": current, "branch": record["branch"], "sha": sha}]
 
     def _existing_run(self, active: str, wanted: dict[str, Any]) -> Result:
@@ -2032,6 +2077,8 @@ class Engine(recovering.Recovery, Merging, Rounds):
                 taken = copy.deepcopy(state)
                 now = self.clock()
                 events = self._take_lease(taken, now)
+                if self._overdue(taken, now):
+                    events += self._review_overdue(taken, now)
                 events += self._hold_for_agent(taken, now)
                 if moved and not free:
                     _record_hold(taken, state)  # the result of the agent that is out is still taken once
@@ -2056,6 +2103,7 @@ class Engine(recovering.Recovery, Merging, Rounds):
         performers = {
             "PREPARE_PHASE": self._prepare_phase,
             "VERIFY": self._verify,
+            "EXPERIMENT": self._experiment,
             "OPEN_PR": self._open_pr,
             "MERGE_CHECK": self._merge_check,
             "MERGE": self._merge,
@@ -2697,6 +2745,7 @@ class Engine(recovering.Recovery, Merging, Rounds):
         phase = phase_plan(state, phase_id)
         fix = record["pending_fix"] or {}
         kind = "fix" if record["stage"] == "FIX" else "implement"
+        self._undo_file_operations(state, phase_id)
         reviewed = _to_answer(record)
         result = _clean(
             validate_implementation(
@@ -2720,7 +2769,78 @@ class Engine(recovering.Recovery, Merging, Rounds):
         before = workspace.head_sha(worktree, runner=self.runner)
         if not git.read_raw(["merge-base", "--is-ancestor", recorded, before]).ok:
             raise StateError(f"the branch of phase {phase_id} no longer contains the recorded commit {_short(recorded)}")
+        operations = result["file_operations"]
+        if before != recorded:
+            # Committed before an interruption: what is done already is not done again.
+            operations = [item for item in operations if os.path.lexists(worktree / item["path"])]
+        tracked, new = fileops.facts(git, recorded, record["base_sha"]) if operations else (set(), set())
+        texts = [phase["title"], phase["result"], *(item["text"] for item in phase["criteria"]),
+                 *(str(item.get(key) or "") for item in record["open_findings"] for key in ("impact", "expected"))]
+        fileops.refuse(fileops.check(worktree, operations, tracked=tracked, new=new, texts=texts))
+        fileops.refuse(fileops.ignored(git, operations))
+        with fileops.applied(worktree, operations, self._operations_dir(state, phase_id)):
+            head, before, moved = self._commit_result(state, phase_id, result, operations, tracked, kind, git, before)
+        record["head_sha"] = head
+        record["commits"].append(
+            {
+                "sha": head,
+                "kind": kind,
+                "at": now,
+                "summary": result["summary"],
+                "criteria": result["criteria"],
+                "fixes": result["findings"],
+                "proposed_checks": result["proposed_checks"],
+                "adopted": head == before,
+            }
+        )
+        if result["file_operations"]:
+            record["commits"][-1]["file_operations"] = {"done": result["file_operations"], **moved}
+        if state["policy"] is not None:
+            record["commits"][-1]["model"] = self._used_model(state, "implementer")
+            if fix.get("source") == "review":
+                record["commits"][-1]["review_round"] = record["round"]
+        record["pending_fix"] = None
+        record["stage"] = "VERIFY"
+        events = [{"event": "implemented", "phase": phase_id, "kind": kind, "sha": head, "adopted": head == before}]
+        if result["file_operations"]:
+            done = [item["op"] for item in result["file_operations"]]
+            events.append({"event": "files_moved", "phase": phase_id, "sha": head, "renamed": done.count("rename"),
+                           "deleted": done.count("delete"), "mentions": moved["mentions_total"]})
+        return events
+
+    def _operations_dir(self, state: dict[str, Any], phase_id: str) -> Path:
+        return self.store.run_dir(state["project_id"]) / "files" / phase_id
+
+    def _undo_file_operations(self, state: dict[str, Any], phase_id: str) -> None:
+        """Take back what an interrupted result renamed or deleted and never committed (F13)."""
+        record = state["execution"]["phases"][phase_id]
+        journal = self._operations_dir(state, phase_id) / fileops.JOURNAL_NAME
+        if not journal.exists():
+            return
+        worktree = self._worktree(record)
+        if workspace.head_sha(worktree, runner=self.runner) == (record["head_sha"] or record["base_sha"]):
+            fileops.undo(journal, worktree)
+        else:
+            fileops.forget(journal)  # the commit was made; only the record of it was lost
+
+    def _commit_result(
+        self, state: dict[str, Any], phase_id: str, result: dict[str, Any], operations: list[dict[str, Any]],
+        tracked: set[str], kind: str, git: Git, before: str,
+    ) -> tuple[str, str, dict[str, Any]]:
+        """Check the changed work tree and commit it: the head, the commit before it, and who still names a moved file."""
+        record = state["execution"]["phases"][phase_id]
+        phase, fix, worktree = phase_plan(state, phase_id), record["pending_fix"] or {}, self._worktree(record)
+        recorded = record["head_sha"] or record["base_sha"]
         touched = git.dirty_paths()
+        moved: dict[str, Any] = {"mentions": [], "mentions_total": 0}
+        if operations:
+            gone = {item["path"] for item in operations}
+            names = (tracked - gone) | {item["to"] for item in operations if item["op"] == "rename"}
+            broken, mentions = fileops.references(
+                worktree, operations, sorted(names | {name for name in touched if not name.endswith("/")})
+            )
+            fileops.refuse([f"{item}, which would be gone: change the link as well" for item in broken])
+            moved = {"mentions": mentions[:fileops.NAMED], "mentions_total": len(mentions)}
         if before != recorded:
             touched += workspace.changed_paths(self.project, recorded, before, runner=self.runner)
         if not touched:
@@ -2744,31 +2864,13 @@ class Engine(recovering.Recovery, Merging, Rounds):
             message = f"{phase_id}: fix the failed checks"
         # ``None`` when the work tree is clean: the change was committed
         # before an interruption and is adopted instead of repeated.
-        head = workspace.commit_all(worktree, _CONTROL.sub(" ", message), runner=self.runner) or before
+        head = workspace.commit_all(worktree, _CONTROL.sub(" ", message), runner=self.runner, accept=(
+            lambda names: fileops.refuse(fileops.not_recorded(operations, names))) if operations else None) or before
         if head == recorded:
             raise ValidationError(
                 "the Implementer changed nothing", problems=["the work tree has no change to commit"]
             )
-        record["head_sha"] = head
-        record["commits"].append(
-            {
-                "sha": head,
-                "kind": kind,
-                "at": now,
-                "summary": result["summary"],
-                "criteria": result["criteria"],
-                "fixes": result["findings"],
-                "proposed_checks": result["proposed_checks"],
-                "adopted": head == before,
-            }
-        )
-        if state["policy"] is not None:
-            record["commits"][-1]["model"] = self._used_model(state, "implementer")
-            if fix.get("source") == "review":
-                record["commits"][-1]["review_round"] = record["round"]
-        record["pending_fix"] = None
-        record["stage"] = "VERIFY"
-        return [{"event": "implemented", "phase": phase_id, "kind": kind, "sha": head, "adopted": head == before}]
+        return head, before, moved
 
     def _implementer_blocked(
         self, state: dict[str, Any], phase_id: str, kind: str, result: dict[str, Any], now: str
@@ -2849,6 +2951,28 @@ class Engine(recovering.Recovery, Merging, Rounds):
             f"{_short(record['head_sha'])}"
         )
 
+    def _repair(self) -> None:
+        """Move aside what interrupted commands left, where that is safe, proven and reversible.
+
+        Nothing is done in a checkout whose run directory Git tracks. Each
+        repair is logged in ``.gvidanto/repairs.jsonl``. Where this very
+        copy of the module was being replaced, the command ends after the
+        repair: the files on disk are no longer the ones that run.
+        """
+        if self._refused():
+            return
+        from gvidanto import config, repair
+
+        home = None
+        if self._settings is None:
+            with contextlib.suppress(GvidantoError):
+                home = config.home()
+        done = repair.automatic(self.project, settings=home, runner=self.runner, clock=self.clock)
+        replaced = [item for item in done if item.code == repair.INSTALLATION and item.done]
+        if replaced and paths.is_inside(self.plugin_root, self.project / paths.FALLBACK_MODULE_DIR):
+            raise ProjectError(f"an interrupted change of this installation was found; this command {replaced[0].text}. "
+                               "Nothing else was done: run it again")
+
     def _missing_work(self, state: dict[str, Any]) -> list[str]:
         """Recorded branch and work tree of the current phase that are gone."""
         current = state["execution"]["current"]
@@ -2907,16 +3031,20 @@ class Engine(recovering.Recovery, Merging, Rounds):
         for phase_id, record in state["execution"]["phases"].items():
             for entry in record["reviews"]:
                 number = entry["pass"] if (entry.get("routing") or {}).get("passes", 1) > 1 else None
-                name = f"{entry['round']}.json" if number is None else f"{entry['round']}-p{number}.json"
+                attempt = entry.get("attempt")
+                name = f"{entry['round']}" + (f"-p{number}" if number else "") + (f"-t{attempt}" if attempt else "") + ".json"
                 path = directory / "reviews" / phase_id / entry["head_sha"] / name
                 if not path.is_file():
                     self.store.write_review(project_id, phase_id, entry["head_sha"], entry["round"],
-                                            review.report_of(entry), number)
+                                            review.report_of(entry), number, attempt)
 
     def _snapshot_dir(self, state: dict[str, Any], phase_id: str) -> Path:
         record = state["execution"]["phases"][phase_id]
         run = self.store.run_dir(state["project_id"])
-        return run / "review" / phase_id / record["head_sha"][:12] / f"r{record['round']}"
+        # A Reviewer that took the place of another one gets files made anew: what was missing may have been there.
+        asked = routing.technical(record)["asked"] if record["stage"] == "REVIEW" else 0
+        name = f"r{record['round']}" + (f"-t{asked}" if asked else "")
+        return run / "review" / phase_id / record["head_sha"][:12] / name
 
     def _ensure_snapshot(self, state: dict[str, Any], phase_id: str) -> Path:
         """What the Reviewer reads: the files at the head, the diff and the check results."""
@@ -2937,7 +3065,7 @@ class Engine(recovering.Recovery, Merging, Rounds):
         run.mkdir(parents=True, exist_ok=True)
         # Built next to its place and moved there when complete, so that a
         # half-made snapshot is never taken for a whole one.
-        temporary = Path(tempfile.mkdtemp(prefix="snapshot-", dir=run))
+        temporary = quarantine.make("snapshot-", run)
         try:
             workspace.clean_checkout(
                 self.project, record["head_sha"], temporary / "tree", keep_git=False, runner=self.runner
@@ -2949,7 +3077,9 @@ class Engine(recovering.Recovery, Merging, Rounds):
             self._put_in_place(temporary, final)
         except BaseException:
             workspace.remove_tree(temporary)
+            quarantine.made(temporary)  # only when it is really gone: the note proves whose leftover it is
             raise
+        quarantine.made(temporary)
         return final
 
     @staticmethod
@@ -3009,7 +3139,7 @@ class Engine(recovering.Recovery, Merging, Rounds):
             )
         area.mkdir(parents=True, exist_ok=True)
         # Built next to its place and moved there when complete, like the snapshot of a review.
-        temporary = Path(tempfile.mkdtemp(prefix="reading-", dir=area))
+        temporary = quarantine.make("reading-", area)
         try:
             workspace.clean_checkout(self.project, commit, temporary / "tree", keep_git=False, runner=self.runner)
             write_text_atomic(temporary / "target.json", dump_json({"target": target, "sha": commit}))
@@ -3019,7 +3149,9 @@ class Engine(recovering.Recovery, Merging, Rounds):
             self._put_in_place(temporary, final)
         except BaseException:
             workspace.remove_tree(temporary)
+            quarantine.made(temporary)  # only when it is really gone: the note proves whose leftover it is
             raise
+        quarantine.made(temporary)
         return final / "tree", commit, True
 
     @staticmethod
@@ -3174,6 +3306,10 @@ class Engine(recovering.Recovery, Merging, Rounds):
             fix = record["pending_fix"] or {}
             stem = action_key(state, pending)
             worktree = self._worktree(record)
+            if partial.noted(worktree) is not None:
+                # Its creation was interrupted: a commit of it would delete the files that are missing (F17).
+                raise StateError(f"the work tree of phase {phase_id} was not made completely; /gvidanto:resume "
+                                 "completes it or names what stands in the way")
             brief_text = briefs.implement(state, phase_id, {"worktree": str(worktree)})
             inputs["worktree"] = str(worktree)
             inputs["kind"] = "fix" if record["stage"] == "FIX" else "implement"
@@ -3210,6 +3346,9 @@ class Engine(recovering.Recovery, Merging, Rounds):
             files = self._expert_files(state, phase_id)
             inputs["project_id"] = project_id
             inputs["snapshot_dir"] = files["snapshot_dir"]
+            chosen = routing.expert_policy(state)
+            if chosen is not None and chosen["effort"] != "inherit":
+                inputs["effort"] = chosen["effort"]
             if name == "DISPUTE":
                 brief_text = briefs.dispute(state, phase_id, files)
                 open_dispute = record["disputes"]["pending"]
