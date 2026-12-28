@@ -320,6 +320,14 @@ def _owner_answers(state: dict[str, Any], entries: list[dict[str, Any]]) -> dict
     return found
 
 
+def _mark_unconfirmed(phases: list[dict[str, Any]], state: dict[str, Any]) -> None:
+    """A phase the owner had recorded without the checks of the target is no merge the module verified."""
+    accepted = {item.get("phase") for item in _dicts(state.get("answers")) if item.get("stop") == "target_unconfirmed"}
+    for phase in phases:
+        if phase["id"] in accepted:
+            phase["verified_merge"] = False
+
+
 def _phase(phase_id: str, record: dict[str, Any] | None, entries: list[dict[str, Any]]) -> dict[str, Any]:
     """What one phase did, from its record in the state and its journal entries."""
     mine = [entry for entry in entries if entry.get("phase") == phase_id]
@@ -822,6 +830,7 @@ def _analyse(
     records = state["execution"]["phases"]
     order += [phase_id for phase_id in records if phase_id not in order]
     phases = [_phase(phase_id, records.get(phase_id), entries) for phase_id in order if isinstance(phase_id, str)]
+    _mark_unconfirmed(phases, state)
     for phase in phases:
         record = records.get(phase["id"])
         if record is not None:
@@ -1312,6 +1321,7 @@ def _summary_line(state: dict[str, Any]) -> str | None:
     plan = state["plan"] if isinstance(state["plan"], dict) else {}
     order = [item.get("id") for item in plan.get("phases") or [] if isinstance(item, dict)]
     phases = [_phase(phase_id, records.get(phase_id), []) for phase_id in order if isinstance(phase_id, str)]
+    _mark_unconfirmed(phases, state)
     if not phases:
         return f"Outcome: no phase was carried out. Details: {REPORT_COMMAND}"
     verified = sum(1 for phase in phases if phase["verified_merge"])

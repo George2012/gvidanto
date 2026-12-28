@@ -53,7 +53,8 @@ ACTIONS_APP = "github-actions"
 NO_CI = "no_ci"
 #: Workflows exist, but none reported for this commit and GitHub requires none.
 NOT_REPORTED = "not_reported"
-#: Workflows exist, and each of them is proven not to run for this commit (:mod:`gvidanto.triggers`).
+#: Workflows exist, and each of them is proven not to run for this commit (:mod:`gvidanto.triggers`), or
+#: everything that was reported was skipped or neutral: no remote result says anything about the change.
 NOT_APPLICABLE = "not_applicable"
 #: Results of one name disagree, and nothing proves which of them replaces the other.
 AMBIGUOUS = "ambiguous"
@@ -262,7 +263,12 @@ def classify(
     missing = [item.name for item in marked if item.state == "missing"]
     disputed = [item.name for item in marked if item.state == "unclear"]
     if failed:
-        return result(FAILURE, "failed: " + quoted_names(sorted(set(failed))))
+        cancelled = sorted({item.name for item in marked if item.state == "failure" and item.detail == "cancelled"})
+        note = (
+            f"; {quoted_names(cancelled)} was cancelled, which a concurrency group does to the earlier of two runs: run "
+            "it again on GitHub, or change the group so that it does not cancel a run of the same commit"
+        ) if cancelled else ""
+        return result(FAILURE, "failed: " + quoted_names(sorted(set(failed))) + note)
     if pending:
         waiting_for = sorted(set(pending) | set(missing))
         absent = sorted({item.name for item in marked if item.kind == "workflow_run" and "not started" in item.detail})
@@ -275,8 +281,11 @@ def classify(
         ))
     if missing:
         return result(REQUIRED_MISSING, "required and not reported for this commit: " + quoted_names(sorted(set(missing))))
-    if marked:
+    if any(item.detail == "success" for item in marked):
         return result(SUCCESS, f"{len(marked)} reported, all good")
+    if marked:
+        # Nothing failed, and nothing was checked either: a skipped job is no evidence for the change.
+        return result(NOT_APPLICABLE, f"{len(marked)} reported, and every one was skipped or neutral: nothing was checked")
     if workflows:
         names = getattr(workflows, "possible", ())
         which = f"; these may run for it: {quoted_names(names)}" if names else ""

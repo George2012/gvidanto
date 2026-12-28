@@ -346,6 +346,34 @@ def run_json(run_id: int, name: str, status: str = "completed", conclusion: str 
             "app": {"id": app, "slug": "github-actions"}, "started_at": "2030-01-01T00:00:00Z", "completed_at": None}
 
 
+class MovingListTest(unittest.TestCase):
+    def test_a_list_that_changed_between_its_pages_is_not_read_as_whole(self) -> None:
+        """A failed run that comes up after the first page moves one entry to the second: it is read twice."""
+        before = [run_json(number, f"job {number}") for number in range(100, 0, -1)]
+        after = [run_json(101, "job 101", conclusion="failure"), *before]
+
+        def pages(argv: Sequence[str]) -> Any:
+            page = int(gh_query(argv)["page"])
+            listed = before if page == 1 else after
+            return gh_reply(200, {"total_count": len(listed), "check_runs": listed[(page - 1) * 100:page * 100]})
+
+        server = Server().add("GET", f"commits/{HEAD_SHA}/check-runs", pages)
+        with self.assertRaises(errors.MalformedResponse):
+            server.github.list_check_runs(HEAD_SHA)
+        self.assertEqual(len(server.runner.calls), 2)
+
+    def test_a_workflow_that_was_switched_off_is_known_by_its_path(self) -> None:
+        listed = [{"id": 1, "name": "CI", "path": ".github/workflows/ci.yml", "state": "active"},
+                  {"id": 2, "name": "Old", "path": ".github/workflows/old.yml", "state": "disabled_manually"},
+                  {"id": 3, "name": "Gone", "path": ".github/workflows/gone.yml", "state": "deleted"}]
+        server = Server().add("GET", "actions/workflows", gh_reply(200, {"total_count": 3, "workflows": listed}))
+        server.add("GET", "environments", gh_reply(200, {"total_count": 0, "environments": []}))
+        server.add("GET", "deployments", gh_reply(200, []))
+        found = server.github.automation()
+        self.assertEqual((found.workflows, found.workflow_paths, found.disabled_paths),
+                         (("CI",), (".github/workflows/ci.yml",), (".github/workflows/old.yml",)))
+
+
 class ResultsTest(unittest.TestCase):
     def test_every_run_of_a_check_is_a_result_of_its_own(self) -> None:
         runs = [run_json(10, "tests", conclusion="failure"), run_json(12, "tests"), run_json(11, "lint", status="in_progress", conclusion=None),

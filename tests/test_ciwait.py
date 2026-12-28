@@ -39,7 +39,15 @@ class ClassifyTest(unittest.TestCase):
         self.assertEqual(self.outcome(workflows=True), ciwait.NOT_REPORTED)
 
     def test_every_conclusion_and_status_has_a_meaning(self) -> None:
-        good = ("success", "neutral", "skipped")
+        self.assertEqual(self.outcome([run("tests", conclusion="success"), run("lint", conclusion="skipped", run_id=2)]),
+                         ciwait.SUCCESS)
+        for conclusion in ("neutral", "skipped"):
+            with self.subTest(conclusion=conclusion):
+                # Nothing failed and nothing was checked: that is no evidence for the change.
+                self.assertEqual(self.outcome([run("tests", conclusion=conclusion)]), ciwait.NOT_APPLICABLE)
+        cancelled = ciwait.classify(SHA, [run("tests", conclusion="cancelled")], [])
+        self.assertIn('"tests" was cancelled, which a concurrency group does', cancelled.reason)
+        good = ("success",)
         bad = ("failure", "timed_out", "cancelled", "action_required", "stale", "startup_failure", "something_new", None)
         for conclusion in good:
             with self.subTest(conclusion=conclusion):

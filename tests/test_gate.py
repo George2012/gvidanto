@@ -134,11 +134,12 @@ class DecideTest(unittest.TestCase):
     def test_results_of_another_commit_are_stale_even_when_they_are_green(self) -> None:
         self.assertEqual(self.codes(seen=observed(results=results(ciwait.SUCCESS, sha=NEWER))), [gate.CI_STALE])
 
-    def test_commits_without_a_report_pass_only_on_the_owners_word(self) -> None:
-        seen = observed(results=results(ciwait.NOT_REPORTED))
-        self.assertEqual(self.codes(expected(allow_unreported=True), seen), [])
-        without_local = expected(allow_unreported=True, local_checks_agreed=False, verification=None)
-        self.assertEqual(self.codes(without_local, seen), [gate.CI_NOT_REPORTED])
+    def test_no_workflow_that_applies_and_nothing_that_was_checked_need_the_agreed_local_checks(self) -> None:
+        seen = observed(results=results(ciwait.NOT_APPLICABLE))
+        self.assertEqual(self.codes(seen=seen), [])
+        without_local = expected(local_checks_agreed=False, verification=None)
+        self.assertEqual(self.codes(without_local, seen), [gate.NO_CHECKS])
+        self.assertEqual(self.codes(seen=observed(results=results(ciwait.NOT_REPORTED))), [gate.CI_NOT_REPORTED])
 
     def test_the_local_checks_must_be_of_this_commit_and_green(self) -> None:
         self.assertEqual(self.codes(expected(verification=None)), [gate.LOCAL_CHECKS_MISSING])

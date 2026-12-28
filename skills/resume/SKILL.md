@@ -115,7 +115,8 @@ Rules that hold for every action:
   It never grants a right such as pushing, merging, deployment, paid services
   or background work.
 - A right that ended is given again only by the user, in a real message that
-  names it. "Continue" or "go on" is not one.
+  names it and says until when, or that it has no end. "Continue" or "go on"
+  is not one.
 - When the module rejects a submission, show the reason. Do not edit the
   state files and do not retry with invented content.
 - An agent action may name a model (`inputs.model`): pass it to the agent

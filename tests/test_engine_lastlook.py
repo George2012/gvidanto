@@ -135,7 +135,8 @@ class EndingRightsTest(LongLeaseScenario):
         args = result.action["inputs"]["renew_args"][kind]
         self.assertEqual(args[:2], ["renew", kind])
         return self.note(self.engine().renew(kind, int(args[args.index("--revision") + 1]),
-                                             {"quote": "Yes, go on with it.", **payload}))
+                                             {"quote": "Yes, go on with it, without an end.",
+                                              "expires_at": "none", **payload}))
 
     def test_rights_that_end_during_the_checks_stop_the_push(self) -> None:
         real, test = Engine._verify, self
@@ -231,17 +232,18 @@ class EndingRightsTest(LongLeaseScenario):
         self.assertEqual(result.action["action"], "NONE", result.action)
         grants = self.state()["grants"]
         self.assertEqual(grants[:-1], before)
+        self.assertEqual(result.action["inputs"]["renewed_until"], end)
         old = next(item for item in before if item["kind"] == "merge")
         self.assertEqual({key: grants[-1][key] for key in ("kind", "decision", "scope", "quote", "expires_at")},
                          {"kind": "merge", "decision": "granted", "scope": old["scope"],
-                          "quote": "Yes, go on with it.", "expires_at": end})
+                          "quote": "Yes, go on with it, without an end.", "expires_at": end})
         (event,) = self.events("right_renewed")
         self.assertEqual((event["kind"], event["ended"], event["expires_at"]), ("merge", old["expires_at"], end))
 
     def test_what_is_no_renewal_is_refused_and_changes_nothing(self) -> None:
         with ending("merge"):
             result = self.to_gate(self.needs_approval)
-        words, revision = {"quote": "yes"}, self.state()["revision"]
+        words, revision = {"quote": "yes", "expires_at": "none"}, self.state()["revision"]
         engine = self.engine
         self.assert_refused(StateError, lambda: engine().renew("merge", revision, words), "only a right that was given")
         self.clock.advance(DAY)
@@ -252,7 +254,9 @@ class EndingRightsTest(LongLeaseScenario):
             (ValidationError, lambda: engine().renew("release", revision, words)),
             (ValidationError, lambda: engine().renew("merge", "7", words)),
             (ValidationError, lambda: engine().renew("merge", revision, {})),
-            (ValidationError, lambda: engine().renew("merge", revision, {"quote": " "})),
+            (ValidationError, lambda: engine().renew("merge", revision, {"quote": " ", "expires_at": "none"})),
+            (ValidationError, lambda: engine().renew("merge", revision, {"quote": "yes"})),  # until when?
+            (ValidationError, lambda: engine().renew("merge", revision, {"quote": "yes", "expires_at": None})),
             (ValidationError, lambda: engine().renew("merge", revision, {**words, "scope": "all"})),
             (ValidationError, lambda: engine().renew("merge", revision, {**words, "expires_at": "2000-01-01T00:00:00Z"})),
             (ValidationError, lambda: engine().renew("merge", revision, {**words, "expires_at": "tomorrow"})),
@@ -271,7 +275,7 @@ class EndingRightsTest(LongLeaseScenario):
                 grant["decision"] = "refused"
         self.store().save(state, expected_revision=state["revision"])
         self.clock.advance(DAY)
-        self.assert_refused(StateError, lambda: self.engine().renew("merge", state["revision"], {"quote": "yes"}),
+        self.assert_refused(StateError, lambda: self.engine().renew("merge", state["revision"], {"quote": "yes", "expires_at": "none"}),
                             "the owner refused it", "needs a new run")
         self.approve()
         result = self.note(self.engine().resume())

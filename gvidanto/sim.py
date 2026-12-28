@@ -513,7 +513,7 @@ class SimGitHub:
     def automation(self) -> Automation:
         self._enter("automation", {})
         stored = dict(self._facts()["automation"])
-        for key in ("workflows", "environments", "unreadable", "workflow_paths"):
+        for key in ("workflows", "environments", "unreadable", "workflow_paths", "disabled_paths"):
             if isinstance(stored.get(key), list):
                 stored[key] = tuple(stored[key])
         return self._made(Automation, stored, "automation")
@@ -755,13 +755,15 @@ class SimGitHub:
 
     def set_automation(self, *, workflows: list[str] | None = None, environments: list[str] | None = None,
                        deployments: bool = False, unreadable: list[str] | None = None,
-                       workflow_paths: list[str] | None = None) -> None:
+                       workflow_paths: list[str] | None = None, disabled_paths: list[str] | None = None) -> None:
         stored = {"workflows": list(workflows or []), "environments": list(environments or []), "deployments": deployments,
-                  "unreadable": list(unreadable or []), "workflow_paths": list(workflow_paths or [])}
+                  "unreadable": list(unreadable or []), "workflow_paths": list(workflow_paths or []),
+                  "disabled_paths": list(disabled_paths or [])}
         self._made(Automation, {**stored, "workflows": tuple(stored["workflows"]),
                                 "environments": tuple(stored["environments"]),
                                 "unreadable": tuple(stored["unreadable"]),
-                                "workflow_paths": tuple(stored["workflow_paths"])}, "automation")
+                                "workflow_paths": tuple(stored["workflow_paths"]),
+                                "disabled_paths": tuple(stored["disabled_paths"])}, "automation")
         self._change("automation", None, stored)
 
     def add_review(self, number: int, state: str, *, user: str | None = None, commit_id: str | None = None) -> Review:

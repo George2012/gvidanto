@@ -72,7 +72,12 @@ def _full(listing: Listing, path: str) -> list[Any]:
     """The items of a listing that is known to be complete."""
     if not listing.complete:
         raise MalformedResponse("the list is longer than this module reads, so it is not known in full", path=path)
-    if listing.total_count is not None and listing.total_count > len(listing.items):
+    # An entry that came up between two pages moves the others: one is then read twice and another one never.
+    numbers = [item["id"] for item in listing.items if isinstance(item, dict) and _whole(item.get("id")) is not None]
+    distinct = len(listing.items) - (len(numbers) - len(set(numbers)))
+    if distinct < len(listing.items):
+        raise MalformedResponse("the list changed while its pages were read", path=path)
+    if listing.total_count is not None and listing.total_count > distinct:
         raise MalformedResponse("the list is shorter than the total GitHub reports", path=path)
     return listing.items
 
@@ -410,6 +415,11 @@ class RestGitHub:
         return Automation(
             workflows=tuple(name for name, _ in active),
             workflow_paths=tuple(path for _, path in active),
+            disabled_paths=tuple(sorted(
+                item["path"] for item in workflows
+                if isinstance(item, dict) and isinstance(item.get("path"), str)
+                and str(item.get("state")).startswith("disabled_")
+            )),
             environments=tuple(sorted(
                 item["name"] for item in environments if isinstance(item, dict) and isinstance(item.get("name"), str)
             )),
@@ -545,7 +555,7 @@ class RestGitHub:
             _require(conclusion is None or isinstance(conclusion, str), "a check run with an odd conclusion", path)
             app = item.get("app") if isinstance(item.get("app"), dict) else {}
             suite = item.get("check_suite") if isinstance(item.get("check_suite"), dict) else {}
-            # The same id twice is one run seen on two pages; two ids are two results.
+            # Two ids are two results, also under one name.
             found[int(run_id or 0)] = CheckRun(
                 id=int(run_id or 0),
                 name=str(name),
