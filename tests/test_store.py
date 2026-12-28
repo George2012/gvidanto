@@ -589,7 +589,7 @@ class LockTest(StoreCase):
         self.hold_lock("2030-01-01T00:09:00Z")
         before = snapshot(self.base)
         error = self.assert_unchanged(before, StoreConflict, self.store.save, value, expected_revision=0)
-        self.assertEqual(error.detail, {"since": "2030-01-01T00:09:00Z"})
+        self.assertEqual(error.detail, {"since": "2030-01-01T00:09:00Z", "holder": "unknown"})
 
     def test_a_stale_lock_is_replaced(self):
         value = self.created()

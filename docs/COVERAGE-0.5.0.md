@@ -65,15 +65,15 @@ a real usage limit or Windows.
 
 | ID | Requirement | State | Tests | Evidence |
 | --- | --- | --- | --- | --- |
-| F17 | A partial work tree after an interrupted checkout is detected with and without `index.lock`; only a proven, owned, incomplete copy without user edits is rebuilt | OPEN | - | - |
-| F18 | Dead, live and remote locks are told apart, also when a process number was used again | OPEN | - | - |
-| F19 | The upgrade of the fallback installation is a transaction with a roll-back, tested with crashes | OPEN | - | - |
-| F20 | LF and CRLF are treated alike for known text only, with a byte order mark; binary files exactly; clean upgrade and removal with `core.autocrlf` true and false; real edits are protected | OPEN | - | - |
-| F21 | The demo does not read the owner's settings | OPEN | - | - |
-| F38 | The reset of an orphaned override leaves the one of another clone intact | OPEN | - | - |
-| F39 | The global settings can be used from the home directory | OPEN | - | - |
-| F40 | The check of the Python command really runs it | OPEN | - | - |
-| DOCTOR | The effective source of a setting is shown; `doctor` reads only; `doctor --fix` and the start repair only safe, proven, reversible issues and log them | OPEN | - | - |
+| F17 | A partial work tree after an interrupted checkout is detected with and without `index.lock`; only a proven, owned, incomplete copy without user edits is rebuilt | DONE | `tests/test_partial.py`, `tests/test_repair.py` (`StartTest`), `tests/test_workspace.py` (the new form) | D-162. A checkout really killed in the middle (Linux), and each later place of an interruption built by hand; edited, new and foreign files, a moved branch and a running maker leave everything as it is; a Git that goes on after only the module was killed is left alone (real processes, Linux); the rule for systems where processes cannot be seen is simulated |
+| F18 | Dead, live and remote locks are told apart, also when a process number was used again | DONE | `tests/test_locks.py`, `tests/test_branchstore.py` (`SharedLockTest`), `tests/test_store.py`, `tests/test_config.py` | D-161. Real processes on Linux; a used-again number and another machine are simulated through the fields of the lock. The Windows and macOS ways of reading a start time were not run |
+| F19 | The upgrade of the fallback installation is a transaction with a roll-back, tested with crashes | DONE | `tests/test_transaction.py`, `tests/test_fallback.py` (`InstallTest`) | D-163. A stop at every step of a change, at every step of the clean-up after each of them, an error at every step, and processes really ended at three steps; an edit made while the change is applied, and a second process that begins a change after the look, are covered |
+| F20 | LF and CRLF are treated alike for known text only, with a byte order mark; binary files exactly; clean upgrade and removal with `core.autocrlf` true and false; real edits are protected | DONE | `tests/test_fallback.py` (`LineEndsTest`), `tests/test_transaction.py` (`SameTest`) | D-164. Real Git with `core.autocrlf` true and false on Linux: commit, clone, upgrade, removal; not run on Windows |
+| F21 | The demo does not read the owner's settings | DONE | `tests/test_demo.py` and `tests/test_handover.py` (`setUpModule` with damaged settings), `tests/test_acceptance.py` | D-165 |
+| F38 | The reset of an orphaned override leaves the one of another clone intact | DONE | `tests/test_config.py` (`test_the_reset_in_one_clone_leaves_the_override_of_the_other_clone`) | D-165. Reproduced first: the reset removed the file both clones use |
+| F39 | The global settings can be used from the home directory | DONE | `tests/test_config.py` (`test_the_owners_preferences_are_used_from_the_home_directory_and_any_other_one`), `tests/test_configcli.py` | D-165. A home directory that is itself a Git repository is still refused, with the way around |
+| F40 | The check of the Python command really runs it | DONE | `tests/test_doctor.py` (`PythonCommandTest`) | D-167. The stand-in of the Microsoft Store is simulated by its exit code and text; not run on Windows; the settings that keep the launchers from installing a Python are checked in the environment only |
+| DOCTOR | The effective source of a setting is shown; `doctor` reads only; `doctor --fix` and the start repair only safe, proven, reversible issues and log them | DONE | `tests/test_repair.py`, `tests/test_doctor.py` (`NoMutationTest`), `tests/test_definitions.py`, `tests/test_config.py` (`test_the_run_shows_where_its_settings_came_from`) | D-165, D-166, D-167; age alone repairs nothing at a start or resume |
 
 ## 7. Reports and history
 

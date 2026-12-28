@@ -8,11 +8,12 @@ import shutil
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import _support  # noqa: F401
 from _support import FakeClock, real_git
 
-from gvidanto import branchstore, lease, state as state_module
+from gvidanto import branchstore, lease, locks, state as state_module
 from gvidanto.branchstore import CLAIM_NAME, BranchStore
 from gvidanto.errors import (
     GitError,
@@ -101,6 +102,10 @@ class SharedLockTest(Remote):
         local = LocalStore(branch.root, self.clock)
         branch.root.mkdir()
         self.clock.step = 0
+        # A writer nobody can ask, as on a system that does not say when a process started: the age decides.
+        unknown = mock.patch.object(locks, "stamp", lambda: {"pid": 1})
+        unknown.start()
+        self.addCleanup(unknown.stop)
         for holder, other in ((branch, local), (local, branch)):
             with self.subTest(holder=type(holder).__name__):
                 token = holder._acquire(self.clock())

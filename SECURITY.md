@@ -58,3 +58,13 @@ change, and two reviews by agents are no security audit. What always blocks a
 merge (critical and major findings, and every finding about a required
 criterion, security, rights or lost data) is checked by the module and cannot
 be switched off by a setting.
+
+Since version 0.5.0 a `start`, a `resume` and `doctor --fix` repair what
+interrupted commands of the plugin left behind. They touch only what the
+module noted as its own, move it aside or roll it back instead of deleting
+it, and log it. A `start` and a `resume` do so only when the process is
+proven to have ended and Git does not track what is judged; what only its
+age speaks for waits for `doctor --fix`. Rolling a cut-off installation of
+the fallback back restores its files under `.claude/` of your project. The skill of the doctor does not
+pre-approve `--fix`. That proof is as good as what the system says about a
+process: a program with your account's rights can write such a note itself.

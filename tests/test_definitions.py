@@ -147,9 +147,11 @@ class SkillDefinitionsTest(unittest.TestCase):
     def test_read_only_skills_approve_only_their_own_subcommand(self) -> None:
         for name in ("doctor", "status", "pause", "report", "version", "config"):
             fields, _ = definition(ROOT / "skills" / name / "SKILL.md")
+            # The one option of the doctor that writes, --fix, comes before --repo: it is never pre-approved.
+            words = "doctor --repo" if name == "doctor" else name
             for launcher, rule in zip(LAUNCHERS, fields["allowed-tools"]):
                 with self.subTest(skill=name, launcher=launcher):
-                    self.assertEqual(rule, f"Bash({launcher} {MODULE} {name} *)")
+                    self.assertEqual(rule, f"Bash({launcher} {MODULE} {words} *)")
 
     def test_the_command_in_the_body_matches_the_approved_text(self) -> None:
         for name in SKILLS:
