@@ -470,7 +470,7 @@ class ModelsAndRecoveryTest(RecordsCase):
                       "usage limit, 0 as unavailable, 0 as needing paid credits. Reported as used: implementer "
                       "opus (1). Manager session: opus (reported).", text)
         self.assertIn("- Usage limits: 2 recorded (scope: 1 unknown, 1 shared, 0 model; recorded by: 1 owner, "
-                      "1 hook); ended by: a wake-up 1, the session itself 0, the owner's resume 1; 1 automatic "
+                      "1 hook, 0 derived); ended by: a wake-up 1, the session itself 0, the owner's resume 1; 1 automatic "
                       "attempt(s), automatic recovery not given up. Waited at usage limits: 1 h 10 min.", text)
         self.assertIn("- Interruptions noted: 1 server_error.", text)
         self.assertNotIn("Model and recovery events", text)
