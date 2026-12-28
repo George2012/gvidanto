@@ -5,6 +5,8 @@ from __future__ import annotations
 import unittest
 from typing import Any
 
+import _support  # noqa: F401 - puts the repository on the path
+
 from gvidanto import defects, review
 
 CODE = b"\n".join(b"line %d" % number for number in range(1, 41)) + b"\n"
