@@ -728,7 +728,7 @@ class CombinedRoundTest(unittest.TestCase):
     def test_no_finding_is_dropped_or_taken_for_another_one(self) -> None:
         first = self.entry(1, "CHANGES_REQUESTED", finding(category="security"), finding(id="R2", severity="minor"),
                            unverified=["a"])
-        second = self.entry(2, "CHANGES_REQUESTED", finding(category="security"), unverified=["b"])
+        second = self.entry(2, "CHANGES_REQUESTED", finding(category="security", line=99), unverified=["b"])
         second["criteria"] = copy.deepcopy(changes_requested()["criteria"])
         before = copy.deepcopy([first, second])
         found = review.combine([first, second])
@@ -744,9 +744,59 @@ class CombinedRoundTest(unittest.TestCase):
 
     def test_the_same_fault_found_twice_is_one_error(self) -> None:
         entries = [self.entry(turn, "CHANGES_REQUESTED", finding(category="defect")) for turn in (1, 2)]
-        errors = review.errors_of(review.combine(entries))
-        self.assertEqual(len(errors), 2)
-        self.assertEqual(len({item["fingerprint"] for item in errors}), 1)
+        self.assertEqual(len(review.errors_of(review.combine(entries))), 1)
+
+    def test_one_defect_with_two_severities_is_one_finding_with_both_opinions(self) -> None:
+        """F41: Major and Minor about one proven defect are one issue, as grave as the graver opinion."""
+        minor = finding(category="defect", severity="minor", blocking=False, impact="a detail")
+        major = finding(category="defect", severity="major", impact="wrong")
+        for first, second in ((minor, major), (major, minor)):
+            found = review.combine([self.entry(1, "PASS", first), self.entry(2, "CHANGES_REQUESTED", second)])
+            (only,) = found["findings"]
+            self.assertEqual((only["severity"], only["blocking"], only["impact"]), ("major", True, "wrong"))
+            self.assertEqual([(item["id"], item["severity"]) for item in only["opinions"]],
+                             [("P1-R1", first["severity"]), ("P2-R1", second["severity"])])
+            self.assertEqual(only["id"], "P1-R1" if first is major else "P2-R1")
+            self.assertEqual([item["id"] for item in review.to_fix([only], with_minor=False)], [only["id"]])
+        # A category that always blocks is kept, whoever named it.
+        (only,) = review.combine([self.entry(1, "CHANGES_REQUESTED", finding(category="security", severity="minor")),
+                                  self.entry(2, "CHANGES_REQUESTED", major)])["findings"]
+        self.assertEqual((only["severity"], only["category"]), ("major", "security"))
+
+    def test_what_is_not_proven_to_be_one_defect_stays_two(self) -> None:
+        base = finding(category="defect", expected="the limit of 10 rows is applied to every page", line=20)
+        for other in (
+            {"expected": "the limit of 100 rows is applied to every page"},
+            {"expected": "the limit of 10 rows is not applied to every page"},
+            {"expected": "the name of the user is escaped"},
+            {"line": 24}, {"line": 0}, {"path": "other.py"},
+            {"line": 21, "impact": "the second query has the same fault"},
+        ):
+            with self.subTest(other=other):
+                self.assertEqual(len(review.combine([self.entry(1, "CHANGES_REQUESTED", base),
+                                                     self.entry(2, "CHANGES_REQUESTED", {**base, **other})])["findings"]), 2)
+        near = {**base, "line": 23, "expected": "The limit of 10 rows is applied to each page"}
+        self.assertEqual(len(review.combine([self.entry(1, "CHANGES_REQUESTED", base),
+                                             self.entry(2, "CHANGES_REQUESTED", near)])["findings"]), 1)
+        # One reviewer that names two faults at one place means two.
+        self.assertEqual(len(review.combine([self.entry(1, "CHANGES_REQUESTED", base, {**base, "id": "R2"}),
+                                             self.entry(2)])["findings"]), 2)
+
+    def test_what_a_blocked_review_needs(self) -> None:
+        """F08: what is missing has a form, so that a stop can name it; an earlier form stays valid."""
+        report = {**passing(), "pass": 1, "verdict": "BLOCKED", "unverified": ["the schema"],
+                  "needs": [{"kind": "access", "what": "the schema of the report service"}]}
+
+        def checked(value: dict[str, Any]) -> dict[str, Any]:
+            return validate(value, review_pass=1)
+
+        self.assertEqual(checked(report)["needs"], report["needs"])
+        self.assertEqual(review.report_of({**checked(report), "review_run": "x"})["needs"], report["needs"])
+        self.assertNotIn("needs", checked({key: value for key, value in report.items() if key != "needs"}))
+        for bad in ("x", [{"kind": "magic", "what": "x"}], [{"kind": "tool", "what": " "}], [{"kind": "tool"}]):
+            with self.subTest(bad=bad), self.assertRaises(ValidationError) as caught:
+                checked({**report, "needs": bad})
+            self.assertIn("report.needs", caught.exception.problems[0])
 
     def test_what_is_fixed_and_what_is_left_open(self) -> None:
         found = [finding(id="R1"), finding(id="R2", severity="minor", blocking=False),
