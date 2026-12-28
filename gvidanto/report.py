@@ -132,7 +132,7 @@ EVENT_NAMES = frozenset({
     "merge_found", "merge_not_sent", "merged", "model_skipped", "model_switched", "model_used", "model_wait_ended",
     "owner_answered", "pause_requested", "phase_done",
     "phase_prepared", "plan_recorded", "plan_shown", "policy_recorded", "post_merge_checked", "pr_opened",
-    "pr_updated", "questions_asked", "recovery_exhausted", "result_accepted", "result_refused", "result_repaired", "resumed",
+    "pr_updated", "public_records_accepted", "questions_asked", "recovery_exhausted", "result_accepted", "result_refused", "result_repaired", "resumed",
     "review_recorded", "review_requested_again", "review_routed", "run_started", "skips_cleared", "survey_recorded",
     "target_read", "verified",
     "wait_changed",
@@ -349,7 +349,7 @@ def _phase(phase_id: str, record: dict[str, Any] | None, entries: list[dict[str,
             "caught_after_checks": 0, "fix_rounds": 0, "fixes": 0, "repeat_findings": 0, "disputes": 0,
             "owner_answers": 0, "verified_merge": False, "checkpoint": checkpoint,
             "review_rounds": 0, "review_invocations": 0, "review_limit": None, "left_open": [], "left_open_total": 0,
-            "commits": {"head": None, "merge": None, "target": None}, "check_counts": None, "agents": dict(_NO_AGENTS),
+            "commits": {"head": None, "reviewed": None, "merge": None, "target": None}, "check_counts": None, "agents": dict(_NO_AGENTS),
         }
     verifications = _dicts(record.get("verifications"))
     passed = {_key(item.get("sha")) for item in verifications if item.get("status") == "PASS"} - {None}
@@ -405,10 +405,12 @@ def _phase(phase_id: str, record: dict[str, Any] | None, entries: list[dict[str,
     last_check = next((item for item in reversed(verifications) if item.get("sha") == record.get("head_sha")), None)
     return {
         "id": phase_id,
-        # The full identifiers, for the final report: the head that was reviewed, the merge commit, and the commit
-        # of the target the check after the merge ran on.
+        # The full identifiers, for the final report: the last head, the same when its review passed (every review
+        # the round needed, on exactly this commit), the merge commit, and the commit of the target the check
+        # after the merge ran on.
         "commits": {
             "head": _text(record.get("head_sha"), _SHA),
+            "reviewed": _passed_head(record),
             "merge": _text(merge.get("merge_sha"), _SHA) if merge is not None else None,
             "target": _text(post.get("target_sha"), _SHA) if post is not None else None,
         },
@@ -450,6 +452,16 @@ def _phase(phase_id: str, record: dict[str, Any] | None, entries: list[dict[str,
 _NO_AGENTS = {"launches": 0, "relaunched": 0, "accepted": 0, "refused": 0}
 
 
+def _passed_head(record: dict[str, Any]) -> str | None:
+    """The head of the phase when the review of exactly that commit passed; ``None`` otherwise."""
+    try:
+        passed = routing.passing_review(record)
+    except (TypeError, ValueError, KeyError, AttributeError, IndexError):
+        return None  # a record of a form no review has
+    head = _text(record.get("head_sha"), _SHA)
+    return head if head is not None and passed is not None and passed.get("head_sha") == head else None
+
+
 def _agent_entries(phase_id: str, entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """The entries about the agents of a phase. An entry of an earlier version names its action only."""
     own = re.compile(rf"{re.escape(phase_id)}-(?:implement|review|dispute|analysis)-")
@@ -461,14 +473,27 @@ def _agents(entries: list[dict[str, Any]]) -> dict[str, int]:
     """How often an agent was asked for, and what came back (F30).
 
     An action that went out is one launch. It is launched again when no
-    result came in time (``action_reissued``), and when its result was
-    refused, which asks for a new agent under the same action. A result
-    counts as accepted once, whatever was launched for it.
+    result came in time (``action_reissued``), and after a refused result:
+    that is known once another result of the same action came, so a refusal
+    nothing followed (the run stopped, or the new agent is still at work)
+    counts for none. A result counts as accepted once, whatever was launched
+    for it.
     """
-    out = len(_events_of(entries, "action_issued"))
-    again, refused = len(_events_of(entries, "action_reissued")), len(_events_of(entries, "result_refused"))
-    return {"launches": out + again + refused, "relaunched": again + refused,
-            "accepted": len(_events_of(entries, "result_accepted")), "refused": refused}
+    again = 0
+    refused_last: set[str] = set()
+    for entry in entries:
+        name, key = entry.get("event"), str(entry.get("id"))
+        if name == "action_reissued":
+            again += 1
+            refused_last.discard(key)
+        elif name in ("result_refused", "result_accepted"):
+            again += key in refused_last
+            refused_last.discard(key)
+            if name == "result_refused":
+                refused_last.add(key)
+    return {"launches": len(_events_of(entries, "action_issued")) + again, "relaunched": again,
+            "accepted": len(_events_of(entries, "result_accepted")),
+            "refused": len(_events_of(entries, "result_refused"))}
 
 
 def _tests(verification: Any) -> dict[str, int] | None:
@@ -1495,6 +1520,8 @@ def final_view(state: dict[str, Any], phases: list[dict[str, Any]]) -> dict[str,
         elif phase["stage"] != "DONE":
             limits.append(f"{name} was not carried out" if phase["stage"] == "NOT_STARTED"
                           else f"{name} did not finish (stage {phase['stage']})")
+        if phase["commits"]["head"] is not None and phase["commits"]["reviewed"] is None:
+            limits.append(f"no review passed the last commit of {name} ({_short(phase['commits']['head'])})")
         if merge is not None and merge["external"]:
             limits.append(f"{name} was merged outside the run")
         if phase["first_check"] == "ABSENT":
@@ -1561,7 +1588,7 @@ def final_lines(phases: list[dict[str, Any]], view: dict[str, Any]) -> list[str]
         commits = phase["commits"]
         after = f"{phase['post_merge']} at {_short(commits['target']) or '?'}" if phase["post_merge"] else "-"
         lines.append(
-            f"| {phase['id']} | {phase['stage']} | {_pr_text(phase)} | {_short(commits['head']) or '-'} | "
+            f"| {phase['id']} | {phase['stage']} | {_pr_text(phase)} | {_short(commits['reviewed']) or 'none'} | "
             f"{_short(commits['merge']) or '-'} | {after} | {_tests_text(phase)} | {phase['review_rounds']} |"
         )
     lines += ["", "Limitations: " + ("; ".join(view["limitations"]) or "none recorded") + "."]

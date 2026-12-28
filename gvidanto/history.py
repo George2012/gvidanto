@@ -14,9 +14,11 @@ interrupted export is made again from the records by the next one, and a run
 of an earlier version gets its folder the same way.
 
 ``report.json`` is written last and lists every file of the export with its
-checksum, and its own (``digest``). A file that no longer matches was changed
-by somebody else, and one that is not listed was never the module's: neither
-is overwritten or removed. The folder of a finished run is removed once its
+checksum, and its own (``digest``). ``intent.json`` is there only while an
+export is written, or after one was cut off: it holds the checksums of what
+was about to be written, so that a half-made export is known as the module's
+own. A file that matches neither was changed by somebody else, and one that
+is not listed was never the module's: neither is overwritten or removed. The folder of a finished run is removed once its
 days are over; one of a run that did not finish never is.
 
 This module makes the texts and the changes of one export
@@ -43,6 +45,7 @@ from gvidanto.textutil import dump_json, markdown, redact, replace_file, sha256_
 FOLDER = "history"
 INDEX = "HISTORY.md"
 REPORT = "report.json"
+INTENT = "intent.json"
 SCHEMA = 1
 #: How many earlier runs without a folder get one with one change of the store.
 CATCH_UP = 20
@@ -57,12 +60,18 @@ _UNSAFE = re.compile(r"[^A-Za-z0-9-]+")
 _UPDATES = re.compile(r"(?:^|_)(?:rebased|rebase|branch_updated|base_updated)(?:_|\Z)")
 _CONFLICTS = re.compile(r"(?:^|_)conflicts?(?:_|\Z)")
 _MARK = "<!-- gvidanto index sha256="
+#: The name a file has until it is complete, after its own.
+_UNFINISHED = re.compile(r"\.[0-9]+\.tmp\Z")
 
 
 class Area(Protocol):
     """Where the folders are: a directory, or the tree of a service branch."""
 
+    #: Whether everything written in one change arrives together, so that nothing can be half-made.
+    atomic: bool
+
     def folders(self) -> list[str]: ...
+    def linked(self) -> list[str]: ...
     def names(self, folder: str) -> list[str]: ...
     def read(self, name: str) -> bytes | None: ...
     def write(self, name: str, data: bytes) -> None: ...
@@ -71,6 +80,8 @@ class Area(Protocol):
 
 class LocalArea:
     """The folders in the run directory of a checkout. The caller holds the lock of the store."""
+
+    atomic = False
 
     def __init__(self, root: Path) -> None:
         self.root = Path(root)
@@ -87,7 +98,13 @@ class LocalArea:
 
     def folders(self) -> list[str]:
         top = self._path(FOLDER)
-        return sorted(item.name for item in top.iterdir() if item.is_dir()) if top.is_dir() else []
+        return sorted(item.name for item in top.iterdir() if item.is_dir() and not item.is_symlink()
+                      ) if top.is_dir() else []
+
+    def linked(self) -> list[str]:
+        """The entries among the folders that are links: each is passed over, and the index says so."""
+        top = self._path(FOLDER)
+        return sorted(item.name for item in top.iterdir() if item.is_symlink()) if top.is_dir() else []
 
     def names(self, folder: str) -> list[str]:
         top = self._path(f"{FOLDER}/{folder}")
@@ -148,6 +165,28 @@ def _list(value: Any) -> list[dict[str, Any]]:
 
 def _name(value: Any) -> str:
     return _UNSAFE.sub("-", str(value)).strip("-")[:40] or "x"
+
+
+def _journal_copy(journal: bytes) -> tuple[bytes, int]:
+    """The journal as the export holds it, and in how many lines something was masked once more.
+
+    The entries were redacted when they were written, by the rules of that
+    version. A line without anything to mask is copied byte for byte.
+    """
+    lines, changed = [], 0
+    for line in journal.decode("utf-8", "replace").split("\n"):
+        try:
+            entry = json.loads(line) if line.strip() else None
+        except (ValueError, RecursionError):
+            entry = None
+        if isinstance(entry, dict):
+            clean = _clean(entry)
+            fresh = line if clean == entry else json.dumps(clean, ensure_ascii=False, sort_keys=True)
+        else:
+            fresh = redact(line)  # a damaged line is text
+        changed += fresh != line
+        lines.append(fresh)
+    return ("\n".join(lines).encode("utf-8"), changed) if changed else (journal, 0)
 
 
 def folder_name(state: dict[str, Any]) -> str:
@@ -270,6 +309,7 @@ def files_of(state_data: bytes, journal: bytes, *, status: str, now: str) -> tup
     )
     if not run["readable"]:
         raise ValueError("the records of the run cannot be read")
+    copied, masked = _journal_copy(journal)
     story = _story(state, entries)
     finished = completed_at(state, entries)
     value: dict[str, Any] = _clean({
@@ -282,12 +322,14 @@ def files_of(state_data: bytes, journal: bytes, *, status: str, now: str) -> tup
         "status": status,
         "language": state["language"],
         "as_of": now,
-        "journal": {"revision": state["revision"], "sha256": sha256_bytes(journal), "bytes": len(journal)},
+        # The one journal, by its bytes. ``events.jsonl`` here is its copy, with its own checksum in ``files``.
+        "journal": {"revision": state["revision"], "sha256": sha256_bytes(journal), "bytes": len(journal),
+                    "masked_lines": masked},
         "report": run,
         "story": story,
     })
     files = _records(state, full=state["history"]["detail"] == "full")
-    files["events.jsonl"] = journal
+    files["events.jsonl"] = copied
     files["diagnostics/run.json"] = _diagnostics(state, entries, run)
     zone = zones.resolve(state["timezone"]) if state["timezone"] not in (None, zones.LOCAL) else zones.UTC
     files["REPORT.md"] = _report_text(value, zone).encode("utf-8")
@@ -489,31 +531,82 @@ def _aside(area: Area, name: str, data: bytes, now: str) -> None:
         number += 1
 
 
+def _known(area: Area, place: str) -> dict[str, set[str]]:
+    """The checksums of what the module wrote in a folder, or was about to write when it was cut off."""
+    known: dict[str, set[str]] = {}
+    kept = area.read(place + REPORT)
+    before = read_report(kept)
+    if kept is not None and before is not None:
+        for name, digest in {**before["files"], REPORT: sha256_bytes(kept)}.items():
+            known.setdefault(str(name), set()).add(str(digest))
+    planned = area.read(place + INTENT)
+    value = read_report(planned)
+    if planned is not None and value is not None:
+        for name, digests in value["files"].items():
+            known.setdefault(str(name), set()).update(str(item) for item in digests if isinstance(digests, list))
+        known.setdefault(INTENT, set()).add(sha256_bytes(planned))
+    return known
+
+
+def _sweep(area: Area, folder: str, names: Iterable[str]) -> None:
+    """Remove the unfinished files a writer that died left of ``names``. The lock is held: nobody writes them now."""
+    known = set(names)
+    for name in area.names(folder):
+        if _UNFINISHED.search(name) and _UNFINISHED.sub("", name) in known:
+            area.remove(f"{FOLDER}/{folder}/{name}")
+
+
 def apply(area: Area, folder: str, files: dict[str, bytes], *, now: str) -> None:
     """Bring one folder to ``files``. What the module did not write there, or somebody changed, is kept."""
     place = f"{FOLDER}/{folder}/"
-    kept = area.read(place + REPORT)
-    before = read_report(kept)
-    known = dict(before["files"]) if before is not None else {}
-    if kept is not None and before is not None:
-        known[REPORT] = sha256_bytes(kept)
-    for name in [*sorted(name for name in files if name != REPORT), REPORT]:
+    known = _known(area, place)
+    _sweep(area, folder, {*known, *files, INTENT})
+    changed = [name for name in [*sorted(name for name in files if name != REPORT), REPORT]
+               if area.read(place + name) != files[name]]
+    if changed and not area.atomic:
+        found = area.read(place + INTENT)
+        if found is not None and sha256_bytes(found) not in known.get(INTENT, set()):
+            _aside(area, place + INTENT, found, now)
+        plan: dict[str, Any] = {"schema": SCHEMA, "files": {
+            name: sorted({*known.get(name, set()), sha256_bytes(data)}) for name, data in files.items()}}
+        plan["files"].update({name: sorted(known[name]) for name in known if name not in files and name != INTENT})
+        plan["digest"] = _seal(plan)
+        area.write(place + INTENT, dump_json(plan).encode("utf-8"))
+    for name in changed:
         found = area.read(place + name)
-        if found == files[name]:
-            continue
-        if found is not None and sha256_bytes(found) != known.get(name):
+        if found is not None and sha256_bytes(found) not in known.get(name, set()):
             _aside(area, place + name, found, now)
         area.write(place + name, files[name])
     for name in known:
-        if name not in files and _ours(area, place, name, known):
-            area.remove(place + name)
+        if name not in files and name != INTENT:
+            _drop(area, place, name, known)
+    _drop(area, place, INTENT, _known(area, place))
 
 
-def _ours(area: Area, place: str, name: str, known: dict[str, Any]) -> bool:
-    if not isinstance(name, str) or ".." in name.split("/") or name.startswith("/") or "\\" in name:
-        return False
+def _drop(area: Area, place: str, name: str, known: dict[str, set[str]]) -> None:
+    """Remove a file of an export, unless it is not as the module wrote it."""
+    if ".." in name.split("/") or name.startswith("/") or "\\" in name:
+        return
     found = area.read(place + name)
-    return found is not None and sha256_bytes(found) == known[name]
+    if found is not None and sha256_bytes(found) in known.get(name, set()):
+        area.remove(place + name)
+
+
+def discard(area: Area, folder: str) -> None:
+    """Remove what the module wrote in a folder. ``report.json`` goes last: until then it says what is left."""
+    place = f"{FOLDER}/{folder}/"
+    known = _known(area, place)
+    _sweep(area, folder, {*known, INTENT})
+    for name in sorted(known, key=lambda item: (item == REPORT, item == INTENT)):
+        _drop(area, place, name, known)
+
+
+def records_over(state_data: bytes, journal: bytes, *, now: str, days: int) -> bool:
+    """:func:`is_over` from the records of a run, without making its export."""
+    state = upgrade(json.loads(state_data.decode("utf-8")))
+    if state["prep"] != "DONE":
+        return False
+    return is_over({"completed_at": completed_at(state, report.journal(journal)[0])}, now=now, days=days)
 
 
 def is_over(value: dict[str, Any], *, now: str, days: int) -> bool:
@@ -539,17 +632,16 @@ def expire(area: Area, *, now: str, days: int, active: str | None) -> list[str]:
         if (value is None or value.get("run") != match[2] or value["run"] == active
                 or value.get("status") != "archived" or not is_over(value, now=now, days=days)):
             continue
-        place = f"{FOLDER}/{folder}/"
-        for name in value["files"]:
-            if _ours(area, place, name, value["files"]):
-                area.remove(place + name)
-        area.remove(place + REPORT)
+        try:
+            discard(area, folder)
+        except (OSError, StoreConflict):
+            continue  # a link in it, or a file somebody holds open: this folder stays, the others are looked at
         gone.append(folder)
     return gone
 
 
-def index_text(area: Area, *, days: int) -> str:
-    """``HISTORY.md``, made from the folders alone, newest first."""
+def index_text(area: Area, *, days: int, passed_over: Iterable[str] = ()) -> str:
+    """``HISTORY.md``, made from the folders alone, newest first. It names the folders that could not be written."""
     lines = [
         "# History of the Gvidanto runs", "",
         "Generated from the folders below; an edited copy is kept beside it when it is made again. A finished run is "
@@ -573,6 +665,11 @@ def index_text(area: Area, *, days: int) -> str:
         )
     if not rows:
         lines.append("| - | none | - | - | - |")
+    skipped = sorted({*passed_over, *area.linked()})
+    if skipped:
+        # A name in there may be anybody's: it is shown as code, without what could end that.
+        lines += ["", "Not written or read, because a link stands there or in it, or a file could not be written: "
+                  + ", ".join("`" + squeeze(visible(name)).replace("`", "'") + "`" for name in skipped) + "."]
     body = "\n".join(lines) + "\n"
     return body + f"\n{_MARK}{sha256_bytes(body.encode('utf-8'))} -->\n"
 
@@ -582,8 +679,8 @@ def _index_is_ours(data: bytes) -> bool:
     return bool(mark) and rest == sha256_bytes(body.encode("utf-8")) + " -->\n"
 
 
-def write_index(area: Area, *, now: str, days: int) -> None:
-    data = index_text(area, days=days).encode("utf-8")
+def write_index(area: Area, *, now: str, days: int, passed_over: Iterable[str] = ()) -> None:
+    data = index_text(area, days=days, passed_over=passed_over).encode("utf-8")
     found = area.read(INDEX)
     if found == data:
         return
@@ -649,6 +746,6 @@ def detail_text(found: dict[str, Any], zone: Any = zones.UTC) -> str:
 
 __all__ = [
     "Area", "CATCH_UP", "FOLDER", "INDEX", "LANGUAGES", "LocalArea", "MILESTONES", "REPORT",
-    "apply", "completed_at", "detail", "detail_text", "expire", "files_of", "folder_name", "index_text", "is_over",
+    "apply", "completed_at", "detail", "discard", "records_over", "detail_text", "expire", "files_of", "folder_name", "index_text", "is_over",
     "overview", "overview_text", "read_report", "summary_text", "write_index",
 ]

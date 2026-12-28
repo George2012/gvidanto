@@ -902,6 +902,27 @@ class RunCommandTest(unittest.TestCase):
              "install-fallback", "uninstall-fallback"]
         ))
 
+    def test_nothing_that_is_printed_reaches_the_terminal_as_a_command(self) -> None:
+        bad = "x\x1b[2J\x1b]0;title\x07 \u202eevil\x9b1m"
+        action = {"action": "ESCALATE", "reason": bad, "phase_id": "P1", "expected_revision": 3, "inputs": {}}
+        from gvidanto.engine import Result
+        from gvidanto.errors import ValidationError
+
+        result = Result(action, "owner", None, [], bad, {})
+        for call, code in ((lambda args, project: result, cli.EXIT_OK),
+                           (mock.Mock(side_effect=ValidationError(bad, problems=[bad])), cli.EXIT_BLOCKED)):
+            for as_json in (False, True):
+                out, err = io.StringIO(), io.StringIO()
+                args = mock.Mock(json=as_json, repo=str(self.project))
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    self.assertEqual(cli._cmd_run(call)(args), code)
+                said = out.getvalue() + err.getvalue()
+                self.assertFalse([char for char in said if char in "\x1b\x07\u202e\x9b"], said)
+                self.assertIn("evil", said)
+                if as_json:  # the data itself stays as it is
+                    found = json.loads(said)
+                    self.assertEqual(found["text"] if code == cli.EXIT_OK else found["error"]["message"], bad)
+
     def test_the_help_of_models_names_the_default_of_every_role(self) -> None:
         """F36: it named one order for every role, which was wrong for the Implementer since 0.4.0."""
         out = io.StringIO()

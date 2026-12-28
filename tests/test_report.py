@@ -1565,8 +1565,15 @@ class StandingTest(RecordsCase):
         more = [{"event": "action_reissued", "id": "P2-implement-1", "action": "IMPLEMENT", "count": 2, "at": at},
                 {"event": "result_refused", "id": "P2-review-r1-p1", "action": "REVIEW", "phase": "P2", "at": at}]
         run = self.run_of(self.changed(lambda state: None, more))
-        self.assertEqual(run["agents"], {**plain, "launches": plain["launches"] + 2, "relaunched": 2, "refused": 1})
-        self.assertEqual((run["phases"][1]["agents"]["relaunched"], run["phases"][0]["agents"]["relaunched"]), (2, 0))
+        # Nothing followed the refusal: no agent is known to have been launched for it.
+        self.assertEqual(run["agents"], {**plain, "launches": plain["launches"] + 1, "relaunched": 1, "refused": 1})
+        self.assertEqual((run["phases"][1]["agents"]["relaunched"], run["phases"][0]["agents"]["relaunched"]), (1, 0))
+        more.append({**more[-1], "event": "result_accepted"})
+        run = self.run_of(self.changed(lambda state: None, more))
+        self.assertEqual((run["agents"]["launches"], run["agents"]["relaunched"], run["agents"]["accepted"]),
+                         (plain["launches"] + 2, 2, plain["accepted"] + 1))
+        refused = [{"event": "action_issued", "id": "a"}] + [{"event": "result_refused", "id": "a"}] * 3
+        self.assertEqual(report._agents(refused), {"launches": 3, "relaunched": 2, "accepted": 0, "refused": 3})
         self.assertIn("2 of them repeated", "\n".join(report.render_run(run)))
 
     def test_a_run_from_before_accepted_results_were_recorded_does_not_say_zero(self) -> None:
@@ -1595,6 +1602,16 @@ class StandingTest(RecordsCase):
         self.assertIn(f"[#{number}](https://github.com/example/reports/pull/{number})", text)
         self.assertIn("Final report for example/reports on github.com:", text)
         self.assertEqual(len(run["phases"][0]["commits"]["merge"]), 40)
+        head = run["phases"][0]["commits"]["head"]
+        self.assertEqual(run["phases"][0]["commits"]["reviewed"], head)
+        self.assertIn(f" | {head[:12]} | ", text)
+
+        def moved(state: dict) -> None:
+            state["execution"]["phases"]["P1"]["head_sha"] = "a" * 40  # a commit no review looked at
+
+        run = self.run_of(self.changed(moved))
+        self.assertIsNone(run["phases"][0]["commits"]["reviewed"])
+        self.assertIn("no review passed the last commit of P1 (aaaaaaaaaaaa)", "\n".join(report.render_run(run)))
 
         def unnamed(state: dict) -> None:
             state["repo"].update(backend="rest", host=None, slug=None)

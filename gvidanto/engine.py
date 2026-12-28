@@ -679,7 +679,7 @@ class Engine(recovering.Recovery, Merging, Rounds):
         #: What a start on a service branch found out: whether the repository is private, and whether the
         #: history of the run may go to the branch.
         self._branch_private = False
-        self._history_upload = False
+        self._history_upload: dict[str, Any] = {"upload": "no", "records_public": False}
 
     #: The pure rule of the engine, also reachable from an instance.
     next_action = staticmethod(next_action)
@@ -716,7 +716,14 @@ class Engine(recovering.Recovery, Merging, Rounds):
         if not isinstance(branch, str) or not branch.startswith(prefix) or not isinstance(remote, str):
             raise ValidationError(f"{MARKER_NAME} names no service branch")
         return BranchStore(self.root, self.project, target=branch[len(prefix):], remote=remote, clock=clock,
-                           runner=self.runner)
+                           runner=self.runner, private=self._private_now)
+
+    def _private_now(self, repo: dict[str, Any]) -> bool | None:
+        """Whether the repository of a run is private now; ``None`` when that cannot be read."""
+        try:
+            return self._hub({"repo": repo}).repo_facts().private is True
+        except GvidantoError:
+            return None
 
     # -- the lock of the run ------------------------------------------------------
 
@@ -914,7 +921,11 @@ class Engine(recovering.Recovery, Merging, Rounds):
                                    deploy_unknown=wanted["store_deploy_unknown"])
             # The history goes to the branch with the run's memory where nobody but the repository's own people
             # reads it. In a public repository it needs a consent of its own (D-171).
-            self._history_upload = self._branch_private or wanted["history_public"]
+            # The reason is kept: ``private`` holds only while the repository is (D-171).
+            self._history_upload = {
+                "upload": "consent" if wanted["history_public"] else "private" if self._branch_private else "no",
+                "records_public": wanted["store_public"],
+            }
             active = self.store.read_only_index()["active"]
             # Before anything is written into the run directory, as in every other way a checkout
             # comes to a run: its files are never left untracked and not ignored.
@@ -949,7 +960,7 @@ class Engine(recovering.Recovery, Merging, Rounds):
                 target_checks=resolved.target_checks(),
                 policy=policy,
                 timezone=wanted["timezone"] or resolved.timezone(),
-                history={**resolved.history(), "upload": self._history_upload},
+                history={**resolved.history(), **self._history_upload},
             )
             for item in wanted["grants"]:
                 # A decision given with the request is stored like an answer:
@@ -1013,7 +1024,13 @@ class Engine(recovering.Recovery, Merging, Rounds):
             raise
         if plan_text is not None:
             write_text_atomic(self.store.project_dir(project_id) / SOURCE_PLAN_NAME, plan_text)
-        return self._step({})
+        said = {}
+        if not zones.is_known(state["timezone"]):
+            said["timezone_notice"] = (
+                f"This computer has no data for the time zone {state['timezone']}: times are shown in the zone of the "
+                "computer instead, always with their offset from UTC. Check the spelling of the name."
+            )
+        return self._step(said)
 
     def step(self) -> Result:
         """Perform the module's own actions and return the first one for somebody else."""
@@ -1288,15 +1305,36 @@ class Engine(recovering.Recovery, Merging, Rounds):
             return []
         return [{"event": "lease_released", "owner": owner, "generation": generation, "reason": reason}]
 
-    def resume(self, payload: Any = None, target: str | None = None) -> Result:
+    def resume(self, payload: Any = None, target: str | None = None, *, store_public: bool = False) -> Result:
         """Continue the run. Resuming carries no answer and grants nothing.
+
+        ``store_public`` is the owner's consent, given with this command, that
+        the records of a run on a service branch are in a public repository:
+        the one the start asks for, for a repository that was opened since.
 
         ``payload`` may name the language the user writes in now, as
         ``{"language": tag}``; nothing else can be handed in here.
         """
         language = _language_payload(payload) if payload is not None else None
         with self._found_store(target=target):
+            if store_public:
+                self._accept_public_records()
             return self._resume(language)
+
+    def _accept_public_records(self) -> None:
+        """Record the owner's consent to records in a public repository, before anything else of a resume."""
+        if not isinstance(self.store, BranchStore):
+            raise StateError("--store-public is about a run kept on a service branch; this one is kept in this checkout")
+        state = self.store.load(self._active())
+        if state["history"]["records_public"]:
+            return
+        now = self.clock()
+        self._lease_free(state, now)  # refused while another manager holds the run
+        new = copy.deepcopy(state)
+        new["history"]["records_public"] = True
+        if actions.spec_for(next_action(state, ignore_pause=True).name).actor == actions.ACTOR_AGENT:
+            _record_hold(new, state)  # the result of the agent that is out is still taken once
+        self.store.save(new, expected_revision=state["revision"], events=[{"event": "public_records_accepted"}])
 
     def _resume(self, language: str | None) -> Result:
         self._refuse_two_copies()
@@ -1647,7 +1685,7 @@ class Engine(recovering.Recovery, Merging, Rounds):
             return
         stores = {
             name: BranchStore(self.root, self.project, target=name, remote="origin", clock=self.clock,
-                              runner=self.runner)
+                              runner=self.runner, private=self._private_now)
             for name in targets
         }
         if len(stores) > 1:
@@ -2185,7 +2223,8 @@ class Engine(recovering.Recovery, Merging, Rounds):
         if kept is None:
             self.store = BranchStore(self.root, self.project, target=target, remote="origin", clock=self.clock,
                                      runner=self.runner,
-                                     repo=(str(host), str(slug)) if backend == "rest" else None)
+                                     repo=(str(host), str(slug)) if backend == "rest" else None,
+                                     private=self._private_now)
 
     def _backend(self, git: Git, simulate: bool, local_remote_push: bool) -> tuple[str | None, str | None, str, bool]:
         """Host, repository, backend and whether phase branches are pushed."""

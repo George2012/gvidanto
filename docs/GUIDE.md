@@ -735,7 +735,7 @@ Times are shown with their date and their offset from UTC, in the zone you
 gave at the start (`--timezone Europe/Berlin`), else as `reports.timezone`
 says, else in the zone of the computer, else in UTC. Windows has no zone data
 for Python without an extra package: a name it does not know falls back to
-the zone of the computer. The files of a run are always written in UTC, but
+the zone of the computer, and the first answer of the run says so. The files of a run are always written in UTC, but
 for a history whose run has a named zone.
 
 A time is shown only when a process really runs or a time was recorded.
@@ -1796,8 +1796,9 @@ What it counts:
   the programs it had started, and nothing else. A check that ended while a
   process it left in the background kept its output open counts with its own
   exit code and is no timeout: the record says `output_pipe_open`, and that
-  process is stopped. On Windows a process that outlives the check it came
-  from is not found any more and goes on.
+  process is stopped, on Linux also when it detached itself. On macOS a
+  detached one goes on, and on Windows every process that outlives the check
+  it came from; so does, everywhere, a detached one that closed the output.
 - What the reviews of a phase left open on purpose (minor findings,
   suggestions) is listed with the file and the Reviewer's words. It waits for
   nobody. The summary of `--share` holds only the number.
@@ -1870,7 +1871,10 @@ So that a run can be read without Gvidanto, the module also writes it down:
   `/gvidanto:report` and `/gvidanto:history` read the records themselves.
 - It is an export. The records under `.gvidanto/projects/` stay the only
   source; nothing is read back from the folder, and `report.json` names the
-  journal it was made from by its checksum. When writing it fails, the run
+  journal it was made from by its checksum. The copy of the journal passes the
+  masking of credentials once more; `report.json` says in how many lines that
+  changed something. A folder that is a link, or holds one, is passed over and
+  named in the index. When writing it fails, the run
   goes on and the next change writes it again. Runs of earlier versions get
   their folder when the next run starts or is closed.
 - `SUMMARY.md` is written in English, German, French, Portuguese, Russian or
@@ -1902,6 +1906,14 @@ given for one run. The days are applied there by a new commit. Git keeps the
 earlier commits, so what was published once can still be read from them;
 Gvidanto never rewrites the history of a branch.
 
+**When a private repository is made public** during a run, no further history
+is published without `--history-public`, and no further records without your
+word: a command that would save something says so and changes nothing. Make
+the repository private again, or type `/gvidanto:resume --store-public`. What
+was pushed while it was private is public from then on. A run of version
+0.4.0 in a public repository asks this once, because that version did not
+record your answer.
+
 ## Command reference
 
 The skills are the normal way to work. The launcher `scripts/gvidanto.py` of
@@ -1921,7 +1933,7 @@ the plugin takes the same commands by hand; every command of a run takes
 | `scripts/gvidanto.py pause` | Pause before the next external action (`--target`) |
 | `scripts/gvidanto.py limit` | Record a Claude usage limit: of unknown reach by default, `--shared` for every model, `--model` for one model with `--reason` (`limit`, `unavailable`, `paid`); `--until` with the reset time. The owner's record, taken from any session; no skill pre-approves it |
 | `scripts/gvidanto.py model-report` | For the Manager, as an agent action names it: the host refused the model that action was issued with (`--action`, `--revision`, `--model`, `--reason`, `--until`, `--session`). Refused unless the session, the revision, the action and the model are the ones that are out |
-| `scripts/gvidanto.py resume` | Continue from the stored state; clears a recorded limit and the models passed over for a limit or as unavailable, never one recorded as `paid` (`--target`, `--manager-model`) |
+| `scripts/gvidanto.py resume` | Continue from the stored state; `--store-public` accepts that the records of a run on a service branch are in a repository that is public now; clears a recorded limit and the models passed over for a limit or as unavailable, never one recorded as `paid` (`--target`, `--manager-model`) |
 | `scripts/gvidanto.py continue` | The continuation handler of a wake-up (`--manager-model`) |
 | `scripts/gvidanto.py config` | Show the settings, or change one: `show`, `diff`, `validate`, `set KEY VALUE`, `reset KEY`, `reset`, `menu N` (`--project`, `--user`, `--confirm`). Needs no run and takes effect for the next one |
 | `scripts/gvidanto.py hook` | For the plugin's hooks: takes one event of the host from standard input (`stop-failure` or `session-start`), prints nothing without `--json` and always ends with exit code 0. A stale or unrelated event answers `ignored` and changes nothing |

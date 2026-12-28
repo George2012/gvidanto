@@ -29,7 +29,7 @@ SHA_TWO = "3333333ccccccccccccccccccccccccccccccccc"
 
 def base():
     return {
-        "history": {"upload": False, "retention_days": 90, "detail": "standard"},
+        "history": {"upload": "no", "records_public": False, "retention_days": 90, "detail": "standard"},
         "schema": 9, "project_id": "reports-export", "revision": 0, "created_at": T0, "updated_at": T0,
         "language": None, "timezone": None,
         "repo": {"host": None, "slug": None, "target": "main", "backend": "none", "push": False},
@@ -2142,7 +2142,9 @@ class FinalTableTest(unittest.TestCase):
         after = {"status": "PASS", "target_sha": SHA_ONE, "file": "x", "at": T0, "checks": [], "reason": None}
         checks = [{"id": "C1", "exit_code": 0, "counts": {"passed": 18, "failed": 0, "skipped": 1}}]
         value["execution"]["phases"] = {
-            "P1": record("DONE", pr=12, head_sha=SHA_TWO, merge=merge, post_merge=after,
+            "P1": record("DONE", pr=12, head_sha=SHA_TWO, round=1, merge=merge,
+                         reviews=[{"round": 1, "pass": 1, "head_sha": SHA_TWO, "base_sha": SHA_BASE, "pr": 12,
+                                   "verdict": "PASS", "findings": []}], post_merge=after,
                          verifications=[{"status": "PASS", "sha": SHA_TWO, "checks": checks}]),
             "P2": record("DONE", pr=13, head_sha=SHA_TWO, merge={**merge, "external": True, "method": None},
                          post_merge={**after, "status": "ABSENT"}),
@@ -2156,9 +2158,10 @@ class FinalTableTest(unittest.TestCase):
         for part in (
             "Final report for example/reports on github.com:",
             f"| P1 | DONE | [#12](https://github.com/example/reports/pull/12) | {SHA_TWO[:12]} | {SHA_ONE[:12]} | "
-            f"PASS at {SHA_ONE[:12]} | 1 check(s): 18 passed, 0 failed, 1 skipped | 0 |",
+            f"PASS at {SHA_ONE[:12]} | 1 check(s): 18 passed, 0 failed, 1 skipped | 1 |",
             "| P2 | DONE | [#13](https://github.com/example/reports/pull/13)",
-            "P2 was merged outside the run; no agreed check ran on the target after the merge of P2",
+            "| P2 | DONE | [#13](https://github.com/example/reports/pull/13) | none |",
+            f"no review passed the last commit of P2 ({SHA_TWO[:12]}); P2 was merged outside the run; no agreed check ran on the target after the merge of P2",
             ".gvidanto/projects/reports-export/PLAN.md",
             "disable the scheduled task you created for this run",
         ):

@@ -327,6 +327,8 @@ def for_action(
     if isinstance(notice, str) and notice:
         # Said once, by the call that recorded the model of this session.
         steps = ["Tell the user what `inputs.model_notice` says, once. Do not change the model yourself.", *steps]
+    if action["inputs"].get("timezone_notice"):
+        steps = ["Tell the user what `inputs.timezone_notice` says, once.", *steps]
     return steps
 
 

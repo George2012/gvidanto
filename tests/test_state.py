@@ -19,7 +19,7 @@ SHA_B = "2" * 40
 def minimal() -> dict:
     """A valid state written out by hand, so that it does not depend on ``new_state``."""
     return {
-        "schema": 9, "history": {"upload": False, "retention_days": 90, "detail": "standard"},
+        "schema": 9, "history": {"upload": "no", "records_public": False, "retention_days": 90, "detail": "standard"},
         "project_id": "reports-export",
         "revision": 0,
         "created_at": NOW,

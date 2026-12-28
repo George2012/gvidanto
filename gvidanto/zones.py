@@ -64,18 +64,29 @@ def local() -> tzinfo:
     return _Local()
 
 
+def is_known(name: object) -> bool:
+    """Whether times can be shown in the zone a run names; a run that names none is shown in the computer's."""
+    if name is None or name == LOCAL or isinstance(name, str) and name.upper() == "UTC":
+        return True
+    return _named(name) is not None
+
+
+def _named(name: object) -> tzinfo | None:
+    if not is_name(name):
+        return None
+    try:
+        from zoneinfo import ZoneInfo
+
+        return ZoneInfo(str(name))
+    except Exception:  # noqa: BLE001 - no data for the name, or damaged data: the next zone is used
+        return None
+
+
 def resolve(name: object = None) -> tzinfo:
     """The zone to show times in for a run whose recorded zone is ``name``."""
     if isinstance(name, str) and name.upper() == "UTC":
         return UTC
-    if is_name(name) and name != LOCAL:
-        try:
-            from zoneinfo import ZoneInfo
-
-            return ZoneInfo(str(name))
-        except Exception:  # noqa: BLE001 - no data for the name, or damaged data: the next zone is used
-            pass
-    return local()
+    return (_named(name) if name != LOCAL else None) or local()
 
 
 def shown(value: object, zone: tzinfo = UTC) -> str | None:
@@ -96,4 +107,4 @@ def shown(value: object, zone: tzinfo = UTC) -> str | None:
     return f"{text} UTC{'+' if minutes > 0 else '-'}{hours:02d}:{rest:02d}"
 
 
-__all__ = ["CHOICES", "LOCAL", "UTC", "is_name", "local", "resolve", "shown"]
+__all__ = ["CHOICES", "LOCAL", "UTC", "is_known", "is_name", "local", "resolve", "shown"]

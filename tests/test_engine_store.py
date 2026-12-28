@@ -232,13 +232,13 @@ class BranchStoreTest(Scenario):
         """The consent to a public memory of the run is not one to publish its history (D-171)."""
         self.engine().github.set_repo(private=False)
         self.start(store="branch", store_public=True)
-        self.assertIs(self.state()["history"]["upload"], False)
+        self.assertEqual((self.state()["history"]["upload"], self.state()["history"]["records_public"]), ("no", True))
         self.assertEqual(self.history_on_the_branch(), [])
         self.assertTrue((self.root / "HISTORY.md").is_file())  # it is kept here
         self.engine().archive({"quote": "close it"})
         self.assertEqual(self.history_on_the_branch(), [])
         self.start(store="branch", store_public=True, history_public=True)
-        self.assertIs(self.state()["history"]["upload"], True)
+        self.assertEqual(self.state()["history"]["upload"], "consent")
         published = self.history_on_the_branch()
         self.assertIn("HISTORY.md", published)
         self.assertEqual(len({name.split("/")[1] for name in published if "/" in name}), 1)  # the second run alone
@@ -255,8 +255,66 @@ class BranchStoreTest(Scenario):
 
     def test_the_history_of_a_private_repository_goes_with_the_memory_of_the_run(self) -> None:
         self.start(store="branch")
-        self.assertIs(self.state()["history"]["upload"], True)
+        self.assertEqual(self.state()["history"]["upload"], "private")
         self.assertIn("HISTORY.md", self.history_on_the_branch())
+
+    def head(self) -> str:
+        return real_git(self.origin, "rev-parse", "gvidanto/_state/main").strip()
+
+    def test_a_repository_that_became_public_gets_no_more_records_until_the_owner_accepts_it(self) -> None:
+        """The start asked while it was private. Nothing is lost: the run stands at its last saved step."""
+        self.start(store="branch")
+        before, revision = self.head(), self.state()["revision"]
+        published = self.history_on_the_branch()
+        self.engine().github.set_repo(private=False)
+        for call in (lambda: self.engine().pause(), lambda: self.engine().archive({"quote": "close it"})):
+            with self.assertRaises(ProjectError) as caught:
+                call()
+            self.assertIn("the repository is public now", str(caught.exception))
+            self.assertIn("--store-public", str(caught.exception))
+        self.assertEqual((self.head(), self.state()["revision"]), (before, revision))
+        self.assertEqual(self.engine().status().action["action"], "SURVEY")  # reading goes on
+        # The owner's word, with the resume: the records go on, and the history still does not.
+        result = self.engine().resume(store_public=True)
+        self.assertEqual(result.action["action"], "SURVEY")
+        self.assertNotEqual(self.head(), before)
+        self.engine().pause()
+        self.assertEqual(self.state()["history"], {**self.state()["history"], "upload": "private", "records_public": True})
+        data = real_git(self.origin, "show", "gvidanto/_state/main:" + next(
+            name for name in published if name.endswith("report.json")))
+        self.assertNotIn("PAUSED", data)
+        self.assertEqual(self.history_on_the_branch(), published)
+        # Private again: the history follows.
+        self.engine().github.set_repo(private=True)
+        self.engine().resume()
+        data = real_git(self.origin, "show", "gvidanto/_state/main:" + next(
+            name for name in published if name.endswith("report.json")))
+        self.assertGreater(json.loads(data)["journal"]["revision"], revision)
+
+    def test_an_agent_that_was_at_work_is_heard_after_the_owner_accepted(self) -> None:
+        issued = self.start(store="branch").action["expected_revision"]
+        self.engine().github.set_repo(private=False)
+        with self.assertRaises(ProjectError):
+            self.engine().submit("SURVEY", issued, survey_payload())
+        self.engine().resume(store_public=True)
+        self.engine().submit("SURVEY", issued, survey_payload())
+        self.assertIsNotNone(self.state()["survey"])
+
+    def test_with_a_visibility_that_cannot_be_read_the_records_go_on_and_the_history_waits(self) -> None:
+        self.start(store="branch")
+        published = real_git(self.origin, "rev-parse", "gvidanto/_state/main:history").strip()
+        before = self.head()
+        with mock.patch.object(type(self.engine().github), "repo_facts",
+                               side_effect=errors_module.ServerError("GitHub did not answer", status=502)):
+            self.engine().pause()
+        self.assertNotEqual(self.head(), before)
+        self.assertEqual(real_git(self.origin, "rev-parse", "gvidanto/_state/main:history").strip(), published)
+
+    def test_the_consent_of_a_resume_is_about_a_service_branch(self) -> None:
+        self.start()
+        with self.assertRaises(StateError) as caught:
+            self.engine().resume(store_public=True)
+        self.assertIn("kept in this checkout", str(caught.exception))
 
     def test_a_visibility_that_cannot_be_read_is_refused(self) -> None:
         engine = self.engine()

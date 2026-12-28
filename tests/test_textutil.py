@@ -95,6 +95,37 @@ class RedactTest(unittest.TestCase):
                 self.assertEqual(textutil.redact(text), expected)
                 self.assertTrue(textutil.looks_secret(text))
 
+    def test_a_secret_that_something_unseen_divides_or_precedes_is_masked(self):
+        """What a person reads as a token is one, whatever stands before it or inside it."""
+        secret = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2"
+        for text in (
+            "\x1b[33m" + secret + "\x1b[0m", secret[:12] + "\x1b[0m" + secret[12:], "a\u200b" + secret,
+            secret[:7] + "\u200d" + secret[7:], secret[:7] + "\xad" + secret[7:], secret[:3] + "\u202e" + secret[3:],
+            secret[:9] + "\x9b1m" + secret[9:], "\x1b]0;" + secret + "\x07", "x" + secret, "9" + secret,
+            secret[:5] + "\x00" + secret[5:], secret[:5] + "\U000e0041" + secret[5:],
+        ):
+            with self.subTest(text=text):
+                self.assertTrue(textutil.looks_secret(text))
+                self.assertIn(textutil.MASK, textutil.redact(text))
+                for shown in (textutil.redact(text), textutil.visible(textutil.redact(text))):
+                    self.assertNotIn(secret[12:], shown)
+                self.assertEqual(textutil.redact(textutil.redact(text)), textutil.redact(text))
+        value = secret[4:]
+        for text in ("bea\u200brer " + value, "\x1b[1mbearer\x1b[0m " + value, "Authorization:\x1b[0m Basic " + value,
+                     "https://user\u200b:" + value + "@example.invalid"):
+            with self.subTest(text=text):
+                self.assertNotIn(value, textutil.redact(text))
+        # Colours alone are no secret, and nothing of such a text is changed.
+        plain = "\x1b[32m12 passed\x1b[0m in 3 s \u200f"
+        self.assertEqual(textutil.redact(plain), plain)
+
+    def test_a_sequence_without_its_end_takes_no_text_along(self):
+        self.assertEqual(textutil.visible("a\x1b]0;title\x07b"), "ab")
+        self.assertEqual(textutil.visible("a \x9d is wrong.\nSecond line: critical\nthird"),
+                         "a   is wrong.\nSecond line: critical\nthird")
+        self.assertEqual(textutil.visible("a\x1b]0;no end\nthe rest\x07"), "a0;no end\nthe rest ")
+        self.assertEqual(textutil.escaped_json('"\u202e\x9b"'), '"\\u202e\\u009b"')
+
     def test_the_excerpt_shows_the_place_and_not_the_secret(self):
         secret = "ghp_" + "a1B2" * 9
         text = "x" * 100 + f" use the key {secret} for the upload " + "y" * 100

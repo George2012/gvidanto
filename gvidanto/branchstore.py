@@ -27,7 +27,7 @@ import os
 import re
 import secrets
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 
 from gvidanto import ghapi, history, proc
 from gvidanto.clock import Clock, utc_now
@@ -105,6 +105,8 @@ def _write_bytes(path: Path, data: bytes) -> None:
 class BranchArea:
     """The history on the service branch, as the change set of the store that is open will leave it."""
 
+    atomic = True
+
     def __init__(self, store: "BranchStore") -> None:
         self._store = store
         self._blobs: dict[str, str] = {}
@@ -125,6 +127,9 @@ class BranchArea:
     def folders(self) -> list[str]:
         prefix = history.FOLDER + "/"
         return sorted({name.split("/")[1] for name in self._all() if name.startswith(prefix) and name.count("/") > 1})
+
+    def linked(self) -> list[str]:
+        return []  # only plain files of the branch are looked at
 
     def names(self, folder: str) -> list[str]:
         prefix = f"{history.FOLDER}/{folder}/"
@@ -167,11 +172,16 @@ class BranchStore(LocalStore):
         clock: Clock = utc_now,
         runner: proc.Runner = proc.run,
         repo: tuple[str, str] | None = None,
+        private: Callable[[dict[str, Any]], bool | None] | None = None,
     ) -> None:
         super().__init__(root, clock)
         self.project = str(project)
         #: Host and repository of the GitHub run this store belongs to, when it is known at the start.
         self.repo = repo
+        #: Asks whether the repository of a run (``repo`` of its state) is private now; ``None`` when that
+        #: cannot be read. Without it, nothing is known and nothing is asked.
+        self._private = private
+        self._private_now: list[bool | None] = []
         self.remote = remote
         self.branch = store_branch(target)
         self._git = Git(self.project, runner=runner, timeout=REMOTE_TIMEOUT)
@@ -237,6 +247,59 @@ class BranchStore(LocalStore):
             staged.update(before)
         self._local_history.append((now, index, project_id))
 
+    def _is_private(self, repo: Any) -> bool | None:
+        """Whether the repository is private now, read once for each change set."""
+        if not self._private_now:
+            known = self._private(repo) if self._private is not None and isinstance(repo, dict) else None
+            self._private_now.append(known)
+        return self._private_now[0]
+
+    def _may_upload(self, decided: dict[str, Any]) -> bool:
+        """``private`` allows a history only while the repository is: read now, not remembered from the start."""
+        if decided["upload"] == "consent":
+            return True
+        if decided["upload"] != "private":
+            return False
+        state = self._state_in(self._open())
+        return state is not None and self._is_private(state["repo"]) is True
+
+    def _state_in(self, staged: dict[str, bytes | None]) -> dict[str, Any] | None:
+        """The state of the run a change set is about: the one whose files it holds, else the one it closes."""
+        names = sorted({name.split("/")[1] for name in staged if name.startswith(PROJECTS + "/") and name.count("/") > 1})
+        for project_id in names or [self._parse_index(_read_bytes(self.root / INDEX_NAME))["active"]]:
+            if project_id is None:
+                continue
+            name = f"{PROJECTS}/{project_id}/{STATE_NAME}"
+            data = staged.get(name) or _read_bytes(self.root / name)
+            try:
+                state = upgrade(json.loads((data or b"").decode("utf-8")))
+                if isinstance(state["repo"], dict) and isinstance(state["history"], dict):
+                    return state
+            except (ValueError, TypeError, KeyError, RecursionError):
+                continue
+        return None
+
+    def _check_public(self, staged: dict[str, bytes | None]) -> None:
+        """Refuse to write into a repository that is public now, unless the owner accepted that for the run (R-STORE-2).
+
+        The start asked the same question once; a repository can be opened
+        later. Nothing of the change is written then, here or there, as when
+        the push itself fails: the run stands at its last saved step, and
+        what was handed in can be handed in again. A visibility that cannot
+        be read stops nothing: the branch exists with an accepted answer.
+        """
+        state = self._state_in(staged)
+        if state is None or state["history"].get("records_public") is True:
+            return
+        if self._is_private(state["repo"]) is False:
+            raise ProjectError(
+                f"the repository is public now, and the records of this run on {self.branch} were not accepted there: "
+                "nothing was written and nothing is lost, the run stands at its last saved step. Make the repository "
+                "private again, or accept that the request, the plan and the reviews are public: resume the run with "
+                "--store-public. What was pushed before is public already",
+                detail={"problems": ["visibility: the repository is public"], "option": "--store-public"},
+            )
+
     # -- one change set is one commit ----------------------------------------
 
     @contextlib.contextmanager
@@ -247,6 +310,7 @@ class BranchStore(LocalStore):
             self._base = self._sync()
             self._staged = {}
             self._local_history = []
+            self._private_now = []
             try:
                 yield now
                 staged = self._staged
@@ -263,6 +327,7 @@ class BranchStore(LocalStore):
                 self._staged = None
 
     def _publish(self, staged: dict[str, bytes | None]) -> None:
+        self._check_public(staged)
         base = self._base
         before = self._tree_of(base) if base is not None else None
         tree = self._tree(before, staged)

@@ -97,7 +97,7 @@ class ExportTest(HistoryCase):
         self.assertEqual((self.folder() / "events.jsonl").read_bytes(), journal)
         value = self.value()
         self.assertEqual(value["journal"], {"revision": state["revision"], "bytes": len(journal),
-                                            "sha256": history.sha256_bytes(journal)})
+                                            "sha256": history.sha256_bytes(journal), "masked_lines": 0})
         # It is never read back: what somebody writes into the copy changes no record.
         (self.folder() / "events.jsonl").write_text("{}\n", encoding="utf-8")
         self.assertEqual(len(self.store.events("reports")), journal.count(b"\n"))
@@ -167,6 +167,19 @@ class ExportTest(HistoryCase):
                 self.assertNotIn(b"<img", made["REPORT.md"])
                 self.assertNotIn("\u202e".encode(), made["REPORT.md"])
 
+    def test_the_copy_of_the_journal_passes_the_redaction_of_this_version(self) -> None:
+        """An entry an earlier version let through is masked in the copy; the line says so, the record is not changed."""
+        good = json.dumps({"event": "run_started", "seq": 1})
+        hidden = json.dumps({"event": "x", "seq": 2, "note": "\x1b[33m" + TOKEN[:9] + "\x1b[0m" + TOKEN[9:]})
+        journal = f"{good}\n{hidden}\nbroken {TOKEN}\n".encode()
+        _, made, value = history.files_of(json.dumps(run()).encode(), journal, status="active", now=T0)
+        copied = made["events.jsonl"].decode("utf-8").split("\n")
+        self.assertEqual((copied[0], copied[2], len(copied)), (good, "broken [redacted]", 4))
+        self.assertNotIn(TOKEN[9:], made["events.jsonl"].decode("utf-8"))
+        self.assertEqual(value["journal"]["masked_lines"], 2)
+        self.assertEqual(value["journal"]["sha256"], history.sha256_bytes(journal))
+        self.assertEqual(value["files"]["events.jsonl"], history.sha256_bytes(made["events.jsonl"]))
+
     def test_a_history_that_cannot_be_written_stops_no_run(self) -> None:
         with mock.patch.object(history.LocalArea, "write", side_effect=OSError("disk full")):
             self.store.create(run(), events=[{"event": "run_started"}])
@@ -184,6 +197,128 @@ class ExportTest(HistoryCase):
         self.store.create(run(), events=[{"event": "run_started"}])
         finish(self.store)
         self.assertEqual(list(outside.iterdir()), [])
+
+
+    @unittest.skipIf(os.name == "nt", "a link needs a privilege on Windows")
+    def test_one_linked_folder_is_passed_over_alone_and_named(self) -> None:
+        self.store.create(run(), events=[{"event": "run_started"}])
+        outside = self.tmp / "outside"
+        outside.mkdir()
+        (self.root / "history" / "notes").symlink_to(outside, target_is_directory=True)
+        (self.folder() / "reviews").symlink_to(outside, target_is_directory=True)  # a link inside a run's own folder
+        self.store.archive("reports")
+        self.store.create(run("second"), events=[{"event": "run_started"}])
+        self.store.archive("second")
+        self.assertEqual(self.value()["status"], "archived")
+        self.assertEqual(self.value("second")["status"], "archived")
+        self.assertIn("because a link stands there or in it, or a file could not be written: `notes`",
+                      (self.root / "HISTORY.md").read_text(encoding="utf-8"))
+        # A folder that is itself a link where a run would write: that run is named, the others go on.
+        (self.root / "history" / "2030-01-31_third").symlink_to(outside, target_is_directory=True)
+        self.store.create(run("third"), events=[{"event": "run_started"}])
+        self.store.archive("third")
+        self.store.create(run("fourth"), events=[{"event": "run_started"}])
+        self.assertIn("`2030-01-31_third`", (self.root / "HISTORY.md").read_text(encoding="utf-8"))
+        self.assertEqual(self.value("fourth")["run"], "fourth")
+        self.assertEqual(list(outside.iterdir()), [])
+
+
+class CutOffTest(HistoryCase):
+    """An export that died in the middle is the module's own, and is finished like one."""
+
+    def cut(self, at: str | int, leave: bool = False):
+        """Writing dies at the file named ``at``, or after ``at`` files; ``leave`` keeps its unfinished file."""
+        real, seen = history.LocalArea.write, []
+
+        def write(area, name, data):
+            seen.append(name)
+            if name.endswith(str(at)) if isinstance(at, str) else len(seen) > at:
+                if leave:
+                    Path(area.root, f"{name}.99999.tmp").write_bytes(data[:10])
+                raise KeyboardInterrupt
+            real(area, name, data)
+
+        return mock.patch.object(history.LocalArea, "write", write)
+
+    def pause(self) -> None:
+        state = self.store.load("reports")
+        set_wait(state, "PAUSED", now=self.clock.now, observation="x", next_step="y")
+        self.store.save(state, expected_revision=state["revision"])
+
+    def test_no_copy_of_an_edit_is_made_of_a_half_written_export_and_nothing_of_it_outlives_its_days(self) -> None:
+        for at in (*range(1, 7), "report.json"):
+            for leave in (False, True):
+                with self.subTest(at=at, leave=leave):
+                    self.setUp()
+                    self.store.create(run(), events=[{"event": "run_started"}])
+                    self.clock.advance(60)
+                    with self.cut(at, leave), self.assertRaises(KeyboardInterrupt):
+                        self.pause()
+                    self.clock.advance(60)
+                    finish(self.store)
+                    self.store.archive("reports")
+                    names = files(self.root / "history")
+                    self.assertFalse([name for name in names if ".manual-" in name or name.endswith(".tmp")
+                                      or name.endswith(history.INTENT)], sorted(names))
+                    self.assertEqual(self.value()["status"], "archived")
+                    self.clock.advance(91 * DAY)
+                    self.store.create(run("second", self.clock.now), events=[{"event": "run_started"}])
+                    self.assertFalse(self.folder().exists())
+
+    def test_two_cuts_in_a_row_are_still_known(self) -> None:
+        self.store.create(run(), events=[{"event": "run_started"}])
+        for at in (3, 4):
+            self.clock.advance(60)
+            with self.cut(at), self.assertRaises(KeyboardInterrupt):
+                state = self.store.load("reports")
+                set_wait(state, "PAUSED" if at == 3 else "BLOCKED", now=self.clock.now, observation="x", next_step="y")
+                self.store.save(state, expected_revision=state["revision"])
+        finish(self.store)
+        self.assertFalse([name for name in files(self.root) if ".manual-" in name])
+
+    def test_an_edit_made_after_the_cut_is_kept(self) -> None:
+        self.store.create(run(), events=[{"event": "run_started"}])
+        self.clock.advance(60)
+        with self.cut("report.json"), self.assertRaises(KeyboardInterrupt):
+            self.pause()
+        (self.folder() / "SUMMARY.md").write_text("mine", encoding="utf-8")
+        finish(self.store)
+        kept = [data for name, data in files(self.root).items() if ".manual-" in name]
+        self.assertEqual(kept, [b"mine"])
+
+    def test_an_export_from_before_the_run_was_closed_is_completed(self) -> None:
+        """The run was closed and the export was not: its folder still says active, and would never expire."""
+        self.store.create(run(), events=[{"event": "run_started"}])
+        finish(self.store)
+        with mock.patch.object(LocalStore, "_keep_history", side_effect=KeyboardInterrupt), \
+                self.assertRaises(KeyboardInterrupt):
+            self.store.archive("reports")
+        self.assertEqual(self.value()["status"], "active")
+        self.store.create(run("second"), events=[{"event": "run_started"}])
+        self.assertEqual(self.value()["status"], "archived")
+        self.store.archive("second")
+        # And when its days are over by then, it goes at once.
+        self.setUp()
+        self.store.create(run(), events=[{"event": "run_started"}])
+        finish(self.store)
+        with mock.patch.object(LocalStore, "_keep_history", side_effect=KeyboardInterrupt), \
+                self.assertRaises(KeyboardInterrupt):
+            self.store.archive("reports")
+        self.clock.advance(200 * DAY)
+        self.store.create(run("second", self.clock.now), events=[{"event": "run_started"}])
+        self.assertFalse(self.folder().exists())
+
+    def test_runs_that_get_no_folder_do_not_use_up_the_place_of_the_others(self) -> None:
+        with mock.patch.object(LocalStore, "_keep_history"):
+            self.store.create(run("old-open"), events=[{"event": "run_started"}])
+            self.store.archive("old-open")
+            for number in range(history.CATCH_UP + 2):
+                self.store.create(run(f"r{number}"), events=[{"event": "run_started"}])
+                finish(self.store, f"r{number}")
+                self.store.archive(f"r{number}")
+        self.clock.advance(100 * DAY)
+        self.store.create(run("new", self.clock.now), events=[{"event": "run_started"}])
+        self.assertEqual(self.value("old-open")["run"], "old-open")
 
 
 class OtherPeoplesFilesTest(HistoryCase):
@@ -419,7 +554,7 @@ class BranchTest(HistoryCase):
         return int(real_git(self.origin, "rev-list", "--count", self.first.branch).strip())
 
     def test_with_the_consent_it_is_in_the_commit_of_the_records(self) -> None:
-        self.first.create(run(history={"upload": True}), events=[{"event": "run_started"}])
+        self.first.create(run(history={"upload": "consent"}), events=[{"event": "run_started"}])
         self.assertEqual(self.commits(), 1)
         found = self.on_branch()
         self.assertIn("HISTORY.md", found)
@@ -441,23 +576,23 @@ class BranchTest(HistoryCase):
         self.assertEqual(self.on_branch(), [])
         self.assertTrue((self.first.root / "history" / "2030-01-31_reports" / "report.json").is_file())
         # A later run with the consent takes only itself to the branch.
-        self.first.create(run("second", history={"upload": True}), events=[{"event": "run_started"}])
+        self.first.create(run("second", history={"upload": "consent"}), events=[{"event": "run_started"}])
         self.assertFalse([name for name in self.on_branch() if "reports" in name])
         self.assertNotIn("reports", real_git(self.origin, "show", self.first.branch + ":HISTORY.md"))
 
     def test_the_days_are_applied_by_a_new_commit_and_no_history_of_git_is_rewritten(self) -> None:
-        self.first.create(run(history={"upload": True}), events=[{"event": "run_started"}])
+        self.first.create(run(history={"upload": "consent"}), events=[{"event": "run_started"}])
         finish(self.first)
         self.first.archive("reports")
         before = real_git(self.origin, "rev-parse", self.first.branch).strip()
         self.clock.advance(91 * DAY)
-        self.first.create(run("second", self.clock.now, history={"upload": True}), events=[{"event": "run_started"}])
+        self.first.create(run("second", self.clock.now, history={"upload": "consent"}), events=[{"event": "run_started"}])
         self.assertFalse([name for name in self.on_branch() if "reports" in name])
         real_git(self.origin, "merge-base", "--is-ancestor", before, self.first.branch)
         self.assertIn("2030-01-31_reports", real_git(self.origin, "ls-tree", "-r", "--name-only", before))
 
     def test_a_writer_that_was_not_first_leaves_no_history_of_a_change_that_did_not_happen(self) -> None:
-        self.first.create(run(history={"upload": True}), events=[{"event": "run_started"}])
+        self.first.create(run(history={"upload": "consent"}), events=[{"event": "run_started"}])
         second = self.checkout("second")
         stale = second.load("reports")
         finish(self.first)
@@ -467,7 +602,7 @@ class BranchTest(HistoryCase):
 
     def test_a_history_that_fails_is_taken_out_of_the_change_and_the_records_are_saved(self) -> None:
         with mock.patch.object(history, "apply", side_effect=ValueError("no")):
-            self.first.create(run(history={"upload": True}), events=[{"event": "run_started"}])
+            self.first.create(run(history={"upload": "consent"}), events=[{"event": "run_started"}])
         self.assertEqual(self.on_branch(), [])
         self.assertEqual(self.first.load("reports")["revision"], 0)
 
@@ -530,9 +665,10 @@ class CommandTest(HistoryCase):
 
 class StateTest(unittest.TestCase):
     def test_the_decision_is_part_of_the_state_and_a_run_of_schema_8_uploads_nothing(self) -> None:
-        state = run(history={"upload": True, "retention_days": 30, "detail": "full"})
-        self.assertEqual(state["history"], {"upload": True, "retention_days": 30, "detail": "full"})
-        for key, bad in (("upload", 1), ("upload", None), ("retention_days", 0), ("retention_days", 3651),
+        state = run(history={"upload": "consent", "retention_days": 30, "detail": "full"})
+        self.assertEqual(state["history"], {"upload": "consent", "records_public": False, "retention_days": 30,
+                                            "detail": "full"})
+        for key, bad in (("upload", True), ("upload", None), ("records_public", None), ("retention_days", 0), ("retention_days", 3651),
                          ("retention_days", True), ("detail", "all")):
             with self.subTest(key=key, value=bad):
                 broken = copy.deepcopy(state)
@@ -542,8 +678,9 @@ class StateTest(unittest.TestCase):
         old = copy.deepcopy(state)
         old["schema"] = 8
         old.pop("history")
-        self.assertEqual(state_module.upgrade(old)["history"], {"upload": False, "retention_days": 90,
-                                                               "detail": "standard"})
+        self.assertEqual(state_module.upgrade(old)["history"], state_module.HISTORY_DEFAULTS)
+        self.assertEqual((state_module.HISTORY_DEFAULTS["upload"], state_module.HISTORY_DEFAULTS["records_public"]),
+                         ("no", False))
 
 
 if __name__ == "__main__":

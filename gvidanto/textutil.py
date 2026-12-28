@@ -161,6 +161,11 @@ def visible(text: str) -> str:
     return _UNSEEN.sub(" ", _SEQUENCE.sub("", text))
 
 
+def escaped_json(text: str) -> str:
+    """Printed JSON with every character :func:`visible` would take out written as an escape: the value stays."""
+    return _UNSEEN.sub(lambda found: f"\\u{ord(found[0]):04x}", text)
+
+
 def markdown(text: str) -> str:
     """Text that others wrote, for a Markdown file: no tag, no comment and no picture of theirs takes effect."""
     return re.sub(r"<(?=[A-Za-z/!?])", "&lt;", text).replace("![", "!\\[")

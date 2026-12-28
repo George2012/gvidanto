@@ -240,6 +240,11 @@ refused:
   commits, when the repository is private. In a public repository it does
   not, also with `--store-public`: that needs `--history-public`, a consent
   of its own for that one run. Without it the history stays on your machine.
+  A repository can be opened later: before each commit to the branch the
+  module reads whether it is private, unless you accepted a public one. When
+  it is public by then, the history is left out and the records are not
+  written until you say so (`/gvidanto:resume --store-public`). What was
+  pushed before is public with the repository.
 
 The module writes nothing else to GitHub: no comment, label, review, status,
 issue, release or setting, and it deletes nothing there.
@@ -283,7 +288,7 @@ module keeps out of Git through a line in `.git/info/exclude`:
 | Place | Content |
 | --- | --- |
 | `.gvidanto/gvidanto.json` and `.gvidanto/projects/<run>/` | The state of the run: your request, your answers in your own words, the rights you gave, the plan, the journal of what was done, the review reports, why each review was asked for as it was (below), and the results of checks with parts of their output |
-| `.gvidanto/HISTORY.md` and `.gvidanto/history/<date>_<run>/` | A readable export of each run: summary, report, a copy of the journal, the reviews, the experts' reports, the results of the checks without their output and, unless you set `history.detail full`, without their command lines. It passes the redaction of credentials once more before it is written |
+| `.gvidanto/HISTORY.md` and `.gvidanto/history/<date>_<run>/` | A readable export of each run: summary, report, a copy of the journal, the reviews, the experts' reports, the results of the checks without their output and, unless you set `history.detail full`, without their command lines. Every text of it, the copy of the journal included, passes the redaction of credentials once more before it is written |
 | `.gvidanto/run/<run>/` | Working files: the briefs for the agents and their answers, a copy of the source of the target branch for the Planner, and for each review a copy of the source, the diff and the check results |
 | `.gvidanto/work/<run>/<phase>` | The Git work tree in which the Implementer changes files |
 | `.gvidanto/sim/` | Simulated pull requests of a run started with `--simulate` |
@@ -340,7 +345,9 @@ still contain some, because they describe your work:
   with their reach and reset time, and the kind of an error that ended a
   turn. No model identifier of your account is stored, only the family, and
   none of it is verified;
-- the time zone you named at the start, when you named one;
+- the time zone you named at the start, when you named one. When you named
+  none, times are shown in the zone of your computer; that zone is not stored,
+  but its offset can be seen in what the module prints;
 - GitHub logins: the authors and reviewers of the pull requests it read;
 - the version of your operating system, and paths of your machine where the
   output of a check shows them;

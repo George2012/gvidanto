@@ -52,7 +52,7 @@ A Claude Code plugin. The repository root is the plugin root.
 | `scripted.py`, `demo.py`, `handover.py` | Scripted stand-ins for the roles, the offline demo of two merged phases, and the handover of a run to a fresh clone and a new session. |
 | `package.py`, `acceptance.py` | The reproducible zip of the plugin; the offline acceptance scenarios with the network guard of `proc.py` on. |
 | `report.py` | The read-only run report (`report`, `/gvidanto:report`) and its shareable summary, built from an allowlist (D-091). |
-| `history.py` | The history of the runs: the texts and files of the export under `.gvidanto/history/`, its index, its retention, and the read-only `history` command (D-168 to D-171). The store decides when it is written and whether it may go to a service branch. |
+| `history.py` | The history of the runs: the texts and files of the export under `.gvidanto/history/`, its index, its retention, the intent of an export under way, and the read-only `history` command (D-168 to D-171). The store decides when it is written and whether it may go to a service branch. |
 | `zones.py` | The time zone in which times are shown to a person. Stored times and files are UTC. |
 | `fallback.py` | The fallback installation into a project's `.claude/` (`install-fallback`, `uninstall-fallback`) and the check that the plugin is not enabled as well. |
 | `doctor.py`, `clock.py`, `textutil.py`, `errors.py` | Diagnostics and small shared helpers. |

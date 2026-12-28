@@ -624,31 +624,59 @@ class LocalStore:
         # The days of the run that writes now hold for every finished run: the owner's latest word.
         days = int(self._history_of(writer)["retention_days"])
         folders = area.folders()
-        # ``report.json`` is written last: a folder without one was cut off, and is made again.
-        have = {name.partition("_")[2] for name in folders
-                if index is not None and area.read(f"{history.FOLDER}/{name}/{history.REPORT}") is not None}
         wanted = [project_id] if project_id is not None else []
-        wanted += [name for name in reversed(listed["archived"]) if name not in have and name != project_id][
-            : history.CATCH_UP]
-        made = False
-        for name in wanted:
-            try:
-                if upload and self._history_of(name)["upload"] is not True:
-                    continue
-                directory = self.project_dir(name)
-                status = "active" if name == listed["active"] else "archived"
-                folder, files, value = history.files_of(
-                    self._current(directory / STATE_NAME), self._current(directory / EVENTS_NAME), status=status, now=now)
-            except (ValueError, TypeError, KeyError, AttributeError, RecursionError, GvidantoError):
-                continue  # a run whose records cannot be read gets no folder; the others get theirs
-            if status == "archived" and history.is_over(value, now=now, days=days):
-                continue  # its days are over: it is not made again
-            history.apply(area, folder, files, now=now)
-            made = True
         if index is not None:
-            made = bool(history.expire(area, now=now, days=days, active=index["active"])) or made
-        if made or folders:
-            history.write_index(area, now=now, days=days)
+            wanted += [name for name in reversed(listed["archived"])
+                       if name != project_id and self._lacks_export(area, folders, name)]
+        made = 0
+        passed_over: list[str] = []
+        for name in wanted:
+            if made >= history.CATCH_UP and name != project_id:
+                break  # the others follow with the next change; a run that gets no folder does not count
+            directory = self.project_dir(name)
+            folder = None
+            try:
+                if upload and not self._may_upload(self._history_of(name)):
+                    continue
+                state, journal = self._current(directory / STATE_NAME), self._current(directory / EVENTS_NAME)
+                status = "active" if name == listed["active"] else "archived"
+                if status == "archived" and history.records_over(state, journal, now=now, days=days):
+                    # Its days are over: it is not made again, and what an export that was cut off left goes.
+                    for left in folders:
+                        if left.partition("_")[2] == name:
+                            history.discard(area, left)
+                    continue
+                folder, files, _ = history.files_of(state, journal, status=status, now=now)
+                history.apply(area, folder, files, now=now)
+            except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError, GvidantoError):
+                # A run whose records cannot be read, or whose folder cannot be written, gets none; the others do.
+                if area.atomic and folder is not None:
+                    raise  # half of an export never goes into a commit
+                if folder is not None:
+                    passed_over.append(folder)
+                continue
+            made += 1
+        changed = made > 0 or bool(passed_over)
+        if index is not None:
+            changed = bool(history.expire(area, now=now, days=days, active=index["active"])) or changed
+        if changed or folders:
+            history.write_index(area, now=now, days=days, passed_over=passed_over)
+
+    def _lacks_export(self, area: history.Area, folders: list[str], project_id: str) -> bool:
+        """Whether a closed run has no folder, one that was cut off, or one from before it was closed.
+
+        A folder whose report somebody edited is theirs: it is left as it is.
+        """
+        for folder in folders:
+            if folder.partition("_")[2] == project_id:
+                data = area.read(f"{history.FOLDER}/{folder}/{history.REPORT}")
+                value = history.read_report(data)
+                return data is None or value is not None and value.get("status") != "archived"
+        return True
+
+    def _may_upload(self, decided: dict[str, Any]) -> bool:
+        """Whether the history of a run may leave this checkout. A local store has nowhere to send one."""
+        return False
 
     def _history_of(self, project_id: str) -> dict[str, Any]:
         """What the owner decided about the history of a run, from its stored state."""

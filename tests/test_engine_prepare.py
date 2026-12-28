@@ -294,6 +294,16 @@ class ValidatorTest(unittest.TestCase):
             },
         )
 
+    def test_the_first_answer_says_that_a_time_zone_is_not_known(self) -> None:
+        from gvidanto import guide, zones
+
+        self.assertFalse(zones.is_known("No/Such"))
+        for name in (None, "UTC", "utc", "local"):
+            self.assertTrue(zones.is_known(name), name)
+        action = {"action": "NONE", "reason": "x", "phase_id": None, "expected_revision": 0,
+                  "inputs": {"timezone_notice": "This computer has no data"}}
+        self.assertIn("`inputs.timezone_notice` says, once", guide.for_action(action)[0])
+
     def test_a_time_zone_is_a_name(self) -> None:
         self.assertEqual(validate_request({"text": "Do it", "timezone": "Europe/Berlin"})["timezone"], "Europe/Berlin")
         for bad in ("../x", "Berlin; rm", 3, ""):
@@ -1267,6 +1277,11 @@ class BackendTest(Scenario):
 
 
 class StartTest(Scenario):
+    def test_an_unknown_time_zone_is_said_once_at_the_start(self) -> None:
+        inputs = self.start(timezone="No/Such").action["inputs"]
+        self.assertIn("has no data for the time zone No/Such", inputs["timezone_notice"])
+        self.assertNotIn("timezone_notice", self.engine().step().action["inputs"])
+
     def test_what_start_records(self) -> None:
         self.remember()
         result = self.start(project="farewell-1", language="en")

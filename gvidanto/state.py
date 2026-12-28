@@ -146,10 +146,14 @@ LOOP_DEFAULTS = {"same_error": 2, "fix_rounds": 2, "after_analysis": 1}
 _LOOP_DEFAULTS_BEFORE_8 = {"same_error": 2, "fix_rounds": 3, "after_analysis": 1}
 LOOP_BOUNDS = {"same_error": (2, 10), "fix_rounds": (1, 20), "after_analysis": (0, 10)}
 
-#: What the owner decided about the history of a run at its start: whether it may go to the service branch
-#: (never, for a local store), for how many days a finished run is kept, and how much detail is written.
+#: What the owner decided about the history of a run at its start: whether it may go to the service branch and
+#: why (``no``, always for a local store; ``private``: only while the repository is private; ``consent``: the
+#: owner's own yes to a public one), whether the records of the run may be on the branch of a public repository
+#: (``records_public``, the consent ``--store-public``), for how many days a finished run is kept, and how much
+#: detail is written.
+HISTORY_UPLOADS = ("no", "private", "consent")
 HISTORY_DETAILS = ("standard", "full")
-HISTORY_DEFAULTS = {"upload": False, "retention_days": 90, "detail": HISTORY_DETAILS[0]}
+HISTORY_DEFAULTS = {"upload": "no", "records_public": False, "retention_days": 90, "detail": HISTORY_DETAILS[0]}
 RETENTION_BOUNDS = (1, 3650)
 
 _QUESTION_KEYS = {
@@ -1126,7 +1130,8 @@ def _to_schema_9(value: dict[str, Any]) -> dict[str, Any]:
         return value
     if "history" in value:
         return value
-    # The history of a run under way stays in this checkout: nobody was asked about a branch.
+    # The history of a run under way stays in this checkout: nobody was asked about a branch. Whether its
+    # records were accepted in a public repository was not recorded, so it counts as not given.
     return {**value, "schema": 9, "history": dict(HISTORY_DEFAULTS)}
 
 
@@ -1285,8 +1290,10 @@ def validate_state(value: Any) -> dict[str, Any]:
     problems.extend(models.recovery_problems(value["recovery"]))
     history = value["history"]
     if _keys(problems, "history", history, set(HISTORY_DEFAULTS)):
-        if not isinstance(history["upload"], bool):
-            problems.append("history.upload: expected true or false")
+        if history["upload"] not in HISTORY_UPLOADS:
+            problems.append(f"history.upload: expected one of {', '.join(HISTORY_UPLOADS)}")
+        if not isinstance(history["records_public"], bool):
+            problems.append("history.records_public: expected true or false")
         days = history["retention_days"]
         if not _is(days, int) or not RETENTION_BOUNDS[0] <= days <= RETENTION_BOUNDS[1]:
             problems.append("history.retention_days: expected a number from "

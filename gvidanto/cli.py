@@ -23,6 +23,7 @@ from typing import Any, Callable, Sequence
 
 from gvidanto import __version__, actions, configcli, doctor, models, paths, proc
 from gvidanto.errors import GvidantoError, ProjectError, SourceMissing, UsageError, ValidationError
+from gvidanto.textutil import escaped_json, visible
 
 EXIT_OK = 0
 EXIT_BLOCKED = 1
@@ -292,6 +293,12 @@ def build_parser() -> argparse.ArgumentParser:
         help='optional JSON file inside the project that names the language the user writes in now: '
         '{"language": "..."}',
     )
+    cmd.add_argument(
+        "--store-public",
+        action="store_true",
+        help="for a run on a service branch whose repository was made public since the start: accept that the "
+        "request, the plan and the reviews of this run are public; without it nothing more is written there",
+    )
 
     _run_parser(
         commands,
@@ -517,14 +524,21 @@ def _run_parser(commands: Any, name: str, summary: str, description: str) -> arg
     return cmd
 
 
+def _complain(text: str) -> None:
+    """Say something on standard error: a message may quote a name or a text of somebody else."""
+    sys.stderr.write(visible(text))
+
+
 def _write(text: str) -> None:
+    """Print an answer. Nothing in it reaches the terminal as a command, whoever wrote it."""
+    text = visible(text)
     sys.stdout.write(text)
     if not text.endswith("\n"):
         sys.stdout.write("\n")
 
 
 def _dump(data: Any) -> str:
-    return json.dumps(data, ensure_ascii=False, indent=2)
+    return escaped_json(json.dumps(data, ensure_ascii=False, indent=2))
 
 
 def _cmd_doctor(args: argparse.Namespace) -> int:
@@ -684,7 +698,7 @@ def _run_model_report(args: argparse.Namespace, project: Path) -> Any:
 
 def _run_resume(args: argparse.Namespace, project: Path) -> Any:
     payload = _read_input(project, args.result_file, "language file") if args.result_file else None
-    return _engine(project, args).resume(payload, args.target)
+    return _engine(project, args).resume(payload, args.target, store_public=args.store_public)
 
 
 def _run_answer(args: argparse.Namespace, project: Path) -> Any:
@@ -735,9 +749,9 @@ def _cmd_run(call: Callable[[argparse.Namespace, Path], Any]) -> Callable[[argpa
             if args.json:
                 _write(_dump(_error(exc)))
             else:
-                sys.stderr.write(f"gvidanto: {exc.code}: {exc.message}\n")
+                _complain(f"gvidanto: {exc.code}: {exc.message}\n")
                 for problem in getattr(exc, "problems", None) or []:
-                    sys.stderr.write(f"  - {problem}\n")
+                    _complain(f"  - {problem}\n")
             return EXIT_BLOCKED
         _write(_dump(result.to_dict()) if args.json else _human(result))
         return EXIT_OK
@@ -757,7 +771,7 @@ def _cmd_report(args: argparse.Namespace) -> int:
         if args.json:
             _write(_dump(_error(exc)))
         else:
-            sys.stderr.write(f"gvidanto: {exc.code}: {exc.message}\n")
+            _complain(f"gvidanto: {exc.code}: {exc.message}\n")
         return EXIT_BLOCKED
     found = report.build(records, now=args.at or utc_now(), version=__version__)
     if args.share:
@@ -782,7 +796,7 @@ def _cmd_history(args: argparse.Namespace) -> int:
         if args.json:
             _write(_dump(_error(exc)))
         else:
-            sys.stderr.write(f"gvidanto: {exc.code}: {exc.message}\n")
+            _complain(f"gvidanto: {exc.code}: {exc.message}\n")
         return EXIT_BLOCKED
     if args.run is not None:
         found = history.detail(records[0], now=utc_now())
@@ -865,9 +879,9 @@ def _cmd_fallback(args: argparse.Namespace) -> int:
         if args.json:
             _write(_dump(_error(exc)))
         else:
-            sys.stderr.write(f"gvidanto: {exc.code}: {exc.message}\n")
+            _complain(f"gvidanto: {exc.code}: {exc.message}\n")
             for problem in getattr(exc, "problems", None) or []:
-                sys.stderr.write(f"  - {problem}\n")
+                _complain(f"  - {problem}\n")
         return EXIT_BLOCKED
     _write(_dump(outcome.to_dict()) if args.json else fallback.render(outcome))
     return EXIT_OK
@@ -956,7 +970,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         # Every program the command had started is stopped by now (gvidanto.proc). What was stored stays
         # as it was: the next call reads it again, as after any interruption.
         number = getattr(exc, "number", 2)
-        sys.stderr.write("gvidanto: cancelled; the programs this command had started were stopped\n")
+        _complain("gvidanto: cancelled; the programs this command had started were stopped\n")
         return 128 + number
 
 
@@ -972,13 +986,13 @@ def _main(argv: Sequence[str] | None) -> int:
             raise UsageError(f"unknown command: {args.command}")
         return command(args)
     except UsageError as exc:
-        sys.stderr.write(f"gvidanto: {exc.message}\n")
+        _complain(f"gvidanto: {exc.message}\n")
         return EXIT_USAGE
     except GvidantoError as exc:
-        sys.stderr.write(f"gvidanto: {exc.code}: {exc.message}\n")
+        _complain(f"gvidanto: {exc.code}: {exc.message}\n")
         return EXIT_BLOCKED
     except BrokenPipeError:
         return EXIT_OK
     except Exception as exc:  # noqa: BLE001 - last line of defence for a CLI
-        sys.stderr.write(f"gvidanto: internal error: {type(exc).__name__}: {exc}\n")
+        _complain(f"gvidanto: internal error: {type(exc).__name__}: {exc}\n")
         return EXIT_INTERNAL
