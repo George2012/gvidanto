@@ -133,6 +133,7 @@ _TOP_LEVEL = {
     "wakeups": dict,
     "policy": (dict, type(None)),
     "recovery": dict,
+    "history": dict,
 }
 
 #: Loop protection (R-WAIT-9): the defaults and the bounds of each counter.
@@ -144,6 +145,12 @@ LOOP_DEFAULTS = {"same_error": 2, "fix_rounds": 2, "after_analysis": 1}
 #: The defaults before P11: what a run of schema 3 gets, which named no limits.
 _LOOP_DEFAULTS_BEFORE_8 = {"same_error": 2, "fix_rounds": 3, "after_analysis": 1}
 LOOP_BOUNDS = {"same_error": (2, 10), "fix_rounds": (1, 20), "after_analysis": (0, 10)}
+
+#: What the owner decided about the history of a run at its start: whether it may go to the service branch
+#: (never, for a local store), for how many days a finished run is kept, and how much detail is written.
+HISTORY_DETAILS = ("standard", "full")
+HISTORY_DEFAULTS = {"upload": False, "retention_days": 90, "detail": HISTORY_DETAILS[0]}
+RETENTION_BOUNDS = (1, 3650)
 
 _QUESTION_KEYS = {
     "id",
@@ -352,6 +359,7 @@ def new_state(
     loop: dict[str, Any] | None = None,
     target_checks: str = "auto",
     policy: dict[str, Any] | None = None,
+    history: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """The state of a run that has just been started.
 
@@ -399,6 +407,7 @@ def new_state(
         "wakeups": {"observed": 0, "last_at": None, "complete": True},
         "policy": copy.deepcopy(policy) if policy is not None else models.default_policy(),
         "recovery": models.new_recovery(),
+        "history": {**HISTORY_DEFAULTS, **(history or {})},
     }
     return validate_state(state)
 
@@ -1115,7 +1124,10 @@ def _to_schema_9(value: dict[str, Any]) -> dict[str, Any]:
     phases = execution.get("phases") if isinstance(execution, dict) else None
     if not isinstance(phases, dict) or not all(isinstance(item, dict) for item in phases.values()):
         return value
-    return {**value, "schema": 9}
+    if "history" in value:
+        return value
+    # The history of a run under way stays in this checkout: nobody was asked about a branch.
+    return {**value, "schema": 9, "history": dict(HISTORY_DEFAULTS)}
 
 
 def validate_state(value: Any) -> dict[str, Any]:
@@ -1271,6 +1283,16 @@ def validate_state(value: Any) -> dict[str, Any]:
     ):
         problems.append("execution.phases: a run without a review policy routes no review and limits no round")
     problems.extend(models.recovery_problems(value["recovery"]))
+    history = value["history"]
+    if _keys(problems, "history", history, set(HISTORY_DEFAULTS)):
+        if not isinstance(history["upload"], bool):
+            problems.append("history.upload: expected true or false")
+        days = history["retention_days"]
+        if not _is(days, int) or not RETENTION_BOUNDS[0] <= days <= RETENTION_BOUNDS[1]:
+            problems.append("history.retention_days: expected a number from "
+                            f"{RETENTION_BOUNDS[0]} to {RETENTION_BOUNDS[1]}")
+        if history["detail"] not in HISTORY_DETAILS:
+            problems.append(f"history.detail: expected one of {', '.join(HISTORY_DETAILS)}")
     if value["policy"] is None and value["recovery"] != models.new_recovery():
         problems.append("recovery: a run without a model policy records nothing here")
 

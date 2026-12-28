@@ -148,6 +148,9 @@ class KeysTest(ConfigCase):
         "reports.detail": ["brief", "standard", "detailed"],
         "reports.model_switches": ["on", "off"],
         "reports.recovery_time": ["on", "off"],
+        "reports.timezone": ["auto", "utc", "local"],
+        "history.retention_days": ["1", "90", "3650"],
+        "history.detail": ["standard", "full"],
     }
     INVALID = {
         "models.mode": ["manual", "", "strict", "custom"],
@@ -181,6 +184,9 @@ class KeysTest(ConfigCase):
         "reports.detail": ["full", "verbose"],
         "reports.model_switches": ["brief"],
         "reports.recovery_time": ["2"],
+        "reports.timezone": ["Europe/Berlin", "on"],
+        "history.retention_days": ["0", "3651", "-1", "forever", "off"],
+        "history.detail": ["detailed", "everything"],
     }
 
     def test_the_tables_cover_every_key(self) -> None:
@@ -1292,6 +1298,19 @@ class DisplayTest(ConfigCase):
         self.assertEqual(plain["settings"], shown["settings"])
         self.assertEqual(set(plain["settings"]), set(config.KEYS))
         self.assertEqual(plain["settings"]["models.mode"], {"value": "auto", "origin": "default"})
+
+    def test_the_settings_of_0_5_0_reach_a_run_and_are_written_in_their_own_schema(self) -> None:
+        """How times are shown and how long a finished run is kept; where the history goes is no setting."""
+        plain = self.resolve()
+        self.assertEqual((plain.timezone(), plain.history()), (None, {"retention_days": 90, "detail": "standard"}))
+        self.set("reports.timezone", "utc")
+        self.set("history.retention_days", "30")
+        self.set("history.detail", "full")
+        found = self.resolve()
+        self.assertEqual((found.timezone(), found.history()), ("UTC", {"retention_days": 30, "detail": "full"}))
+        self.assertEqual(self.stored()["schema"], 3)
+        self.assertIn("a finished run is kept 30 days", self.show()["text"])
+        self.assertFalse([key for key in config.KEYS if "public" in key or "upload" in key])
 
     def test_origins_are_shown_per_value(self) -> None:
         self.set("models.priority", "opus,sonnet")

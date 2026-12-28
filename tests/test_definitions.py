@@ -17,7 +17,7 @@ from gvidanto import cli, engine
 
 ROOT = Path(__file__).resolve().parent.parent
 
-SKILLS = ("doctor", "start", "status", "pause", "resume", "continue", "report", "version", "config")
+SKILLS = ("doctor", "start", "status", "pause", "resume", "continue", "report", "history", "version", "config")
 
 #: Skills whose command reads nothing of a project, so it is given no project.
 NO_PROJECT = ("version",)
@@ -145,7 +145,7 @@ class SkillDefinitionsTest(unittest.TestCase):
             self.assertNotIn(command, MANAGER_COMMANDS)
 
     def test_read_only_skills_approve_only_their_own_subcommand(self) -> None:
-        for name in ("doctor", "status", "pause", "report", "version", "config"):
+        for name in ("doctor", "status", "pause", "report", "history", "version", "config"):
             fields, _ = definition(ROOT / "skills" / name / "SKILL.md")
             for launcher, rule in zip(LAUNCHERS, fields["allowed-tools"]):
                 with self.subTest(skill=name, launcher=launcher):
@@ -214,7 +214,7 @@ class SkillDefinitionsTest(unittest.TestCase):
         # The forms the skill may run are forms the command has, and the keys it names are all the keys.
         (forms,) = [block.split() and block.strip().splitlines() for block in fenced_blocks(body) if MODULE not in block]
         self.assertEqual({form.split()[0] for form in forms}, set(configcli.ACTIONS))
-        named = set(re.findall(r"`((?:models|roles|recovery|workflow|limits|review|reports)\.[a-z_]+)`", body))
+        named = set(re.findall(r"`((?:models|roles|recovery|workflow|limits|review|reports|history)\.[a-z_]+)`", body))
         self.assertEqual(named, set(config.KEYS))
         # The arguments are named outside every command, and the hint names only options the command has.
         self.assertEqual(body.count("$ARGUMENTS"), 1)
@@ -240,8 +240,8 @@ class SkillDefinitionsTest(unittest.TestCase):
         self.assertEqual(len(request), 1)
         self.assertEqual(
             sorted(json.loads(request[0])),
-            ["language", "loop", "merge_method", "model_priority", "model_strict", "plan_file", "plan_only", "recovery",
-             "simulate", "store", "store_deploy_unknown", "store_public", "target", "target_checks", "text"],
+            ["history_public", "language", "loop", "merge_method", "model_priority", "model_strict", "plan_file", "plan_only", "recovery",
+             "simulate", "store", "store_deploy_unknown", "store_public", "target", "target_checks", "text", "timezone"],
         )
 
     def test_start_can_pass_every_option_of_a_request(self) -> None:
@@ -254,7 +254,7 @@ class SkillDefinitionsTest(unittest.TestCase):
         flat = " ".join(body.split())
         hint = str(fields["argument-hint"])
         for option in ("--store-public", "--store-deploy-unknown", "--merge-method", "--target-checks", "--same-error",
-                       "--fix-rounds", "--after-analysis"):
+                       "--fix-rounds", "--after-analysis", "--history-public", "--timezone"):
             with self.subTest(option=option):
                 self.assertIn(option, hint)
                 self.assertIn(f"`{option}", flat)
@@ -282,10 +282,17 @@ class SkillDefinitionsTest(unittest.TestCase):
                 self.assertIn("never write product code", flat)
 
     def test_read_only_skills_say_so(self) -> None:
-        for name in ("doctor", "status"):
+        for name in ("doctor", "status", "history"):
             _, body = definition(ROOT / "skills" / name / "SKILL.md")
             with self.subTest(skill=name):
                 self.assertIn("**Change nothing**", body)
+
+
+    def test_the_consent_to_publish_the_history_is_the_users_own(self) -> None:
+        _, body = definition(ROOT / "skills" / "start" / "SKILL.md")
+        flat = " ".join(body.split())
+        self.assertIn("`--store-public` does not include it. Never set it yourself", flat)
+        self.assertIn("Never guess one from a language or a place", flat)
 
 
 class AgentDefinitionsTest(unittest.TestCase):

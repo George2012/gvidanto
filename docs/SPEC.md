@@ -65,6 +65,7 @@ instruction.
 /gvidanto:pause
 /gvidanto:resume
 /gvidanto:config
+/gvidanto:history
 ```
 
 | ID | Command | Behaviour |
@@ -76,7 +77,8 @@ instruction.
 | R-CMD-5 | `resume` | Restores work for the project by reconciling stored state with GitHub. May run in a new session or another environment. If the run is waiting for answers, it returns to the open questions only. |
 | R-CMD-6 | simulation | A simulation mode performs no remote writes. The demo mode contacts no real service and runs no command of a user project. |
 | R-CMD-7 | safety | An external command with side effects is never started automatically from arbitrary text of a pull request, a file or a branch name. |
-| R-CMD-8 | language and time | The Manager answers in the language of the request unless the user chose another. Times use the configured time zone, or UTC when unknown. A time is shown only when a process is really running or a wake-up is really configured; otherwise Gvidanto says so and gives the exact continuation command. When a wait crosses midnight, the date and time zone are shown. |
+| R-CMD-8 | language and time | The Manager answers in the language of the request unless the user chose another. Times use the time zone given for the run, else the one of the settings, else that of the computer, else UTC, and are always shown with their date and offset; stored times and files are UTC. A time is shown only when a process is really running or a wake-up is really configured; otherwise Gvidanto says so and gives the exact continuation command. When a wait crosses midnight, the date and time zone are shown. |
+| R-CMD-10 | `history` | Read-only. Lists the newest runs of the project with their outcome (10 by default, `--last N`), or shows one in full (`--run ID`), from the records of the runs. Creates, changes and removes nothing (section 9.1). |
 | R-CMD-9 | `config` | Optional. Shows what the next run of the project would use and where each value comes from, or changes one setting (section 3.1). The read-only forms create no file and no directory. It never starts, pauses or resumes a run, grants no right and changes no run under way. It runs only on the owner's explicit invocation. |
 
 Example progress message (illustrative values):
@@ -275,6 +277,7 @@ the questions would not be repeated.
 | --- | --- |
 | R-CHECK-1 | For every check the following is available for audit: command, directory, environment and tool versions, SHA, exit code, numbers of passed, skipped and failed tests, the relevant fragments of output, and the reason when a check is absent. |
 | R-CHECK-2 | The Implementer's retelling is never recorded as a test run. Checks are not weakened to get a green result. `NOT_REQUIRED` is used only according to a documented project policy. |
+| R-CHECK-4 | A command the module started never outlives the module: a timeout and a cancellation (Ctrl+C, a termination signal) stop the whole tree of processes it started, and only that. A command that ended while a background process keeps its output open has finished: its exit code counts, and the record says so apart from a timeout. |
 | R-CHECK-3 | Project tests are run without the Manager's GitHub write authority, as far as the environment allows. |
 
 ### 7.2 Review
@@ -376,6 +379,17 @@ Files in the project folder on the service branch:
 | `reviews/<phase>/<head>/<round>.json`, or `<round>-p1.json` and `<round>-p2.json` for two reviews in a round | Review reports, findings and their resolution. |
 | `events.jsonl` | Journal of material transitions with UTC time, operation identifiers and results. |
 
+### 9.1 The history of the runs
+
+| ID | Requirement |
+| --- | --- |
+| R-HIST-1 | Every run has a folder `.gvidanto/history/<date>_<run>/` with `SUMMARY.md`, `REPORT.md`, `report.json`, `events.jsonl` and, once there is something to hold, `reviews/`, `experts/` and `diagnostics/`; `.gvidanto/HISTORY.md` is the index. The date is the UTC day of the start; the name never changes. It is written without a command: at the start, with the plan, at the end of a phase, when a wait changes and when the run ends or is closed. |
+| R-HIST-2 | The folder is an export. The records of the run stay the one source, the journal among them; the export names the bytes it was made from and is never read back as a record. A failure to write it changes nothing of the run, and an interrupted export or removal is completed by the next one. A run of an earlier version gets its folder from its records, which are not changed. |
+| R-HIST-3 | It is written under the lock of the store, and on a service branch in the commit of the records it belongs to. The index is made from the folders. Reading (`history`, `report`, `status`) writes nothing. |
+| R-HIST-4 | The history of a run leaves the machine only with `--store-branch`: to the service branch of a private repository with that choice, to that of a public one only with the owner's separate consent for this run (`--history-public`). No setting and no earlier run gives the consent. |
+| R-HIST-5 | The folder of a finished, closed run is removed once it is older than the configured days (90 by default), at a change of the store and never by reading. A run that did not finish, the active run, a file the module did not write and one that was changed are never removed or overwritten. A clock that went back removes nothing. The history of Git is never rewritten. |
+| R-HIST-6 | The content comes from recorded facts: time per phase and wait, repeated launches, findings, models as reported, switches, decisions of experts, conflicts and updates of branches. Costs are stated only when known, which they are not. Every text passes the redaction again, no telemetry is collected and no model is asked. |
+
 ## 10. Never hanging in a wait
 
 | ID | Requirement |
@@ -389,7 +403,7 @@ Files in the project folder on the service branch:
 | R-WAIT-7 | A scheduled wake-up reconciles with fresh GitHub data and continues **only an already permitted** project. It never starts a new project, never changes permissions, never ends a pause, never answers for the owner and never trusts the text of the event. It MAY end a wait at a usage limit of an already permitted run, under the conditions of R-MODEL-6 only. It does not rely on the automatic start of a skill that is declared for explicit user invocation only: a model-invocable continuation handler with an authority check is provided. Policy and control code are loaded from the trusted installation, because a pull-request event may open a cloud session on the head of that pull request. |
 | R-WAIT-8 | Wake-ups are agreed at the very start; the agreement states that it covers the automatic recovery after a usage limit when the run recovers automatically, and no second question and no default stands in for it. At completion Gvidanto disables the wake-ups it created, within its rights, or reports exactly what remains enabled. Without a real wake-up mechanism it keeps `resume` and an honest status and never simulates monitoring after the session ended. |
 | R-WAIT-9 | Defaults, all configurable through the settings (section 3.1) and the options of a run, always inside fixed finite bounds: after two repetitions of the same error without progress the diagnostic method changes; after two unsuccessful fixes an independent analysis is requested, after which one more fix is made; and a phase has at most four completed review rounds (R-REVIEW-8), a ceiling that follows the two other limits when the owner changed them and not it. Automatic recoveries from a usage limit are capped the same way (R-MODEL-6). A limit never becomes automatic approval. The remaining blocker is escalated with evidence, a recommendation and a minimal question. |
-| R-WAIT-10 | After phase zero the owner is interrupted only for an unforeseen material decision, a missing right or access, a mandatory personal check, a new risk, or exhaustion of reasonable recovery. Otherwise there are brief messages about a finished phase, a significant wait or the end of the project. The final message contains a table of phases, pull-request links, confirmed SHAs, checks, open limits and document links. |
+| R-WAIT-10 | After phase zero the owner is interrupted only for an unforeseen material decision, a missing right or access, a mandatory personal check, a new risk, or exhaustion of reasonable recovery. Otherwise there are brief messages about a finished phase, a significant wait or the end of the project. The final message contains a table of phases, pull-request links, confirmed SHAs, checks and tests, review rounds, open limits, document links and what is left to do. While checks run or a review on GitHub is missing, the owner is not named as the one who acts next. |
 
 ### 10.1 Models and usage limits
 

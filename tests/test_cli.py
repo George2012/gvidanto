@@ -16,7 +16,7 @@ from unittest import mock
 import _support  # noqa: F401
 from _support import ROOT, real_git, run_launcher
 
-from gvidanto import __version__, cli, workspace
+from gvidanto import __version__, cli, models, workspace
 
 PACKAGE_PARTS = (".claude-plugin", "agents", "gvidanto", "scripts", "skills")
 
@@ -894,13 +894,32 @@ class RunCommandTest(unittest.TestCase):
         text = cli.build_parser().format_help()
         for name in ("start", "step", "submit", "status", "pause", "limit", "resume", "order", "doctor", "actions",
                      "version", "demo", "archive", "answer", "continue", "package", "acceptance", "install-fallback",
-                     "uninstall-fallback", "report", "hook"):
+                     "uninstall-fallback", "report", "hook", "history"):
             self.assertIn(name, text)
         self.assertEqual(sorted(cli._COMMANDS), sorted(
-            ["acceptance", "actions", "answer", "archive", "config", "continue", "demo", "doctor", "hook", "limit", "model-report", "observe", "order",
+            ["acceptance", "actions", "answer", "archive", "config", "continue", "demo", "doctor", "history", "hook", "limit", "model-report", "observe", "order",
              "package", "pause", "report", "resume", "start", "status", "step", "submit", "version",
              "install-fallback", "uninstall-fallback"]
         ))
+
+    def test_the_help_of_models_names_the_default_of_every_role(self) -> None:
+        """F36: it named one order for every role, which was wrong for the Implementer since 0.4.0."""
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), self.assertRaises(SystemExit):
+            cli.build_parser().parse_args(["start", "--help"])
+        text = "".join(out.getvalue().split())
+        for role, order in models.ROLE_DEFAULTS.items():
+            self.assertIn(role + ",".join(order), text)
+
+    def test_a_wait_for_checks_does_not_name_the_owner_as_the_next(self) -> None:
+        from gvidanto.engine import Result
+
+        action = {"action": "ESCALATE", "reason": "checks run", "phase_id": "P1", "expected_revision": 3, "inputs": {}}
+        waiting = {"next_actor": "checks", "acts_next": "the checks of the repository"}
+        shown = cli._human(Result(action, "owner", None, [], "text", {"waiting": waiting}))
+        self.assertIn("Next: ESCALATE (the checks of the repository) - checks run", shown)
+        waiting.update(next_actor="owner", acts_next="owner")
+        self.assertIn("ESCALATE (owner)", cli._human(Result(action, "owner", None, [], "text", {"waiting": waiting})))
 
     def test_the_launcher_answers_in_utf8_from_another_directory(self) -> None:
         env = dict(os.environ)

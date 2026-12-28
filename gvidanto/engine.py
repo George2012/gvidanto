@@ -35,7 +35,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping
 
 from gvidanto import actions, agentio, briefs, ghapi, ghrest, guide, intake, journal, models, paths, proc
-from gvidanto import render
+from gvidanto import render, zones
 from gvidanto import grants as rights
 from gvidanto import lease as leases
 from gvidanto import loop as loops
@@ -676,6 +676,10 @@ class Engine(recovering.Recovery, Merging, Rounds):
         #: Whether the target branch of that decision requires a linear history,
         #: as the gate read it in the same step (review round 4 of P3, F3).
         self._linear = False
+        #: What a start on a service branch found out: whether the repository is private, and whether the
+        #: history of the run may go to the branch.
+        self._branch_private = False
+        self._history_upload = False
 
     #: The pure rule of the engine, also reachable from an instance.
     next_action = staticmethod(next_action)
@@ -815,7 +819,8 @@ class Engine(recovering.Recovery, Merging, Rounds):
         if seconds_between(issued["deadline"], now) < 0:
             return []
         issued.update(last_at=now, deadline=deadline, count=issued["count"] + 1)
-        return [{"event": "action_reissued", "id": key, "action": waited.name, "count": issued["count"]}]
+        return [{"event": "action_reissued", "id": key, "action": waited.name, "phase": waited.phase_id,
+                 "count": issued["count"]}]
 
     def _overdue(self, state: dict[str, Any], now: str) -> bool:
         issued = state["issued"]
@@ -907,6 +912,9 @@ class Engine(recovering.Recovery, Merging, Rounds):
         if wanted["store"] == "branch":
             self._use_branch_store(target, backend, push, host, slug, public=wanted["store_public"],
                                    deploy_unknown=wanted["store_deploy_unknown"])
+            # The history goes to the branch with the run's memory where nobody but the repository's own people
+            # reads it. In a public repository it needs a consent of its own (D-171).
+            self._history_upload = self._branch_private or wanted["history_public"]
             active = self.store.read_only_index()["active"]
             # Before anything is written into the run directory, as in every other way a checkout
             # comes to a run: its files are never left untracked and not ignored.
@@ -940,6 +948,8 @@ class Engine(recovering.Recovery, Merging, Rounds):
                 loop=resolved.loop(),
                 target_checks=resolved.target_checks(),
                 policy=policy,
+                timezone=wanted["timezone"] or resolved.timezone(),
+                history={**resolved.history(), "upload": self._history_upload},
             )
             for item in wanted["grants"]:
                 # A decision given with the request is stored like an answer:
@@ -972,6 +982,7 @@ class Engine(recovering.Recovery, Merging, Rounds):
                     raise ProjectError(self._unread(target, error)) from error
             event = {
                 "event": "run_started",
+                "results": "recorded",  # an accepted result of an agent is journalled from the first one on
                 "mode": detection.mode,
                 "backend": backend,
                 "push": push,
@@ -1099,6 +1110,10 @@ class Engine(recovering.Recovery, Merging, Rounds):
             raise
         if notes:
             events.append({"event": "result_repaired", "action": action_name, "notes": notes})
+        if by_agent:
+            # One result was taken, however often an agent was launched for it.
+            events.append({"event": "result_accepted", "id": action_key(state, pending) or action_name,
+                           "action": action_name, "phase": pending.phase_id})
         if by_agent and new["policy"] is not None:
             # An agent answered: the run made progress, so a later limit starts a new row of attempts.
             new["recovery"].update(attempts=0, exhausted=False)
@@ -1162,8 +1177,13 @@ class Engine(recovering.Recovery, Merging, Rounds):
             problems=error.problems,
         ) from None
 
-    def run_records(self, last: int = 1, target: str | None = None) -> list[dict[str, Any]]:
+    def run_records(
+        self, last: int = 1, target: str | None = None, run: str | None = None
+    ) -> list[dict[str, Any]]:
         """The records of the newest ``last`` runs of this project, newest first; reads only.
+
+        ``run`` names one run instead: only its records are read, and an
+        unknown one is refused.
 
         The active run comes first, then the archived ones from the most
         recently closed. Each is one snapshot of the store
@@ -1177,7 +1197,9 @@ class Engine(recovering.Recovery, Merging, Rounds):
         with self.store.read_only_pinned():
             index = self.store.read_only_index()
             order = [*index["archived"], *([index["active"]] if index["active"] is not None else [])]
-            for project_id in list(reversed(order))[: max(1, last)]:
+            if run is not None and run not in order:
+                raise NoActiveRun(f"this project has no run {run!r}; history lists the runs it has")
+            for project_id in list(reversed(order))[: max(1, last)] if run is None else [run]:
                 status = "active" if project_id == index["active"] else "archived"
                 try:
                     snapshot = self.store.read_only_run(project_id)
@@ -1220,7 +1242,7 @@ class Engine(recovering.Recovery, Merging, Rounds):
             actions.actor_of(action),
             actions.role_of(action),
             guide.for_status(),
-            render.status_text(state, now=now),
+            render.status_text(state, now=now, zone=zones.resolve(state["timezone"])),
             _summary(state, now),
         )
 
@@ -1737,7 +1759,7 @@ class Engine(recovering.Recovery, Merging, Rounds):
         )
         text = (
             f"The run {active!r} already exists, so nothing was started, continued or changed. {options}\n\n"
-            + render.status_text(state, now=now)
+            + render.status_text(state, now=now, zone=zones.resolve(state["timezone"]))
         )
         return Result(
             action, actions.ACTOR_NONE, None, guide.for_existing_run(), text, _summary(state, now)
@@ -2121,6 +2143,7 @@ class Engine(recovering.Recovery, Merging, Rounds):
                 f"the visibility of the repository could not be read ({error}), so a service branch could make "
                 "the memory of the run public" + alternative
             ) from None
+        self._branch_private = facts.private is True
         if not facts.private and not public:
             raise ProjectError(
                 "the repository is public: the service branch would publish the request, the plan and the reviews "
@@ -3138,6 +3161,7 @@ class Engine(recovering.Recovery, Merging, Rounds):
             inputs["recommendation"] = wait.get("next_step") or block.recommendation
             inputs["question"] = block.question
             inputs["resume_rechecks"] = bool(counters.get("recheck"))
+            inputs["next_actor"] = render.next_actor(state)
             if answerable(state) is not None:
                 result = run / "results" / f"{ANSWER_RESULT_NAME}-{len(state['answers']) + 1}.json"
                 relative = self._relative(result)
@@ -3191,7 +3215,7 @@ class Engine(recovering.Recovery, Merging, Rounds):
             actions.role_of(action),
             guide.for_action(action, launcher_hint=guide.launcher_for(self.plugin_root), session=self._session,
                              manager_option=state["policy"] is not None),
-            render.status_text(state, now=self.clock()),
+            render.status_text(state, now=self.clock(), zone=zones.resolve(state["timezone"])),
             _summary(state, self.clock()),
         )
 

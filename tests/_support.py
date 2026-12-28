@@ -18,7 +18,13 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from gvidanto import zones  # noqa: E402
 from gvidanto.proc import Completed  # noqa: E402
+
+# Times are shown in the zone of the computer: the suite expects the same texts wherever it runs. A child
+# process reads the variable; Windows does not, so no test compares a time a child process showed.
+zones.local = lambda: zones.UTC
+os.environ["TZ"] = "UTC0"
 
 # The suite never reads or writes the preferences of whoever runs it: every test, and every
 # process a test starts, uses an empty private directory unless the test names another one.

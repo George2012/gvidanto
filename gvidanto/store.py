@@ -21,9 +21,9 @@ import time
 from pathlib import Path
 from typing import Any, Iterable, Iterator
 
-from gvidanto import render
+from gvidanto import history, render
 from gvidanto.clock import Clock, compact, is_time, seconds_between, utc_now
-from gvidanto.errors import NoActiveRun, StoreConflict, ValidationError
+from gvidanto.errors import GvidantoError, NoActiveRun, StoreConflict, ValidationError
 from gvidanto.state import MAX_SEQ, VIEW_NAMES, is_phase_id, is_project_id, upgrade, validate_state
 from gvidanto.textutil import dump_json, redact, sha256_bytes, sha256_text, write_text_atomic
 from gvidanto.workspace import REMOTE_TIMEOUT
@@ -389,6 +389,8 @@ class LocalStore:
                 "archived": index["archived"],
             }
             self._put(self.root / INDEX_NAME, dump_json(index))
+            # The new run's own folder was written with its first change; the runs before it follow here.
+            self._keep_history(now, index)
         state["views"] = fresh["views"]
         return state
 
@@ -440,7 +442,7 @@ class LocalStore:
         """Close the active run: the index keeps its identifier as history."""
         if self.read_index()["active"] != project_id or not is_project_id(project_id):
             raise NoActiveRun(f"{project_id!r} is not the active run")
-        with self._locked():
+        with self._locked() as now:
             index = self.read_index()
             if index["active"] != project_id:
                 raise NoActiveRun(f"{project_id!r} is not the active run")
@@ -448,6 +450,7 @@ class LocalStore:
             if project_id not in index["archived"]:
                 index["archived"].append(project_id)
             self._put(self.root / INDEX_NAME, dump_json(index))
+            self._keep_history(now, index, project_id)
 
     def append_event(self, project_id: str, event: dict[str, Any]) -> None:
         """Add one entry to the journal. Token-like text never reaches the file."""
@@ -588,6 +591,69 @@ class LocalStore:
             self._put(directory / name, texts[name])
         if journal is not None:
             self._add(journal[0], journal[1])
+        if any(item.get("event") in history.MILESTONES for item in derived):
+            self._keep_history(now, None, fresh["project_id"])
+
+    # -- the history of the runs ------------------------------------------------
+
+    def _keep_history(self, now: str, index: dict[str, Any] | None, project_id: str | None = None) -> None:
+        """Bring the folder of a run up to date, give earlier runs theirs, and drop the ones whose days are over.
+
+        Called inside the lock, after the records were written. ``index`` is
+        given when the list of runs changed: then runs without a folder get
+        one (a run of an earlier version, or one whose export was cut off),
+        and finished runs older than their days are removed. The history is
+        made from the records and is never needed to go on, so nothing that
+        goes wrong with it stops or undoes the change it belongs to: the
+        next change of the kind makes it again.
+        """
+        try:
+            area: history.Area = history.LocalArea(self.root)
+            self._export(area, now, index, project_id, upload=None)
+        except (OSError, GvidantoError, ValueError, TypeError, KeyError, AttributeError, RecursionError):
+            return
+
+    def _export(
+        self, area: history.Area, now: str, index: dict[str, Any] | None, project_id: str | None, *, upload: bool | None
+    ) -> None:
+        """One export into ``area``. With ``upload`` only runs whose owner let their history leave this checkout."""
+        listed = index if index is not None else {"active": project_id, "archived": []}
+        writer = project_id if project_id is not None else listed["active"]
+        if writer is None:
+            return
+        # The days of the run that writes now hold for every finished run: the owner's latest word.
+        days = int(self._history_of(writer)["retention_days"])
+        folders = area.folders()
+        # ``report.json`` is written last: a folder without one was cut off, and is made again.
+        have = {name.partition("_")[2] for name in folders
+                if index is not None and area.read(f"{history.FOLDER}/{name}/{history.REPORT}") is not None}
+        wanted = [project_id] if project_id is not None else []
+        wanted += [name for name in reversed(listed["archived"]) if name not in have and name != project_id][
+            : history.CATCH_UP]
+        made = False
+        for name in wanted:
+            try:
+                if upload and self._history_of(name)["upload"] is not True:
+                    continue
+                directory = self.project_dir(name)
+                status = "active" if name == listed["active"] else "archived"
+                folder, files, value = history.files_of(
+                    self._current(directory / STATE_NAME), self._current(directory / EVENTS_NAME), status=status, now=now)
+            except (ValueError, TypeError, KeyError, AttributeError, RecursionError, GvidantoError):
+                continue  # a run whose records cannot be read gets no folder; the others get theirs
+            if status == "archived" and history.is_over(value, now=now, days=days):
+                continue  # its days are over: it is not made again
+            history.apply(area, folder, files, now=now)
+            made = True
+        if index is not None:
+            made = bool(history.expire(area, now=now, days=days, active=index["active"])) or made
+        if made or folders:
+            history.write_index(area, now=now, days=days)
+
+    def _history_of(self, project_id: str) -> dict[str, Any]:
+        """What the owner decided about the history of a run, from its stored state."""
+        data = self._current(self.project_dir(project_id) / STATE_NAME)
+        return dict(upgrade(json.loads(data.decode("utf-8")))["history"])
 
     def _keep_copy(self, directory: Path, name: str, data: bytes, now: str) -> str:
         stem, _, suffix = name.rpartition(".")

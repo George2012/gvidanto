@@ -29,11 +29,19 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterator, Mapping
 
-from gvidanto import models, paths, proc
+from gvidanto import models, paths, proc, zones
 from gvidanto.clock import Clock, is_time, parse_time, utc_now
 from gvidanto.risk import RISKS
 from gvidanto.errors import GvidantoError, ToolMissing, ToolTimeout, UsageError, ValidationError
-from gvidanto.state import LOOP_BOUNDS, LOOP_DEFAULTS, MERGE_METHODS, TARGET_CHECKS
+from gvidanto.state import (
+    HISTORY_DEFAULTS,
+    HISTORY_DETAILS,
+    LOOP_BOUNDS,
+    LOOP_DEFAULTS,
+    MERGE_METHODS,
+    RETENTION_BOUNDS,
+    TARGET_CHECKS,
+)
 from gvidanto.textutil import dump_json, replace_file, sha256_bytes, sha256_text
 
 #: The newest schema of a layer file this version reads. A file is written in the oldest schema that has all its
@@ -125,11 +133,16 @@ SPEC: dict[str, tuple[str, Any]] = {
     "reports.detail": ("choice", models.REPORT_DETAILS),
     "reports.model_switches": ("switch", None),
     "reports.recovery_time": ("switch", None),
+    "reports.timezone": ("choice", zones.CHOICES),
+    "history.retention_days": ("number", RETENTION_BOUNDS),
+    "history.detail": ("choice", HISTORY_DETAILS),
 }
 KEYS = tuple(SPEC)
 REVIEW_KEYS = tuple(key for key in KEYS if key.startswith("review."))
 #: The keys version 0.5.0 added: a layer that sets one of them is written in schema 3.
-KEYS_SINCE_3: frozenset[str] = frozenset()
+KEYS_SINCE_3: frozenset[str] = frozenset({
+    "reports.timezone", "history.retention_days", "history.detail",
+})
 
 #: The value of every key when no layer sets it. ``None``: not set (no strict model). The role lists hold in
 #: the automatic mode only: with an order of the owner a role without a list of its own inherits that order.
@@ -150,6 +163,9 @@ DEFAULTS: dict[str, Any] = {
     "reports.detail": models.REPORT_DEFAULTS["detail"],
     "reports.model_switches": models.REPORT_DEFAULTS["model_switches"],
     "reports.recovery_time": models.REPORT_DEFAULTS["recovery_time"],
+    "reports.timezone": zones.CHOICES[0],
+    "history.retention_days": HISTORY_DEFAULTS["retention_days"],
+    "history.detail": HISTORY_DEFAULTS["detail"],
 }
 
 #: The numbered menu of the first screen: number -> (title, key, fixed value or None, hint).
@@ -173,7 +189,8 @@ ADVANCED_KEYS = tuple(
 ADVANCED_SUMMARY = (
     "roles.<role> (" + ", ".join(models.ROLES) + "), models.return_preferred, recovery.max_attempts, "
     "recovery.cooldown_minutes, workflow.target_checks, limits.same_error, limits.fix_rounds, "
-    "limits.after_analysis, " + ", ".join(REVIEW_KEYS) + ", reports.model_switches, reports.recovery_time"
+    "limits.after_analysis, " + ", ".join(REVIEW_KEYS) + ", reports.model_switches, reports.recovery_time, "
+    "reports.timezone, history.retention_days, history.detail"
 )
 
 _RIGHTS_NOTE = (
@@ -725,6 +742,14 @@ class Resolved:
 
     def target_checks(self) -> str:
         return self.values["workflow.target_checks"]
+
+    def timezone(self) -> str | None:
+        """The zone the owner's settings name for a run (``state["timezone"]``); ``None`` leaves it open."""
+        return {"utc": "UTC", zones.LOCAL: zones.LOCAL}.get(self.values["reports.timezone"])
+
+    def history(self) -> dict[str, Any]:
+        """How the history of a run is kept (``state["history"]``). Where it goes is no setting: it is a consent."""
+        return {"retention_days": self.values["history.retention_days"], "detail": self.values["history.detail"]}
 
     def loop(self) -> dict[str, int]:
         return {name: self.values[f"limits.{name}"] for name in LOOP_DEFAULTS}
@@ -1544,7 +1569,14 @@ def _group_lines(resolved: Resolved) -> list[str]:
     for key, label in (("reports.model_switches", "model switches"), ("reports.recovery_time", "recovery time")):
         if resolved.origins[key] != "default":
             reports += f"; {label}: {format_value(values[key])} {_tag(resolved, key)}"
+    if resolved.origins["reports.timezone"] != "default":
+        reports += f"; times: {values['reports.timezone']} {_tag(resolved, 'reports.timezone')}"
     lines.append("Reports          " + reports)
+    lines.append(
+        f"History          a finished run is kept {values['history.retention_days']} days "
+        f"{_tag(resolved, 'history.retention_days')}; detail: {values['history.detail']} "
+        f"{_tag(resolved, 'history.detail')}"
+    )
     return lines
 
 

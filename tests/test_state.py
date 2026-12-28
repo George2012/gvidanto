@@ -19,7 +19,7 @@ SHA_B = "2" * 40
 def minimal() -> dict:
     """A valid state written out by hand, so that it does not depend on ``new_state``."""
     return {
-        "schema": 9,
+        "schema": 9, "history": {"upload": False, "retention_days": 90, "detail": "standard"},
         "project_id": "reports-export",
         "revision": 0,
         "created_at": NOW,
@@ -323,6 +323,7 @@ class TopLevelTest(Base):
             "wakeups": [],
             "policy": [],
             "recovery": None,
+            "history": None,
         }
         self.assertEqual(set(wrong), set(minimal()))
         for key, bad in wrong.items():
@@ -1243,6 +1244,7 @@ EARLIER_LIMITS = {"same_error": 2, "fix_rounds": 3, "after_analysis": 1}
 
 def before_schema_9(value: dict) -> dict:
     """``value`` without the fields schema 9 added."""
+    value.pop("history", None)
     return value
 
 

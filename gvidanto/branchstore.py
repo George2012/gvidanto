@@ -29,10 +29,11 @@ import secrets
 from pathlib import Path
 from typing import Any, Iterator
 
-from gvidanto import ghapi, proc
+from gvidanto import ghapi, history, proc
 from gvidanto.clock import Clock, utc_now
 from gvidanto.errors import (
     GitError,
+    GvidantoError,
     NoActiveRun,
     ProjectError,
     StateError,
@@ -101,6 +102,50 @@ def _write_bytes(path: Path, data: bytes) -> None:
         raise
 
 
+class BranchArea:
+    """The history on the service branch, as the change set of the store that is open will leave it."""
+
+    def __init__(self, store: "BranchStore") -> None:
+        self._store = store
+        self._blobs: dict[str, str] = {}
+        if store._base is None:
+            return
+        for record in store._git.read(["ls-tree", "-r", "-z", store._base]).split("\0"):
+            meta, tab, name = record.partition("\t")
+            parts = meta.split(" ")
+            if tab and len(parts) == 3 and parts[0] == _FILE_MODE and (
+                    name == history.INDEX or name.startswith(history.FOLDER + "/")):
+                self._blobs[name] = parts[2]
+
+    def _all(self) -> set[str]:
+        staged = self._store._open()
+        return ({name for name in self._blobs if name not in staged}
+                | {name for name, data in staged.items() if data is not None})
+
+    def folders(self) -> list[str]:
+        prefix = history.FOLDER + "/"
+        return sorted({name.split("/")[1] for name in self._all() if name.startswith(prefix) and name.count("/") > 1})
+
+    def names(self, folder: str) -> list[str]:
+        prefix = f"{history.FOLDER}/{folder}/"
+        return sorted(name[len(prefix):] for name in self._all() if name.startswith(prefix))
+
+    def read(self, name: str) -> bytes | None:
+        staged = self._store._open()
+        if name in staged:
+            return staged[name]
+        blob = self._blobs.get(name)
+        return self._store._git.read_bytes(["cat-file", "blob", blob]) if blob is not None else None
+
+    def write(self, name: str, data: bytes) -> None:
+        if not _safe_name(name):
+            raise ValidationError(f"not a file name of the store: {name!r}")
+        self._store._open()[name] = data
+
+    def remove(self, name: str) -> None:
+        self._store._open()[name] = None
+
+
 class BranchStore(LocalStore):
     """Runs kept on the service branch of one target branch.
 
@@ -132,7 +177,10 @@ class BranchStore(LocalStore):
         self._git = Git(self.project, runner=runner, timeout=REMOTE_TIMEOUT)
         # The store's pushes carry the user's credentials: the hooks folder is off for them (D-044).
         self._writer = GitWrite(self.project, runner, env=no_hook_env())
-        self._staged: dict[str, bytes] | None = None
+        #: The files of the open change set; ``None`` as content removes a file (only the history does).
+        self._staged: dict[str, bytes | None] | None = None
+        #: The histories to bring up to date in this checkout once the open change set is on the branch.
+        self._local_history: list[tuple[str, dict[str, Any] | None, str | None]] = []
         #: Whether this store has moved the branch of the remote.
         self.wrote = False
         #: What names this object in the claim on a copy it made, and the files it added there.
@@ -147,7 +195,7 @@ class BranchStore(LocalStore):
     def _name(self, path: Path) -> str:
         return Path(path).relative_to(self.root).as_posix()
 
-    def _open(self) -> dict[str, bytes]:
+    def _open(self) -> dict[str, bytes | None]:
         if self._staged is None:
             raise StateError("the service-branch store writes only inside a change set")
         return self._staged
@@ -166,13 +214,28 @@ class BranchStore(LocalStore):
     def _add(self, path: Path, data: bytes) -> None:
         staged = self._open()
         name = self._name(path)
-        before = staged[name] if name in staged else (_read_bytes(Path(path)) or b"")
+        before = (staged[name] if name in staged else _read_bytes(Path(path))) or b""
         staged[name] = before + data
 
     def _current(self, path: Path) -> bytes:
         staged = self._open()
         name = self._name(path)
-        return staged[name] if name in staged else (_read_bytes(Path(path)) or b"")
+        return (staged[name] if name in staged else _read_bytes(Path(path))) or b""
+
+    def _keep_history(self, now: str, index: dict[str, Any] | None, project_id: str | None = None) -> None:
+        """The history goes to the branch in the same commit as the records, for the runs whose owner allowed it.
+
+        In this checkout it is kept for every run, after the commit was
+        accepted. What goes wrong with it is taken out of the change set.
+        """
+        staged = self._open()
+        before = dict(staged)
+        try:
+            self._export(BranchArea(self), now, index, project_id, upload=True)
+        except (OSError, GvidantoError, ValueError, TypeError, KeyError, AttributeError, RecursionError):
+            staged.clear()
+            staged.update(before)
+        self._local_history.append((now, index, project_id))
 
     # -- one change set is one commit ----------------------------------------
 
@@ -183,6 +246,7 @@ class BranchStore(LocalStore):
         with super()._locked() as now:
             self._base = self._sync()
             self._staged = {}
+            self._local_history = []
             try:
                 yield now
                 staged = self._staged
@@ -190,8 +254,15 @@ class BranchStore(LocalStore):
                 self._staged = None
             if staged:
                 self._publish(staged)
+            waiting, self._local_history = self._local_history, []
+            self._staged = {}  # nothing is staged: the export reads the records from the files just written
+            try:
+                for item in waiting:
+                    super()._keep_history(*item)
+            finally:
+                self._staged = None
 
-    def _publish(self, staged: dict[str, bytes]) -> None:
+    def _publish(self, staged: dict[str, bytes | None]) -> None:
         base = self._base
         before = self._tree_of(base) if base is not None else None
         tree = self._tree(before, staged)
@@ -217,10 +288,12 @@ class BranchStore(LocalStore):
                     ) from None
                 raise
         for name, data in staged.items():
-            _write_bytes(self.root / name, data)
+            # The history of this checkout is made after this, by the same rules as in a local store.
+            if data is not None and name != history.INDEX and not name.startswith(history.FOLDER + "/"):
+                _write_bytes(self.root / name, data)
         self._set_marker(commit)
 
-    def _run_repo(self, staged: dict[str, bytes]) -> tuple[str, str] | None:
+    def _run_repo(self, staged: dict[str, bytes | None]) -> tuple[str, str] | None:
         """Host and repository of the GitHub run this change set belongs to; ``None`` for a run off GitHub.
 
         The state of the run says it: the one in this change set, or the one
@@ -248,7 +321,7 @@ class BranchStore(LocalStore):
                 return str(host), str(slug)
         return None
 
-    def _check_push_target(self, staged: dict[str, bytes]) -> None:
+    def _check_push_target(self, staged: dict[str, bytes | None]) -> None:
         """Refuse the push unless every push URL of the remote is the repository of the GitHub run (D-053).
 
         The store's push carries the user's credentials, like the push of a
@@ -270,7 +343,7 @@ class BranchStore(LocalStore):
         self.wrote = True
 
     @staticmethod
-    def _message(staged: dict[str, bytes]) -> str:
+    def _message(staged: dict[str, bytes | None]) -> str:
         projects = sorted({name.split("/")[1] for name in staged if name.startswith(PROJECTS + "/")})
         if len(projects) != 1 or not is_project_id(projects[0]):
             return "gvidanto: index"
@@ -303,21 +376,33 @@ class BranchStore(LocalStore):
             entries[name] = (parts[0], parts[1], parts[2])
         return entries
 
-    def _tree(self, tree: str | None, changes: dict[str, bytes]) -> str:
-        """The tree that is ``tree`` with ``changes``; everything else in it stays."""
+    def _tree(self, tree: str | None, changes: dict[str, bytes | None]) -> str:
+        """The tree that is ``tree`` with ``changes``; everything else in it stays. ``None`` removes a file."""
+        return str(self._subtree(tree, changes, top=True))
+
+    def _subtree(self, tree: str | None, changes: dict[str, bytes | None], *, top: bool = False) -> str | None:
+        """One level of :meth:`_tree`; ``None`` for a folder that would be left empty, which Git does not keep."""
         entries = self._entries(tree)
-        folders: dict[str, dict[str, bytes]] = {}
+        folders: dict[str, dict[str, bytes | None]] = {}
         for path, data in changes.items():
             head, slash, rest = path.partition("/")
             if not _safe_name(path):
                 raise ValidationError(f"not a file name of the store: {path!r}")
             if slash:
                 folders.setdefault(head, {})[rest] = data
+            elif data is None:
+                entries.pop(head, None)
             else:
                 entries[head] = (_FILE_MODE, "blob", self._writer.hash_object(data))
         for name, inner in folders.items():
             found = entries.get(name)
-            entries[name] = (_TREE_MODE, "tree", self._tree(found[2] if found and found[1] == "tree" else None, inner))
+            made = self._subtree(found[2] if found and found[1] == "tree" else None, inner)
+            if made is None:
+                entries.pop(name, None)
+            else:
+                entries[name] = (_TREE_MODE, "tree", made)
+        if not entries and not top:
+            return None
         # NUL ends an entry: on no system is a line end rewritten on the way in.
         listing = "".join(f"{mode} {kind} {sha}\t{name}\0" for name, (mode, kind, sha) in sorted(entries.items()))
         made = self._writer.run(["mktree", "-z"], input=listing).stdout.strip()

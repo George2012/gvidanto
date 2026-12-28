@@ -224,6 +224,40 @@ class BranchStoreTest(Scenario):
         self.assertEqual(result.action["action"], "SURVEY")
         self.assertIn("gvidanto/_state/main", self.branches(self.origin))
 
+    def history_on_the_branch(self) -> list[str]:
+        listing = real_git(self.origin, "ls-tree", "-r", "--name-only", "gvidanto/_state/main").splitlines()
+        return [name for name in listing if name == "HISTORY.md" or name.startswith("history/")]
+
+    def test_a_public_history_needs_a_consent_of_its_own(self) -> None:
+        """The consent to a public memory of the run is not one to publish its history (D-171)."""
+        self.engine().github.set_repo(private=False)
+        self.start(store="branch", store_public=True)
+        self.assertIs(self.state()["history"]["upload"], False)
+        self.assertEqual(self.history_on_the_branch(), [])
+        self.assertTrue((self.root / "HISTORY.md").is_file())  # it is kept here
+        self.engine().archive({"quote": "close it"})
+        self.assertEqual(self.history_on_the_branch(), [])
+        self.start(store="branch", store_public=True, history_public=True)
+        self.assertIs(self.state()["history"]["upload"], True)
+        published = self.history_on_the_branch()
+        self.assertIn("HISTORY.md", published)
+        self.assertEqual(len({name.split("/")[1] for name in published if "/" in name}), 1)  # the second run alone
+
+    def test_the_consent_to_a_public_history_alone_opens_no_branch(self) -> None:
+        self.engine().github.set_repo(private=False)
+        with self.assertRaises(ProjectError):
+            self.start(store="branch", history_public=True)
+        self.assertEqual(self.branches(self.origin), ["main"])
+        for options in ({"history_public": True}, {"store": "branch", "history_public": "yes"}):
+            with self.subTest(options=options), self.assertRaises(ValidationError) as caught:
+                self.start(**options)
+            self.assertIn("request.history_public", " ".join(caught.exception.problems))
+
+    def test_the_history_of_a_private_repository_goes_with_the_memory_of_the_run(self) -> None:
+        self.start(store="branch")
+        self.assertIs(self.state()["history"]["upload"], True)
+        self.assertIn("HISTORY.md", self.history_on_the_branch())
+
     def test_a_visibility_that_cannot_be_read_is_refused(self) -> None:
         engine = self.engine()
         engine.github.fail("repo_facts", errors_module.ServerError("GitHub did not answer", status=502))
