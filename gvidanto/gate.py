@@ -213,6 +213,20 @@ def _right(refusals: list[Refusal], permits: Mapping[str, Permit], kind: str, mi
     refusals.append(Refusal(code, f"{what}: {text}", right=kind))
 
 
+#: Remote outcomes that have a reason of their own, or are not final: whether something proves the code comes later.
+_UNDECIDED = (
+    ciwait.PENDING, ciwait.FAILURE, ciwait.REQUIRED_MISSING, ciwait.ACCESS_DENIED, ciwait.UNAVAILABLE, ciwait.NOT_REPORTED,
+)
+
+
+def _proven(results: ciwait.Results) -> bool:
+    """Whether something ran on this commit and succeeded: a check that was skipped or a bare status proves nothing."""
+    return any(
+        item.kind == "check_run" and item.detail == "success" and (item.required or item.source == "github-actions")
+        for item in results.items
+    )
+
+
 def decide(expected: Expected, observed: Observed) -> Decision:
     """Whether the pull request may be merged now. Every reason against it is listed."""
     refusals: list[Refusal] = []
@@ -311,9 +325,7 @@ def decide(expected: Expected, observed: Observed) -> Decision:
         elif outcome == ciwait.SUCCESS:
             notes.append(f"remote results: {results.reason}")
         elif outcome == ciwait.NO_CI:
-            if expected.remote_needed:
-                refuse(NO_CHECKS, "no local command checked the code of this change, and there is no remote CI")
-            elif local_ok:
+            if local_ok:
                 notes.append("no remote CI; the agreed local checks passed on this commit")
             elif not expected.local_checks_agreed:
                 refuse(NO_CHECKS, "there is no remote CI and no agreed set of local checks")
@@ -334,6 +346,10 @@ def decide(expected: Expected, observed: Observed) -> Decision:
             refuse(CI_DENIED, results.reason)
         else:
             refuse(ENDPOINT_UNAVAILABLE, f"remote results: {results.reason}")
+
+    if expected.remote_needed and results is not None and outcome not in _UNDECIDED and not _proven(results):
+        refuse(NO_CHECKS, "no local command checked the code of this change, and no check run of a workflow or of a "
+                          "required check succeeded on it")
 
     rules = observed.rules
     if rules is not None:
