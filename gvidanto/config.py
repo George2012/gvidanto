@@ -122,14 +122,21 @@ SPEC: dict[str, tuple[str, Any]] = {
     "review.minor_rounds": ("number", models.REVIEW_BOUNDS["minor_rounds"]),
     "review.suggestions": ("choice", models.SUGGESTION_WORDS),
     "review.style": ("choice", models.STYLE_WORDS),
+    "expert.effort": ("choice", models.EFFORTS),
+    "expert.specialization": ("choice", models.SPECIALIZATIONS),
+    "expert.prefer_different": ("switch", None),
+    "expert.max_per_dispute": ("number", models.EXPERT_BOUNDS["max_per_dispute"]),
+    "expert.experiments": ("switch", None),
+    "expert.experiment_minutes": ("number", models.EXPERT_BOUNDS["experiment_minutes"]),
     "reports.detail": ("choice", models.REPORT_DETAILS),
     "reports.model_switches": ("switch", None),
     "reports.recovery_time": ("switch", None),
 }
 KEYS = tuple(SPEC)
 REVIEW_KEYS = tuple(key for key in KEYS if key.startswith("review."))
+EXPERT_KEYS = tuple(key for key in KEYS if key.startswith("expert."))
 #: The keys version 0.5.0 added: a layer that sets one of them is written in schema 3.
-KEYS_SINCE_3: frozenset[str] = frozenset()
+KEYS_SINCE_3: frozenset[str] = frozenset(EXPERT_KEYS)
 
 #: The value of every key when no layer sets it. ``None``: not set (no strict model). The role lists hold in
 #: the automatic mode only: with an order of the owner a role without a list of its own inherits that order.
@@ -147,6 +154,7 @@ DEFAULTS: dict[str, Any] = {
     **{f"limits.{name}": value for name, value in LOOP_DEFAULTS.items()},
     **{f"review.{name}": value for name, value in models.REVIEW_DEFAULTS.items()},
     **{key: list(models.TIER_DEFAULTS[name]) for name, key in TIER_KEYS.items()},
+    **{f"expert.{name}": value for name, value in models.EXPERT_DEFAULTS.items()},
     "reports.detail": models.REPORT_DEFAULTS["detail"],
     "reports.model_switches": models.REPORT_DEFAULTS["model_switches"],
     "reports.recovery_time": models.REPORT_DEFAULTS["recovery_time"],
@@ -173,7 +181,7 @@ ADVANCED_KEYS = tuple(
 ADVANCED_SUMMARY = (
     "roles.<role> (" + ", ".join(models.ROLES) + "), models.return_preferred, recovery.max_attempts, "
     "recovery.cooldown_minutes, workflow.target_checks, limits.same_error, limits.fix_rounds, "
-    "limits.after_analysis, " + ", ".join(REVIEW_KEYS) + ", reports.model_switches, reports.recovery_time"
+    "limits.after_analysis, " + ", ".join((*REVIEW_KEYS, *EXPERT_KEYS)) + ", reports.model_switches, reports.recovery_time"
 )
 
 _RIGHTS_NOTE = (
@@ -197,6 +205,11 @@ _REVIEW_NOTE = (
     "The risk of a change is read from the changed files and lines, never from what an agent says. It chooses who "
     "reviews; every review reads the whole change. No setting lets a critical, major, security, rights, data-loss or "
     "required-criterion finding pass, and reaching a limit never approves anything."
+)
+_EXPERT_NOTE = (
+    "expert.effort is a request: the Manager passes it on where the host lets it choose the effort of a subagent, and "
+    "says so where it does not. An expert's experiment runs an agreed check only, in a copy that is proven to be cut "
+    "off from the network and from your files; where that cannot be proven, experts only read."
 )
 _MANAGER_NOTE = (
     "roles.manager: Gvidanto cannot switch the model of the Manager's session; the list is used to tell you when "
@@ -681,6 +694,7 @@ class Resolved:
         strict = values["models.mode"] == "strict"
         return {
             "review": self.review(),
+            "expert": {name: values[f"expert.{name}"] for name in models.EXPERT_DEFAULTS},
             "models": {
                 "mode": values["models.mode"],
                 "priority": list(values["models.priority"]),
@@ -1443,6 +1457,14 @@ def review_text(review: Mapping[str, Any]) -> str:
     )
 
 
+def expert_text(expert: Mapping[str, Any]) -> str:
+    """The expert part of a policy snapshot in one line of the closed vocabulary."""
+    text = (f"effort {expert['effort']} (requested), specialization {expert['specialization']}, another model "
+            f"{format_value(expert['prefer_different'])}, at most {expert['max_per_dispute']} in a dispute, experiments "
+            f"{format_value(expert['experiments'])}")
+    return text + (f" (at most {expert['experiment_minutes']} min each)" if expert["experiments"] else "")
+
+
 def policy_line(policy: Mapping[str, Any]) -> str:
     """One line for a policy snapshot. Every part is of the closed vocabulary."""
     chosen = policy["models"]
@@ -1457,6 +1479,8 @@ def policy_line(policy: Mapping[str, Any]) -> str:
         text += "; roles: " + ", ".join(roles)
     if policy.get("review") is not None:
         text += "; reviews: " + review_text(policy["review"])
+    if policy.get("expert") is not None:
+        text += "; experts: " + expert_text(policy["expert"])
     recovery = policy["recovery"]
     text += "; automatic recovery " + format_value(recovery["auto"])
     if recovery["auto"]:
@@ -1487,6 +1511,8 @@ def _policy_parts(policy: Mapping[str, Any]) -> dict[str, tuple[Any, str]]:
                              f"{format_value(reports['recovery_time'])}"),
         "reviews": (review, review_text(review) if review is not None
                     else "as before 0.4.0: the Reviewer's order, one review a round, no limit of rounds of its own"),
+        "experts": (policy.get("expert"), expert_text(policy["expert"]) if policy.get("expert") is not None
+                    else "as before 0.5.0: one expert, a second one only when the first could not decide"),
     }
 
 
@@ -1644,6 +1670,11 @@ def _group_lines(resolved: Resolved) -> list[str]:
         + " " + _tag(resolved, *limits)
     )
     lines += _review_lines(resolved)
+    if any(resolved.origins[key] != "default" for key in EXPERT_KEYS):  # else the Advanced list shows them
+        lines.append("Experts          " + "; ".join(
+            f"{key.split('.')[1].replace('_', ' ')}: {format_value(values[key])} {_tag(resolved, key)}"
+            for key in EXPERT_KEYS
+        ))
     reports = "detail: " + values["reports.detail"] + " " + _tag(resolved, "reports.detail")
     for key, label in (("reports.model_switches", "model switches"), ("reports.recovery_time", "recovery time")):
         if resolved.origins[key] != "default":
@@ -1848,7 +1879,7 @@ def advanced(
     lines += [
         "With an order of your own (models.priority) a role without a list inherits it. " + _MANAGER_NOTE + ".",
         *(f"Note: {item}" for item in coherence(resolved.values, resolved.origins)),
-        _REVIEW_NOTE, _NEXT_RUN_NOTE,
+        _REVIEW_NOTE, _EXPERT_NOTE, _NEXT_RUN_NOTE,
     ]
     return {"ok": True, "action": "advanced", "settings": entries, "text": "\n".join(lines) + "\n"}
 
@@ -1931,8 +1962,8 @@ def render_reset(result: Mapping[str, Any]) -> str:
 
 
 __all__ = [
-    "ADVANCED_KEYS", "ConfigError", "DEFAULTS", "KEYS", "LAYERS", "Layer", "MENU", "REVIEW_KEYS", "Resolved", "SCHEMA",
-    "SPEC", "TIER_KEYS", "builtin", "coherence", "without_effect", "review_text",
+    "ADVANCED_KEYS", "ConfigError", "DEFAULTS", "EXPERT_KEYS", "KEYS", "LAYERS", "Layer", "MENU", "REVIEW_KEYS",
+    "Resolved", "SCHEMA", "SPEC", "TIER_KEYS", "builtin", "coherence", "without_effect", "review_text",
     "advanced", "diff", "expected", "format_value", "home", "parse_value", "policy_line", "project_file",
     "project_identity", "read_layers", "reset_key", "reset_layer", "resettable", "resolve", "run_view", "set_value",
     "show", "validate",

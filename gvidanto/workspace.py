@@ -1073,9 +1073,13 @@ def checkout_env() -> dict[str, str]:
 
 
 def commit_all(
-    worktree: os.PathLike[str] | str, message: str, *, runner: proc.Runner = proc.run
+    worktree: os.PathLike[str] | str, message: str, *, runner: proc.Runner = proc.run,
+    accept: Callable[[set[str]], None] | None = None,
 ) -> str | None:
     """Commit every change of a phase work tree; ``None`` when there is none.
+
+    ``accept`` is given the files the commit would hold, right before it is
+    made, and raises when they are not the ones that were meant.
 
     The hooks and the signing settings of the repository apply as its owner
     configured them; a refusal surfaces as :class:`GitError`. A hook runs in
@@ -1102,6 +1106,11 @@ def commit_all(
         )
     write = GitWrite(worktree, runner, env=hook_env())
     write.run(["add", "-A"])
+    if accept is not None:
+        listed = git.read_raw(["ls-files", "-z", "--cached"])
+        if not listed.ok:
+            raise GitError("the files of the next commit could not be listed")
+        accept({name for name in listed.stdout.split("\0") if name})
     staged = git.read_raw(["diff", "--cached", "--quiet"])
     if staged.returncode == 0:
         return None

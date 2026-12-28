@@ -145,6 +145,12 @@ class KeysTest(ConfigCase):
         "review.minor_rounds": ["0", "31"],
         "review.suggestions": ["report", "ignore"],
         "review.style": ["report", "ignore"],
+        "expert.effort": ["inherit", "low", "medium", "high", "xhigh", "max"],
+        "expert.specialization": ["auto", "off"],
+        "expert.prefer_different": ["on", "off"],
+        "expert.max_per_dispute": ["1", "2"],
+        "expert.experiments": ["on", "off"],
+        "expert.experiment_minutes": ["1", "15"],
         "reports.detail": ["brief", "standard", "detailed"],
         "reports.model_switches": ["on", "off"],
         "reports.recovery_time": ["on", "off"],
@@ -178,6 +184,12 @@ class KeysTest(ConfigCase):
         "review.minor_rounds": ["-1", "32", "all"],
         "review.suggestions": ["fix", "block"],
         "review.style": ["fix", "on"],
+        "expert.effort": ["ultra", "5"],
+        "expert.specialization": ["on", "security"],
+        "expert.prefer_different": ["yes"],
+        "expert.max_per_dispute": ["0", "3"],
+        "expert.experiments": ["1"],
+        "expert.experiment_minutes": ["0", "16"],
         "reports.detail": ["full", "verbose"],
         "reports.model_switches": ["brief"],
         "reports.recovery_time": ["2"],
@@ -564,6 +576,10 @@ class ReviewSettingsTest(ConfigCase):
         self.set("review.style", "report")
         self.assertEqual(self.stored()["schema"], 2)
         self.set("reports.detail", "brief")
+        self.assertEqual(self.stored()["schema"], 2)
+        self.set("expert.max_per_dispute", "1")
+        self.assertEqual(self.stored()["schema"], 3)
+        config.reset_key("expert.max_per_dispute", project=self.repo, home=self.home)
         self.assertEqual(self.stored()["schema"], 2)
         config.reset_key("review.style", project=self.repo, home=self.home)
         self.assertEqual(self.stored()["schema"], 1)

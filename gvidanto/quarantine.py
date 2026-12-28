@@ -35,7 +35,7 @@ ABOUT = "about.json"
 
 #: The names of the directories that are made this way: the checkout of a check, the snapshot of a review,
 #: the files a Planner reads.
-PREFIXES = ("verify-", "snapshot-", "reading-")
+PREFIXES = ("verify-", "snapshot-", "reading-", "probe-", "experiment-")
 #: How old a note must be when nobody can say whether its process still runs, in seconds.
 STALE_SECONDS = 24 * 3600.0
 

@@ -68,3 +68,14 @@ age speaks for waits for `doctor --fix`. Rolling a cut-off installation of
 the fallback back restores its files under `.claude/` of your project. The skill of the doctor does not
 pre-approve `--fix`. That proof is as good as what the system says about a
 process: a program with your account's rights can write such a note itself.
+
+Since version 0.5.0 an Expert may propose a test in a dispute. The module runs
+it only as a check the owner agreed to, inside `bwrap` with no network and
+nothing of the user in reach, and tries the isolation before every use, with a probe that also searches every process
+it can see for a variable the sandbox was started with. Memory, processes and
+the size of one file are limited; the number of files is not, so an experiment
+can fill the disk until its time ends, and a copy that could not be removed is
+named in the status. The kernel is shared, so a fault in it is a way out. A way
+out of that copy, or an experiment that runs where the isolation was not
+proven, is a vulnerability. The files an Implementer asks to rename or delete
+are moved by the module inside the work tree of the phase only.

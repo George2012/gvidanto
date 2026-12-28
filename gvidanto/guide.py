@@ -176,6 +176,19 @@ def _review(inputs: Mapping[str, Any]) -> list[str]:
     return lines
 
 
+def _effort(inputs: Mapping[str, Any]) -> list[str]:
+    """What the Manager is told about the effort of an expert; nothing when the run asks for none."""
+    effort = inputs.get("effort")
+    if not isinstance(effort, str):
+        return []
+    return [
+        f"The owner's settings ask for the effort `{effort}` for this subagent (`inputs.effort`). When the agent tool has "
+        "a parameter for the effort, pass that level, or the highest one the host offers below it. When it has none, "
+        "launch the subagent without it and say once that it runs at the effort of this session. Never change the "
+        "effort of the session, and never say that a level was used when you could not pass it."
+    ]
+
+
 def _agent(action: Mapping[str, Any], launcher_hint: str, session: str | None = None) -> list[str]:
     inputs = action["inputs"]
     role = actions.spec_for(action["action"]).role
@@ -185,6 +198,7 @@ def _agent(action: Mapping[str, Any], launcher_hint: str, session: str | None = 
         f"(use `{inputs.get('agent_fallback')}` when the plugin's agents are not listed). Never reuse a "
         "subagent of an earlier action.",
         *directive,
+        *_effort(inputs),
         *_review(inputs),
         "Give it exactly the text of `inputs.prompt` as its task and nothing else: no summary, no opinion, "
         "no expected result and nothing of this conversation.",

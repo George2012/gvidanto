@@ -118,7 +118,7 @@ you gave.
 - **Fix and re-review rounds with limits.** Blocking findings go back to the
   Implementer, the fix lands in the same pull request, and the new commit is
   reviewed again, at most four rounds a phase by default. A disputed finding
-  or a repeated failure goes to the Expert, and a phase that does not
+  or a repeated failure goes to the Expert (a grave one to two), and a phase that does not
   converge comes to you with its pull request open. Small findings that need
   not block are fixed along at first and then only reported.
 - **Pull requests and merges you control.** Pushing, opening a pull request

@@ -216,7 +216,7 @@ class SkillDefinitionsTest(unittest.TestCase):
         # The forms the skill may run are forms the command has, and the keys it names are all the keys.
         (forms,) = [block.split() and block.strip().splitlines() for block in fenced_blocks(body) if MODULE not in block]
         self.assertEqual({form.split()[0] for form in forms}, set(configcli.ACTIONS))
-        named = set(re.findall(r"`((?:models|roles|recovery|workflow|limits|review|reports)\.[a-z_]+)`", body))
+        named = set(re.findall(r"`((?:models|roles|recovery|workflow|limits|review|expert|reports)\.[a-z_]+)`", body))
         self.assertEqual(named, set(config.KEYS))
         # The arguments are named outside every command, and the hint names only options the command has.
         self.assertEqual(body.count("$ARGUMENTS"), 1)

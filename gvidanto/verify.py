@@ -291,7 +291,7 @@ def failure_label(check: dict[str, Any]) -> str:
     return f"check {check.get('id')}: {how}"
 
 
-def _remove(path: Path) -> str | None:
+def remove(path: Path) -> str | None:
     """Delete the temporary directory; the reason when it cannot be deleted."""
     reason = "unknown error"
     for attempt in range(REMOVE_ATTEMPTS):
@@ -339,10 +339,10 @@ def run_checks(
         tools = _tools(repo, runner)
         records = [_run_one(check, checkout, sha, env, tools, runner, clock, timer) for check in planned]
     except BaseException:
-        if _remove(temporary) is None:  # the first failure is the one to report
+        if remove(temporary) is None:  # the first failure is the one to report
             quarantine.made(temporary)
         raise
-    leftover = _remove(temporary)
+    leftover = remove(temporary)
     if leftover is None:
         quarantine.made(temporary)
     if leftover is not None:

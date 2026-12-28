@@ -455,11 +455,14 @@ class LocalStore:
         round: int,  # noqa: A002 - the name is part of the shared contract
         report: dict[str, Any],
         number: int | None = None,
+        attempt: int | None = None,
     ) -> Path:
         """Keep a review report under ``reviews/<phase>/<head>/<round>.json``.
 
         ``number`` is the pass of a round that has more than one: its report
-        is kept beside the other one as ``<round>-p<number>.json``.
+        is kept beside the other one as ``<round>-p<number>.json``. ``attempt``
+        numbers the report of a Reviewer that took the place of one that could
+        not judge the change: ``-t<attempt>`` before the suffix.
 
         A stored report is evidence: writing the same report again is
         accepted, a different one for the same round is a conflict.
@@ -474,6 +477,8 @@ class LocalStore:
             problems.append("round: expected a number from 1")
         if number is not None and (isinstance(number, bool) or not isinstance(number, int) or number < 1):
             problems.append("number: expected a number from 1")
+        if attempt is not None and (isinstance(attempt, bool) or not isinstance(attempt, int) or attempt < 1):
+            problems.append("attempt: expected a number from 1")
         if not isinstance(report, dict):
             problems.append("report: expected an object")
         else:
@@ -488,7 +493,7 @@ class LocalStore:
             raise ValidationError("the review report cannot be stored", problems=problems)
         text = _json_text(_redacted(report), "the review report")
         path = directory / "reviews" / phase_id / head_sha / (
-            f"{round}.json" if number is None else f"{round}-p{number}.json"
+            f"{round}" + (f"-p{number}" if number is not None else "") + (f"-t{attempt}" if attempt else "") + ".json"
         )
         with self._locked():
             found = _read_bytes(path)

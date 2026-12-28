@@ -69,7 +69,7 @@ class HandoverTest(unittest.TestCase):
         self.assertIn("Not carried over:", self.text)
         carried = "\n".join(self.result.carried)
         self.assertIn("phase P1 at stage FIX, pull request #1, review round 1", carried)
-        self.assertIn("open findings of the review: P1-R1, P2-R1", carried)
+        self.assertIn("open findings of the review: P1-R1", self.result.carried)
         self.assertIn("store: service branch gvidanto/_state/main", carried)
         self.assertIn("RESTORE      branch gvidanto/handover/p1", self.text)
         self.assertEqual(self.text.count("PREPARE_PHASE branch gvidanto/handover/p1"), 1)

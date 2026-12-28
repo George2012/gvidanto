@@ -66,13 +66,16 @@ reset
   `review.prefer_different`, `review.second_pass`, `review.simple`,
   `review.normal`, `review.complex`, `review.sensitive`,
   `review.max_rounds`, `review.minor_rounds`, `review.suggestions`,
-  `review.style`, `reports.detail`,
+  `review.style`, `expert.effort`, `expert.specialization`,
+  `expert.prefer_different`, `expert.max_per_dispute`, `expert.experiments`,
+  `expert.experiment_minutes`, `reports.detail`,
   `reports.model_switches`, `reports.recovery_time`.
 - `VALUE` is one word made only of small letters, digits, `_` and commas:
   model aliases (`fable`, `opus`, `sonnet`, `haiku`; a list is written
   `opus,sonnet` without spaces), `on` or `off`, `auto`, `strict`, `custom`,
   `merge`, `squash`, `rebase`, `required`, `adaptive`, `fixed`, `report`,
-  `ignore`, `brief`, `standard`, `detailed`,
+  `ignore`, `brief`, `standard`, `detailed`, `inherit`, `low`, `medium`,
+  `high`, `xhigh`, `max`,
   or a whole number.
 - `N` is a number of the menu, `TOKEN` sixteen characters of `0-9a-f`.
 
