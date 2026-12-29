@@ -14,13 +14,13 @@ import re
 import unittest
 from dataclasses import replace
 from pathlib import Path
-from typing import Iterator
+from typing import Any, Iterator
 from unittest import mock
 
 import _support  # noqa: F401
 import _plan_forms as forms
 
-from gvidanto import intake, plan as planning, reading
+from gvidanto import intake, plan as planning, planflow, reading
 
 
 def silent(text: str, question: str) -> list[str]:
@@ -37,6 +37,115 @@ def shown(text: str, found: intake.Detection | None = None) -> reading.Reading |
     if found.mode != "PLAN" and not found.ambiguous:
         return None
     return reading.read(text, file=True, found=found, proposed=found.mode != "PLAN")
+
+
+def question(text: str, request: str = "Carry out the plan", *, file: bool = True) -> dict[str, Any]:
+    """The question about a plan file and its request, or about a request alone, with what the state keeps of the reading."""
+    found, source = planflow.read_plan(request, text) if file else planflow.read_plan(text, None)
+    stored = planflow.with_reading(found, source, file=file)
+    state = {"request": {"text": request if file else text}, "detection": stored, "questions": [], "planning": {"asked": []},
+             "counters": {"survey_rounds": 0}, "mode": stored["mode"], "plan": None}
+    planflow.ask_stages(state)
+    asked, = state["questions"]
+    return {**asked, "reading": stored["reading"]}
+
+
+class RecommendedTest(unittest.TestCase):
+    """What is recommended, and that nothing is as long as only the owner can know."""
+
+    PLAN = ("# Garden", "", "## Phase 1: Soil", "", "Done when:", "- beds are dug", "", "## Phase 2: Planting", "", "Done when:",
+            "- seeds are in", "", "## Risks", "", "Rain.", "")
+
+    def test_right_only_when_nothing_else_stands_in_the_text(self) -> None:
+        self.assertEqual(question("\n".join(self.PLAN))["recommended"], "right")
+        peers = ("Harvest", "- Harvest", "**Harvest**", "## Harvest", "### Harvest", "# Harvest", "After that comes the harvest.", "`Harvest`",
+                 "| Harvest | x |", "> Harvest", "<!-- Harvest -->", "    Harvest", "3. Harvest", "Harvest: cut the crop", "**Goal:** harvest.")
+        for peer in peers:
+            for place in range(2, len(self.PLAN) + 1):
+                text = "\n".join([*self.PLAN[:place], "", peer, "", *self.PLAN[place:]])
+                with self.subTest(peer=peer, place=place):
+                    asked = question(text)
+                    self.assertIn("harvest", asked["text"].casefold())
+                    if asked["recommended"] != "right":
+                        continue
+                    if place > 12:  # below "Risks", which the owner reads as well
+                        self.assertNotRegex(peer, r"^#")
+                    else:  # one more criterion of a list of criteria, shown as one
+                        self.assertRegex(asked["text"], r'(?m)^  criterion \(line \d+\): .*[Hh]arvest')
+
+    def test_a_usual_section_that_says_when_is_a_doubt(self) -> None:
+        two = "## Phase 1: Soil\n\nDone when: a\n\n## Phase 2: Planting\n\nDone when: b\n\n"
+        for more in ("## Notes\n\nHarvest is finished when it is in.\n", "## Notes\n\nPhase 3: Harvest\n", "### Notes\n\nRain.\n",
+                     "## Notes\n\n### Harvest\n\nCut.\n"):
+            with self.subTest(more=more):
+                self.assertNotEqual(question(two + more)["recommended"], "right")
+
+    def test_a_second_label_marks_the_name_above_it(self) -> None:
+        first, last = "## Phase 1: Soil\n\nAcceptance criteria:\n- a\n\n", "## Phase 2: Planting\n\nAcceptance criteria:\n- b\n"
+        for name in ("Harvest", "Harvest:", "- Harvest", "4) Harvest", "**Harvest**", "### Harvest"):
+            text = f"{first}{name}\n\nAcceptance criteria:\n- c\n\n{last}"
+            with self.subTest(name=name):
+                asked = question(text)
+                self.assertEqual((asked["recommended"], asked["reading"]["split"]), ("split", [6]))
+        asked = question(f"# Garden\n\nHarvest\n\nAcceptance criteria:\n- c\n\n{first}{last}")
+        self.assertEqual((asked["recommended"], asked["reading"]["split"]), ("split", [3]))
+        self.assertIsNone(question(f"{first}Exit criteria:\n- c\n\n{last}")["recommended"])
+
+    def test_a_line_with_bold_in_it_is_never_cut_and_nothing_is_recommended_beside_a_cut_one(self) -> None:
+        many = "We talk about soil and beds and tools here. " * 30
+        for middle, cut in (("**Harvest** Cut the crop. ", False), ("The harvest is there. ", True)):
+            asked = question(f"## Phase 1: Soil\n\nDone when: a\n\n{many}{middle}{many}\n\n## Phase 2: Planting\n\nDone when: b\n")
+            self.assertEqual(("arvest" in asked["text"], "left out here" in asked["text"], asked["recommended"]), (not cut, cut, None))
+        split = "- Phase 1: Soil. Done when: a\n- Harvest. Done when: c\n"
+        for order, advice in (("Carry out the plan", "split"), (f"Carry out the plan. {many}{many}", None)):  # the request as well
+            self.assertEqual(question(split, order)["recommended"], advice)
+
+    def test_split_names_a_whole_series_or_is_not_offered(self) -> None:
+        series = question("# Roadmap\n\n## Now\n- login\n\n## Next\n- payments\n\n## Later\n- mobile app\n")
+        self.assertEqual((series["reading"]["split"], series["recommended"]), ([3, 6, 9], None))
+        self.assertEqual(question("# Plan\n\n## Overview\n\nx\n\n## Soil\n\ny\n\n## Beds\n\nz\n\n## Risks\n\nw\n")["reading"]["split"], [7, 11])
+        for text in ("- Dig\n- Notes\n- Sow\n", "## Dig\n\nx\n\n## Notes\n\ny\n\n## Sow\n\nz\n"):
+            self.assertEqual(question(text)["reading"]["split"], [])
+
+    def test_no_title_stands_there_twice(self) -> None:
+        for head in ("## {n}. {t}", "## {p} Phase {n}: {t}", "## {t} phase", "## Phase {n} – {t}", "### {n}) {t}", "- [ ] Phase {n}: {t}"):
+            text = "\n\n".join(head.format(n=n, t=title, p=picture) + f"\n\nDone when: c{n}" for n, title, picture in (
+                (1, "Discovery", "🚀"), (2, "Design", "🎨"), (3, "Launch", "✅")))
+            with self.subTest(head=head):
+                asked = question(text)
+                self.assertNotIn("other line", asked["text"])
+                self.assertNotIn("  text, ", asked["text"])
+                self.assertEqual(asked["recommended"], "right")
+
+    def test_a_request_is_split_only_with_a_criterion(self) -> None:
+        self.assertEqual(question("- P1: login fails\n- P2: typo in the footer\n", file=False)["recommended"], "text")
+        self.assertIn(question("- P1: login. Done when: it works\n- P2: typo. Done when: it is gone\n", file=False)["recommended"], ("split", "right"))
+
+    def test_of_a_plan_file_and_its_request_every_word_is_shown(self) -> None:
+        chance = random.Random(34)
+        names = ("Soil", "Planting", "Harvest", "Market day", "Récolte", "الحصاد", "收获")
+        orders = ("Carry out the plan", "Carry out docs/plan.md:", "Do it, and after it:", "", "First read this. Then begin.")
+        stages = ("Phase {n}: {t}", "- **Phase {n}** {t}", "{n}. {t}", "## Stage {n} - {t}", "| {n} | {t} |", "- {t}", "المرحلة {n}: {t}", "第{n}阶段：{t}",
+                  "- [ ] [P{n}: {t}](https://example.com/{n})", "> Milestone {n}: {t}", "{t}")
+        ends = ("", ". Done when: it is in", "\n\nAcceptance criteria:\n- it is counted", " — finished when dry", "\n\nWork.")
+        numbered = 0
+        for _ in range(1500):
+            file, more = ("\n".join(chance.choice(stages).format(n=n, t=chance.choice(names)) + chance.choice(ends)
+                                    for n in range(1, chance.randint(1, 5))) for _ in range(2))
+            request = f"{chance.choice(orders)}\n\n{more}".strip() or "Go"
+            with self.subTest(file=file, request=request):
+                asked = question(file or "x", request)
+                head, _, tail = asked["text"].partition("Phases that stand only in the request are not part of the plan")
+                if not tail:
+                    self.assertFalse(any(map(reading.numbered, request.split("\n"))))
+                    tail = asked["text"]
+                else:
+                    numbered += 1
+                    self.assertNotEqual(asked["recommended"], "right")
+                self.assertEqual(silent(request, head), [])
+                self.assertEqual(silent(file, tail), [])
+                self.assertEqual(asked["reading"]["source"], file or "x")
+        self.assertGreater(numbered, 1000)
 
 
 class NothingSilentTest(unittest.TestCase):
@@ -177,7 +286,7 @@ class NothingSilentTest(unittest.TestCase):
 
     def test_an_ordinary_plan_has_a_short_question(self) -> None:
         sizes = sorted(made.show().count("\n") + 1 for text in self.corpus() if (made := shown(text)) is not None)
-        self.assertLessEqual(sizes[len(sizes) // 2], 12)
+        self.assertLessEqual(sizes[len(sizes) // 2], 13)
         self.assertLessEqual(sizes[-1], 60)
 
 

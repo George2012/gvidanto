@@ -316,7 +316,11 @@ def _unread(state: dict[str, Any]) -> list[str]:
     """What the module did not understand in the supplied text; the Planner answers every entry."""
     every = state["detection"].get("unread") or []
     entries = [item for item in every if item["kind"] not in SOFT]
-    beside = [f"- {item['id']} (line {item['line']}): {squeeze(redact(item['text']))}" for item in every if item["kind"] in SOFT]
+    beside = []
+    for item in every:
+        if item["kind"] in SOFT:
+            where = "the request" if item.get("place") == "request" else f"line {item['line']}"
+            beside.append(f"- {item['id']} ({where}): {squeeze(redact(item['text']))}")
     text = [
         "## Read as text in the supplied document", "",
         "These parts of the document are in no phase: sections that hold no list or criterion the module reads, headings, "
@@ -350,7 +354,7 @@ def _unread(state: dict[str, Any]) -> list[str]:
 #: The one way from a line of the supplied plan to a phase of its own.
 _LINE_QUESTION = (
     "When you are sure that a line of the document begins a phase that is missing here, add no phase: return a question "
-    "with \"phase_line\" and the number of that line beside its id, text and reason. The module shows the owner the "
+    "with \"phase_line\" and the number of that line of it (never of the request) beside its id, text and reason. The module shows the owner the "
     "reading with that phase and its criteria, and you plan again after their answer."
 )
 #: What introduces the text of a stage that has criteria.
@@ -363,7 +367,7 @@ def _stages(state: dict[str, Any]) -> list[str]:
         "## The stages of the supplied plan (keep them)",
         "",
         "The user supplied a plan. Its stages stay as they are: the same identifiers, the same order, and "
-        "every criterion with its exact text and origin source. You do not add, drop, merge, split, rename "
+        "every criterion with its exact text and origin source, and mandatory. You do not add, drop, merge, split, rename "
         "or reorder a stage. A criterion you add yourself has origin added. What the text of a stage asks for beyond "
         "its criteria becomes a criterion of that phase, or an assumption that says why it does not.",
         *(["The owner confirmed this reading of it. " + _LINE_QUESTION] if confirmed(state) else []),

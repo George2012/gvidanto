@@ -1073,7 +1073,7 @@ class Engine(recovering.Recovery, Holding, PlanFlow, Evidence, Merging, Updating
                 project_id=project_id,
                 request_text=wanted["text"],
                 mode=detection.mode,
-                detection=planflow.with_reading(detection, source_text, file=planflow.from_file(found, plan_text),
+                detection=planflow.with_reading(detection, source_text, file=plan_text is not None,
                                                 mode=plan_mode["mode"]),
                 target=target,
                 now=now,

@@ -374,6 +374,8 @@ The question `M-reading-1` then says:
 
 ```
 Your plan was read as these 2 phases. Is that right?
+1 other line is read as text; only you know whether it is a phase.
+Your request says: "Carry out the plan"
 Maybe phases of their own, read as text now:
   line 3: "- Harvest. Finished when the crop is counted." (now in phase 2)
 Phase 1 ("Phase 1", line 1): "Soil"
@@ -387,23 +389,28 @@ It holds every phase with its title and its criteria word for word, and every ot
 line of your text in its own words, with its number: tasks, paragraphs, tables, code,
 comments, and what stands outside of the phases. Nothing is left out; a list of more
 than twelve plain items stands on one line, all of them, and only of a line of more
-than 2,000 signs the middle is left out, with the number of signs. A criterion says
+than 2,000 signs, with no bold in it and nothing that names a stage or a criterion, the
+middle is left out, with the number of signs. A criterion says
 under which name it stands when that is not the title of its phase. Read it. You
 answer with
 
 - "right": the plan has exactly these phases, and all the rest is text;
 - "split", with the numbers of the lines that would begin phases as well. It is
   offered when marked lines have a criterion or a "when" of their own, or when they are
-  no more than the phases that were read; more lines without one are most likely tasks;
+  no more than the phases that were read; more lines without one are most likely tasks.
+  In a text without phases it names all lines of one form ("Now", "Next", "Later");
 - "text": these are no phases. Your text is the description of the goal then, every
   line of it, and the phases are planned after a survey;
 - lines in words, for example `phase: 7, 12; text: 9`: the lines 7 and 12 begin
   phases, and line 9, read as a phase, is only text.
 
-One answer is recommended where the lines say which. "Right" never is while a line is
-marked, or while a title or a criterion "may hold more than one": a further sentence, a
-second "done when", or another numbered phase on the same line. A line is never cut in
-two: give each phase a line of its own in the plan, close the run and start again.
+"Right" is recommended only when nothing else stands in the text: titles, criteria, the
+title of the document, and usual sections such as "Risks" or "Notes". Any other line may
+be a phase in a form nobody foresaw, so the question counts these lines and recommends
+nothing, or "split" where a line has a criterion of its own. A title or a criterion that
+"may hold more than one" (a further sentence, a second "done when", or another numbered
+phase on the same line) is a doubt as well. A line is never cut in two:
+give each phase a line of its own in the plan, close the run and start again.
 
 A line that becomes a phase takes along what stands below it, up to the next line
 of its level, with the criteria there. After every change you see the new reading
@@ -411,12 +418,19 @@ once more, until you say that it is right. Only you can say so: "leave it to the
 Manager" is refused for this question, and the run waits for your answer.
 
 A file you give with `--plan` is always shown, also when nothing in it was recognised as
-a phase. So is a request that names numbered stages ("Phase 1", "P1", "M1") in two
-lines or more. Any other request is a goal and raises no such question.
+a phase, and it is the only source of the phases. When your request says more than to
+carry it out, the question begins with "Your request also says" and every line of it.
+Phases that stand only there are not part of the plan: put them into the plan file and
+start again, or confirm that they are not meant as phases. The check of the plan has to
+say what became of these lines too.
+
+Without a plan file, a request is shown in this way when two lines or more begin with a
+numbered stage ("Phase 1", "P1", "M1"). Any other request is a goal and raises no such
+question.
 
 The plan is then held to that reading: its phases in this order, with these titles
-and criteria. A plan that leaves one out, adds one, or puts a criterion into another
-phase is refused. When the Planner is sure that a phase was missed, it names the
+and criteria. A plan that leaves one out, adds one, puts a criterion into another phase
+or makes one optional is refused. When the Planner is sure that a phase was missed, it names the
 line, and you are asked with the reading that has this phase; you can keep the one
 you confirmed.
 
