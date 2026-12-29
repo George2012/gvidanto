@@ -67,7 +67,7 @@ A Claude Code plugin. The repository root is the plugin root.
 | `scripted.py`, `demo.py`, `handover.py` | Scripted stand-ins for the roles, the offline demo of two merged phases, and the handover of a run to a fresh clone and a new session. |
 | `package.py`, `acceptance.py` | The reproducible zip of the plugin; the offline acceptance scenarios with the network guard of `proc.py` on. |
 | `runindex.py` | Pure rules: whether the list of runs, the states and the journals agree, which run is provably open or closed, damaged journal lines, a state older than its journal, and the texts that say what to do (D-186). |
-| `locks.py` | Who holds a lock file: a running, an ended, a remote or an unknown process (D-161). |
+| `locks.py` | Who holds a lock file: a running, an ended, a remote or an unknown process (D-161); giving a lock back, only with its own token, also when the file cannot be removed (D-188). |
 | `quarantine.py`, `partial.py`, `repair.py` | Leftovers of interrupted commands: directories noted while they are made and moved aside; a phase work tree whose creation was cut off; the scan and the repairs of `doctor --fix` and of a start or resume (D-162, D-166). |
 | `beginning.py` | The directory of a run while its start stores it, and what a start left that was cut off (D-185). |
 | `writing.py` | The one way a file reaches the disk: every byte counted, whole or not at all, and what a killed process left (D-185). A test refuses a write that goes past it. |
@@ -140,7 +140,7 @@ rules of review rounds in `tests/test_routing.py`, disputes, replaced reviewers
 and file operations in `tests/test_engine_disputes.py`, `tests/test_defects.py`,
 `tests/test_experiments.py` and `tests/test_fileops.py`, the settings in
 `tests/test_config.py` and `tests/test_configcli.py`, the hooks in
-`tests/test_hooks.py`, the writer in `tests/test_writing.py` and real processes on a full disk or killed in the
+`tests/test_hooks.py`, the release of locks in `tests/test_lock_release.py`, the writer in `tests/test_writing.py` and real processes on a full disk or killed in the
 middle in `tests/test_full_disk.py`. A new engine
 test goes into the module of its behaviour, and no source file reaches 256 KiB: the plugin directory flags
 such a file for review, and a test keeps the limit.

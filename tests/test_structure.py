@@ -62,7 +62,7 @@ class InventedLabelsTest(unittest.TestCase):
             "Toleo la kwanza: udongo\nToleo la pili: kupanda\nToleo la tatu: mavuno\n",
             "## Udongo\n\n- chimba\n\n## Kupanda\n\n- panda\n", "Soil\nZadania: dig\nHotovo: dug\n\nPlanting\nZadania: sow\nHotovo: sown\n",
             "- Soil\n  - dig\n- Planting\n  - sow\n", "| Toleo | Kazi |\n|---|---|\n| Udongo | chimba |\n| Mavuno | kata |\n",
-            "- Soil. Hotovo: dug\n- Planting. Hotovo: sown\n", "1. Sürüm: toprak\n2. Sürüm: ekim\n", "1st drop: soil\n2nd drop: planting\n", "Release 1: Soil. Release 2: Planting.",
+            "- Soil. Hotovo: dug\n- Planting. Hotovo: sown\n", "1. Sürüm: toprak\n2. Sürüm: ekim\n", "**1. Aşama** toprak\n\n**2. Aşama** ekim\n", "1. Aşama - toprak\n2. Aşama - ekim\n", "1st drop: soil\n2nd drop: planting\n", "Release 1: Soil. Release 2: Planting.",
         ):
             with self.subTest(text):
                 self.assertTrue(reading.speaks_of_stages(text))

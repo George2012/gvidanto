@@ -318,7 +318,7 @@ files, hooks. Evidence is simulated and labelled so.
 ### P12 Corrections and continuity (version 0.5.0)
 
 Scope: the approved findings F01 to F43 and the requirements ordered with
-them (version 0.5.0, D-128 to D-187; the numbers D-159, D-160, D-177 and D-178 are not used): merging on proven facts only, going on
+them (version 0.5.0, D-128 to D-188; the numbers D-159, D-160, D-177 and D-178 are not used): merging on proven facts only, going on
 after changes from outside, plans kept and checked, waits at a usage limit,
 reviews and disputes that end, leftovers of interrupted commands, and a
 history of runs. [COVERAGE-0.5.0.md](COVERAGE-0.5.0.md) has one row for

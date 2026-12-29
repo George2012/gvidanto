@@ -483,7 +483,11 @@ class SectionsTest(Scenario):
     #: A plan of three stages pasted as the request: label, small labels, and whether the module knows the word for "done".
     PASTED = (("Phase {}", "Tasks", "Done when", True), ("Release {}", "Tasks", "Done when", True), ("Sürüm {}", "Görevler", "Bitti sayılır", False),
               ("Toleo {}", "Kazi", "Imekamilika", False), ("გამოშვება {}", "ამოცანები", "მზადაა", False), ("வெளியீடு {}", "பணிகள்", "முடிந்தது", False),
-              ("第{}弾", "作業", "完了", False), ("إطلاقة {}", "مهام", "انتهى", False))
+              ("第{}弾", "作業", "完了", False), ("إطلاقة {}", "مهام", "انتهى", False),
+              # the examples of the independent review of c3fbbda
+              ("Week {}", "Tasks", "Done when", True), ("Giai đoạn {}", "Việc", "Xong", False), ("단계 {}", "작업", "끝", False),
+              ("{}단계", "작업", "끝", False), ("Φάση {}", "Εργασίες", "Τέλος", False), ("{}. Aşama", "İşler", "Bitti", False),
+              ("Aşama {}", "İşler", "Bitti", False))
     STAGES = (("Soil", "Dig the beds", "beds are dug"), ("Planting", "Sow the seeds", "seeds are in"), ("Harvest", "Cut the crop", "crop is counted"))
 
     def pasted(self, label: str, tasks: str, done: str) -> Any:

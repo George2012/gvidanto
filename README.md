@@ -986,7 +986,9 @@ of a public repository.
   which then gets one review instead of two, and it can see one where there
   is none. That two reviews are independent rests on new contexts and on
   what each brief holds, not on a technical barrier between them.
-- Not yet run for real: a real Claude usage limit, wake-ups by
+- The hooks of 0.4.0 ignore a run of 0.5.0 without a word, so a session that still
+  has 0.4.0 loaded records no usage limit for it. Restart your sessions after an update.
+- Not yet run for real: a real Claude usage limit and the recovery from it, wake-ups by
   pull-request events, a local scheduled task, a hosted CI system on a commit
   of a run, required approvals, and macOS. The verification
   report says what ran and what did not. The module's merge on GitHub ran

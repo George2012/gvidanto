@@ -128,6 +128,15 @@ place that continues a run before you start one. The settings and the hooks
 of 0.3.0 mean nothing to 0.2.0 and earlier: they read no settings and have
 no hooks.
 
+**An older plugin in the session, a newer run in the project.** The hooks that run are
+those of the plugin version the session loaded. The hooks of 0.4.0 cannot read a run of
+0.5.0 and ignore it without a word: they end with exit code 0, print nothing and record
+no usage limit. A session that was open during the update, or another computer that still
+has 0.4.0, therefore leaves such a run without a recorded limit. Restart every session
+after the update, check it with `/gvidanto:version`, and record a limit yourself where
+one was missed ("I hit the usage limit, reset at ..."). That a run recovers by itself from
+a real usage limit your sessions share has not been verified with any version.
+
 **The settings on a roll-back to 0.4.0.** A settings file that holds a key
 new in 0.5.0 is written in its schema 3, which 0.4.0 does not read: it
 refuses a start rather than guess. Reset those keys with 0.5.0 before you

@@ -1040,6 +1040,13 @@ git config core.ignorecase
 py -m unittest discover -s tests -p "test_fileops.py"
 ```
 
+A lock that another program has open (D-188). Expected: no test is skipped,
+and all pass. This has not run on any Windows machine yet:
+
+```powershell
+py -m unittest discover -v -s tests -p "test_lock_release.py"
+```
+
 Tests that make symbolic links are skipped where the account may not create
 them (Developer Mode off), and those of the sandbox and of `/proc` are skipped
 on Windows. Report the number of skipped tests with their reasons

@@ -64,6 +64,21 @@ def counter(text: str) -> tuple[tuple[str, str], str] | None:
     return None
 
 
+def _ordinal(raw: str) -> tuple[tuple[str, str], str] | None:
+    """The label behind a number with a full stop, where that makes an ordinal of it: "1. Sürüm: ...", "**2. Aşama** ..."."""
+    found = _ORDINAL.match(raw)
+    if found is None:
+        return None
+    rest = raw[found.end():]
+    ends = [match for match in (re.search(r"\*\*|__", rest), _ENDS.search(rest)) if match is not None and match.start()]
+    if not ends:
+        return None
+    label = rest[:min(match.start() for match in ends)].casefold().split()
+    if not 0 < len(label) <= LABEL_WORDS or not any(sign.isalpha() for sign in "".join(label)):
+        return None
+    return ("", " ".join(label)), found[1]
+
+
 def small_label(text: str) -> str | None:
     """A label at the beginning of a line that ends with a colon: "Tasks:", "Bitti sayılır: ..."."""
     found = re.match(r"([^:：]{1,60}?)\s*[:：](?=\s|$|\D)", text)
@@ -94,8 +109,8 @@ def repeated(
     counted: dict[tuple[str, str], list[tuple[Any, str]]] = {}
     for row in lines:
         found = counter(words(row.raw)) if row.kind != "table" else None
-        if found is None and row.kind != "table" and (ordinal := _ORDINAL.match(row.raw)) and (name := small_label(words(row.raw))):
-            found = ("", name), ordinal[1]  # "1. Sürüm: ...", where the full stop makes an ordinal of the number
+        if found is None and row.kind != "table":
+            found = _ordinal(row.raw)
         if found is not None:
             counted.setdefault(found[0], []).append((row, found[1]))
     groups = []
