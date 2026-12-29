@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import dataclasses
 import hashlib
+import itertools
 import json
 import os
 import random
@@ -19,9 +20,11 @@ from pathlib import Path
 from typing import Any
 
 import _support
+import _plan_forms as forms
 from _support import FakeRunner, Reply, git_args, real_git
 
 from gvidanto import briefs, intake, plan as planning, planflow, planreview, proc, stagewords, state
+from gvidanto.criterion import split_tail
 from gvidanto.errors import SourceMissing, ToolMissing, ValidationError
 
 EXAMPLE_TABLE = """The plan for the report export:
@@ -317,6 +320,7 @@ class StageTest(unittest.TestCase):
                     "title": "CSV generation honouring current rights and filters",
                     "criteria": ["Tests exclude foreign rows and cover the header of an empty file"],
                     "line": 5,
+                    "at": [5],
                 },
                 {
                     "id": "P2",
@@ -324,6 +328,7 @@ class StageTest(unittest.TestCase):
                     "title": "Download from the report screen",
                     "criteria": ["An end-to-end test compares the downloaded CSV with the expected data"],
                     "line": 6,
+                    "at": [6],
                 },
             ],
         )
@@ -340,7 +345,7 @@ class StageTest(unittest.TestCase):
             [stage.to_dict() for stage in found.stages],
             [
                 {"id": "P1", "label": "1", "title": "Экспорт", "criteria": ["Тесты проходят"],
-                 "line": 3},
+                 "line": 3, "at": [3]},
                 {"id": "P2", "label": "2", "title": "Кнопка", "criteria": [], "line": 4},
             ],
         )
@@ -518,6 +523,7 @@ class StageTest(unittest.TestCase):
                         "title": "CSV generation",
                         "criteria": ["The header is kept for an empty result", "Foreign rows are excluded"],
                         "line": 5,
+                        "at": [9, 10],
                         "text": HEADINGS_EN.partition("## Phase 1: CSV generation\n")[2].partition("## Phase 2")[0].strip("\n"),
                     },
                     {"id": "P2", "label": "Phase 2", "title": "Download", "criteria": [], "line": 12, "text": "Add the button to the report screen."},
@@ -1090,6 +1096,215 @@ class AmbiguousStagesTest(unittest.TestCase):
                 self.assertNotIn("ambiguous", found.to_dict())
                 self.assertEqual(found.peers, [])
 
+
+
+class PeersTest(unittest.TestCase):
+    """What stands beside the phases like one of them is never the text or the criterion of the phase before it: it is a
+    phase, or a question names it with its own title and criterion, and as a phase it takes its criterion along."""
+
+    def test_a_phase_without_its_marker_in_every_form_and_language(self) -> None:
+        tried = 0
+        for language in forms.LANGUAGES:
+            with self.subTest(language=language):
+                bad = []
+                for case in forms.cases(language, sizes=(3, 4) if language == "en" else (3,)):
+                    tried += 1
+                    fault = forms.fault(forms.written(case), case)
+                    if fault is not None:
+                        bad.append((case, fault))
+                self.assertEqual(bad[:5], [], len(bad))
+        self.assertGreater(tried, 25_000)
+
+    def test_what_stands_around_the_phases_changes_nothing(self) -> None:
+        tried = 0
+        for language in ("en", "ru", "ar", "he"):
+            for how in forms.AROUND:
+                bad = []
+                for case in forms.cases(language):
+                    if case.separator not in ("stop", "dash", "bracket") or case.style == "bold label":
+                        continue
+                    text = forms.around(forms.written(case), how, case)
+                    if text is None:
+                        continue
+                    tried += 1
+                    fault = forms.fault(text, case)
+                    if fault is not None:
+                        bad.append((case, fault))
+                with self.subTest(language=language, around=how):
+                    self.assertEqual(bad[:5], [], len(bad))
+        self.assertGreater(tried, 5000)
+
+    def test_a_phase_of_the_corpus_that_loses_its_marker_is_asked_about(self) -> None:
+        with open(Path(__file__).with_name("plan_corpus.json"), encoding="utf-8") as handle:
+            corpus = json.load(handle)
+        tried = 0
+        for entry in corpus:
+            found = intake.detect(entry["text"], from_plan_flag=True)
+            if found.mode != "PLAN" or len(found.stages) < 2 or found.ambiguous or found.peers:
+                continue
+            if entry["name"] == "crit grouped by phase":
+                continue  # its criteria stand in another section, below its number, and not with it
+            lines = entry["text"].replace("\r", "").split("\n")
+            for stage in found.stages:
+                before, label, behind = lines[stage.line - 1].partition(stage.label)
+                if not stage.criteria or not stage.title or stage.title not in behind or "|" in before + behind:
+                    continue
+                bare = before + re.sub(r"^\s*[:：.)–—-]+\s*", "", behind).lstrip()
+                text = "\n".join([*lines[:stage.line - 1], bare, *lines[stage.line:]])
+                name = stage.title.split(":")[0]
+                tried += 1
+                with self.subTest(document=entry["name"], title=stage.title):
+                    again = intake.detect(text, from_plan_flag=True)
+                    kept = [other.criteria for other in again.stages if name in other.title]
+                    self.assertTrue(name in forms.questions(again) or kept == [stage.criteria], forms.shape(again.stages))
+        self.assertGreater(tried, 250)
+
+    HEADS = (("Phase", "Name", "Done when"), ("#", "Phase", "Done when"), ("Stage", "Title", "Acceptance criteria"),
+             ("Étape", "Nom", "Terminé quand"), ("المرحلة", "الاسم", "تم عندما"), ("שלב", "שם", "הושלם כאשר"),
+             ("Этап", "Название", "Готово, когда"), ("Phase", "Owner", "Name", "Done when"))
+    ROWS = (("1", "Soil", "c0 holds"), ("2", "Planting", "c1 holds"), ("3", "Harvest", "c2 holds"))
+    WANTED = [("Soil", ["c0 holds"]), ("Planting", ["c1 holds"]), ("Harvest", ["c2 holds"])]
+    OPEN = ("TBD", "tbd", "-", "–", "—", "--", "?", "…", "...", "n/a", "N/A", "to be defined", "T.B.D.", "`TBD`", "**TBD**")
+
+    def rows(self, head: tuple[str, ...]) -> list[list[str]]:
+        return [[row[0], ("Ann", "Bob")[number % 2], *row[1:]] if len(head) == 4 else list(row)
+                for number, row in enumerate(self.ROWS)]
+
+    def read(self, rows: list[list[str]]) -> intake.Detection:
+        return intake.detect(forms.table([rows[0], ["---"] * len(rows[0]), *rows[1:]]), from_plan_flag=True)
+
+    def test_the_columns_of_a_table_may_stand_in_any_order(self) -> None:
+        for head in self.HEADS:
+            for order in itertools.permutations(range(len(head))):
+                with self.subTest(head=[head[place] for place in order]):
+                    found = self.read([[row[place] for place in order] for row in (list(head), *self.rows(head))])
+                    self.assertEqual(forms.shape(forms.agreed(found)), self.WANTED)
+
+    def test_a_repeated_head_a_rule_and_an_empty_row_are_no_phases(self) -> None:
+        for head in self.HEADS:
+            width = len(head)
+            for noise in ([list(head)], [["---"] * width], [list(head), ["---"] * width], [[""] * width], [["-"] * width],
+                          [[f"**{cell}**" for cell in head]], [[cell.upper() for cell in head]], [[":---:"] * width]):
+                for place in range(4):
+                    rows = self.rows(head)
+                    with self.subTest(head=head, noise=noise, place=place):
+                        found = self.read([list(head), *rows[:place], *noise, *rows[place:]])
+                        self.assertEqual((forms.shape(found.stages), forms.questions(found)), (self.WANTED, ""))
+        two = "| Phase | Name | Done when |\n|---|---|---|\n| 1 | Soil | a |\n| Phase | Title | Acceptance |\n|---|---|---|\n| 2 | Planting | b |\n"
+        self.assertEqual(forms.shape(intake.detect(two).stages), [("Soil", ["a"]), ("Planting", ["b"])])
+
+    def test_a_row_that_goes_on_belongs_to_the_row_before_it(self) -> None:
+        found = self.read([["#", "Phase", "Done when"], ["1", "Soil", "a"], ["", "", ""], ["2", "Planting", "b"], ["", "", "and c"],
+                           ["3", "Harvest", "d"]])
+        self.assertEqual(forms.shape(found.stages), [("Soil", ["a"]), ("Planting", ["b", "and c"]), ("Harvest", ["d"])])
+
+    def test_a_number_that_comes_twice_with_another_name_is_asked_about(self) -> None:
+        for text in ("| # | Phase | Done when |\n|---|---|---|\n| 1 | Soil | a |\n| 1 | Harvest | b |\n| 2 | Sale | c |\n",
+                     "| Phase | Done when |\n|---|---|\n| Phase 1: Soil | a |\n| Phase 1: Harvest | b |\n| Phase 2: Sale | c |\n"):
+            with self.subTest(text=text):
+                found = intake.detect(text)
+                self.assertEqual([(item["title"], item["criteria"]) for item in found.ambiguous], [("Harvest", ["b"])])
+                self.assertEqual(forms.shape(found.alternative), [("Soil", ["a"]), ("Harvest", ["b"]), ("Sale", ["c"])])
+
+    def test_a_placeholder_is_no_number_no_title_and_no_criterion(self) -> None:
+        for head in self.HEADS:
+            for number in range(3):
+                for sign in (*self.OPEN, ""):
+                    for part, column in (("number", 0), ("title", len(head) - 2), ("criterion", len(head) - 1)):
+                        rows = self.rows(head)
+                        rows[number][column] = sign
+                        with self.subTest(head=head, number=number, sign=sign, part=part):
+                            self.open_part(self.read([list(head), *rows]), number, part, head[-1])
+        for lead, indent in (("- ", "  "), ("1. ", "   "), ("## ", ""), ("**", ""), ("", "")):
+            for number in range(3):
+                for sign in self.OPEN:
+                    for part in ("number", "title", "criterion"):
+                        lines = []
+                        for place, (count, title, said) in enumerate(self.ROWS):
+                            if place == number:
+                                count, title, said = (sign if part == name else value for name, value in (
+                                    ("number", count), ("title", title), ("criterion", said)))
+                            name = f"Phase {count}: {title}"
+                            lines += [f"**{name}**" if lead == "**" else lead + name, f"{indent}Done when: {said}", ""]
+                        with self.subTest(lead=lead, number=number, sign=sign, part=part):
+                            self.open_part(intake.detect("\n".join(lines), from_plan_flag=True), number, part, "still open")
+
+    def open_part(self, found: intake.Detection, number: int, part: str, named: str) -> None:
+        wanted: list[tuple[str, list[str]]] = [(title, list(criteria)) for title, criteria in self.WANTED]
+        title, criteria = wanted[number]
+        if part != "number":
+            wanted[number] = ("", criteria) if part == "title" else (title, [])
+        self.assertEqual(forms.shape(forms.agreed(found)), wanted)
+        if part == "number":
+            self.assertTrue(title in forms.questions(found) or (title, criteria) in forms.shape(found.stages))
+        elif part == "title":
+            self.assertIn(criteria[0], forms.questions(found))
+        else:
+            self.assertIn(named, "".join(item["text"] for item in [*found.unread, *found.alternative_unread]))
+
+    def test_a_milestone_above_the_phases_neither_vanishes_nor_takes_over(self) -> None:
+        phases = "## Phase 1: Soil\n\nDone when:\n- a\n\n## Phase 2: Planting\n\nDone when:\n- b\n\n"
+        for word in ("Milestone", "Part", "Stage"):
+            with self.subTest(word=word):
+                found = intake.detect(f"# {word} 2: Payments\n\n{phases}")
+                self.assertEqual(forms.shape(found.stages), [("Soil", ["a"]), ("Planting", ["b"])])
+                self.assertIn(f"{word} 2: Payments", found.unread[0]["text"])
+                self.assertEqual(forms.questions(found), "")
+                # One with a criterion and no phase of its own may be a phase: it is asked about with both.
+                found = intake.detect(f"# {word} 1: Base\n\n{phases}# {word} 2: Payments\n\nDone when:\n- money moves\n")
+                self.assertEqual(forms.shape(found.stages), [("Soil", ["a"]), ("Planting", ["b"])])
+                for part in (f"{word} 2: Payments", "money moves"):
+                    self.assertIn(part, forms.questions(found))
+        found = intake.detect("# Milestone 2: Payments\nDone when: money moves\n\n" + phases)
+        self.assertEqual(forms.shape(found.stages), [("Soil", ["a"]), ("Planting", ["b"])])
+        self.assertIn(("criteria", None, "money moves"), [(item["kind"], item["stage"], item["text"]) for item in found.unread])
+        self.assertEqual(forms.shape(intake.detect(
+            "# Phase 1: A\n\n## Step 1: x\n\n## Step 2: y\n\n# Phase 2: B\n\n## Step 1: z\n").stages), [("A", []), ("B", [])])
+
+    def test_the_name_in_front_of_a_criterion_is_never_dropped(self) -> None:
+        for text, head, said in (
+            ("Harvest. Done when: c", "Harvest", "c"), ("**Harvest.** Done when: c", "**Harvest**", "c"),
+            ("**Harvest** – *Done when:* c", "**Harvest**", "c"), ("**Harvest. Done when: c**", "**Harvest**", "c"),
+            ("Harvest. **Done when:** **c** x", "Harvest", "**c** x"), ("Harvest (done when: c (d)) in May", "Harvest in May", "c (d)"),
+            ("Harvest done when: c", "Harvest", "c"), ("Harvest - Done when - c", "Harvest", "c"), ("收获验收标准：c", "收获", "c"),
+            ("Harvest. Done when:", "Harvest", ""), ("Phase 1 acceptance criteria: a", "Phase 1", "a"),
+        ):
+            with self.subTest(text=text):
+                found = split_tail(text)
+                assert found is not None
+                self.assertEqual((found.head, found.said), (head, said))
+        for text in ("Done when: c", "Acceptance criteria for this phase: c", "Overall acceptance criteria: c",
+                     "The page is done when all pass", "Water is dear. We are done when we are tired: that is a joke.",
+                     "After that there is the barn rehearsal, done when no booking is lost."):
+            self.assertIsNone(split_tail(text), text)
+        # A task inside a phase that says its own criterion: the criterion is one of the phase, the name stays in a row.
+        found = intake.detect("## Phase 1: A\n\n- Write the parser. Done when: all files parse\n\n## Phase 2: B\n\nDone when:\n- b\n")
+        self.assertEqual(found.stages[0].criteria, ["all files parse"])
+        self.assertIn("Write the parser", found.unread[0]["text"])
+        self.assertEqual(forms.questions(found), "")
+
+    def test_ordinary_text_becomes_no_phase(self) -> None:
+        body = "## Phase 1: Soil\n\nDone when:\n- a\n\n## Phase 2: Planting\n\nDone when:\n- b\n\n"
+        items = "- Phase 1: Soil. Done when:\n  - pH is right. It holds\n  - Fence stands\n- Phase 2: Planting. Done when:\n  - rows\n"
+        for text in (body + "## Notes\n\nWater is dear. We are done when we are tired: that is a joke.\n",
+                     body + "The work ends in May. Everybody is glad.\n", "The farm grows.\n\n" + body,
+                     items, items + "- Risks\n", items + "\nWe sell what grows. It takes a year.\n",
+                     body.replace("Done when:\n- a", "- dig\n- rake\n\nDone when:\n- a")):
+            with self.subTest(text=text):
+                found = intake.detect(text, from_plan_flag=True)
+                self.assertEqual([stage.title for stage in found.stages], ["Soil", "Planting"])
+                self.assertEqual(forms.questions(found), "")
+
+    def test_digits_and_marks_of_direction(self) -> None:
+        found = intake.detect("## \u200fשלב\u200f 1\u200f: אדמה\n\nהושלם כאשר:\n- a\n\n## שלב ב': שתילה\n\nהושלם כאשר:\n- b\n")
+        self.assertEqual([(stage.id, stage.title, stage.criteria) for stage in found.stages], [("P1", "אדמה", ["a"]), ("P2", "שתילה", ["b"])])
+        for text in ("- المرحلة ١: التربة. تم عندما: خلال ٣ أيام\n- المرحلة ٢: الزراعة. تم عندما: b\n",
+                     "١. المرحلة ١: التربة. تم عندما: خلال ٣ أيام\n٢. المرحلة ۲: الزراعة. تم عندما: b\n",
+                     "## المرحلة الأولى: التربة\n\nمعايير القبول:\n- خلال ٣ أيام\n\n## المرحلة الثانية: الزراعة\n\nمعايير القبول:\n- b\n"):
+            with self.subTest(text=text):
+                found = intake.detect(text)  # the criterion keeps its own digits
+                self.assertEqual([(stage.id, stage.title, stage.criteria) for stage in found.stages],
+                                 [("P1", "التربة", ["خلال ٣ أيام"]), ("P2", "الزراعة", ["b"])])
 
 
 class CorpusTest(unittest.TestCase):

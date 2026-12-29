@@ -358,7 +358,7 @@ class SourceRulesTest(unittest.TestCase):
         allowed = set(sys.stdlib_module_names) | {"gvidanto"}
         for path in python_sources():
             if path.parts[-2] == "tests":
-                allowed_here = allowed | {"_support", "_engine_support"}
+                allowed_here = allowed | {"_support", "_engine_support", "_plan_forms"}
             else:
                 allowed_here = allowed
             tree = ast.parse(path.read_text(encoding="utf-8"))

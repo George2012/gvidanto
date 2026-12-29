@@ -357,7 +357,7 @@ questions instead of assumptions. A numbered list of wishes is a goal, not a
 plan, and the steps of a defect report ("Steps to reproduce") are not phases.
 
 The stage words are known in English, German, French, Spanish, Portuguese,
-Italian, Polish, Ukrainian, Russian, Chinese and Japanese. An ordinal counts
+Italian, Polish, Ukrainian, Russian, Chinese, Japanese, Arabic and Hebrew. An ordinal counts
 like a number ("Final phase: Launch"), and in a table with a column of phases
 every row is one, also a row that only has a name such as "User testing".
 
@@ -381,6 +381,27 @@ what became of each one, and a report that leaves one out is refused. In a table
 row with a number and no name, or a name and no number, is asked about, and an
 empty cell of criteria is named. A table about something else, such as files or
 commands, is no plan beside phases you marked.
+
+What stands beside your phases in the same form as they do is never taken for the
+text of the phase before it. In
+
+```
+- Phase 1: Soil. Done when: the beds are dug
+- Phase 2: Planting. Done when: the seeds are in
+- Harvest. Done when: the crop is in
+```
+
+you are asked whether "Harvest" is a phase, with its criterion in the question.
+As a phase it takes the criterion along; a plan that leaves it with "Planting" is
+refused. This holds between, before and behind the phases, for items, lines, bold
+lines, headings and rows, whatever stands between the name and "Done when" (a full
+stop, a dash, a bracket, the next line), and for the words for it in every language
+above. When you say later, in an answer to the Planner, that a part of a phase is a
+phase of its own, its criteria move with it. A cell or a criterion that only says
+"TBD", "n/a", "?" or a dash is open: the row without a name is asked about, and an
+open criterion is named and never checked as one. A head that a table repeats is no
+phase, the columns may stand in any order, and "# Milestone 2" above "## Phase 1"
+and "## Phase 2" holds the phases and is none, unless you say so.
 
 The same holds for a heading on another level or below another heading, for a
 bold line and for a short line of its own between your phases, and beside phases
