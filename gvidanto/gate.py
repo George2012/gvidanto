@@ -114,6 +114,8 @@ class Expected:
     paused: bool
     #: The answer for every right, already compared with scope and time (``gvidanto/grants.py``).
     permits: Mapping[str, Permit]
+    #: No local command checked the code of this change: only a remote result that succeeded does (F06).
+    remote_needed: bool = False
     #: Who opened the pull request, as the run recorded it when it opened it; ``None`` when not recorded.
     author: str | None = None
 
@@ -214,6 +216,21 @@ def _right(refusals: list[Refusal], permits: Mapping[str, Permit], kind: str, mi
         code = missing_code
     text = found.text if found is not None else kind + ": the owner has not decided about it"
     refusals.append(Refusal(code, f"{what}: {text}", right=kind))
+
+
+#: Remote outcomes that have a reason of their own, or are not final: whether something proves the code comes later.
+_UNDECIDED = (
+    ciwait.PENDING, ciwait.FAILURE, ciwait.REQUIRED_MISSING, ciwait.ACCESS_DENIED, ciwait.UNAVAILABLE, ciwait.NOT_REPORTED,
+    ciwait.AMBIGUOUS,
+)
+
+
+def _proven(results: ciwait.Results) -> bool:
+    """Whether something ran on this commit and succeeded: a check that was skipped or a bare status proves nothing."""
+    return any(
+        item.kind == "check_run" and item.detail == "success" and (item.required or item.source == "github-actions")
+        for item in results.items
+    )
 
 
 def decide(expected: Expected, observed: Observed) -> Decision:
@@ -341,6 +358,10 @@ def decide(expected: Expected, observed: Observed) -> Decision:
             refuse(CI_DENIED, results.reason)
         else:
             refuse(ENDPOINT_UNAVAILABLE, f"remote results: {results.reason}")
+
+    if expected.remote_needed and results is not None and outcome not in _UNDECIDED and not _proven(results):
+        refuse(NO_CHECKS, "no local command checked the code of this change, and no check run of a workflow or of a "
+                          "required check succeeded on it")
 
     rules = observed.rules
     if rules is not None:

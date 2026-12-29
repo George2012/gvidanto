@@ -507,7 +507,8 @@ class PlanBriefTest(unittest.TestCase):
         )
         source = PROJECT + "/.gvidanto/projects/demo-1/source-plan.md"
         text = briefs.plan(state, {**READ, "source_plan": source})
-        self.assertIn(f"- The supplied plan, as it was when the run started (read it in full): {source}", text)
+        self.assertIn(f"- The document the user supplied, as it was when the run started. Read it in full; every requirement in it "
+                      f"counts, also one no heading or list marks: {source}", text)
         self.assertIn("- Input mode: PLAN", text)
         stages = section(text, "The stages of the supplied plan (keep them)")
         self.assertIn("You do not add, drop, merge, split, rename or reorder a stage.", stages)

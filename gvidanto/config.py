@@ -39,6 +39,7 @@ from gvidanto.state import (
     LOOP_BOUNDS,
     LOOP_DEFAULTS,
     MERGE_METHODS,
+    PLAN_MODES,
     RETENTION_BOUNDS,
     TARGET_CHECKS,
 )
@@ -123,6 +124,8 @@ SPEC: dict[str, tuple[str, Any]] = {
     "recovery.long_interval_minutes": ("number", models.RECOVERY_BOUNDS["long_interval_minutes"]),
     "recovery.max_wait_days": ("number", models.RECOVERY_BOUNDS["max_wait_days"]),
     "recovery.reset_margin_minutes": ("number", models.RECOVERY_BOUNDS["reset_margin_minutes"]),
+    "plan.mode": ("choice", PLAN_MODES),
+    "plan.review": ("switch", None),
     "workflow.merge_method": ("choice", _MERGE),
     "workflow.target_checks": ("choice", TARGET_CHECKS),
     **{f"limits.{name}": ("number", bounds) for name, bounds in LOOP_BOUNDS.items()},
@@ -152,6 +155,7 @@ REVIEW_KEYS = tuple(key for key in KEYS if key.startswith("review."))
 EXPERT_KEYS = tuple(key for key in KEYS if key.startswith("expert."))
 #: The keys version 0.5.0 added: a layer that sets one of them is written in schema 3.
 KEYS_SINCE_3: frozenset[str] = frozenset({
+    "plan.mode", "plan.review",
     "recovery.intervals", "recovery.long_interval_minutes", "recovery.max_wait_days", "recovery.reset_margin_minutes",
     *EXPERT_KEYS, "reports.timezone", "history.retention_days", "history.detail",
 })
@@ -177,6 +181,8 @@ DEFAULTS: dict[str, Any] = {
     "recovery.long_interval_minutes": models.RECOVERY_DEFAULTS["long_interval_minutes"],
     "recovery.max_wait_days": models.RECOVERY_DEFAULTS["max_wait_days"],
     "recovery.reset_margin_minutes": models.RECOVERY_DEFAULTS["reset_margin_minutes"],
+    "plan.mode": PLAN_MODES[0],
+    "plan.review": True,
     "workflow.merge_method": AUTO,
     "workflow.target_checks": TARGET_CHECKS[0],
     **{f"limits.{name}": value for name, value in LOOP_DEFAULTS.items()},
@@ -212,7 +218,7 @@ ADVANCED_KEYS = tuple(
 ADVANCED_SUMMARY = (
     "roles.<role> (" + ", ".join(models.ROLES) + "), models.return_preferred, recovery.intervals, "
     "recovery.long_interval_minutes, recovery.max_wait_days, recovery.reset_margin_minutes, recovery.max_attempts, "
-    "recovery.cooldown_minutes, workflow.target_checks, limits.same_error, limits.fix_rounds, "
+    "recovery.cooldown_minutes, plan.mode, plan.review, workflow.target_checks, limits.same_error, limits.fix_rounds, "
     "limits.after_analysis, " + ", ".join((*REVIEW_KEYS, *EXPERT_KEYS)) + ", reports.model_switches, "
     "reports.recovery_time, reports.timezone, history.retention_days, history.detail"
 )
@@ -799,6 +805,11 @@ class Resolved:
     def merge_method(self) -> str | None:
         found = self.values["workflow.merge_method"]
         return None if found == AUTO else found
+
+    def planning(self) -> dict[str, Any]:
+        """How a new run reads and checks its plan, and whether the run itself named the mode."""
+        return {"mode": self.values["plan.mode"], "review": self.values["plan.review"],
+                "explicit": self.origins["plan.mode"] == "run"}
 
     def target_checks(self) -> str:
         return self.values["workflow.target_checks"]

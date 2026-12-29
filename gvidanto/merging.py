@@ -19,6 +19,7 @@ from gvidanto import lease as leases
 from gvidanto.blocks import _block, _short
 from gvidanto.clock import seconds_between, shifted
 from gvidanto.errors import GitError, GitHubError
+from gvidanto.evidence import awaits_remote
 from gvidanto.gitio import Git
 from gvidanto.state import MERGE_METHODS, phase_plan
 from gvidanto.textutil import quoted_names, redact, squeeze
@@ -261,10 +262,12 @@ class Merging:
         verification = None
         if checked is not None and checked["status"] != verify.STATUS_ABSENT:
             verification = gate.VerificationFact(sha=checked["sha"], passed=checked["status"] == verify.STATUS_PASS)
+        module_checked = verification is not None and "kinds" in checked
         return gate.Expected(
             project_id=state["project_id"], repo=name, target=state["repo"]["target"], phase_id=phase_id,
             pr_number=int(record["pr"]), head_ref=record["branch"], review=review_fact, verification=verification,
-            local_checks_agreed=bool(state["agreed_checks"]),
+            local_checks_agreed=module_checked or bool(state["agreed_checks"]) and not awaits_remote(record),
+            remote_needed=awaits_remote(record),
             lease_held=leases.status(state, self.owner, now) == leases.MINE,
             paused=state["pause_requested"],
             permits=rights.permits(state, repo=state["repo"]["slug"], branch=state["repo"]["target"], now=now),
@@ -527,7 +530,8 @@ class Merging:
         every open item is a workflow that has not started. It is never offered to the owner
         beside a rule that requires a check, in a run started to require the
         checks of the target, or without agreed local checks that passed on
-        this commit.
+        this commit; code that no command checked is left to a remote result,
+        so its silence can never be accepted (F06).
         """
         codes, results = {item.code for item in decision.refusals}, observed.results
         if results is None or codes not in ({gate.CI_NOT_REPORTED}, {gate.CI_PENDING}):
@@ -538,7 +542,7 @@ class Merging:
         if (
             not state["repo"]["push"] or observed.rules is None or observed.rules.required_checks
             or state["request"]["target_checks"] == "required" or not state["agreed_checks"]
-            or checked is None or checked["status"] != verify.STATUS_PASS or checked["sha"] != decision.head
+            or awaits_remote(record) or checked is None or checked["status"] != verify.STATUS_PASS or checked["sha"] != decision.head
         ):
             return None
         return results.reason
@@ -1027,18 +1031,8 @@ class Merging:
                                   advice=_REQUIRED_ADVICE if required else "")]
         remote = {"sha": merge_sha, "outcome": "not_confirmed" if accepted else results.outcome,
                   "reason": results.reason, "required": required}
-        planned = phase_plan(state, phase_id)["checks"]
-        agreed = [check for check in planned if check["argv"] in state["agreed_checks"]]
         with self._held(state):
-            verification = verify.run_checks(
-                self.project,
-                target_sha,
-                agreed,
-                agreed=state["agreed_checks"],
-                workdir=self.store.run_dir(state["project_id"]) / "verify",
-                runner=self.runner,
-                clock=self.clock,
-            )
+            verification, _ = self._phase_checks(state, phase_id, target_sha)
         full = verification.to_dict()
         full["phase_id"] = phase_id
         full["after_merge"] = {"pr": number, "merge_sha": merge_sha, "target": target, "target_checks": remote}

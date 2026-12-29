@@ -79,7 +79,10 @@ from gvidanto.errors import (
     ValidationError,
 )
 from gvidanto.gitio import Git, is_branch_name
+from gvidanto import planflow, planreview
+from gvidanto.evidence import Evidence
 from gvidanto.holding import Holding
+from gvidanto.planflow import PlanFlow
 from gvidanto.merging import CHECKS_WAIT_SECONDS, REVIEW_WAIT_SECONDS, Merging, _names  # noqa: F401 - part of the interface
 from gvidanto.renewing import Renewing, ended_rights
 from gvidanto.rounds import Rounds, _to_answer, contest
@@ -111,6 +114,7 @@ from gvidanto.state import (
     loop_limit_problems,
     loop_limits as state_loop_limits,
     make_project_id,
+    new_planning,
     new_state,
     next_phase,
     open_questions,
@@ -394,6 +398,12 @@ def next_action(state: dict[str, Any], *, ignore_pause: bool = False) -> Pending
         if state["mode"] == "PLAN":
             return Pending("PLAN", None, "the supplied plan has to be validated and completed")
         return Pending("PLAN", None, "the answers are recorded; the phases can be planned")
+    if prep == "COVERAGE":
+        version = state["plan_version"]
+        if state["planning"]["stage"] == "dispute":
+            return Pending("PLAN_DISPUTE", None, f"two corrections did not close the gaps of plan version {version}: a "
+                           "fresh expert settles them")
+        return Pending("PLAN_REVIEW", None, f"plan version {version} has to be checked against every requirement")
     if prep == "SHOW":
         return Pending("SHOW_PLAN", None, "the plan is ready to be shown")
     if prep == "ORDER":
@@ -404,7 +414,7 @@ def next_action(state: dict[str, Any], *, ignore_pause: bool = False) -> Pending
 
 
 #: The agent actions whose agent reads the files of the target branch (P8-AC7).
-READS_TARGET = ("SURVEY", "PLAN")
+READS_TARGET = ("SURVEY", "PLAN", "PLAN_REVIEW", "PLAN_DISPUTE")
 
 
 def action_key(state: dict[str, Any], pending: Pending) -> str | None:
@@ -420,6 +430,8 @@ def action_key(state: dict[str, Any], pending: Pending) -> str | None:
         return f"survey-r{counters['survey_rounds'] + 1}"
     if name == "PLAN":
         return f"plan-v{state['plan_version'] + 1}-r{counters['survey_rounds']}"
+    if name in ("PLAN_REVIEW", "PLAN_DISPUTE"):
+        return f"plan-{'check' if name == 'PLAN_REVIEW' else 'dispute'}-v{state['plan_version']}"
     record = state["execution"]["phases"].get(pending.phase_id) if pending.phase_id is not None else None
     if record is None:
         return None
@@ -503,7 +515,9 @@ def _mode_conflicts(state: dict[str, Any], wanted: dict[str, Any]) -> list[str]:
         found.append("simulation: the existing run is a simulation, and this request asks for a real run")
     # A plan-only run whose execution the owner has ordered implements like any other. The order is
     # visible in the stage: only after it are rights asked once a plan exists.
-    ordered = state["prep"] in ("EXEC", "DONE") or (state["prep"] == "ASK" and state["plan"] is not None)
+    ordered = state["planning"]["ordered"] or state["prep"] in ("EXEC", "DONE") or (
+        state["prep"] == "ASK" and state["plan"] is not None and not state["planning"]["gaps"]
+    )
     plan_only = state["request"]["plan_only"] and not ordered
     if wanted["plan_only"] and not plan_only:
         found.append("plan only: this request asks for a plan only, and the existing run implements its plan")
@@ -669,7 +683,7 @@ def _tracked_error(found: list[str], unknown: str | None = None) -> StateTracked
     )
 
 
-class Engine(recovering.Recovery, Holding, Merging, Closing, Renewing, Rounds):
+class Engine(recovering.Recovery, Holding, PlanFlow, Evidence, Merging, Closing, Renewing, Rounds):
     """One project directory and the run stored in it."""
 
     def __init__(
@@ -991,9 +1005,9 @@ class Engine(recovering.Recovery, Holding, Merging, Closing, Renewing, Rounds):
                 # Another checkout started a run on this service branch: it is shown, not doubled.
                 return self._existing_run(active, wanted)
         try:
-            detection = intake.detect(plan_text, from_plan_flag=True) if plan_text is not None else intake.detect(
-                wanted["text"]
-            )
+            plan_mode = resolved.planning()
+            detection = planflow.choose(planflow.read_plan(wanted["text"], plan_text), plan_mode["mode"],
+                                        explicit=plan_mode["explicit"])
             now = self.clock()
             project_id = wanted["project"] or make_project_id(wanted["text"], now)
             if self.store.exists(project_id) or project_id in self.store.read_index()["archived"]:
@@ -1016,9 +1030,14 @@ class Engine(recovering.Recovery, Holding, Merging, Closing, Renewing, Rounds):
                 loop=resolved.loop(),
                 target_checks=resolved.target_checks(),
                 policy=policy,
+                planning=new_planning(plan_mode["mode"], review=plan_mode["review"]),
                 timezone=wanted["timezone"] or resolved.timezone(),
                 history={**resolved.history(), **self._history_upload},
             )
+            if state["mode"] == "PLAN":
+                planflow.ask_stages(state)  # a goal has its survey, which asks it beside the other questions
+                if open_questions(state):
+                    state["prep"] = "ASK"
             for item in wanted["grants"]:
                 # A decision given with the request is stored like an answer:
                 # for this run only, with the owner's words.
@@ -2275,6 +2294,8 @@ class Engine(recovering.Recovery, Holding, Merging, Closing, Renewing, Rounds):
             "SURVEY": self._on_survey,
             "ASK_OWNER": self._on_answers,
             "PLAN": self._on_plan,
+            "PLAN_REVIEW": self._on_plan_review,
+            "PLAN_DISPUTE": self._on_plan_dispute,
             "SHOW_PLAN": self._on_show,
             "IMPLEMENT": self._on_implement,
             "REVIEW": self._on_review,
@@ -2509,6 +2530,7 @@ class Engine(recovering.Recovery, Holding, Merging, Closing, Renewing, Rounds):
         questions = self._permission_questions(
             state, planning.undecided_permissions(state), planning.check_argvs(state["plan"]), ordered=True
         )
+        state["planning"]["ordered"] = True
         if questions:
             state["questions"].extend(questions)
             state["prep"] = "ASK"
@@ -2539,6 +2561,7 @@ class Engine(recovering.Recovery, Holding, Merging, Closing, Renewing, Rounds):
             "proposed_checks": result["proposed_checks"],
         }
         state["questions"].extend(_clean(survey.new_questions(result["questions"], round=number)))
+        planflow.ask_stages(state)
         kinds = list(result["permissions_needed"])
         if result["proposed_checks"]:
             kinds.append("run_checks")
@@ -2552,14 +2575,16 @@ class Engine(recovering.Recovery, Holding, Merging, Closing, Renewing, Rounds):
         # The commands a granted run_checks agrees to are the ones its
         # question listed: what the owner saw, and nothing else.
         grants = survey.apply_answers(state, obj, now=now)
+        ours = self._module_answers(state, before, now)
         still = [item["id"] for item in open_questions(state)]
         if still:
             state["prep"] = "ASK"
-        elif state["plan"] is None:
+        elif state["prep"] == "ASK" and (state["plan"] is None or state["planning"]["gaps"]):
             state["prep"] = "PLAN"
-        else:
+        elif state["prep"] == "ASK":
             self._to_execution(state)
         return [
+            *ours,
             {
                 "event": "answers_recorded",
                 "answered": sorted(before - set(still)),
@@ -2568,43 +2593,12 @@ class Engine(recovering.Recovery, Holding, Merging, Closing, Renewing, Rounds):
             }
         ]
 
-    def _on_plan(self, state: dict[str, Any], pending: Pending, obj: dict[str, Any], now: str) -> list[dict[str, Any]]:
-        if open_questions(state) or (state["mode"] == "GOAL" and state["survey"] is None):
-            raise ActionMismatch("a plan is not accepted before the survey and the owner's answers")
-        result, questions = planning.validate_plan(obj, state=state)
-        if result is None:
-            if planning.rounds_exhausted(state):
-                return [_block(state, "not_converged", now=now)]
-            state["counters"]["survey_rounds"] += 1
-            number = state["counters"]["survey_rounds"]
-            state["questions"].extend(_clean(survey.new_questions(questions, round=number)))
-            state["prep"] = "ASK"
-            return [{"event": "questions_asked", "round": number, "questions": [item["id"] for item in questions]}]
-        places = _secret_places(result, "plan")
-        if places:
-            # Masking would change what a criterion says. The plan is refused instead.
-            raise ValidationError(
-                "the plan holds what looks like a credential; a plan is stored as it is written, so it was "
-                "not recorded",
-                problems=places,
-            )
-        state["plan"] = result
-        state["plan_version"] += 1
-        state["prep"] = "SHOW"
-        return [
-            {
-                "event": "plan_recorded",
-                "version": state["plan_version"],
-                "phases": [phase["id"] for phase in result["phases"]],
-            }
-        ]
-
     def _on_show(self, state: dict[str, Any], pending: Pending, obj: dict[str, Any], now: str) -> list[dict[str, Any]]:
         if obj != {}:
             raise ValidationError(
                 "showing the plan is confirmed with an empty object", problems=["result: expected {}"]
             )
-        if state["request"]["plan_only"]:
+        if state["request"]["plan_only"] and not state["planning"]["ordered"]:
             # Only a plan was asked for: nothing is implemented without an order.
             state["prep"] = "ORDER"
         else:
@@ -2676,18 +2670,14 @@ class Engine(recovering.Recovery, Holding, Merging, Closing, Renewing, Rounds):
         planned = phase_plan(state, phase_id)["checks"]
         agreed = [check for check in planned if check["argv"] in state["agreed_checks"]]
         with self._held(state):
-            verification = verify.run_checks(
-                self.project,
-                head,
-                agreed,
-                agreed=state["agreed_checks"],
-                workdir=self.store.run_dir(state["project_id"]) / "verify",
-                runner=self.runner,
-                clock=self.clock,
-            )
+            verification, change = self._phase_checks(state, phase_id, head)
+        remote, unchecked = self._unchecked_code(state, change, verification)
         full = verification.to_dict()
         full["phase_id"] = phase_id
         full["not_agreed"] = [check["id"] for check in planned if check not in agreed]
+        if change is not None:
+            full["kinds"] = {kind: change.of(kind) for kind in change.kinds()}
+            full["remote_needed"] = remote
         path = self.store.write_verification(state["project_id"], phase_id, head, full)
         record["verifications"].append(
             {
@@ -2701,6 +2691,7 @@ class Engine(recovering.Recovery, Holding, Merging, Closing, Renewing, Rounds):
                     {key: check[key] for key in ("id", "title", "argv", "cwd", "exit_code", "timed_out", "counts")}
                     for check in verification.checks
                 ],
+                **({"kinds": change.kinds(), "remote_needed": remote} if change is not None else {}),
             }
         )
         events = [{"event": "verified", "phase": phase_id, "sha": head, "status": verification.status}]
@@ -2718,6 +2709,9 @@ class Engine(recovering.Recovery, Holding, Merging, Closing, Renewing, Rounds):
                 for check in failures
             ]
             events += self._failed(state, phase_id, source="verify", errors=errors, now=now)
+        elif unchecked is not None:
+            # Code nobody ran anything on is not reviewed as if it had passed (F06).
+            events.append(_block(state, "code_unchecked", now=now, detail=f"phase {phase_id}: {unchecked}", recheck=True))
         else:
             # ABSENT is not a pass: it is recorded as what it is, and the
             # review sees that no check ran.
@@ -3445,13 +3439,17 @@ class Engine(recovering.Recovery, Holding, Merging, Closing, Renewing, Rounds):
 
         if name == "SURVEY":
             stem = action_key(state, pending)
+            source = self._ensure_source_plan(state)
             files, commit, _ = self._ensure_target(state, pending)
-            brief_text = briefs.survey(state, {"project": str(files), "target_sha": commit})
-        elif name == "PLAN":
+            brief_text = briefs.survey(state, {"project": str(files), "target_sha": commit,
+                                               "source_plan": str(source) if source is not None else None})
+        elif name in ("PLAN", "PLAN_REVIEW", "PLAN_DISPUTE"):
             stem = action_key(state, pending)
             source = self._ensure_source_plan(state)
             files, commit, _ = self._ensure_target(state, pending)
-            brief_text = briefs.plan(
+            brief_text = {"PLAN": briefs.plan, "PLAN_REVIEW": briefs.plan_review, "PLAN_DISPUTE": briefs.plan_dispute}[
+                name
+            ](
                 state,
                 {
                     "project": str(files),
@@ -3460,11 +3458,18 @@ class Engine(recovering.Recovery, Holding, Merging, Closing, Renewing, Rounds):
                 },
             )
             inputs["stages"] = copy.deepcopy(state["detection"].get("stages", [])) if state["mode"] == "PLAN" else []
+            own = {item["id"] for item in state["planning"]["asked"]}
             inputs["answers"] = [
                 {"id": item["id"], "question": item["text"], **item["answer"]}
                 for item in state["questions"]
-                if item["kind"] == "product" and item["status"] == "resolved"
+                if item["kind"] == "product" and item["status"] == "resolved" and item["id"] not in own
             ]
+            if name != "PLAN":
+                inputs.update(requirements=planreview.wanted(state), plan=copy.deepcopy(state["plan"]),
+                              plan_version=state["plan_version"],
+                              project_id=project_id)
+            if state["planning"]["gaps"]:
+                inputs["gaps"] = copy.deepcopy(state["planning"]["gaps"])
         elif name == "ASK_OWNER":
             resolved = sum(1 for item in state["questions"] if item["status"] == "resolved")
             stem = f"answers-r{counters['survey_rounds']}-{resolved}"

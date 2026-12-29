@@ -290,7 +290,7 @@ class ValidatorTest(unittest.TestCase):
                 "store_deploy_unknown": False, "merge_method": None, "target_checks": "auto",
                 "loop": {"same_error": 2, "fix_rounds": 2, "after_analysis": 1},
                 "model_priority": None, "model_strict": None, "recovery": None, "history_public": False,
-                "timezone": None, "explicit": {},
+                "timezone": None, "plan_mode": None, "explicit": {},
             },
         )
 

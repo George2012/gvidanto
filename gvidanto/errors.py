@@ -181,6 +181,12 @@ class SourceMissing(GvidantoError):
     code = "SOURCE_MISSING"
 
 
+class ApprovalNeeded(ValidationError):
+    """A change takes effect only with the owner's approval of exactly this change; ``problems`` lists what it does."""
+
+    code = "APPROVAL_NEEDED"
+
+
 class NotPermitted(GvidantoError):
     """The owner has not permitted this operation for this project."""
 

@@ -16,7 +16,7 @@ from unittest import mock
 import _support  # noqa: F401
 from _support import ROOT, real_git, run_launcher
 
-from gvidanto import __version__, cli, models, workspace
+from gvidanto import __version__, cli, models, scripted, workspace
 
 PACKAGE_PARTS = (".claude-plugin", "agents", "gvidanto", "scripts", "skills")
 
@@ -389,7 +389,23 @@ class RunCommandTest(unittest.TestCase):
         answer = self.hand_in(resumed, ANSWERS)
         self.assertEqual(answer["action"]["action"], "PLAN")
         answer = self.hand_in(answer, PLAN)
+        self.assertEqual(answer["action"]["action"], "PLAN_REVIEW")
+        answer = self.hand_in(answer, scripted.plan_review(answer["action"]["inputs"]))
         self.assertEqual(answer["action"]["action"], "SHOW_PLAN")
+        # The plan is read and changed by the command: a technical change is taken, another one needs the owner.
+        code, out, _ = self.run_cli("replan", "--repo", str(self.project), "--show")
+        found = json.loads(out)
+        self.assertEqual((code, found["version"]), (0, 1))
+        revision = str(found["revision"])
+        found["plan"]["phases"][0]["subtasks"] = ["split the helper"]
+        change = self.write("inbox/change.json", {"reason": "smaller steps", "plan": found["plan"]})
+        answer = self.call("replan", "--revision", revision, "--result-file", change)
+        self.assertEqual((answer["action"]["action"], answer["action"]["inputs"]["replanned"]), ("SHOW_PLAN", 2))
+        found["plan"]["phases"][0]["title"] = "Another scope"
+        change = self.write("inbox/change.json", {"reason": "another scope", "plan": found["plan"]})
+        refused = self.refused("APPROVAL_NEEDED", "replan", "--revision", str(answer["action"]["expected_revision"]),
+                               "--result-file", change)
+        self.assertIn("needs the owner", refused["problems"][0])
         self.assertIn("--empty", answer["action"]["inputs"]["submit_args"])
         answer = self.hand_in(answer, None)
         self.assertEqual(answer["action"]["action"], "NONE")
@@ -902,11 +918,11 @@ class RunCommandTest(unittest.TestCase):
         text = cli.build_parser().format_help()
         for name in ("start", "step", "submit", "status", "pause", "limit", "resume", "order", "doctor", "actions",
                      "version", "demo", "archive", "answer", "continue", "package", "acceptance", "install-fallback",
-                     "uninstall-fallback", "report", "hook", "history"):
+                     "uninstall-fallback", "report", "hook", "history", "replan"):
             self.assertIn(name, text)
         self.assertEqual(sorted(cli._COMMANDS), sorted(
             ["acceptance", "actions", "answer", "archive", "config", "continue", "demo", "doctor", "history", "hook",
-             "limit", "model-report", "observe", "order", "package", "pause", "renew", "report", "resume", "start",
+             "limit", "model-report", "observe", "order", "package", "pause", "renew", "replan", "report", "resume", "start",
              "status", "step", "submit", "version",
              "install-fallback", "uninstall-fallback"]
         ))

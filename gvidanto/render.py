@@ -21,7 +21,7 @@ from datetime import tzinfo
 from typing import Any, Iterator
 
 from gvidanto import models as model_rules
-from gvidanto import routing, zones
+from gvidanto import planchange, routing, zones
 from gvidanto.blocks import is_stop
 from gvidanto.clock import is_time, parse_time, shifted
 from gvidanto.report import ACTOR_WORDS, final_text, summary_line
@@ -45,6 +45,7 @@ _PREP_MEANING = {
     "SURVEY": "reading the task and the repository",
     "ASK": "waiting for the owner's answers",
     "PLAN": "building the plan",
+    "COVERAGE": "checking that the plan covers every requirement",
     "SHOW": "showing the plan",
     "ORDER": "the plan is ready and waits for an order to execute",
     "EXEC": "executing the phases",
@@ -56,6 +57,7 @@ _PREP_NEXT = {
     "SURVEY": ("agent: planner", "the Planner reads the task and the repository and prepares the questions"),
     "ASK": ("agent: planner", "the Planner builds the plan from the answers"),
     "PLAN": ("agent: planner", "the Planner builds the plan"),
+    "COVERAGE": ("agent: reviewer", "an independent agent compares the plan with every requirement"),
     "SHOW": ("manager", "the Manager shows the plan and its assumptions"),
     "ORDER": ("owner", "the owner orders the execution; until then nothing is implemented"),
     "DONE": ("nobody", "nothing: the run is finished"),
@@ -1214,11 +1216,14 @@ def _plan_md(state: dict[str, Any]) -> str:
             f"- Depends on: {depends or 'no other phase'}",
             f"- Rights needed: {rights or 'none'}",
             f"- Merge method: {_merge_method_text(state, phase)}",
+            *([f"- Type: {_line(phase['type'])}"] if phase.get("type") else []),
             "",
             "#### Criteria",
             "",
         ]
         lines += _criteria_table(phase) + ["", "#### Checks", ""] + _checks_table(phase) + [""]
+        if phase.get("subtasks"):
+            lines += ["#### Technical subtasks", ""] + _bullets(phase["subtasks"], "") + [""]
         lines += ["#### Merge conditions", ""]
         lines += _bullets(phase.get("merge_conditions"), "No condition is recorded.") + [""]
         lines += ["#### After the merge", ""]
@@ -1233,7 +1238,41 @@ def _plan_md(state: dict[str, Any]) -> str:
             lines.append(f"| {_cell(item.get('requirement'))} | {_cell(item.get('phase'))} | {_cell(criteria)} |")
     else:
         lines.append("No requirement is mapped.")
-    return _finish(lines)
+    return _finish(lines + _plan_checks(state) + _plan_versions(state))
+
+
+def _plan_checks(state: dict[str, Any]) -> list[str]:
+    """What the independent check of the plan found, for the newest version it looked at."""
+    planning = state["planning"]
+    if not planning["review"]:
+        return []
+    lines = ["", "## Independent check of the plan", ""]
+    if not planning["reviews"]:
+        return [*lines, "The plan was not checked yet."]
+    for item in planning["reviews"]:
+        who = "the Expert" if item["by"] == "expert" else "a Reviewer"
+        found = "every requirement is covered" if item["verdict"] == "PASS" else _plural(len(item["gaps"]), "gap")
+        lines.append(f"- Version {item['version']}, by {who} at {_when(item['at'])}: {found}")
+        said = {entry["gap"]: entry["outcome"] for entry in item["results"]}
+        for gap in item["gaps"]:
+            settled = f" ({said[gap['id']]})" if gap["id"] in said else ""
+            lines.append(f"  - {_line(gap['id'])}{settled}: {_line(gap['requirement'])} - {_line(gap['problem'])}")
+    return lines
+
+
+def _plan_versions(state: dict[str, Any]) -> list[str]:
+    versions = state["planning"]["versions"]
+    if not versions:
+        return []
+    lines = ["", "## Versions of the plan", ""]
+    for item in versions:
+        lines.append(f"- Version {item['version']}, {_when(item['at'])}, by the {item['actor']}: {_line(item['reason'])}")
+        lines += [f"  - {_line(text)}" for text in planchange.lines(item["impact"])]
+        if item["rechecks"]:
+            lines.append(f"  - checked and reviewed again: {', '.join(_line(name) for name in item['rechecks'])}")
+        if item["approval"] is not None:
+            lines.append(f"  - approved in the owner's words: \"{_line(item['approval'])}\"")
+    return lines
 
 
 # -- DECISIONS.md -------------------------------------------------------------

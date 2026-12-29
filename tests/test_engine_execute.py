@@ -331,6 +331,7 @@ class ExecutionTest(Scenario):
         self.push = False
         result = self.answer(self.to_ask(), rights="refuse")
         result = self.submit(self.submit(result, plan_payload()), {})
+        self.before_evidence()
         self.assertEqual(result.action["action"], "IMPLEMENT")
         brief = Path(result.action["inputs"]["brief_file"]).read_text(encoding="utf-8")
         self.assertIn("No check command is agreed for this phase", brief)

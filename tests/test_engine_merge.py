@@ -242,6 +242,7 @@ class GateTest(MergeScenario):
         result = self.submit(result, plan_payload(permissions=(), checks=()))
         result = self.submit(result, {})
         self.assertEqual(result.action["action"], "IMPLEMENT", result.action)
+        self.before_evidence()
         result = self.implement(result, {"app.py": APP + BYE, "tests/test_bye.py": BYE_TEST})
         self.assertEqual(result.action["action"], "REVIEW", result.action)
         result = self.submit(result, report(result.action["inputs"], "PASS"))
@@ -1052,6 +1053,7 @@ class UncheckedAfterMergeTest(MergeScenario):
         plan["phases"][0]["post_merge"] = list(post_merge)
         result = self.answer(self.submit(self.start(), survey_payload(permissions=self.rights, checks=())))
         result = self.submit(self.submit(result, plan), {})
+        self.sim().set_rules("main", required_checks=[{"context": "tests"}])  # what the code waits for (F06)
         result = self.implement(result, {"app.py": APP + BYE, "tests/test_bye.py": BYE_TEST})
         self.assertEqual(result.action["action"], "REVIEW", result.action)
         self.inputs = result.action["inputs"]
@@ -1813,9 +1815,9 @@ class OutsideWaitTest(MergeScenario):
         plan = plan_payload(permissions=self.rights, checks=())
         result = self.answer(self.submit(self.start(), survey_payload(permissions=self.rights, checks=())))
         result = self.submit(self.submit(result, plan), {})
+        self.sim().set_rules("main", required_checks=[{"context": "outside"}])
         result = self.implement(result, {"app.py": APP + BYE, "tests/test_bye.py": BYE_TEST})
         self.inputs = result.action["inputs"]
-        self.sim().set_rules("main", required_checks=[{"context": "outside"}])
         result = self.submit(result, report(self.inputs, "PASS"))
         self.assertEqual((self.state()["agreed_checks"], result.state["wait"]), ([], "WAIT_CHECKS"))
         first = dict(self.record()["waiting"])

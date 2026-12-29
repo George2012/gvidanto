@@ -70,6 +70,10 @@ def minimal() -> dict:
                 "experiments": True, "experiment_minutes": 15,
             },
         },
+        "planning": {
+            "mode": "auto", "review": True, "evidence": True, "ordered": False, "asked": [], "stage": None,
+            "corrections": 0, "gaps": [], "reviews": [], "versions": [],
+        },
         "recovery": {"skipped": {}, "attempts": 0, "last_attempt_at": None, "exhausted": False, "manager": None,
                      "last_models": {}, "since": None, "step": 0, "issue": None, "waited": 0},
     }
@@ -256,7 +260,7 @@ class ValidFormsTest(Base):
             state.PERMISSION_KINDS,
             ("state_write", "push", "pull_request", "merge", "comment", "deploy", "paid", "background", "run_checks"),
         )
-        self.assertEqual(state.PREP_STAGES, ("SURVEY", "ASK", "PLAN", "SHOW", "ORDER", "EXEC", "DONE"))
+        self.assertEqual(state.PREP_STAGES, ("SURVEY", "ASK", "PLAN", "COVERAGE", "SHOW", "ORDER", "EXEC", "DONE"))
         self.assertEqual(
             state.PHASE_STAGES,
             ("READY", "IMPLEMENT", "VERIFY", "PR", "REVIEW", "FIX", "DISPUTE", "ANALYZE", "MERGE_CHECK", "MERGING",
@@ -300,6 +304,7 @@ class TopLevelTest(Base):
 
     def test_every_field_has_one_type(self):
         wrong = {
+            "planning": [],
             "schema": "1",
             "project_id": 5,
             "revision": "0",
@@ -1255,13 +1260,15 @@ EARLIER_LIMITS = {"same_error": 2, "fix_rounds": 3, "after_analysis": 1}
 
 
 def before_schema_9(value: dict) -> dict:
-    """``value`` without the fields schema 9 added: technical attempts, experiments, how experts are asked, the history."""
+    """``value`` without the fields schema 9 added: technical attempts, experiments, how experts are asked, the plan, the
+    history."""
     value.pop("history", None)
     execution = value.get("execution")
     for item in (execution.get("phases") or {}).values() if isinstance(execution, dict) else ():
         item.pop("accepted", None)
         (item.get("merge") or {}).pop("accepted", None)
         (item.get("post_merge") or {}).pop("target_checks", None)
+    value.pop("planning", None)
     if isinstance(value.get("policy"), dict) and isinstance(value["policy"].get("recovery"), dict):
         for key in ("intervals", "long_interval_minutes", "max_wait_days", "reset_margin_minutes"):
             value["policy"]["recovery"].pop(key, None)
@@ -1327,9 +1334,17 @@ def migrated(value: dict) -> dict:
     return without_policy(value)
 
 
+def before_plans(value: dict) -> dict:
+    """``value`` as a run of schema 8 arrives: its plan is not checked again, its phases need no other evidence."""
+    value = copy.deepcopy(value)
+    value["planning"] = {**value["planning"], "review": False, "evidence": False,
+                         "ordered": value["prep"] in ("EXEC", "DONE")}
+    return value
+
+
 def without_policy(value: dict) -> dict:
     """``value`` as a run of schema 6 arrives: it has no model policy, and nothing is added to it."""
-    value = copy.deepcopy(value)
+    value = before_plans(value)
     value["policy"] = None
     value["recovery"] = {"skipped": {}, "attempts": 0, "last_attempt_at": None, "exhausted": False,
                          "manager": None, "last_models": {}, "since": None, "step": 0, "issue": None, "waited": 0}
@@ -1875,8 +1890,7 @@ class OperationsAndLeaseTest(Base):
                                       "expert": None}
         current["policy"]["review"] = None
         current["policy"]["recovery"].update(intervals=None, reset_margin_minutes=0)  # the rule it was started with
-        if not policy:
-            current = without_policy(current)
+        current = before_plans(current) if policy else without_policy(current)
         old = before_schema_8(copy.deepcopy(current))
         old["schema"] = 7
         return old, current

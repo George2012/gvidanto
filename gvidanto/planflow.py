@@ -1,0 +1,420 @@
+"""How a plan comes about and how it changes: the part of the engine around the plan of a run.
+
+:class:`PlanFlow` is mixed into :class:`gvidanto.engine.Engine`. It chooses
+how a supplied plan is read (``plan.mode``), asks the owner about stages the
+rules cannot decide, has a new plan checked by an independent Reviewer,
+corrected twice and then settled by the Expert or the owner, and takes a
+change of a plan with its reason, its impact and, where it needs one, the
+owner's approval of exactly that change.
+"""
+
+from __future__ import annotations
+
+import copy
+import dataclasses
+from typing import TYPE_CHECKING, Any
+
+from gvidanto import agentio, intake, planchange, planreview, routing
+from gvidanto import plan as planning
+from gvidanto import survey
+from gvidanto.blocks import _block, _quoted, is_stop
+from gvidanto.errors import ActionMismatch, ApprovalNeeded, StaleRevision, StateError, ValidationError
+from gvidanto.state import PLAN_MODES, open_questions, phase_plan
+from gvidanto.submissions import _clean, _is_text, _secret_places
+from gvidanto.textutil import quoted_names, redact, squeeze
+
+if TYPE_CHECKING:
+    from gvidanto.engine import Pending
+
+#: The identifiers of the questions the module asks itself. The Planner's are Q and a number.
+STAGES_QUESTION = "M-stages"
+_CHANGE_KEYS = {"reason", "plan"}
+_APPROVAL_KEYS = {"quote", "approves"}
+
+
+def read_plan(text: str, plan_text: str | None) -> intake.Detection:
+    """The stages of a start: those of the plan file, else those the request itself marks."""
+    if plan_text is None:
+        return intake.detect(text)
+    found = intake.detect(plan_text, from_plan_flag=True)
+    if found.stages or found.alternative:
+        return found
+    said = intake.detect(text)
+    if not said.stages:
+        return found
+    note = "the plan file marks no stage and the request does: the file is the specification of its stages"
+    return dataclasses.replace(said, evidence=[note, *said.evidence])
+
+
+def choose(found: intake.Detection, mode: str, *, explicit: bool) -> intake.Detection:
+    """The input mode of a run under the plan mode of its settings (``auto``, ``fixed``, ``generated``)."""
+    if mode == "generated" and found.recommended == "text":
+        # Steps that most likely reproduce a defect are no input of a plan as stages; they stay in the request.
+        return dataclasses.replace(found, ambiguous=[], alternative=[], alternative_unread=[])
+    if mode == "generated" and found.mode == "PLAN":
+        return dataclasses.replace(
+            found, mode="GOAL", stages=found.alternative or found.stages, ambiguous=[], alternative=[],
+            unread=found.alternative_unread if found.alternative else found.unread, alternative_unread=[],
+            evidence=["plan mode generated: the supplied stages are the input of the plan, not its order",
+                      *found.evidence],
+        )
+    if mode == "generated":
+        return dataclasses.replace(found, stages=found.alternative, ambiguous=[], alternative=[],
+                                   unread=found.alternative_unread, alternative_unread=[])
+    if mode == "fixed" and explicit and not found.stages and not found.alternative:
+        raise ValidationError(
+            "the plan mode fixed keeps the stages of a supplied plan, and this request marks none; nothing was started",
+            problems=["request.plan_mode: give a plan with stages, or leave the option out"],
+        )
+    return found
+
+
+def stage_question(state: dict[str, Any]) -> dict[str, Any] | None:
+    """The question about places that may be stages of their own; ``None`` when the text leaves no doubt."""
+    places = state["detection"].get("ambiguous") or []
+    if not places:
+        return None
+    shown = "; ".join(f"line {item['line']}: {quoted_names([item['label']])}" for item in places[:8])
+    more = f" and {len(places) - 8} more" if len(places) > 8 else ""
+    names = quoted_names([stage["id"] for stage in state["detection"]["alternative"]], 40)
+    question = {
+        "id": STAGES_QUESTION,
+        "text": f"Some places of the supplied text may be phases of their own ({shown}{more}). Are they phases?",
+        "options": [
+            {"id": "phases", "text": "Yes, they are phases",
+             "consequence": f"The plan has the phases {names}, in this order."},
+            {"id": "text", "text": "No, they are text",
+             "consequence": "They stay part of the text and no phase is made of them."},
+        ],
+        "recommended": state["detection"].get("recommended", "phases"), "material": True,
+        "reason": "the text marks these places in another form than its phases, so the rules do not decide it",
+    }
+    return survey.new_questions([question], round=state["counters"]["survey_rounds"])[0]
+
+
+def ask_stages(state: dict[str, Any]) -> None:
+    """Put the question about the stages into the round of questions that is asked now."""
+    question = stage_question(state)
+    if question is not None and all(item["id"] != STAGES_QUESTION for item in state["questions"]):
+        state["questions"].append(question)
+        state["planning"]["asked"].append({"id": STAGES_QUESTION, "about": "stages"})
+
+
+def _version(state: dict[str, Any], *, now: str, reason: str, actor: str, approval: str | None = None,
+             impact: list[dict[str, Any]] | None = None, rechecks: list[str] | None = None) -> None:
+    """Keep what a version of the plan is and why it exists. Called after ``plan_version`` was raised."""
+    state["planning"]["versions"].append({
+        "version": state["plan_version"], "at": now, "reason": redact(squeeze(reason)), "actor": actor,
+        "approval": approval, "digest": planchange.digest(state["plan"]),
+        "impact": copy.deepcopy(impact or []), "rechecks": list(rechecks or []),
+    })
+
+
+class PlanFlow:
+    """What :class:`gvidanto.engine.Engine` does with a plan (see the module text)."""
+
+    # -- the plan of the Planner ---------------------------------------------------
+
+    def _on_plan(self, state: dict[str, Any], pending: "Pending", obj: dict[str, Any], now: str) -> list[dict[str, Any]]:
+        if open_questions(state) or (state["mode"] == "GOAL" and state["survey"] is None):
+            raise ActionMismatch("a plan is not accepted before the survey and the owner's answers")
+        result, questions = planning.validate_plan(obj, state=state)
+        flow = state["planning"]
+        if result is None:
+            if planning.rounds_exhausted(state):
+                return [_block(state, "not_converged", now=now)]
+            state["counters"]["survey_rounds"] += 1
+            number = state["counters"]["survey_rounds"]
+            state["questions"].extend(_clean(survey.new_questions(questions, round=number)))
+            state["prep"] = "ASK"
+            return [{"event": "questions_asked", "round": number, "questions": [item["id"] for item in questions]}]
+        places = _secret_places(result, "plan")
+        if places:
+            # Masking would change what a criterion says. The plan is refused instead.
+            raise ValidationError(
+                "the plan holds what looks like a credential; a plan is stored as it is written, so it was "
+                "not recorded",
+                problems=places,
+            )
+        before = state["plan"]
+        state["plan"] = result
+        state["plan_version"] += 1
+        if before is None:
+            reason, impact = "the plan of the run", []
+        else:
+            reason = "correction of the gaps the plan check found: " + ", ".join(item["id"] for item in flow["gaps"])
+            impact = planchange.compare(before, result, fixed=state["mode"] == "PLAN")
+        _version(state, now=now, reason=reason, actor="planner", impact=impact)
+        flow["gaps"] = []
+        flow["stage"] = "review" if flow["review"] else None
+        state["prep"] = "COVERAGE" if flow["review"] else "SHOW"
+        return [
+            {
+                "event": "plan_recorded",
+                "version": state["plan_version"],
+                "phases": [phase["id"] for phase in result["phases"]],
+            }
+        ]
+
+    # -- the independent check of a plan ---------------------------------------------
+
+    def _on_plan_review(
+        self, state: dict[str, Any], pending: "Pending", obj: dict[str, Any], now: str
+    ) -> list[dict[str, Any]]:
+        found = _clean(planreview.validate_review(obj, state=state))
+        flow = state["planning"]
+        flow["reviews"].append({"version": state["plan_version"], "by": "reviewer", "at": now, **found, "results": []})
+        event = {"event": "plan_reviewed", "version": state["plan_version"], "by": "reviewer",
+                 "verdict": found["verdict"], "requirements": len(found["coverage"]),
+                 "gaps": [item["id"] for item in found["gaps"]]}
+        if found["verdict"] == "PASS":
+            self._plan_accepted(state)
+            return [event]
+        flow["gaps"] = found["gaps"]
+        if flow["corrections"] < planreview.MAX_CORRECTIONS:
+            flow["corrections"] += 1
+            flow["stage"] = None
+            state["prep"] = "PLAN"
+        else:
+            flow["stage"] = "dispute"
+        return [{**event, "correction": flow["corrections"], "next": "expert" if flow["stage"] else "planner"}]
+
+    def _on_plan_dispute(
+        self, state: dict[str, Any], pending: "Pending", obj: dict[str, Any], now: str
+    ) -> list[dict[str, Any]]:
+        results = _clean(planreview.validate_settlement(obj, state=state))
+        flow = state["planning"]
+        standing = {item["gap"] for item in results if item["outcome"] != "rejected"}
+        flow["reviews"].append({"version": state["plan_version"], "by": "expert", "at": now, "coverage": [],
+                                "verdict": "GAPS" if standing else "PASS", "gaps": copy.deepcopy(flow["gaps"]),
+                                "results": results})
+        event = {"event": "plan_reviewed", "version": state["plan_version"], "by": "expert",
+                 "verdict": "GAPS" if standing else "PASS", "gaps": sorted(standing),
+                 "outcomes": {item["gap"]: item["outcome"] for item in results}}
+        if not standing:
+            self._plan_accepted(state)
+            return [event]
+        flow["gaps"] = [item for item in flow["gaps"] if item["id"] in standing]
+        said = {item["gap"]: item for item in results}
+        number = sum(1 for item in flow["asked"] if item["about"] == "gaps") + 1
+        identifier = f"M-gaps-{number}"
+        listed = "; ".join(
+            f"{item['id']}: {_quoted(item['requirement'])}, {_quoted(item['problem'])} "
+            f"(the Expert: {said[item['id']]['outcome']})" for item in flow["gaps"]
+        )
+        state["questions"].extend(survey.new_questions([{
+            "id": identifier,
+            "text": f"The independent check says that the plan does not cover everything, also after "
+                    f"{flow['corrections']} corrections: {listed}. What shall happen?",
+            "options": [
+                {"id": "correct", "text": "Correct the plan once more",
+                 "consequence": "The Planner corrects these points and the plan is checked again."},
+                {"id": "accept", "text": "Carry out the plan as it is",
+                 "consequence": "These points are recorded as not covered by this run, on your decision."},
+            ],
+            "recommended": "correct", "material": True,
+            "reason": "the Planner, the Reviewer and the Expert did not settle it",
+        }], round=state["counters"]["survey_rounds"]))
+        flow["asked"].append({"id": identifier, "about": "gaps"})
+        flow["stage"] = None
+        state["prep"] = "ASK"
+        return [{**event, "asked": identifier}]
+
+    @staticmethod
+    def _plan_accepted(state: dict[str, Any]) -> None:
+        state["planning"].update(stage=None, gaps=[], corrections=0)
+        state["prep"] = "SHOW"
+
+    def _module_answers(self, state: dict[str, Any], before: set[str], now: str) -> list[dict[str, Any]]:
+        """Apply the owner's answers to the module's own questions about the plan."""
+        events: list[dict[str, Any]] = []
+        flow = state["planning"]
+        about = {item["id"]: item["about"] for item in flow["asked"]}
+        for question in state["questions"]:
+            if question["id"] not in before or question["id"] not in about or question["status"] != "resolved":
+                continue
+            answer = question["answer"]
+            choice = question["recommended"] if answer["delegated"] else answer["choice"]
+            if choice is None:
+                options = " or ".join(option["id"] for option in question["options"])
+                raise ValidationError(
+                    "the answers are not valid; nothing was recorded",
+                    problems=[f"{question['id']}: this question is decided by its choice {options}"],
+                )
+            if about[question["id"]] == "stages":
+                found = state["detection"]
+                if choice == "phases":
+                    found["stages"], found["mode"] = found["alternative"], "PLAN"
+                    found["unread"] = found.get("alternative_unread") or []
+                    state["mode"] = "PLAN"
+                found["ambiguous"], found["alternative"], found["alternative_unread"] = [], [], []
+                events.append({"event": "stages_decided", "choice": choice, "mode": state["mode"],
+                               "stages": [stage["id"] for stage in found["stages"]]})
+            elif choice == "accept":
+                left = [f"{item['id']} (accepted by the owner as not covered): {item['requirement']}"
+                        for item in flow["gaps"]]
+                old = copy.deepcopy(state["plan"])
+                state["plan"]["excluded"] = [*state["plan"]["excluded"], *left]
+                state["plan_version"] += 1
+                _version(state, now=now, reason="the owner accepted the plan with open points", actor="owner",
+                         approval=answer["quote"],
+                         impact=planchange.compare(old, state["plan"], fixed=state["mode"] == "PLAN"))
+                self._plan_accepted(state)
+                events.append({"event": "plan_gaps_accepted", "version": state["plan_version"], "count": len(left)})
+            else:
+                state["prep"] = "PLAN"
+                events.append({"event": "plan_correction_ordered", "version": state["plan_version"]})
+        return events
+
+    # -- a change of the plan -------------------------------------------------------
+
+    def plan_now(self) -> dict[str, Any]:
+        """The plan as it is, for somebody who proposes a change of it. Reads only."""
+        self._discover_store(read_only=True)
+        active = self.store.read_only_index()["active"]
+        state = self.store.read_only_load(active) if active is not None else None
+        if state is None or state["plan"] is None:
+            raise StateError("there is no plan of an active run to change")
+        return {"ok": True, "revision": state["revision"], "version": state["plan_version"],
+                "digest": planchange.digest(state["plan"]), "plan": copy.deepcopy(state["plan"])}
+
+    def replan(self, revision: Any, payload: Any) -> Any:
+        """Take a changed plan with its reason (F10).
+
+        ``payload`` holds ``reason`` and the whole changed ``plan``. The
+        module compares it with the plan of the run. A change of how the
+        work is done is taken as it is. Anything else is refused with its
+        impact and the identity of this change (the run, the revision, both
+        plans and the impact); it is taken only when
+        the payload repeats that identity (``approves``) with the owner's own
+        words (``quote``), for the revision it was shown at. A phase that is
+        merged, being merged or stopped never changes, and a phase with work
+        is never removed. Nothing here grants a right.
+        """
+        if isinstance(payload, str):
+            payload, _ = agentio.parse_result(payload)
+        if not isinstance(payload, dict) or not _CHANGE_KEYS <= set(payload) <= _CHANGE_KEYS | _APPROVAL_KEYS or (
+            not _is_text(payload["reason"])
+        ):
+            raise ValidationError(
+                "the change of the plan is not valid; nothing was recorded",
+                problems=["change: expected reason and plan, and for an approval quote and approves"],
+            )
+        if isinstance(revision, bool) or not isinstance(revision, int) or revision < 0:
+            raise ValidationError("the revision is a whole number from 0")
+        state = self.store.load(self._active())
+        self._refuse_strict(state)
+        now = self.clock()
+        self._lease_free(state, now)  # refused while another manager holds the run
+        if state["pause_requested"] or state["limit"] is not None:
+            raise StateError("the run is paused or limited; resume it first, then change the plan; nothing was recorded")
+        if revision != state["revision"]:
+            raise StaleRevision(
+                f"the change was made for revision {revision}, but the run is at revision {state['revision']}; read "
+                "the plan again",
+                detail={"expected": revision, "stored": state["revision"]},
+            )
+        if state["plan"] is None or state["prep"] not in ("SHOW", "ORDER", "EXEC") or open_questions(state):
+            raise StateError("a plan is changed only when it is ready or carried out, with no question open; "
+                             "nothing was recorded")
+        after, questions = planning.validate_plan(payload["plan"], state=state, keep_stages=False)
+        if after is None or questions:
+            raise ValidationError("a change of the plan asks no question; nothing was recorded",
+                                  problems=["change.plan.questions: leave them out"])
+        places = _secret_places({"plan": after, "reason": payload["reason"]}, "change")
+        if places:
+            raise ValidationError("the change holds what looks like a credential; nothing was recorded", problems=places)
+        impact = planchange.compare(state["plan"], after, fixed=state["mode"] == "PLAN")
+        if not impact:
+            raise ValidationError("the plan is unchanged; nothing was recorded", problems=["change.plan: no difference"])
+        self._refuse_closed(state, after, impact)
+        identity = planchange.identity(state["project_id"], revision, state["plan"], after, impact)
+        quote = payload.get("quote")
+        for_owner = [item for item in impact if item["owner"]]
+        if for_owner and (not _is_text(quote) or payload.get("approves") != identity):
+            raise ApprovalNeeded(
+                "this change of the plan needs the owner's approval; nothing was recorded. Show the owner every "
+                "line, and hand the same change in again with their own words in quote and this identity in approves: "
+                + identity,
+                problems=planchange.lines(impact),
+                detail={"approves": identity, "revision": state["revision"], "impact": impact},
+            )
+        new = copy.deepcopy(state)
+        events = self._take_lease(new, now)
+        events += self._apply_change(new, after, impact, payload["reason"], quote if for_owner else None, now)
+        self._settle(new, now)
+        events += self._hold_for_agent(new, now)
+        self.store.save(new, expected_revision=state["revision"], events=events)
+        return self._step({"replanned": new["plan_version"]})
+
+    @staticmethod
+    def _refuse_closed(state: dict[str, Any], after: dict[str, Any], impact: list[dict[str, Any]]) -> None:
+        """What no approval changes: a phase that is over, and the existence of one that has work."""
+        records = state["execution"]["phases"]
+        new = {phase["id"]: phase for phase in after["phases"]}
+        problems = []
+        for phase_id, record in records.items():
+            if record["stage"] in planchange.CLOSED_STAGES and new.get(phase_id) != phase_plan(state, phase_id):
+                problems.append(f"phase {phase_id} is {record['stage']}: it does not change any more")
+            elif phase_id not in new and record["stage"] != "READY":
+                problems.append(f"phase {phase_id} has work of its own: it cannot be removed; stop it instead")
+        current = state["execution"]["current"]
+        record = records.get(current) if current is not None else None
+        if record is not None and record["stage"] in ("DISPUTE", "ANALYZE") and any(
+            item["phase"] in (None, current) and item["code"] not in ("phases_reordered", "order_changed")
+            for item in impact
+        ):
+            problems.append(f"phase {current}: an expert is at work on it; hand the change in after the answer")
+        if problems:
+            raise ValidationError("the plan cannot be changed in this way; nothing was recorded", problems=problems)
+
+    def _apply_change(
+        self, state: dict[str, Any], after: dict[str, Any], impact: list[dict[str, Any]], reason: str,
+        quote: str | None, now: str,
+    ) -> list[dict[str, Any]]:
+        flow, records = state["planning"], state["execution"]["phases"]
+        changed = {item["phase"] for item in impact if item["phase"] is not None}
+        whole = any(item["code"] in ("goal", "assumptions") for item in impact)
+        names = {phase["id"] for phase in after["phases"]}
+        affected = planchange.dependents(after, names if whole else changed & names)
+        open_now = [name for name in affected if records.get(name, {}).get("stage") not in planchange.CLOSED_STAGES]
+        state["plan"] = after
+        state["plan_version"] += 1
+        approval = redact(quote.strip()) if quote is not None else None
+        _version(state, now=now, reason=reason, actor="owner" if quote is not None else "manager", approval=approval,
+                 impact=impact, rechecks=open_now)
+        current = state["execution"]["current"]
+        back = None
+        record = records.get(current) if current is not None else None
+        if record is not None and (whole or current in changed) and record["head_sha"] is not None and (
+            record["stage"] in ("VERIFY", "PR", "REVIEW", "MERGE_CHECK")
+        ):
+            # What was checked and reviewed was measured against the plan before: it counts no more.
+            back = "IMPLEMENT" if planchange.new_work(impact, str(current)) else "VERIFY"
+            record["stage"], record["waiting"], record["merge"] = back, None, None
+            record["technical"] = None  # attempts at a review of the plan before
+            limit = routing.round_limit(state, record)
+            if quote is not None and limit is not None and routing.completed_rounds(record) >= limit:
+                record["review_limit"] = routing.completed_rounds(record) + 1  # the round this change needs
+        if current is not None and current not in names:
+            records.pop(current)
+            state["execution"]["current"] = None
+        wait = state["wait"]
+        if is_stop(wait) and state["counters"].get("recheck"):
+            state["wait"] = None
+            state["counters"].pop("recheck", None)
+        for key in ("held_from", "held_at", "paused_from"):
+            state["counters"].pop(key, None)
+        state["issued"] = None  # an agent at work read the plan before: its result is refused by the revision
+        if state["prep"] == "EXEC":
+            self._to_execution(state)
+        else:
+            state["prep"] = "SHOW"
+        return [{
+            "event": "plan_changed", "version": state["plan_version"], "by": flow["versions"][-1]["actor"],
+            "codes": sorted({item["code"] for item in impact}), "rechecks": open_now, "phase": current,
+            "stage": back, "approved": quote is not None,
+        }]
+
+
+__all__ = ["PLAN_MODES", "PlanFlow", "STAGES_QUESTION", "ask_stages", "choose", "read_plan", "stage_question"]

@@ -1029,6 +1029,11 @@ def _give_beat() -> None:
         current.last = time.monotonic()
 
 
+def keep_alive() -> None:
+    """The beat for work of the module itself that starts no program for long, such as reading many files."""
+    _give_beat()
+
+
 def run(
     argv: Sequence[str],
     *,

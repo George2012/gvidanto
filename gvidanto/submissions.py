@@ -16,6 +16,7 @@ from gvidanto.gitio import is_branch_name
 from gvidanto.state import (
     GRANT_DECISIONS,
     MERGE_METHODS,
+    PLAN_MODES,
     PERMISSION_KINDS,
     TARGET_CHECKS,
     is_project_id,
@@ -27,6 +28,7 @@ from gvidanto.textutil import looks_secret, redact, secret_excerpt
 _REQUEST_KEYS = {
     "text", "plan_file", "target", "project", "language", "plan_only", "simulate", "grants", "store", "store_public",
     "store_deploy_unknown", "merge_method", "loop", "target_checks", "model_priority", "model_strict", "recovery",
+    "plan_mode",
     "history_public", "timezone",
 }
 #: How a request names recovery after a usage limit: within the wake-up agreement, or only by the owner.
@@ -92,6 +94,8 @@ def validate_request(request: Any) -> dict[str, Any]:
         problems.append(f"request.merge_method: expected {', '.join(MERGE_METHODS)} or null")
     if request.get("target_checks") is not None and request.get("target_checks") not in TARGET_CHECKS:
         problems.append(f"request.target_checks: expected {' or '.join(TARGET_CHECKS)}")
+    if request.get("plan_mode") is not None and request.get("plan_mode") not in PLAN_MODES:
+        problems.append(f"request.plan_mode: expected {', '.join(PLAN_MODES)} or null")
     if request.get("loop") is not None:
         problems.extend(loop_limit_problems(request["loop"], "request.loop"))
     priority: list[str] | None = None
@@ -156,6 +160,8 @@ def validate_request(request: Any) -> dict[str, Any]:
         explicit["recovery.auto"] = recovery == "auto"
     if request.get("merge_method") is not None:
         explicit["workflow.merge_method"] = request["merge_method"]
+    if request.get("plan_mode") is not None:
+        explicit["plan.mode"] = request["plan_mode"]
     if request.get("target_checks") is not None:
         explicit["workflow.target_checks"] = request["target_checks"]
     for name, number in (request.get("loop") or {}).items():
@@ -178,6 +184,7 @@ def validate_request(request: Any) -> dict[str, Any]:
         "model_priority": priority,
         "model_strict": strict,
         "recovery": recovery,
+        "plan_mode": request.get("plan_mode"),
         "history_public": request.get("history_public", False),
         "timezone": request.get("timezone"),
         "explicit": explicit,

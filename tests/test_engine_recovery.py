@@ -143,7 +143,8 @@ class ModelDirectiveTest(Runs):
         status = self.engine().status().text
         self.assertIn("Models: automatic, an order for each role: manager opus, sonnet, fable; planner fable, opus, "
                       "sonnet; implementer opus, fable, sonnet;", status)
-        self.assertIn("Passed over: fable (not available here; recorded 2030-01-01 00:00 UTC); opus (usage limit, "
+        # The clock of the tests goes on a second with every look at it: the second record is in the minute after.
+        self.assertIn("Passed over: fable (not available here; recorded 2030-01-01 00:01 UTC); opus (usage limit, "
                       "reset 2030-01-01 05:00 UTC as recorded; recorded 2030-01-01 00:00 UTC).", status)
 
         # The recorded reset of opus passed: it is issued again, journalled as a return. Nothing proves
@@ -369,7 +370,7 @@ class ModelDirectiveTest(Runs):
 
     def test_a_role_whose_own_list_is_passed_over_waits_while_the_run_order_still_has_a_model(self) -> None:
         """Conflicting choices: the owner gave the Reviewer one model; the run never reviews on another one."""
-        self.settings = FakeSettings({**FIXED_RULE, "roles.reviewer": ["opus"]})
+        self.settings = FakeSettings({**FIXED_RULE, "roles.reviewer": ["opus"], "plan.review": False})
         result = self.to_implement()
         # Opus is recorded while the Implementer works on fable: the run goes on, nothing waits.
         same = self.limit(model="opus", reason="unavailable")
@@ -822,7 +823,7 @@ class ManagerModelTest(Runs):
 
     def test_every_command_that_moves_a_strict_run_is_refused_before_it_writes(self) -> None:
         """The refusal says that nothing was changed, so it comes before the first save, whatever the command."""
-        self.settings = FakeSettings({**FIXED_RULE, "models.strict": "opus"})
+        self.settings = FakeSettings({**FIXED_RULE, "models.strict": "opus", "plan.review": False})
         one = "session-one"
         result = self.note(self.engine(session=one).start(
             {"text": "Add a farewell function", "simulate": True, "project": "demo-1", "plan_only": True}))
@@ -917,8 +918,8 @@ class ResultDuringModelWaitTest(Runs):
         return result
 
     def hand_in(self, result: Any, payload: dict[str, Any]) -> Any:
-        return self.note(self.engine(session="session-one").submit(
-            result.action["action"], result.action["expected_revision"], json.dumps(payload)))
+        return self.plan_checked(self.note(self.engine(session="session-one").submit(
+            result.action["action"], result.action["expected_revision"], json.dumps(payload))), self.hand_in)
 
     def test_the_review_that_was_out_ends_the_wait_and_the_gate_is_reached(self) -> None:
         for record in ({"reason": "unavailable"}, {"until": T5}):

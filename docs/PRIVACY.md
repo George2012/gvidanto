@@ -109,7 +109,7 @@ session runs.
   ask for permission at every step, the skills pre-approve commands of the
   module's own launcher, each a fixed list: `/gvidanto:start` and
   `/gvidanto:resume` the commands `start`, `step`, `submit`, `resume`,
-  `answer`, `order`, `archive`, `model-report` and `status`, and
+  `answer`, `order`, `replan`, `archive`, `model-report` and `status`, and
   `/gvidanto:resume` alone also `renew`;
   `/gvidanto:continue` the commands `continue`, `submit`, `step` and
   `model-report`; every other skill
@@ -311,7 +311,7 @@ module keeps out of Git through a line in `.git/info/exclude`:
 | --- | --- |
 | `.gvidanto/gvidanto.json` and `.gvidanto/projects/<run>/` | The state of the run: your request, your answers in your own words, the rights you gave, the plan, the journal of what was done, the review reports, why each review was asked for as it was (below), and the results of checks with parts of their output |
 | `.gvidanto/HISTORY.md` and `.gvidanto/history/<date>_<run>/` | A readable export of each run: summary, report, a copy of the journal, the reviews, the experts' reports, the results of the checks without their output and, unless you set `history.detail full`, without their command lines. Then the directories of the project and of the user are written as `<project>` and `<home>`, and any other absolute path in what was said about an error as `<path>`; other paths a reviewer or an expert wrote stay. Every text of it, the copy of the journal included, passes the redaction of credentials once more before it is written |
-| `.gvidanto/run/<run>/` | Working files: the briefs for the agents and their answers, a copy of the source of the target branch for the Planner, and for each review a copy of the source, the diff and the check results |
+| `.gvidanto/run/<run>/` | Working files: the briefs for the agents and their answers, a copy of the source of the target branch for the Planner and the agents that check a plan, and for each review a copy of the source, the diff and the check results |
 | `.gvidanto/work/<run>/<phase>` | The Git work tree in which the Implementer changes files |
 | `.gvidanto/sim/` | Simulated pull requests of a run started with `--simulate` |
 | `.gvidanto/store.lock` with its guard `.gvidanto/store.lock.break`, and with `--store-branch` `.gvidanto/branch-store.json` and `.gvidanto/branch-copy-claim` | Bookkeeping of the store: which session writes at the moment, which commit of the service branch the folder holds, and which command made that copy. The lock names its process by number and start time and the machine by a short hash. No text of yours |
@@ -330,6 +330,13 @@ that it stores: the risk as one word, the reasons as fixed codes with up to
 three file names each and a count, how many files and lines changed, and for
 every commit and review of the phase the model alias that was named for the
 agent and the one the Manager reported. No changed line is stored for this.
+
+The state also holds the plan with its versions: the reason of each, what
+changed, and your own words where you approved a change; and what the check of
+the plan found, in the words of the agent that made it, with the identifiers of
+the phases and criteria. For documents, translations and images the module
+reads the changed files in a temporary copy, contacts no address a link names,
+and records the paths, the faults and the sizes of the images.
 Nothing about it is sent anywhere by itself: it is part of the state of the
 run and goes where that goes, so with `--store-branch` to the service branch
 of your repository.

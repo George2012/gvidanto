@@ -30,7 +30,7 @@ from _engine_support import (  # noqa: F401  (setUpModule is called by unittest)
     write,
 )
 
-from gvidanto import ciwait, ghapi, grants, models, proc, render, verify
+from gvidanto import ciwait, ghapi, grants, material, models, proc, render, verify
 from gvidanto import lease as leases_module
 from gvidanto.clock import format_time, parse_time, shifted
 from gvidanto.errors import (
@@ -645,6 +645,43 @@ class LongWorkTest(MergeScenario):
         self.assertEqual(len({item["generation"] for item in self.events("lease_taken")
                               if item["owner"] == "session-one"}), 1)
         self.assertGreater(state["lease"]["expires_at"], self.clock())  # counted from the end of the work
+
+    def test_reading_many_files_keeps_the_lease_and_a_pause_stops_it(self) -> None:
+        """A phase of documents starts no program of the owner; the module reads the files itself."""
+        for pause in (False, True):
+            with self.subTest(pause=pause):
+                self.setUp()
+                result = self.prepared()
+                tree = Path(result.action["inputs"]["worktree"])
+                for number in range(12):
+                    write(tree / f"docs/page-{number}.md", f"# Page {number}\n")
+                looked: list[str] = []
+                real = material._document
+                self.clock.advance(leases_module.AGENT_SECONDS)  # the lease of the manager before is over
+
+                def look(*args: Any) -> list[str]:
+                    looked.append(args[1])
+                    return real(*args)
+
+                engine = self.beating(8, session="session-one")
+                quick = mock.patch.object(verify, "run_checks", return_value=verify.Verification("PASS", "", [], None))
+
+                def beat() -> None:
+                    if pause and len(looked) == 3:
+                        self.engine(session="owner-shell").pause()
+                    with mock.patch.object(proc, "BEAT_SECONDS", 0):  # as if the file before had taken long
+                        proc._give_beat()
+
+                with quick, mock.patch.object(material, "_document", look), mock.patch.object(proc, "BEAT_SECONDS", 60), \
+                        mock.patch.object(proc, "keep_alive", beat):
+                    done = engine.submit("IMPLEMENT", result.action["expected_revision"], json.dumps({"summary": "x"}))
+                if pause:
+                    self.assertEqual((len(looked), self.events("verified"), self.record()["stage"]), (3, [], "VERIFY"))
+                    self.assertTrue(self.state()["pause_requested"])
+                    continue
+                self.assertEqual(len(looked), 12)
+                self.assertEqual(len(self.events("verified")), 1, done.action)
+                self.assertGreater(self.state()["lease"]["expires_at"], self.clock())
 
     def stopped_by(self, act: Callable[[], None]) -> tuple[Any, float]:
         result = self.prepared()

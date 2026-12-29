@@ -14,6 +14,7 @@ from _engine_support import (  # noqa: F401 - setUpModule makes the shared sandb
 from _support import real_git
 
 from gvidanto import engine as engine_module
+from gvidanto import merging
 from gvidanto import report as run_report
 from gvidanto.blocks import BLOCKS
 from gvidanto.engine import Engine
@@ -330,6 +331,14 @@ class NoRunsAtAllTest(WorkflowScenario):
         args = result.action["inputs"]["answer_args"]["accept-unreported"]
         return self.note((engine or self.engine()).answer(
             "accept-unreported", int(args[args.index("--revision") + 1]), {"quote": "There is no CI here, merge it."}))
+
+    def test_silence_is_never_accepted_for_code_that_only_a_remote_result_could_check(self) -> None:
+        """F06 beside F14: the module read the documents of the phase, and no command ran on its code."""
+        with unittest.mock.patch.object(merging, "awaits_remote", return_value=True):
+            result = self.silent()
+            self.assertIn("ci_not_reported", result.action["reason"])
+            self.assertNotIn("answer_args", result.action["inputs"])
+        self.assertEqual(self.merges(), [])
 
     def test_a_file_github_never_listed_is_not_waited_for_and_the_owner_decides_once(self) -> None:
         result = self.silent()

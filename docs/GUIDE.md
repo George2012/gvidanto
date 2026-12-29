@@ -342,7 +342,24 @@ model (D-028). A request is a plan only when it marks its stages itself, with a
 stage word and a number ("Phase 2", "Stage 2", "Этап 2") or with a stage
 identifier ("P2"). Without such markers the mode is `GOAL`, which leads to
 questions instead of assumptions. A numbered list of wishes is a goal, not a
-plan.
+plan, and the steps of a defect report ("Steps to reproduce") are not phases.
+
+The stage words are known in English, German, French, Spanish, Portuguese,
+Italian, Polish, Ukrainian, Russian, Chinese and Japanese. An ordinal counts
+like a number ("Final phase: Launch"), and in a table with a column of phases
+every row is one, also a row that only has a name such as "User testing".
+
+When a place may be a phase and may be text, for example a section "Launch"
+beside "Phase 1" and "Phase 2", Gvidanto keeps it and asks you once whether it
+is a phase. The same holds for a number in an unusual form ("Phases 2 and 3",
+"Phase 4/5") and for a defect report that numbers its steps without saying that
+they reproduce the defect. A line among your acceptance criteria that is not
+understood, for example a paragraph or a quote, is handed on by name: the plan
+has to answer it and the check of the plan has to find the answer.
+
+These rules know words and forms, not meaning. A phase you name in a way they do
+not know, beside phases they do, is found by the check of the plan or not at
+all: look at the phases when the plan is shown.
 
 ### `GOAL`: a goal in your own words
 
@@ -402,6 +419,50 @@ related questions are asked on a gap, a conflict or a missing right. A
 dangerous decision of the last phase is asked before the first one starts.
 When the file does not exist, Gvidanto says which source it needs and invents
 nothing.
+
+A file without any phases works as well: it is a specification then. The
+Planner reads it in full before it asks you anything, and the plan is compared
+with it afterwards.
+
+`--plan-mode` says how binding your phases are:
+
+| Mode | What happens |
+| --- | --- |
+| `auto` (default) | Marked phases are kept as they are; you are asked about unclear places |
+| `fixed` | The order, the names and the criteria of your phases stay exactly as written. A text without phases is refused |
+| `generated` | Your phases are input. The Planner makes phases of its own and keeps every requirement |
+
+### The check of the plan
+
+Before you see a plan, a second agent that did not write it lists every
+requirement of your request, your file and your answers and looks for the
+criterion that proves it. Gaps go back to the Planner, at most twice. Then an
+Expert settles what is left, and only what stays open comes to you: correct the
+plan once more, or carry it out as it is. `PLAN.md` shows what the check found.
+A plan that covers everything is carried out at once when the rights are given;
+there is no extra approval. The check costs one more agent run for each version
+of a plan; `/gvidanto:config set plan.review off` switches it off.
+
+### Changing a plan
+
+Tell the Manager what shall change. It hands the changed plan to the module
+(`replan`), and the module compares both:
+
+- **Taken at once:** more checks, technical subtasks (steps inside a phase,
+  which never widen it), another order of
+  independent phases of a plan Gvidanto made. A new command is asked about
+  before it runs for the first time.
+- **Needs you:** a phase, a check or a criterion removed, a changed scope or
+  criterion, a requirement proven in another way, a new merge condition or
+  assumption, one more right, another order of your own plan.
+  You see every line of the impact, and your words count for exactly that
+  change, once, while the run stands where it stood.
+- **Never:** a change of a phase that is merged, or the removal of one that has
+  work.
+
+A commit that was reviewed against the plan before is checked and reviewed
+again. `PLAN.md` lists every version with its reason, who made it, what changed
+and your approval.
 
 ## The first survey
 
@@ -550,7 +611,7 @@ shell, and GitHub is read and written only through REST with `gh api`.
 - **No global setting is changed.** Permission prompts of Claude Code stay as
   you configured them. The skills pre-approve only commands of the module's
   launcher, each skill a fixed list: `start` and `resume` the commands
-  `start`, `step`, `submit`, `resume`, `answer`, `order`, `archive`,
+  `start`, `step`, `submit`, `resume`, `answer`, `order`, `replan`, `archive`,
   `model-report` and `status`, `resume` also `renew`; `continue` the commands `continue`, `submit`,
   `step` and `model-report`; every other skill its own command alone. So only the `config`
   skill pre-approves `config` and only the `pause` skill `pause`, and no
@@ -646,8 +707,27 @@ have started. There are three ways on: start the checks on GitHub and type
 which the Manager records with the answer `accept-unreported`. The answer is
 offered only when no rule of the branch requires a check, you did not start
 the run with `--target-checks required`, nothing failed or runs, and your agreed
-local checks passed on this commit. It counts for one look: when anything
+local checks passed on this commit. It is never offered for code that no command
+checked. It counts for one look: when anything
 changed, the run stops again and asks anew.
+
+**What a phase has to show.** The files it changed decide, not what the plan
+calls the phase:
+
+| Changed files | What is needed |
+| --- | --- |
+| Code, settings, build files, anything of an unknown kind | A command you agreed to that ran on the commit. Without one the run stops before it publishes anything, unless the repository has remote checks: then a check run of a workflow or a required check must have run and succeeded before the merge. A skipped run or a bare commit status does not count |
+| Documents | The module checks that they can be read, that code blocks are closed and that links lead to files and headings of the repository |
+| Translations (`.json`, `.properties`, `.po`, `.strings`, `.arb`) | Every text of the reference language and the same placeholders. A file counts as a translation when its name or its directory is a language (`locales/de.json`); a text you add to the reference is missing until its translations have it |
+| Images | The format the name says and a width and a height |
+
+The review judges every criterion with evidence in each case. A phase with
+several kinds needs all of it, and an empty list of commands is never taken for
+a success. The module does not follow links to other sites, does not judge
+wording, and compares a translation only when it finds the English file or the
+one without a language beside it. When a run stops because nothing checks its
+code, tell the Manager which command does; the change of the plan is taken
+without another approval.
 
 **The checks of the target branch after a merge.** A green pull request says
 nothing about the commit the merge made: it is another commit. So after a
@@ -1655,6 +1735,8 @@ followed.
 | `recovery.max_attempts` | 1 to 10. The rule before 0.5.0: once you set this or the next one, it takes the place of the three intervals above | not in use |
 | `recovery.cooldown_minutes` | 15 to 1440. See the line above | not in use |
 | `workflow.merge_method` | `auto`, `merge`, `squash`, `rebase` | `auto`: the first of squash, merge, rebase that the rules of the branch and the repository allow. A method you name is never replaced: when it is not allowed, the run stops |
+| `plan.mode` | `auto`, `fixed`, `generated` | `auto` |
+| `plan.review` | `on`, `off` | `on` |
 | `workflow.target_checks` | `auto`, `required` | `auto` |
 | `limits.same_error` | 2 to 10 | 2 |
 | `limits.fix_rounds` | 1 to 20: unsuccessful fixes before the Expert analyses | 2 |
@@ -1869,7 +1951,7 @@ Menu - /gvidanto:config N [VALUE]; add --project to keep the choice for this pro
   6  Report detail                           VALUE: brief | standard | detailed
   7  Advanced                                KEY VALUE; without them the list of the other settings
   8  Reset                                   KEY; without it what can be reset
-  Advanced holds: roles.<role> (manager, planner, implementer, reviewer, expert), models.return_preferred, recovery.intervals, recovery.long_interval_minutes, recovery.max_wait_days, recovery.reset_margin_minutes, recovery.max_attempts, recovery.cooldown_minutes, workflow.target_checks, limits.same_error, limits.fix_rounds, limits.after_analysis, review.routing, review.prefer_different, review.second_pass, review.simple, review.normal, review.complex, review.sensitive, review.max_rounds, review.minor_rounds, review.suggestions, review.style, expert.effort, expert.specialization, expert.prefer_different, expert.max_per_dispute, expert.experiments, expert.experiment_minutes, reports.model_switches, reports.recovery_time, reports.timezone, history.retention_days, history.detail
+  Advanced holds: roles.<role> (manager, planner, implementer, reviewer, expert), models.return_preferred, recovery.intervals, recovery.long_interval_minutes, recovery.max_wait_days, recovery.reset_margin_minutes, recovery.max_attempts, recovery.cooldown_minutes, plan.mode, plan.review, workflow.target_checks, limits.same_error, limits.fix_rounds, limits.after_analysis, review.routing, review.prefer_different, review.second_pass, review.simple, review.normal, review.complex, review.sensitive, review.max_rounds, review.minor_rounds, review.suggestions, review.style, expert.effort, expert.specialization, expert.prefer_different, expert.max_per_dispute, expert.experiments, expert.experiment_minutes, reports.model_switches, reports.recovery_time, reports.timezone, history.retention_days, history.detail
 
 Files (private to you, outside the project):
   user: <settings directory>/config.json (not created yet)
@@ -1892,7 +1974,7 @@ Claude never invokes on its own (D-082, D-121), or by running the launcher's
 `config` yourself. The skill puts only words of the closed forms on the
 command line and approves no other command. It is also the only skill that
 approves `config`: the `start` and `resume` skills approve `start`, `step`,
-`submit`, `resume`, `answer`, `order`, `archive`, `model-report` and `status`,
+`submit`, `resume`, `answer`, `order`, `replan`, `archive`, `model-report` and `status`,
 `resume` also `renew`, the `continue` skill `continue`, `submit`, `step` and `model-report`. A Manager
 driving a run is therefore not pre-approved to run `config`, `limit`, `hook`,
 `pause`, the package or the fallback commands: Claude Code asks you first, as your own
@@ -2163,7 +2245,7 @@ the plugin takes the same commands by hand; every command of a run takes
 | `scripts/gvidanto.py actions` | Print the closed list of actions and who performs each |
 | `scripts/gvidanto.py version` | Print the version; with `--json` also the state schema this version reads and writes |
 | `scripts/gvidanto.py observe` | A read-only look at one pull request as the merge gate sees it (`--pr N`) |
-| `scripts/gvidanto.py start` | Start a run (`--text` or `--request-json`, `--plan`, `--target`, `--plan-only`, `--simulate`, `--store`, `--store-public`, `--history-public`, `--store-deploy-unknown`, `--merge-method`, `--target-checks`, `--timezone`; the model choice of the new run: `--models`, `--strict-model`, `--recovery`; `--manager-model`). It never continues or changes a run that exists |
+| `scripts/gvidanto.py start` | Start a run (`--text` or `--request-json`, `--plan`, `--target`, `--plan-only`, `--simulate`, `--store`, `--store-public`, `--history-public`, `--store-deploy-unknown`, `--plan-mode`, `--merge-method`, `--target-checks`, `--timezone`; the model choice of the new run: `--models`, `--strict-model`, `--recovery`; `--manager-model`). It never continues or changes a run that exists |
 | `scripts/gvidanto.py step` | Perform the module's own actions and print the next one (`--manager-model`) |
 | `scripts/gvidanto.py submit` | Hand in the result of the pending action (`--action`, `--revision`, `--result-file` or `--empty`; `--model` with the alias the agent ran on, as the Manager reports it; `--manager-model`) |
 | `scripts/gvidanto.py status` | Where the run stands; changes nothing (`--target`) |
@@ -2177,6 +2259,7 @@ the plugin takes the same commands by hand; every command of a run takes
 | `scripts/gvidanto.py answer` | Your answer to a stop that needs you: `fix` or `stop-phase`, `accept-unreported` for a reviewed commit no remote check reported on, or `accept-unconfirmed` for a merged phase whose checks of the target never came (`--revision`, `--result-file` or `--note`) |
 | `scripts/gvidanto.py renew` | You give a right again that ended: `push`, `pull_request`, `merge`, `deploy`, `paid` or another one this run had (`--revision`, `--result-file`, or `--note` with `--until TIME` or `--until none`). A right that was refused or never asked about is not added |
 | `scripts/gvidanto.py order` | Your order to carry out a plan that was made for a plan only (`--execute`, `--result-file`) |
+| `scripts/gvidanto.py replan` | Show the plan with its revision (`--show`), or hand in a changed one with its reason (`--revision`, `--result-file`). What needs you is refused with its impact until your own words approve exactly that change |
 | `scripts/gvidanto.py archive` | Close the active run on your word (`--result-file`, `--target`, `--store-public` as for `resume`); deletes nothing |
 | `scripts/gvidanto.py report` | What the runs did; changes nothing (`--last N`, `--share`, `--at`, `--target`) |
 | `scripts/gvidanto.py history` | The runs of the project, newest first; changes nothing (`--last N`, `--run ID`, `--target`) |

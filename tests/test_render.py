@@ -45,6 +45,10 @@ def base():
         "answers": [],
         "wakeups": {"observed": 0, "last_at": None, "complete": True},
         "policy": None,
+        "planning": {
+            "mode": "auto", "review": False, "evidence": False, "ordered": False, "asked": [], "stage": None,
+            "corrections": 0, "gaps": [], "reviews": [], "versions": [],
+        },
         "recovery": {"skipped": {}, "attempts": 0, "last_attempt_at": None, "exhausted": False, "manager": None,
                      "last_models": {}, "since": None, "step": 0, "issue": None, "waited": 0},
     }
@@ -484,6 +488,8 @@ def planned(prep: str = "EXEC") -> dict:
     """A run with the two-phase plan and nothing executed yet."""
     value = base()
     value.update({"prep": prep, "plan": plan(), "plan_version": 1})
+    if prep == "COVERAGE":
+        value["planning"].update(review=True, stage="review")
     return value
 
 
@@ -637,8 +643,14 @@ class PreparationStatusTest(Base):
 
     def test_the_table_below_covers_every_stage(self):
         self.assertEqual(
-            state.PREP_STAGES, ("SURVEY", "ASK", "PLAN", "SHOW", "ORDER", "EXEC", "DONE")
+            state.PREP_STAGES, ("SURVEY", "ASK", "PLAN", "COVERAGE", "SHOW", "ORDER", "EXEC", "DONE")
         )
+
+    def test_coverage(self):
+        value = planned("COVERAGE")
+        text = render.status_text(value)
+        self.assertIn("checking that the plan covers every requirement", text)
+        self.assertIn("agent: reviewer", text)
 
     def test_survey(self):
         self.assertEqual(

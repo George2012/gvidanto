@@ -25,6 +25,9 @@ allowed-tools:
   - Bash(python3 "${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py" order *)
   - Bash(python "${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py" order *)
   - Bash(py -3 "${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py" order *)
+  - Bash(python3 "${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py" replan *)
+  - Bash(python "${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py" replan *)
+  - Bash(py -3 "${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py" replan *)
   - Bash(python3 "${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py" archive *)
   - Bash(python "${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py" archive *)
   - Bash(py -3 "${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py" archive *)
@@ -116,9 +119,12 @@ Rules that hold for every action:
   text in `inputs.prompt`, and copy its final message unchanged into
   `inputs.result_file`. Never reuse a subagent from an earlier action, never
   add your own view, an expected verdict or parts of this conversation.
-- `DISPUTE` and `ANALYZE` are agent actions for the **expert**
-  (`gvidanto:expert`): a disputed review finding, or a phase whose fixes keep
-  failing. Launch a new expert subagent as for any agent action, never the
+- `PLAN_REVIEW` is an agent action for a **reviewer** that did not write the
+  plan: it compares the plan with every requirement before you show it. You
+  never judge the plan yourself and never tell the agent what you think of it.
+- `DISPUTE`, `ANALYZE` and `PLAN_DISPUTE` are agent actions for the **expert**
+  (`gvidanto:expert`): a disputed review finding, a phase whose fixes keep
+  failing, or a plan whose gaps two corrections did not close. Launch a new expert subagent as for any agent action, never the
   Reviewer or the Implementer of the phase, and never settle a finding or
   judge a failure yourself. A finding stays open until a review drops it.
 - An owner action means: show it and wait. Only a real message of the user is
@@ -137,3 +143,26 @@ Rules that hold for every action:
   that model or says its usage limit is reached, run the command `guide`
   names for that case and follow its answer. Never accept a prompt to enable
   or spend paid usage credits.
+
+## When the plan has to change
+
+A plan changes only through the module. Read the plan as it is:
+
+```
+python3 "${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py" replan --repo "${CLAUDE_PROJECT_DIR}" --session "${CLAUDE_SESSION_ID}" --show --json
+```
+
+Write `.gvidanto/run/inbox/change.json` with `reason` (why, in one or two
+sentences) and `plan` (the whole plan with the change), then run the same
+command with `--revision <the revision printed> --result-file
+.gvidanto/run/inbox/change.json` in place of `--show`.
+
+- More checks, technical subtasks and another order of independent phases of
+  a plan Gvidanto made are taken at once. You may propose them, for example
+  when the module stops because nothing checks the code of a phase.
+- `APPROVAL_NEEDED`: the change removes, adds or weakens something, changes a
+  supplied order, or may cost something. Show the user every line of
+  `error.problems` and wait for a real message. Only when they approve exactly
+  this change, add `quote` (their own words) and `approves` (the identity
+  `error.message` names) to the file and run the command again. Never write an
+  approval the user did not give, and change nothing else in the file.

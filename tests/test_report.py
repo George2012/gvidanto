@@ -992,7 +992,8 @@ class ReviewRoundFourTest(RecordsCase):
         state = json.loads(snapshot["files"]["state.json"])
         state["schema"] = 3
         state.pop("history")
-        for key in ("loop_limits", "issued", "limit", "answers", "wakeups", "policy", "recovery"):
+        for key in ("loop_limits", "issued", "limit", "answers", "wakeups", "policy", "recovery",
+                    "planning"):
             state.pop(key, None)
         state["request"].pop("target_checks", None)
         for key in ("actor", "deadline"):
@@ -1191,7 +1192,8 @@ class ReviewRoundFiveTest(RecordsCase):
         state = json.loads(snapshot["files"]["state.json"])
         state["schema"] = 3
         state.pop("history")
-        for key in ("loop_limits", "issued", "limit", "answers", "wakeups", "policy", "recovery"):
+        for key in ("loop_limits", "issued", "limit", "answers", "wakeups", "policy", "recovery",
+                    "planning"):
             state.pop(key, None)
         state["request"].pop("target_checks", None)
         for key in ("actor", "deadline"):

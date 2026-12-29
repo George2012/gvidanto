@@ -63,6 +63,7 @@ reset
   `recovery.intervals`, `recovery.long_interval_minutes`,
   `recovery.max_wait_days`, `recovery.reset_margin_minutes`,
   `recovery.max_attempts`, `recovery.cooldown_minutes`,
+  `plan.mode`, `plan.review`,
   `workflow.merge_method`, `workflow.target_checks`, `limits.same_error`,
   `limits.fix_rounds`, `limits.after_analysis`, `review.routing`,
   `review.prefer_different`, `review.second_pass`, `review.simple`,
@@ -77,7 +78,7 @@ reset
   model aliases (`fable`, `opus`, `sonnet`, `haiku`; a list is written
   `opus,sonnet` without spaces), `on` or `off`, `auto`, `strict`, `custom`,
   `merge`, `squash`, `rebase`, `required`, `adaptive`, `fixed`, `report`,
-  `ignore`, `brief`, `standard`, `detailed`, `inherit`, `low`, `medium`,
+  `ignore`, `generated`, `brief`, `standard`, `detailed`, `inherit`, `low`, `medium`,
   `high`, `xhigh`, `max`, `full`, `utc`, `local`,
   or a whole number (for `recovery.intervals` one or more, written
   `30,60,90` without spaces).

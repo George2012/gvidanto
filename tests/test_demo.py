@@ -28,7 +28,7 @@ from gvidanto import cli, demo, proc, review, scripted, workspace
 from gvidanto.errors import NotPermitted, ProjectError, UsageError
 
 SEQUENCE = [
-    "SURVEY", "ASK_OWNER", "PLAN", "SHOW_PLAN", "IMPLEMENT", "REVIEW", "REVIEW", "IMPLEMENT", "REVIEW", "REVIEW",
+    "SURVEY", "ASK_OWNER", "PLAN", "PLAN_REVIEW", "SHOW_PLAN", "IMPLEMENT", "REVIEW", "REVIEW", "IMPLEMENT", "REVIEW", "REVIEW",
     "IMPLEMENT", "REVIEW", "REVIEW", "NONE",
 ]
 #: Both owners decide who may export which rows: the changes are about access, so every round has two reviews.
