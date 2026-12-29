@@ -793,7 +793,7 @@ does not say otherwise.
 | --- | --- | --- |
 | 1 Merge safety | 3, then both reviews of the whole tree | One major in the third round, corrected and tried again with the script of the reviewer; none in the whole tree |
 | 2 Changes from outside | 3 | Pass on its own points; its stops were corrected again with the whole tree |
-| 3 Plans | 3, then 6 checks of F07 | The last one: no major; its points are corrected in `af61412` |
+| 3 Plans | 3, then 7 checks of F07 | Pass on `af61412`, with five minor points; those about a phase only the owner's yes admits are named in the row of F07 |
 | 4 Models, limits, lease, time | 3 | Pass |
 | 5 Reviews and disputes | 2 | Pass |
 | 6 Workspace, installation, settings | 2 | One major (two writers of one lock), corrected; a stress run of 23,049 acquisitions without an overlap |
