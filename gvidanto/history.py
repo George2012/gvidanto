@@ -53,7 +53,7 @@ CATCH_UP = 20
 
 #: The journal entries after which the folder of a run is brought up to date: its start, its plan, the end of
 #: a phase and every change of what it waits for, which includes its end.
-MILESTONES = frozenset({"run_started", "plan_recorded", "phase_done", "wait_changed", "recorded_after_close"})
+MILESTONES = frozenset({"run_started", "plan_recorded", "phase_done", "wait_changed", "recorded_after_close", "plan_changed"})
 
 _FOLDER = re.compile(r"^([0-9]{4}-[0-9]{2}-[0-9]{2})_([a-z0-9][a-z0-9-]{0,47})\Z")
 _UNSAFE = re.compile(r"[^A-Za-z0-9-]+")
@@ -288,6 +288,13 @@ def _records(state: dict[str, Any], places: Iterable[tuple[str, str]] | None) ->
         return _bytes(value if full else _placeless(_clean(value), places or ()))
 
     found: dict[str, bytes] = {}
+    planning = state.get("planning") or {}
+    for number, item in enumerate(_list(planning.get("reviews")), start=1):
+        # The independent check of a plan, before any phase: by a Reviewer, then perhaps by the Expert.
+        folder = "experts" if item.get("by") == "expert" else "reviews"
+        found[f"{folder}/plan-v{item.get('version')}-check-{number}.json"] = _json(item)
+    if _list(planning.get("versions")):
+        found["diagnostics/plan-versions.json"] = _json(planning["versions"])
     for phase_id, record in state["execution"]["phases"].items():
         place = _name(phase_id)
         for entry in _list(record.get("reviews")):

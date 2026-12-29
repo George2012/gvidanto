@@ -2172,13 +2172,14 @@ So that a run can be read without Gvidanto, the module also writes it down:
     SUMMARY.md                           one page, in your language where the module speaks it
     REPORT.md, report.json               the run report, for reading and as data
     events.jsonl                         a copy of the journal
-    reviews/, experts/                   the reports of the Reviewers, a replaced one too, and of the
-                                         Expert: decisions, second opinions, analyses, experiments
-    diagnostics/                         results of the checks, stops, retried writes
+    reviews/, experts/                   the reports of the Reviewers, a replaced one and the check of the
+                                         plan too, and of the Expert: decisions, second opinions,
+                                         analyses, experiments
+    diagnostics/                         results of the checks, versions of the plan, stops, retried writes
 ```
 
 - The date is the UTC day the run was started. It and the folder never change.
-- A folder is written when the run starts, when its plan is recorded, when a
+- A folder is written when the run starts, when its plan is recorded or changed, when a
   phase is done, whenever what the run waits for changes, and when it ends or
   is closed; a folder for reviews or experts exists once there is one. In between it can be behind: `/gvidanto:status`,
   `/gvidanto:report` and `/gvidanto:history` read the records themselves.

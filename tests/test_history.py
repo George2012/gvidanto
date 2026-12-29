@@ -158,6 +158,10 @@ class ExportTest(HistoryCase):
             {"id": "C1", "title": "tests", "argv": ["python", "/home/somebody/x"], "cwd": ".", "exit_code": 1,
              "timed_out": False, "counts": None}]}]
         state["execution"]["phases"] = {"P1": record}
+        checked = {"version": 1, "at": T0, "coverage": [], "verdict": "GAPS", "results": [],
+                   "gaps": [{"id": "G1", "requirement": "export", "problem": TOKEN}]}
+        state["planning"]["reviews"] = [{**checked, "by": "reviewer"}, {**checked, "by": "expert"}]
+        state["planning"]["versions"] = [{"version": 1, "at": T0, "reason": "first", "actor": "planner"}]
         for detail, shown in (("standard", False), ("full", True)):
             with self.subTest(detail=detail):
                 state["history"]["detail"] = detail
@@ -167,7 +171,9 @@ class ExportTest(HistoryCase):
                 self.assertLessEqual({"reviews/P1-r1.json", "experts/P1-dispute-1-R1.json",
                                       "experts/P1-dispute-1-R1-2.json", "experts/P1-analysis-1.json",
                                       "experts/P1-experiment-1.json", "experts/P1-experiment-2.json",
-                                      "reviews/P1-r1-replaced-1.json", "diagnostics/P1-checks.json"}, set(made))
+                                      "reviews/P1-r1-replaced-1.json", "diagnostics/P1-checks.json",
+                                      "reviews/plan-v1-check-1.json", "experts/plan-v1-check-2.json",
+                                      "diagnostics/plan-versions.json"}, set(made))
                 self.assertEqual(json.loads(made["reviews/P1-r1.json"])["verdict"], "CHANGES_REQUESTED")
                 self.assertEqual(json.loads(made["reviews/P1-r1-replaced-1.json"])["replaced"], True)
                 self.assertEqual((value["story"]["experiments"], value["story"]["replaced_reviews"],
