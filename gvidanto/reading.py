@@ -69,6 +69,10 @@ _LABELS = frozenset(map(_bare, CRITERIA_WORDS)) | {
     f"{word}criteria" for word in ("acceptance", "exit", "success", "entry", "completion")} | {"验收标准", "驗收標準"}
 
 
+#: Usual sections that name work all the same: what stands there may be a phase.
+_WORK = {"next steps", "later", "future work", "deliverables", "milestones", "out of scope"}
+
+
 @dataclass
 class Row:
     """A line of the source as this module sees it."""
@@ -337,17 +341,20 @@ class Reading:
 
     def labels(self, given: Given) -> list[int]:
         """The lines with a label of criteria, alone or in front of one, but for the line of a title."""
-        titles = {part.line for part in self.parts}
+        titles, known = {part.line for part in self.parts}, given.labels | set(given.names)
         return [row.number for row in self.lines if row.kind != "table" and row.number not in titles and (
-            row.number in given.labels | set(given.names) or given.left.get(row.number) in _LABELS)]
+            row.number in known or given.left.get(row.number) in _LABELS)]
 
     def twice(self) -> bool:
         """Whether one phase has two labels of criteria: "Done when:", and further down another one."""
-        given = _given(self.lines, self.parts)
-        return any(len(part.lines.intersection(self.labels(given))) > 1 for part in self.parts)
+        labels = set(self.labels(_given(self.lines, self.parts)))
+        return any(len(part.lines & labels) > 1 for part in self.parts)
 
     def others(self, given: Given | None = None) -> list[int]:
-        """The lines only the owner can call text: all that is left, but the title of the document and the usual sections."""
+        """The lines only the owner can call text: all that is left, but the title of the document and the usual sections.
+
+        A usual section with a list in it is no plain text: "Next steps" or "Risks" may name work.
+        """
         starts = {part.line for part in self.parts}
         judged = {line for part in self.parts for _, line in part.criteria}
         level = min((self.lines[number - 1].level for number in starts if self.lines[number - 1].kind == "heading"), default=0)
@@ -368,7 +375,9 @@ class Reading:
                 if later.number in starts or later.kind == "heading" and later.level <= row.level:
                     break
                 block.append(later)
-            if not any(item.number in judged or says(item) or item.kind == "heading" and item is not row for item in block):
+            if row.words.strip("#*_: ").casefold() in _WORK:
+                continue
+            if not any(item.number in judged or says(item) or item.kind in ("heading", "item") and item is not row for item in block):
                 plain |= {item.number for item in block}
         return sorted(set((given or _given(self.lines, self.parts)).left) - plain)
 
@@ -797,9 +806,9 @@ def _named_above(made: Reading, given: Given) -> list[int]:
     lines, found = made.lines, []
     judged = {line for part in made.parts for _, line in part.criteria}
     owner = {number: part.line for part in made.parts for number in part.lines}
-    labels = made.labels(given)
+    labels = set(made.labels(given))
     seen: set[int] = set()
-    for number in labels:
+    for number in sorted(labels):
         start = owner.get(number)
         if start is not None and start not in seen:
             seen.add(start)

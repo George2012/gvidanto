@@ -73,6 +73,20 @@ class RecommendedTest(unittest.TestCase):
                     else:  # one more criterion of a list of criteria, shown as one
                         self.assertRegex(asked["text"], r'(?m)^  criterion \(line \d+\): .*[Hh]arvest')
 
+    def test_a_usual_section_that_may_name_work_is_a_doubt(self) -> None:
+        plan = "## Phase 1: Soil\n\nDone when:\n- a\n\n## Phase 2: Planting\n\nDone when:\n- b\n\n"
+        for section, left in (("Next steps\n\n- Harvest the crop and sell it", True), ("Next steps\n\nHarvest the crop.", True),
+                              ("Risks\n\n- Harvest late", True), ("Notes\n\nWater is dear.", False)):
+            with self.subTest(section):
+                self.assertEqual(bool(reading.read(f"{plan}## {section}\n", file=True).others()), left)
+
+    def test_the_labels_are_looked_up_once_for_a_plan_of_many_phases(self) -> None:
+        text = "".join(f"## Phase {number}: Name\n\nDone when: c {number}\n\n" for number in range(1, 401))
+        made = reading.read(text, file=True)
+        with mock.patch.object(reading.Reading, "labels", autospec=True, side_effect=reading.Reading.labels) as looked:
+            made.twice()
+        self.assertEqual(looked.call_count, 1)
+
     def test_a_usual_section_that_says_when_is_a_doubt(self) -> None:
         two = "## Phase 1: Soil\n\nDone when: a\n\n## Phase 2: Planting\n\nDone when: b\n\n"
         for more in ("## Notes\n\nHarvest is finished when it is in.\n", "## Notes\n\nPhase 3: Harvest\n", "### Notes\n\nRain.\n",

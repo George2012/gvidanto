@@ -827,7 +827,7 @@ and not counted as requests; and a write was believed without counting bytes.
 
 | Correction | Independent checks, each by an agent that did not write it |
 | --- | --- |
-| F07 (D-182) | <!-- f07 --> |
+| F07 (D-182) | Five, of which four asked for changes: forms outside the author's generator; two ways around the new question; a request beside a plan file and a criterion made optional; then pass, with two minor points (a slow look at plans of hundreds of phases, work below "Next steps") that are corrected |
 | Shallow histories (D-183) | Pass, three minor points, two corrected in `5b393b0` and the third was this document. A criss-cross history that lost a file was found while the correction was merged and is part of it |
 | Races and requests (D-184) | One major (an attempt known not to have left stopped a new container for the owner), corrected in `ae28990`; then pass, and the one guard without a test has one |
 | Writes, failed starts, damaged records (D-185, D-186) | Checked together with the races: no major; an uncounted refusal at a busy store and a missing advice corrected |
