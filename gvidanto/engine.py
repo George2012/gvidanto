@@ -127,7 +127,7 @@ from gvidanto.state import (
 from gvidanto.recovery import MODEL_TEXT, held_from, limit_observation, limit_state, model_wait, still_taken
 from gvidanto.recovery import owner_behind as behind_limit
 from gvidanto.recovery import record_hold as _record_hold
-from gvidanto.store import INDEX_NAME, LocalStore
+from gvidanto.store import INDEX_NAME, SOURCE_PLAN_NAME, LocalStore
 from gvidanto.textutil import (
     dump_json,
     looks_secret,
@@ -144,7 +144,6 @@ REMOTE_KINDS = ("push", "pull_request", "merge", "comment", "deploy", "paid", "r
 #: Rights every phase needs from the module itself when the run pushes.
 MODULE_KINDS = ("push", "pull_request")
 
-SOURCE_PLAN_NAME = "source-plan.md"
 ORDER_RESULT_NAME = "order"
 ANSWER_RESULT_NAME = "answer"
 RENEWAL_RESULT_NAME = "renew"
@@ -1122,7 +1121,7 @@ class Engine(recovering.Recovery, Holding, PlanFlow, Evidence, Merging, Updating
                 },
             }
             try:
-                self.store.create(state, events=[event, recorded, *lease_events])
+                self.store.create(state, events=[event, recorded, *lease_events], plan_text=plan_text)
             except BaseException:
                 self._drop_exchange(project_id)
                 raise
@@ -1132,8 +1131,6 @@ class Engine(recovering.Recovery, Holding, PlanFlow, Evidence, Merging, Updating
             if wanted["store"] == "branch" and not held_a_copy and isinstance(self.store, BranchStore):
                 _say(error, self.store.forget())
             raise
-        if plan_text is not None:
-            write_text_atomic(self.store.project_dir(project_id) / SOURCE_PLAN_NAME, plan_text)
         said = {}
         if not zones.is_known(state["timezone"]):
             said["timezone_notice"] = (
@@ -1285,6 +1282,8 @@ class Engine(recovering.Recovery, Holding, PlanFlow, Evidence, Merging, Updating
         key = action_key(state, pending) or pending.name
         row = 1
         for entry in reversed(self.store.events(project_id)):
+            if entry.get("event") in ("state_saved", "journal_gap"):
+                continue  # what the store says about itself is nothing the run did
             if entry.get("event") != "result_refused" or entry.get("id") != key:
                 break
             row += 1
@@ -3306,9 +3305,11 @@ class Engine(recovering.Recovery, Holding, PlanFlow, Evidence, Merging, Updating
             if found["sha256"] != source["sha256"]:
                 raise SourceMissing(
                     f"the stored copy of the plan is missing and {source['path']} changed since the run "
-                    "was started; nothing is assumed about its content"
+                    f"was started; nothing is assumed about its content. To go on, put {source['path']} back as it was"
+                    + (f" (commit {_short(source['commit'])} holds it)" if source["commit"] else "")
+                    + ", or close the run and start one with the new plan"
                 )
-            write_text_atomic(path, text)
+            self.store.write_source_plan(state["project_id"], text)
         return path
 
     def _ensure_records(self, state: dict[str, Any]) -> None:

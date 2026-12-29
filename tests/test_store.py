@@ -114,6 +114,9 @@ class StoreCase(unittest.TestCase):
         self.store = store.LocalStore(self.root, self.clock)
         self.project = self.root / "projects" / PROJECT
 
+    def names(self):
+        return [entry["event"] for entry in self.store.events(PROJECT)]
+
     def created(self, **changes) -> dict:
         value = new_state()
         value.update(changes)
@@ -379,7 +382,7 @@ class SaveTest(StoreCase):
         )
         self.assertEqual(error.code, "STORE_CONFLICT")
         self.assertEqual(stale, given)
-        self.assertEqual(self.store.events(PROJECT), [])
+        self.assertEqual(self.names(), ["state_saved"])
 
     def test_a_revision_from_the_future_writes_nothing(self):
         value = self.created()
@@ -576,7 +579,7 @@ class LockTest(StoreCase):
         self.assertEqual(seen, {"created_at": T1, "pid": os.getpid(), "save": "STORE_CONFLICT",
                                 "append_event": "STORE_CONFLICT", "create": "STORE_CONFLICT"})
         self.assertEqual(self.store.load(PROJECT)["revision"], 1)
-        self.assertEqual(self.store.events(PROJECT), [])
+        self.assertEqual(self.names(), ["state_saved"])
         self.assertNotIn("store.lock", snapshot(self.root))
 
     def test_the_lock_is_released_when_writing_fails(self):
@@ -730,9 +733,9 @@ class ManualEditTest(StoreCase):
             value = self.store.save(value, expected_revision=revision)
         self.assertEqual(
             sorted(snapshot(self.project)),
-            ["DECISIONS.md", "PLAN.md", "STATUS.md", "state.json"],
+            ["DECISIONS.md", "PLAN.md", "STATUS.md", "events.jsonl", "state.json"],
         )
-        self.assertEqual(self.store.events(PROJECT), [])
+        self.assertEqual(self.names(), ["state_saved"] * 3)
 
     def test_every_edited_view_gets_its_own_copy(self):
         value = self.created()
@@ -758,7 +761,7 @@ class ManualEditTest(StoreCase):
         self.store.save(value, expected_revision=0)
         self.assertTrue((self.project / "STATUS.md").read_bytes().startswith(HEADER.encode("utf-8")))
         self.assertEqual([name for name in snapshot(self.project) if "manual" in name], [])
-        self.assertEqual(self.store.events(PROJECT), [])
+        self.assertEqual(self.names(), ["state_saved"])
 
     def test_an_earlier_copy_is_never_overwritten(self):
         fixed = store.LocalStore(self.root, lambda: T1)
@@ -785,7 +788,7 @@ class ManualEditTest(StoreCase):
         value = self.store.save(value, expected_revision=1)
         self.store.save(value, expected_revision=2)
         self.assertEqual((self.project / "DECISIONS.manual-20300101T000001Z.md").read_bytes(), b"my decision")
-        self.assertEqual(len(self.store.events(PROJECT)), 1)
+        self.assertEqual(self.names(), ["manual_edit_preserved", "state_saved", "state_saved"])
 
     def test_the_caller_cannot_hide_an_edit_behind_a_forged_hash(self):
         value = self.created()
@@ -929,7 +932,7 @@ class EventTest(StoreCase):
         value["issued"] = None
         self.store.save(value, expected_revision=3)
         found = [{key: entry[key] for key in entry if key not in ("at", "v", "seq")}
-                 for entry in self.store.events(PROJECT)]
+                 for entry in self.store.events(PROJECT) if entry["event"] != "state_saved"]
         self.assertEqual(found, [
             {"event": "asked", "revision": 1},
             {"event": "wait_changed", "from": None, "to": "NEEDS_OWNER", "revision": 1},

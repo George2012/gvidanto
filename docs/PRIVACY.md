@@ -317,7 +317,7 @@ module keeps out of Git through a line in `.git/info/exclude`:
 
 | Place | Content |
 | --- | --- |
-| `.gvidanto/gvidanto.json` and `.gvidanto/projects/<run>/` | The state of the run: your request, your answers in your own words, the rights you gave, the plan, the journal of what was done, the review reports, why each review was asked for as it was (below), and the results of checks with parts of their output |
+| `.gvidanto/gvidanto.json` and `.gvidanto/projects/<run>/` | The state of the run: your request, your answers in your own words, the rights you gave, a copy of the plan file you gave (`source-plan.md`), the plan, the journal of what was done, the review reports, why each review was asked for as it was (below), and the results of checks with parts of their output |
 | `.gvidanto/HISTORY.md` and `.gvidanto/history/<date>_<run>/` | A readable export of each run: summary, report, a copy of the journal, the reviews, the experts' reports, the results of the checks without their output and, unless you set `history.detail full`, without their command lines. Then the directories of the project and of the user are written as `<project>` and `<home>`, and any other absolute path in what was said about an error as `<path>`; other paths a reviewer or an expert wrote stay. Every text of it, the copy of the journal included, passes the redaction of credentials once more before it is written |
 | `.gvidanto/run/<run>/` | Working files: the briefs for the agents and their answers, a copy of the source of the target branch for the Planner and the agents that check a plan, and for each review a copy of the source, the diff and the check results |
 | `.gvidanto/work/<run>/<phase>` | The Git work tree in which the Implementer changes files |

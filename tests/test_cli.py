@@ -7,6 +7,8 @@ import io
 import json
 import os
 import shutil
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -63,6 +65,58 @@ class LauncherTest(unittest.TestCase):
             self.assertEqual(cli.main(["version"]), 1)
         self.assertIn("FILE_SYSTEM: No space left on device", said.getvalue())
         self.assertNotIn("private", said.getvalue())
+
+    def test_every_command_with_json_answers_a_disk_that_cannot_be_written_with_one_object(self) -> None:
+        import argparse
+
+        parser = cli.build_parser()
+        commands = next(item for item in parser._actions if isinstance(item, argparse._SubParsersAction)).choices
+        asked = [name for name, made in commands.items()
+                 if name != "hook" and "--json" in made._option_string_actions]  # a hook never fails a session
+        self.assertGreater(len(asked), 20)
+        for name in asked:
+            for number, words in ((28, "No space left on device"), (30, "Read-only file system")):
+                with self.subTest(command=name, error=number):
+                    out, said = io.StringIO(), io.StringIO()
+                    given = argparse.Namespace(command=name, json=True)
+                    full = mock.Mock(side_effect=OSError(number, words, "/somewhere/private"))
+                    with mock.patch.object(argparse.ArgumentParser, "parse_args", return_value=given), \
+                            mock.patch.dict(cli._COMMANDS, {name: full}), \
+                            contextlib.redirect_stdout(out), contextlib.redirect_stderr(said):
+                        self.assertEqual(cli.main([name, "--json"]), 1)
+                    self.assertEqual(json.loads(out.getvalue()), {"ok": False, "error": {
+                        "code": "FILE_SYSTEM", "message": f"{words}; nothing more was done", "problems": []}})
+                    self.assertEqual(said.getvalue(), "")
+
+    @unittest.skipIf(os.name == "nt", "a limit on the size of a file is a POSIX matter")
+    def test_a_real_process_that_can_write_no_file_answers_with_json(self) -> None:
+        import resource
+
+        from _support import real_git
+
+        project = self.tmp / "project"
+        project.mkdir()
+        real_git(project, "init", "--quiet", "--initial-branch=main")
+        done = subprocess.run(
+            [sys.executable, str(ROOT / "scripts" / "gvidanto.py"), "config", "set", "reports.detail", "brief", "--json"],
+            cwd=project, capture_output=True, timeout=60,
+            env={**os.environ, "GVIDANTO_CONFIG_HOME": str(self.tmp / "settings"), "PYTHONDONTWRITEBYTECODE": "1"},
+            preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_FSIZE, (0, 0)),
+        )
+        self.assertEqual(done.returncode, 1, done.stderr)
+        found = json.loads(done.stdout)
+        self.assertFalse(found["ok"])
+        self.assertNotIn(str(self.tmp), done.stdout.decode() + done.stderr.decode())
+        self.assertNotIn("Traceback", done.stderr.decode())
+
+    @unittest.skipUnless(os.path.exists("/dev/full"), "a full device exists on Linux only")
+    def test_an_answer_that_goes_to_a_full_disk_ends_with_a_line_and_no_traceback(self) -> None:
+        with open("/dev/full", "wb") as full:
+            done = subprocess.run([sys.executable, str(ROOT / "scripts" / "gvidanto.py"), "version", "--json"],
+                                  stdout=full, stderr=subprocess.PIPE, timeout=60)
+        self.assertEqual(done.returncode, 1)
+        self.assertIn(b"FILE_SYSTEM: No space left on device", done.stderr)
+        self.assertNotIn(b"Traceback", done.stderr)
 
     def test_version_flag(self) -> None:
         done = run_launcher("--version", cwd=self.tmp)
@@ -480,7 +534,7 @@ class RunCommandTest(unittest.TestCase):
     def test_observe_reads_only_a_repository_on_github(self) -> None:
         code, out, err = self.run_cli("observe", "--repo", str(self.project), "--pr", "1", "--json")
         self.assertEqual(code, cli.EXIT_BLOCKED, out + err)
-        self.assertIn("PROJECT", err)
+        self.assertEqual((json.loads(out)["ok"], json.loads(out)["error"]["code"], err), (False, "PROJECT", ""))
         code, out, err = self.run_cli("observe", "--repo", str(self.project), "--pr", "x")
         self.assertEqual(code, cli.EXIT_USAGE)
 

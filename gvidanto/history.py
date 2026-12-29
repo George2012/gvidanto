@@ -436,6 +436,7 @@ def files_of(
 #: what agents and people wrote are never translated.
 _WORDS: dict[str, dict[str, str]] = {
     "en": {
+        "unrecorded": "Saves without an entry in the journal",
         "title": "Run", "outcome": "Outcome", "started": "Started", "ended": "Finished", "open": "not finished",
         "elapsed": "Elapsed", "waits": "Waits", "phases": "Phases done", "phase": "Phase", "state": "State",
         "pr": "Pull request", "rounds": "Review rounds", "fixes": "Fix rounds", "time": "Time",
@@ -447,6 +448,7 @@ _WORDS: dict[str, dict[str, str]] = {
         "note": "Made by Gvidanto from the records of the run. A model is named as it was reported, not verified.",
     },
     "de": {
+        "unrecorded": "Speicherungen ohne Eintrag im Journal",
         "title": "Lauf", "outcome": "Ergebnis", "started": "Beginn", "ended": "Ende", "open": "nicht beendet",
         "elapsed": "Dauer", "waits": "Wartezeiten", "phases": "Fertige Phasen", "phase": "Phase", "state": "Stand",
         "pr": "Pull Request", "rounds": "Prüfrunden", "fixes": "Korrekturrunden", "time": "Zeit",
@@ -459,6 +461,7 @@ _WORDS: dict[str, dict[str, str]] = {
                 "wurde; es ist nicht geprüft.",
     },
     "es": {
+        "unrecorded": "Guardados sin entrada en el diario",
         "title": "Ejecución", "outcome": "Resultado", "started": "Inicio", "ended": "Fin", "open": "sin terminar",
         "elapsed": "Duración", "waits": "Esperas", "phases": "Fases terminadas", "phase": "Fase", "state": "Estado",
         "pr": "Pull request", "rounds": "Rondas de revisión", "fixes": "Rondas de corrección", "time": "Tiempo",
@@ -471,6 +474,7 @@ _WORDS: dict[str, dict[str, str]] = {
                 "comunicó; no está verificado.",
     },
     "fr": {
+        "unrecorded": "Enregistrements sans entrée dans le journal",
         "title": "Exécution", "outcome": "Résultat", "started": "Début", "ended": "Fin", "open": "non terminée",
         "elapsed": "Durée", "waits": "Attentes", "phases": "Phases terminées", "phase": "Phase", "state": "État",
         "pr": "Pull request", "rounds": "Tours de revue", "fixes": "Tours de correction", "time": "Temps",
@@ -483,6 +487,7 @@ _WORDS: dict[str, dict[str, str]] = {
                 "été signalé ; il n'est pas vérifié.",
     },
     "pt": {
+        "unrecorded": "Gravações sem entrada no diário",
         "title": "Execução", "outcome": "Resultado", "started": "Início", "ended": "Fim", "open": "não terminada",
         "elapsed": "Duração", "waits": "Esperas", "phases": "Fases concluídas", "phase": "Fase", "state": "Estado",
         "pr": "Pull request", "rounds": "Rodadas de revisão", "fixes": "Rodadas de correção", "time": "Tempo",
@@ -495,6 +500,7 @@ _WORDS: dict[str, dict[str, str]] = {
                 "não foi verificado.",
     },
     "ru": {
+        "unrecorded": "Сохранений без записи в журнале",
         "title": "Запуск", "outcome": "Итог", "started": "Начало", "ended": "Окончание", "open": "не завершён",
         "elapsed": "Прошло", "waits": "Ожидания", "phases": "Завершено фаз", "phase": "Фаза", "state": "Состояние",
         "pr": "Pull request", "rounds": "Раундов ревью", "fixes": "Раундов исправлений", "time": "Время",
@@ -547,7 +553,7 @@ def summary_text(value: dict[str, Any], zone: Any = zones.UTC) -> str:
     switches = sum(count or 0 for count in models["switches"].values())
     decided = ", ".join(f"{name} {count}" for name, count in story["disputes_decided"].items())
     ended = zones.shown(value["completed_at"], zone) or word["open"]
-    final = run["final"]
+    final, lost = run["final"], run["journal"]["unrecorded"]
     lines = [
         f"# {word['title']} {value['run']}",
         "",
@@ -563,6 +569,8 @@ def summary_text(value: dict[str, Any], zone: Any = zones.UTC) -> str:
         f"- {word['models']}: {used or word['none']}; {word['switches']}: {switches}",
         f"- {word['updates']}: {story['branch_updates']}; {word['conflicts']}: {story['conflicts']}",
         f"- {word['costs']}: {word['unknown'] if story['costs'] is None else story['costs']}",
+        *([f"- {word['unrecorded']}: {lost['saves']} ({', '.join(f'r{low} - r{high}' for low, high in lost['between'])})"]
+          if lost["saves"] else []),
         "",
         f"| {word['phase']} | {word['state']} | {word['pr']} | {word['rounds']} | {word['fixes']} | {word['time']} |",
         "| --- | --- | --- | --- | --- | --- |",

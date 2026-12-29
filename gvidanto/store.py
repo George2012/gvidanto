@@ -32,6 +32,8 @@ INDEX_NAME = "gvidanto.json"
 INDEX_SCHEMA = 1
 STATE_NAME = "state.json"
 EVENTS_NAME = "events.jsonl"
+#: The copy of the plan file the owner gave, as it was when the run was started.
+SOURCE_PLAN_NAME = "source-plan.md"
 #: Present where the directory is the copy of a service branch (``gvidanto.branchstore``).
 BRANCH_MARKER_NAME = "branch-store.json"
 LOCK_NAME = "store.lock"
@@ -73,6 +75,25 @@ def _last_seq(journal: bytes | None) -> int:
     return 0
 
 
+def _last_revision(journal: bytes) -> int | None:
+    """The revision of the last entry of a journal that names one; ``None`` when none does."""
+    for line in reversed(journal.split(b"\n")):
+        try:
+            entry = json.loads(line.decode("utf-8", "replace"))
+        except (ValueError, RecursionError):
+            continue
+        if isinstance(entry, dict) and isinstance(entry.get("event"), str) and _is_revision(entry.get("revision")):
+            return int(entry["revision"])
+    return None
+
+
+def _write_all(handle: int, data: bytes) -> None:
+    """Write every byte: a disk that is nearly full takes a part, and says so only at the next try."""
+    rest = memoryview(data)
+    while rest:
+        rest = rest[os.write(handle, rest):]
+
+
 def _read_bytes(path: Path) -> bytes | None:
     try:
         return path.read_bytes()
@@ -87,9 +108,12 @@ def _create_exclusive(path: Path, data: bytes) -> bool:
     except FileExistsError:
         return False
     try:
-        os.write(handle, data)
-    finally:
+        _write_all(handle, data)
+    except BaseException:
         os.close(handle)
+        _remove(path)  # half of a file is not left under its name
+        raise
+    os.close(handle)
     return True
 
 
@@ -185,7 +209,14 @@ class LocalStore:
     def _add(self, path: Path, data: bytes) -> None:
         handle = os.open(path, os.O_CREAT | os.O_APPEND | os.O_WRONLY | _BINARY)
         try:
-            os.write(handle, data)
+            size = os.fstat(handle).st_size
+            try:
+                _write_all(handle, data)
+            except OSError:
+                # All entries of a change or none: a change without any is found by its revision.
+                with contextlib.suppress(OSError):
+                    os.ftruncate(handle, size)
+                raise
         finally:
             os.close(handle)
 
@@ -358,11 +389,15 @@ class LocalStore:
 
     # -- writing --------------------------------------------------------------
 
-    def create(self, state: dict[str, Any], *, events: Iterable[dict[str, Any]] = ()) -> dict[str, Any]:
+    def create(
+        self, state: dict[str, Any], *, events: Iterable[dict[str, Any]] = (), plan_text: str | None = None
+    ) -> dict[str, Any]:
         """Store a new run at revision 0 and make it the active one.
 
         :class:`StoreConflict` when the identifier was used before or another
-        run is active: a second run never replaces the first.
+        run is active: a second run never replaces the first. ``plan_text``
+        is the text of the plan file the owner gave: its copy belongs to the
+        records and is stored with them, on a service branch in the same commit.
         """
         fresh = validate_state(copy.deepcopy(state))
         if fresh["revision"] != 0:
@@ -377,6 +412,8 @@ class LocalStore:
             if project_id in index["archived"] or os.path.lexists(directory):
                 raise StoreConflict(f"the project identifier {project_id!r} is already used")
             self._commit(fresh, {}, now, records, previous=None)
+            if plan_text is not None:
+                self._put(directory / SOURCE_PLAN_NAME, plan_text)
             index = {
                 "schema": INDEX_SCHEMA,
                 "target": fresh["repo"]["target"],
@@ -465,7 +502,15 @@ class LocalStore:
         self._require(project_id)
         records = self._event_records([event])
         with self._locked() as now:
-            self._append(project_id, records, now, self.load(project_id)["revision"])
+            revision = self.load(project_id)["revision"]
+            self._append(project_id, self._gap(project_id, revision) + records, now, revision)
+
+    def write_source_plan(self, project_id: str, text: str) -> Path:
+        """Keep the copy of the supplied plan again, for a run whose copy is missing."""
+        path = self._require(project_id) / SOURCE_PLAN_NAME
+        with self._locked():
+            self._put(path, text)
+        return path
 
     def write_review(
         self,
@@ -581,7 +626,8 @@ class LocalStore:
         validate_state(fresh)
         state_text = _json_text(fresh, "the state")
 
-        derived = records + transitions(previous, fresh)
+        gap = self._gap(fresh["project_id"], previous["revision"]) if previous is not None else []
+        derived = gap + records + transitions(previous, fresh)
         # The entries are made once before the copies of edited views are written: an entry that cannot be
         # written stops the change here, with nothing written. The copies only add entries of fixed form.
         self._journal_bytes(fresh["project_id"], derived, now, fresh["revision"])
@@ -596,6 +642,8 @@ class LocalStore:
                 {"event": "manual_edit_preserved", "file": name, "copy": kept, "sha256": sha256_bytes(found)}
             )
 
+        if not derived and not preserved and previous is not None:
+            derived = [{"event": "state_saved"}]  # every later revision leaves an entry: one without any was cut off
         # The journal entries are made before the first write, so a text they cannot hold stops the change
         # before the state is replaced.
         journal = self._journal_bytes(fresh["project_id"], preserved + derived, now, fresh["revision"])
@@ -711,6 +759,22 @@ class LocalStore:
             number += 1
 
     # -- journal --------------------------------------------------------------
+
+    def _gap(self, project_id: str, revision: int) -> list[dict[str, Any]]:
+        """``journal_gap`` when the stored ``revision`` has no entry: its writer ended after the state was written.
+
+        The state is written first, so what the journal lacks was saved.
+        The entry says between which revisions the entries are missing. What
+        they said is not made up from the state.
+        """
+        current = self._current(self.project_dir(project_id) / EVENTS_NAME)
+        last = _last_revision(current)
+        if last is None and _last_seq(current):
+            return []  # entries of a version that did not name the revision
+        after = last if last is not None else 0  # a run whose creation was cut off is not the active one
+        if after >= revision:
+            return []
+        return [{"event": "journal_gap", "after": after, "up_to": revision, "saves": revision - after}]
 
     @staticmethod
     def _event_records(events: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:

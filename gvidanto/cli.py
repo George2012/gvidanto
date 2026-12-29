@@ -14,6 +14,7 @@ only ``start --text`` and ``answer --note`` take words, for use by hand.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import io
 import json
 import os
@@ -1048,6 +1049,22 @@ def _configure_streams() -> None:
                 pass
 
 
+def _refused(args: argparse.Namespace | None, code: str, message: str, text: str, problems: Sequence[str] = ()) -> int:
+    """A refusal no command answered itself: one JSON object where JSON was asked for, else a line of text."""
+    if getattr(args, "json", False):
+        try:
+            _write(_dump({"ok": False, "error": {"code": code, "message": message, "problems": list(problems)}}))
+            sys.stdout.flush()
+            return EXIT_BLOCKED
+        except OSError:
+            pass  # the answer goes to the disk that is full: standard error is what is left
+    try:
+        _complain(text)
+    except OSError:
+        pass
+    return EXIT_BLOCKED
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     _configure_streams()
     try:
@@ -1064,6 +1081,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 def _main(argv: Sequence[str] | None) -> int:
     parser = build_parser()
     given = list(argv) if argv is not None else sys.argv[1:]
+    args: argparse.Namespace | None = None
     try:
         args = parser.parse_args(given)
         if args.command is None:
@@ -1075,19 +1093,30 @@ def _main(argv: Sequence[str] | None) -> int:
         command = _COMMANDS.get(args.command)
         if command is None:
             raise UsageError(f"unknown command: {args.command}")
-        return command(args)
+        code = command(args)
+        try:
+            sys.stdout.flush()
+        except BrokenPipeError:
+            raise
+        except OSError as exc:
+            # The answer itself went to a disk that is full; what is left of it is dropped.
+            with contextlib.suppress(OSError, ValueError):
+                os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+            return _refused(None, "FILE_SYSTEM", "", f"gvidanto: FILE_SYSTEM: {exc.strerror}; the answer is not whole\n")
+        return code
     except UsageError as exc:
         _complain(f"gvidanto: {exc.message}\n")
         return EXIT_USAGE
     except GvidantoError as exc:
-        _complain(f"gvidanto: {exc.code}: {exc.message}\n")
-        return EXIT_BLOCKED
+        return _refused(args, exc.code, exc.message, f"gvidanto: {exc.code}: {exc.message}\n",
+                        getattr(exc, "problems", None) or [])
     except BrokenPipeError:
         return EXIT_OK
     except OSError as exc:
         # A full or read-only disk, a missing right: a fault of the place the module writes to, not of the module.
-        sys.stderr.write(f"gvidanto: FILE_SYSTEM: {exc.strerror or type(exc).__name__}; nothing more was done\n")
-        return EXIT_BLOCKED
+        # What was stored before it stays; the path is not named, as it may hold a private name.
+        message = f"{exc.strerror or type(exc).__name__}; nothing more was done"
+        return _refused(args, "FILE_SYSTEM", message, f"gvidanto: FILE_SYSTEM: {message}\n")
     except Exception as exc:  # noqa: BLE001 - last line of defence for a CLI
         _complain(f"gvidanto: internal error: {type(exc).__name__}: {exc}\n")
         return EXIT_INTERNAL

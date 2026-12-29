@@ -48,6 +48,8 @@ REPORT_SCHEMA = 1
 SHARE_SCHEMA = 1
 #: The most runs one report compares.
 MAX_RUNS = 10
+#: The most places a report names where saves have no entry; all of them are counted.
+MAX_BETWEEN = 10
 REPORT_COMMAND = "/gvidanto:report"
 
 #: How a run is classified. A plan-only run that was never ordered implements nothing.
@@ -112,6 +114,9 @@ OBSERVATIONS = {
     "sent again.",
     "duplicate_merges": "{n} pull request(s) show more than one merge record.",
     "journal_partial": "The journal is incomplete or damaged; the counts and times that need it may be wrong.",
+    "journal_unrecorded": "{n} save(s) of the run left no entry in the journal: {between}. A command ended after it "
+    "had stored the state, or the entries were lost. The state holds what was saved; what the entries said is not "
+    "known and was not made up.",
     "journal_unnumbered": "The journal predates numbered entries: gaps and duplicates cannot be detected.",
     "journal_partly_numbered": "Part of the journal has no numbered entries: duplicates are detected only "
     "among numbered ones, and the agent actions issued are not counted.",
@@ -127,7 +132,7 @@ EVENT_NAMES = frozenset({
     "action_issued", "action_reissued", "action_resolved", "analysis_recorded", "analysis_requested",
     "answers_recorded", "archived", "block_rechecked", "blocked", "continued", "diagnostic_method_assigned",
     "dispute_decided", "dispute_opened", "dispute_retried", "execution_ordered", "experiment_recorded", "experiment_requested", "failure_recorded",
-    "files_moved",
+    "files_moved", "journal_gap", "state_saved",
     "fix_round_granted", "gate_checked", "implemented", "implementer_blocked", "language_changed",
     "interruption_recorded", "lease_released", "lease_taken", "limit_cleared", "limit_recorded",
     "limit_recovered", "manager_model", "manual_edit_preserved",
@@ -291,6 +296,40 @@ def journal(data: bytes | None) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     return entries, coverage
 
 
+def unrecorded(entries: list[dict[str, Any]], revision: int) -> dict[str, Any]:
+    """The saves of a run without an entry in its journal: how many, and between which revisions.
+
+    Every save leaves an entry with its revision, and the state is written
+    before it. A revision no entry names was saved by a command that ended
+    between the two, or its entries were lost. A ``journal_gap`` keeps such
+    revisions named when an entry was added at the last of them later. Before the
+    first revision a journal names nothing is said: earlier versions named
+    none, and a run is active only when its creation was stored whole. ``saves`` is ``None`` when no entry names one.
+    """
+    noted = [(low, high) for item in _events_of(entries, "journal_gap")
+             if (low := _int(item.get("after"))) is not None and (high := _int(item.get("up_to"))) is not None]
+    named = {value for value in (_int(entry.get("revision")) for entry in entries)
+             if value is not None and 0 <= value <= revision}
+    if entries and not named:
+        return {"saves": None, "between": []}
+    named = {value for value in named if not any(low < value <= high for low, high in noted)}
+    before = max(min([*named, *(low for low, _ in noted)], default=0), 0)
+    between: list[list[int]] = []
+    saves = 0
+    for value in [*sorted(item for item in named if item > before), revision + 1]:
+        if value - before > 1:
+            saves += value - before - 1
+            between.append([before, value - 1])
+        before = value
+    return {"saves": saves, "between": between[:MAX_BETWEEN]}
+
+
+def unrecorded_text(found: dict[str, Any]) -> str:
+    """Between which revisions the saves without an entry are."""
+    parts = [f"after revision {low} up to {high}" for low, high in found["between"]]
+    return ", ".join(parts) + (", and more" if len(parts) == MAX_BETWEEN else "")
+
+
 def _fields(coverage: dict[str, Any]) -> str:
     if not coverage["entries"] or not coverage["numbered"]:
         return "none"
@@ -304,6 +343,7 @@ def _partial(coverage: dict[str, Any]) -> bool:
         or coverage["torn_tail"]
         or coverage["duplicates"]
         or coverage["gaps"]
+        or coverage["unrecorded"]["saves"]
     )
 
 
@@ -970,6 +1010,13 @@ def _analyse(
     record_names: list[str] = (),
 ) -> dict[str, Any]:
     entries, coverage = journal(files.get("events.jsonl"))
+    coverage["unrecorded"] = unrecorded(entries, state["revision"])
+    if coverage["unrecorded"]["saves"]:
+        coverage["from_start"] = False
+        # Each of them lacks at least one entry; a line that was lost may be the same one, so the two are not added.
+        coverage["gaps"] = max(coverage["gaps"], coverage["unrecorded"]["saves"])
+    # The store writes it for a save that says nothing about the run: no activity, and no end of a silence.
+    entries = [entry for entry in entries if entry.get("event") != "state_saved"]
     plan = state["plan"] if isinstance(state["plan"], dict) else {}
     order = [item.get("id") for item in plan.get("phases") or [] if isinstance(item, dict)]
     records = state["execution"]["phases"]
@@ -1105,6 +1152,8 @@ def _observations(report: dict[str, Any]) -> list[dict[str, Any]]:
         found.append(("duplicate_merges", recovery["duplicate_merges"]))
     if _partial(journal_view):
         found.append(("journal_partial", 0))
+    if journal_view["unrecorded"]["saves"]:
+        found.append(("journal_unrecorded", journal_view["unrecorded"]["saves"]))
     if journal_view["entries"] and journal_view["fields"] == "none":
         found.append(("journal_unnumbered", 0))
     elif journal_view["fields"] == "partial":
@@ -1113,7 +1162,8 @@ def _observations(report: dict[str, Any]) -> list[dict[str, Any]]:
         found.append(("waits_unrecorded", 0))
     if not report["consistent"]:
         found.append(("snapshot_moving", 0))
-    return [{"code": code, "count": n, "text": OBSERVATIONS[code].format(n=n)} for code, n in found]
+    between = unrecorded_text(journal_view["unrecorded"])
+    return [{"code": code, "count": n, "text": OBSERVATIONS[code].format(n=n, between=between)} for code, n in found]
 
 
 # -- several runs ----------------------------------------------------------------------
@@ -1462,7 +1512,9 @@ def render_run(run: dict[str, Any], zone: tzinfo = zones.UTC) -> list[str]:
         "",
         f"Journal: {journal_view['entries']} entries ({journal_view['fields']} numbering), "
         f"{len(journal_view['invalid_lines'])} damaged line(s), {journal_view['duplicates']} duplicate(s), "
-        f"{journal_view['gaps']} gap(s)" + (", the last line cut off" if journal_view["torn_tail"] else "") + ".",
+        f"{journal_view['gaps']} gap(s)"
+        + (f", {journal_view['unrecorded']['saves']} save(s) without an entry" if journal_view["unrecorded"]["saves"] else "")
+        + (", the last line cut off" if journal_view["torn_tail"] else "") + ".",
     ]
     if run["observations"]:
         lines += ["", "Observed:"] + [f"- {item['text']}" for item in run["observations"]]
@@ -1732,7 +1784,9 @@ def share(report: dict[str, Any], *, env: dict[str, str] | None = None) -> dict[
             "block": None if block is None else {"wait": block["wait"], "code": block["code"]},
             "journal": {"fields": run["journal"]["fields"], "damaged_lines": len(run["journal"]["invalid_lines"]),
                         "torn_tail": run["journal"]["torn_tail"], "duplicates": run["journal"]["duplicates"],
-                        "gaps": run["journal"]["gaps"]},
+                        "gaps": run["journal"]["gaps"],
+                        "unrecorded_saves": run["journal"]["unrecorded"]["saves"],
+                        "unrecorded_between": [list(item) for item in run["journal"]["unrecorded"]["between"]]},
             "observations": [item["code"] for item in run["observations"]],
         })
     summary = {"schema": SHARE_SCHEMA, "gvidanto": report["gvidanto"], "environment": env or environment(),

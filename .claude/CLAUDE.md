@@ -122,7 +122,8 @@ round and the ceiling of rounds, `test_engine_plan.py` for the check and the cha
 plan and for what a phase has to show, `test_engine_replan.py` for a change of the
 plan during a review, `test_engine_sections.py` for a phase of a supplied plan no rule reads, `test_engine_updates.py` for a moved target,
 conflicts and what somebody else does to a pull request, `test_engine_shallow.py`
-for a clone that lacks part of the history (`-p "test_engine_*.py"`
+for a clone that lacks part of the history, `test_engine_records.py` for a journal
+that was cut off and the copy of a supplied plan (`-p "test_engine_*.py"`
 runs all of them);
 their scenarios and doubles are in `tests/_engine_support.py`. The model
 rules are tested in `tests/test_models.py`, the risk of a change in `tests/test_risk.py`, the
