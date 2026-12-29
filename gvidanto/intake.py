@@ -38,6 +38,8 @@ from pathlib import Path
 from typing import Any, Iterable
 
 from gvidanto import gitio, proc
+from gvidanto.criterion import CRITERIA as _CRITERIA, DIGITS, DIRECTION, HEAD_WORDS, Tail
+from gvidanto.criterion import beyond_criteria as _beyond_criteria, is_open, split_tail
 from gvidanto.errors import GvidantoError, SourceMissing, ValidationError
 from gvidanto.stagewords import (
     ACTUAL,
@@ -45,9 +47,10 @@ from gvidanto.stagewords import (
     CJK_LAST,
     CJK_NUMBERS,
     CJK_WORDS,
-    CRITERIA_WORDS,
     DEFECT,
     EXPECTED,
+    HELD_WORDS,
+    HOLDING_WORDS,
     LAST,
     NEGATIVE,
     NEUTRAL,
@@ -57,6 +60,7 @@ from gvidanto.stagewords import (
     QUIET,
     REPRODUCE,
     SECTIONS,
+    SHARED,
     STAGE_WORDS,
     STEP_WORDS,
     STRONG_NAMES,
@@ -85,6 +89,7 @@ SAYS_FULL = 2000
 SAYS_PARTS = 60
 #: The words of a short line that may be a title, and the gaps in the numbers that are asked about.
 TITLE_WORDS = 8
+NAME_WORDS = 3
 MAX_HOLES = 50
 #: The entries only the check of the plan answers; more of them share one, with all their names.
 MAX_SOFT = 60
@@ -138,10 +143,14 @@ _NAME_FIRST = re.compile(
 _LOOSE = re.compile(
     rf"(?i:(?P<word>{'|'.join(sorted(map(re.escape, _HEADER_FAMILY), key=len, reverse=True))}))\s*[-#№]?\s*"
     rf"(?P<count>[0-9]{{1,4}}(?:\s*(?:[-–—/,&+]|and|und|et|bis|to|y|e|i|и|та|by)\s*[0-9]{{1,4}})*|[IVX]{{1,5}}(?!\w)"
-    rf"|(?i:{_ORDINAL})(?!\w)|[^\W\d_]{{2,20}}(?=\s*[:：]))(?P<rest>.*)$"
+    rf"|(?i:{_ORDINAL})(?!\w)|[^\W\d_]{{2,20}}(?=\s*[:：])|(?:[?…]+|\.{{3}}|[-–—_]+|(?i:n/a|t\.b\.d\.?))(?=\s*[:：.]))(?P<rest>.*)$"
 )
+#: A stage word with something between it and a title that may be a placeholder for the number: "Phase `TBD`: Soil".
+_OPEN_NUMBER = re.compile(
+    rf"(?i:(?P<word>{'|'.join(sorted(map(re.escape, _HEADER_FAMILY), key=len, reverse=True))}))\s+(?P<count>[^:：]{{1,20}}?)\s*"
+    r"(?=[:：])(?P<rest>.*)$")
 #: "🚀 Phase 1", "1. Phase 1", "2.1) Phase 3": what may stand before a marker.
-_NUMBERING = re.compile(r"^[0-9]{1,3}(?:\.[0-9]{1,3})*[.)]\s+")
+_NUMBERING = re.compile(r"^\d{1,3}(?:\.\d{1,3})*[.)]\s+")
 #: More than one space says nothing in a line, and many of them make every pattern slow.
 _SPACES = re.compile(r"[ \t]{2,}|\t")
 _COUNTED = re.compile(r"^([0-9]{1,3})[.)]\s+(\S.*)$")
@@ -162,9 +171,6 @@ _ROW_NUMBER = re.compile(r"[^\W\d_]{0,6}[-._ ]?[0-9]+(?:[-.][0-9]+)*[.)]?")
 _TITLE_AND = re.compile(r"\s*(?:[,;/&+、，]|(?<!\w)(?:and|und|y|e|et|и|та|i|или|or)(?!\w))\s*")
 #: What stands between the stages a cell names.
 _LISTED = re.compile(r"\s*(?:[,;/&+、，]|(?<!\w)(?:and|und|y|e|et|и|та|i)(?!\w))\s*", re.IGNORECASE)
-_CRITERIA = re.compile("(?<!\\w)(?i:" + "|".join(re.escape(word) for word in CRITERIA_WORDS) + ")(?!\\w)|验收标准|驗收標準|受け入れ基準|受入基準|完了条件")
-
-_CRITERIA_PARTS = frozenset(part.casefold() for word in CRITERIA_WORDS for part in re.findall(r"[^\W\d_]+", word)) | {"exit", "entry"}
 _HEADING = re.compile(r"^ {0,3}(#{1,6})(?:[ \t]+(.*))?$")
 #: "<h2>Phase 1</h2>" on one line, and "Phase 1" above a row of = or -.
 _HTML_HEADING = re.compile(r"(?i)^ {0,3}<h([1-6])(?:\s[^<>]*)?>(.*)</h\1\s*>\s*$")
@@ -184,7 +190,6 @@ _QUOTED_STAGE = re.compile(rf"^\s*(?:> ?)+(?:[*_]{{1,2}}|[-*+] )?(?i:{_WORDS})\s
 _WORD_AND_NUMBER = re.compile(
     rf"(?<!\w)(?i:{_WORDS})\s*[#№]?\s*[0-9]{{1,3}}(?![\w.,]?[0-9])|第\s*[0-9一二三四五六七八九十]{{1,3}}\s*(?:{'|'.join(CJK_WORDS)})")
 _BR = re.compile(r"(?i)<br\s*/?>")
-_SAYS_NOTHING = frozenset({"", "-", "--", "–", "—", "?", "??", "...", "…", "n/a", "tbd", "tba", "todo", "."})
 _NO_NAME = re.compile(
     r"^[./~]|[\\/`]|\w\.[A-Za-z][A-Za-z0-9]{0,4}$|^v?[0-9]+\.[0-9]+\.[0-9]+|^v[0-9]|^[0-9]{4}-[0-9]{2}|^--?\w|\w@\w")
 #: The border of a table drawn with signs: "+----+----+", and below its head "+====+====+".
@@ -193,7 +198,7 @@ _QUOTED_HEADING = re.compile(r"^\s*(?:> ?)+#{1,6}\s+\S")
 _UNDERLINE = re.compile(r"^ {0,3}(=+|-{2,})[ \t]*$")
 #: "---" and "***" between two parts of a text.
 _BREAK = re.compile(r"^ {0,3}([-*_])(?:[ \t]*\1){2,}[ \t]*$")
-_LIST_ITEM = re.compile(r"^(?P<indent>[ \t]*)(?P<bullet>[-*+•]|[0-9]{1,3}[.)])[ \t]+(?P<content>\S.*)$")
+_LIST_ITEM = re.compile(r"^(?P<indent>[ \t]*)(?P<bullet>[-*+•]|\d{1,3}[.)])[ \t]+(?P<content>\S.*)$")
 _CHECKBOX = re.compile(r"^\[[ xX]\][ \t]+")
 _BOLD = re.compile(r"^(\*\*|__)(.+?)\1(.*)$")
 _TABLE_RULE = re.compile(r"^\s*\|?\s*:?-+:?\s*(?:\|\s*:?-+:?\s*)*\|?\s*$")
@@ -218,10 +223,13 @@ class Stage:
     text: str = ""  # what it says besides its title and its criteria, word for word and in its place among them
     says: dict[str, Any] | None = None  # the entry the check of the plan answers about that text
     held: tuple[int, ...] = ()  # the lines this entry quotes
+    at: tuple[int, ...] = ()  # the line of each criterion
 
     def to_dict(self) -> dict[str, Any]:
         """What the state keeps: the text as well, where it says more than the title and the criteria."""
         found = {"id": self.id, "label": self.label, "title": self.title, "criteria": list(self.criteria), "line": self.line}
+        if self.criteria and len(self.at) == len(self.criteria):
+            found["at"] = list(self.at)
         said = self.text or ("" if self.criteria else self.body)
         if self.title and said.partition(": ")[2] == self.title:
             said = ""  # the cell of a table that gave the title
@@ -298,6 +306,7 @@ class _Marker:
     title: str
     explicit: bool  # a stage word in a form that cannot be running prose
     named: bool = True  # the title is one; in a table it may be the cell of another column, such as a state
+    open: bool = False  # a placeholder ("TBD") or nothing stands where a table has the title
 
 
 @dataclass
@@ -326,6 +335,11 @@ class _Line:
     refers: bool = False  # a row of a table with a column of stages: it speaks about them
     missing: list[str] = field(default_factory=list)  # the columns a row of a table of stages says nothing for
     step: bool = False  # a step of a list that reproduces a defect
+    whole: str = ""  # ``content`` with the criterion that was taken off it, where ``tail`` is set
+    tail: Tail | None = None  # the criterion a line names behind its own title: "Harvest. Done when: it is in"
+    holder: bool = False  # a milestone or a part that holds the phases of the text
+    unnamed: bool = False  # a marker with a placeholder for its name
+    within: int = -1  # the indent of the item a line of text belongs to
     overview: bool = False  # a row beside others that name the stages of the text: a table of times, most likely
 
     @property
@@ -352,12 +366,14 @@ class _Draft:
 
     def build(self, passed: list[tuple[int, str]]) -> tuple[Stage, list[dict[str, Any]]]:
         """The stage, and what stands among its criteria and could not be read as one."""
-        criteria: dict[str, None] = {}
+        criteria: dict[str, int] = {}
         unread: list[dict[str, Any]] = []
         used: set[int] = set()
         for section, implied in self.sections:
-            found, left = _read_criteria(section, implied, passed, used)
-            criteria.update(dict.fromkeys(found))
+            at: list[int] = []
+            found, left = _read_criteria(section, implied, passed, used, at)
+            for text, number in zip(found, at):
+                criteria.setdefault(text, number)
             unread += [{"line": number, "kind": "criteria", "stage": self.id, "text": text} for number, text in left]
         blocks = ["\n".join(line.body_text for line in section).strip("\n") for section, _ in self.sections]
         body = "\n\n".join(block for block in blocks if block.strip())
@@ -366,7 +382,7 @@ class _Draft:
         if criteria and not parts and not unread and not any(_says_more(line, self) for section, _ in self.sections for line in section):
             kept = ""
         says, held = _says(self.id, parts, bool(criteria))
-        return Stage(self.id, self.label, self.title, body, list(criteria), self.line, self._whole(kept), says, held), unread
+        return Stage(self.id, self.label, self.title, body, list(criteria), self.line, self._whole(kept), says, held, tuple(criteria.values())), unread
 
     def _whole(self, body: str) -> str:
         """The text as the state keeps it; a very long one names the lines that are left out."""
@@ -513,6 +529,8 @@ def _covered(
         said[entry["line"]] = f"{said.get(entry['line'], '')} {entry['text']}"
     found = set(told)
     for line in lines:
+        if line.kind == "table" and line.passed is not None and not line.table_row:
+            found.add(line.number)
         if line.kind == "table" and not line.table_row and any(item.table_row for item in lines[line.number:line.number + 3]) or given.get(line.number, "") is None or (
             line.number in given or line.number in said
         ) and _spoken(line.raw) <= _spoken(f"{given.get(line.number) or ''} {said.get(line.number, '')}"):
@@ -542,10 +560,10 @@ def _word_marker(content: str, *, strong: bool) -> tuple[str, str, str, str] | N
     line or be followed by a delimiter: "Step 1 of the wizard fails" is a
     sentence, "Step 1: the wizard" is a marker.
     """
-    match = _WORD_MARKER.match(content)
+    match = _WORD_MARKER.match(content.translate(DIGITS))
     if not match:
         return None
-    tail, note = match.group("rest"), ""
+    tail, note = content[match.start("rest"):], ""
     aside = _ASIDE.match(tail)
     if aside is not None:  # "Phase 3 (optional): Reports"
         tail, note = tail[aside.end():], " " + aside.group(1)
@@ -563,7 +581,7 @@ def _word_marker(content: str, *, strong: bool) -> tuple[str, str, str, str] | N
     if not is_phase_id(identifier):
         return None
     family = unicodedata.normalize("NFC", match.group("word")).casefold()
-    return family, identifier, squeeze(match.group("label")), _clean_title(rest.group("title") + note)
+    return family, identifier, squeeze(content[:match.end("label")]), _clean_title(rest.group("title") + note)
 
 
 def heading_text(text: str) -> str:
@@ -598,10 +616,10 @@ def _ordinal_marker(content: str) -> tuple[str, str, str, str] | None:
     replaces by the next free number.
     """
     for pattern in _ORDINAL_MARKERS:
-        match = pattern.match(content)
+        match = pattern.match(content.translate(DIGITS))
         if match is None:
             continue
-        rest = _REST.match(match.group("rest"))
+        rest = _REST.match(content[match.start("rest"):])
         if rest is None or match.group("rest").strip() and not rest.group("delimiter"):
             continue
         parts = match.groupdict()
@@ -673,7 +691,7 @@ def _plain_cell(cell: str) -> str:
 
 def _no_cell(cell: str) -> bool:
     """Whether a cell says nothing: empty, a dash, "TBD"."""
-    return _plain_cell(cell).casefold() in _SAYS_NOTHING
+    return is_open(_plain_cell(cell))
 
 
 def _implausible(name: str) -> bool:
@@ -700,7 +718,13 @@ def _table_row_marker(cells: list[str], header: list[str], family: str | None, n
     others = [
         cell for index, cell in enumerate(cells) if index >= 1 and index != criteria_column and cell.strip()
     ]
-    place = next((index for index, cell in enumerate(cells) if index >= 1 and index != criteria_column and cell.strip()), 0)
+    # "| Phase | Owner | Name |": the column that says it holds the names has the title, wherever it stands.
+    called = next((index for index, name in enumerate(header) if index >= 1 and index != criteria_column
+                   and _plain_cell(name).casefold() in TITLE_HEADERS), None)
+    if called is not None:
+        others = [cells[called] if called < len(cells) else ""]
+    place = called if called is not None else next(
+        (index for index, cell in enumerate(cells) if index >= 1 and index != criteria_column and cell.strip()), 0)
     heads = _plain_cell(header[place]).casefold() if 0 < place < len(header) else ""
     titled = heads in TITLE_HEADERS or _HEADER_WORD.search(heads) is not None
     # A row that gives no title of its own is titled by its first other cell.
@@ -709,6 +733,8 @@ def _table_row_marker(cells: list[str], header: list[str], family: str | None, n
         fallback = first  # "| Launch | 2 |": the cell is a number, not a title
 
     def marker(stage_family: str | None, identifier: str, label: str, title: str, explicit: bool) -> _Marker:
+        if is_open(title) and (is_open(fallback) if fallback else called is not None and len(cells) > 1):
+            return _Marker("table", 0, stage_family, identifier, label, "", explicit, False, True)
         return _Marker("table", 0, stage_family, identifier, label, title or fallback, explicit, bool(title) or titled)
 
     word = _word_marker(first, strong=True) or _ordinal_marker(first)
@@ -722,7 +748,7 @@ def _table_row_marker(cells: list[str], header: list[str], family: str | None, n
         return marker(family, *bare, family is not None)
     if family is None:
         return None
-    number = _PLAIN_NUMBER.match(first)
+    number = _PLAIN_NUMBER.match(first.translate(DIGITS))
     if number is not None:
         return marker(family, "P" + number.group("number"), first, "", True)
     if not numbered and is_phase_id(first):
@@ -799,7 +825,8 @@ def _underlined(lines: list[_Line]) -> dict[int, int]:
         line, below = lines[place], lines[place + 1]
         headed = headed or line.kind == "text" and _HEADING.match(line.raw) is not None
         if line.kind != "text" or below.kind not in ("text", "blank") or place and lines[place - 1].kind == "text" or (
-            _HEADING.match(line.raw) or _LIST_ITEM.match(line.raw) or line.raw.lstrip().startswith((">", "|"))
+            _HEADING.match(line.raw) or _LIST_ITEM.match(line.raw) and not (
+                _NUMBERING.match(line.raw) and below.raw.startswith("==")) or line.raw.lstrip().startswith((">", "|"))
         ):
             continue
         rule = _UNDERLINE.match(below.raw)
@@ -834,6 +861,34 @@ def _name_column(header: list[str], body: list[list[str]], counted: int) -> int 
                 fit[0] if fit else None)
 
 
+def _column_order(header: list[str]) -> list[int]:
+    """The columns of a table in the order they are read in: criteria in the first one go behind the stages."""
+    order = list(range(len(header)))
+    counts = any(_plain_cell(cell).casefold() in _NUMBER_HEADERS or _HEADER_WORD.search(cell) for cell in header[1:])
+    return [*order[1:], 0] if counts and _CRITERIA.search(header[0]) and not _HEADER_WORD.search(header[0]) else order
+
+
+def _no_row(cells: list[str], header: list[str]) -> str | None:
+    """Why a line of a table is no row of it: its head again, as an export repeats it on every page, or its rule."""
+    said = [_plain_cell(cell).casefold() for cell in cells]
+    if any(said) and said == [_plain_cell(cell).casefold() for cell in header]:
+        return "it repeats the head of its table"
+    if any(cells) and all(re.fullmatch(r"[\s:=–—-]*", cell) for cell in cells):
+        return "it is a line between the rows of a table"
+    return None
+
+
+def _new_head(lines: list[_Line], place: int, header: list[str], order: list[int]) -> bool:
+    """Whether another table begins at a line without a blank line before it: a head of its own above a rule."""
+    if place + 1 >= len(lines) or not _TABLE_RULE.match(lines[place + 1].raw) or "--" not in lines[place + 1].raw or (
+            "|" not in lines[place].raw or _TABLE_RULE.match(lines[place].raw)):
+        return False
+    cells = [_plain_cell(cell).casefold() for cell in _cells(lines[place].raw)]
+    if len(cells) < 2 or cells == [_plain_cell(header[order.index(position)]).casefold() for position in range(len(order))]:
+        return False
+    return any(cell in _HEADER_FAMILY or cell in _NUMBER_HEADERS for cell in cells)
+
+
 def _header_family(header: list[str], column: int | None) -> str | None:
     match = _HEADER_WORD.search(header[column]) if column is not None else None
     return _HEADER_FAMILY.get(unicodedata.normalize("NFC", match.group(0)).casefold()) if match is not None else None
@@ -856,6 +911,17 @@ def _classify(text: str) -> list[_Line]:
         if len(header) < 2:
             index += 1
             continue
+        order = _column_order(header)
+        header = [header[position] for position in order]
+
+        def cells_of(raw: str, order: list[int] = order) -> list[str]:
+            """The cells of a row in the order the table is read in."""
+            cells = _cells(raw)
+            if order[0] == 0:
+                return cells
+            cells += [""] * (len(order) - len(cells))
+            return [*(cells[position] for position in order), *cells[len(order):]]
+
         first = _plain_cell(header[0]).casefold()
         second = _plain_cell(header[1]).casefold()
         family = _HEADER_FAMILY.get(first)
@@ -874,12 +940,12 @@ def _classify(text: str) -> list[_Line]:
         body: list[list[str]] = []
         for place in range(index + 2, len(lines)):
             line = lines[place]
-            if line.kind != "text" or "|" not in line.raw and _GRID.match(line.raw) is None:
+            if line.kind != "text" or "|" not in line.raw and _GRID.match(line.raw) is None or _new_head(lines, place, header, order):
                 break
-            if "|" in line.raw:
-                body.append(_cells(line.raw))
+            if "|" in line.raw and _no_row(cells_of(line.raw), header) is None:
+                body.append(cells_of(line.raw))
                 ahead.append(_plain_cell(body[-1][0]))
-        said = [cell for cell in ahead if cell.casefold() not in _SAYS_NOTHING]
+        said = [cell for cell in ahead if not is_open(cell)]
         beside_name = _name_column(header, body, elsewhere) if elsewhere is not None else None
         if (family is not None or elsewhere is not None) and not numbered and (
             2 * sum(map(_implausible, said)) >= max(1, len(said)) if elsewhere is None else False
@@ -891,7 +957,9 @@ def _classify(text: str) -> list[_Line]:
         # Where the first column holds numbers only, the next one that is no criterion holds the names.
         bare = [cell for cell in said if _PLAIN_NUMBER.match(cell) or (mark := _word_marker(cell, strong=True) or _ordinal_marker(
             cell)) is not None and not mark[3] or (single := _bare_marker(cell)) is not None and not single[2]]
-        named_in = next((position for position in range(1, len(header)) if position not in columns), None)
+        named_in = next((position for position in range(1, len(header)) if position not in columns
+                         and _plain_cell(header[position]).casefold() in TITLE_HEADERS), None)
+        named_in = named_in or next((position for position in range(1, len(header)) if position not in columns), None)
         if family is None or numbered or named_in is not None and not (
             _plain_cell(header[named_in]).casefold() in TITLE_HEADERS or 2 * len(bare) >= max(1, len(said))):
             named_in = None
@@ -902,23 +970,34 @@ def _classify(text: str) -> list[_Line]:
         seen: dict[str, int] = {}  # the named stages of this table and how often each began
         last = ""
         head.kind = rule.kind = "table"
+        head.table = head.number
         index += 2
         while index < len(lines) and lines[index].kind == "text" and (
             "|" in lines[index].raw or _GRID.match(lines[index].raw) is not None
-        ):
+        ) and not _new_head(lines, index, header, order):
             row = lines[index]
             if "|" not in row.raw:
                 row.kind = "table"
                 index += 1
                 continue
-            cells = _cells(row.raw)
+            cells = cells_of(row.raw)
+            row.passed = _no_row(cells, header)
+            if row.passed is not None:
+                row.kind = "table"
+                index += 1
+                continue
             row.kind, row.table_row, row.table = "table", True, head.number
             if family is not None and _no_cell(cells[0]):
                 cells[0] = ""
             if numbered and len(cells) > 1 and _no_cell(cells[1]):
                 cells[1] = ""
             names = [*header, *[""] * (len(cells) - len(header))]  # a row may have more cells than the head
-            row.cells = [squeeze(cells[column]) for column in columns if column < len(cells) and cells[column].strip()]
+            row.cells = [squeeze(cells[column]) for column in columns if column < len(cells) and not is_open(cells[column])]
+            own = [found for position in range(min(2, len(cells))) if family is not None and position not in columns
+                   and (found := split_tail(cells[position], item=True)) is not None]
+            for found in own:  # "| 1 | Harvest. Done when: it is in |"
+                cells = [found.head if split_tail(cell, item=True) == found else cell for cell in cells]
+                row.cells += [found.said] if not is_open(found.said) else []
             row.fields = [
                 (name, squeeze(cell)) for position, (name, cell) in enumerate(zip(names, cells))
                 if cell.strip() and not (position == 0 and (
@@ -930,7 +1009,7 @@ def _classify(text: str) -> list[_Line]:
                 f"{name}: {cell}" if name else cell
                 for name, cell in zip(names[1:], cells[1:])
                 if cell.strip()
-            ]
+            ] + [f"{found.label} {found.said}" for found in own]
             name = next((_plain_cell(cell).rstrip(":： ") for cell in cells if _plain_cell(cell)), "")
             if name.casefold() in TOTALS and (family is not None or elsewhere is not None) and not any(
                 sign.isalnum() for cell in row.cells for sign in cell
@@ -943,9 +1022,10 @@ def _classify(text: str) -> list[_Line]:
             row.refers = family is not None or elsewhere is not None
             if row.marker is not None:
                 row.missing = [name for position, name in enumerate(header) if name and position and (
-                    position >= len(cells) or position in columns and not cells[position].strip())]
+                    position >= len(cells) or position in columns and is_open(cells[position]))]
             nameless = numbered and row.marker is not None and not (len(cells) > 1 and _plain_cell(cells[1])) and (
                 _PLAIN_NUMBER.match(_plain_cell(cells[0])) is not None)
+            nameless = nameless or row.marker is not None and row.marker.open
             if nameless:
                 # "| 3 | | a page |": a number without a name may be a stage, or a row that was cut.
                 row.candidate, row.marker, row.loose = replace(row.marker, title=""), None, True
@@ -998,17 +1078,20 @@ def _classify(text: str) -> list[_Line]:
         for row in rows:
             if row.candidate is not None:
                 row.shown = "\n".join(
-                    f"{name}: {cell}" if name else cell for name, cell in zip(header, _cells(row.raw)) if cell.strip()
+                    f"{name}: {cell}" if name else cell for name, cell in zip(header, cells_of(row.raw)) if cell.strip()
                 )
 
     under = _underlined(lines)
+    items: list[int] = []  # the indents of the items around a line
     for line in lines:
+        if line.kind == "table":
+            items = []
         if line.kind != "text":
             continue
         heading, html = _HEADING.match(line.raw), _HTML_HEADING.match(line.raw)
         folded = _SUMMARY.match(line.raw)
         if heading is not None or html is not None or folded is not None or line.number in under:
-            line.kind = "heading"
+            line.kind, items = "heading", []
             if heading is not None:
                 line.level, said = len(heading.group(1)), heading.group(2) or ""
             elif html is not None:
@@ -1020,6 +1103,7 @@ def _classify(text: str) -> list[_Line]:
             linked = _LINKED.match(said.strip())
             said = linked.group(1) if linked is not None else said
             line.content = heading_text(said)
+            _take_tail(line)
             content, _ = _unbold(_bare_start(line.content))
             mark = _marks(_bare_start(content), strong=True, named=True)
             if mark is not None:
@@ -1033,20 +1117,64 @@ def _classify(text: str) -> list[_Line]:
         if item is not None:
             line.kind = "list"
             line.indent = _indent(item.group("indent"))
+            if line.indent - 1 in items:
+                line.indent -= 1  # one space more nests nothing below "- "
+            while items and items[-1] >= line.indent:
+                items.pop()
+            items.append(line.indent)
             line.numbered = item.group("bullet")[0].isdigit()
             line.content = _SPACES.sub(" ", _CHECKBOX.sub("", item.group("content"))).strip()
+            _take_tail(line)
             content, bold = _unbold(_bare_start(line.content))
             mark = _marks(_bare_start(content), strong=bold, named=bold or line.numbered)
             if mark is not None:
                 line.marker = _Marker("list", 0, *mark[0], mark[1])
             continue
         line.indent = _indent(line.raw)
+        if not line.indent:
+            items = []
+        line.within = max((indent for indent in items if indent < line.indent), default=-1)
         line.content = _SPACES.sub(" ", line.raw).strip()
+        _take_tail(line)
         content, bold = _unbold(_bare_start(line.content))
         mark = _marks(_bare_start(content), strong=bold, named=bold)
         if mark is not None:
             line.marker = _Marker("line", 0, *mark[0], bold and mark[1])
+    for number in under:
+        if lines[number - 1].level == 1 and (lines[number - 1].tail is not None or _names_a_criterion(lines, number)):
+            lines[number - 1].level = 2  # it is no title of the document: it has criteria of its own, as a part has
+    # "Phase 2: TBD" has no name yet: whether it is a phase, and which, is asked, unless another line names it.
+    known = {line.marker.id for line in lines if line.marker is not None and not is_open(line.marker.title)}
+    for line in lines:
+        if line.marker is not None and line.kind != "table" and line.marker.title and is_open(line.marker.title):
+            line.marker = replace(line.marker, title="")
+            if line.marker.id not in known:
+                line.candidate, line.marker, line.unnamed = line.marker, None, True
     return lines
+
+
+def _take_tail(line: _Line) -> None:
+    """Take the criterion off a line that names one behind its own title; ``content`` is the title then.
+
+    "- Harvest. Done when: it is in" reads like "- Harvest" with "Done when: it is in" on the next line. A long
+    line outside a list that marks no stage is a paragraph and stays whole.
+    """
+    if line.content.startswith((">", "|")):
+        return
+    found = split_tail(line.content, item=line.kind == "list")
+    if found is None:
+        return
+    marked = _marks(_bare_start(_unbold(_bare_start(found.head))[0]), strong=True, named=True) is not None
+    if marked or line.kind == "list" or len(found.head.split()) <= HEAD_WORDS:
+        line.whole, line.content, line.tail = line.content, found.head, found
+
+
+def _below(line: _Line) -> _Line:
+    """The criterion of a line as the line below it that it stands for."""
+    assert line.tail is not None
+    label = line.tail.label if line.tail.label.endswith((":", "：")) else f"{line.tail.label}:"
+    return _Line(line.number, squeeze(f"{line.tail.label} {line.tail.said}"), "text", indent=line.indent + 1,
+                 content=squeeze(f"{label} {line.tail.said}"), within=line.indent if line.kind == "list" else -1)
 
 
 # -- criteria -----------------------------------------------------------------
@@ -1077,6 +1205,17 @@ def _inline_criterion(line: _Line) -> str | None:
     return squeeze(text)
 
 
+def _shared_label(line: _Line) -> bool:
+    """Whether the label of a criterion says that it is about all of the work."""
+    label = line.content.replace("：", ":").partition(":")[0]
+    return any(word in SHARED for word in re.findall(r"[^\W\d_]+", label.casefold()))
+
+
+def _judges(line: _Line) -> bool:
+    """Whether a line says that something is a criterion, for itself or for what follows."""
+    return _is_label(line) or _inline_criterion(line) is not None or line.tail is not None
+
+
 def _short_label(line: _Line) -> str | None:
     """The text of a short line that introduces what follows ("Performance:", "**Security**")."""
     if line.kind != "text":
@@ -1100,6 +1239,8 @@ def _holds(label: _Line, line: _Line) -> bool:
     """Whether a line can belong to what the label introduced: a heading holds the most, a list item the least."""
     if line.kind == "heading":
         return label.kind == "heading" and line.level > label.level
+    if label.kind == "text" and line.kind == "list" and line.indent <= label.within:
+        return False  # the label stands in an item, and this is the next one beside it
     return label.kind != "list" or line.indent > label.indent
 
 
@@ -1108,6 +1249,7 @@ class _Criteria:
 
     def __init__(self, implied: bool) -> None:
         self._found: list[list[str]] = []
+        self.at: list[int] = []  # the line of each criterion
         self._unread: list[tuple[int, list[str]]] = []
         #: The line that introduced the criteria; the level of an implied one is above every heading.
         self.label: _Line | None = _Line(0, "", "heading") if implied else None
@@ -1140,16 +1282,20 @@ class _Criteria:
     def add(self, line: _Line, text: str) -> None:
         if not text.strip():
             return
-        if self.sure and not self.quiet:
+        if self.sure and not self.quiet and is_open(text):  # "Done when: TBD" is a criterion that is missing
+            self.leave(line, f"a criterion is still open: {text}")
+        elif self.sure and not self.quiet:
             self.last = [text]
             self._found.append(self.last)
+            self.at.append(line.number)
             self.used.add(line.number)
         else:
             self.leave(line, f"{self.context}: {text}" if self.context else text)
         self.items += 1
 
-    def found(self, texts: list[str]) -> None:
+    def found(self, line: _Line, texts: list[str]) -> None:
         self._found += [[text] for text in texts]
+        self.at += [line.number] * len(texts)
 
     def leave(self, line: _Line, text: str) -> None:
         if not text.strip():
@@ -1192,7 +1338,8 @@ class _Criteria:
 
 
 def _read_criteria(
-    section: list[_Line], implied: bool = False, passed: list[tuple[int, str]] | None = None, used: set[int] | None = None
+    section: list[_Line], implied: bool = False, passed: list[tuple[int, str]] | None = None, used: set[int] | None = None,
+    at: list[int] | None = None,
 ) -> tuple[list[str], list[tuple[int, str]]]:
     """Criteria of one block of stage text, verbatim apart from white space, and what was not understood.
 
@@ -1204,9 +1351,11 @@ def _read_criteria(
     and what follows such a paragraph or a short label are no criterion and
     are not lost either: they come back with their line. What counts for
     nothing among the criteria (notes, a paragraph after the list) is named in
-    ``passed`` with its line.
+    ``passed`` with its line. ``at`` gets the line of each criterion.
     """
     state = _Criteria(implied)
+    if at is not None:
+        state.at = at
     if passed is not None:
         state.passed = passed
     if used is not None:
@@ -1244,10 +1393,23 @@ def _read_criteria(
         )
         plain = line.content.strip("*_ ")
         inline = _inline_criterion(line)
+        if line.tail is not None:
+            if state.label is not None and line.kind == "list":
+                state.add(line, line.whole)  # an item among criteria says all of it
+                continue
+            # A part of the text with a criterion of its own. Its name is no criterion: it stays in the text.
+            before = line.number in state.used
+            state.begin(line)
+            state.add(line, line.tail.said)
+            if not before:
+                state.used.discard(line.number)
+            continue
         whole = line.kind == "list" and listed and len(plain.split()) <= LABEL_WORD_LIMIT and _CRITERIA.search(plain)
         if inline is not None and not _is_label(line):
             state.begin(line)
             state.add(line, inline)
+            if _shared_label(line):
+                state.used.discard(line.number)  # "Overall acceptance: ..." may be about more than this stage: a row says so
             continue
         if _is_label(line) or whole:
             state.begin(line)
@@ -1260,14 +1422,14 @@ def _read_criteria(
         if line.kind == "table" and line.cells and (
             state.label is None or state.label.number == 0 and line.marker is not None
         ):
-            state.found(line.cells)
+            state.found(line, line.cells)
             continue
         label = state.label
         if label is None:
             if line.kind in ("list", "text"):
                 said = _unbold(line.content)[0]
                 if _NAMED_CRITERION.match(said):
-                    state.found([said])
+                    state.found(line, [said])
                     state.used.add(line.number)
                 elif _CRITERIA.match(plain):  # "Done when the page loads": a sentence, and perhaps a criterion
                     state.leave(line, line.content)
@@ -1306,7 +1468,10 @@ def _read_criteria(
         elif line.content.startswith(">"):
             state.leave(line, line.content.lstrip("> "))
             state.last = None
-        elif state.last is not None and (not was_blank or line.indent > 0):
+        elif state.last is not None and (not was_blank or line.indent > 0) and not (
+                following is not None and following.indent <= line.indent and following.kind in ("text", "list")
+                and _names_a_criterion([following], 0) and not line.content[:1].islower()
+                and line.content[-1:] not in _SENTENCE_END and len(line.content.split()) <= TITLE_WORDS):
             state.last.append(line.content)
             state.used.add(line.number)
         elif state.items and label.kind != "heading":
@@ -1323,7 +1488,7 @@ def _read_criteria(
 
 
 def _normalise(text: str) -> str:
-    text = text.replace("\r\n", "\n").replace("\r", "\n").lstrip("\ufeff")
+    text = DIRECTION.sub("", text.replace("\r\n", "\n").replace("\r", "\n").lstrip("\ufeff"))
     return unicodedata.normalize("NFC", text)
 
 
@@ -1463,6 +1628,7 @@ class _Form:
     names: dict[str, str]  # the title of each stage
     places: dict[str, int]  # the line of each stage
     parts: list[int]  # the headings above the level of the stages: each begins another part of the document
+    family: str | None = None  # the stage word of the first of them
 
 
 def _set_unrelated_aside(lines: list[_Line]) -> None:
@@ -1524,6 +1690,17 @@ def _main_form(lines: list[_Line]) -> _Form | None:
                 names.setdefault(marker.family, set()).add(marker.id)
         first = next((marker for marker in marked if marker.kind == "heading" and marker.family is not None
                       and len(names.get(marker.family, ())) >= 2), first)
+    if first.kind == "heading" and first.family in WEAK_FAMILIES:
+        # "### Step 1" below a part without a mark, and later "## Phase 2": the steps are parts of the phases there too.
+        first = next((marker for marker in marked if marker.kind == "heading" and marker.level < first.level
+                      and marker.family in HELD_WORDS), first)
+    if first.family in HOLDING_WORDS:
+        # "# Milestone 2: Payments" above "## Phase 1" and "## Phase 2": the milestone holds the phases and is none.
+        held: dict[str, set[tuple[str, str]]] = {}
+        for marker in marked:
+            if marker.family in HELD_WORDS and marker.family is not None:
+                held.setdefault(marker.family, set()).add((marker.id, marker.title))
+        first = next((marker for marker in marked if len(held.get(marker.family or "", ())) >= 2), first)
     forms: dict[tuple[str, int], dict[str, str]] = {}
     for marker in marked:
         if marker.family in (None, first.family) or first.family is None:
@@ -1546,7 +1723,25 @@ def _main_form(lines: list[_Line]) -> _Form | None:
         if line.marker is not None and (line.marker.kind, line.marker.level) == choice:
             places.setdefault(line.marker.id, line.number)
     parts = [line.number for line in lines if line.kind == "heading" and line.level < choice[1]]
-    return _Form(choice, frozenset(stages), titles, stages, places, parts)
+    family = next((marker.family for marker in marked if (marker.kind, marker.level) == choice and marker.family in (
+        first.family, None)), None)
+    return _Form(choice, frozenset(stages), titles, stages, places, parts, family)
+
+
+def _set_holders_aside(lines: list[_Line], form: _Form | None) -> None:
+    """Take the marks from the milestones and parts that hold the phases of the text: they are the sections around them.
+
+    Without the mark a milestone is a section like any other: a row names it, and it is asked about when it has criteria
+    of its own and no phase. Its number says nothing about the phase with the same one.
+    """
+    if form is None or form.family not in HELD_WORDS:
+        return
+    for line in lines:
+        marker = line.marker
+        if marker is not None and marker.family in HOLDING_WORDS and marker.kind in ("heading", "line") and (
+            marker.kind != form.primary[0] or marker.level < form.primary[1]
+        ):
+            line.marker, line.holder = None, True
 
 
 def _known_stages(text: str, form: _Form) -> list[str]:
@@ -1689,7 +1884,7 @@ def _collect(lines: list[_Line], form: _Form | None, promoted: frozenset[int] = 
     primary = form.primary if form is not None else None
     numbers = _Numbers(lines)
     waiting: dict[str, list[tuple[list[_Line], bool]]] = {}  # the text of an overview before its stages
-    family: str | None = None
+    family = form.family if form is not None else None
     current: list[_Line] | None = None
     current_level = 0
     outer: tuple[list[_Line], int] | None = None  # the stage of a heading in which an item names another one
@@ -1727,6 +1922,8 @@ def _collect(lines: list[_Line], form: _Form | None, promoted: frozenset[int] = 
                 if marker.kind == "table":
                     section.append(line)
                 else:
+                    if line.tail is not None:
+                        section.append(_below(line))
                     outer = outer if current_level == 0 else (current, current_level) if current is not None else None
                     current, current_level = section, marker.level
                 continue
@@ -1738,7 +1935,7 @@ def _collect(lines: list[_Line], form: _Form | None, promoted: frozenset[int] = 
                 if key is not None:
                     given[key] = marker.id
                 draft = drafts.get(marker.id)
-                if draft is not None and accepted and not chosen and marker.kind != "table" and marker.title and (
+                if draft is not None and accepted and not chosen and (marker.kind != "table" or marker.named) and marker.title and (
                     draft.title and squeeze(marker.title).casefold() != squeeze(draft.title).casefold()
                 ):
                     repeated.append(line)
@@ -1770,6 +1967,8 @@ def _collect(lines: list[_Line], form: _Form | None, promoted: frozenset[int] = 
                         outer = (current, current_level) if current is not None else None
                     current = draft.open_section(shared is not None)
                     current_level = marker.level
+                    if line.tail is not None:
+                        current.append(_below(line))
                 continue
             left.append(line)
             evidence.append(
@@ -1795,7 +1994,7 @@ def _collect(lines: list[_Line], form: _Form | None, promoted: frozenset[int] = 
             if shared is None:
                 shared = line.level
             common.append(line)
-        elif shared is not None:
+        elif shared is not None or line.kind in ("list", "text") and _inline_criterion(line) is not None:
             common.append(line)
     for name, sections in waiting.items():
         if name in drafts:
@@ -1879,14 +2078,17 @@ def _candidates(lines: list[_Line], found: _Found) -> list[_Line]:
             continue
         chosen.append(line)
 
+    chosen += [line for line in lines if line.unnamed and line.candidate is not None and line.candidate.id not in drafts]
     taken = {line.number for line in chosen}
     for line in lines:
-        if line.marker is not None or line.step or line.number in taken or line.kind not in ("heading", "list", "text"):
+        if line.marker is not None or line.unnamed or line.holder or line.step or line.number in taken or line.kind not in ("heading", "list", "text"):
             continue
         content, bold = _unbold(_bare_start(line.content))
         match = _LOOSE.match(_NUMBERING.sub("", content))
         if match is None:
-            continue
+            match = _OPEN_NUMBER.match(_NUMBERING.sub("", content))
+            if match is None or not is_open(match.group("count")):
+                continue
         family, count, rest = _HEADER_FAMILY.get(match.group("word").casefold()), match.group("count"), match.group("rest")
         numbers = [f"P{number}" for number in re.findall(r"[0-9]+", count)]
         if numbers and all(name in drafts for name in numbers) or line.number in nested and family != found.family:
@@ -1929,7 +2131,7 @@ def _candidates(lines: list[_Line], found: _Found) -> list[_Line]:
 
     groups: dict[tuple[str, int], list[tuple[_Line, bool]]] = {}
     for line in lines:
-        if line.marker is not None or line.candidate is not None or line.step or (
+        if line.marker is not None or line.candidate is not None or line.holder or line.step or (
             line.kind not in ("heading", "list", "text")
         ):
             continue
@@ -1962,14 +2164,14 @@ def _candidates(lines: list[_Line], found: _Found) -> list[_Line]:
     for key in promoted:
         chosen += _between(lines, found, chosen, key)
     taken = {line.number for line in chosen}
-    chosen += [line for line in _unnamed(lines, found) if line.number not in taken]
+    chosen += [line for line in [*_unnamed(lines, found), *_counted_on(lines, found)] if line.number not in taken]
     chosen += [line for line in lines if line.kind == "table" and line.candidate is not None
                and not (drafts and not line.loose and (
                    line.candidate.id in drafts or line.candidate.family not in (None, found.family)))]
     for line in chosen:
         if line.loose and line.candidate is not None and line.candidate.id in drafts:
             line.candidate = replace(line.candidate, id=f"L{line.number}")
-    return sorted(chosen, key=lambda line: line.number)
+    return sorted({line.number: line for line in chosen}.values(), key=lambda line: line.number)
 
 
 def _name_of(line: _Line) -> str:
@@ -1980,36 +2182,97 @@ def _name_of(line: _Line) -> str:
 
 
 def _unnamed(lines: list[_Line], found: _Found) -> list[_Line]:
-    """The items between the stages of a list that no rule reads as a stage."""
+    """The items beside the stages of a list that no rule reads as a stage: between them, and before or behind them in
+    the same list. What stands on the level of the stages is never the text of one of them without a question."""
     if found.primary is None or found.primary[0] != "list":
         return []
     chosen: list[_Line] = []
-    held: list[_Line] = []
+    held: list[_Line] = []  # the items since the last stage, or since the list began
     before: _Line | None = None
-    for line in lines:
+    joined = True  # no paragraph parts the last stage, or the beginning of the list, from here
+    behind: list[_Line] = []  # the items of ``held`` that nothing parts from the last stage
+    for line in [*lines, _Line(len(lines) + 1, "", "heading")]:
         if line.number in found.marks and line.kind == "list":
             if before is not None and line.indent == before.indent:
                 chosen += held
-            before, held = line, []
-        elif line.kind == "heading":
-            before, held = None, []
-        elif before is not None and line.kind == "list" and line.indent == before.indent and line.marker is None and (
+            elif before is None:
+                chosen += [item for item in behind if item.indent == line.indent and _beside_a_list(lines, item)]
+            before, held, behind, joined = line, [], [], True
+        elif line.kind == "heading" or line.kind in ("text", "table") and not line.indent and (
+                line.number in found.marks or line.number == 1 or lines[line.number - 2].kind == "blank"):
+            if before is not None:
+                chosen += [item for item in behind if _beside_a_list(lines, item)]
+            behind, joined = [], before is None
+            if line.kind == "heading":
+                before, held, joined = None, [], True
+        elif line.kind == "list" and (before is None or line.indent == before.indent) and line.marker is None and (
             line.candidate is None and not line.step
         ):
             name = _name_of(line)
-            if name and not _is_neutral(name) and not _is_label(line) and _inline_criterion(line) is None and (
-                not REPRODUCE.search(name)
-            ):
-                held.append(line)
+            if name and not _is_label(line) and _inline_criterion(line) is None and not REPRODUCE.search(name):
+                if not _is_neutral(name) or line.tail is not None:
+                    held.append(line)
+                    behind += [line] if joined else []
+    chosen = sorted({line.number: line for line in chosen}.values(), key=lambda line: line.number)
     for line in chosen:
         _mark_as_candidate(line, "list")
     return chosen
 
 
+def _counted_on(lines: list[_Line], found: _Found) -> list[_Line]:
+    """The numbered items with a criterion of their own that go on with the numbers of stages that are no items:
+    "Phase 1", "Phase 2" and "3. Harvest"."""
+    if found.primary is None or found.primary[0] not in ("heading", "line"):
+        return []
+    marks = [(line.number, int(line.marker.id[1:])) for line in lines if line.number in found.marks and line.marker is not None
+             and re.fullmatch(r"P[0-9]{1,4}", line.marker.id)]
+    spots = [number for number, _ in marks]
+    chosen = []
+    counts = {line.number: int(digits[1]) for line in lines if line.kind == "list" and line.numbered and not line.indent
+              and (digits := re.match(r"\s*(\d+)", line.raw)) is not None}
+    order = sorted(counts)
+    after = {number: later for number, later in zip(order, order[1:]) if counts[later] == counts[number] + 1
+             and bisect_left(spots, number) == bisect_left(spots, later)}  # a list of its own that counts
+    for line in lines:
+        if line.kind != "list" or not line.numbered or line.indent or line.marker is not None or line.candidate is not None or (
+                line.step or line.number in after or line.number in after.values() or line.tail is None and not _names_a_criterion(lines, line.number)):
+            continue
+        place = bisect_left(spots, line.number)
+        if place and marks[place - 1][1] == counts[line.number] - 1 or place < len(marks) and (
+                marks[place][1] == counts[line.number] + 1):
+            _mark_as_candidate(line, "line")
+            chosen.append(line)
+    return chosen
+
+
+def _own_criteria(lines: list[_Line], line: _Line) -> bool:
+    """Whether a criterion stands in what is nested below an item."""
+    for below in map(lines.__getitem__, range(line.number, len(lines))):
+        if below.kind != "blank" and (below.kind == "heading" or below.indent <= line.indent and below.kind != "code"):
+            return False
+        if below.kind in ("list", "text") and _judges(below):
+            return True
+    return False
+
+
+def _beside_a_list(lines: list[_Line], line: _Line) -> bool:
+    """Whether an item before or behind the stages of its list may be one: it has work of its own, or reads like a name."""
+    if line.tail is not None:
+        return True
+    for below in map(lines.__getitem__, range(line.number, len(lines))):
+        if below.kind == "heading" or below.kind == "list" and below.indent <= line.indent or (
+                below.kind in ("text", "table") and not below.indent and lines[below.number - 2].kind == "blank"):
+            break
+        if below.kind != "code" and _judges(below) or below.kind == "list":
+            return True
+    name = _name_of(line)
+    return len(name.split()) <= TITLE_WORDS and name[-1:] not in _SENTENCE_END
+
+
 def _mark_as_candidate(line: _Line, kind: str) -> None:
     name = _name_of(line)
     head = re.split(r"[:：]", name, maxsplit=1)[0].strip()
-    line.candidate = _Marker(kind, line.level, None, _name_id(head) or f"L{line.number}", head, name, False)
+    line.candidate = _Marker(kind, line.level, None, _name_id(head) or f"L{line.number}", head, "" if is_open(name) else name, False)
 
 
 def _is_neutral(name: str) -> bool:
@@ -2038,11 +2301,20 @@ class _Section:
     middle: bool  # it stands between the first and the last stage
     neutral: bool = False
     asked: str | None = None  # why it may be a stage
+    inner: bool = False  # it stands below a stage of a heading
 
     @property
     def label(self) -> bool:
         """A line about criteria, whatever else it says ("Acceptance testing with growers")."""
         return _is_label(self.line)
+
+
+def _names_a_criterion(lines: list[_Line], place: int) -> bool:
+    """Whether a line is only the label of criteria, alone or with one: "Done when: it is in". Blank lines are passed over."""
+    while place < len(lines) and lines[place].kind == "blank":
+        place += 1
+    return place < len(lines) and lines[place].tail is None and (
+        _is_label(lines[place]) or _inline_criterion(lines[place]) is not None)
 
 
 def _title_kind(lines: list[_Line], place: int, *, plain: bool, bold_too: bool) -> bool:
@@ -2054,10 +2326,12 @@ def _title_kind(lines: list[_Line], place: int, *, plain: bool, bold_too: bool) 
     line = lines[place]
     if line.kind == "heading":
         return True
-    if line.kind != "text" or line.indent or _is_label(line) and len(_beyond_criteria(line.content)) < 2:
+    if line.kind != "text" or line.indent or line.tail is None and _inline_criterion(line) is not None or _is_label(line) and len(_beyond_criteria(line.content)) < 2:
         return False
     content = line.content
     bold = _BOLD.match(content)
+    if line.tail is not None and not (bold is not None and bold.group(3).strip(" :：")):
+        return not content[:1].islower()  # "Harvest. Done when: it is in"
     if bold is not None:
         return not bold.group(3).strip(" :：") or bold_too and _BEHIND_BOLD.match(bold.group(3)) is not None
     if _WHOLE_LINE.match(content):
@@ -2069,7 +2343,8 @@ def _title_kind(lines: list[_Line], place: int, *, plain: bool, bold_too: bool) 
         len(content.split()) > TITLE_WORDS or len(content) > 80
     ):
         return False
-    if place and lines[place - 1].kind not in ("blank", "heading"):
+    if place and lines[place - 1].kind not in ("blank", "heading") and not (
+            (plain or bold_too) and _names_a_criterion(lines, place + 1)):
         return False
     after = next((item for item in lines[place + 1:place + 2]), None)
     if after is None:
@@ -2078,12 +2353,6 @@ def _title_kind(lines: list[_Line], place: int, *, plain: bool, bold_too: bool) 
         return after.kind in ("list", "code") or _is_label(after) or _inline_criterion(after) is not None or (
             plain and after.kind == "text")
     return any(item.kind not in ("blank", "heading") for item in lines[place + 2:place + 6])
-
-
-def _beyond_criteria(name: str) -> list[str]:
-    """The words of a title that say more than that criteria follow."""
-    return [word for word in re.findall(r"[^\W\d_]+", _CRITERIA.sub(" ", name))
-            if len(word) > 3 and word.casefold() not in _CRITERIA_PARTS]
 
 
 def _pure_label(section: _Section) -> bool:
@@ -2143,9 +2412,12 @@ def _sections(
                 _direct(lines, place, own, floor=level))):
             continue
         if heading and line.number in parents and line.number < first:
+            outside = None if outside is not None and line.level <= outside else outside
             continue  # the part of the document the stages stand in
         if not middle and not inside:
-            if not heading and (kind != "line" or line.number < first or _BOLD.match(line.content) is None):
+            if not heading and line.tail is None and not (kind != "heading" and _names_a_criterion(lines, place + 1)) and not (
+                    kind == "line" and any(_judges(item) for item in _direct(lines, place, stops) if item.kind != "code")) and (
+                    kind != "line" or line.number < first or _BOLD.match(line.content) is None):
                 continue
             if heading and outside is not None and line.level > outside:
                 continue  # below a section that is named
@@ -2161,7 +2433,7 @@ def _sections(
         apart = heading and not inside and not within
         section = _Section(line, name, _direct(lines, place, own, floor=level if kind == "heading" else line.level) if heading else (
                                _direct(lines, place, stops)), apart, middle,
-                           neutral=_is_neutral(name) or REPRODUCE.search(name) is not None)
+                           neutral=_is_neutral(name) or REPRODUCE.search(name) is not None, inner=inside)
         if _pure_label(section) or _inline_criterion(line) is not None:
             continue
         sections.append(section)
@@ -2180,18 +2452,35 @@ def _sections(
             section.asked = "it has the usual name of one"
         elif section.apart:
             section.asked = _holds_work(section, bare=bare)
+        elif section.line.kind == "text" and not section.inner and (
+                section.line.tail is not None or kind != "line" and _names_a_criterion(lines, section.line.number)):
+            if not _describes(lines, section.line, found.marks):
+                section.asked = "it has criteria of its own"
         elif kind == "line" and section.line.kind == "text":
             # A bold line between bold ones: a label of the stage before, unless it has criteria or a list of its own.
             named = any(entry.startswith(f"{section.title}:") for entry in known)
             why = _holds_work(section, bare=False)
             colon = section.line.content.rstrip("*_ ").endswith((":", "："))
             # Criteria behind a list are those of the stage: "Deliverables", its items, "Done when".
-            first = next((item for item in section.lines if item.kind == "list" or _is_label(item)), None)
+            first = next((item for item in section.lines if item.kind == "list" or _judges(item)), None)
             own_criteria = why is not None and "criteria" in why and first is not None and (
-                first.kind != "list" or _inline_criterion(first) is not None) and not section.neutral
+                first.kind != "list" or _judges(first)) and (
+                not section.neutral or _names_a_criterion(lines, section.line.number))
             if own_criteria or why is not None and "criteria" not in why and not named and not colon:
                 section.asked = why
     return sections, holes
+
+
+def _describes(lines: list[_Line], line: _Line, marks: set[int]) -> bool:
+    """Whether a paragraph with a criterion is the text of the stage above it, which has said nothing so far: "We dig the
+    beds. Done when: they are dug". A few words after a blank line are a name all the same."""
+    if line.tail is None:
+        return False
+    place = line.number - 2
+    while place >= 0 and lines[place].kind == "blank":
+        place -= 1
+    return place >= 0 and lines[place].number in marks and lines[place].tail is None and (
+        place == line.number - 2 or len(line.content.split()) > NAME_WORDS)
 
 
 def _around(stages: list[_Line], section: _Section) -> list[_Line]:
@@ -2314,7 +2603,7 @@ def _between_lines(lines: list[_Line], before: _Line, after: _Line) -> tuple[lis
             continue
         if listed and not (line.kind == "text" and (line.indent or not first)):
             first_list = False
-        if _is_label(line) or _inline_criterion(line) is not None:
+        if _judges(line):
             judged = True
         elif line.kind == "text" and first and line.number > before.number + 2:
             (found if len(text.split()) <= 15 else own).append(text)
@@ -2328,7 +2617,8 @@ def _between_lines(lines: list[_Line], before: _Line, after: _Line) -> tuple[lis
 
 def _holds_work(section: _Section, *, bare: bool) -> str | None:
     """Why a section may be a stage by what stands in it; ``None`` when it is prose or speaks about the stages."""
-    if any(_is_label(line) or _inline_criterion(line) is not None for line in section.lines if line.kind != "code"):
+    if section.line.tail is not None or any(_judges(line) or line.kind in ("list", "text") and _NAMED_CRITERION.match(
+            _unbold(line.content)[0]) for line in section.lines if line.kind != "code"):
         return "it has criteria of its own"
     if section.neutral or section.label:
         return None
@@ -2565,6 +2855,11 @@ def _plan_rows(lines: list[_Line]) -> list[_Line]:
         found := _BOLD.match(_bare_start(line.content))) is not None and _NUMBERING.match(found.group(2))]
     parts.append(bold)
     parts.append([line for line in lines if line.kind == "list" and line.numbered and not line.indent and _BOLD.match(line.content)])
+    # "1. Soil. Done when: it is dug": items of one list that say their criteria are more than a list of wishes.
+    top = [line for line in lines if line.kind == "list" and not line.indent]
+    judged = [line for line in top if line.tail is not None or _own_criteria(lines, line)]
+    parts.append([line for line in top if len(judged) >= 2 and judged[0].number <= line.number <= judged[-1].number
+                  and not _is_label(line) and _inline_criterion(line) is None])
     tables: dict[int, list[_Line]] = {}
     for line in lines:
         if line.fallback:
@@ -2608,7 +2903,7 @@ def _plan_headings(lines: list[_Line], found: _Found) -> list[_Line]:
         if any(words.count(word) >= 2 for word in set(words)):
             numbered = fit  # "Week 1" and "Week 2", also with a word of a language no list has
         judged = [line for line in fit if any(
-            _is_label(item) or _inline_criterion(item) is not None
+            _judges(item)
             for item in _direct(lines, line.number - 1, stops, floor=level) if item.kind != "code")]
         beside = fit if any(line.number in found.marks for line in fit) else []
         chosen = max((beside, numbered, judged), key=len)
@@ -2655,6 +2950,7 @@ def _peers(
     if not asked:
         return [], []
     used, count = set(names), dict[str, int]()
+    level = form.primary if form is not None else None
     for section in asked:
         known = section.line.candidate if section.line.usual else None
         made = (known.id if known is not None else _name_id(section.title)) or f"L{section.line.number}"
@@ -2695,7 +2991,8 @@ def _peers(
         if stage.says is not None:
             stage = replace(stage, says=_named_entries([stage.says], units, lines, spots)[0])
         found.append(Peer(number, section.asked, stage, tuple(_named_entries(unread, units, lines, spots)),
-                          "phase" if section.middle or one and not section.neutral else "text"))
+                          "phase" if section.middle or not section.neutral and (
+                              one or level == ("heading", section.line.level) and "criteria" in section.asked) else "text"))
     return found, loose
 
 
@@ -2778,6 +3075,7 @@ class _Unit:
     block: int  # the line of the heading or of the table it stands under
     head: bool = False  # the head of a table: named with the rows below it that are in no stage
     barred: bool = False  # it stands under a heading that leaves it out of the work ("Non-goals")
+    title: str = ""  # the name of a line that says its criterion as well
 
     @property
     def names(self) -> list[str]:
@@ -2785,7 +3083,7 @@ class _Unit:
         dash, a cell. Never a part of these."""
         if self.head:
             return []
-        said = [self.text, *(self.text.split(" | ") if " | " in self.text else [])]
+        said = [*([self.title] if self.title else []), self.text, *(self.text.split(" | ") if " | " in self.text else [])]
         bold = _BOLD.match(_bare_start(self.text))
         said += [bold.group(2)] if bold is not None else []
         said += [re.split(r"[:：]|\s[-–—]\s", _unbold(text)[0], maxsplit=1)[0] for text in list(said)]
@@ -2816,6 +3114,8 @@ def _units(lines: list[_Line]) -> list[_Unit]:
     for place, line in enumerate(lines):
         if line.kind == "table":
             indents = []
+            if line.passed is not None and not line.table_row:
+                continue
             if line.table_row:
                 cells = [cell for cell in map(_plain_cell, _cells(line.raw)) if cell]
                 found.append(_Unit(line.number, " | ".join(cells), line.table))
@@ -2825,6 +3125,7 @@ def _units(lines: list[_Line]) -> list[_Unit]:
                 cut = place > 0 and (
                     lines[place - 1].kind == "table" or lines[place - 1].raw.lstrip().startswith("|")
                     or "|" in lines[place - 1].raw and _TABLE_RULE.match(lines[place - 1].raw) is not None)
+                cut = cut and line.table != line.number
                 bodied = any(item.table_row for item in lines[place + 1:place + 4])
                 found.append(_Unit(line.number, " | ".join(cells), line.number, bodied and not cut))
             continue
@@ -2856,7 +3157,7 @@ def _units(lines: list[_Line]) -> list[_Unit]:
                     _title_kind(lines, place, plain=True, bold_too=True)):
                 continue
         if not _is_label(line) or _beyond_criteria(line.content):
-            found.append(_Unit(line.number, squeeze(line.content), heading))
+            found.append(_Unit(line.number, squeeze(line.whole or line.content), heading, title=line.content if line.tail else ""))
     barred = _left_out(lines)
     return [replace(unit, barred=True) if unit.line in barred else unit
             for unit in found if any(sign.isalnum() for sign in unit.text)]
@@ -3110,6 +3411,7 @@ def detect(text: str, *, from_plan_flag: bool = False, once_more: bool = True) -
     noted, doubtful = _skip_reproduction(lines, text)
     _set_unrelated_aside(lines)
     form = _main_form(lines)
+    _set_holders_aside(lines, form)
     _resolve_rows(lines, form)
     found = _collect(lines, form)
     if doubtful:
@@ -3185,6 +3487,11 @@ def detect(text: str, *, from_plan_flag: bool = False, once_more: bool = True) -
     if plan:
         own = [draft.line for draft in drafts.values()]
         passed_by = asked | group | above | found.marks
+        if unsure:  # what stands below a place of the question is shown with it
+            both = _collect(lines, form, frozenset(group))
+            places = {both.where.get(number) for number in group}
+            passed_by |= {line.number for name, draft in both.drafts.items() if name in places
+                          for section, _ in draft.sections for line in section}
         for unit in _not_placed([unit for unit in units if min(own) < unit.line < max(own) and unit.line not in passed_by],
                                 _given_back(found), told, unread):
             if unit.head or lines[unit.line - 1].passed is not None or _is_neutral(_name_of(lines[unit.line - 1])):

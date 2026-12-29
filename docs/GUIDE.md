@@ -357,7 +357,7 @@ questions instead of assumptions. A numbered list of wishes is a goal, not a
 plan, and the steps of a defect report ("Steps to reproduce") are not phases.
 
 The stage words are known in English, German, French, Spanish, Portuguese,
-Italian, Polish, Ukrainian, Russian, Chinese and Japanese. An ordinal counts
+Italian, Polish, Ukrainian, Russian, Chinese, Japanese, Arabic and Hebrew. An ordinal counts
 like a number ("Final phase: Launch"), and in a table with a column of phases
 every row is one, also a row that only has a name such as "User testing".
 
@@ -381,6 +381,27 @@ what became of each one, and a report that leaves one out is refused. In a table
 row with a number and no name, or a name and no number, is asked about, and an
 empty cell of criteria is named. A table about something else, such as files or
 commands, is no plan beside phases you marked.
+
+What stands beside your phases in the same form as they do is never taken for the
+text of the phase before it. In
+
+```
+- Phase 1: Soil. Done when: the beds are dug
+- Phase 2: Planting. Done when: the seeds are in
+- Harvest. Done when: the crop is in
+```
+
+you are asked whether "Harvest" is a phase, with its criterion in the question.
+As a phase it takes the criterion along; a plan that leaves it with "Planting" is
+refused. This holds between, before and behind the phases, for items, lines, bold
+lines, headings and rows, whatever stands between the name and "Done when" (a full
+stop, a dash, a bracket, the next line), and for the words for it in every language
+above. When you say later, in an answer to the Planner, that a part of a phase is a
+phase of its own, its criteria move with it. A cell or a criterion that only says
+"TBD", "n/a", "?" or a dash is open: the row without a name is asked about, and an
+open criterion is named and never checked as one. A head that a table repeats is no
+phase, the columns may stand in any order, and "# Milestone 2" above "## Phase 1"
+and "## Phase 2" holds the phases and is none, unless you say so.
 
 The same holds for a heading on another level or below another heading, for a
 bold line and for a short line of its own between your phases, and beside phases
@@ -968,11 +989,37 @@ with `/gvidanto:doctor --fix`. A repair moves a leftover into the
 quarantine, adds the line that keeps `.gvidanto/` out of Git, or rolls a
 cut-off installation of the fallback back. The last one restores the files
 of that installation under `.claude/`, also when you committed them; a file
-you changed since stops it. A repair deletes nothing, changes no other
+you changed since stops it. With `--fix` it can also make the list of runs
+again (below). A repair deletes nothing, changes no other
 file of your project, no setting, no branch and no run, and writes a line
 with the way back into `.gvidanto/repairs.jsonl` (for the lock of the
 settings: `repairs.jsonl` in the settings directory). You may delete
 `.gvidanto/quarantine/` when you do not need it.
+
+**Records that were damaged, lost or put back** (D-186). Every command names
+the file, says that nothing was changed, and says what to do:
+
+- `gvidanto.json`, the list of the runs of this checkout, is missing,
+  damaged or older than the runs. When it names no active run but there is
+  one you did not close, no command goes on and no other run is started
+  (`RUN_UNLISTED`). `/gvidanto:doctor --fix` moves the old list aside and
+  makes it again when the records prove which run is open. It does not guess:
+  with two open runs, a damaged state or a journal that may have lost your
+  order to close the run, it only says so. Put a good copy of the file back
+  then, or move the directory of a run you closed out of
+  `.gvidanto/projects/`. On a service branch, put the file back with a commit.
+- `state.json` cannot be read, or is older than the journal beside it
+  (`STATE_BEHIND`): somebody put a backup back, and what was accepted since
+  would be done twice. Put the newest state back. Without one, a run in this
+  checkout can only be closed; its branches and pull requests stay, so look at
+  them before you start the task again.
+- `events.jsonl` has lines that cannot be read. The run goes on from its
+  state, `status` and the doctor name the damage, and it is kept as it is. The
+  stop after three refused results in a row holds all the same.
+- A copy `PLAN.manual-<time>.md` beside a view is what somebody wrote into it.
+  When the save before was cut off and the records do not say what it left,
+  the journal calls it `view_preserved`: it may be an older view of the
+  module instead.
 
 ## Isolation between tasks
 

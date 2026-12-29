@@ -15,7 +15,7 @@ A Claude Code plugin. The repository root is the plugin root.
 | `gvidanto/` | Control module: Python 3.11+, standard library only. |
 | `scripts/gvidanto.py` | Launcher. Skills call it through `${CLAUDE_PLUGIN_ROOT}`. |
 | `templates/scheduled-task.md` | The wake-up template; the owner creates the scheduled task, Gvidanto never does. |
-| `tests/` | `unittest` suite. `_support.py` holds the fakes; `plan_corpus.json` holds whole plans and what `intake.py` reads of them. |
+| `tests/` | `unittest` suite. `_support.py` holds the fakes; `_plan_forms.py` writes plans in every form with one phase that lost its marker, and knows what has to be read of them; `plan_corpus.json` holds whole plans and what `intake.py` reads of them. |
 | `README.md`, `docs/GUIDE.md` | The public documents, in English (D-084). The README is also the text prepared for the listing (D-105, D-111). `tests/test_docs.py` checks every command, option, skill and agent they name. |
 | `docs/PRIVACY.md`, `SECURITY.md` | What the plugin runs, sends and stores, and how to report a vulnerability (D-105). They change with the behaviour they describe. |
 | `CONTRIBUTING.md` | The short version of this file for contributors: how to report a problem, checks, commit identity, privacy. |
@@ -54,6 +54,7 @@ A Claude Code plugin. The repository root is the plugin root.
 | `actions.py` | The closed list of actions and who performs each. |
 | `state.py`, `store.py`, `branchstore.py`, `render.py` | State schema (9 since 0.5.0); the local store under `<project>/.gvidanto/`; the store on a service branch; the generated `PLAN.md`, `DECISIONS.md`, `STATUS.md`. |
 | `stagewords.py` | The closed word lists by which `intake.py` knows a stage, in many languages. |
+| `criterion.py` | Where a line names its own criterion ("Harvest. Done when: …"): its name and the criterion taken apart, and what only says that something is open (D-182). |
 | `intake.py`, `survey.py`, `plan.py`, `review.py`, `agentio.py` | Mode detection; questions, answers and rights; plan and review-report validation; reading an agent's result. |
 | `briefs.py`, `guide.py` | Texts for the agents and for the Manager. |
 | `workspace.py`, `verify.py` | The allowed Git writes, the phase work tree, clean checkouts; running the agreed checks. |
@@ -63,6 +64,7 @@ A Claude Code plugin. The repository root is the plugin root.
 | `gitio.py`, `proc.py`, `paths.py` | Read-only Git, starting programs, locating the plugin and the project. |
 | `scripted.py`, `demo.py`, `handover.py` | Scripted stand-ins for the roles, the offline demo of two merged phases, and the handover of a run to a fresh clone and a new session. |
 | `package.py`, `acceptance.py` | The reproducible zip of the plugin; the offline acceptance scenarios with the network guard of `proc.py` on. |
+| `runindex.py` | Pure rules: whether the list of runs, the states and the journals agree, which run is provably open or closed, damaged journal lines, a state older than its journal, and the texts that say what to do (D-186). |
 | `locks.py` | Who holds a lock file: a running, an ended, a remote or an unknown process (D-161). |
 | `quarantine.py`, `partial.py`, `repair.py` | Leftovers of interrupted commands: directories noted while they are made and moved aside; a phase work tree whose creation was cut off; the scan and the repairs of `doctor --fix` and of a start or resume (D-162, D-166). |
 | `beginning.py` | The directory of a run while its start stores it, and what a start left that was cut off (D-185). |
@@ -127,7 +129,8 @@ plan and for what a phase has to show, `test_engine_replan.py` for a change of t
 plan during a review, `test_engine_sections.py` for a phase of a supplied plan no rule reads, `test_engine_updates.py` for a moved target,
 conflicts and what somebody else does to a pull request, `test_engine_shallow.py`
 for a clone that lacks part of the history, `test_engine_records.py` for a journal
-that was cut off and the copy of a supplied plan (`-p "test_engine_*.py"`
+that was cut off and the copy of a supplied plan, `test_engine_damage.py` for a
+damaged journal, a lost list of runs, a state that was put back, a stale review file and records that cannot be read (`-p "test_engine_*.py"`
 runs all of them);
 their scenarios and doubles are in `tests/_engine_support.py`. The model
 rules are tested in `tests/test_models.py`, the risk of a change in `tests/test_risk.py`, the

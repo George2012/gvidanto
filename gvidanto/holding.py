@@ -339,14 +339,14 @@ class Holding:
     def _follow(self, state: dict[str, Any], saved: dict[str, Any], new: dict[str, Any]) -> None:
         saved.update(lease=copy.deepcopy(new["lease"]), tried=None)
         self._stored_lease = copy.deepcopy(new["lease"])  # for the next block of the same work
-        for key in ("revision", "updated_at", "views"):
+        for key in ("revision", "updated_at", "views", "views_before"):
             state[key] = copy.deepcopy(new[key])
         state["lease"] = copy.deepcopy(new["lease"])
 
 
 def _content(state: dict[str, Any]) -> dict[str, Any]:
     """A state without what the store sets with a save."""
-    return {key: value for key, value in state.items() if key not in ("revision", "updated_at", "views")}
+    return {key: value for key, value in state.items() if key not in ("revision", "updated_at", "views", "views_before")}
 
 
 __all__ = ["Holding"]

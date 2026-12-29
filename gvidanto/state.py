@@ -137,6 +137,7 @@ _TOP_LEVEL = {
     "pause_requested": bool,
     "counters": dict,
     "views": dict,
+    "views_before": dict,
     "loop_limits": dict,
     "issued": (dict, type(None)),
     "limit": (dict, type(None)),
@@ -514,6 +515,8 @@ def new_state(
         "pause_requested": False,
         "counters": {"survey_rounds": 0, "actions": 0},
         "views": {},
+        # What the module's own views held before the last save, to know them after one that was cut off.
+        "views_before": {},
         "loop_limits": loop_limits(loop),
         "issued": None,
         "limit": None,
@@ -1336,7 +1339,7 @@ def _to_schema_9(value: dict[str, Any]) -> dict[str, Any]:
     execution = value.get("execution")
     phases = execution.get("phases") if isinstance(execution, dict) else None
     if (
-        not isinstance(phases, dict) or {"workflow", "technical"} & set(value)
+        not isinstance(phases, dict) or {"workflow", "technical", "views_before"} & set(value)
         or not all(isinstance(item, dict) and "updates" not in item for item in phases.values())
     ):
         return value
@@ -1390,7 +1393,7 @@ def _to_schema_9(value: dict[str, Any]) -> dict[str, Any]:
     # records were accepted in a public repository was not recorded, so it counts as not given.
     return {**value, "schema": 9, "execution": {**execution, "phases": moved}, "planning": planning,
             # No branch is updated and no fault is tried again by itself: the owner was not asked.
-            "workflow": None, "technical": {},
+            "workflow": None, "technical": {}, "views_before": {},
             "history": dict(HISTORY_DEFAULTS)}
 
 
@@ -1591,9 +1594,10 @@ def validate_state(value: Any) -> dict[str, Any]:
     for key, count in value["counters"].items():
         if not _is(count, int) or count < 0:
             problems.append(f"counters.{key}: expected a number from 0")
-    for name, digest in value["views"].items():
-        if name not in VIEW_NAMES or not isinstance(digest, str):
-            problems.append(f"views.{name}: expected the hash of a generated view")
+    for key in ("views", "views_before"):
+        for name, digest in value[key].items():
+            if name not in VIEW_NAMES or not isinstance(digest, str):
+                problems.append(f"{key}.{name}: expected the hash of a generated view")
     if value["plan"] is None and value["prep"] in ("COVERAGE", "SHOW", "ORDER", "EXEC", "DONE"):
         problems.append("plan: a run cannot be past planning without a plan")
     if value["plan"] is not None:

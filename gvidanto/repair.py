@@ -10,7 +10,9 @@ logged in ``repairs.jsonl`` beside what was repaired, with the way back:
 * a temporary file of a write that was cut off;
 * the directory of a run whose start ended before the run was stored;
 * the line that keeps the run directory out of Git;
-* an installation or removal of the fallback that was cut off.
+* an installation or removal of the fallback that was cut off;
+* the list of runs, when it is lost or older than the runs and their records
+  prove which one is open (only with ``--fix``).
 
 A start or a resume (:func:`automatic`) repairs only what is proven: the
 process that left it is known to be gone (:mod:`gvidanto.locks`). What only
@@ -33,16 +35,19 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Callable
 
-from gvidanto import beginning, config, locks, proc, quarantine, transaction, workspace, writing
+from gvidanto import beginning, config, locks, proc, quarantine, runindex, transaction, workspace, writing
 from gvidanto.clock import Clock, utc_now
 from gvidanto.errors import GvidantoError
 from gvidanto.gitio import Git
-from gvidanto.store import BRANCH_MARKER_NAME, LOCK_GUARD_NAME, LOCK_NAME, LocalStore
+from gvidanto.store import BRANCH_MARKER_NAME, INDEX_NAME, LOCK_GUARD_NAME, LOCK_NAME, LocalStore
 from gvidanto.textutil import dump_json
 
 LOCK, LEFTOVER, EXCLUDE, INSTALLATION, WORKTREE, TEMPORARY = (
     "dead_lock", "leftover", "exclude_line", "installation", "partial_worktree", "cut_off_write"
 )
+RUN_INDEX, RUN_STATE, JOURNAL = "run_index", "run_state", "journal"
+#: What is wrong with the records of the runs, apart from what an interrupted command left.
+RECORDS = (RUN_INDEX, RUN_STATE, JOURNAL)
 #: Directories below the run directory in which no temporary file of the module is looked for: what was moved
 #: aside, the work trees of the phases and every copy of the project's own files.
 _NOT_OURS = (quarantine.QUARANTINE, workspace.WORK_DIRECTORY, "tree")
@@ -249,6 +254,63 @@ def _installation_finding(project: Path, runner: proc.Runner, clock: Clock) -> l
                     lambda: _installation(project, clock, dead), proven=proven)]
 
 
+def _rebuild(root: Path, clock: Clock) -> str:
+    made = LocalStore(root, clock).rebuild_index()
+    active = made["active"]
+    return "made the list of runs again from the runs; " + (
+        f"{active!r} is the active one" if active is not None else "no run is open")
+
+
+def _record_findings(root: Path, shown: str, clock: Clock) -> list[Finding]:
+    """What the list of runs, the state and the journal of the active run say against each other. Reads only."""
+    if os.path.lexists(root / BRANCH_MARKER_NAME):
+        return []  # a copy of the service branch: the next command brings it to the branch, which is the record
+    store, found = LocalStore(root, clock), []
+    index, wrong = None, None
+    data = _bytes(root / INDEX_NAME)
+    if data is not None:
+        try:
+            index = store.read_index()
+        except GvidantoError as error:
+            wrong = "; ".join([error.message.partition(";")[0], *getattr(error, "problems", [])])
+    runs = store.runs()
+    if not runs and wrong is None and (index is None or index["active"] is None):
+        return []
+    looked = runindex.look(index, runs)
+    if wrong is None and data is None:
+        wrong = "the list of runs is missing"
+    if wrong is None and looked.unlisted:
+        wrong = "the list of runs does not know " + "; ".join(run.text for run in looked.unlisted)
+    if wrong is None and looked.rebuilt is not None and looked.rebuilt != index:
+        wrong = f"the list of runs names {index['active']!r} as active, but its records say that it was closed"
+    if wrong is None and index is not None and index["active"] is not None and index["active"] not in runs:
+        wrong = looked.why
+    if wrong is not None:
+        if looked.rebuilt is not None:
+            active = looked.rebuilt["active"]
+            advice = "the records prove the list: " + (f"{active!r} is open" if active is not None else "no run is open")
+        else:
+            advice = f"it is not made again by itself, because {looked.why}. Put a good copy of the file back, or move " \
+                     "the directory of a run you closed out of .gvidanto/projects"
+        found.append(Finding(RUN_INDEX, shown + INDEX_NAME, wrong, advice,
+                             None if looked.rebuilt is None else lambda: _rebuild(root, clock)))
+    active = index["active"] if index is not None else (looked.rebuilt or {}).get("active")
+    if active in runs:
+        run, journal = runs[active], store.read_only_journal(active)
+        if run.problem is not None:
+            known = runindex.top_revision(journal)
+            detail = run.problem + (f"; the last revision its journal records is {known}" if known is not None else "")
+            found.append(Finding(RUN_STATE, f"{shown}projects/{active}/state.json", detail,
+                                 "keep a copy of it, and put back the newest one that is not older than the journal; "
+                                 "without one the run can only be closed (archive)"))
+        damage = runindex.damage_text(journal)
+        if damage is not None:
+            found.append(Finding(JOURNAL, f"{shown}projects/{active}/events.jsonl", damage,
+                                 "it is kept as it is: the run goes on from its state, and the next entry gets a line "
+                                 "of its own"))
+    return found
+
+
 def scan(
     project: Path | None, *, settings: Path | None = None, runner: proc.Runner = proc.run, clock: Clock = utc_now
 ) -> list[Finding]:
@@ -282,6 +344,7 @@ def scan(
                     found.append(Finding(
                         WORKTREE, (note.parent.relative_to(project) / name).as_posix(),
                         "the work tree of a phase was not made completely", RESUME_ADVICE))
+            found += _record_findings(root, shown, clock)
             probe = Git(str(project), runner=runner).read_raw(["check-ignore", "-q", workspace.RUN_DIRECTORY + "/"])
             if probe.returncode == 1:
                 found.append(Finding(
@@ -318,5 +381,6 @@ def automatic(
 
 
 __all__ = [
-    "EXCLUDE", "Finding", "INSTALLATION", "LEFTOVER", "LOCK", "Repaired", "TEMPORARY", "WORKTREE", "apply", "automatic", "scan",
+    "EXCLUDE", "Finding", "INSTALLATION", "JOURNAL", "LEFTOVER", "LOCK", "RECORDS", "RUN_INDEX", "RUN_STATE", "Repaired",
+    "TEMPORARY", "WORKTREE", "apply", "automatic", "scan",
 ]

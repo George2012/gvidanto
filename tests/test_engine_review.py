@@ -247,6 +247,8 @@ class SensitivePairTest(Reviews):
         ):
             with self.subTest(case=name):
                 changed = copy.deepcopy(stored)
+                # The state of this moment with other reviews in it: one older than the journal is refused (D-186).
+                changed["revision"] = json.loads(path.read_text(encoding="utf-8"))["revision"]
                 entries = changed["execution"]["phases"]["P1"]["reviews"]
                 entries += change(copy.deepcopy(entries[0]))
                 path.write_text(json.dumps(changed), encoding="utf-8")

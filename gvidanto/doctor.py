@@ -456,16 +456,19 @@ class Doctor:
                 findings = scan()
         except (GvidantoError, OSError) as exc:
             message = exc.message if isinstance(exc, GvidantoError) else type(exc).__name__
-            for cap_id, title in (("state.locks", "Locks"), ("state.recovery", "Interrupted commands")):
+            for cap_id, title in (("state.locks", "Locks"), ("state.recovery", "Interrupted commands"),
+                                  ("state.records", "Records of the runs")):
                 self._skip(report, cap_id, "state", title, f"could not be read: {message}")
             return
         for cap_id, title, mine, nothing in (
             ("state.locks", "Locks", [item for item in findings if item.code == repair.LOCK],
              "no lock was left behind"),
-            ("state.recovery", "Interrupted commands", [item for item in findings if item.code != repair.LOCK],
+            ("state.recovery", "Interrupted commands", [item for item in findings if item.code not in (repair.LOCK, *repair.RECORDS)],
              "nothing was left behind by an interrupted command"),
+            ("state.records", "Records of the runs", [item for item in findings if item.code in repair.RECORDS],
+             "the list of runs, the state and the journal agree"),
         ):
-            if not mine and root is None and cap_id == "state.recovery":
+            if not mine and root is None and cap_id != "state.locks":
                 self._skip(report, cap_id, "state", title, "no project was determined")
                 continue
             if not mine:
@@ -475,8 +478,10 @@ class Doctor:
             report.add(Capability(
                 cap_id, "state", title, FAIL,
                 "; ".join(f"{item.where}: {item.detail} ({item.advice})" for item in mine)
-                + (". `doctor --fix` repairs what is named here as interrupted or left over and logs it; a start or a "
-                   "resume does the same where the process is proven to have ended" if repairable else ""),
+                + ("" if not repairable else ". `doctor --fix` moves the old list aside and makes it again from the runs"
+                   if cap_id == "state.records" else
+                   ". `doctor --fix` repairs what is named here as interrupted or left over and logs it; a start or a "
+                   "resume does the same where the process is proven to have ended"),
                 data={"findings": [item.to_dict() for item in mine]},
             ))
         if root is not None:
