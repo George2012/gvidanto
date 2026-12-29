@@ -1327,6 +1327,8 @@ def upgrade(value: Any) -> Any:
             }
     if isinstance(value, dict) and value.get("schema") == 8:
         value = _to_schema_9(value)
+    elif isinstance(value, dict) and value.get("schema") == 9 and "views_before" not in value:
+        value = {**value, "views_before": {}}  # a run of the first candidate of 0.5.0, which knew no such field
     return value
 
 

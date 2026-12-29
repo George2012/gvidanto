@@ -2067,6 +2067,17 @@ class OperationsAndLeaseTest(Base):
         new = state.validate_state(state.upgrade(old))
         self.assertEqual((new["schema"], new["policy"], new["recovery"]), (9, None, models.new_recovery()))
 
+    def test_a_run_of_the_first_candidate_of_0_5_0_goes_on(self):
+        """It has schema 9 as well, but not the field that was added after the owner's retest."""
+        stored = minimal()
+        del stored["views_before"]
+        with self.assertRaises(ValidationError):
+            state.validate_state(copy.deepcopy(stored))
+        self.assertEqual(state.validate_state(state.upgrade(stored)), {**minimal(), "views_before": {}})
+        del stored["views"]
+        with self.assertRaises(ValidationError):  # anything else that lacks is damage
+            state.validate_state(state.upgrade(stored))
+
     def test_a_new_run_stores_the_policy_it_was_started_with(self):
         detection = {"mode": "GOAL", "stages": [], "evidence": [], "ambiguous_order": False}
         options = dict(project_id="reports-export", request_text="Add report export", mode="GOAL",
