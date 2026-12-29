@@ -13,10 +13,11 @@ lease was taken finds a higher generation and stops.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import Any
 
 from gvidanto.clock import parse_time, shifted
-from gvidanto.errors import LeaseHeld
+from gvidanto.errors import LeaseHeld, StoreConflict
 from gvidanto.state import is_owner_id
 
 #: How long a lease lasts without a renewal, in seconds.
@@ -55,6 +56,39 @@ def status(state: dict[str, Any], owner: str, now: str) -> str:
 def generation(state: dict[str, Any]) -> int:
     lease = state["lease"]
     return lease["generation"] if lease is not None else 0
+
+
+@dataclass(frozen=True)
+class Fence:
+    """What a session read before it writes beside the state: who it is, the revision and the generation it saw."""
+
+    owner: str
+    revision: int
+    generation: int
+
+
+def fence(state: dict[str, Any], owner: str) -> Fence:
+    return Fence(owner, state["revision"], generation(state))
+
+
+def pass_fence(stored: dict[str, Any], held: Fence, now: str) -> None:
+    """Refuse a write of a session the run went on without; ``stored`` is read under the lock of that write.
+
+    Taking a lease is a save, so a run at the revision the session read has
+    the lease it read. :class:`LeaseHeld` when another manager holds or took
+    the run, :class:`StoreConflict` when it only moved.
+    """
+    if status(stored, held.owner, now) == OTHER or generation(stored) > held.generation:
+        raise LeaseHeld(
+            "another manager took the run since this session read it; nothing was written",
+            detail={"owner": (stored["lease"] or {}).get("owner"), "generation": generation(stored),
+                    "held_generation": held.generation, "expires_at": (stored["lease"] or {}).get("expires_at")},
+        )
+    if stored["revision"] != held.revision:
+        raise StoreConflict(
+            f"the run is at revision {stored['revision']}, not {held.revision}, since this session read it; nothing "
+            "was written", detail={"stored": stored["revision"], "expected": held.revision},
+        )
 
 
 def acquire(state: dict[str, Any], owner: str, now: str, *, seconds: int = DEFAULT_SECONDS) -> dict[str, Any]:

@@ -167,7 +167,7 @@ def _store_refspec(value: str) -> str | None:
     return None
 
 
-_STORE_MESSAGE = re.compile(r"gvidanto: [a-z0-9][a-z0-9 ._-]{0,99}\Z")
+_STORE_MESSAGE = re.compile(r"gvidanto: [a-z0-9][a-z0-9 ._-]{0,99}(?:\n\nwriter: [0-9a-f]{16})?\Z")
 
 
 def _store_message(value: str) -> str | None:

@@ -33,7 +33,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator, Mapping
 
-from gvidanto import actions, agentio, briefs, ghapi, ghrest, guide, intake, journal, limitnote, models, partial, paths, proc
+from gvidanto import actions, agentio, briefs, ghapi, ghrest, guide, intake, journal, limitnote, models, outbound, partial
+from gvidanto import paths, proc
 from gvidanto import fileops, gitupdate, quarantine, render, runindex, zones
 from gvidanto import grants as rights
 from gvidanto import lease as leases
@@ -1293,6 +1294,7 @@ class Engine(recovering.Recovery, Holding, PlanFlow, Evidence, Merging, Updating
             # The last result of a limited run is in: no manager moves it until the owner resumes.
             events += self._give_back(new, now, "limit")
         # The lease may have been saved while the result was checked: ``new`` then carries that revision.
+        self._handed = f"the result of {action_name}"
         self.store.save(new, expected_revision=new["revision"], events=events)
         self._ensure_records(new)
         return self._step({})
@@ -1333,7 +1335,7 @@ class Engine(recovering.Recovery, Holding, PlanFlow, Evidence, Merging, Updating
             "limit": REFUSED_RESULTS, "reason": reason,
         }
         if row < REFUSED_RESULTS or state["pause_requested"] or state["limit"] is not None:
-            self.store.append_event(project_id, event)
+            self._journal(state, event)
             return
         new = copy.deepcopy(state)
         where = pending.name if pending.phase_id is None else f"{pending.name} of phase {pending.phase_id}"
@@ -1494,8 +1496,8 @@ class Engine(recovering.Recovery, Holding, PlanFlow, Evidence, Merging, Updating
         if self._strict_problem(self.store.load(self._active())) is not None:
             return self.status()
         try:
-            return self._step({})
-        except LeaseHeld:
+            return self._loop({})
+        except (LeaseHeld, StoreConflict):
             return self.status()
 
     @staticmethod
@@ -1552,15 +1554,18 @@ class Engine(recovering.Recovery, Holding, PlanFlow, Evidence, Merging, Updating
             is_stop(state["wait"]) and state["wait"]["observation"].startswith(BLOCKS["review_blocked"].reason)
         ):
             raise StateError("no review of this run waits for evidence; nothing was recorded")
-        for event in self._restore_work(state):
-            # Only this checkout changed: the journal says so, the state stays as it is.
-            self.store.append_event(active, event)
+        read = state
+        if self._restores_work(state):
+            state = self._claimed(state, now)
+        # Only this checkout changed: the journal says so, with what else is saved.
+        restored = self._restore_work(state)
         new = copy.deepcopy(state)
-        events: list[dict[str, Any]] = []
+        self._stored_lease = state["lease"]
+        events: list[dict[str, Any]] = list(restored)
         # The manager of a run that goes on resumes it, for example to state the model of its session: the
         # agent stays at work, so what is recorded here keeps its result like any other such record.
         at_work = (
-            leases.status(state, self.owner, now) == leases.MINE and not self._overdue(state, now)
+            leases.status(read, self.owner, now) == leases.MINE and not self._overdue(state, now)
             and state["limit"] is None
             and actions.spec_for(next_action(state).name).actor == actions.ACTOR_AGENT
         )
@@ -1624,7 +1629,10 @@ class Engine(recovering.Recovery, Holding, PlanFlow, Evidence, Merging, Updating
             events += self._hold_for_agent(new, now)
             if at_work and not is_stop(new["wait"]):
                 _record_hold(new, state)
-            self.store.save(new, expected_revision=state["revision"], events=events)
+            self.store.save(new, expected_revision=new["revision"], events=events)
+        else:
+            for event in restored:
+                self._journal(state, event)
         return self._step({})
 
     def _note_tracked(self, found: workspace.TrackedRun) -> None:
@@ -1781,7 +1789,18 @@ class Engine(recovering.Recovery, Holding, PlanFlow, Evidence, Merging, Updating
         new = copy.deepcopy(state)
         if limited:
             recovered = self._recover(state, new, active, now)
+        if self._restores_work(state):
+            try:
+                claimed = self._claimed(state, now)
+            except StoreConflict:
+                raise NotContinued(
+                    f"the run {active!r} was changed by another session while this wake-up read it; nothing was "
+                    "continued, the next wake-up reads it again"
+                ) from None
+            new.update({name: copy.deepcopy(claimed[name]) for name in ("revision", "updated_at", "views", "lease")})
+            state = claimed
         restored = self._restore_work(state)
+        self._stored_lease = state["lease"]
         events: list[dict[str, Any]] = list(recovered)
         wait = new["wait"]
         if is_stop(wait) and block_for(wait["observation"]).wake == "none" and new["counters"].get("recheck"):
@@ -1810,7 +1829,7 @@ class Engine(recovering.Recovery, Holding, PlanFlow, Evidence, Merging, Updating
             events += self._apply_manager(new, now)
             events += self._hold_for_agent(new, now)
             try:
-                self.store.save(new, expected_revision=state["revision"], events=events)
+                self.store.save(new, expected_revision=new["revision"], events=events)
             except StoreConflict:
                 raise NotContinued(
                     f"the run {active!r} was changed by another session while this wake-up read it; nothing was "
@@ -1819,7 +1838,7 @@ class Engine(recovering.Recovery, Holding, PlanFlow, Evidence, Merging, Updating
         else:
             for event in restored:
                 # Only this checkout changed: the journal says so, the state stays as it is.
-                self.store.append_event(active, event)
+                self._journal(state, event)
         return self._step({"continued": True})
 
     def _repository_problem(self, state: dict[str, Any], git: Git) -> str | None:
@@ -1978,6 +1997,13 @@ class Engine(recovering.Recovery, Holding, PlanFlow, Evidence, Merging, Updating
         problem = self._copies_problem()
         if problem is not None:
             raise ProjectError(f"nothing was started or continued: {problem}")
+
+    def _restores_work(self, state: dict[str, Any]) -> bool:
+        """Whether :meth:`_restore_work` would make a branch and a work tree here."""
+        record = state["execution"]["phases"].get(state["execution"]["current"])
+        return bool(record) and (
+            len(self._missing_work(state)) == 2 or record["worktree"] is not None
+            and record["stage"] not in ("READY", "DONE", "STOPPED") and partial.noted(self._worktree(record)) is not None)
 
     def _restore_work(self, state: dict[str, Any]) -> list[dict[str, Any]]:
         """Recreate the branch and the work tree of the current phase when this checkout has neither.
@@ -2152,6 +2178,7 @@ class Engine(recovering.Recovery, Holding, PlanFlow, Evidence, Merging, Updating
                     "Run /gvidanto:resume: the run goes on from the pull request as it is now, or asks about it"
                 )
         new = copy.deepcopy(state)
+        self._stored_lease = state["lease"]
         number = len(new["answers"]) + 1
         entry = {
             "n": number,
@@ -2226,7 +2253,7 @@ class Engine(recovering.Recovery, Holding, PlanFlow, Evidence, Merging, Updating
             events.append(_block(new, "phase_stopped", now=now, detail=f"{phase_id}: {pull_text}"))
         settle(new, now)
         events += self._hold_for_agent(new, now)
-        self.store.save(new, expected_revision=state["revision"], events=events)
+        self.store.save(new, expected_revision=new["revision"], events=events)
         return self._step({"answered": number})
 
     def archive(self, payload: Any = None, target: str | None = None, *, store_public: bool = False) -> str:
@@ -2275,7 +2302,7 @@ class Engine(recovering.Recovery, Holding, PlanFlow, Evidence, Merging, Updating
             open_writes = [entry["key"] for entry in journal.open_operations(self.store.load(active))]
             if open_writes:
                 event["open_operations"] = open_writes
-            self.store.append_event(active, event)
+            self.store.append_event(active, event)  # the owner's word: no lease stops it
             self.store.archive(active)
             limitnote.close(self.root, active)
             if open_writes:
@@ -2311,6 +2338,18 @@ class Engine(recovering.Recovery, Holding, PlanFlow, Evidence, Merging, Updating
         return active
 
     def _step(self, extra: dict[str, Any]) -> Result:
+        """The loop, with a true answer when the run goes on without a command that did something (D-184)."""
+        try:
+            result = self._loop(extra)
+        except (StoreConflict, LeaseHeld) as error:
+            stands = self._what_stands(error)
+            if stands is None:
+                raise
+            return stands
+        self._told, self._outgoing, self._handed = getattr(self.store, "recorded", None), {}, None
+        return result
+
+    def _loop(self, extra: dict[str, Any]) -> Result:
         self._take_up_note()
         active = self._active()
         for _ in range(64):
@@ -2353,6 +2392,17 @@ class Engine(recovering.Recovery, Holding, PlanFlow, Evidence, Merging, Updating
                 self.store.save(taken, expected_revision=state["revision"], events=events)
                 continue
             if actions.spec_for(pending.name).actor == actions.ACTOR_MODULE:
+                if not self._on_record(state, seen):
+                    # The module changes the checkout and the remote: the lease is on record first, for the time of it.
+                    taken = copy.deepcopy(state)
+                    now = self.clock()
+                    events = self._take_lease(taken, now)
+                    try:
+                        self.store.save(taken, expected_revision=state["revision"], events=events)
+                    except StoreConflict:
+                        if self._stands(state):
+                            raise
+                    continue
                 # The state was read just now, so a pause that arrived in the
                 # meantime is seen before the action, not after it.
                 self._perform(state, pending)
@@ -2414,6 +2464,9 @@ class Engine(recovering.Recovery, Holding, PlanFlow, Evidence, Merging, Updating
             if not self._stopped_by_close(new, error=error, events=events):
                 raise
             return
+        finally:
+            outbound.leave(self._attempts)
+            self._attempts = ()
         if self._pause_before > 0:
             pause, self._pause_before = self._pause_before, 0.0
             self._sleep(pause)
@@ -2443,8 +2496,8 @@ class Engine(recovering.Recovery, Holding, PlanFlow, Evidence, Merging, Updating
         read once more, because the write follows at once: a pause requested
         in between, or a lock taken by another manager, stops it (R-CMD-4).
         """
+        intent = self._begin_attempt(state, intent, kind, now)
         entry = journal.intend(state, key, kind=kind, phase_id=phase_id, intent=intent, now=now)
-        self._take_lease(state, now)
         event = {"event": "write_intended", "key": key, "attempt": entry["attempts"]}
         self.store.save(state, expected_revision=state["revision"], events=[event])
         self._before_send(state, key)
@@ -2453,8 +2506,15 @@ class Engine(recovering.Recovery, Holding, PlanFlow, Evidence, Merging, Updating
         """Stop an external write unless the stored run is still the one this write was decided on.
 
         A run that was closed sends nothing, whatever its state says: closing
-        changes the list of runs and not the state.
+        changes the list of runs and not the state. A lease that would end
+        before the request does is saved again first, and all is read anew.
         """
+        self._still_decided(state, key)
+        if not self._outlasts(state, journal.find(state, key)["kind"]):
+            self._lengthen(state, key)
+            self._still_decided(state, key)
+
+    def _still_decided(self, state: dict[str, Any], key: str) -> None:
         now = self.clock()
         fresh = self.store.load(state["project_id"])
         if self.store.is_closed(state["project_id"]):
@@ -2876,7 +2936,7 @@ class Engine(recovering.Recovery, Holding, PlanFlow, Evidence, Merging, Updating
         if change is not None:
             full["kinds"] = {kind: change.of(kind) for kind in change.kinds()}
             full["remote_needed"] = remote
-        path = self.store.write_verification(state["project_id"], phase_id, head, full)
+        path = self.store.write_verification(state["project_id"], phase_id, head, full, held=self._fence(state))
         record["verifications"].append(
             {
                 "status": verification.status,
@@ -2942,11 +3002,14 @@ class Engine(recovering.Recovery, Holding, PlanFlow, Evidence, Merging, Updating
             key = journal.key_for("push", phase_id, head)
             entry = journal.find(state, key)
             if entry is None or entry["status"] != journal.DONE:
-                self._intend(state, key, "push", phase_id, {"branch": branch, "sha": head}, self.clock())
                 rest = state["repo"]["backend"] == "rest"
+                out = self._still_out(state, key)
+                if out is not None and self._remote_tip(state, hub, branch) != head:
+                    return [self._in_flight(state, key, f"the push of {_short(head)} to {branch}", out, now)]
+                self._intend(state, key, "push", phase_id, {"branch": branch, "sha": head}, self.clock())
                 replaced = record["updates"]["published"]
-                arrived = replaced is None and rest and journal.find(state, key)["attempts"] > 1 and (
-                    hub.branch_sha(branch) == head)
+                arrived = replaced is None and journal.find(state, key)["attempts"] > 1 and (
+                    self._remote_tip(state, hub, branch) == head)
                 # A push that replaces the branch reads the remote first and is stopped right before it is sent.
                 stop = None if arrived or replaced is not None else self._stopped_before(state, key)
                 if stop is not None:
@@ -2960,12 +3023,14 @@ class Engine(recovering.Recovery, Holding, PlanFlow, Evidence, Merging, Updating
                     pass
                 else:
                     try:
-                        if rest:
-                            # A push to GitHub carries the user's credentials: it is sent from the
-                            # user's checkout, with the hooks folder off (D-044).
-                            workspace.push_commit(self.project, branch, sha=head, runner=self.runner)
-                        else:
-                            workspace.push_branch(self._worktree(record), branch, sha=head, runner=self.runner)
+                        with self._request(state, key, f"the push of {_short(head)} to {branch}") as said:
+                            if rest:
+                                # A push to GitHub carries the user's credentials: it is sent from the
+                                # user's checkout, with the hooks folder off (D-044).
+                                workspace.push_commit(self.project, branch, sha=head, runner=self.runner)
+                            else:
+                                workspace.push_branch(self._worktree(record), branch, sha=head, runner=self.runner)
+                            said("the remote took it")
                     except GitError:
                         refused = self._push_refused(state, phase_id, key, hub, now)
                         if refused is not None:
@@ -2979,6 +3044,9 @@ class Engine(recovering.Recovery, Holding, PlanFlow, Evidence, Merging, Updating
         title = squeeze(f"{phase_id}: {phase['title']}")
         body = briefs.pr_body(state, phase_id)
         key = journal.key_for("pull_request", phase_id, f"r{record['round'] + 1}")
+        out = self._still_out(state, key) if record["pr"] is None else None
+        if out is not None and hub.find_pull(branch, target) is None and hub.find_pull(branch, target, closed=True) is None:
+            return [self._in_flight(state, key, f"the pull request for {branch} at {_short(head)}", out, now)]
         known = journal.find(state, key)
         self._intend(state, key, "pull_request", phase_id, {"branch": branch, "target": target, "head": head}, self.clock())
         if record["pr"] is None and known is not None and known["status"] == journal.DONE and known["result"]:
@@ -3013,7 +3081,9 @@ class Engine(recovering.Recovery, Holding, PlanFlow, Evidence, Merging, Updating
                 return [stop]
         if pull is None:
             try:
-                pull = hub.create_pull(branch, target, title, body)
+                with self._request(state, key, f"the pull request for {branch} at {_short(head)}") as said:
+                    pull = hub.create_pull(branch, target, title, body)
+                    said(f"GitHub opened #{pull.number}")
             except Conflict:
                 # Created by an earlier attempt whose answer was lost: find it, never create a second one.
                 pull = hub.find_pull(branch, target)
@@ -3047,6 +3117,12 @@ class Engine(recovering.Recovery, Holding, PlanFlow, Evidence, Merging, Updating
             },
             *routed,
         ]
+
+    def _remote_tip(self, state: dict[str, Any], hub: Any, branch: str) -> str | None:
+        """Where the remote has ``branch`` now. The simulator also knows branches that were never pushed."""
+        if state["repo"]["backend"] == "rest":
+            return hub.branch_sha(branch)
+        return Git(str(self.project), runner=self.runner).remote_branch_sha(branch)
 
     def _publishing_stop(self, state: dict[str, Any], hub: Any, now: str, phase_id: str) -> dict[str, Any] | None:
         """A block when publishing the phase is not allowed now; ``None`` when it is.
@@ -3174,6 +3250,7 @@ class Engine(recovering.Recovery, Holding, PlanFlow, Evidence, Merging, Updating
                  *(str(item.get(key) or "") for item in record["open_findings"] for key in ("impact", "expected"))]
         fileops.refuse(fileops.check(worktree, operations, tracked=tracked, new=new, texts=texts))
         fileops.refuse(fileops.ignored(git, operations))
+        self._claim(state)  # the work tree is changed and committed now
         with fileops.applied(worktree, operations, self._operations_dir(state, phase_id)):
             head, before, moved = self._commit_result(state, phase_id, result, operations, tracked, kind, git, before)
         record["head_sha"] = head
@@ -3217,6 +3294,7 @@ class Engine(recovering.Recovery, Holding, PlanFlow, Evidence, Merging, Updating
         journal = self._operations_dir(state, phase_id) / fileops.JOURNAL_NAME
         if not journal.exists():
             return
+        self._claim(state)
         worktree = self._worktree(record)
         if workspace.head_sha(worktree, runner=self.runner) == (record["head_sha"] or record["base_sha"]):
             fileops.undo(journal, worktree)
@@ -3416,11 +3494,14 @@ class Engine(recovering.Recovery, Holding, PlanFlow, Evidence, Merging, Updating
                     + (f" (commit {_short(source['commit'])} holds it)" if source["commit"] else "")
                     + ", or close the run and start one with the new plan"
                 )
-            self.store.write_source_plan(state["project_id"], redact_apart(text))
+            self.store.write_source_plan(state["project_id"], redact_apart(text), held=self._fence(state))
         return path
 
     def _ensure_records(self, state: dict[str, Any]) -> None:
-        """Review reports as files. The state holds them; a missing file is written again."""
+        """Review reports as files. The state holds them; a missing file is written again.
+
+        That is why a run another session took meanwhile is left alone here.
+        """
         project_id = state["project_id"]
         directory = self.store.project_dir(project_id)
         for phase_id, record in state["execution"]["phases"].items():
@@ -3430,8 +3511,16 @@ class Engine(recovering.Recovery, Holding, PlanFlow, Evidence, Merging, Updating
                 name = f"{entry['round']}" + (f"-p{number}" if number else "") + (f"-t{attempt}" if attempt else "") + ".json"
                 path = directory / "reviews" / phase_id / entry["head_sha"] / name
                 if not self._says(path, review.report_of(entry)):
-                    self.store.write_review(project_id, phase_id, entry["head_sha"], entry["round"],
-                                            review.report_of(entry), number, attempt, by_state=True)
+                    try:
+                        self.store.write_review(project_id, phase_id, entry["head_sha"], entry["round"],
+                                                review.report_of(entry), number, attempt, by_state=True,
+                                                held=self._fence(state))
+                    except LeaseHeld:
+                        return
+                    except StoreConflict:
+                        if self._stands(state):
+                            raise
+                        return
 
     @staticmethod
     def _says(path: Path, expected: dict[str, Any]) -> bool:
@@ -3599,7 +3688,7 @@ class Engine(recovering.Recovery, Holding, PlanFlow, Evidence, Merging, Updating
                 pass  # somebody changed the run: the loop reads it again
             return False
         for event in self._target_events(state, pending, read):
-            self.store.append_event(state["project_id"], event)
+            self._journal(state, event)
         return True
 
     def _check_results(self, state: dict[str, Any], phase_id: str) -> dict[str, Any]:

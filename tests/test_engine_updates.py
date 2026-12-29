@@ -1284,6 +1284,7 @@ class OutsidePullTest(Updates):
         self.engine(github=sim).submit("REVIEW", held.action["expected_revision"], payload)
         old = self.record()["head_sha"]
         self.moved({"other.py": "VALUE = 1\n"})
+        self.clock.advance(120)  # GitHub ends a request long before that; this one arrives all the same
         real, late = gitupdate.replace_branch, []
 
         def arrives(*args: Any, **options: Any) -> None:

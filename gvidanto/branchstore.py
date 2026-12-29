@@ -28,7 +28,7 @@ import os
 import re
 import secrets
 from pathlib import Path
-from typing import Any, Callable, Iterator
+from typing import Any, Callable, Iterable, Iterator
 
 from gvidanto import ghapi, history, proc, writing
 from gvidanto.ciwait import asked_wait
@@ -73,6 +73,14 @@ _SEGMENT = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9._-]{0,198}[A-Za-z0-9])?\Z")
 #: Names that Windows reads as devices, with any extension.
 _DEVICE = re.compile(r"(?:con|prn|aux|nul|com[0-9]|lpt[0-9])(?:\..*)?\Z", re.IGNORECASE)
 _FETCH = ("fetch", "--quiet", "--no-tags", "--no-recurse-submodules")
+
+
+#: How often a change set is made again when another commit reached the branch between its read and its push.
+_OVERTAKEN_TRIES = 6
+
+
+class _Overtaken(StoreConflict):
+    """Another commit reached the branch first. Whether it concerns this change is seen when it is made again."""
 
 
 #: The name ``_write_bytes`` and the atomic writers give a file until it is complete.
@@ -153,6 +161,8 @@ class BranchStore(LocalStore):
 
     #: The lock is held while Git talks to the remote, which may take long.
     lock_stale_seconds = BRANCH_LOCK_STALE_SECONDS
+    #: A reader holds the lock as well, for a look at the remote.
+    lock_patience = 10.0
 
     def __init__(
         self,
@@ -193,6 +203,8 @@ class BranchStore(LocalStore):
         self._claim = secrets.token_hex(8).encode("ascii")
         self._added: dict[str, bytes] = {}
         self._base: str | None = None
+        #: The state the open change set stores, by run and revision; ``recorded`` once the branch has it.
+        self._pending: tuple[str, int] | None = None
         #: The head every read-only call uses inside :meth:`read_only_pinned`.
         self._pinned: str | None = None
 
@@ -330,6 +342,59 @@ class BranchStore(LocalStore):
             detail={"problems": ["visibility: the repository is public"], "option": "--store-public"},
         )
 
+    # -- a change set that was overtaken is made again (D-184) ----------------
+    #
+    # Every condition of a write (the revision, the generation of the lease,
+    # the fence of a session) is read again on the branch as it is then. So a
+    # commit that has nothing to do with it costs a second push, and one
+    # that moved the run refuses it.
+
+    @staticmethod
+    def _again(change: Callable[[], Any]) -> Any:
+        for left in reversed(range(_OVERTAKEN_TRIES)):
+            try:
+                return change()
+            except _Overtaken:
+                if not left:
+                    raise
+
+    def create(self, state: dict[str, Any], *, events: Iterable[dict[str, Any]] = (),
+               plan_text: str | None = None) -> dict[str, Any]:
+        given, first = list(events), super().create
+        return self._again(lambda: first(state, events=given, plan_text=plan_text))
+
+    def save(self, state: dict[str, Any], *, expected_revision: int, events: Iterable[dict[str, Any]] = (),
+             closed: bool = False) -> dict[str, Any]:
+        given, first = list(events), super().save
+        return self._again(lambda: first(state, expected_revision=expected_revision, events=given, closed=closed))
+
+    def archive(self, project_id: str) -> None:
+        first = super().archive
+        self._again(lambda: first(project_id))
+
+    def append_event(self, project_id: str, event: dict[str, Any], **options: Any) -> None:
+        first = super().append_event
+        self._again(lambda: first(project_id, event, **options))
+
+    def append_closing(self, project_id: str, event: dict[str, Any]) -> None:
+        first = super().append_closing
+        self._again(lambda: first(project_id, event))
+
+    def write_source_plan(self, project_id: str, text: str, **options: Any) -> Path:
+        first = super().write_source_plan
+        return self._again(lambda: first(project_id, text, **options))
+
+    def write_review(self, *args: Any, **options: Any) -> Path:
+        first = super().write_review
+        return self._again(lambda: first(*args, **options))
+
+    def write_verification(self, *args: Any, **options: Any) -> Path:
+        first = super().write_verification
+        return self._again(lambda: first(*args, **options))
+
+    def _stands(self, project_id: str, revision: int) -> None:
+        self._pending = (project_id, revision)
+
     # -- one change set is one commit ----------------------------------------
 
     @contextlib.contextmanager
@@ -339,6 +404,7 @@ class BranchStore(LocalStore):
         with super()._locked() as now:
             self._base = self._sync()
             self._staged = {}
+            self._pending = None
             self._local_history = []
             self._private_now = []
             try:
@@ -363,7 +429,8 @@ class BranchStore(LocalStore):
         tree = self._tree(before, staged)
         if tree == before:
             return  # every file already holds what was written
-        args = ["commit-tree", "-m", self._message(staged)]
+        # Two writers that say the same in the same second would make one commit, and both would take it for theirs.
+        args = ["commit-tree", "-m", f"{self._message(staged)}\n\nwriter: {secrets.token_hex(8)}"]
         if base is not None:
             args += ["-p", base]
         commit = self._writer.run([*args, tree]).stdout.strip()
@@ -372,21 +439,40 @@ class BranchStore(LocalStore):
         self._check_push_target(staged)
         try:
             self._push(commit)
-        except (GitError, ToolTimeout):
-            # What the remote holds now says what happened, whatever the push reported.
-            head = self._git.remote_branch_sha(self.branch, self.remote)
-            if head != commit:
-                if head != base:
-                    raise StoreConflict(
-                        "another writer changed the service branch first; read the state again and retry",
-                        detail={"read": base, "remote": head},
-                    ) from None
+        except (GitError, ToolTimeout) as failure:
+            if not self._arrived_at_remote(commit, base, failure):
                 raise
+        if self._pending is not None:
+            self.recorded = self._pending
         for name, data in staged.items():
             # The history of this checkout is made after this, by the same rules as in a local store.
             if data is not None and name != history.INDEX and not name.startswith(history.FOLDER + "/"):
                 _write_bytes(self.root / name, data)
         self._set_marker(commit)
+
+    def _arrived_at_remote(self, commit: str, base: str | None, failure: GvidantoError) -> bool:
+        """Whether a push that reported a failure arrived: what the remote holds now says it.
+
+        Somebody may have written on top of it already. ``False`` when the
+        branch is where it was; :class:`_Overtaken` when it holds something
+        else; an error that says so when it cannot be read.
+        """
+        try:
+            head = self._remote_head()
+        except (GitError, ToolTimeout) as unread:
+            raise GitError(
+                f"{failure.message}; the service branch could not be read after it ({unread.message}), so it is not "
+                "known whether this change was recorded: look at the run (/gvidanto:status) before anything is "
+                "handed in again", detail=failure.detail,
+            ) from None
+        if head == base:
+            return False
+        if head is not None and (head == commit or self._continues(commit, head)):
+            return True
+        raise _Overtaken(
+            "another writer changed the service branch first; read the state again and retry",
+            detail={"read": base, "remote": head},
+        ) from None
 
     def _run_repo(self, staged: dict[str, bytes | None]) -> tuple[str, str] | None:
         """Host and repository of the GitHub run this change set belongs to; ``None`` for a run off GitHub.

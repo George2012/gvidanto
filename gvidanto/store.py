@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Any, Iterable, Iterator
 
 from gvidanto import beginning, history, locks, quarantine, render, runindex, writing
+from gvidanto import lease as leases
 from gvidanto.clock import Clock, compact, is_time, seconds_between, utc_now
 from gvidanto.errors import (
     GvidantoError,
@@ -192,6 +193,10 @@ class LocalStore:
 
     #: A lock older than this was left behind by a writer that died.
     lock_stale_seconds: float = LOCK_STALE_SECONDS
+    #: How long a writer waits for one that holds the lock, in seconds: a save takes a moment.
+    lock_patience: float = 2.0
+    #: The run and the revision this object saved last: what it did stands, whatever is refused after it.
+    recorded: tuple[str, int] | None = None
 
     def __init__(self, root: Path, clock: Clock = utc_now) -> None:
         self.root = Path(root)
@@ -639,6 +644,21 @@ class LocalStore:
             self._put(self.root / INDEX_NAME, dump_json(index))
             self._keep_history(now, index, project_id)
 
+    @contextlib.contextmanager
+    def _beside(self, project_id: str, held: leases.Fence | None) -> Iterator[tuple[str, dict[str, Any] | None]]:
+        """The one entrance of a write that is no save of the state: the lock, and ``held`` compared inside it.
+
+        A session whose lease another one took, or that read an earlier
+        revision, writes nothing (D-184). Without ``held`` the caller speaks
+        for the owner, whom no lease stops. Yields the time and the state that
+        was compared, if one was.
+        """
+        with self._locked() as now:
+            stored = self.load(project_id) if held is not None else None
+            if stored is not None and held is not None:
+                leases.pass_fence(stored, held, now)
+            yield now, stored
+
     def append_closing(self, project_id: str, event: dict[str, Any]) -> None:
         """Journal the owner's order to close a run whose state cannot be used; the state is not read."""
         records = self._event_records([event])
@@ -647,18 +667,18 @@ class LocalStore:
             if path.parent.is_dir():
                 self._append(project_id, records, now, runindex.top_revision(self._current(path)) or 0)
 
-    def append_event(self, project_id: str, event: dict[str, Any]) -> None:
+    def append_event(self, project_id: str, event: dict[str, Any], *, held: leases.Fence | None = None) -> None:
         """Add one entry to the journal. Token-like text never reaches the file."""
         self._require(project_id)
         records = self._event_records([event])
-        with self._locked() as now:
-            revision = self.load(project_id)["revision"]
+        with self._beside(project_id, held) as (now, stored):
+            revision = (stored if stored is not None else self.load(project_id))["revision"]
             self._append(project_id, self._gap(project_id, revision) + records, now, revision)
 
-    def write_source_plan(self, project_id: str, text: str) -> Path:
+    def write_source_plan(self, project_id: str, text: str, *, held: leases.Fence | None = None) -> Path:
         """Keep the copy of the supplied plan again, for a run whose copy is missing."""
         path = self._require(project_id) / SOURCE_PLAN_NAME
-        with self._locked():
+        with self._beside(project_id, held):
             self._put(path, text)
         return path
 
@@ -672,6 +692,7 @@ class LocalStore:
         number: int | None = None,
         attempt: int | None = None,
         *,
+        held: leases.Fence | None = None,
         by_state: bool = False,
     ) -> Path:
         """Keep a review report under ``reviews/<phase>/<head>/<round>.json``.
@@ -715,7 +736,7 @@ class LocalStore:
         path = directory / "reviews" / phase_id / head_sha / (
             f"{round}" + (f"-p{number}" if number is not None else "") + (f"-t{attempt}" if attempt else "") + ".json"
         )
-        with self._locked() as now:
+        with self._beside(project_id, held) as (now, _):
             found = _read_bytes(path)
             if found is None:
                 self._put(path, text)
@@ -734,7 +755,9 @@ class LocalStore:
                 raise StoreConflict(f"another report is already stored for round {round} of {phase_id}")
         return path
 
-    def write_verification(self, project_id: str, phase_id: str, sha: str, record: dict[str, Any]) -> Path:
+    def write_verification(
+        self, project_id: str, phase_id: str, sha: str, record: dict[str, Any], *, held: leases.Fence | None = None
+    ) -> Path:
         """Keep a verification record as ``verifications/<phase>/<sha>-<n>.json``.
 
         ``n`` counts up, so a repeated run for the same commit never replaces
@@ -755,7 +778,7 @@ class LocalStore:
         text = _json_text(redacted(record), "the verification record")
         folder = directory / "verifications" / phase_id
         name = re.compile(rf"^{sha}-([1-9][0-9]*)\.json\Z")
-        with self._locked():
+        with self._beside(project_id, held):
             taken = [0]
             if folder.is_dir():
                 for entry in os.listdir(folder):
@@ -826,6 +849,7 @@ class LocalStore:
         # before the state is replaced.
         journal = self._journal_bytes(fresh["project_id"], preserved + derived, now, fresh["revision"])
         self._put(directory / STATE_NAME, state_text)
+        self._stands(fresh["project_id"], fresh["revision"])
         for name in VIEW_NAMES:
             self._put(directory / name, texts[name])
         if journal is not None:
@@ -835,6 +859,10 @@ class LocalStore:
             index = self._parse_index(self._current(self.root / INDEX_NAME) or None, self.branch)
             closed = fresh["project_id"] in index["archived"]
             self._keep_history(now, index if closed else None, fresh["project_id"])
+
+    def _stands(self, project_id: str, revision: int) -> None:
+        """The state of this change is written: from here on it counts, also when something after it fails."""
+        self.recorded = (project_id, revision)
 
     # -- the history of the runs ------------------------------------------------
 
@@ -1058,6 +1086,21 @@ class LocalStore:
             )
 
     def _acquire(self, now: str) -> str:
+        """Take the lock, waiting a moment for a writer that holds it: two short writes at once are no conflict."""
+        until = time.monotonic() + self.lock_patience
+        while True:
+            try:
+                return self._take_lock(now)
+            except StoreConflict as busy:
+                if time.monotonic() >= until or self._is_own_lock():
+                    raise busy  # a lock of this very process is not given back while it waits
+            time.sleep(0.02)
+
+    def _is_own_lock(self) -> bool:
+        fields = locks.fields_of(_read_bytes(self.root / LOCK_NAME))
+        return fields.get("pid") == os.getpid() and locks.holder(fields) == locks.LIVE
+
+    def _take_lock(self, now: str) -> str:
         path = self.root / LOCK_NAME
         token = secrets.token_hex(8)
         data = dump_json({

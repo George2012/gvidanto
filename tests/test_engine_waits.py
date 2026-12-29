@@ -771,7 +771,9 @@ class LongWorkTest(MergeScenario):
             self.note(self.engine(session="session-two").step())
 
         found, _ = self.stopped_by(taken)
-        self.assertIsInstance(found, LeaseHeld)
+        self.assertEqual(found.action["action"], "NONE")
+        self.assertIn("Another session (session-two) holds the run now", found.text)
+        self.assertNotIn("nothing was changed", found.text)  # the result of the Implementer was recorded before
         state = self.state()
         self.assertEqual(state["lease"]["owner"], "session-two")
         self.assertEqual(len(self.events("verified")), 1)  # the one of the manager that holds the run
@@ -855,10 +857,16 @@ class LongWorkTest(MergeScenario):
                 self.clock.advance(leases_module.AGENT_SECONDS)
                 engine = self.flaky(error, 10**6, minutes=6)
                 runs = self.counted(engine)
-                with self.assertRaises(type(error())) as caught:
-                    engine.submit("IMPLEMENT", result.action["expected_revision"], json.dumps({"summary": "x"}))
-                self.assertEqual(str(caught.exception), str(error()))
-                self.assertIs(type(caught.exception), type(error()))
+                if isinstance(error(), StoreConflict):
+                    # The result of the Implementer is recorded, so the answer is no refusal (D-184).
+                    told = engine.submit("IMPLEMENT", result.action["expected_revision"], json.dumps({"summary": "x"}))
+                    self.assertEqual(told.action["action"], "NONE")
+                    self.assertIn("Recorded: the result of IMPLEMENT", told.text)
+                else:
+                    with self.assertRaises(type(error())) as caught:
+                        engine.submit("IMPLEMENT", result.action["expected_revision"], json.dumps({"summary": "x"}))
+                    self.assertEqual(str(caught.exception), str(error()))
+                    self.assertIs(type(caught.exception), type(error()))
                 self.assertEqual(len(runs), 1)
                 self.assertEqual((self.events("verified"), self.record()["stage"], self.pulls()), ([], "VERIFY", []))
                 # The store takes saves again: the same check is made once more, and the run goes on.
@@ -878,8 +886,9 @@ class LongWorkTest(MergeScenario):
 
         self.clock.advance(leases_module.AGENT_SECONDS)
         engine.store.save = save  # type: ignore[method-assign]
-        with self.assertRaises(StoreConflict):
-            engine.submit("IMPLEMENT", result.action["expected_revision"], json.dumps({"summary": "x"}))
+        told = engine.submit("IMPLEMENT", result.action["expected_revision"], json.dumps({"summary": "x"}))
+        self.assertIn("Recorded: the result of IMPLEMENT", told.text)  # and what followed it was refused
+        self.assertEqual((told.action["action"], self.record()["stage"]), ("NONE", "VERIFY"))
         self.assertEqual(len(runs), 1)
 
     def test_a_stale_generation_is_refused_also_at_the_right_revision(self) -> None:

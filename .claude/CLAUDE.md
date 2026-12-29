@@ -45,7 +45,7 @@ A Claude Code plugin. The repository root is the plugin root.
 | `risk.py`, `routing.py` | Pure rules: how risky a change is, from what Git reports and from nothing an agent wrote; who reviews it, how many reviews a round needs, when a round passed and when the rounds of a phase are used up (D-124 to D-126). A new reason is a code in `risk.REASONS`. |
 | `models.py`, `recovery.py`, `hooks.py` | The model policy of a run as pure rules (aliases, the built-in orders of the roles and risks, modes, when a passed-over model is used again); the part of the engine that names a model for an agent action, records limits by scope and recovers from them (mixed into `Engine`); what a hook of the host tells the module. The module never selects or verifies a model and never touches billing (D-117 to D-120, D-123). |
 | `limitnote.py` | The note a hook leaves of a usage limit it could not save yet, and when it may be taken up (D-179). |
-| `holding.py` | Keeping the lease while the module works for long, through the beat of `proc.heartbeat` (mixed into `Engine`, D-151). |
+| `holding.py`, `outbound.py` | Keeping the lease while the module works for long, through the beat of `proc.heartbeat`; the fence of every write beside the state, the frame around each external request, and the answer of a command that lost the run (mixed into `Engine`, D-151, D-184); whether an earlier request may still take effect. A new write of the store takes `held=self._fence(state)`; a new external write goes through `_intend`, `_before_send` and `_request`. |
 | `config.py`, `configcli.py` | The owner's settings: the closed list of keys and values, the layers (defaults, user, project, run options), the private store outside the project and the plugin, and the snapshot a start takes; the `config` command (D-121, D-127). |
 | `defects.py` | Pure rules: when a disputed defect was decided before, by the defect, the code and the evidence, and what opens it again (D-156). |
 | `experiments.py` | The proof of isolation and the run of an expert's experiment: an agreed check in `bwrap`, or nothing (D-158). |
@@ -120,6 +120,7 @@ with `test_engine_modes.py`, `test_engine_storage.py` and
 `test_engine_concurrency.py` for what a second `start` may do, where a task
 is kept and what two sessions of one checkout leave to each other,
 `test_engine_recovery.py` for models, limits and recovery,
+`test_engine_races.py` for two sessions as two processes and the requests they send,
 `test_engine_waits.py` for the times a limit is tried again and the lease
 during long work, and
 `test_engine_review.py` for the choice of the reviewer, two reviews in a

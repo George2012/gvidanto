@@ -414,6 +414,7 @@ class Updating:
                      if (worktree / name).is_dir() and not (worktree / name).is_symlink()]
         if problems:
             raise ValidationError("the conflict is not resolved", problems=problems[:20])
+        self._claim(state)  # the work tree is changed and committed now
         for name in dropped:  # one side deleted the file, and the resolution goes with it
             if os.path.lexists(worktree / name):
                 os.unlink(worktree / name)
@@ -530,9 +531,7 @@ class Updating:
         rest = state["repo"]["backend"] == "rest"
 
         def remote() -> str | None:
-            if rest:
-                return hub.branch_sha(branch)
-            return Git(str(self.project), runner=self.runner).remote_branch_sha(branch)
+            return self._remote_tip(state, hub, branch)
 
         there = remote()
         if there == old:
@@ -540,10 +539,12 @@ class Updating:
             if stop is not None:
                 return [stop]
             try:
-                gitupdate.replace_branch(
-                    self.project if rest else self._worktree(record), project_id=state["project_id"], phase_id=phase_id,
-                    branch=branch, old=old, new=new, credentials=rest, runner=self.runner,
-                )
+                with self._request(state, key, f"the replacement of {branch} by {_short(new)}") as said:
+                    gitupdate.replace_branch(
+                        self.project if rest else self._worktree(record), project_id=state["project_id"],
+                        phase_id=phase_id, branch=branch, old=old, new=new, credentials=rest, runner=self.runner,
+                    )
+                    said("the remote took it")
                 there = new
             except GitError:
                 there = remote()
@@ -568,10 +569,7 @@ class Updating:
         """
         record = state["execution"]["phases"][phase_id]
         branch, head = record["branch"], record["head_sha"]
-        if state["repo"]["backend"] == "rest":
-            there = hub.branch_sha(branch)
-        else:
-            there = Git(str(self.project), runner=self.runner).remote_branch_sha(branch)
+        there = self._remote_tip(state, hub, branch)
         if there == head:
             return None
         if there is None or there in {commit["sha"] for commit in record["commits"]}:
@@ -708,6 +706,8 @@ class Updating:
         entry = journal.find(state, journal.key_for("merge", phase_id, pull.head_sha))
         found = entry["intent"].get("unconfirmed_methods") if entry is not None else None
         earlier = [str(item) for item in found if item in MERGE_METHODS] if isinstance(found, list) else []
+        if entry is not None and entry["status"] in (journal.INTENDED, journal.UNKNOWN):
+            earlier.append(entry["intent"]["method"])  # it was never said what became of that request
         if entry is not None and earlier and entry["status"] != journal.DONE:
             journal.complete(state, entry["key"], result={"sha": pull.merge_commit_sha, "found": True}, now=now)
         self._drop_open_work(record)
@@ -796,6 +796,7 @@ class Updating:
         keeps no object of Git. The branch is made before the work tree
         moves, so that no interruption leaves the work without a name.
         """
+        self._claim(state)  # two sessions that keep and move at once would lose one of the two
         record = state["execution"]["phases"][phase_id]
         named = {sha, self._last_published(state, phase_id), record["base_sha"]}
         active = record["updates"]["active"]
@@ -1045,10 +1046,10 @@ class Updating:
         return [{"event": "technical_retry", "cause": cause, "attempt": state["technical"][cause],
                  "of": self._most(state), "by": "wake-up"}]
 
-    @staticmethod
-    def _owner_looks_again(state: dict[str, Any]) -> None:
+    def _owner_looks_again(self, state: dict[str, Any]) -> None:
         """The owner resumes: a new row of technical attempts, and of updates where the run stopped for them."""
         state["technical"] = {}
+        self._owner_judged(state)
         wait, current = state["wait"], state["execution"]["current"]
         if current is None or not is_stop(wait):
             return

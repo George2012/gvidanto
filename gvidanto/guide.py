@@ -400,6 +400,16 @@ def for_status() -> list[str]:
     ]
 
 
+def for_recorded(held: bool) -> list[str]:
+    """The steps after a command whose work stands and that was refused afterwards."""
+    return [
+        "Show `text` to the user: it says what was recorded or sent and stands.",
+        "Do not submit the same result again.",
+        "Stop: another session holds the run and goes on with it." if held else
+        "Run `step` once; it goes on from what is recorded.",
+    ]
+
+
 def for_wait() -> list[str]:
     """The steps after a report that left the run without a model to go on with."""
     return [
