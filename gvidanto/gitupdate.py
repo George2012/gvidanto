@@ -1,4 +1,4 @@
-"""The Git side of an update of a phase branch, and of a history a shallow clone left out.
+"""The Git side of an update of a phase branch.
 
 A phase branch is brought up to date with its target in a throw-away clone.
 Only when that worked is the phase work tree moved to the result, with a
@@ -21,12 +21,13 @@ import re
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Mapping
+from typing import Mapping
 
 from gvidanto import proc, workspace
 from gvidanto.errors import GitError, ProjectError, ReadOnlyViolation, UsageError
 from gvidanto.gitio import Git
 from gvidanto.state import phase_branch
+from gvidanto.workspace import complete_history, is_shallow
 
 #: Ways to bring a phase branch up to date.
 METHODS = ("rebase", "merge")
@@ -454,47 +455,6 @@ def replace_branch(
     workspace.GitWrite(project, runner, env=env).run([
         "push", "--quiet", "--no-follow-tags", f"--force-with-lease={ref}:{old}", remote, f"{new}:{ref}",
     ])
-
-
-# -- a history a shallow clone left out (D-138) ----------------------------------------------
-
-
-def is_shallow(project: os.PathLike[str] | str, *, runner: proc.Runner = proc.run) -> bool:
-    common = Git(str(project), runner=runner).read(["rev-parse", "--git-common-dir"]).strip()
-    path = Path(str(project)) / common / "shallow"
-    return path.is_file() and path.stat().st_size > 0
-
-
-def complete_history(
-    project: os.PathLike[str] | str, target: str, commit: str, enough: Callable[[], bool], *, remote: str = "origin",
-    runner: proc.Runner = proc.run,
-) -> list[str]:
-    """Bring in what a shallow clone lacks until ``enough`` says so; the steps that were made.
-
-    The commit itself first, then more of the target branch, then all of
-    it. Only objects and tracking refs are added: no branch and no file of
-    the user changes. Nothing happens in a clone that is not shallow.
-    """
-    steps: list[str] = []
-    write = workspace.GitWrite(project, runner, env=workspace.no_hook_env())
-    plans = (
-        ("commit", [*_FETCH, remote, commit]),
-        ("deepen", [*_FETCH, f"--deepen={workspace.DEEPEN_BY}", remote, target]),
-        ("unshallow", [*_FETCH, "--unshallow", remote, target]),
-    )
-    failed: GitError | None = None
-    for name, args in plans:
-        if enough() or not is_shallow(project, runner=runner):
-            return steps
-        try:
-            write.run(args)
-        except GitError as error:
-            failed = error  # a host may refuse one of the ways: the next one is tried
-            continue
-        steps.append(name)
-    if failed is not None and not enough():
-        raise failed
-    return steps
 
 
 __all__ = [
