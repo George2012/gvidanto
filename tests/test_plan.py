@@ -38,6 +38,7 @@ SOURCE_STAGES = [
         "title": "CSV generation",
         "criteria": ["The header is kept for an empty result", "Foreign rows are excluded"],
         "line": 1,
+        "at": [5, 6],
         "text": SOURCE_PLAN.partition("## Phase 2")[0].partition("\n")[2].strip("\n"),
     },
     {"id": "P2", "label": "Phase 2", "title": "Download", "criteria": [], "line": 8, "text": "Add the button."},

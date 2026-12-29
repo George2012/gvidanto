@@ -63,15 +63,35 @@ STAGE_WORDS: dict[str, tuple[str, ...]] = {
     "フェーズ": (),
     "段階": (),
     "ステップ": (),
+    # Arabic and Hebrew, with and without the article
+    "المرحلة": ("المراحل",),
+    "مرحلة": ("مراحل",),
+    "الخطوة": ("الخطوات",),
+    "خطوة": ("خطوات",),
+    "שלב": ("שלבים", "השלבים"),
+    "השלב": (),
+    "צעד": ("צעדים",),
+    "אבן דרך": ("אבני דרך",),
 }
 
 #: Stage words that also number the steps of a procedure, such as how to reproduce a defect.
 STEP_WORDS = frozenset({
     "step", "шаг", "крок", "paso", "passo", "étape", "schritt", "krok", "步骤", "ステップ", "part", "stage",
+    "الخطوة", "خطوة", "צעד",
 })
 
 #: Stage words that a table may have in its head and be about something else: "| Part | Job |", "| Step | Command |".
 WEAK_FAMILIES = (STEP_WORDS | {"passo", "krok"}) - {"stage", "étape"}
+
+#: Words for a part of the work that holds phases: beside phases of their own it is not one more way to count them.
+HOLDING_WORDS = frozenset({
+    "milestone", "part", "stage", "hito", "jalon", "meilenstein", "kamień milowy", "里程碑", "אבן דרך",
+})
+#: Words for the phases such a part holds.
+HELD_WORDS = frozenset({
+    "phase", "фаза", "fase", "faza", "этап", "етап", "etapa", "étape", "etap", "阶段", "階段", "フェーズ", "段階",
+    "المرحلة", "مرحلة", "שלב", "השלב",
+})
 
 #: The stage words written without spaces around them.
 CJK_WORDS = ("阶段", "階段", "步骤", "里程碑", "フェーズ", "段階", "ステップ")
@@ -82,32 +102,42 @@ LAST = 0
 #: Ordinal words, by the number they stand for (``LAST`` for the final one).
 _ORDINAL_FORMS: dict[int, str] = {
     1: "first one первый первая перший перша primera primero primeira primeiro prima primo première premier erste "
-       "erster erstes pierwszy pierwsza uno una um uma un une eins jeden",
+       "erster erstes pierwszy pierwsza uno una um uma un une eins jeden "
+       "الأولى الأول ראשון הראשון ראשונה הראשונה א א' א׳ أ",
     2: "second two второй вторая другий друга segunda segundo seconda secondo deuxième seconde zweite zweiter "
-       "zweites drugi druga dos dois due deux zwei dwa",
+       "zweites drugi druga dos dois due deux zwei dwa "
+       "الثانية الثاني שני השני שנייה השנייה ב ב' ב׳ ب",
     3: "third three третий третья третій третя tercera tercero terceira terceiro terza terzo troisième dritte "
-       "dritter drittes trzeci trzecia tres três tre trois drei trzy",
+       "dritter drittes trzeci trzecia tres três tre trois drei trzy "
+       "الثالثة الثالث שלישי השלישי שלישית ג ג' ג׳ ج",
     4: "fourth four четвёртый четвертый четвёртая четвертая четвертий четверта cuarta cuarto quarta quarto "
-       "quatrième vierte vierter viertes czwarty czwarta cuatro quatro quattro quatre vier cztery",
+       "quatrième vierte vierter viertes czwarty czwarta cuatro quatro quattro quatre vier cztery "
+       "الرابعة الرابع רביעי הרביעי רביעית ד ד' ד׳ د",
     5: "fifth five пятый пятая п'ятий п'ята quinta quinto cinquième fünfte fünfter fünftes piąty piąta cinco "
-       "cinque cinq fünf pięć",
+       "cinque cinq fünf pięć "
+       "الخامسة الخامس חמישי החמישי חמישית ה' ה׳",
     6: "sixth six шестой шестая шостий шоста sexta sexto sesta sesto sixième sechste sechster sechstes szósty "
-       "szósta seis sei sechs sześć",
+       "szósta seis sei sechs sześć "
+       "السادسة السادس שישי השישי שישית ו' ו׳",
     7: "seventh seven седьмой седьмая сьомий сьома séptima séptimo sétima sétimo settima settimo septième siebte "
-       "siebter siebtes siódmy siódma siete sete sette sept sieben siedem",
+       "siebter siebtes siódmy siódma siete sete sette sept sieben siedem "
+       "السابعة السابع שביעי השביעי שביעית ז' ז׳",
     8: "eighth eight восьмой восьмая восьмий восьма octava octavo oitava oitavo ottava ottavo huitième achte achter "
-       "achtes ósmy ósma ocho oito otto huit acht osiem",
+       "achtes ósmy ósma ocho oito otto huit acht osiem "
+       "الثامنة الثامن שמיני השמיני שמינית ח' ח׳",
     9: "ninth nine девятый девятая дев'ятий дев'ята noveno novena nono nona neuvième neunte neunter neuntes "
-       "dziewiąty dziewiąta nueve nove neuf neun dziewięć",
+       "dziewiąty dziewiąta nueve nove neuf neun dziewięć "
+       "التاسعة التاسع תשיעי התשיעי תשיעית ט' ט׳",
     10: "tenth ten десятый десятая десятий десята décimo décima decimo decima dixième zehnte zehnter zehntes "
-        "dziesiąty dziesiąta diez dez dieci dix zehn dziesięć",
+        "dziesiąty dziesiąta diez dez dieci dix zehn dziesięć "
+        "العاشرة العاشر עשירי העשירי עשירית י' י׳",
     11: "eleventh eleven одиннадцатый одиннадцатая undécimo undicesimo onzième elfte elfter once onze undici elf",
     12: "twelfth twelve двенадцатый двенадцатая duodécimo dodicesimo douzième zwölfte zwölfter doce doze dodici "
         "douze zwölf",
     LAST: "final last closing последний последняя финальный финальная заключительный заключительная завершающий "
           "завершающая останній остання фінальний фінальна завершальний завершальна última último ultima ultimo "
           "finale dernière dernier letzte letzter letztes finaler finales abschließende ostatni ostatnia końcowy "
-          "końcowa laatste",
+          "końcowa laatste الأخيرة الأخير النهائية النهائي אחרון האחרון אחרונה האחרונה סופי הסופי",
 }
 #: The keys are folded like every text that is looked up in them (``str.casefold``: "abschließende" has "ss" there).
 ORDINALS: dict[str, int] = {word.casefold(): number for number, words in _ORDINAL_FORMS.items() for word in words.split()}
@@ -168,8 +198,41 @@ CRITERIA_WORDS = (
     "готово когда", "готово коли", "abnahme", "abnahmebedingungen", "acceptatiecriteria", "acceptatie", "dod",
     "criterios", "critérios", "criteri", "critères", "définition de terminé",
     "kriterien", "akzeptanzkriterien", "abnahmekriterien", "fertig, wenn",
-    "kryteria", "验收标准", "驗收標準", "受け入れ基準", "受入基準", "完了条件",
+    "kryteria", "验收标准", "驗收標準", "受け入れ基準", "受入基準", "完了条件", "完成标准", "完成条件",
+    # "Done when" as other languages say it
+    "terminé quand", "terminée quand", "terminé lorsque", "terminée lorsque", "fini quand", "fini lorsque",
+    "terminado cuando", "terminada cuando", "hecho cuando", "listo cuando", "completado cuando", "concluído quando",
+    "concluída quando", "pronto quando", "pronta quando", "feito quando", "fatto quando", "finito quando",
+    "completato quando", "fertig wenn", "erledigt, wenn", "erledigt wenn", "abgeschlossen, wenn", "abgeschlossen wenn",
+    "gotowe, gdy", "gotowe gdy", "ukończone, gdy", "ukończone gdy", "zakończone, gdy", "zakończone gdy",
+    "выполнено, когда", "выполнено когда", "завершено, когда", "завершено когда", "виконано, коли", "виконано коли",
+    "تم عندما", "تتم عندما", "يتم عندما", "تنتهي عندما", "ينتهي عندما", "تكتمل عندما", "يكتمل عندما", "اكتمل عندما",
+    "مكتمل عندما", "منجز عندما", "معايير القبول", "شروط القبول", "معايير الإنجاز", "تعريف الإنجاز",
+    "בוצע כאשר", "הושלם כאשר", "הושלמה כאשר", "מוכן כאשר", "מוכנה כאשר", "גמור כאשר", "הסתיים כאשר", "נגמר כאשר",
+    "קריטריוני קבלה", "קריטריונים לקבלה", "תנאי קבלה", "הגדרת סיום",
 )
+#: The last words of the ones that need no colon: "Harvest. Done when the crop is in".
+WHEN_WORDS = frozenset("when когда коли cuando quand lorsque quando wenn gdy عندما כאשר".split())
+#: Words before a criteria word that name nothing: "Overall acceptance criteria", "Our definition of done".
+NO_LABEL = _folded({
+    "overall", "general", "common", "shared", "global", "phase", "stage", "step", "this", "these", "that", "each",
+    "every", "main", "key", "our", "their", "project", "with", "from", "same", "following", "all", "additional", "further",
+    "user", "minimum", "measurable", "technical", "functional", "are", "the", "business", "exit", "entry", "general",
+    "общие", "allgemeine", "gemeinsame", "generales", "gerais", "generali", "générales", "généraux", "ogólne",
+})
+#: Words of a label that speaks about all stages.
+SHARED = _folded({
+    "overall", "general", "common", "shared", "global", "project", "general", "общие", "общий", "загальні", "allgemeine",
+    "gemeinsame", "generales", "gerais", "generali", "générales", "généraux", "ogólne", "wspólne",
+})
+#: What a cell or a criterion says that is still open. Signs alone say nothing either (``intake``).
+PLACEHOLDERS = _folded({
+    "n/a", "n.a.", "na", "tbd", "t.b.d.", "tba", "tbc", "todo", "to do", "to be defined", "to be determined",
+    "to be decided", "to be done", "none", "xxx", "pending", "уточняется", "будет уточнено", "не определено", "нет",
+    "уточнюється", "немає", "por definir", "a definir", "da definire", "à définir", "a définir", "offen",
+    "noch offen", "zu klären", "do ustalenia", "brak", "待定", "未定", "无", "無", "なし", "يحدد لاحقا", "لاحقا", "لا يوجد",
+    "ייקבע בהמשך", "ייקבע", "אין",
+})
 
 #: Labels and sections that are certainly about something else than criteria or a stage of the work.
 NEUTRAL = _folded({
@@ -318,6 +381,11 @@ SECTIONS = NEUTRAL | _folded({
     "目的", "目標", "ゴール", "リスク", "付録", "備考", "注記", "メモ", "背景", "概要", "はじめに", "要約", "まとめ", "範囲", "スコープ", "対象外",
     "スコープ外", "スケジュール", "日程", "予算", "コスト", "チーム", "関係者", "担当者", "要件", "制約", "制約条件", "前提", "前提条件", "依存関係", "アーキテクチャ",
     "技術スタック", "技術", "マイルストーン", "リソース", "決定事項", "コミュニケーション", "チェックリスト", "用語集", "参考", "参考資料", "リンク", "目次", "指標",
+    # ar and he
+    "الأهداف", "الهدف", "المخاطر", "الخلفية", "مقدمة", "المقدمة", "ملاحظات", "ملاحظة", "النطاق", "خارج النطاق", "الميزانية",
+    "الجدول الزمني", "الفريق", "المتطلبات", "الافتراضات", "ملحق", "ملخص", "أسئلة مفتوحة", "المراجع", "نظرة عامة",
+    "מטרות", "מטרה", "סיכונים", "רקע", "הקדמה", "מבוא", "הערות", "הערה", "היקף", "מחוץ להיקף", "תקציב", "לוח זמנים", "צוות",
+    "דרישות", "הנחות", "נספח", "סיכום", "שאלות פתוחות", "מקורות", "סקירה",
     "成功指標", "テスト戦略", "次のステップ", "ステータス", "未解決の質問", "未決事項", "質問", "課題", "注意事項", "成果物", "現状分析", "現状", "望ましい状態",
     "あるべき姿", "やらないこと", "行わないこと", "原則", "決定ログ", "決定記録", "ガバナンス", "進め方", "働き方", "アプローチ",
 })
@@ -346,7 +414,7 @@ QUIET = _folded({
 TITLE_HEADERS = _folded({
     "title", "name", "theme", "topic", "what", "название", "имя", "тема", "назва", "título", "nombre", "nome", "titolo",
     "tema", "titre", "nom", "thème", "titel", "bezeichnung", "thema", "nazwa", "tytuł", "temat", "名称", "标题", "名前",
-    "タイトル",
+    "タイトル", "الاسم", "اسم", "العنوان", "عنوان", "שם", "כותרת",
 })
 #: The columns that hold the work itself, where a column behind them counts the stages.
 TASK_HEADERS = _folded({
@@ -393,6 +461,7 @@ ACTUAL = re.compile(
 )
 
 __all__ = [
-    "ACTUAL", "ALL", "CJK_LAST", "CJK_NUMBERS", "CJK_WORDS", "CRITERIA_WORDS", "DEFECT", "EXPECTED", "LAST", "NEGATIVE", "NEUTRAL", "NO_NAMES", "ORDINALS", "ORDINAL_WORDS",
-    "QUIET", "SECTIONS", "REPRODUCE", "STAGE_WORDS", "STEP_WORDS", "STRONG_NAMES", "TASK_HEADERS", "TITLE_HEADERS", "TOTALS", "WEAK_FAMILIES", "WEAK_NAMES", "cjk_number",
+    "ACTUAL", "ALL", "CJK_LAST", "CJK_NUMBERS", "CJK_WORDS", "CRITERIA_WORDS", "DEFECT", "EXPECTED", "HELD_WORDS", "HOLDING_WORDS", "LAST", "NEGATIVE", "NEUTRAL", "NO_LABEL", "NO_NAMES", "ORDINALS", "ORDINAL_WORDS",
+    "PLACEHOLDERS",
+    "QUIET", "SECTIONS", "SHARED", "REPRODUCE", "STAGE_WORDS", "STEP_WORDS", "STRONG_NAMES", "TASK_HEADERS", "TITLE_HEADERS", "TOTALS", "WEAK_FAMILIES", "WEAK_NAMES", "WHEN_WORDS", "cjk_number",
 ]

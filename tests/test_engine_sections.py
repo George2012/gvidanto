@@ -118,6 +118,116 @@ class SectionsTest(Scenario):
         self.assertLess(text.index("two farms tried it"), text.index("the notes are filed"))
         self.assertIn(FIELD, text)
 
+    #: The third phase has no marker: the lines of the owner's report, and the same plan in other forms and languages.
+    PEERS = {
+        "the lines of the report": ("- Phase 1: Soil. Done when: a\n- Phase 2: Planting. Done when: b\n- Harvest. Done when: c\n", "Harvest"),
+        "dash": ("- Phase 1: Soil - Done when: a\n- Phase 2: Planting - Done when: b\n- Harvest - Done when: c\n", "Harvest"),
+        "bracket": ("1. Phase 1: Soil (done when: a)\n2. Phase 2: Planting (done when: b)\n3. Harvest (done when: c)\n", "Harvest"),
+        "bold": ("- **Phase 1: Soil.** Done when: a\n- **Phase 2: Planting.** Done when: b\n- **Harvest.** Done when: c\n", "Harvest"),
+        "next line": ("- Phase 1: Soil\n  Done when: a\n- Phase 2: Planting\n  Done when: b\n- Harvest\n  Done when: c\n", "Harvest"),
+        "plain": ("Phase 1: Soil\nDone when: a\nPhase 2: Planting\nDone when: b\nHarvest\nDone when: c\n", "Harvest"),
+        "headings": ("## Phase 1: Soil\n\nDone when: a\n\n## Phase 2: Planting\n\nDone when: b\n\n## Harvest\n\nDone when: c\n", "Harvest"),
+        "French": ("- Phase 1 : Soil. Terminé quand : a\n- Phase 2 : Planting. Terminé quand : b\n- Récolte. Terminé quand : c\n", "Récolte"),
+        "Arabic": ("- المرحلة ١: Soil. تم عندما: a\n- المرحلة ٢: Planting. تم عندما: b\n- الحصاد. تم عندما: c\n", "الحصاد"),
+        "Hebrew": ("- שלב 1: Soil. הושלם כאשר: a\n- שלב 2: Planting. הושלם כאשר: b\n- קציר. הושלם כאשר: c\n", "קציר"),
+    }
+
+    def phases(self, *wanted: tuple[str, str, tuple[str, ...]]) -> dict[str, Any]:
+        return self.planned([{"id": name, "title": title, "criteria": list(criteria)} for name, title, criteria in wanted])
+
+    def answered_all(self, plan: dict[str, Any]) -> dict[str, Any]:
+        """The plan with an answer to every entry and every question of the Planner."""
+        last = plan["phases"][-1]
+        plan["coverage"] = [{"requirement": f"{item['id']}: it is there", "phase": last["id"], "criteria": [last["criteria"][0]["id"]]}
+                            for item in [*self.state()["detection"].get("unread", []), *self.state()["questions"]]
+                            if item["id"].startswith(("U", "Q"))]
+        return plan
+
+    def test_a_phase_without_its_marker_is_asked_about_and_only_the_right_plan_passes(self) -> None:
+        for form, (text, title) in self.PEERS.items():
+            with self.subTest(form=form):
+                self.setUp()
+                result = self.supplied(text)
+                self.assertEqual(result.action["action"], "ASK_OWNER", result.action)
+                question, = result.action["inputs"]["questions"]
+                for part in (title, '"c"'):
+                    self.assertIn(part, question["text"])
+                self.assertIn(question["recommended"], ("phase", "phases"))
+                result = self.answer(result, {question["id"]: question["options"][0]["id"]})
+                stages = result.action["inputs"]["stages"]
+                self.assertEqual([(stage["title"], stage["criteria"]) for stage in stages],
+                                 [("Soil", ["a"]), ("Planting", ["b"]), (title, ["c"])])
+                wrong = self.phases(("P1", "Soil", ("a",)), ("P2", "Planting", ("b", "c")))
+                self.assert_refused(ValidationError, lambda: self.submit(result, wrong), "the plan does not")
+                checked = self.submit(result, self.planned(stages))
+                self.assertEqual(checked.action["action"], "PLAN_REVIEW")
+                full = scripted.plan_review(checked.action["inputs"])
+                name = stages[2]["id"]
+                generic = {**full, "coverage": [row for row in full["coverage"] if not row["requirement"].startswith(f"{name}")]}
+                self.assert_refused(ValidationError, lambda: self.submit(checked, generic), f"the requirement {name} is missing")
+                self.assertEqual(self.submit(checked, full).action["action"], "SHOW_PLAN")
+                self.assertEqual([phase["title"] for phase in self.state()["plan"]["phases"]], ["Soil", "Planting", title])
+
+    def after_a_yes(self, result: Any, title: str, choice: str = "yes") -> Any:
+        return self.answer(self.submit(result, {"questions": [{
+            "id": "Q1", "text": f"Is {title} a phase of its own?", "reason": "the text names it", "options": [
+                {"id": "yes", "text": "Yes", "consequence": "a phase"},
+                {"id": "no", "text": "No", "consequence": "text"}]}]}), {"Q1": choice})
+
+    #: Where the module reads one phase and the owner says later that there are two: a place they called text, a task in
+    #: a phase, and a name that stands in a sentence alone.
+    SPLIT = {
+        "called text": (PEERS["the lines of the report"][0], "Harvest"),
+        "next line, called text": (PEERS["next line"][0], "Harvest"),
+        "a task": ("## Phase 1: Soil\n\nDone when: a\n\n## Phase 2: Planting\n\n- Sow. Done when: b\n- Harvest. Done when: c\n", "Harvest"),
+        "a sentence": ("## Phase 1: Soil\n\nDone when: a\n\n## Phase 2: Planting\n\nFirst we sow and later comes the Harvest week.\n\n"
+                       "Done when:\n- b\n- c\n", "Harvest week"),
+    }
+
+    def test_a_yes_moves_the_criteria_out_of_the_phase_that_held_them(self) -> None:
+        for form, (text, title) in self.SPLIT.items():
+            for choice in ("yes", "no"):
+                with self.subTest(form=form, choice=choice):
+                    self.setUp()
+                    result = self.supplied(text)
+                    if result.action["action"] == "ASK_OWNER":
+                        result = self.answer(result, {"M-stages": "text"})
+                    self.assertEqual([(stage["title"], stage["criteria"]) for stage in result.action["inputs"]["stages"]],
+                                     [("Soil", ["a"]), ("Planting", ["b", "c"])])
+                    right = (("P1", "Soil", ("a",)), ("P2", "Planting", ("b",)), ("X", title, ("c",)))
+                    self.assert_refused(ValidationError, lambda: self.submit(result, self.phases(*right)), "moved to phase X")
+                    result = self.after_a_yes(result, title, choice)
+                    plan = self.answered_all(self.phases(*right))
+                    if choice == "no":
+                        self.assert_refused(ValidationError, lambda: self.submit(result, plan), "moved to phase X")
+                        continue
+                    lost = self.answered_all(self.phases(right[0], right[1], ("X", title, ("d",))))
+                    self.assert_refused(ValidationError, lambda: self.submit(result, lost), "the supplied plan does not say it")
+                    other = self.answered_all(self.phases(right[0], ("P2", "Planting", ("c",)), ("X", title, ("b",))))
+                    self.assert_refused(ValidationError, lambda: self.submit(result, other), "stage P2")
+                    early = self.answered_all(self.phases(right[2], right[0], right[1]))
+                    self.assert_refused(ValidationError, lambda: self.submit(result, early), "stage")
+                    added = copy.deepcopy(plan)
+                    added["phases"][2]["criteria"][0]["origin"] = "added"
+                    self.assert_refused(ValidationError, lambda: self.submit(result, added), "stage P2: ")
+                    if form != "a sentence":  # the criterion stands at the name: it cannot stay where it was
+                        for criteria in (("c",), ("it is in",)):
+                            both = self.answered_all(self.phases(right[0], ("P2", "Planting", ("b", "c")), ("X", title, criteria)))
+                            both["phases"][2]["criteria"][0]["origin"] = "source" if criteria == ("c",) else "added"
+                            self.assert_refused(ValidationError, lambda: self.submit(result, both), "belongs to the phase X alone")
+                    self.assertEqual(self.submit(result, plan).action["action"], "PLAN_REVIEW")
+
+    def test_a_milestone_that_holds_the_phases_is_no_phase_and_has_a_row(self) -> None:
+        result = self.supplied("# Milestone 2: Payments\n\n## Phase 1: Soil\n\nDone when: a\n\n## Phase 2: Planting\n\nDone when: b\n")
+        self.assertEqual(result.action["action"], "PLAN", result.action)
+        self.assertEqual([(stage["id"], stage["title"], stage["criteria"]) for stage in result.action["inputs"]["stages"]],
+                         [("P1", "Soil", ["a"]), ("P2", "Planting", ["b"])])
+        self.assertIn("Milestone 2: Payments", self.brief(result))
+        checked = self.submit(result, self.planned(result.action["inputs"]["stages"]))
+        full = scripted.plan_review(checked.action["inputs"])
+        generic = {**full, "coverage": [row for row in full["coverage"] if "Milestone 2" not in row["requirement"]]}
+        self.assert_refused(ValidationError, lambda: self.submit(checked, generic), "the part of the text in no phase U1 is missing")
+
     #: One plan in every form: the middle part is on another level, below its own parent, underlined, bold, plain,
     #: or beside a table or a list. ``#`` stands for what the part holds.
     FORMS = {
@@ -346,10 +456,13 @@ class SectionsTest(Scenario):
         result = self.supplied("Phase 1: Model. Store `bookings`.\n\nBarn `rehearsal`: Try it with growers. Done when none is lost.\n\n"
                                "Phase 3: Launch. Publish it.\n")
         question, = result.action["inputs"]["questions"]
-        self.assertIn("Barn `rehearsal`: Try it with growers. Done when none is lost.", question["text"])
+        for part in ("Barn `rehearsal`: Try it with growers", "none is lost."):
+            self.assertIn(part, question["text"])
         stages = self.answer(result, {question["id"]: question["recommended"]}).action["inputs"]["stages"]
         self.assertEqual([stage["line"] for stage in stages], [1, 3, 5])
-        self.assertIn("Try it with growers. Done when none is lost.", stages[1]["title"])
+        self.assertIn("Try it with growers", stages[1]["title"])
+        self.assertEqual(stages[1]["criteria"], ["none is lost."])  # and it is no criterion of the phase before
+        self.assertEqual(stages[0]["criteria"], [])
 
     LOOSE = ("# Plan\n\n## Non-goals\n\n- Billing module\n\n| Phase | Name | Done when |\n|---|---|---|\n| 1 | Discovery | five talks |\n"
              "| | Barn rehearsal | two dry runs |\n| 2 | Launch | it is live |\n\n## Risks\n\n- Data loss\n- Late frost\n")
