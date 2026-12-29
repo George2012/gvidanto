@@ -23,6 +23,7 @@ import unittest.mock
 from pathlib import Path
 
 import _support  # noqa: F401
+from _engine_support import before_schema_9
 from gvidanto import cli, demo, handover, models, report
 from gvidanto import state as state_module
 from gvidanto.clock import seconds_between, shifted
@@ -1129,11 +1130,11 @@ class RoutedReviewsTest(RecordsCase):
     def test_a_run_of_an_earlier_version_is_reported_as_before(self) -> None:
         """Schema 7: one review a round, no routing, no model beside a review and nothing left open."""
         def change(state: dict) -> None:
+            before_schema_9(state)
             state["schema"] = 7
-            del state["planning"]
-            del state["policy"]["review"], state["policy"]["expert"]
+            del state["policy"]["review"]
             for record in state["execution"]["phases"].values():
-                del record["routing"], record["review_limit"], record["technical"], record["experiments"]
+                del record["routing"], record["review_limit"]
                 record["reviews"] = [item for item in record["reviews"] if item["pass"] == 1]
                 for item in record["reviews"]:
                     for key in ("pass", "routing", "model"):

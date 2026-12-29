@@ -375,10 +375,13 @@ def _document(root: Path, path: str, known: dict[str, set[str]] | None = None) -
     return faults
 
 
-def _broken_by_removal(root: Path, gone: set[str], checked: set[str]) -> list[str]:
+def _broken_by_removal(
+    root: Path, gone: set[str], checked: set[str], beat: Callable[[], None] = lambda: None
+) -> list[str]:
     """Documents the change did not touch whose links led to a file it removed."""
     faults = []
     for found in sorted(root.rglob("*.md")):
+        beat()
         path = found.relative_to(root).as_posix()
         if path in checked or path.startswith(".git/") or found.is_symlink():
             continue
@@ -700,11 +703,13 @@ _TITLES = {
 
 
 def _faults(
-    root: Path, paths: Iterable[str], look: Callable[[Path, str], list[str]], unreadable: set[str] | None = None
+    root: Path, paths: Iterable[str], look: Callable[[Path, str], list[str]], unreadable: set[str] | None = None,
+    beat: Callable[[], None] = lambda: None,
 ) -> dict[str, list[str]]:
     """The faults of each file. A file that cannot be read at all is also named in ``unreadable``."""
     found: dict[str, list[str]] = {}
     for path in paths:
+        beat()  # outside of the handler below: what ends the work is no fault of a file
         try:
             found[path] = look(root, path)
         except Exception as error:  # noqa: BLE001 - whatever a file does to its reader is a fault of the file
@@ -721,8 +726,13 @@ def _other(root: Path, path: str) -> list[str]:
     return ["is empty"]
 
 
-def run(change: Change, tree: Path, base: Path | None) -> list[dict[str, Any]]:
-    """One result for each kind of material in ``change``: ``id``, ``title``, ``argv``, ``faults``, ``notes``, ``count``."""
+def run(
+    change: Change, tree: Path, base: Path | None, beat: Callable[[], None] = lambda: None
+) -> list[dict[str, Any]]:
+    """One result for each kind of material in ``change``: ``id``, ``title``, ``argv``, ``faults``, ``notes``, ``count``.
+
+    ``beat`` is called before each file, so that a caller can keep what it holds during long work.
+    """
     results = []
     read: dict[Path, dict[str, set[str]]] = {tree: {}, **({base: {}} if base is not None else {})}
     looks: dict[str, Callable[[Path, str], list[str]]] = {
@@ -733,18 +743,19 @@ def run(change: Change, tree: Path, base: Path | None) -> list[dict[str, Any]]:
             continue
         paths = change.there(kind)
         unreadable: set[str] = set()
-        found = _faults(tree, paths, look, unreadable)
+        found = _faults(tree, paths, look, unreadable, beat)
         if base is not None:
-            before = _faults(base, [path for path in paths if (base / path).is_file()], look)
+            before = _faults(base, [path for path in paths if (base / path).is_file()], look, beat=beat)
             # A file the change wrote and nobody can read is its fault, whatever the base held.
             found = {path: [item for item in items if path in unreadable or item not in before.get(path, [])]
                      for path, items in found.items()}
         faults = [f"{path}: {item}" for path, items in found.items() for item in items]
         notes = []
         if kind == DOCS and change.gone():
-            faults += _broken_by_removal(tree, change.gone(), set(paths))
+            faults += _broken_by_removal(tree, change.gone(), set(paths), beat)
         if kind == IMAGES:
             for path in paths:
+                beat()
                 try:
                     notes.append(f"{path}: {_image(tree, path)[1]}")
                 except Exception:  # noqa: BLE001 - the fault says it

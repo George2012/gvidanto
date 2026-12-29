@@ -1047,8 +1047,8 @@ changes billing.
 | `haiku` | Only when you name it | |
 | Back to the preferred model after a recorded reset | on | `models.return_preferred` |
 | Recovery after a usage limit | automatic, inside the agreement to wake-ups | `recovery.auto` |
-| Automatic attempts in a row | 3 | `recovery.max_attempts` (1 to 10) |
-| Wait before a limit without a known reset is tried again | 60 minutes | `recovery.cooldown_minutes` (15 to 1440) |
+| A limit with a recorded reset time is tried again | 2 minutes after it | `recovery.reset_margin_minutes` (0 to 60) |
+| A limit without one is tried again | after 30, 60, 90 and 130 minutes in turn, then every 5 hours, for at most 7 days | `recovery.intervals`, `recovery.long_interval_minutes`, `recovery.max_wait_days` |
 
 **The policy of a run.** A run takes its model policy when it starts and
 keeps it to its end; a later change of the settings is for the next run.
@@ -1145,8 +1145,11 @@ python "<plugin>/scripts/gvidanto.py" limit --repo "<project>" --shared --until 
 python "<plugin>/scripts/gvidanto.py" limit --repo "<project>"
 ```
 
-`--until` is the reset time in UTC, when the host names one; leave it out
-when it is unknown. With `--model`, `--reason` says why the model is passed
+`--until` is the reset time with its time zone, when the host names one:
+`2030-01-31T18:00:00Z`, `2030-1-31T19:00+01:00` and `2030-01-31 18:00 UTC`
+are the same moment, and it is stored as the first of them. A time without a
+zone is refused, because a guess could be wrong by hours. Leave it out when
+it is unknown. With `--model`, `--reason` says why the model is passed
 over: `limit` (its usage limit, the default), `unavailable` (not offered to
 this account, organisation or host) or `paid` (usable only on paid usage
 credits). A record of the whole run also ends the lease of the session that
@@ -1155,9 +1158,11 @@ action that was out when a limit or a model was recorded is still accepted
 once.
 
 **Return to the preferred model.** A model passed over for its usage limit
-is used again from its recorded reset time; without a recorded time, after
-the cooldown, and at most as often as the attempts allow when it is recorded
-as limited again each time. With `models.return_preferred off` a role does
+is used again 2 minutes after its recorded reset time; without a recorded
+time, after the waiting times below, for as long as they last when it is
+recorded as limited again each time. A result of that model that the run
+accepts ends its row: the next limit of the same model starts at the first
+waiting time again. A result of another model does not. With `models.return_preferred off` a role does
 not move back up its order: a model that was passed over stays so while the
 role still has a model that was never passed over. Only when none of those
 is left are the models whose limit is over as recorded used again, so that a
@@ -1175,7 +1180,7 @@ never comes back by itself. `/gvidanto:resume` clears the records for a
 limit and for `unavailable`, so those models are tried again; a model
 recorded as `paid` stays passed over for the whole run. That record is
 final: a later record of the same model as limited or unavailable changes
-nothing, a reset time or a cooldown never applies to it, and `resume` does
+nothing, a reset time or a waiting time never applies to it, and `resume` does
 not clear it. The other way round, a model first recorded as limited or
 unavailable and later as `paid` becomes `paid` and stays so. Gvidanto never
 enables or spends paid usage credits and never switches to API credentials.
@@ -1197,6 +1202,42 @@ project that already holds a run never continues or changes that run
 (D-113), whatever options it carries: the policy of a run is the one it
 took when it started.
 
+**When a limit is tried again.** The module cannot see a limit or its end:
+it only decides from which moment the run may be tried again.
+
+| What is recorded | Tried again |
+| --- | --- |
+| A reset time | 2 minutes after it (`recovery.reset_margin_minutes`) |
+| No reset time | 30 minutes after the record; when the limit is recorded again without an accepted result in between, 60, then 90, then 130 minutes after that record (`recovery.intervals`), then every 5 hours (`recovery.long_interval_minutes`) |
+| No reset time, and the next try would be later than 7 days after the 5-hour tries began (`recovery.max_wait_days`) | Not by itself: the run waits for you (`NEEDS_OWNER`), and `/gvidanto:resume` continues it |
+
+These are the earliest moments, not appointments. Gvidanto creates no
+schedule and watches nothing, so the try happens at the first wake-up of
+your scheduled task after the moment, or when you type `/gvidanto:resume`: with an
+hourly task up to an hour later. A wake-up that comes too early does nothing
+and changes nothing. The agreement to wake-ups lasts 7 days unless you named
+another end, counted from your answer, so it ends before the tries do unless
+you name a later end; then only you continue. The status names no next try
+that would come after it. A limit that covers every model or whose reach is not
+known, and the limit of one model, count their tries apart. The count, its
+beginning and the settings are stored with the run: a restart or another
+session finds the same moments. A reset time you record starts a new row. For
+one model only the time counts in which the run itself waited at a limit:
+while it works on with another model the days stand still, and only the
+number of tries (37 with the defaults) ends the row. Reset times the Manager
+reports again and again without a result in between are bounded the same
+way; each is waited for however far away it is, and from the third in a row
+on the days count. When a model is given up, the journal says so and
+`/gvidanto:resume` brings it back.
+
+Settings of an earlier version keep their meaning: when you set
+`recovery.max_attempts` or `recovery.cooldown_minutes`, an unknown reset is
+tried after that one waiting time, that many times in a row, as before
+0.5.0. `recovery.intervals`, `recovery.long_interval_minutes` or
+`recovery.max_wait_days` in the same or a higher layer (user, project, the
+run) comes first. A run that was started before 0.5.0 goes on with the rule
+it was started with.
+
 **Automatic recovery.** A wake-up you agreed to (`/gvidanto:continue`, from
 the scheduled task you created) ends a recorded usage limit only when all of
 this holds:
@@ -1214,18 +1255,18 @@ this holds:
 - no other session holds the run;
 - the session of the wake-up is not known to run on a model outside the
   run's order for the Manager (for a strict run: on another model than the strict one);
-- the limit may be tried again as recorded: the recorded reset time has
-  passed; or, with no recorded time, the cooldown has passed since the limit
-  or since the last attempt; and in every case a model of the role that acts
-  next can be used, or used again;
-- fewer automatic attempts than `recovery.max_attempts` were made in a row.
+- the limit may be tried again as the table above says, and a model of the
+  role that acts next can be used, or used again;
+- the tries are not used up.
 
 Otherwise the wake-up changes nothing and says exactly why. Each automatic
 recovery counts as one attempt; a result the run accepts afterwards starts
-the count again. When the attempts are used up without an accepted result,
-that is journalled once (`recovery_exhausted`) and only `/gvidanto:resume`
-continues. That one entry is the only thing a refused wake-up ever writes:
-every other refusal leaves the run byte for byte as it was.
+the count again. When the tries are used up without an accepted result,
+that is journalled once (`recovery_exhausted`), the run waits for you, and
+only `/gvidanto:resume` continues. A refused wake-up writes nothing: it
+leaves the run byte for byte as it was (in a run with the earlier rule it
+writes that one entry). Two wake-ups at the same moment recover the run
+once: the second one finds it changed or held and does nothing.
 `/gvidanto:resume` works at any time, whatever the limit says (only a wait for
 models that all need paid credits stays, see above), and resets
 the count.
@@ -1245,8 +1286,7 @@ the plugin's hook recorded the limit for exactly that session and the same
 session calls the module again, its model evidently answers: the module ends
 that limit when all of this holds: recovery is automatic for the run
 (`recovery.auto`), the limit was recorded by the hook for exactly this
-session, the run is not paused, fewer automatic attempts than
-`recovery.max_attempts` were made, a model of the role that acts next can be
+session, the run is not paused, the tries are not used up, a model of the role that acts next can be
 used, and you did not refuse wake-ups at the start. A refusal is manual operation, and in manual operation nothing
 recovers by itself, this path included. No wake-up is involved, so the
 agreement does not have to be granted or still in force: a run whose
@@ -1329,7 +1369,7 @@ took the run over, which moves the generation of the lease - is ignored. A
 late `StopFailure` of the session that still holds the lease is therefore
 recorded as a limit of unknown reach, like a fresh one. That session ends
 the record itself at its next call of the module (counted as an automatic
-attempt, bounded by `recovery.max_attempts`), or a wake-up or
+attempt, inside the same bound), or a wake-up or
 `/gvidanto:resume` does (`tests/test_hooks.py`; no host event was observed).
 
 **A limit that stops only a subagent is not recorded by a hook.** That
@@ -1591,8 +1631,12 @@ followed.
 | `roles.implementer` | A list of aliases | `opus,fable,sonnet` |
 | `roles.reviewer` | A list of aliases; once you set it, it is used as it is for every risk | `fable,opus,sonnet` |
 | `recovery.auto` | `on`, `off` | `on` |
-| `recovery.max_attempts` | 1 to 10 | 3 |
-| `recovery.cooldown_minutes` | 15 to 1440 | 60 |
+| `recovery.intervals` | 1 to 12 whole numbers from 15 to 1440, written `30,60,90,130`: the minutes before each next try of a limit without a reset time | `30,60,90,130` |
+| `recovery.long_interval_minutes` | 15 to 1440: the minutes between the tries after those | 300 |
+| `recovery.max_wait_days` | 1 to 14: after that many days of the regular tries without an accepted result you decide | 7 |
+| `recovery.reset_margin_minutes` | 0 to 60: the minutes a try waits after a recorded reset time | 2 |
+| `recovery.max_attempts` | 1 to 10. The rule before 0.5.0: once you set this or the next one, it takes the place of the three intervals above | not in use |
+| `recovery.cooldown_minutes` | 15 to 1440. See the line above | not in use |
 | `workflow.merge_method` | `auto`, `merge`, `squash`, `rebase` | `auto`: the first of squash, merge, rebase the repository allows |
 | `plan.mode` | `auto`, `fixed`, `generated` | `auto` |
 | `plan.review` | `on`, `off` | `on` |
@@ -1806,7 +1850,7 @@ Menu - /gvidanto:config N [VALUE]; add --project to keep the choice for this pro
   6  Report detail                           VALUE: brief | standard | detailed
   7  Advanced                                KEY VALUE; without them the list of the other settings
   8  Reset                                   KEY; without it what can be reset
-  Advanced holds: roles.<role> (manager, planner, implementer, reviewer, expert), models.return_preferred, recovery.max_attempts, recovery.cooldown_minutes, plan.mode, plan.review, workflow.target_checks, limits.same_error, limits.fix_rounds, limits.after_analysis, review.routing, review.prefer_different, review.second_pass, review.simple, review.normal, review.complex, review.sensitive, review.max_rounds, review.minor_rounds, review.suggestions, review.style, expert.effort, expert.specialization, expert.prefer_different, expert.max_per_dispute, expert.experiments, expert.experiment_minutes, reports.model_switches, reports.recovery_time
+  Advanced holds: roles.<role> (manager, planner, implementer, reviewer, expert), models.return_preferred, recovery.intervals, recovery.long_interval_minutes, recovery.max_wait_days, recovery.reset_margin_minutes, recovery.max_attempts, recovery.cooldown_minutes, plan.mode, plan.review, workflow.target_checks, limits.same_error, limits.fix_rounds, limits.after_analysis, review.routing, review.prefer_different, review.second_pass, review.simple, review.normal, review.complex, review.sensitive, review.max_rounds, review.minor_rounds, review.suggestions, review.style, expert.effort, expert.specialization, expert.prefer_different, expert.max_per_dispute, expert.experiments, expert.experiment_minutes, reports.model_switches, reports.recovery_time
 
 Files (private to you, outside the project):
   user: <settings directory>/config.json (not created yet)
@@ -2118,8 +2162,9 @@ likely to meet:
   branch a hook needs the remote to answer in time; otherwise nothing is
   recorded and the lease has to end first.
 - No reset time is read from the host. A time is recorded only when the
-  Manager or you give one; without it the module tries again after the
-  cooldown, a bounded number of times.
+  Manager or you give one; without it the module tries again after waiting
+  times of its own, for a bounded time. None of these times was compared with
+  a real limit: every limit and reset in the tests is made by the test.
 - Settings stay on the device that saved them: a cloud session starts from
   the defaults unless the options of `/gvidanto:start` say otherwise. Any
   process with unrestricted shell access under your account, a session you

@@ -665,6 +665,98 @@ class ProgramLookupTest(unittest.TestCase):
                     proc.run([self.NAME, argument])
 
 
+class HeartbeatTest(unittest.TestCase):
+    """A caller that has to act now and then while a program runs, from the thread that waits (F23)."""
+
+    def setUp(self) -> None:
+        patch = unittest.mock.patch.object(proc, "BEAT_SECONDS", 0.05)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def test_it_is_called_while_one_program_runs_and_its_output_is_whole(self) -> None:
+        beats: list[float] = []
+        code = ("import sys, time\ntext = sys.stdin.read()\n"
+                "for n in range(6):\n    print(n, 'x' * 70000, flush=True)\n    time.sleep(0.1)\nprint(len(text))")
+        with proc.heartbeat(lambda: beats.append(time.monotonic())):
+            done = proc.run([sys.executable, "-c", code], input="y" * 200000, timeout=30.0)
+        self.assertGreater(len(beats), 3)
+        lines = done.stdout.splitlines()
+        self.assertEqual((len(lines), lines[-1], done.returncode), (7, "200000", 0))
+        count = len(beats)
+        proc.run([sys.executable, "-c", "import time; time.sleep(0.2)"], timeout=30.0)
+        self.assertEqual(len(beats), count)  # nothing outside the block
+
+    def test_the_time_limit_of_the_program_stays_what_it_was(self) -> None:
+        started = time.monotonic()
+        with proc.heartbeat(lambda: None), self.assertRaises(errors.ToolTimeout):
+            proc.run([sys.executable, "-c", "import time; time.sleep(30)"], timeout=0.6)
+        self.assertLess(time.monotonic() - started, 0.6 + proc.KILL_GRACE)
+
+    def test_programs_of_the_beat_itself_give_none(self) -> None:
+        beats: list[int] = []
+
+        def beat() -> None:
+            beats.append(1)
+            if len(beats) == 1:
+                proc.run([sys.executable, "-c", "import time; time.sleep(0.3)"], timeout=30.0)
+
+        with proc.heartbeat(beat):
+            proc.run([sys.executable, "-c", "import time; time.sleep(0.1)"], timeout=30.0)
+        self.assertLess(len(beats), 4)
+
+    def test_a_beat_that_refuses_stops_the_program_and_what_it_started(self) -> None:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as name:
+            mark = Path(name) / "mark"
+            helper = "import sys, time\nwhile True:\n    open(sys.argv[1], 'a').write('x')\n    time.sleep(0.05)\n"
+            code = ("import subprocess, sys, time\nsubprocess.Popen([sys.executable, '-c', sys.argv[1], sys.argv[2]])\n"
+                    "time.sleep(60)\n")
+
+            def beat() -> None:
+                if mark.exists():
+                    raise errors.StoreConflict("the run changed")
+
+            started = time.monotonic()
+            with proc.heartbeat(beat), self.assertRaises(errors.StoreConflict):
+                proc.run([sys.executable, "-c", code, helper, str(mark)], timeout=60.0)
+            self.assertLess(time.monotonic() - started, 30.0)
+            time.sleep(0.3)
+            size = mark.stat().st_size
+            time.sleep(0.4)
+            self.assertEqual(mark.stat().st_size, size, "the helper process survived")
+
+    def test_any_error_of_the_beat_stops_the_program(self) -> None:
+        """Not only the module's own errors: nothing it started may go on without it."""
+        for error in (OSError("disk"), KeyboardInterrupt()):
+            with self.subTest(error=type(error).__name__), tempfile.TemporaryDirectory(
+                    ignore_cleanup_errors=True) as name:
+                mark = Path(name) / "mark"
+                code = ("import sys, time\nwhile True:\n    open(sys.argv[1], 'a').write('x')\n"
+                        "    time.sleep(0.05)\n")
+
+                def beat() -> None:
+                    if mark.exists():
+                        raise error
+
+                with proc.heartbeat(beat), self.assertRaises(type(error)):
+                    proc.run([sys.executable, "-c", code, str(mark)], timeout=60.0)
+                time.sleep(0.3)
+                size = mark.stat().st_size
+                time.sleep(0.3)
+                self.assertEqual(mark.stat().st_size, size, "the program survived")
+
+    def test_a_slow_beat_is_not_the_time_of_the_program(self) -> None:
+        with proc.heartbeat(lambda: time.sleep(1.5)):
+            done = proc.run([sys.executable, "-c", "import time; time.sleep(0.5); print('ended')"], timeout=1.2)
+        self.assertEqual(done.stdout.strip(), "ended")
+
+    def test_many_short_programs_give_a_beat_between_them(self) -> None:
+        beats: list[int] = []
+        with proc.heartbeat(lambda: beats.append(1)):
+            for _ in range(6):
+                proc.run([sys.executable, "-c", "pass"], timeout=30.0)
+        self.assertTrue(beats)
+
+
 class TimeoutTest(unittest.TestCase):
     def test_timeout_stops_helpers_that_keep_the_pipes_open(self) -> None:
         """A helper started by the child dies with it and cannot stretch the wait."""

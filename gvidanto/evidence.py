@@ -15,7 +15,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from gvidanto import material, verify, workspace
+from gvidanto import material, proc, verify, workspace
 from gvidanto.errors import GitHubError
 from gvidanto.state import phase_plan
 from gvidanto.textutil import quoted_names, redact
@@ -31,6 +31,8 @@ class Evidence:
 
         The kinds of the changed files come with it; ``None`` for a run that
         started before phases had them, whose checks stay as they were.
+        The caller keeps the lease around it (:meth:`gvidanto.holding.Holding._held`):
+        the commands and every file the module reads give the beat.
         """
         record = state["execution"]["phases"][phase_id]
         planned = phase_plan(state, phase_id)["checks"]
@@ -61,7 +63,7 @@ class Evidence:
         try:
             tree = workspace.clean_checkout(self.project, sha, temporary / "tree", keep_git=False, runner=self.runner)
             before = workspace.clean_checkout(self.project, base, temporary / "base", keep_git=False, runner=self.runner)
-            found = material.run(change, Path(tree), Path(before))
+            found = material.run(change, Path(tree), Path(before), proc.keep_alive)
         finally:
             workspace.remove_tree(temporary)
         records = []
