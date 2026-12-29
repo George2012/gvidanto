@@ -153,7 +153,7 @@ _TITLE_AND = re.compile(r"\s*(?:[,;/&+、，]|(?<!\w)(?:and|und|y|e|et|и|та|i
 _LISTED = re.compile(r"\s*(?:[,;/&+、，]|(?<!\w)(?:and|und|y|e|et|и|та|i)(?!\w))\s*", re.IGNORECASE)
 _CRITERIA = re.compile("(?<!\\w)(?i:" + "|".join(re.escape(word) for word in CRITERIA_WORDS) + ")(?!\\w)|验收标准|驗收標準|受け入れ基準|受入基準|完了条件")
 
-_CRITERIA_PARTS = frozenset(part.casefold() for word in CRITERIA_WORDS for part in word.split()) | {"exit", "entry"}
+_CRITERIA_PARTS = frozenset(part.casefold() for word in CRITERIA_WORDS for part in re.findall(r"[^\W\d_]+", word)) | {"exit", "entry"}
 _HEADING = re.compile(r"^ {0,3}(#{1,6})(?:[ \t]+(.*))?$")
 #: "<h2>Phase 1</h2>" on one line, and "Phase 1" above a row of = or -.
 _HTML_HEADING = re.compile(r"(?i)^ {0,3}<h([1-6])(?:\s[^<>]*)?>(.*)</h\1\s*>\s*$")
@@ -161,6 +161,8 @@ _HTML_HEADING = re.compile(r"(?i)^ {0,3}<h([1-6])(?:\s[^<>]*)?>(.*)</h\1\s*>\s*$
 _SUMMARY = re.compile(r"(?i)^ {0,3}(?:<details(?:\s[^<>]*)?>\s*)?<summary(?:\s[^<>]*)?>(.*)</summary\s*>\s*$")
 _LINKED = re.compile(r"^\[([^\[\]]+)\]\([^()\s]*\)$")
 _HTML_TAG = re.compile(r"<[^<>]*>")
+#: A line that is one emphasised phrase: "*Trial*", "<b>Trial</b>".
+_WHOLE_LINE = re.compile(r"(?i)^(?:([*_])(?!\1)[^*_]{2,80}\1|<(b|strong|em|i)>[^<>]{2,80}</\2>)[:：]?$")
 _QUOTED_HEADING = re.compile(r"^\s*> ?#{1,6}\s+\S")
 _UNDERLINE = re.compile(r"^ {0,3}(=+|-{2,})[ \t]*$")
 #: "---" and "***" between two parts of a text.
@@ -1495,7 +1497,8 @@ def _candidates(lines: list[_Line], found: _Found) -> list[_Line]:
 
 
 def _name_of(line: _Line) -> str:
-    return _clean_title(_NUMBERING.sub("", _bare_start(_unbold(line.content)[0]))).rstrip(":： ")
+    said = _HTML_TAG.sub("", line.content) if line.content.startswith("<") else line.content
+    return _clean_title(_NUMBERING.sub("", _bare_start(_unbold(said)[0]))).strip("*_").rstrip(":： ")
 
 
 def _unnamed(lines: list[_Line], found: _Found) -> list[_Line]:
@@ -1572,12 +1575,15 @@ def _title_kind(lines: list[_Line], place: int, *, plain: bool) -> bool:
     line = lines[place]
     if line.kind == "heading":
         return True
-    if line.kind != "text" or line.indent:
+    if line.kind != "text" or line.indent or _is_label(line) and len(_beyond_criteria(line.content)) < 2:
         return False
     content = line.content
     bold = _BOLD.match(content)
     if bold is not None:
         return not bold.group(3).strip(" :：")
+    if _WHOLE_LINE.match(content):
+        return True
+    content = content.rstrip(" :：")
     if not content[:1].isalpha() or content[:1].islower() or content[-1] in _SENTENCE_END or "|" in content or (
         len(content.split()) > TITLE_WORDS or len(content) > 80
     ):
@@ -1593,10 +1599,15 @@ def _title_kind(lines: list[_Line], place: int, *, plain: bool) -> bool:
     return any(item.kind not in ("blank", "heading") for item in lines[place + 2:place + 6])
 
 
+def _beyond_criteria(name: str) -> list[str]:
+    """The words of a title that say more than that criteria follow."""
+    return [word for word in re.findall(r"[^\W\d_]+", _CRITERIA.sub(" ", name))
+            if len(word) > 3 and word.casefold() not in _CRITERIA_PARTS]
+
+
 def _pure_label(section: _Section) -> bool:
     """Whether a title only says that criteria follow, and they do."""
-    rest = [word for word in re.findall(r"[^\W\d_]+", _CRITERIA.sub(" ", section.title))
-            if len(word) > 3 and word.casefold() not in _CRITERIA_PARTS]
+    rest = _beyond_criteria(section.title)
     first = next((line for line in section.lines if line.kind != "blank"), None)
     return section.label and not rest and (
         section.line.kind != "heading" or first is None or first.kind != "text" or _short_label(first) is not None)
@@ -1684,7 +1695,11 @@ def _sections(
             named = any(entry.startswith(f"{section.title}:") for entry in known)
             why = _holds_work(section, bare=False)
             colon = section.line.content.rstrip("*_ ").endswith((":", "："))
-            if why is not None and ("criteria" in why or not named and not colon):
+            # Criteria behind a list are those of the stage: "Deliverables", its items, "Done when".
+            first = next((item for item in section.lines if item.kind == "list" or _is_label(item)), None)
+            own_criteria = why is not None and "criteria" in why and first is not None and (
+                first.kind != "list" or _inline_criterion(first) is not None) and not section.neutral
+            if own_criteria or why is not None and "criteria" not in why and not named and not colon:
                 section.asked = why
     return sections, holes
 
