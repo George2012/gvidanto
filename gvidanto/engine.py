@@ -86,6 +86,7 @@ from gvidanto.planflow import PlanFlow
 from gvidanto.merging import CHECKS_WAIT_SECONDS, REVIEW_WAIT_SECONDS, Merging, _names  # noqa: F401 - part of the interface
 from gvidanto.renewing import Renewing, ended_rights
 from gvidanto.rounds import Rounds, _to_answer, contest
+from gvidanto.updating import Updating
 from gvidanto.sim import SimGitHub
 from gvidanto.submissions import (  # noqa: F401 - part of the engine's interface
     _CONTROL,
@@ -121,6 +122,7 @@ from gvidanto.state import (
     phase_exec,
     phase_plan,
     set_wait,
+    workflow_problems,
 )
 from gvidanto.recovery import MODEL_TEXT, held_from, limit_observation, limit_state, model_wait, still_taken
 from gvidanto.recovery import record_hold as _record_hold
@@ -136,7 +138,7 @@ from gvidanto.textutil import (
 
 #: Rights that only matter when something leaves this machine. A run that
 #: pushes nothing is not asked about them.
-REMOTE_KINDS = ("push", "pull_request", "merge", "comment", "deploy", "paid")
+REMOTE_KINDS = ("push", "pull_request", "merge", "comment", "deploy", "paid", "rewrite")
 
 #: Rights every phase needs from the module itself when the run pushes.
 MODULE_KINDS = ("push", "pull_request")
@@ -154,6 +156,9 @@ ANSWER_TEXT: Mapping[str, str] = {
     "requests changes, or the Implementer disputes), the run stops again and waits for the owner's answer.",
     "stop-phase": "The phase ends without a merge. The run stops; the pull request of the phase stays open and its "
     "branch and work tree stay where they are. The module never closes the pull request.",
+    "accept": "The run goes on from exactly the commit the stop names. A commit on the phase branch is checked and "
+    "reviewed like any other. A merge nobody reviewed for the run is recorded as accepted by the owner without a "
+    "review, and the target branch is checked as after any merge.",
     "accept-unconfirmed": "The phase is recorded as done with the words \"target checks not confirmed\", once the "
     "agreed local checks pass on the target. The results are read once more first: a failed one stops the run again, "
     "and nothing makes it count as passed.",
@@ -253,6 +258,8 @@ def _phase_action(state: dict[str, Any]) -> Pending:
         return Pending("IMPLEMENT", current, f"phase {current} is ready to be implemented")
     if stage == "FIX":
         fix = record["pending_fix"] or {}
+        if fix.get("source") == "conflict":
+            return Pending("IMPLEMENT", current, "the target branch moved: its conflict with the phase has to be resolved")
         if fix.get("upheld"):
             names = ", ".join(fix["upheld"])
             return Pending("IMPLEMENT", current, f"an expert upheld {names}: the findings have to be fixed")
@@ -271,6 +278,11 @@ def _phase_action(state: dict[str, Any]) -> Pending:
         )
     if stage == "ANALYZE":
         count = record["loop"]["unsuccessful"]
+        if record["updates"]["asked"] == "conflict":
+            return Pending("ANALYZE", current, "the conflict with the target branch was not resolved: a fresh expert looks")
+        if record["updates"]["asked"] == "updates":
+            return Pending("ANALYZE", current, f"{record['updates']['count']} updates in a row were overtaken by the "
+                                               "target branch: a fresh expert looks")
         return Pending(
             "ANALYZE",
             current,
@@ -310,7 +322,13 @@ def answerable(state: dict[str, Any]) -> tuple[str, str] | None:
     wait = state["wait"]
     current = state["execution"]["current"]
     record = state["execution"]["phases"].get(current) if current is not None else None
-    if wait is None or wait["state"] != "NEEDS_OWNER" or record is None:
+    if wait is None or record is None or not is_stop(wait):
+        return None
+    for code in ("head_unexpected", "merged_unreviewed", "successor_unclear"):
+        # About exactly one commit somebody else made; the stop recorded it.
+        if wait["observation"].startswith(BLOCKS[code].reason):
+            return (code, str(current)) if record["updates"]["foreign"] is not None else None
+    if wait["state"] != "NEEDS_OWNER":
         return None
     for code, stage in (("target_unconfirmed", "POST_MERGE"), ("checks_unreported", "MERGE_CHECK")):
         if wait["observation"].startswith(BLOCKS[code].reason):
@@ -319,7 +337,7 @@ def answerable(state: dict[str, Any]) -> tuple[str, str] | None:
         return None
     for code in ANSWER_STOPS:
         if wait["observation"].startswith(BLOCKS[code].reason):
-            stages = ("FIX",) if code == "loop" else ("FIX", "DISPUTE")
+            stages = ("FIX", "DISPUTE") if code == "dispute_unsettled" else ("FIX",)
             return (code, str(current)) if record["stage"] in stages else None
     return None
 
@@ -683,7 +701,7 @@ def _tracked_error(found: list[str], unknown: str | None = None) -> StateTracked
     )
 
 
-class Engine(recovering.Recovery, Holding, PlanFlow, Evidence, Merging, Closing, Renewing, Rounds):
+class Engine(recovering.Recovery, Holding, PlanFlow, Evidence, Merging, Updating, Closing, Renewing, Rounds):
     """One project directory and the run stored in it."""
 
     def __init__(
@@ -745,6 +763,8 @@ class Engine(recovering.Recovery, Holding, PlanFlow, Evidence, Merging, Closing,
         #: (run, phase, head, revision of that save). A merge is sent only on
         #: it, and only while the stored run is still at that revision (D-057).
         self._decided: tuple[str, str, str, int] | None = None
+        #: Seconds the loop waits before it tries a technical fault once more (D-139).
+        self._pause_before = 0.0
         #: The rules of the target branch as the gate read them for that decision, in the same step: they limit
         #: the merge method (review round 4 of P3, F3; D-132).
         self._rules_read: Any = None
@@ -964,6 +984,7 @@ class Engine(recovering.Recovery, Holding, PlanFlow, Evidence, Merging, Closing,
         if resolved.target_checks() not in TARGET_CHECKS:
             problems.append(f"workflow.target_checks: expected {' or '.join(TARGET_CHECKS)}")
         problems.extend(loop_limit_problems(resolved.loop(), "limits", complete=True))
+        problems.extend(workflow_problems(resolved.workflow()))
         if problems:
             raise ValidationError("the settings of this start are not valid; nothing was started", problems=problems)
         strict = policy["models"]["priority"][0] if policy["models"]["mode"] == "strict" else None
@@ -1030,6 +1051,7 @@ class Engine(recovering.Recovery, Holding, PlanFlow, Evidence, Merging, Closing,
                 loop=resolved.loop(),
                 target_checks=resolved.target_checks(),
                 policy=policy,
+                workflow=resolved.workflow(),
                 planning=new_planning(plan_mode["mode"], review=plan_mode["review"]),
                 timezone=wanted["timezone"] or resolved.timezone(),
                 history={**resolved.history(), **self._history_upload},
@@ -1495,6 +1517,7 @@ class Engine(recovering.Recovery, Holding, PlanFlow, Evidence, Merging, Closing,
         for key in () if at_work else ("held_from", "held_at", "paused_from"):
             new["counters"].pop(key, None)
         wait = new["wait"]
+        self._owner_looks_again(new)
         if wait is not None and wait["state"] in ("PAUSED", "WAIT_LIMIT"):
             new["wait"] = None
         elif is_stop(wait):
@@ -1509,10 +1532,10 @@ class Engine(recovering.Recovery, Holding, PlanFlow, Evidence, Merging, Closing,
         if missing and not blocked:
             events.append(self._missing_block(new, missing, now))
         elif not blocked:
-            moved = self._moved_head(new)
-            if moved is not None:
-                # A review of a commit the pull request left would be refused: say so now.
-                events.append(_block(new, "pr_head", now=now, detail=moved, recheck=True))
+            # A review of a commit the pull request left would be refused: go on from the facts now.
+            changed = self._outside_changes(new, now)
+            events += changed
+            at_work = at_work and not changed
         settle(new, now)
         if new != state or self._overdue(new, now):
             events += self._take_lease(new, now)
@@ -1634,6 +1657,12 @@ class Engine(recovering.Recovery, Holding, PlanFlow, Evidence, Merging, Closing,
                 f"the run {active!r} waits for the owner ({waiting[0]}); it needs {waiting[1]}. A wake-up answers "
                 "nothing for the owner: nothing was continued"
             )
+        spent = self._technical_spent(state)
+        if spent is not None:
+            raise NotContinued(
+                f"the run {active!r} waits for the owner: {spent}. Nothing was continued; the owner looks again with "
+                "/gvidanto:resume"
+            )
         try:
             self._lease_free(state, now)
         except LeaseHeld:
@@ -1666,6 +1695,7 @@ class Engine(recovering.Recovery, Holding, PlanFlow, Evidence, Merging, Closing,
         wait = new["wait"]
         if is_stop(wait) and block_for(wait["observation"]).wake == "none" and new["counters"].get("recheck"):
             # Only a fact outside can end this stop, and a wake-up is the moment to read it again.
+            events += self._technical_attempt(new, self._technical_cause(new))
             new["wait"] = None
             new["counters"].pop("recheck", None)
             events.append({"event": "block_rechecked", "observation": wait["observation"], "by": "wake-up"})
@@ -1674,10 +1704,9 @@ class Engine(recovering.Recovery, Holding, PlanFlow, Evidence, Merging, Closing,
             if missing:
                 events.append(self._missing_block(new, missing, now))
             else:
-                moved = self._moved_head(new)
-                if moved is not None:
-                    events.append(_block(new, "pr_head", now=now, detail=moved, recheck=True))
-                elif not limited and self._overdue(new, now):
+                changed = self._outside_changes(new, now)
+                events += changed
+                if not changed and not limited and self._overdue(new, now):
                     # A Reviewer the usage limit stopped did not fail: the same review goes on.
                     events += self._review_overdue(new, now)
         settle(new, now)
@@ -1995,8 +2024,8 @@ class Engine(recovering.Recovery, Holding, PlanFlow, Evidence, Merging, Closing,
         found = answerable(state)
         if found is None:
             raise StateError(
-                "the run is not stopped where an answer of the owner decides (loop protection, an unsettled dispute, or "
-                "remote checks that never came); nothing was recorded"
+                "the run is not stopped where an answer of the owner decides (loop protection, an unsettled dispute, "
+                "an unresolved conflict, a commit from outside, or remote checks that never came); nothing was recorded"
             )
         code, phase_id = found
         if choice not in STOP_CHOICES[code]:
@@ -2022,7 +2051,11 @@ class Engine(recovering.Recovery, Holding, PlanFlow, Evidence, Merging, Closing,
         ]
         events += self._take_lease(new, now)
         record = new["execution"]["phases"][phase_id]
-        if choice in ("accept-unconfirmed", "accept-unreported"):
+        if choice == "accept":
+            new["wait"] = None
+            new["counters"].pop("recheck", None)
+            events += self._accept(new, phase_id, code, now)
+        elif choice in ("accept-unconfirmed", "accept-unreported"):
             # It counts for the look that follows and for no other: that look takes it out of the record, whatever
             # it finds. The wait keeps its deadline, so that no new one begins when the look cannot use it.
             merged = record["merge"]["head"] if record["merge"] is not None else record["head_sha"]
@@ -2063,11 +2096,15 @@ class Engine(recovering.Recovery, Holding, PlanFlow, Evidence, Merging, Closing,
             new["counters"].pop("recheck", None)
             events.append({"event": "fix_round_granted", "phase": phase_id, "answer": number,
                            "owner_rounds": loop["owner_rounds"], "since": loop["owner_since"]})
+            if fix.get("source") == "conflict" and self._put_back(record, record["updates"]["active"]):
+                events += self._ask_layout(record, phase_id)
         else:
             record["stage"] = "STOPPED"
             record["pending_fix"] = None
             record["disputes"]["pending"] = None
-            left = (f"pull request #{record['pr']} stays open" if record["pr"] is not None
+            record["updates"]["asked"] = None
+            left = (f"pull request #{record['pr']} " + ("is merged" if code == "merged_unreviewed" else "stays open")
+                    if record["pr"] is not None
                     else "no pull request was opened")
             events.append(_block(new, "phase_stopped", now=now, detail=f"{phase_id}: {left}"))
         settle(new, now)
@@ -2202,6 +2239,7 @@ class Engine(recovering.Recovery, Holding, PlanFlow, Evidence, Merging, Closing,
         try:
             events = self._take_lease(new, now)
             events += performer(new, pending, now)
+            events += self._technical(new, pending.name, events)
             now = self.clock()  # it may have worked for long: the lease is counted from now
             settle(new, now)
             events += self._hold_for_agent(new, now)
@@ -2228,6 +2266,9 @@ class Engine(recovering.Recovery, Holding, PlanFlow, Evidence, Merging, Closing,
             if not self._stopped_by_close(new, error=error, events=events):
                 raise
             return
+        if self._pause_before > 0:
+            pause, self._pause_before = self._pause_before, 0.0
+            self._sleep(pause)
         if pending.name == "MERGE_CHECK":
             record = new["execution"]["phases"][str(pending.phase_id)]
             if record["stage"] == "MERGING":
@@ -2478,15 +2519,24 @@ class Engine(recovering.Recovery, Holding, PlanFlow, Evidence, Merging, Closing,
         if state["repo"]["push"] and state["repo"]["backend"] in ("sim", "rest"):
             wanted.update(MODULE_KINDS)
             wanted.update(self._publishing_rights(state))
+            if state["workflow"] is not None and state["workflow"]["auto_update"] and (
+                state["workflow"]["update_method"] == "rebase"
+            ):
+                wanted.add("rewrite")  # asked with the others: no setting stands in for the answer (D-135)
         else:
             # Nothing is published: a right that cannot be used is not asked for.
             wanted.difference_update(REMOTE_KINDS)
         if state["repo"]["backend"] in ("sim", "rest"):
             # Manual operation or wake-ups is agreed at the start, with the rights (R-WAIT-8, P8-AC2).
             wanted.add("background")
-        return survey.permission_questions(
+        questions = survey.permission_questions(
             state, [kind for kind in PERMISSION_KINDS if kind in wanted], checks, execution_ordered=ordered
         )
+        if [item["permission"] for item in questions] == ["rewrite"]:
+            # It never holds up a run on its own: a start that is clear and has its rights goes on. Without the
+            # right a moved target stops the phase, and nothing is replaced.
+            return []
+        return questions
 
     def _publishing_rights(self, state: dict[str, Any]) -> set[str]:
         """Rights beyond push and pull request that publishing a phase may need: ``paid``, ``deploy``.
@@ -2741,11 +2791,18 @@ class Engine(recovering.Recovery, Holding, PlanFlow, Evidence, Merging, Closing,
             if entry is None or entry["status"] != journal.DONE:
                 self._intend(state, key, "push", phase_id, {"branch": branch, "sha": head}, self.clock())
                 rest = state["repo"]["backend"] == "rest"
-                arrived = rest and journal.find(state, key)["attempts"] > 1 and hub.branch_sha(branch) == head
-                stop = None if arrived else self._stopped_before(state, key)
+                replaced = record["updates"]["published"]
+                arrived = replaced is None and rest and journal.find(state, key)["attempts"] > 1 and (
+                    hub.branch_sha(branch) == head)
+                # A push that replaces the branch reads the remote first and is stopped right before it is sent.
+                stop = None if arrived or replaced is not None else self._stopped_before(state, key)
                 if stop is not None:
                     return [stop]
-                if arrived:
+                if replaced is not None:
+                    stopped = self._push_replacing(state, phase_id, key, hub, now)
+                    if stopped is not None:
+                        return stopped
+                elif arrived:
                     # The earlier attempt arrived; its answer was lost. Nothing is sent again.
                     pass
                 elif rest:
@@ -2843,8 +2900,11 @@ class Engine(recovering.Recovery, Holding, PlanFlow, Evidence, Merging, Closing,
         """
         slug, target = state["repo"]["slug"], state["repo"]["target"]
         self._needed = MODULE_KINDS if state["repo"]["push"] else ()
+        current = state["execution"]["phases"].get(state["execution"]["current"])
+        if state["repo"]["push"] and current is not None and current["updates"]["published"] is not None:
+            self._needed += ("rewrite",)  # the push replaces the published branch
         if state["repo"]["push"]:
-            for kind in MODULE_KINDS:
+            for kind in self._needed:
                 answer = rights.permit(state, kind, repo=slug, branch=target, now=now)
                 if not answer.ok:
                     return _block(state, "right_ended", now=now, detail=answer.text, recheck=True)
@@ -2923,9 +2983,13 @@ class Engine(recovering.Recovery, Holding, PlanFlow, Evidence, Merging, Closing,
         result = _clean(
             validate_implementation(
                 obj, criteria_ids=[item["id"] for item in phase["criteria"]], findings=reviewed,
-                dispute_minor=routing.review_policy(state) is None,
+                dispute_minor=routing.review_policy(state) is None, conflict=fix.get("source") == "conflict",
             )
         )
+        if fix.get("source") == "conflict":
+            if result["blocked"] is not None:
+                return self._conflict_failed(state, phase_id, result, now)
+            return self._on_conflict(state, phase_id, result, now)
         if result["blocked"] is not None:
             # Nothing is committed and nothing is judged here: the owner decides (P8-AC7).
             return self._implementer_blocked(state, phase_id, kind, result, now)
@@ -2973,6 +3037,7 @@ class Engine(recovering.Recovery, Holding, PlanFlow, Evidence, Merging, Closing,
             if fix.get("source") == "review":
                 record["commits"][-1]["review_round"] = record["round"]
         record["pending_fix"] = None
+        record["updates"]["unchanged"] = None  # a new commit: nothing is known to be the same any more
         record["stage"] = "VERIFY"
         events = [{"event": "implemented", "phase": phase_id, "kind": kind, "sha": head, "adopted": head == before}]
         if result["file_operations"]:
@@ -3110,20 +3175,6 @@ class Engine(recovering.Recovery, Holding, PlanFlow, Evidence, Merging, Closing,
         ]
 
     # -- what resume checks -------------------------------------------------------------
-
-    def _moved_head(self, state: dict[str, Any]) -> str | None:
-        """Why the review of the current phase cannot count, or ``None``."""
-        current = state["execution"]["current"]
-        record = state["execution"]["phases"].get(current) if current is not None else None
-        if record is None or record["stage"] != "REVIEW" or record["pr"] is None:
-            return None
-        pull = self._hub(state).get_pull(record["pr"])
-        if pull.head_sha == record["head_sha"] and pull.state == "open" and not pull.merged:
-            return None
-        return (
-            f"pull request #{record['pr']} is {pull.state} at {_short(pull.head_sha)}, verified "
-            f"{_short(record['head_sha'])}"
-        )
 
     def _repair(self) -> None:
         """Move aside what interrupted commands left, where that is safe, proven and reversible.
@@ -3500,6 +3551,8 @@ class Engine(recovering.Recovery, Holding, PlanFlow, Evidence, Merging, Closing,
             inputs["kind"] = "fix" if record["stage"] == "FIX" else "implement"
             inputs["findings"] = copy.deepcopy(_to_answer(record))
             inputs["failures"] = copy.deepcopy(fix.get("failures", [])) if fix.get("source") == "verify" else []
+            if fix.get("source") == "conflict":
+                inputs["conflicts"] = list(fix["files"])
             if fix.get("method"):
                 inputs["method"] = fix["method"]
         elif name == "REVIEW":
@@ -3662,6 +3715,7 @@ class Engine(recovering.Recovery, Holding, PlanFlow, Evidence, Merging, Closing,
             last = record["reviews"][-1]
             lines.append(f"last review: round {last['round']} on {last['head_sha']}: {last['verdict']}")
             lines.extend(f"not verified by the Reviewer: {_data(item)}" for item in last["unverified"])
+        lines.extend(f"work kept on the local branch {name}, which nothing else names" for name in record["updates"]["kept"])
         if record["open_findings"]:
             names = ", ".join(str(item.get("id")) for item in record["open_findings"])
             lines.append(f"open findings: {names}")

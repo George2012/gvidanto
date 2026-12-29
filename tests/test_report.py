@@ -65,6 +65,7 @@ def setUpModule() -> None:
 def record_before_schema_9(record: dict) -> None:
     """Take from a phase record what schema 9 added."""
     record.pop("accepted")
+    record.pop("updates")
     for name, key in (("merge", "accepted"), ("post_merge", "target_checks")):
         if record[name] is not None:
             record[name].pop(key)
@@ -993,7 +994,7 @@ class ReviewRoundFourTest(RecordsCase):
         state["schema"] = 3
         state.pop("history")
         for key in ("loop_limits", "issued", "limit", "answers", "wakeups", "policy", "recovery",
-                    "planning"):
+                    "planning", "workflow", "technical"):
             state.pop(key, None)
         state["request"].pop("target_checks", None)
         for key in ("actor", "deadline"):
@@ -1193,7 +1194,7 @@ class ReviewRoundFiveTest(RecordsCase):
         state["schema"] = 3
         state.pop("history")
         for key in ("loop_limits", "issued", "limit", "answers", "wakeups", "policy", "recovery",
-                    "planning"):
+                    "planning", "workflow", "technical"):
             state.pop(key, None)
         state["request"].pop("target_checks", None)
         for key in ("actor", "deadline"):

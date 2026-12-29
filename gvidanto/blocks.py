@@ -101,9 +101,11 @@ BLOCKS: Mapping[str, Block] = {
     ),
     "merged_unreviewed": Block(
         "the pull request was merged at a commit that was not reviewed",
-        "Somebody merged the pull request after its branch moved. The phase is not counted as done; the merged "
-        "commit was never reviewed. Review the target branch yourself.",
-        "Do you want to review the merged commit yourself?",
+        "Somebody merged the pull request without a passing review of exactly that commit. The phase is not counted "
+        "as done. Review the merged commit yourself. accept records that you take responsibility for it: the run "
+        "then checks the target branch as after any merge and goes on, and the record says that nobody reviewed "
+        "the commit for the run.",
+        "Have you reviewed the merged commit, and shall the run go on?",
     ),
     "foreign_pr": Block(
         "the pull request is not the one this run opened",
@@ -347,13 +349,67 @@ BLOCKS: Mapping[str, Block] = {
     ),
     "pr_head": Block(
         "the pull request does not point at the verified commit",
-        "Somebody else changed the phase branch or the pull request. Restore the branch, then resume.",
+        "Somebody else changed the phase branch or the pull request, or GitHub does not show the last push yet. "
+        "Resume reads it again: a commit that continues the work of the phase is taken over, checked and reviewed; "
+        "anything else is shown to you.",
         "Do you know who changed the phase branch?",
     ),
     "missing_work": Block(
         "the recorded work of the phase is missing",
         "Nothing is recreated silently. Restore what is named, then resume.",
         "Do you want to restore the branch and the work tree?",
+    ),
+    "pr_closed": Block(
+        "the pull request of the phase was closed without a merge",
+        "Somebody closed it on GitHub; Gvidanto never does. Nothing was merged and the phase is not done. Reopen the "
+        "pull request, then resume: the run goes on where it was. If the work is not wanted, close this run "
+        "(archive): the branch and the pull request stay as they are.",
+        "Do you want to reopen the pull request, or close this run?",
+    ),
+    "head_unexpected": Block(
+        "somebody changed the phase branch in a way the run does not take over by itself",
+        "A new commit is taken over by itself only when it continues the published work and changes nothing outside "
+        "the files of the phase. The reason is listed with the commit. accept takes over exactly that commit: it is "
+        "checked and reviewed like any other, and nothing is approved by that. Or put the branch back, then resume.",
+        "Shall the run go on with exactly this commit?",
+        wait_state="NEEDS_OWNER",
+    ),
+    "successor_unclear": Block(
+        "a later commit of the target passes the checks that failed, but the change of the phase is not all there",
+        "The checks that failed on the merge commit pass on a later commit of the target branch. Part of what the phase "
+        "changed is not there any more, or was changed again, so it cannot be told here whether the target was repaired "
+        "or the phase taken back. The files are listed. Look at that commit. accept says that it is the repair, for "
+        "exactly that commit; the agreed checks still have to pass there. Otherwise bring the change back, then resume.",
+        "Is the later commit the repair of this phase?",
+        wait_state="NEEDS_OWNER",
+    ),
+    "update_right": Block(
+        "the target branch moved, and the right to replace the published phase branch is not in force",
+        "The phase has to be brought up to date before it can be merged. With the method rebase that replaces the "
+        "published branch, which needs its own right. Nothing was pushed. Bring the branch up to date yourself (for "
+        "example with Update branch on the pull request), then resume: the run takes the new commit over, checks it "
+        "and has it reviewed.",
+        "Do you want to update the branch of the pull request yourself?",
+    ),
+    "update_stopped": Block(
+        "the phase branch could not be brought up to date",
+        "Nothing was pushed, and nothing in the phase work tree was discarded. The reason is listed. Put in order "
+        "what it names, then resume: the update starts again from fresh facts.",
+        "Do you want to look at the phase work tree?",
+    ),
+    "update_conflict": Block(
+        "the conflict with the target branch could not be resolved",
+        "The Implementer could not resolve it, also after an expert looked at it. The work tree of the phase holds "
+        "both sides, nothing was committed or pushed, and the published branch is as it was.",
+        "Shall the Implementer try once more, or do you stop this phase?",
+        wait_state="NEEDS_OWNER",
+    ),
+    "update_limit": Block(
+        "the target branch keeps moving",
+        "The phase was brought up to date as often in a row as the settings allow, and the target moved again each "
+        "time before the merge. An expert looked at it; the recommendation is listed. Hold back other merges for a "
+        "while, or merge the pull request yourself. Resume allows as many updates again.",
+        "Do you want to hold back other merges and try again?",
     ),
     "results_refused": Block(
         "the results of an agent were refused",

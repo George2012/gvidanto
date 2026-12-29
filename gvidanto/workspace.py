@@ -49,6 +49,11 @@ SANDBOX_MARKER = "gvidanto-sandbox"
 #: File inside ``.git`` that marks the simulator's clone of its origin, where it merges.
 SIMULATOR_MARKER = "gvidanto-simulated-github"
 
+#: File inside ``.git`` that marks the clone in which a phase branch is brought up to date (``gitupdate``).
+UPDATE_MARKER = "gvidanto-update"
+#: How many more commits of the target a shallow clone asks for before it asks for all of them.
+DEEPEN_BY = 200
+
 #: Seconds for a command that stays on this machine.
 LOCAL_TIMEOUT = 120.0
 #: Seconds for a command that talks to a remote or copies a repository.
@@ -67,12 +72,18 @@ _Check = Callable[[str], "str | None"]
 # Where a form may run.
 _ANYWHERE = "anywhere"
 _PHASE_TREE = "phase work tree"
+#: Like the phase work tree, and not in a sandbox either.
+_PHASE_ONLY = "phase work tree, never a sandbox"
 _EMPTY = "empty directory"
 
 
 def is_commit_sha(value: object) -> bool:
-    """Whether ``value`` is a full commit name (40 or 64 hexadecimal digits)."""
-    return isinstance(value, str) and bool(_SHA.match(value))
+    """Whether ``value`` is a full commit name (40 or 64 hexadecimal digits).
+
+    The name of zeros is none: Git reads it as "no commit", and a push of it
+    deletes the branch.
+    """
+    return isinstance(value, str) and bool(_SHA.match(value)) and set(value) != {"0"}
 
 
 def _is_project_id(value: object) -> bool:
@@ -191,6 +202,39 @@ def _commit_refspec(value: str) -> str | None:
     return None
 
 
+def _phase_commit_refspec(value: str) -> str | None:
+    """One commit, given by its full SHA, to one phase branch."""
+    source, colon, destination = value.partition(":")
+    prefix = "refs/heads/"
+    name = destination[len(prefix):] if destination.startswith(prefix) else ""
+    if not colon or not is_commit_sha(source) or not is_phase_branch(name):
+        return "only <full sha>:refs/heads/<phase branch> can replace a phase branch"
+    return None
+
+
+def _phase_lease(value: str) -> str | None:
+    """The exact commit a phase branch must still be at: ``refs/heads/<b>:<full sha>``."""
+    name, colon, commit = value.partition(":")
+    prefix = "refs/heads/"
+    if not colon or not name.startswith(prefix) or not is_phase_branch(name[len(prefix):]) or not is_commit_sha(commit):
+        return "a lease names one phase branch and the full SHA it must still be at"
+    return None
+
+
+def _lease_fits_refspec(args: Sequence[str]) -> str | None:
+    """The branch that is replaced is the one the lease is about, and the commit is another one."""
+    lease = next((arg.partition("=")[2] for arg in args if arg.startswith("--force-with-lease=")), "")
+    leased, _, old = lease.partition(":")
+    new, _, destination = args[-1].partition(":")
+    if leased != destination or old == new:
+        return "the lease and the refspec must name the same branch and two different commits"
+    return None
+
+
+def _sandbox_directory(value: str) -> str | None:
+    return _local_path(value) or (None if is_sandbox(value) else "only a sandbox created by the module can be read this way")
+
+
 def _local_path(value: str) -> str | None:
     if "://" in value or _TRANSPORT_HELPER.match(value) or not os.path.isabs(value):
         return "a repository must be given as an absolute local path"
@@ -269,11 +313,15 @@ class _Form:
     positional: tuple[_Check, ...] = ()
     #: A rule that looks at all positional arguments together.
     relation: Callable[[Sequence[str]], "str | None"] | None = None
+    #: A rule that looks at everything after the words of the form, options included.
+    whole: Callable[[Sequence[str]], "str | None"] | None = None
     place: str = _ANYWHERE
     #: Accepted only inside a sandbox created by this module.
     sandbox_only: bool = False
     #: Accepted only inside the clone in which the simulator merges, the way GitHub would.
     simulator_only: bool = False
+    #: Accepted only inside the clone in which a phase branch is brought up to date.
+    update_only: bool = False
     #: The first positional argument names a remote.
     remote: bool = False
     timeout: float = LOCAL_TIMEOUT
@@ -319,6 +367,81 @@ ALLOWED_FORMS: tuple[_Form, ...] = (
         "push", ("push",),
         flags=_flags("--quiet", "--no-follow-tags"), required=_flags("--no-follow-tags"),
         positional=(_remote_name, _phase_refspec), remote=True, timeout=REMOTE_TIMEOUT,
+    ),
+    # The one push that replaces a published branch (D-135): the phase branch of
+    # a run, from exactly the commit the module read there to exactly one other
+    # commit. Git refuses it when the branch is at any other commit by then.
+    _Form(
+        "push (updated phase branch)", ("push",),
+        flags=_flags("--quiet", "--no-follow-tags"), required=_flags("--no-follow-tags", "--force-with-lease"),
+        assigned={"--force-with-lease": _phase_lease}, positional=(_remote_name, _phase_commit_refspec),
+        whole=_lease_fits_refspec, remote=True, timeout=REMOTE_TIMEOUT,
+    ),
+    # Moves a phase work tree to another commit. Git refuses it when it would
+    # overwrite a change that is not committed.
+    _Form(
+        "reset --keep", ("reset", "--keep"),
+        flags=_flags("--quiet"), positional=(_commit,), place=_PHASE_ONLY,
+    ),
+    # Lay out a conflict in a phase work tree: the merge is begun without touching a file, and the files Git
+    # put together in the throw-away clone take the place of the unchanged ones.
+    _Form(
+        "merge (phase)", ("merge",),
+        flags=_flags("--quiet", "--no-ff", "--no-commit"), required=_flags("--no-ff", "--no-commit", "--strategy"),
+        assigned={"--strategy": _exactly("ours")}, positional=(_commit,), place=_PHASE_ONLY,
+    ),
+    _Form(
+        "read-tree", ("read-tree",),
+        flags=_flags("-m", "-u"), required=_flags("-m", "-u"), positional=(_commit, _commit), place=_PHASE_ONLY,
+    ),
+    # Gives files of a conflict the state one side has; their names come on standard input.
+    _Form(
+        "checkout (one side)", ("checkout",),
+        flags=_flags("--quiet", "--pathspec-file-nul"), required=_flags("--pathspec-file-nul", "--pathspec-from-file"),
+        assigned={"--pathspec-from-file": _exactly("-")}, positional=(_commit,), place=_PHASE_ONLY,
+    ),
+    # A clean update is made in a throw-away clone, and its result is read from there.
+    _Form(
+        "merge (update)", ("merge",),
+        flags=_flags("--quiet", "--no-ff", "--no-commit", "--squash"), required=_flags("--no-commit"),
+        positional=(_commit,), sandbox_only=True, update_only=True,
+    ),
+    _Form(
+        "rebase (update)", ("rebase",),
+        flags=_flags("--quiet"), required=_flags("--onto"), valued={"--onto": _commit}, positional=(_commit,),
+        sandbox_only=True, update_only=True,
+    ),
+    _Form(
+        "fetch (from a sandbox)", ("fetch",),
+        flags=_flags("--quiet", "--no-tags", "--no-recurse-submodules"),
+        required=_flags("--no-tags", "--no-recurse-submodules"), positional=(_sandbox_directory, _commit),
+    ),
+    # A clone of a shallow repository holds only what its branches reach.
+    _Form(
+        "fetch (into a sandbox)", ("fetch",),
+        flags=_flags("--quiet", "--no-tags", "--no-recurse-submodules", "--update-shallow"),
+        required=_flags("--no-tags", "--no-recurse-submodules", "--update-shallow"),
+        positional=(_remote_name, _commit), sandbox_only=True, remote=True, timeout=REMOTE_TIMEOUT,
+    ),
+    # The history a shallow clone left out: one commit, more of a branch, or all of it.
+    _Form(
+        "fetch (one commit)", ("fetch",),
+        flags=_flags("--quiet", "--no-tags", "--no-recurse-submodules"),
+        required=_flags("--no-tags", "--no-recurse-submodules"), positional=(_remote_name, _commit),
+        remote=True, timeout=REMOTE_TIMEOUT,
+    ),
+    _Form(
+        "fetch (deepen)", ("fetch",),
+        flags=_flags("--quiet", "--no-tags", "--no-recurse-submodules"),
+        required=_flags("--no-tags", "--no-recurse-submodules", "--deepen"),
+        assigned={"--deepen": _exactly(str(DEEPEN_BY))}, positional=(_remote_name, _branch),
+        remote=True, timeout=REMOTE_TIMEOUT,
+    ),
+    _Form(
+        "fetch (unshallow)", ("fetch",),
+        flags=_flags("--quiet", "--no-tags", "--no-recurse-submodules", "--unshallow"),
+        required=_flags("--no-tags", "--no-recurse-submodules", "--unshallow"), positional=(_remote_name, _branch),
+        remote=True, timeout=REMOTE_TIMEOUT,
     ),
     # The service-branch store. It builds its commits from objects: no work
     # tree, no index and no checked-out branch is touched.
@@ -435,12 +558,14 @@ def _parse(form: _Form, rest: Sequence[str]) -> tuple[list[str], str | None]:
         if problem is not None:
             return positional, problem
     if form.relation is not None:
-        return positional, form.relation(positional)
-    return positional, None
+        problem = form.relation(positional)
+        if problem is not None:
+            return positional, problem
+    return positional, form.whole(rest) if form.whole is not None else None
 
 
 def _resolve(
-    args: Sequence[str], *, sandbox: bool, simulator: bool = False
+    args: Sequence[str], *, sandbox: bool, simulator: bool = False, update: bool = False
 ) -> tuple[_Form | None, list[str], str | None]:
     """The form ``args`` matches with its positional arguments, or the reason."""
     if not args:
@@ -460,6 +585,12 @@ def _resolve(
         if form.simulator_only and not simulator:
             reasons.append(f"git {form.name} is allowed only in the clone where the simulator merges")
             continue
+        if form.update_only and not update:
+            reasons.append(f"git {form.name} is allowed only in the clone where a phase branch is updated")
+            continue
+        if form.place == _PHASE_ONLY and sandbox:
+            reasons.append(f"git {form.name} is not allowed inside a sandbox")
+            continue
         positional, problem = _parse(form, args[len(form.words):])
         if problem is None:
             return form, positional, None
@@ -467,19 +598,27 @@ def _resolve(
     return None, [], reasons[0]
 
 
-def check_write(args: Sequence[str], *, sandbox: bool = False, simulator: bool = False) -> str | None:
+def check_write(
+    args: Sequence[str], *, sandbox: bool = False, simulator: bool = False, update: bool = False
+) -> str | None:
     """Why ``git <args>`` is not an allowed write, or ``None`` when it is.
 
     The whole vector is checked. ``sandbox`` adds the forms that are allowed
     only inside a repository this module created; ``simulator`` those of the
-    clone in which the simulator merges.
+    clone in which the simulator merges, ``update`` those of the clone in
+    which a phase branch is brought up to date.
     """
-    return _resolve(args, sandbox=sandbox, simulator=simulator and sandbox)[2]
+    return _resolve(args, sandbox=sandbox, simulator=simulator and sandbox, update=update and sandbox)[2]
 
 
 def is_simulator_clone(directory: os.PathLike[str] | str) -> bool:
     """Whether ``directory`` is the simulator's sandbox clone of its origin."""
     return is_sandbox(directory) and os.path.isfile(os.path.join(str(directory), ".git", SIMULATOR_MARKER))
+
+
+def is_update_clone(directory: os.PathLike[str] | str) -> bool:
+    """Whether ``directory`` is the sandbox clone in which a phase branch is brought up to date."""
+    return is_sandbox(directory) and os.path.isfile(os.path.join(str(directory), ".git", UPDATE_MARKER))
 
 
 def is_sandbox(directory: os.PathLike[str] | str) -> bool:
@@ -498,7 +637,7 @@ def is_phase_tree(directory: os.PathLike[str] | str) -> bool:
 
 
 def _place_violation(form: _Form, directory: str, sandbox: bool) -> str | None:
-    if form.place == _PHASE_TREE and not sandbox and not is_phase_tree(directory):
+    if form.place in (_PHASE_TREE, _PHASE_ONLY) and not sandbox and not is_phase_tree(directory):
         return f"git {form.name} runs only inside a phase work tree (.gvidanto/work/<project-id>/<phase-id>)"
     if form.place == _EMPTY and not (os.path.isdir(directory) and not os.listdir(directory)):
         return f"git {form.name} runs only in an empty directory"
@@ -535,7 +674,10 @@ class GitWrite:
     def _allowed(self, args: Sequence[str]) -> _Form:
         """The form of an allowed write. Anything else raises and nothing is run."""
         sandbox = is_sandbox(self.directory)
-        form, positional, problem = _resolve(args, sandbox=sandbox, simulator=is_simulator_clone(self.directory))
+        form, positional, problem = _resolve(
+            args, sandbox=sandbox, simulator=is_simulator_clone(self.directory),
+            update=is_update_clone(self.directory),
+        )
         if form is not None:
             problem = _place_violation(form, self.directory, sandbox)
         if form is None or problem is not None:
@@ -1073,11 +1215,13 @@ def checkout_env() -> dict[str, str]:
 
 
 def commit_all(
-    worktree: os.PathLike[str] | str, message: str, *, runner: proc.Runner = proc.run,
+    worktree: os.PathLike[str] | str, message: str, *, merging: bool = False, runner: proc.Runner = proc.run,
     accept: Callable[[set[str]], None] | None = None,
 ) -> str | None:
     """Commit every change of a phase work tree; ``None`` when there is none.
 
+    ``merging`` says that a merge is under way there: its commit is made also
+    when the files are those of one side, because it records both.
     ``accept`` is given the files the commit would hold, right before it is
     made, and raises when they are not the ones that were meant.
 
@@ -1092,7 +1236,7 @@ def commit_all(
     if problem is not None:
         raise UsageError(problem)
     git = tree_reader(worktree, runner)
-    if not git.dirty_paths():
+    if not merging and not git.dirty_paths():
         return None
     missing = []
     for key in ("user.name", "user.email"):
@@ -1112,9 +1256,9 @@ def commit_all(
             raise GitError("the files of the next commit could not be listed")
         accept({name for name in listed.stdout.split("\0") if name})
     staged = git.read_raw(["diff", "--cached", "--quiet"])
-    if staged.returncode == 0:
+    if staged.returncode == 0 and not merging:
         return None
-    if staged.returncode != 1:
+    if staged.returncode not in (0, 1):
         raise GitError("git diff --cached failed: " + redact((staged.stderr or staged.stdout).strip()[:500]))
     write.run(["commit", "--quiet", "-F", "-"], input=message)
     return head_sha(worktree, runner=runner)
@@ -1259,6 +1403,12 @@ def clean_checkout(
             ["clone", "--quiet", "--no-checkout", "--no-hardlinks", source, str(target)]
         )
         _mark_sandbox(target)
+        if _commit_of(_reader(target, runner), sha) is None and _commit_of(_reader(source, runner), sha) is not None:
+            # A shallow repository is cloned as its branches show it: a commit that only a tracking ref
+            # reaches (the target after a merge) is not in the copy, although the source has it (D-138).
+            GitWrite(target, runner, env=env).run([
+                "fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "--update-shallow", "origin", sha,
+            ])
         GitWrite(target, runner, env=env).run(["checkout", "--quiet", "--detach", sha])
         if head_sha(target, runner=runner) != sha:
             raise GitError(f"the clean checkout is not at {sha}")

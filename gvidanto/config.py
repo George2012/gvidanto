@@ -42,6 +42,10 @@ from gvidanto.state import (
     PLAN_MODES,
     RETENTION_BOUNDS,
     TARGET_CHECKS,
+    UPDATE_METHODS,
+    WORKFLOW_BOUNDS,
+    WORKFLOW_DEFAULTS,
+    workflow_problems,
 )
 from gvidanto.textutil import dump_json, replace_file, sha256_bytes, sha256_text
 
@@ -128,6 +132,11 @@ SPEC: dict[str, tuple[str, Any]] = {
     "plan.review": ("switch", None),
     "workflow.merge_method": ("choice", _MERGE),
     "workflow.target_checks": ("choice", TARGET_CHECKS),
+    "workflow.auto_update": ("switch", None),
+    "workflow.update_method": ("choice", UPDATE_METHODS),
+    "workflow.max_updates": ("number", WORKFLOW_BOUNDS["max_updates"]),
+    "workflow.auto_recover": ("switch", None),
+    "workflow.max_recoveries": ("number", WORKFLOW_BOUNDS["max_recoveries"]),
     **{f"limits.{name}": ("number", bounds) for name, bounds in LOOP_BOUNDS.items()},
     "review.routing": ("choice", models.ROUTINGS),
     "review.prefer_different": ("switch", None),
@@ -157,6 +166,7 @@ EXPERT_KEYS = tuple(key for key in KEYS if key.startswith("expert."))
 KEYS_SINCE_3: frozenset[str] = frozenset({
     "plan.mode", "plan.review",
     "recovery.intervals", "recovery.long_interval_minutes", "recovery.max_wait_days", "recovery.reset_margin_minutes",
+    *(f"workflow.{name}" for name in WORKFLOW_DEFAULTS),
     *EXPERT_KEYS, "reports.timezone", "history.retention_days", "history.detail",
 })
 #: How a limit without a reset time is tried again: the intervals, or the one waiting time and count of the
@@ -185,6 +195,7 @@ DEFAULTS: dict[str, Any] = {
     "plan.review": True,
     "workflow.merge_method": AUTO,
     "workflow.target_checks": TARGET_CHECKS[0],
+    **{f"workflow.{name}": value for name, value in WORKFLOW_DEFAULTS.items()},
     **{f"limits.{name}": value for name, value in LOOP_DEFAULTS.items()},
     **{f"review.{name}": value for name, value in models.REVIEW_DEFAULTS.items()},
     **{key: list(models.TIER_DEFAULTS[name]) for name, key in TIER_KEYS.items()},
@@ -218,7 +229,8 @@ ADVANCED_KEYS = tuple(
 ADVANCED_SUMMARY = (
     "roles.<role> (" + ", ".join(models.ROLES) + "), models.return_preferred, recovery.intervals, "
     "recovery.long_interval_minutes, recovery.max_wait_days, recovery.reset_margin_minutes, recovery.max_attempts, "
-    "recovery.cooldown_minutes, plan.mode, plan.review, workflow.target_checks, limits.same_error, limits.fix_rounds, "
+    "recovery.cooldown_minutes, plan.mode, plan.review, workflow.target_checks, "
+    + ", ".join(f"workflow.{name}" for name in WORKFLOW_DEFAULTS) + ", limits.same_error, limits.fix_rounds, "
     "limits.after_analysis, " + ", ".join((*REVIEW_KEYS, *EXPERT_KEYS)) + ", reports.model_switches, "
     "reports.recovery_time, reports.timezone, history.retention_days, history.detail"
 )
@@ -814,6 +826,10 @@ class Resolved:
     def target_checks(self) -> str:
         return self.values["workflow.target_checks"]
 
+    def workflow(self) -> dict[str, Any]:
+        """How a new run updates its phase branches and tries a technical fault again (``state["workflow"]``)."""
+        return {name: self.values[f"workflow.{name}"] for name in WORKFLOW_DEFAULTS}
+
     def timezone(self) -> str | None:
         """The zone the owner's settings name for a run (``state["timezone"]``); ``None`` leaves it open."""
         return {"utc": "UTC", zones.LOCAL: zones.LOCAL}.get(self.values["reports.timezone"])
@@ -1278,6 +1294,9 @@ def _warnings(key: str, name: str, after: Resolved, changed: Mapping[str, Any]) 
         found.append("a sensitive change gets one review instead of two independent ones")
     if key in changed and (key in REVIEW_KEYS or key.startswith("limits.")):
         found += coherence(values, after.origins)
+    if key == "workflow.update_method" and changed.get(key) == "merge":
+        found.append("this is how a phase branch gets the changes of the target; the method of the final merge is "
+                     "workflow.merge_method")
     if key in changed and key in FIXED_KEYS:
         found.append(
             "one fixed waiting time and count, as before 0.5.0, take the place of recovery.intervals for a limit "
@@ -1567,6 +1586,14 @@ def policy_line(policy: Mapping[str, Any]) -> str:
     return text
 
 
+def workflow_text(workflow: Mapping[str, Any]) -> str:
+    """How a run updates its phase branches and tries a technical fault again, in words."""
+    text = "off" if not workflow["auto_update"] else (
+        f"on, by {workflow['update_method']}, {workflow['max_updates']} in a row before an expert looks")
+    again = "off" if not workflow["auto_recover"] else f"on, {workflow['max_recoveries']} attempts in a row"
+    return f"automatic update of a phase branch {text}; technical recovery {again}"
+
+
 def recovery_text(recovery: Mapping[str, Any]) -> str:
     """When a usage limit without a reset time is tried again, and the margin after a recorded one."""
     if models.fixed_rule(recovery):
@@ -1644,6 +1671,12 @@ def _differences(state: Mapping[str, Any], resolved: Resolved) -> list[dict[str,
     checks = request.get("target_checks")
     add("target checks", (checks, checks) if checks in TARGET_CHECKS else None,
         (resolved.target_checks(),) * 2)
+    if "workflow" in state:
+        updates = state["workflow"]
+        if updates is None:  # started by an earlier version: neither happens by itself
+            updates = {**WORKFLOW_DEFAULTS, "auto_update": False, "auto_recover": False}
+        add("updates", None if workflow_problems(updates) else (dict(updates), workflow_text(updates)),
+            (resolved.workflow(), workflow_text(resolved.workflow())))
     limits = state.get("loop_limits")
     good = isinstance(limits, dict) and set(limits) == set(LOOP_DEFAULTS) and all(
         isinstance(limits[name], int) and not isinstance(limits[name], bool)
@@ -1762,6 +1795,8 @@ def _group_lines(resolved: Resolved) -> list[str]:
         + _tag(resolved, "workflow.merge_method") + "; target checks: " + values["workflow.target_checks"] + " "
         + _tag(resolved, "workflow.target_checks")
     )
+    keys = [f"workflow.{name}" for name in WORKFLOW_DEFAULTS]
+    lines.append("Updates          " + workflow_text(resolved.workflow()) + " " + _tag(resolved, *keys))
     limits = [f"limits.{name}" for name in LOOP_DEFAULTS]
     lines.append(
         "Loop protection  " + ", ".join(f"{key.split('.')[1].replace('_', ' ')} {values[key]}" for key in limits)

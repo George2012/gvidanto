@@ -87,7 +87,7 @@ WAIT_REASONS = (
 #: The outcomes of a run that is over: nothing of it goes on, and its final table can be made.
 FINISHED = ("successful", "externally_merged", "unverified", "stopped")
 #: The stops that say that merged work failed on the target branch.
-FAILED_STOPS = ("post_merge_failed", "target_checks_failed")
+FAILED_STOPS = ("post_merge_failed", "target_checks_failed", "successor_unclear")
 #: Who can end a wait, as the state records it (``state.WAIT_ACTORS``), in words.
 ACTOR_WORDS = {"owner": "the owner", "checks": "the checks of the repository", "reviewer": "a reviewer on GitHub",
                "service": "GitHub"}
@@ -123,6 +123,7 @@ OBSERVATIONS = {
 #: Every journal entry the module writes. A name outside this list is shown as ``other``: the
 #: journal is data, and a name somebody wrote into it is never repeated.
 EVENT_NAMES = frozenset({
+    "branch_rebased", "branch_updated", "head_taken_over", "technical_retry", "update_conflict", "update_laid_out", "update_started",
     "action_issued", "action_reissued", "action_resolved", "analysis_recorded", "analysis_requested",
     "answers_recorded", "archived", "block_rechecked", "blocked", "continued", "diagnostic_method_assigned",
     "dispute_decided", "dispute_opened", "dispute_retried", "execution_ordered", "experiment_recorded", "experiment_requested", "failure_recorded",
@@ -574,7 +575,7 @@ def _standing(state: dict[str, Any]) -> str:
     """Where a run that is not finished stands, from what it waits for."""
     wait = state["wait"]
     reason = wait["state"] if isinstance(wait, dict) else None
-    if reason == "BLOCKED" and _stop_code(wait) in FAILED_STOPS:
+    if reason in ("BLOCKED", "NEEDS_OWNER") and _stop_code(wait) in FAILED_STOPS:
         return "failed"
     return {
         "BLOCKED": "blocked",

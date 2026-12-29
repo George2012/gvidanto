@@ -261,6 +261,7 @@ def _story(state: dict[str, Any], entries: list[dict[str, Any]]) -> dict[str, An
             experiments["ran" if item.get("status") == RAN else "refused"] += 1
         replaced += sum(1 for item in _list(record.get("reviews")) if item.get("replaced") is True)
         analyses += len(_list((record.get("loop") or {}).get("analyses")))
+        analyses += len(_list((record.get("updates") or {}).get("analyses")))
     names = [str(entry.get("event")) for entry in entries]
     return {
         "titles": {str(item.get("id")): str(item.get("title") or "") for item in _list((state["plan"] or {}).get("phases"))},

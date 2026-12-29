@@ -605,7 +605,8 @@ shell, and GitHub is read and written only through REST with `gh api`.
   GitHub at the reviewed commit and type `/gvidanto:resume`, and the run
   takes the merge over, reads the checks of the merge commit and goes on; or
   close the run and start a new one with the right. A pull request merged
-  with a commit nobody reviewed is not taken over: the run stops.
+  with a commit nobody reviewed is not taken over by itself: the run stops,
+  and goes on only when you answer `accept`.
 - **Signs of cost or publication are asked about.** Before the first push the
   module reads the repository's visibility, workflows and deployments: a push
   that may start paid workflows needs the right `paid`, one that may deploy
@@ -1750,6 +1751,11 @@ followed.
 | `plan.mode` | `auto`, `fixed`, `generated` | `auto` |
 | `plan.review` | `on`, `off` | `on` |
 | `workflow.target_checks` | `auto`, `required` | `auto` |
+| `workflow.auto_update` | `on`, `off`: bring a phase up to date when the target branch moved | `on` |
+| `workflow.update_method` | `rebase`, `merge`: how a phase gets the changes of the target. Not the method of the final merge | `rebase` |
+| `workflow.max_updates` | 1 to 3: updates in a row before an expert looks | 3 |
+| `workflow.auto_recover` | `on`, `off`: try a technical fault again without you | `on` |
+| `workflow.max_recoveries` | 1 to 3: such attempts in a row for one cause | 3 |
 | `limits.same_error` | 2 to 10 | 2 |
 | `limits.fix_rounds` | 1 to 20: unsuccessful fixes before the Expert analyses | 2 |
 | `limits.after_analysis` | 0 to 10: fixes after that analysis | 1 |
@@ -1963,7 +1969,7 @@ Menu - /gvidanto:config N [VALUE]; add --project to keep the choice for this pro
   6  Report detail                           VALUE: brief | standard | detailed
   7  Advanced                                KEY VALUE; without them the list of the other settings
   8  Reset                                   KEY; without it what can be reset
-  Advanced holds: roles.<role> (manager, planner, implementer, reviewer, expert), models.return_preferred, recovery.intervals, recovery.long_interval_minutes, recovery.max_wait_days, recovery.reset_margin_minutes, recovery.max_attempts, recovery.cooldown_minutes, plan.mode, plan.review, workflow.target_checks, limits.same_error, limits.fix_rounds, limits.after_analysis, review.routing, review.prefer_different, review.second_pass, review.simple, review.normal, review.complex, review.sensitive, review.max_rounds, review.minor_rounds, review.suggestions, review.style, expert.effort, expert.specialization, expert.prefer_different, expert.max_per_dispute, expert.experiments, expert.experiment_minutes, reports.model_switches, reports.recovery_time, reports.timezone, history.retention_days, history.detail
+  Advanced holds: roles.<role> (manager, planner, implementer, reviewer, expert), models.return_preferred, recovery.intervals, recovery.long_interval_minutes, recovery.max_wait_days, recovery.reset_margin_minutes, recovery.max_attempts, recovery.cooldown_minutes, plan.mode, plan.review, workflow.target_checks, workflow.auto_update, workflow.update_method, workflow.max_updates, workflow.auto_recover, workflow.max_recoveries, limits.same_error, limits.fix_rounds, limits.after_analysis, review.routing, review.prefer_different, review.second_pass, review.simple, review.normal, review.complex, review.sensitive, review.max_rounds, review.minor_rounds, review.suggestions, review.style, expert.effort, expert.specialization, expert.prefer_different, expert.max_per_dispute, expert.experiments, expert.experiment_minutes, reports.model_switches, reports.recovery_time, reports.timezone, history.retention_days, history.detail
 
 Files (private to you, outside the project):
   user: <settings directory>/config.json (not created yet)
@@ -2060,19 +2066,72 @@ four aliases.
   base it started from; or close the run and start again with a corrected
   task; or `/gvidanto:resume` to ask a new Implementer once more.
 
-**The owner's answer.** Such a stop (`loop` or `dispute_unsettled`) takes your
-answer. The Manager shows the choices and, only after your real message,
+**The owner's answer.** Such a stop (`loop`, `dispute_unsettled` or
+`update_conflict`) takes your answer. The Manager shows the choices and, only after your real message,
 records your words and runs `answer`:
 
 | Choice | What happens |
 | --- | --- |
 | `fix` | Exactly one more fix round for the open findings or the failed checks, as the Reviewer described them; the Implementer may not dispute in it. The findings stay open until a review passes. If that round fails as well (a check fails, the review still requests changes, or the Implementer disputes), the run stops for you again, whatever the limits say, and you answer again. When the review rounds are used up, the answer adds exactly one. |
 | `stop-phase` | The phase stops; nothing of it is merged, and its pull request stays open. Archive the run and start a new one when you want to go on. |
+| `accept` | Only for a commit somebody else made (`head_unexpected`, `merged_unreviewed`, `successor_unclear`): the run goes on from exactly the commit the stop names. On the phase branch it is checked and reviewed like any other. A merge nobody reviewed is recorded as accepted by you without a review, and the target branch is checked. |
 
 By hand: `python "<plugin>/scripts/gvidanto.py" answer fix --repo "<project>"
 --revision N --note "your words"`, with the revision the stop shows. An answer
 that does not fit the stop is refused and changes nothing (P4-AC9, D-072,
 D-073).
+
+## When something changes outside the run
+
+Other people and other tools work on the same repository. After each of these
+the run goes on from fresh facts, by itself where it can, else on
+`/gvidanto:resume`:
+
+- **The target branch moved.** The run brings the phase up to date, checks it
+  again and asks for a new review: the old one was about other commits. By
+  default it rebases, which replaces its own published branch
+  `gvidanto/<run>/<phase>`. That needs the right `rewrite`, which is asked
+  with the other rights at the start (and not on its own when you gave every
+  other right with the request). The branch is replaced only from
+  exactly the commit that was read there, so nobody's commit is overwritten;
+  your target branch is never rewritten. With
+  `/gvidanto:config set workflow.update_method merge` the target is merged
+  into the branch instead and nothing is replaced. Without the right, press
+  "Update branch" on the pull request and resume.
+- **The two sides conflict.** The Implementer resolves the conflict in the
+  files that conflict; if it cannot, an expert looks, then you decide with
+  `fix` or `stop-phase`. For a file that cannot show both sides, such as an
+  image or one that a side deleted, it names the side to keep, and the
+  reviewer is told. A file your `.gitignore` hides is not overwritten by a
+  new file of the target: the run stops and names it; move it and resume.
+- **The target keeps moving.** After three updates in a row an expert looks at
+  why, and the run stops with the recommendation; `resume` allows as many
+  again.
+- **You pushed a fix to the phase branch yourself.** It is taken over, checked
+  and reviewed when it goes on from the published commit and stays inside the
+  files of the phase. For anything else the run asks: `accept` is about
+  exactly the commit named. Work of yours in the phase work tree that is
+  committed nowhere else is kept on a local branch
+  `gvidanto/<run>/kept-<commit>`; the stop and the status name it, it is
+  never pushed, and you delete it when you no longer need it.
+- **You merged or closed the pull request.** A merge of the reviewed commit is
+  taken over with who made it. A merge of a commit nobody reviewed stops the
+  run until you `accept` it. A closed pull request stops it until it is open
+  again.
+- **A check was run again.** `resume` reads the results again. After a merge a
+  failed check also counts as repaired when a later commit of the target
+  contains the merge, still holds the whole change and passes that check.
+  When part of the change is gone there, the run asks you whether that commit
+  is the repair (`accept`).
+- **GitHub or the network did not answer.** A step tries once more after ten
+  seconds and wake-ups try again, three times in a row for one cause; then
+  only your `resume` does. A merge whose answer was lost is looked up first
+  and sent at most three times in a row.
+- **Your clone is shallow.** What is missing after a merge is fetched. This
+  adds history to the clone and changes no branch and no file of yours.
+
+A race remains: the target can move between the last look and the merge, and
+GitHub's request names only the head. The check after the merge finds that.
 
 ## Run reports
 

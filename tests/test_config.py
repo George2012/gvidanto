@@ -140,6 +140,11 @@ class KeysTest(ConfigCase):
         "recovery.reset_margin_minutes": ["0", "60"],
         "workflow.merge_method": ["auto", "merge", "squash", "rebase"],
         "workflow.target_checks": ["auto", "required"],
+        "workflow.auto_update": ["on", "off"],
+        "workflow.update_method": ["rebase", "merge"],
+        "workflow.max_updates": ["1", "3"],
+        "workflow.auto_recover": ["on", "off"],
+        "workflow.max_recoveries": ["1", "3"],
         "limits.same_error": ["2", "10"],
         "limits.fix_rounds": ["1", "20"],
         "limits.after_analysis": ["0", "10"],
@@ -188,6 +193,11 @@ class KeysTest(ConfigCase):
         "recovery.reset_margin_minutes": ["61", "-1", "2m"],
         "workflow.merge_method": ["fast-forward", "SQUASH MERGE"],
         "workflow.target_checks": ["none", "optional"],
+        "workflow.auto_update": ["auto"],
+        "workflow.update_method": ["squash", "force"],
+        "workflow.max_updates": ["0", "4"],
+        "workflow.auto_recover": ["3"],
+        "workflow.max_recoveries": ["0", "4"],
         "limits.same_error": ["1", "11"],
         "limits.fix_rounds": ["0", "21"],
         "limits.after_analysis": ["-1", "11"],
@@ -1373,7 +1383,7 @@ class DisplayTest(ConfigCase):
     def test_the_first_screen_is_short_and_says_what_it_must(self) -> None:
         shown = self.show(menu=True)
         text = shown["text"]
-        self.assertLess(len(text.splitlines()), 46)  # five lines of it say how a change is reviewed (P11)
+        self.assertLess(len(text.splitlines()), 48)  # one line each for updates and experts since 0.5.0
         for part in (
             "Models           automatic: every role has an order of its own [default]",
             "roles.manager: opus > sonnet > fable [default]",
@@ -1573,6 +1583,21 @@ class DisplayTest(ConfigCase):
                               request={"merge_method": None, "target_checks": "required"},
                               loop_limits=self.resolve().loop())
         self.assertEqual(shown["run"]["differences"], [])
+
+    def test_how_a_run_updates_its_branches_is_shown_beside_the_next_run(self) -> None:
+        self.set("workflow.update_method", "merge")
+        self.set("workflow.max_recoveries", "1")
+        chosen = self.resolve().workflow()
+        self.assertEqual((chosen["update_method"], chosen["max_recoveries"], chosen["auto_update"]), ("merge", 1, True))
+        old = self.with_run(policy=self.resolve().policy(), workflow=None, grants=[],
+                            wakeups={"observed": 0, "last_at": None}, loop_limits=self.resolve().loop())
+        (found,) = [item for item in old["run"]["differences"] if item["setting"] == "updates"]
+        self.assertIn("automatic update of a phase branch off; technical recovery off", found["this_run"])
+        self.assertIn("on, by merge", found["next_run"])
+        same = self.with_run(policy=self.resolve().policy(), workflow=chosen, grants=[],
+                             wakeups={"observed": 0, "last_at": None}, loop_limits=self.resolve().loop())
+        self.assertEqual([item for item in same["run"]["differences"] if item["setting"] == "updates"], [])
+        self.assertEqual(self.stored()["schema"], 3)  # an earlier version refuses the file and does not drop the keys
 
     def test_a_run_from_before_the_policy_says_so(self) -> None:
         for fields in ({"policy": None}, {}):

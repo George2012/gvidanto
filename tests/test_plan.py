@@ -362,7 +362,7 @@ class GoalPlanTest(unittest.TestCase):
                 ("phases", 0, "permissions"),
                 ["push", "admin"],
                 ["plan.phases[0].permissions[1]: unknown right 'admin'; known: state_write, push, pull_request, merge, "
-                 "comment, deploy, paid, background, run_checks"],
+                 "comment, deploy, paid, background, run_checks, rewrite"],
             ),
             (("phases", 0, "merge_conditions"), [3], ["plan.phases[0].merge_conditions[0]: expected a non-empty text"]),
             (("phases", 0, "post_merge"), "smoke", ["plan.phases[0].post_merge: expected a list of texts"]),

@@ -50,6 +50,8 @@ class PullRequest:
     mergeable_state: str = "unknown"
     merge_commit_sha: str | None = None
     author: str | None = None
+    #: Who merged it, by login; ``None`` when it is not merged or GitHub does not say.
+    merged_by: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

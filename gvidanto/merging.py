@@ -216,11 +216,6 @@ class Merging:
                             f"{_names([author])}")
         return "; ".join(problems) or None
 
-    def _reviewed_head(self, record: dict[str, Any]) -> str | None:
-        """The head the last review round of the phase passed, with every pass it needs."""
-        passed = routing.passing_review(record)
-        return passed["head_sha"] if passed is not None else None
-
     def _merged_found(
         self, state: dict[str, Any], phase_id: str, pull: Any, now: str, *, external: bool, method: str | None
     ) -> list[dict[str, Any]]:
@@ -364,10 +359,14 @@ class Merging:
         """
         phase_id = str(pending.phase_id)
         record = state["execution"]["phases"][phase_id]
-        # A wait outside the run lasts only while the gate finds it again.
-        waited, record["waiting"] = record["waiting"], None
         # An answer about missing results counts for this look alone, whatever it finds.
         answered, record["accepted"] = record["accepted"], None
+        if record["updates"]["active"] is not None:
+            found = self._interrupted_update(state, phase_id, now)
+            if found is not None:
+                return found
+        # A wait outside the run lasts only while the gate finds it again.
+        waited, record["waiting"] = record["waiting"], None
         hub = self._hub(state)
         name = self._repo_name(state, hub)
         try:
@@ -377,21 +376,8 @@ class Merging:
         if seen is not None and seen.merged:
             foreign = self._foreign(state, phase_id, seen, name)
             if foreign is not None:
-                return [_block(state, "foreign_pr", now=now, detail=f"pull request #{seen.number}: {foreign}")]
-            reviewed = self._reviewed_head(record)
-            if seen.head_sha != reviewed:
-                detail = f"pull request #{seen.number} was merged at {_short(seen.head_sha)}, reviewed {_short(reviewed)}"
-                return [_block(state, "merged_unreviewed", now=now, detail=detail)]
-            record["merge"] = None
-            # A request of this run that was never confirmed may have arrived after the
-            # attempt was closed: then the merge is the run's own, with its method (F7).
-            key = journal.key_for("merge", phase_id, seen.head_sha) if workspace.is_commit_sha(seen.head_sha) else None
-            entry = journal.find(state, key) if key is not None else None
-            earlier = _unconfirmed_methods(entry) if entry is not None else []
-            if key is not None and earlier and entry is not None and entry["status"] != journal.DONE:
-                journal.complete(state, key, result={"sha": seen.merge_commit_sha, "found": True}, now=now)
-            return self._merged_found(state, phase_id, seen, now, external=not earlier,
-                                      method=earlier[-1] if earlier else None)
+                return [_block(state, "foreign_pr", now=now, detail=f"pull request #{seen.number}: {foreign}", recheck=True)]
+            return self._merged_outside(state, phase_id, seen, now)
         expected = self._expected(state, phase_id, name, self.clock())
 
         read: list[ciwait.Results] = []
@@ -464,6 +450,9 @@ class Merging:
             }
             record["stage"] = "MERGING"
             return [*earlier, event]
+        outside = self._after_look(state, phase_id, observed, codes, now)
+        if outside is not None:
+            return [*earlier, event, *outside]
         if kept:
             # What could be read may name another wait (a branch that requires a check and an
             # approval, with the results of the checks unread), or a refusal that only the unread
@@ -738,11 +727,10 @@ class Merging:
         foreign = self._foreign(state, phase_id, pull, name)
         if foreign is not None:
             self._back_to_gate(state, phase_id)
-            return [_block(state, "foreign_pr", now=now, detail=f"pull request #{number}: {foreign}")]
+            return [_block(state, "foreign_pr", now=now, detail=f"pull request #{number}: {foreign}", recheck=True)]
         if pull.merged:
             if pull.head_sha != head:
-                detail = f"pull request #{number} was merged at {_short(pull.head_sha)}, the gate allowed {_short(head)}"
-                return [_block(state, "merged_unreviewed", now=now, detail=detail)]
+                return self._merged_outside(state, phase_id, pull, now)
             # The same rule as at the gate and after an error: a request of this run that was
             # never confirmed may arrive late, even after a new gate decision; the merge is then
             # the run's own, with that request's method (review round 4 of P3, F1).
@@ -800,10 +788,15 @@ class Merging:
         intent: dict[str, Any] = {"pr": number, "sha": head, "method": method}
         if entry is not None and _unconfirmed_methods(entry):
             intent["unconfirmed_methods"] = _unconfirmed_methods(entry)
+        spent = self._count_request(state, number, now)
+        if spent is not None:
+            self._back_to_gate(state, phase_id)
+            return spent
         self._intend(state, key, "merge", phase_id, intent, self.clock())
         kinds, refused = self._last_look(state, phase_id, hub, name, method)
         if refused is not None:
             journal.fail(state, key, error=f"not sent: {refused}", now=self.clock())
+            self._uncount_request(state)
             self._back_to_gate(state, phase_id)
             return [{"event": "merge_not_sent", "phase": phase_id, "pr": number, "reason": refused}]
         # Reading took a moment: the run, the lock and the rights once more, right before the request.
@@ -811,9 +804,11 @@ class Merging:
         ended = self._ended_right(state, kinds)
         if ended is not None:
             journal.fail(state, key, error=f"not sent: {ended}", now=self.clock())
+            self._uncount_request(state)
             self._back_to_gate(state, phase_id)
             return [_block(state, "merge_right", now=now, detail=ended, recheck=True)]
         try:
+            self._merge_sent = True
             result = hub.merge_pull(number, sha=head, method=method)
         except GitHubError as error:
             definite = error.status is not None and 400 <= error.status < 500
@@ -928,8 +923,7 @@ class Merging:
             return self._merged_found(state, phase_id, pull, now, external=not earlier,
                                       method=earlier[-1] if earlier else None)
         if pull.merged:
-            detail = f"pull request #{number} was merged at {_short(pull.head_sha)}, the gate allowed {_short(head)}"
-            return [_block(state, "merged_unreviewed", now=now, detail=detail)]
+            return self._merged_outside(state, phase_id, pull, now)
         if not definite:
             # Not merged, as far as GitHub shows now. The next attempt reads first again.
             return [_block(state, "merge_unknown", now=now, detail=what + where, recheck=True)]
@@ -975,12 +969,13 @@ class Merging:
             return unknown(detail, record["waiting"])
         foreign = self._foreign(state, phase_id, pull, name)
         if foreign is not None:
-            return [_block(state, "foreign_pr", now=now, detail=f"pull request #{number}: {foreign}")]
+            return [_block(state, "foreign_pr", now=now, detail=f"pull request #{number}: {foreign}", recheck=True)]
         if not pull.merged:
             detail = f"pull request #{number} is {pull.state} and not merged"
             return [_block(state, "post_merge_failed", now=now, detail=detail, recheck=True)]
         if pull.head_sha != record["merge"]["head"]:
             detail = f"pull request #{number} was merged at {_short(pull.head_sha)}, reviewed {_short(record['merge']['head'])}"
+            record["updates"]["foreign"] = {"sha": pull.head_sha, "merged": True, "why": "not the reviewed commit"}
             return [_block(state, "merged_unreviewed", now=now, detail=detail)]
         merge_sha = pull.merge_commit_sha
         if not workspace.is_commit_sha(merge_sha):
@@ -990,10 +985,11 @@ class Merging:
             target_sha = workspace.fetch_target(self.project, target, runner=self.runner)
         except GitError as error:
             return unknown(error.message, record["waiting"])
-        contained = Git(str(self.project), runner=self.runner).read_raw(
-            ["merge-base", "--is-ancestor", str(merge_sha), target_sha]
-        )
-        if not contained.ok:
+        try:
+            contained, completed = self._in_target(str(merge_sha), target_sha, target)
+        except GitError as error:
+            return unknown(f"the history of {target} could not be completed: {error.message}", record["waiting"])
+        if not contained:
             detail = f"merge commit {_short(merge_sha)} is not in the history of {target} at {_short(target_sha)}"
             return [_block(state, "post_merge_failed", now=now, detail=detail, recheck=True)]
         # The remote checks of the target are those of the merge commit itself: results of the
@@ -1008,14 +1004,31 @@ class Merging:
             if results.retry_after is not None:
                 detail += f"; GitHub asks to wait {round(results.retry_after)} s before the next read"
             return unknown(detail, waited)
+        basis, known = "merge_commit", record["updates"]["target_failed"]
         if results.outcome == ciwait.FAILURE:
-            return [_block(state, "target_checks_failed", now=now, detail=f"{where}: {results.reason}", recheck=True)]
-        unconfirmed = results.outcome in (ciwait.PENDING, ciwait.AMBIGUOUS)
+            later, seen = self._successor(hub, record, results, str(merge_sha), target_sha, target)
+            record["updates"]["target_failed"] = sorted(set(results.names("failure"))) or ["(unnamed)"]
+            detail = f"{where}: {results.reason}; {seen}"
+            if later is not None and later.outcome == ciwait.PENDING:
+                return [_outside_wait(state, record, "target_checks", waited, now=now, detail=detail)]
+            if later is None:
+                asked = (record["updates"]["foreign"] or {}).get("successor") and (
+                    record["updates"]["foreign"]["sha"] == target_sha)
+                code = "successor_unclear" if asked else "target_checks_failed"
+                return [_block(state, code, now=now, detail=detail, recheck=True)]
+            basis, results = "successor", later
+        elif results.outcome == ciwait.SUCCESS and known:
+            basis = "rerun"
+        unread = results.outcome not in (ciwait.PENDING, ciwait.AMBIGUOUS, ciwait.SUCCESS)
+        unshown = unread and self._left_to_remote(state, phase_id)
+        unconfirmed = results.outcome in (ciwait.PENDING, ciwait.AMBIGUOUS) or unshown
         accepted = unconfirmed and not required and self._answer_fits(
             state, answered, "target_unconfirmed", record["merge"]["head"], results.reason
         )
         over = waited is not None and seconds_between(waited["deadline"], now) >= 0
-        if unconfirmed and not required and not accepted and (over or results.outcome == ciwait.AMBIGUOUS):
+        if unconfirmed and not required and not accepted and (
+            over or unshown or results.outcome == ciwait.AMBIGUOUS
+        ):
             # Waiting longer brings nothing: the owner sees the facts once and decides. The wait keeps its
             # deadline, so that a ``resume`` reads the results again and starts no new wait (D-129).
             record["waiting"] = waited
@@ -1031,8 +1044,16 @@ class Merging:
                                   advice=_REQUIRED_ADVICE if required else "")]
         remote = {"sha": merge_sha, "outcome": "not_confirmed" if accepted else results.outcome,
                   "reason": results.reason, "required": required}
-        with self._held(state):
-            verification, _ = self._phase_checks(state, phase_id, target_sha)
+        if basis != "merge_commit":
+            # The check failed on the merge first: it was run again there, or a later commit repaired it (D-138).
+            remote.update(basis=basis, verified_sha=target_sha if basis == "successor" else merge_sha,
+                          failed_before=list(record["updates"]["target_failed"]))
+        try:
+            with self._held(state):
+                verification, _ = self._phase_checks(state, phase_id, target_sha)
+        except GitError as error:
+            # The merge is made and confirmed: only the copy to check it in could not be made, and is made again.
+            return unknown(f"{target} at {_short(target_sha)} could not be checked out: {error.message}", waited)
         full = verification.to_dict()
         full["phase_id"] = phase_id
         full["after_merge"] = {"pr": number, "merge_sha": merge_sha, "target": target, "target_checks": remote}
@@ -1054,6 +1075,7 @@ class Merging:
         events: list[dict[str, Any]] = [{
             "event": "post_merge_checked", "phase": phase_id, "merge_sha": merge_sha, "target_sha": target_sha,
             "status": verification.status, "target_checks": remote,
+            **({"history_completed": completed} if completed else {}),
         }]
         if verification.status == verify.STATUS_FAIL:
             failed = [check["id"] for check in verification.checks if check["exit_code"] != 0]

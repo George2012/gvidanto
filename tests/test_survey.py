@@ -229,7 +229,7 @@ class ValidateSurveyTest(unittest.TestCase):
                 ("permissions_needed",),
                 ["push", "force_push"],
                 "survey.permissions_needed[1]: unknown right 'force_push'; known: state_write, push, pull_request, "
-                "merge, comment, deploy, paid, background, run_checks",
+                "merge, comment, deploy, paid, background, run_checks, rewrite",
             ),
             (("proposed_checks",), {"unit": CHECK}, "survey.proposed_checks: expected a list of checks"),
             (("proposed_checks", 0), list(CHECK), "survey.proposed_checks[0]: expected an object"),
@@ -444,7 +444,7 @@ class StoredQuestionsTest(unittest.TestCase):
         self.assertEqual(
             [item["id"] for item in questions],
             ["G-state_write", "G-push", "G-pull_request", "G-merge", "G-comment", "G-deploy", "G-paid",
-             "G-background", "G-run_checks"],
+             "G-background", "G-run_checks", "G-rewrite"],
         )
         for item in questions:
             with self.subTest(question=item["id"]):
@@ -512,8 +512,8 @@ class StoredQuestionsTest(unittest.TestCase):
         questions = survey.permission_questions(made, state.PERMISSION_KINDS, [CHECK])
         self.assertEqual([item["id"] for item in questions], ["G-state_write"])
         ordered = survey.permission_questions(made, state.PERMISSION_KINDS, [CHECK], execution_ordered=True)
-        self.assertEqual(len(ordered), 9)
-        self.assertEqual(len(survey.permission_questions(make_state(), state.PERMISSION_KINDS, [CHECK])), 9)
+        self.assertEqual(len(ordered), 10)
+        self.assertEqual(len(survey.permission_questions(make_state(), state.PERMISSION_KINDS, [CHECK])), 10)
 
     def test_nothing_is_asked_twice(self) -> None:
         made = asked_state(kinds=("push", "merge"), checks=())

@@ -103,6 +103,12 @@ class PullTest(unittest.TestCase):
         self.assertEqual((pull.mergeable_state, pull.head_repo, pull.base_repo, pull.author),
                          ("unknown", "octo/demo", "octo/demo", "octo-dev"))
 
+    def test_who_merged_a_pull_request_is_read_from_it(self) -> None:
+        for said, wanted in (({"login": "maria"}, "maria"), (None, None)):
+            merged = pull_json(state="closed", merged=True, merge_commit_sha=OTHER_SHA, merged_by=said)
+            server = Server().add("GET", "pulls/7", gh_reply(200, merged))
+            self.assertEqual(server.github.get_pull(7).merged_by, wanted)
+
     def test_a_merged_pull_request_and_a_deleted_head_repository(self) -> None:
         merged = pull_json(state="closed", merged=True, merge_commit_sha=OTHER_SHA, mergeable_state="unknown")
         merged["head"]["repo"] = None

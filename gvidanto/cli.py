@@ -325,10 +325,12 @@ def build_parser() -> argparse.ArgumentParser:
         commands,
         "answer",
         "record the owner's answer to a stop that needs the owner",
-        "For a run stopped by loop protection or by a dispute that could not be settled: fix gives the "
-        "Implementer one more fix round for what is open, stop-phase ends the phase without a merge and leaves "
-        "its pull request open. For a merged phase whose checks of the target branch never came: "
-        "accept-unconfirmed records it as done with that said, never over a failed check. For a reviewed pull request no remote check reported on: accept-unreported lets it be merged without a remote result, once. No answer approves a change, drops a finding or grants a right.",
+        "For a run stopped by loop protection, or by a dispute or a conflict that could not be settled: fix gives the "
+        "Implementer one more fix round for what is open, stop-phase ends the phase and leaves its pull request as it "
+        "is. For a commit or a merge somebody else made: accept goes on from exactly the commit the stop names. For a "
+        "merged phase whose checks of the target branch never came: accept-unconfirmed records it as done with that "
+        "said, never over a failed check. For a reviewed pull request no remote check reported on: accept-unreported "
+        "lets it be merged without a remote result, once. No answer approves a change, allows a merge, drops a finding or grants a right.",
     )
     cmd.add_argument("choice", choices=ANSWER_CHOICES, help="what the owner decided")
     cmd.add_argument("--revision", metavar="N", required=True, type=_revision, help="the revision of the stop")

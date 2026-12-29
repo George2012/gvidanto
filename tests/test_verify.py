@@ -893,7 +893,7 @@ class RefusedInputTest(VerifyCase):
         self.assertFalse(self.marker.exists())
 
     def test_a_commit_that_does_not_exist_leaves_nothing_behind(self) -> None:
-        for sha in ("0" * 40, "1" * 64):
+        for sha in ("0" * 39 + "1", "1" * 64):
             with self.subTest(length=len(sha)):
                 with self.assertRaises(errors.GitError):
                     self.run_checks([{"id": "touch", "argv": self.argv}], sha=sha)

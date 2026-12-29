@@ -167,6 +167,7 @@ class RestGitHub:
             mergeable_state=_text(data.get("mergeable_state")) or "unknown",
             merge_commit_sha=_text(data.get("merge_commit_sha")),
             author=_login(data.get("user")),
+            merged_by=_login(data.get("merged_by")),
         )
 
     @staticmethod

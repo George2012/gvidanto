@@ -962,14 +962,17 @@ def standing(state: dict[str, Any]) -> str | None:
         return "stopped"
     if wait["state"] == "PAUSED":
         return "paused"
-    if wait["state"] != "BLOCKED":
-        return None
-    return "failed" if _line(wait["observation"]).startswith(_FAILED_REASONS) else "blocked"
+    if wait["state"] in ("BLOCKED", "NEEDS_OWNER") and _line(wait["observation"]).startswith(_FAILED_REASONS):
+        return "failed"
+    return "blocked" if wait["state"] == "BLOCKED" else None
 
 
 #: The first words of the stops that say that merged work failed on the target (``report.FAILED_STOPS``).
-_FAILED_REASONS = ("the check after the merge failed", "a check of the target branch failed on the merge commit")
-#: Both are recorded as ``BLOCKED``; a pause and an ordinary block are named by the wait itself.
+_FAILED_REASONS = (
+    "the check after the merge failed", "a check of the target branch failed on the merge commit",
+    "a later commit of the target passes the checks that failed, but the change of the phase is not all there",
+)
+#: They are recorded as ``BLOCKED``, or as ``NEEDS_OWNER`` where the owner can answer; a pause and an ordinary block are named by the wait itself.
 _STANDING_TEXT = {
     "stopped": "Stopped: the owner ended the phase without a merge.",
     "failed": "Failed: what was merged does not pass on the target branch, so nothing further starts.",

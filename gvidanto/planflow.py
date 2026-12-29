@@ -388,7 +388,9 @@ class PlanFlow:
         record = records.get(current) if current is not None else None
         if record is not None and (whole or current in changed) and record["head_sha"] is not None and (
             record["stage"] in ("VERIFY", "PR", "REVIEW", "MERGE_CHECK")
+            or record["stage"] == "FIX" and (record["pending_fix"] or {}).get("source") == "conflict"
         ):
+            self._void_update(state, str(current))
             # What was checked and reviewed was measured against the plan before: it counts no more.
             back = "IMPLEMENT" if planchange.new_work(impact, str(current)) else "VERIFY"
             record["stage"], record["waiting"], record["merge"] = back, None, None

@@ -209,7 +209,9 @@ limit is recorded by the Manager or by you.
 - `git` reads and writes the remotes configured in your repository:
   `ls-remote`; `fetch` of the target branch, of the service branch when a
   run is kept there, and of a phase branch when a run is continued in
-  another checkout; `push` of the branches of a run.
+  another checkout or when somebody else pushed to it; in a shallow clone,
+  more of the history of the target branch when a merge cannot be checked
+  without it; `push` of the branches of a run.
 - `gh api` sends REST requests to the GitHub host named by the URL of your
   remote `origin`: github.com, or your GitHub Enterprise host. It reads the
   repository, its branches and their rules, pull requests, reviews, checks,
@@ -239,7 +241,9 @@ Only with a right you gave for the run, and an unanswered right counts as
 refused:
 
 - **Branches** named `gvidanto/<run>/<phase>`, with the right `push`. Never a
-  forced push, and never a push to your target branch.
+  push to your target branch. A branch of this kind is replaced only after a
+  rebase, only with the right `rewrite`, and only from exactly the commit read
+  there (`--force-with-lease` with its full SHA); no other branch ever is.
 - **Pull requests**, one per phase, created and updated, with the right
   `pull_request`. The text holds the result and the criteria of the phase,
   the commits, and the check commands with their exit codes.
@@ -317,7 +321,7 @@ module keeps out of Git through a line in `.git/info/exclude`:
 | `.gvidanto/store.lock` with its guard `.gvidanto/store.lock.break`, and with `--store-branch` `.gvidanto/branch-store.json` and `.gvidanto/branch-copy-claim` | Bookkeeping of the store: which session writes at the moment, which commit of the service branch the folder holds, and which command made that copy. The lock names its process by number and start time and the machine by a short hash. No text of yours |
 | `.gvidanto/making/`, and `.making-<phase>.json` beside a phase work tree | Which directory a command is filling right now, by which process. No text of yours |
 | `.gvidanto/quarantine/` and `.gvidanto/repairs.jsonl` | What was moved aside because the command that made it was cut off (unfinished copies of your source, old locks), and one line for each repair with the way back. Nothing removes them by itself |
-| Your repository's `.git` | Local branches `gvidanto/...`, the records of the work trees, the fetched commits, and the exclude line |
+| Your repository's `.git` | Local branches `gvidanto/...` (also `gvidanto/<run>/kept-...`, which hold work of yours that nothing else names and are never pushed), the records of the work trees, the fetched commits, and the exclude line |
 
 Your own checkout, its index and the branch you are on are never changed.
 The fallback installation, when you use it, writes the plugin's files into
