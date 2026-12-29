@@ -610,7 +610,8 @@ class Rounds:
         if not chosen.get("experiments") or not is_granted(state, "run_checks", now=now):
             refused = "the right to run checks is not in force now"
         else:
-            refused = experiments.isolation_problem(workdir, runner=self.runner)
+            with self._held(state):
+                refused = experiments.isolation_problem(workdir, runner=self.runner)
         events = []
         for asked in open_dispute.pop("requested"):
             check = planned.get(asked["check"])
@@ -619,9 +620,10 @@ class Rounds:
                          "check": asked["check"], "files": [], "exit_code": None, "timed_out": False, "counts": None,
                          "excerpt": "", "at": now}
             else:
-                found = experiments.run(self.project, open_dispute["sha"], check, asked["files"],
-                                        minutes=chosen["experiment_minutes"], workdir=workdir, runner=self.runner,
-                                        clock=self.clock)
+                with self._held(state):
+                    found = experiments.run(self.project, open_dispute["sha"], check, asked["files"],
+                                            minutes=chosen["experiment_minutes"], workdir=workdir,
+                                            runner=self.runner, clock=self.clock)
             entry = {**found, "n": len(record["experiments"]) + 1, "dispute": open_dispute["n"],
                      "finding": asked["finding"], "purpose": asked["purpose"], "sha": open_dispute["sha"]}
             record["experiments"].append(entry)

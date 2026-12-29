@@ -55,7 +55,8 @@ def minimal() -> dict:
             "roles": {"manager": ["opus", "sonnet", "fable"], "planner": ["fable", "opus", "sonnet"],
                       "implementer": ["opus", "fable", "sonnet"], "reviewer": ["fable", "opus", "sonnet"],
                       "expert": ["fable", "opus", "sonnet"]},
-            "recovery": {"auto": True, "max_attempts": 3, "cooldown_minutes": 60},
+            "recovery": {"auto": True, "max_attempts": 3, "cooldown_minutes": 60, "intervals": [30, 60, 90, 130],
+                         "long_interval_minutes": 300, "max_wait_days": 7, "reset_margin_minutes": 2},
             "reports": {"detail": "standard", "model_switches": True, "recovery_time": True},
             "review": {
                 "routing": "adaptive", "prefer_different": True, "second_pass": True, "max_rounds": 4,
@@ -70,7 +71,7 @@ def minimal() -> dict:
             },
         },
         "recovery": {"skipped": {}, "attempts": 0, "last_attempt_at": None, "exhausted": False, "manager": None,
-                     "last_models": {}},
+                     "last_models": {}, "since": None, "step": 0, "issue": None, "waited": 0},
     }
 
 
@@ -1249,6 +1250,17 @@ EARLIER_LIMITS = {"same_error": 2, "fix_rounds": 3, "after_analysis": 1}
 
 def before_schema_9(value: dict) -> dict:
     """``value`` without the fields schema 9 added: technical attempts, experiments, how experts are asked."""
+    if isinstance(value.get("policy"), dict) and isinstance(value["policy"].get("recovery"), dict):
+        for key in ("intervals", "long_interval_minutes", "max_wait_days", "reset_margin_minutes"):
+            value["policy"]["recovery"].pop(key, None)
+    if isinstance(value.get("recovery"), dict):
+        value["recovery"].pop("since", None)
+        value["recovery"].pop("step", None)
+        value["recovery"].pop("issue", None)
+        value["recovery"].pop("waited", None)
+        for skip in value["recovery"].get("skipped", {}).values():
+            for key in ("resets", "began", "regular", "waited"):
+                skip.pop(key, None)
     if isinstance(value.get("policy"), dict):
         value["policy"].pop("expert", None)
     phases = value.get("execution", {}).get("phases", {}) if isinstance(value.get("execution"), dict) else {}
@@ -1308,7 +1320,7 @@ def without_policy(value: dict) -> dict:
     value = copy.deepcopy(value)
     value["policy"] = None
     value["recovery"] = {"skipped": {}, "attempts": 0, "last_attempt_at": None, "exhausted": False,
-                         "manager": None, "last_models": {}}
+                         "manager": None, "last_models": {}, "since": None, "step": 0, "issue": None, "waited": 0}
     return value
 
 
@@ -1850,6 +1862,7 @@ class OperationsAndLeaseTest(Base):
         current["policy"]["roles"] = {"manager": None, "planner": None, "implementer": ["sonnet"], "reviewer": None,
                                       "expert": None}
         current["policy"]["review"] = None
+        current["policy"]["recovery"].update(intervals=None, reset_margin_minutes=0)  # the rule it was started with
         if not policy:
             current = without_policy(current)
         old = before_schema_8(copy.deepcopy(current))
@@ -2037,9 +2050,9 @@ class OperationsAndLeaseTest(Base):
             (lambda v: v["recovery"].update(last_attempt_at="soon"), "recovery.last_attempt_at:"),
             (lambda v: v["recovery"].update(skipped={"gpt": {}}), "recovery.skipped.gpt:"),
             (lambda v: v["recovery"].update(skipped={"opus": {"reason": "tired", "at": NOW, "until": None,
-                                                              "tries": 0}}), "recovery.skipped.opus.reason:"),
+                                                              "tries": 0, "resets": 0, "began": None, "regular": None, "waited": 0}}), "recovery.skipped.opus.reason:"),
             (lambda v: v["recovery"].update(skipped={"opus": {"reason": "limit", "at": NOW, "until": "x",
-                                                              "tries": 0}}), "recovery.skipped.opus.until:"),
+                                                              "tries": 0, "resets": 0, "began": None, "regular": None, "waited": 0}}), "recovery.skipped.opus.until:"),
             (lambda v: v["recovery"].update(manager={"model": "gpt", "source": "hook", "session": None, "at": NOW}),
              "recovery.manager.model:"),
             (lambda v: v["recovery"].update(manager={"model": "opus", "source": "guess", "session": None,

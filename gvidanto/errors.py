@@ -131,6 +131,26 @@ class StoreConflict(StateError):
     code = "STORE_CONFLICT"
 
 
+class WorkStopped(StoreConflict):
+    """The run moved while the module worked on it: the work ends, and the run is read again."""
+
+
+class WorkHalted(Exception):
+    """The work of the module cannot go on while a program runs for it; ``error`` says why.
+
+    The run moved (:class:`WorkStopped`), another manager holds it
+    (:class:`LeaseHeld`), or the lease ended because the store refused every
+    save (the error of the store). It carries that past whatever started the
+    program: it is no :class:`GvidantoError` on purpose, so nobody on the way
+    records it as a result of the program. The engine raises ``error`` in its
+    place.
+    """
+
+    def __init__(self, error: BaseException) -> None:
+        super().__init__(str(error))
+        self.error = error
+
+
 class LeaseHeld(StateError):
     """Another manager holds the lock of the run and it has not expired."""
 

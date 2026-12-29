@@ -827,7 +827,9 @@ class Doctor:
         report.add(Capability(
             "recovery.usage_credits", "recovery", "Paid usage credits", NOT_RUN,
             "not readable by a plugin: whether extra usage is switched on is the owner's setting (Claude settings, "
-            "Usage; `/usage-credits` in Claude Code). Gvidanto never enables, requests or spends paid credits, and a "
+            "Usage; `/usage-credits` in Claude Code). Warning: while it is on, the host itself may go on past a "
+            "limit at a cost, and Gvidanto neither sees nor stops that; switch it off there before a run works "
+            "unattended. Gvidanto never enables, requests or spends paid credits, and a "
             "model that would need them is passed over for the rest of the run when it is recorded (`limit --model "
             "ALIAS --reason paid`)",
             unverified=True,

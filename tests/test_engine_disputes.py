@@ -9,6 +9,7 @@ import contextlib
 import copy
 import json
 import os
+import sys
 import unittest
 from pathlib import Path
 from typing import Any
@@ -33,10 +34,11 @@ from _engine_support import (  # noqa: F401  (setUpModule is called by unittest)
 from _support import real_git
 
 from gvidanto import engine as engine_module
-from gvidanto import experiments, fileops, lease, routing
+from gvidanto import experiments, fileops, lease, proc, routing
 from gvidanto import state as state_module
 from gvidanto.blocks import BLOCKS
-from gvidanto.errors import StateError, ValidationError
+from gvidanto.clock import seconds_between
+from gvidanto.errors import GitError, LeaseHeld, StateError, ValidationError
 
 LOGIN = BYE + "\n\ndef login(name, password):\n    return bool(name and password)\n"
 CRITICAL = dict(FINDING, severity="critical", category="security", impact="everyone can log in")
@@ -413,8 +415,8 @@ class ExpertBriefTest(Disputes):
         self.assertNotIn("Your field here", brief(result))
 
 
-class ExperimentTest(Disputes):
-    """An expert asks for a test; the module runs it only in a proven isolated copy and decides nothing by it."""
+class Experiments(Disputes):
+    """Runs up to an expert who may ask for a test."""
 
     ASKED = {"finding": "R1", "check": "unit", "purpose": "whether bye greets",
              "files": [{"path": "tests/test_try.py", "content": "print('TRIED')\n"}]}
@@ -434,6 +436,10 @@ class ExperimentTest(Disputes):
                 "files": [{"path": item["path"], "sha256": "0" * 64} for item in files], "exit_code": 0,
                 "timed_out": False, "counts": None, "excerpt": "the experiment printed TRIED", "isolation": "bubblewrap",
                 "at": self.clock(), "duration_s": 0.1}
+
+
+class ExperimentTest(Experiments):
+    """An expert asks for a test; the module runs it only in a proven isolated copy and decides nothing by it."""
 
     def test_the_result_goes_to_a_fresh_expert_who_may_quote_it(self) -> None:
         first = self.to_expert()
@@ -513,6 +519,75 @@ class ExperimentTest(Disputes):
                 mock.patch.object(experiments, "run", side_effect=self.fake_run):
             result = self.step()
         self.assertEqual((result.action["action"], len(self.record()["experiments"])), ("DISPUTE", 1))
+
+
+class LongExperimentTest(Experiments):
+    """Three experiments may last longer than the lease: it is kept as during the agreed checks (F23)."""
+
+    SLOW = [sys.executable, "-c", "import time; time.sleep(0.8); print('TRIED')"]
+
+    def submitted(self, minutes: float, then: Any = None, save: Any = None) -> Any:
+        """Hand in a report that asks for three experiments; ``minutes`` pass between two beats of what runs."""
+        result = self.to_expert()
+        said = expert_report(result.action["inputs"], "inconclusive",
+                             experiments=[dict(copy.deepcopy(self.ASKED), purpose=f"try {n}") for n in range(3)])
+        engine = self.engine(session="session-one")
+        self.clock.advance(lease.AGENT_SECONDS)
+        renew, real, self.beats, self.goes = engine._renew, engine.store.save, [], []
+        perform = engine._experiment
+
+        def experiment(*args: Any) -> Any:
+            self.goes.append(True)
+            return perform(*args)
+
+        def beat(state: dict[str, Any], saved: dict[str, Any]) -> None:
+            self.clock.advance(minutes * 60)
+            self.beats.append(True)
+            if then is not None:
+                then(len(self.beats))
+            renew(state, saved)
+
+        engine._renew, engine._experiment = beat, experiment
+        engine.store.save = lambda state, **options: (save if save and self.beats else real)(state, **options)
+        with mock.patch.object(proc, "BEAT_SECONDS", 0.05), \
+                mock.patch.object(experiments, "isolation_problem", return_value=None), \
+                mock.patch.object(experiments, "sandbox_argv", return_value=self.SLOW):
+            return self.note(engine.submit("DISPUTE", result.action["expected_revision"], json.dumps(said)))
+
+    def test_the_lease_is_kept_over_all_experiments(self) -> None:
+        refused = []
+
+        def other(count: int) -> None:
+            if count > 1:
+                with self.assertRaises(LeaseHeld):
+                    self.engine(session="session-two").step()
+                refused.append(True)
+
+        began = self.clock()
+        second = self.submitted(8, then=other)
+        self.assertEqual(second.action["action"], "DISPUTE")
+        self.assertEqual([item["status"] for item in self.record()["experiments"]], ["ran"] * 3)
+        self.assertGreater(seconds_between(began, self.clock()), lease.AGENT_SECONDS + lease.DEFAULT_SECONDS)
+        self.assertTrue(refused)
+        self.assertEqual((len(self.goes), self.state()["lease"]["owner"]), (1, "session-one"))
+
+    def test_a_pause_stops_an_experiment_and_is_no_result_of_it(self) -> None:
+        def pause(count: int) -> None:
+            if count == 2:
+                self.engine(session="owner-shell").pause()
+
+        done = self.submitted(8, then=pause)
+        self.assertEqual((done.action["action"], self.state()["pause_requested"]), ("NONE", True))
+        self.assertEqual((self.record()["experiments"], self.events("experiment_recorded")), ([], []))
+
+    def test_a_store_that_stays_unwritable_ends_the_experiments_with_its_own_error(self) -> None:
+        def declined(state: dict[str, Any], **options: Any) -> Any:
+            raise GitError("push declined")
+
+        with self.assertRaises(GitError) as caught:
+            self.submitted(8, save=declined)
+        self.assertEqual((str(caught.exception), len(self.goes)), ("push declined", 1))
+        self.assertEqual((self.record()["experiments"], self.events("experiment_recorded")), ([], []))
 
 
 class FileOperationTest(Disputes):

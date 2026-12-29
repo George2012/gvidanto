@@ -1100,7 +1100,8 @@ def upgrade(value: Any) -> Any:
             value["schema"] = 7
             # Nothing is added to a run under way: it names no model and recovers from no limit by itself.
             value["policy"] = None
-            value["recovery"] = models.new_recovery()
+            value["recovery"] = {key: item for key, item in models.new_recovery().items()
+                                 if key not in ("since", "step", "issue", "waited")}  # those came with schema 9
             if limit is not None:
                 value["limit"] = {**limit, "scope": "unknown", "source": "owner", "session": None}
     if isinstance(value, dict) and value.get("schema") == 7:
@@ -1135,14 +1136,36 @@ def _to_schema_9(value: dict[str, Any]) -> dict[str, Any]:
     phases = execution.get("phases") if isinstance(execution, dict) else None
     if not isinstance(phases, dict) or not all(isinstance(item, dict) for item in phases.values()):
         return value
-    policy = value.get("policy")
-    if any({"technical", "experiments"} & set(item) for item in phases.values()) or (
+    policy, recovery = value.get("policy"), value.get("recovery")
+    rules = policy.get("recovery") if isinstance(policy, dict) else None
+    added = {"intervals", "long_interval_minutes", "max_wait_days", "reset_margin_minutes"}
+    if isinstance(rules, dict) and added & set(rules) or isinstance(recovery, dict) and (
+        {"since", "step", "issue", "waited"} & set(recovery)
+    ) or any({"technical", "experiments"} & set(item) for item in phases.values()) or (
         isinstance(policy, dict) and "expert" in policy
     ):
         return value
+    if isinstance(policy, dict) and isinstance(rules, dict):
+        # A run under way keeps when it tries a limit again: one waiting time, a fixed number of times.
+        value = {**value, "policy": {**policy, "recovery": {
+            **rules, "intervals": None,
+            "long_interval_minutes": models.RECOVERY_DEFAULTS["long_interval_minutes"],
+            "max_wait_days": models.RECOVERY_DEFAULTS["max_wait_days"], "reset_margin_minutes": 0,
+        }}}
+    if isinstance(recovery, dict):
+        skipped = recovery.get("skipped")
+        if isinstance(skipped, dict):
+            skipped = {
+                key: {**item, "resets": 0, "began": None, "regular": None, "waited": 0}
+                if isinstance(item, dict) and not {"resets", "began", "regular", "waited"} & set(item) else item
+                for key, item in skipped.items()
+            }
+        value = {**value, "recovery": {
+            **recovery, "skipped": skipped, "since": None, "step": 0, "issue": None, "waited": 0,
+        }}
     phases = {key: {**item, "technical": None, "experiments": []} for key, item in phases.items()}
     if isinstance(policy, dict):
-        value = {**value, "policy": {**policy, "expert": None}}  # disputes are settled as before
+        value = {**value, "policy": {**value["policy"], "expert": None}}  # disputes are settled as before
     return {**value, "schema": 9, "execution": {**execution, "phases": phases}}
 
 
