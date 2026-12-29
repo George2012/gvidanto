@@ -2003,7 +2003,8 @@ So that a run can be read without Gvidanto, the module also writes it down:
 - `history.detail full` adds the command lines and directories of the checks
   and of experiments, and what an experiment printed,
   which may name places on your computer; `standard`, the default, leaves
-  them out.
+  them out and writes `<project>`, `<home>` and `<path>` for the places that
+  stand in other texts.
 
 **On the service branch.** A run with the local store writes its history in
 this checkout and nowhere else. With `--store-branch` the history goes into

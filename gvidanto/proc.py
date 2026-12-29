@@ -903,9 +903,14 @@ def _is_still(pid: int, seen: _Seen) -> bool:
 def _signal_one(pid: int, seen: _Seen, number: int) -> None:
     """Send a signal to exactly the process that was seen, never to a later one with its number."""
     handle = None
-    try:
-        if hasattr(os, "pidfd_open"):  # Linux: what the handle names cannot change between the look and the signal
+    if hasattr(os, "pidfd_open"):  # Linux: what the handle names cannot change between the look and the signal
+        try:
             handle = os.pidfd_open(pid)
+        except ProcessLookupError:
+            return  # it is gone
+        except OSError:
+            pass  # an older kernel, or a sandbox that does not offer it: the start time is compared alone
+    try:
         if _is_still(pid, seen):
             if handle is not None:
                 signal.pidfd_send_signal(handle, number)

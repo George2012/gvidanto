@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-import _support  # noqa: F401
+import _support
 from gvidanto import clock, textutil
 
 from _support import FakeClock
@@ -128,6 +128,40 @@ class RedactTest(unittest.TestCase):
         ):
             with self.subTest(text=text):
                 self.assertEqual(textutil.redact(text), text)
+
+    def test_a_token_right_after_something_written_out_is_masked(self):
+        """``\\n`` ends with a letter: that made the token after it look like the end of a name."""
+        body = "Ab1" * 12
+        for token in ("ghp_" + body, "github_pat_" + body):
+            for before in ("\\n", "\\t", "\\x0b", "%2F", "%0A", "\\r\\n", "\\u000a", "x", "KEY", "9", "_", " ", ""):
+                with self.subTest(before=before, prefix=token[:5]):
+                    self.assertEqual(textutil.redact(before + token + '"'), before + textutil.MASK + '"')
+        # One case and no digit is still a token where nothing stands before it.
+        self.assertEqual(textutil.redact("ghp_" + "a" * 20), textutil.MASK)
+
+    def test_what_is_hidden_is_seen_where_it_is_written_out(self):
+        secret = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2"
+        for hidden in ("\\u200b", "\\u200D", "\\u00ad", "\\xad", "\\x00", "\\ufeff", "\\U0000200b", "\\U000e0041",
+                       "\\udb40\\udc41", "\\u001b[0m", "\\x1b[1;31m", "\\u001b", "\\u202e", "\\ufe0f"):
+            with self.subTest(hidden=hidden):
+                text = "a " + secret[:9] + hidden + secret[9:]
+                self.assertEqual(textutil.redact(text), "a " + textutil.MASK)
+
+    def test_the_names_of_this_repository_are_no_secrets(self):
+        import re
+
+        names = set()
+        for folder, pattern in (("gvidanto", "*.py"), ("tests", "*.py"), ("docs", "*.md"), ("skills", "*/SKILL.md")):
+            for path in (_support.ROOT / folder).glob(pattern):
+                names |= set(re.findall(r"[A-Za-z][A-Za-z0-9_]{2,}", path.read_text(encoding="utf-8")))
+        ordinary = {name for name in names if not name.startswith(("ghp_", "ghs_", "gho_", "ghu_", "ghr_", "github_pat_"))
+                    and not re.search(r"gh[pousr]_[A-Za-z0-9]*[0-9]", name)}
+        self.assertGreater(len(ordinary), 10_000)
+        words = [name for name in ordinary if name.isalpha() and name.islower() and len(name) >= 16]
+        self.assertGreater(len(words), 5)
+        for name in [*ordinary, *(before + word for before in ("highs_", "laughs_", "sighs_") for word in words)]:
+            if textutil.redact(name) != name:
+                self.fail(f"masked: {name}")
 
     def test_a_long_output_costs_little_more_than_itself(self):
         """The places of what is hidden are kept, not one number for every character (measured with tracemalloc)."""

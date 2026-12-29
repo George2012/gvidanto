@@ -180,6 +180,49 @@ class ExportTest(HistoryCase):
                 self.assertNotIn(b"<img", made["REPORT.md"])
                 self.assertNotIn("\u202e".encode(), made["REPORT.md"])
 
+    def test_the_standard_detail_names_no_place_of_the_computer(self) -> None:
+        places = (("/home/some body/project", "<project>"), ("/home/some body", "<home>"))
+        said = {
+            "bwrap: Can't bind mount /oldroot/home/x/.gvidanto on /newroot/work: Permission denied":
+                "bwrap: Can't bind mount <path> on <path>: Permission denied",
+            "no file '/srv/with space/a.txt'": "no file <path>",
+            r"cannot open C:\Users\Some\a.txt, D:/x/y": "cannot open <path> <path>",
+            r"share \\server\part\a": "share <path>", "see file:///srv/a/b now": "see <path> now",
+            "in /home/some body/project/.gvidanto/run": "in <project>/.gvidanto/run",
+            "in /home/some body/other": "in <home>/other", "in /home/some bodyguard/x": "in <path> bodyguard/x",
+            # No place on a computer.
+            "continue with /gvidanto:resume": "continue with /gvidanto:resume",
+            "https://github.com/example/reports/pull/3 and/or a/b": "https://github.com/example/reports/pull/3 and/or a/b",
+            ".gvidanto/projects/x and src/app.py": ".gvidanto/projects/x and src/app.py",
+        }
+        for text, expected in said.items():
+            with self.subTest(text=text):
+                self.assertEqual(history._placeless({"reason": text}, places), {"reason": expected})
+        # What a person or an agent wrote keeps what is no place of this computer.
+        finding = {"impact": "GET /api/users/all fails in /home/some body/project/a.py"}
+        self.assertEqual(history._placeless(finding, places), {"impact": "GET /api/users/all fails in <project>/a.py"})
+        state = run()
+        record = state_module.new_phase_exec()
+        record["verifications"] = [{"sha": "2" * 40, "status": "FAIL", "at": T0, "reason": "no /srv/a/b", "checks": []}]
+        record["loop"]["failures"] = [{"source": "verify", "errors": [{"label": "cannot read /srv/a/b"}]}]
+        record["experiments"] = [{"n": 1, "status": "refused", "reason": "no /srv/a/b"}]
+        state["execution"]["phases"] = {"P1": record}
+        journal = json.dumps({"event": "blocked", "observation": "not at /srv/a/b"}).encode() + b"\n"
+        for detail, shown in (("standard", False), ("full", True)):
+            state["history"]["detail"] = detail
+            with mock.patch.object(history, "validate_state", side_effect=lambda value: value), \
+                    mock.patch("gvidanto.report.validate_state", side_effect=lambda value: value):
+                _, made, _ = history.files_of(json.dumps(state).encode(), journal, status="active", now=T0, places=places)
+            for name in ("diagnostics/P1-checks.json", "experts/P1-experiment-1.json", "events.jsonl"):
+                with self.subTest(detail=detail, name=name):
+                    self.assertEqual(b"/srv/a/b" in made[name], shown)
+
+    def test_a_run_never_names_its_own_project_directory(self) -> None:
+        self.store.create(run(request_text=f"Work in {self.project}"), events=[
+            {"event": "run_started", "reason": f"found {self.project}/a"}])
+        for name, data in files(self.root / "history").items():
+            self.assertNotIn(str(self.project).encode(), data, name)
+
     def test_the_copy_of_the_journal_passes_the_redaction_of_this_version(self) -> None:
         """An entry an earlier version let through is masked in the copy; the line says so, the record is not changed."""
         good = json.dumps({"event": "run_started", "seq": 1})

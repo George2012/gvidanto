@@ -642,7 +642,8 @@ class LocalStore:
                         if left.partition("_")[2] == name:
                             history.discard(area, left)
                     continue
-                folder, files, _ = history.files_of(state, journal, status=status, now=now)
+                folder, files, _ = history.files_of(
+                    state, journal, status=status, now=now, places=history.local_places(self.root.parent))
                 history.apply(area, folder, files, now=now)
             except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError, GvidantoError):
                 # A run whose records cannot be read, or whose folder cannot be written, gets none; the others do.

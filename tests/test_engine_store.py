@@ -311,8 +311,22 @@ class BranchStoreTest(Scenario):
             with self.assertRaises(ProjectError) as caught:
                 self.engine().pause()
         self.assertIn("could not be read", str(caught.exception))
+        self.assertIn("could not be read (GitHub did not answer)", str(caught.exception))
         self.assertIn("Run the command again when GitHub answers", str(caught.exception))
-        self.assertNotIn("--store-public", str(caught.exception))
+        self.assertIn("/gvidanto:pause --store-public", str(caught.exception))
+        limited = errors_module.RateLimited("API rate limit exceeded", status=403, retry_after=120)
+        with mock.patch.object(type(self.engine().github), "repo_facts", side_effect=limited):
+            for call, way in ((lambda: self.engine().archive({"quote": "x"}), "archive --store-public"),
+                              (lambda: self.engine().limit(), None)):
+                with self.assertRaises(ProjectError) as caught:
+                    call()
+                self.assertIn("(API rate limit exceeded)", str(caught.exception))
+                self.assertIn("Run the command again in 120 s, as GitHub asks", str(caught.exception))
+                self.assertEqual(caught.exception.detail["retry_after"], 120)
+                if way is not None:
+                    self.assertIn(way, str(caught.exception))
+                else:
+                    self.assertNotIn("--store-public", str(caught.exception))
         self.assertEqual((self.head(), self.state()["revision"]), (before, revision))
         self.engine().pause()
         self.assertIs(self.state()["pause_requested"], True)

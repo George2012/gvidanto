@@ -156,7 +156,46 @@ def _clean(value: Any) -> Any:
     return value
 
 
-def _json(value: Any) -> bytes:
+#: Fields that hold what a program or the module said about an error: a place on the computer stands in them often.
+_SAID = frozenset({"reason", "error", "errors", "observation", "detail"})
+#: An absolute path: in quotes with the spaces it may hold; with a drive; of a network share; below the root with
+#: at least two names, so that ``/gvidanto:resume`` is none. What stands inside an address or a word is not one.
+_ABSOLUTE = re.compile(
+    r"""(?P<quote>['"`])(?:/[^/'"`\n]+/|[A-Za-z]:[\\/]|\\\\)[^'"`\n]*(?P=quote)"""
+    r"""|(?<![A-Za-z0-9])[A-Za-z]:[\\/][^\s'"`<>|]*|(?<![\w\\])\\\\[^\s\\'"`]+\\[^\s'"`<>|]*"""
+    r"""|file://[^\s'"`<>]+|(?<![\w/:.~>%-])/[^\s/'"`<>|:;,()\[\]{}]+/[^\s'"`<>|:;,()\[\]{}]*"""
+)
+
+
+def local_places(project: Path) -> tuple[tuple[str, str], ...]:
+    """The places on this computer an export must not name, with what stands for each, the longest first."""
+    found = {}
+    for place, name in ((os.path.expanduser("~"), "<home>"), (project, "<project>")):
+        for form in {str(place), os.path.realpath(place)}:
+            if len(form) > 3:  # not the root of a drive
+                found.update({form: name, form.replace("\\", "/"): name})
+    return tuple(sorted(found.items(), key=lambda item: -len(item[0])))
+
+
+def _placeless(value: Any, places: Iterable[tuple[str, str]], *, said: bool = False) -> Any:
+    """A copy without the places of this computer; ``said``: without any absolute path.
+
+    What a reviewer or an expert wrote keeps other paths: ``/api/users`` is
+    an address of the product there.
+    """
+    if isinstance(value, str):
+        for place, name in places:
+            if place in value:  # and not the beginning of a longer name
+                value = re.sub(re.escape(place) + r"(?![\w-])", lambda _, put=name: put, value)
+        return _ABSOLUTE.sub("<path>", value) if said else value
+    if isinstance(value, dict):
+        return {key: _placeless(item, places, said=said or key in _SAID) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_placeless(item, places, said=said) for item in value]
+    return value
+
+
+def _bytes(value: Any) -> bytes:
     return dump_json(_clean(value)).encode("utf-8")
 
 
@@ -168,11 +207,12 @@ def _name(value: Any) -> str:
     return _UNSAFE.sub("-", str(value)).strip("-")[:40] or "x"
 
 
-def _journal_copy(journal: bytes) -> tuple[bytes, int]:
+def _journal_copy(journal: bytes, places: Iterable[tuple[str, str]] | None) -> tuple[bytes, int]:
     """The journal as the export holds it, and in how many lines something was masked once more.
 
     The entries were redacted when they were written, by the rules of that
-    version. A line without anything to mask is copied byte for byte.
+    version. With ``places`` it names no place of this computer either. A
+    line without anything to mask is copied byte for byte.
     """
     lines, changed = [], 0
     for line in journal.decode("utf-8", "replace").split("\n"):
@@ -181,10 +221,10 @@ def _journal_copy(journal: bytes) -> tuple[bytes, int]:
         except (ValueError, RecursionError):
             entry = None
         if isinstance(entry, dict):
-            clean = _clean(entry)
+            clean = _clean(entry) if places is None else _placeless(_clean(entry), places)
             fresh = line if clean == entry else json.dumps(clean, ensure_ascii=False, sort_keys=True)
         else:
-            fresh = redact(line)  # a damaged line is text
+            fresh = redact(line) if places is None else _placeless(redact(line), places, said=True)
         changed += fresh != line
         lines.append(fresh)
     return ("\n".join(lines).encode("utf-8"), changed) if changed else (journal, 0)
@@ -237,8 +277,16 @@ def _story(state: dict[str, Any], entries: list[dict[str, Any]]) -> dict[str, An
     }
 
 
-def _records(state: dict[str, Any], *, full: bool) -> dict[str, bytes]:
-    """The reports of the reviewers and the experts, and what the checks showed, one file each."""
+def _records(state: dict[str, Any], places: Iterable[tuple[str, str]] | None) -> dict[str, bytes]:
+    """The reports of the reviewers and the experts, and what the checks showed, one file each.
+
+    ``places`` is given for the standard detail, which names no place of this computer; ``None`` for the full one.
+    """
+    full = places is None
+
+    def _json(value: Any) -> bytes:
+        return _bytes(value if full else _placeless(_clean(value), places or ()))
+
     found: dict[str, bytes] = {}
     for phase_id, record in state["execution"]["phases"].items():
         place = _name(phase_id)
@@ -293,7 +341,7 @@ def _records(state: dict[str, Any], *, full: bool) -> dict[str, bytes]:
 
 def _diagnostics(state: dict[str, Any], entries: list[dict[str, Any]], run: dict[str, Any]) -> bytes:
     """Stops, refused results and writes to GitHub: codes, times and counts, no path and no output of a program."""
-    return _json({
+    return _bytes({
         "stops": [{"at": entry.get("at"), "code": entry.get("code")} for entry in entries
                   if entry.get("event") == "blocked"],
         "refused_results": [{"at": entry.get("at"), "action": entry.get("action"), "phase": entry.get("phase"),
@@ -323,8 +371,14 @@ def read_report(data: bytes | None) -> dict[str, Any] | None:
     return value if ok else None
 
 
-def files_of(state_data: bytes, journal: bytes, *, status: str, now: str) -> tuple[str, dict[str, bytes], dict[str, Any]]:
-    """The folder of a run, the files of its export and its report, from the records as they are stored."""
+def files_of(
+    state_data: bytes, journal: bytes, *, status: str, now: str, places: Iterable[tuple[str, str]] = ()
+) -> tuple[str, dict[str, bytes], dict[str, Any]]:
+    """The folder of a run, the files of its export and its report, from the records as they are stored.
+
+    ``places`` are those of :func:`local_places`: the standard detail names
+    none of them, and no absolute path in what was said about an error.
+    """
     state = validate_state(upgrade(json.loads(state_data.decode("utf-8"))))
     entries, _ = report.journal(journal)
     run = report.analyse(
@@ -334,7 +388,8 @@ def files_of(state_data: bytes, journal: bytes, *, status: str, now: str) -> tup
     )
     if not run["readable"]:
         raise ValueError("the records of the run cannot be read")
-    copied, masked = _journal_copy(journal)
+    hidden = None if state["history"]["detail"] == "full" else tuple(places)
+    copied, masked = _journal_copy(journal, hidden)
     story = _story(state, entries)
     finished = completed_at(state, entries)
     value: dict[str, Any] = _clean({
@@ -353,7 +408,9 @@ def files_of(state_data: bytes, journal: bytes, *, status: str, now: str) -> tup
         "report": run,
         "story": story,
     })
-    files = _records(state, full=state["history"]["detail"] == "full")
+    if hidden is not None:
+        value = _placeless(value, hidden)
+    files = _records(state, hidden)
     files["events.jsonl"] = copied
     files["diagnostics/run.json"] = _diagnostics(state, entries, run)
     zone = zones.resolve(state["timezone"]) if state["timezone"] not in (None, zones.LOCAL) else zones.UTC

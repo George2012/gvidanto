@@ -922,6 +922,28 @@ class TimeoutTest(unittest.TestCase):
         proc._signal_one(other.pid, seen, signal.SIGKILL)
         self.assertIsNotNone(other.wait(10))
 
+    @unittest.skipUnless(hasattr(os, "pidfd_open"), "handles of processes exist on Linux only")
+    def test_without_handles_of_processes_the_start_time_is_compared_alone(self) -> None:
+        import signal
+
+        def spawn() -> Any:
+            other = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+            self.addCleanup(other.wait)
+            self.addCleanup(other.kill)
+            return other, proc._listed(other.pid)[other.pid]
+
+        other, seen = spawn()
+        with unittest.mock.patch.object(proc.os, "pidfd_open", side_effect=PermissionError(1, "not offered")):
+            proc._signal_one(other.pid, proc._Seen(seen.parent, seen.group, seen.session, "earlier"), signal.SIGKILL)
+            time.sleep(0.2)
+            self.assertIsNone(other.poll())
+            proc._signal_one(other.pid, seen, signal.SIGKILL)
+        self.assertIsNotNone(other.wait(10))
+        with unittest.mock.patch.object(proc.os, "pidfd_open", side_effect=ProcessLookupError(3, "gone")), \
+                unittest.mock.patch.object(proc.os, "kill") as kill:
+            proc._signal_one(other.pid, seen, signal.SIGKILL)
+        kill.assert_not_called()
+
     @unittest.skipIf(os.name == "nt", "a signal from outside is a POSIX matter")
     def test_a_signal_held_while_a_start_failed_is_not_lost(self) -> None:
         import signal

@@ -23,6 +23,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
+import math
 import os
 import re
 import secrets
@@ -30,9 +31,11 @@ from pathlib import Path
 from typing import Any, Callable, Iterator
 
 from gvidanto import ghapi, history, proc
+from gvidanto.ciwait import asked_wait
 from gvidanto.clock import Clock, utc_now
 from gvidanto.errors import (
     GitError,
+    GitHubError,
     GvidantoError,
     NoActiveRun,
     ProjectError,
@@ -172,16 +175,17 @@ class BranchStore(LocalStore):
         clock: Clock = utc_now,
         runner: proc.Runner = proc.run,
         repo: tuple[str, str] | None = None,
-        private: Callable[[dict[str, Any]], bool | None] | None = None,
+        private: Callable[[dict[str, Any]], bool] | None = None,
     ) -> None:
         super().__init__(root, clock)
         self.project = str(project)
         #: Host and repository of the GitHub run this store belongs to, when it is known at the start.
         self.repo = repo
-        #: Asks whether the repository of a run (``repo`` of its state) is private now; ``None`` when that
-        #: cannot be read. Without it, nothing is known and nothing is asked.
+        #: Asks whether the repository of a run (``repo`` of its state) is private now, and raises the error of
+        #: GitHub when that cannot be read. Without it, nothing is known and nothing is asked.
         self._private = private
         self._private_now: list[bool | None] = []
+        self._unread: GvidantoError | None = None
         self.remote = remote
         self.branch = store_branch(target)
         self._git = Git(self.project, runner=runner, timeout=REMOTE_TIMEOUT)
@@ -252,7 +256,12 @@ class BranchStore(LocalStore):
     def _is_private(self, repo: Any) -> bool | None:
         """Whether the repository is private now, read once for each change set."""
         if not self._private_now:
-            known = self._private(repo) if self._private is not None and isinstance(repo, dict) else None
+            known, self._unread = None, None
+            if self._private is not None and isinstance(repo, dict):
+                try:
+                    known = self._private(repo)
+                except GvidantoError as error:
+                    self._unread = error
             self._private_now.append(known)
         return self._private_now[0]
 
@@ -299,18 +308,26 @@ class BranchStore(LocalStore):
         if private is True:
             return
         lost = "nothing was written and nothing is lost, the run stands at its last saved step"
-        if private is None:
-            raise ProjectError(
-                f"whether the repository is private could not be read, so the records of this run on {self.branch} "
-                f"might become public: {lost}. Run the command again when GitHub answers",
-                detail={"problems": ["visibility: it could not be read"]},
-            )
-        accept = {
+        own = {
             "pause": "pause the run with --store-public (/gvidanto:pause --store-public); it is then paused and "
             "nothing else happens",
             "archive": "close the run with archive --store-public; it is then closed and nothing else happens",
-        }.get(self.asked, "resume the run with --store-public (/gvidanto:resume --store-public), which goes on with "
-              "it; pause and archive take the same option and do nothing else")
+        }.get(str(self.asked))
+        if private is None:
+            error = self._unread
+            said = f" ({error.message})" if error is not None else ""
+            asked = asked_wait(error) if isinstance(error, GitHubError) else None
+            again = "when GitHub answers" if asked is None else f"in {math.ceil(asked)} s, as GitHub asks"
+            raise ProjectError(
+                f"whether the repository is private could not be read{said}, so the records of this run on "
+                f"{self.branch} might become public: {lost}. Run the command again {again}"
+                + (f". Or accept that the request, the plan and the reviews may be public: {own}" if own else ""),
+                detail={"problems": ["visibility: it could not be read"],
+                        "retry_after": None if asked is None else math.ceil(asked)},
+            )
+        accept = own or (
+            "resume the run with --store-public (/gvidanto:resume --store-public), which goes on with it; pause and "
+            "archive take the same option and do nothing else")
         raise ProjectError(
             f"the repository is public now, and the records of this run on {self.branch} were not accepted there: "
             f"{lost}. Make the repository private again, or accept that the request, the plan and the reviews are "

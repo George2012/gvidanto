@@ -745,12 +745,9 @@ class Engine(recovering.Recovery, Merging, Rounds):
         return BranchStore(self.root, self.project, target=branch[len(prefix):], remote=remote, clock=clock,
                            runner=self.runner, private=self._private_now)
 
-    def _private_now(self, repo: dict[str, Any]) -> bool | None:
-        """Whether the repository of a run is private now; ``None`` when that cannot be read."""
-        try:
-            return self._hub({"repo": repo}).repo_facts().private is True
-        except GvidantoError:
-            return None
+    def _private_now(self, repo: dict[str, Any]) -> bool:
+        """Whether the repository of a run is private now; the error of GitHub when that cannot be read."""
+        return self._hub({"repo": repo}).repo_facts().private is True
 
     # -- the lock of the run ------------------------------------------------------
 

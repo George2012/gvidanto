@@ -34,9 +34,17 @@ _STRONG = (
     rf"(?=(?={_CHARS}*[0-9])(?={_CHARS}*[a-z])(?={_CHARS}*[A-Z])|(?:{_CHARS}*?[0-9]){{6}}|{_CHARS}*[+=])" + _CHARS
 )
 _SECRETS = (
-    # A letter before the prefix makes it a part of a name (``laughs_...``). A digit or ``_`` does not.
-    re.compile(r"(?<![A-Za-z])gh[pousr]_[A-Za-z0-9]{16,}[A-Za-z0-9_]*"),
-    re.compile(r"(?<![A-Za-z])github_pat_[A-Za-z0-9_]{20,}"),
+    # The prefix counts wherever it stands. Right after a letter it may be the end of a name (``laughs_...``), or
+    # the letter ends something written out (``\\n``, ``%2F``): there the value must look like one, with a digit
+    # or both cases among its first characters.
+    re.compile(
+        r"gh[pousr]_(?:(?<![A-Za-z]....)|(?=[A-Za-z0-9]{0,15}[0-9])|(?=[A-Za-z0-9]{0,15}[a-z])(?=[A-Za-z0-9]{0,15}[A-Z]))"
+        r"[A-Za-z0-9]{16,}[A-Za-z0-9_]*"
+    ),
+    re.compile(
+        r"github_pat_(?:(?<![A-Za-z]...........)|(?=[A-Za-z0-9_]{0,19}[0-9])"
+        r"|(?=[A-Za-z0-9_]{0,19}[a-z])(?=[A-Za-z0-9_]{0,19}[A-Z]))[A-Za-z0-9_]{20,}"
+    ),
     # A group is the word that names the value; it stays, and what follows it is masked.
     re.compile(r"\b((?i:bearer|token))\s+" + _STRONG + r"{20,}"),
     re.compile(r"((?i:authorization\s*[:=]\s*(?:basic|bearer|token|digest)\s+))" + _VALUE + r"{8,}"),
@@ -69,13 +77,20 @@ _HIDDEN = re.compile(
 )
 
 
-# A colour as JSON and program text write it (``\\u001b[31m``), and a carriage return that is no line end: a
-# terminal then writes on over the line, and a person reads the rest as its continuation.
-_WRITTEN = re.compile(r"\\(?:u001[bB]|x1[bB]|033|e)\[[0-?]*[ -/]*[@-~]|\r(?!\n)")
+# What is hidden as JSON and program text write it out: a colour (``\\u001b[31m``), and each character of
+# ``_HIDDEN`` as ``\\x``, ``\\u`` (in JSON a tag is two of them) or ``\\U``. And a carriage return that is no line
+# end: a terminal then writes on over the line, and a person reads the rest as its continuation.
+_WRITTEN = re.compile(
+    r"\\(?:u001[bB]|x1[bB]|033|e)\[[0-?]*[ -/]*[@-~]|\r(?!\n)"
+    r"|\\(?:x|u00|U000000)(?:0[0-8bcefBCEF]|1[0-9a-fA-F]|7[fF]|[89][0-9a-fA-F]|[aA][dD])"
+    r"|\\(?:u|U0000)(?:034[fF]|061[cC]|115[fF]|1160|17[bB][45]|180[b-fB-F]|200[b-fB-F]|202[89a-eA-E]|206[0-9a-fA-F]"
+    r"|3164|[fF][eE]0[0-9a-fA-F]|[fF][eE][fF][fF]|[fF][fF][aA]0|[fF]{3}[9abAB])"
+    r"|\\U000[eE]0[0-9a-fA-F]{3}|\\u[dD][bB]40\\u[dD][c-fC-F][0-9a-fA-F]{2}"
+)
 _MARKS = re.compile(f"{_HIDDEN.pattern}|{_WRITTEN.pattern}")
 #: How much is judged at once without what is hidden, and what of the text before it is looked at again: longer
 #: than any credential.
-_BLOCK, _OVERLAP = 64 * 1024, 4096
+_BLOCK, _OVERLAP = 64 * 1024, 32 * 1024
 
 
 def _spans(text: str) -> Iterator[tuple[int, int, bool]]:
