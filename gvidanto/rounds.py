@@ -120,6 +120,17 @@ def _settled(said: list[str], *, second: bool) -> str | None:
     return None
 
 
+#: What the owner can do when the Implementer does not make the fix they asked for: another ``fix`` ends the same way
+#: when there is nothing to change, and a change of the plan does not settle the finding either.
+_WAYS_OUT = (
+    "The same answer may come back here when there is nothing to change. If the finding is wrong, or you want to settle "
+    "it yourself, push a commit of your own to the phase branch (it may only make plain why the code is right), then "
+    "resume: the next Reviewer has to answer this finding and may say, with evidence, that it does not hold any more. "
+    "Or merge the pull request yourself, resume and accept it without a review. Or end the phase with stop-phase. "
+    "A change of the plan does not end this stop."
+)
+
+
 class Rounds:
     """What :class:`gvidanto.engine.Engine` does with reviews and failures (see the module text)."""
 
@@ -487,7 +498,7 @@ class Rounds:
             # The owner answered that the findings are fixed: a dispute is not another way around that.
             named = ", ".join(answer["id"] for answer in disputed)
             detail = f"{phase_id}: disputed again after the owner's answer {owner} to fix them: {named}"
-            return [_block(state, "dispute_unsettled", now=now, detail=detail)]
+            return [_block(state, "dispute_unsettled", now=now, detail=detail, advice=_WAYS_OUT)]
         disputes = record["disputes"]
         chosen = routing.expert_policy(state)
         findings = {item["id"]: item for item in record["open_findings"]}

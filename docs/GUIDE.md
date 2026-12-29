@@ -497,7 +497,7 @@ again, and a merge of it that somebody makes meanwhile stops for you. A
 blocking finding that is still open goes along into the next review: no change
 of the plan drops one, except when you approve the removal of the criterion it
 is about, and then the impact names it. The same holds when somebody pushes to
-the phase branch during a review. A stop that waits for you stays: a change you
+the phase branch while a finding is open: the next Reviewer has to answer it. A stop that waits for you stays: a change you
 did not approve does not end it, except one about a conflict with the target,
 which the change gives up and which is looked at again before the merge. When the review rounds are used up,
 a change you did not approve gets one more round once in a phase; after that
@@ -2108,6 +2108,12 @@ By hand: `python "<plugin>/scripts/gvidanto.py" answer fix --repo "<project>"
 --revision N --note "your words"`, with the revision the stop shows. An answer
 that does not fit the stop is refused and changes nothing (P4-AC9, D-072,
 D-073).
+
+`fix` may lead back to the same stop when an expert upheld a finding that is
+wrong, because the Implementer then has nothing to change. From the second time
+on the stop names what does end it: a commit of your own, after which the next
+Reviewer has to answer the finding anew; a merge of your own that you `accept`;
+or `stop-phase`. A change of the plan does not end it.
 
 You can also act on GitHub at such a stop. Push your own fix to the phase
 branch, or merge or close the pull request, then `/gvidanto:resume`: the run
