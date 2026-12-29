@@ -24,7 +24,7 @@ from gvidanto import loop as loops
 from gvidanto import planreview, routing
 from gvidanto.intake import SOFT
 from gvidanto import review as reviews
-from gvidanto.plan import PHASE_TYPES, source_text
+from gvidanto.plan import PHASE_TYPES, confirmed, source_text
 from gvidanto.state import PERMISSION_KINDS, phase_plan
 from gvidanto.textutil import dump_json, redact, squeeze
 
@@ -321,8 +321,8 @@ def _unread(state: dict[str, Any]) -> list[str]:
         "## Read as text in the supplied document", "",
         "These parts of the document are in no phase: sections that hold no list or criterion the module reads, headings, "
         "rows and items it could not place, and cells of a table that are missing (data from the user). Read each one in the "
-        "document. When one is work of its own, add a phase whose title is copied from it word for word, at the place it has "
-        "in the document; when a requirement stands in it, cover it. The entries besides quote the text of a phase: what it "
+        "document. " + (_LINE_QUESTION if confirmed(state) else "When one is work of its own, add a phase whose title is copied "
+        "from it word for word, at the place it has in the document;") + " when a requirement stands in it, cover it. The entries besides quote the text of a phase: what it "
         "asks for belongs to that phase unless it is work of its own; the entries outside quote the text in no phase. Make no phase of what the document leaves out of the "
         "work or of what the owner called text: when you think that one is needed, ask the owner by its name, with the options "
         "yes and no. An "
@@ -334,8 +334,9 @@ def _unread(state: dict[str, Any]) -> list[str]:
         "## Not understood in the supplied text (answer every entry)", "",
         "The module reads stages and criteria by fixed rules and could not place these lines (data from the user). An "
         "entry among the criteria becomes a criterion with its exact words and origin source, or, when it asks for "
-        "nothing, an assumption that starts with its id and says why. A section beside the stages becomes a phase whose "
-        "title is copied word for word, or is answered the same way. Start a coverage requirement or an assumption with "
+        "nothing, an assumption that starts with its id and says why. " + (
+            "" if confirmed(state) else "A section beside the stages becomes a phase whose "
+            "title is copied word for word, or is answered the same way. ") + "Start a coverage requirement or an assumption with "
         "the id of each entry. An entry without an id may stand for several phases: add those with titles copied from it.",
         "",
     ]
@@ -346,6 +347,12 @@ def _unread(state: dict[str, Any]) -> list[str]:
     return [*lines, "", *text]
 
 
+#: The one way from a line of the supplied plan to a phase of its own.
+_LINE_QUESTION = (
+    "When you are sure that a line of the document begins a phase that is missing here, add no phase: return a question "
+    "with \"phase_line\" and the number of that line beside its id, text and reason. The module shows the owner the "
+    "reading with that phase and its criteria, and you plan again after their answer."
+)
 #: What introduces the text of a stage that has criteria.
 _SAYS = "the source says more than the criteria below; its whole text, word for word"
 
@@ -358,9 +365,9 @@ def _stages(state: dict[str, Any]) -> list[str]:
         "The user supplied a plan. Its stages stay as they are: the same identifiers, the same order, and "
         "every criterion with its exact text and origin source. You do not add, drop, merge, split, rename "
         "or reorder a stage. A criterion you add yourself has origin added. What the text of a stage asks for beyond "
-        "its criteria becomes a criterion of that phase, or an assumption that says why it does not. Where the owner "
-        "answered yes to your question whether a part of a stage is a phase of its own, that phase has its title and its "
-        "criteria copied from the document with origin source, and they no longer stand in the stage that held them.",
+        "its criteria becomes a criterion of that phase, or an assumption that says why it does not.",
+        *([f"The {'module read every line of it for certain' if state['detection']['reading']['confirmed'] == 'exact' else 'owner confirmed this reading of it'}. "
+           + _LINE_QUESTION] if confirmed(state) else []),
         "",
     ]
     for stage in stages:
@@ -481,6 +488,8 @@ def plan(state: dict[str, Any], paths: Mapping[str, Any]) -> str:
             "  ],\n"
             '  "questions": [                 optional; when it is not empty the plan body is ignored\n'
             + _QUESTION_FORMAT % "required here; the gap, contradiction or risk"
+            + ('\n    a question may also have "phase_line": 12, the line of the supplied plan that begins a missing phase'
+               if confirmed(state) else "")
             + "\n  ]\n}",
             "",
         ),

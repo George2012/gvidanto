@@ -14,7 +14,7 @@ import copy
 import dataclasses
 from typing import TYPE_CHECKING, Any
 
-from gvidanto import agentio, intake, planchange, planreview, routing
+from gvidanto import agentio, intake, planchange, planreview, reading, routing
 from gvidanto import plan as planning
 from gvidanto import survey
 from gvidanto.blocks import BLOCKS, _block, _quoted, block_for, is_stop
@@ -39,22 +39,22 @@ _APPROVAL_KEYS = {"quote", "approves"}
 FREE_ROUNDS = 1
 
 
-def read_plan(text: str, plan_text: str | None) -> intake.Detection:
-    """The stages of a start: those of the plan file, else those the request itself marks."""
+def read_plan(text: str, plan_text: str | None) -> tuple[intake.Detection, str]:
+    """The stages of a start and the text they stand in: the plan file, else the request itself."""
     if plan_text is None:
-        return intake.detect(text)
+        return intake.detect(text), text
     found = intake.detect(plan_text, from_plan_flag=True)
     if found.stages or found.alternative:
-        return found
+        return found, plan_text
     said = intake.detect(text)
     if not said.stages:
-        return found
+        return found, plan_text
     note = "the plan file marks no stage and the request does: the file is the specification of its stages"
     # What the file names keeps its rows; its lines have no order among the stages of the request.
     file = [{**item, "place": "file"} for item in found.unread]
     return dataclasses.replace(
         said, evidence=[note, *said.evidence], unread=intake.with_unread(said.unread, file),
-        alternative_unread=intake.with_unread(said.alternative_unread, file) if said.alternative else [])
+        alternative_unread=intake.with_unread(said.alternative_unread, file) if said.alternative else []), text
 
 
 def choose(found: intake.Detection, mode: str, *, explicit: bool) -> intake.Detection:
@@ -168,8 +168,8 @@ def _call_text(found: dict[str, Any], names: list[str]) -> None:
     found["called_text"] = list(dict.fromkeys([*found.get("called_text", []), *(squeeze(name) for name in names if name)]))
 
 
-def ask_stages(state: dict[str, Any]) -> None:
-    """Put the question about the stages into the round of questions that is asked now."""
+def _ask_as_before(state: dict[str, Any]) -> None:
+    """The questions of a run that was started before the whole reading was shown: about single places of its text."""
     question = stage_question(state)
     if question is not None and all(item["id"] != STAGES_QUESTION for item in state["questions"]):
         state["questions"].append(question)
@@ -182,6 +182,96 @@ def ask_stages(state: dict[str, Any]) -> None:
         state["planning"]["asked"].append({"id": question["id"], "about": "section"})
         for index in group:
             state["detection"]["peers"][index]["question"] = question["id"]
+
+
+def with_reading(found: intake.Detection, text: str, *, file: bool) -> dict[str, Any]:
+    """What a start stores of a detection: also the source, whose reading the owner confirms unless it is exact.
+
+    ``text`` is the source of the stages. A supplied plan is acted on when
+    every line of it has a certain role (``exactplan``) or when the owner
+    said that its reading is right; until then the reading is a proposal.
+    """
+    stored = found.to_dict()
+    if found.mode != "PLAN" and not found.ambiguous:
+        return stored
+    for key in ("ambiguous", "alternative", "alternative_unread", "recommended", "peers"):
+        stored.pop(key, None)
+    if found.mode == "PLAN" and not found.ambiguous and not found.peers and reading.is_exact(text, found.stages):
+        return {**stored, "reading": {"confirmed": "exact", "source": text, "file": file, "phase": [], "text": []}}
+    # What a file of the specification names keeps its rows; its lines are none of this text.
+    beside = [item for item in found.unread if "place" in item]
+    return {**stored, "stages": [], "unread": [], "reading": {
+        "confirmed": None, "source": text, "file": file, "phase": [], "text": [], "beside": beside,
+        "supplied": found.mode == "PLAN", "advice": found.recommended}}
+
+
+def _read(kept: dict[str, Any]) -> reading.Reading:
+    """The reading as it is now: what is recognised, with every correction of the owner."""
+    made = reading.read(kept["source"], file=kept["file"], proposed=not kept["supplied"])
+    made.correct(kept["phase"], kept["text"], kept["source"])
+    return made
+
+
+def ask_stages(state: dict[str, Any], note: str = "", *, instead: dict[str, Any] | None = None) -> None:
+    """Put the reading of the supplied text to the owner, whole, in the round of questions that is asked now.
+
+    ``instead`` is a reading that was confirmed before and stays when the
+    owner says so: the Planner proposed another one.
+    """
+    kept = state["detection"].get("reading")
+    if kept is None:
+        _ask_as_before(state)
+    if kept is None or kept["confirmed"] is not None:
+        return
+    about = {item["id"] for item in state["planning"]["asked"] if item["about"] == "reading"}
+    if any(item["id"] in about and item["status"] == "open" for item in state["questions"]):
+        return
+    made = _read(kept)
+    kept["marked"] = sorted(made.marked)
+    kept["stages"] = made.stages()
+    kept["unread"] = intake.with_unread(made.entries(), kept["beside"])
+    options = [{"id": "right", "text": "Yes, these are the phases",
+                "consequence": "The plan has exactly these phases, in this order, with these criteria word for word. Everything "
+                               "else that is listed stays text of the phase it stands in, or outside of them."}]
+    if made.marked:
+        options.append({"id": "split", "text": "The lines marked as maybe a phase are phases of their own",
+                        "consequence": "Each of them becomes a phase at its place, with the criteria that stand in it, and the "
+                                       "new reading is shown once more."})
+    if not kept["supplied"]:
+        options.append({"id": "text", "text": "No, the text has no phases", "consequence": "It is a goal; its phases are planned."})
+    if instead is not None:
+        kept["instead"] = instead
+        options.append({"id": "keep", "text": "No, keep the phases as I confirmed them",
+                        "consequence": "The reading confirmed before stays as it is."})
+    recommended = "split" if made.marked else "right"
+    if not kept["supplied"] and kept["advice"] == "text":
+        recommended = "text"
+    question = {
+        "id": f"M-reading-{len(about) + 1}",
+        "text": f"{made.show(note)}\nWhen a line above is a phase, or a phase above is only text, {reading.HELP}. When the plan itself "
+                "has to change, close this run and start again with the changed plan.",
+        "options": options, "recommended": recommended, "material": True,
+        "reason": "not every line of the supplied text has one certain meaning, so only you can say that nothing was misread",
+    }
+    state["questions"] += survey.new_questions([question], round=state["counters"]["survey_rounds"])
+    state["planning"]["asked"].append({"id": question["id"], "about": "reading"})
+
+
+def propose_phases(state: dict[str, Any], lines: list[int]) -> None:
+    """The Planner names lines of the source that were read as text and may be phases: the owner is shown that reading."""
+    kept = state["detection"].get("reading")
+    if state["mode"] != "PLAN" or kept is None or kept["confirmed"] is None:
+        raise ValidationError("the plan is not valid", problems=[
+            "plan.questions: phase_line is for a supplied plan whose reading the owner confirmed; ask without it"])
+    before = copy.deepcopy(kept)
+    state["detection"]["reading"] = kept = {"supplied": True, "advice": "phases", "beside": [], **kept, "confirmed": None}
+    kept["phase"] = [*(line for line in kept["phase"] if line not in lines), *lines]
+    kept["text"] = [line for line in kept["text"] if line not in lines]
+    try:
+        ask_stages(state, f"The Planner thinks that a phase begins at line {', '.join(map(str, lines))}; read so, the plan has the "
+                          "phases below.", instead=before)
+    except reading.Correction as error:
+        raise ValidationError("the plan is not valid", problems=[f"plan.questions: phase_line: {error}"]) from error
 
 
 def _version(state: dict[str, Any], *, now: str, reason: str, actor: str, approval: str | None = None,
@@ -251,7 +341,11 @@ class PlanFlow:
                 return [_block(state, "not_converged", now=now)]
             state["counters"]["survey_rounds"] += 1
             number = state["counters"]["survey_rounds"]
+            lines = [item["phase_line"] for item in questions if "phase_line" in item]
+            questions = [item for item in questions if "phase_line" not in item]
             state["questions"].extend(_clean(survey.new_questions(questions, round=number)))
+            if lines:
+                propose_phases(state, lines)
             state["prep"] = "ASK"
             return [{"event": "questions_asked", "round": number, "questions": [item["id"] for item in questions]}]
         places = _secret_places(result, "plan")
@@ -362,6 +456,9 @@ class PlanFlow:
             if question["id"] not in before or question["id"] not in about or question["status"] != "resolved":
                 continue
             answer = question["answer"]
+            if about[question["id"]] == "reading":
+                events.append(self._reading_answered(state, question))
+                continue
             choice = question["recommended"] if answer["delegated"] else answer["choice"]
             if choice is None:
                 options = " or ".join(option["id"] for option in question["options"])
@@ -413,6 +510,56 @@ class PlanFlow:
                 state["prep"] = "PLAN"
                 events.append({"event": "plan_correction_ordered", "version": state["plan_version"]})
         return events
+
+    def _reading_answered(self, state: dict[str, Any], question: dict[str, Any]) -> dict[str, Any]:
+        """The owner's word about the reading of the supplied plan: it is right, or lines of it are something else.
+
+        Nobody else confirms it: "leave it to the Manager" is no answer to
+        what the owner's own plan says. An answer that changes the reading
+        reads the source again and shows the result once more.
+        """
+        found, answer = state["detection"], question["answer"]
+        kept, choice = found["reading"], answer["choice"]
+
+        def refused(why: str) -> ValidationError:
+            return ValidationError("the answers are not valid; nothing was recorded", problems=[f"{question['id']}: {why}"])
+
+        if answer["delegated"]:
+            raise refused("what your own plan says is not left to the Manager; say right, or name what was misread")
+        if choice is not None and answer["text"] is not None:
+            raise refused("give one of the options or the lines in words, not both")
+        if choice == "right":
+            found["stages"], found["unread"], found["mode"] = kept.pop("stages"), kept.pop("unread"), "PLAN"
+            state["mode"] = "PLAN"
+            for key in ("marked", "beside", "advice", "instead"):
+                kept.pop(key, None)
+            kept.update(confirmed="owner", supplied=kept["supplied"])
+        elif choice == "keep":
+            found["reading"] = kept["instead"]
+        elif choice == "text":
+            found["reading"] = {"confirmed": "text", "source": "", "file": kept["file"], "phase": [], "text": []}
+            read = intake.detect(kept["source"], from_plan_flag=kept["file"])
+            found["unread"] = intake.with_unread(read.unread, kept["beside"])
+        else:
+            try:
+                phases, texts = (list(kept["marked"]), []) if choice == "split" else reading.parse(answer["text"] or "")
+                now = {stage["line"] for stage in kept["stages"]}
+                first = reading.read(kept["source"], file=kept["file"], proposed=not kept["supplied"])
+                for line in (*phases, *texts):
+                    first.row(line)
+                    if line in phases and line in now:
+                        raise reading.Correction(f"line {line} is the title of a phase already")
+                own = {part.line for part in first.parts}
+                kept["phase"] = [line for line in (*kept["phase"], *phases) if line not in texts and line not in own]
+                kept["text"] = [*(line for line in kept["text"] if line not in phases), *texts]
+                made = _read(kept)
+            except reading.Correction as error:
+                raise refused(str(error)) from error
+            if not made.parts:
+                raise refused("no phase would be left; close this run and start again with the work as a goal")
+            ask_stages(state)
+        return {"event": "stages_decided", "choice": choice or "lines", "mode": state["mode"],
+                "stages": [stage["id"] for stage in found["stages"]]}
 
     # -- a change of the plan -------------------------------------------------------
 
@@ -586,4 +733,4 @@ class PlanFlow:
         }]
 
 
-__all__ = ["PLAN_MODES", "PlanFlow", "STAGES_QUESTION", "ask_stages", "choose", "read_plan", "stage_question"]
+__all__ = ["PLAN_MODES", "PlanFlow", "STAGES_QUESTION", "ask_stages", "choose", "read_plan", "stage_question", "with_reading"]

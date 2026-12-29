@@ -231,6 +231,7 @@ class SuppliedPlanOnABranchTest(Scenario):
         plan = self.project / "docs" / "plan.md"
         text = PLAN_FILE.replace("## Phase", f'The test account has password = "{value}".\n\n## Phase', 1)
         write(plan, text)
+        self.confirm_readings = False  # the first answer of the module says it, whatever it asks for
         result = self.start(f"Carry out the plan in docs/plan.md, api_key: {value}", plan_file="docs/plan.md",
                             store="branch", grants=self.grants)
         self.assertIn("In the request and the copy of the plan file a value", result.action["inputs"]["masked_notice"])
@@ -255,9 +256,11 @@ class SuppliedPlanOnABranchTest(Scenario):
         engine = self.engine()
         with mock.patch.object(LocalStore, "create", without), mock.patch.object(
             Engine, "_ensure_source_plan", side_effect=Interrupted()
-        ), self.assertRaises(Interrupted):
-            engine.start({"text": "Carry out the plan in docs/plan.md", "plan_file": "docs/plan.md", "store": "branch",
-                          "simulate": True, "grants": self.grants}, local_remote_push=True)
+        ):
+            asked = engine.start({"text": "Carry out the plan in docs/plan.md", "plan_file": "docs/plan.md", "store": "branch",
+                                  "simulate": True, "grants": self.grants}, local_remote_push=True)
+            with self.assertRaises(Interrupted):
+                self.answer(asked, {"M-reading-1": "right"})
         write(plan, PLAN_FILE + "\n## Phase 3: More\n")
         with self.assertRaises(SourceMissing) as caught:
             self.step()

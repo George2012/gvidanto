@@ -606,6 +606,8 @@ class Scenario(unittest.TestCase):
     settings: Any = None
     #: Whether a scripted Reviewer checks every plan as soon as it is due; ``False`` for a test of that check itself.
     check_plans = True
+    #: The owner says that the reading of a supplied plan is right, where a test is about something else.
+    confirm_readings = True
 
     def setUp(self) -> None:
         self.base = Path(tempfile.mkdtemp(prefix="gvidanto тест é ")).resolve()
@@ -688,7 +690,17 @@ class Scenario(unittest.TestCase):
         """Start a simulated run. Its identifier is short unless ``project=None`` asks for the derived one."""
         self._runs += 1
         request = {"text": text, "simulate": True, "project": f"demo-{self._runs}", **request}
-        return self.note(self.engine().start(request, local_remote_push=self.push))
+        return self.reading_confirmed(self.note(self.engine().start(request, local_remote_push=self.push)))
+
+    def reading_confirmed(self, result: engine_module.Result) -> engine_module.Result:
+        """The run after the owner said that a supplied plan was read right; tests of other things never see the question."""
+        if not self.confirm_readings or result.action["action"] != "ASK_OWNER":
+            return result
+        questions = result.action["inputs"]["questions"]
+        if [(question["id"], question["recommended"]) for question in questions] != [("M-reading-1", "right")]:
+            return result
+        self.seen.pop()
+        return self.answer(result, {"M-reading-1": "right"})
 
     def step(self) -> engine_module.Result:
         return self.note(self.engine().step())

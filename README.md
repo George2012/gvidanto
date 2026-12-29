@@ -391,7 +391,8 @@ Acceptance criteria:
 ```
 
 Expected: the stages, their order and their criteria are kept as you wrote
-them. You are asked only about material gaps, for your agreement to the
+them. When a plan says more than titles and criteria, you are first shown how it
+was read, and you confirm or correct that. You are asked only about material gaps, for your agreement to the
 commands that check the work (your tests), whether scheduled sessions may
 continue the run, and possibly where the records of the run are kept. The
 Implementer changes files in a work tree

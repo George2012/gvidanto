@@ -361,74 +361,67 @@ Italian, Polish, Ukrainian, Russian, Chinese, Japanese, Arabic and Hebrew. An or
 like a number ("Final phase: Launch"), and in a table with a column of phases
 every row is one, also a row that only has a name such as "User testing".
 
-When a place may be a phase and may be text, for example a section "Launch"
-beside "Phase 1" and "Phase 2", Gvidanto keeps it and asks you once whether it
-is a phase. The same holds for a number in an unusual form ("Phases 2 and 3",
-"Phase 4/5") and for a defect report that numbers its steps without saying that
-they reproduce the defect. A line among your acceptance criteria that is not
-understood, for example a paragraph or a quote, is handed on by name: the plan
-has to answer it and the check of the plan has to find the answer.
+A plan you supply is acted on in two cases only. The first: every line of it has
+one certain role. That is so for a plan like
 
-A section between or beside your phases that is not marked as one, for example
-"## Ensayo de campo" between "## Phase 1: Discovery" and "## Final phase:
-Launch", is judged by what it holds, whatever its name is. With criteria, a list
-or a table of its own, or where a number is missing, you are asked about it by
-line and name before anything is planned. Your answer "phase" makes it a phase at
-its place, with its criteria word for word. Your answer "text" makes none, and the
-plan has to answer its criteria. A section of plain prose, such as "Background" or
-"Why this order", raises no question; the independent check of the plan has to say
-what became of each one, and a report that leaves one out is refused. In a table, a
-row with a number and no name, or a name and no number, is asked about, and an
-empty cell of criteria is named. A table about something else, such as files or
-commands, is no plan beside phases you marked.
+```
+# Garden
 
-What stands beside your phases in the same form as they do is never taken for the
-text of the phase before it. In
+- Phase 1: Soil. Done when: the beds are dug
+- Phase 2: Planting. Done when: the seeds are in
+```
+
+or for a table with nothing but the number, the title and the criterion of each
+phase. The second case is every other plan: you are shown once how it was read, and
+you say whether that is right, before anything is planned. Take
 
 ```
 - Phase 1: Soil. Done when: the beds are dug
 - Phase 2: Planting. Done when: the seeds are in
-- Harvest. Done when: the crop is in
+- Harvest. Finished when the crop is counted.
 ```
 
-you are asked whether "Harvest" is a phase, with its criterion in the question.
-As a phase it takes the criterion along; a plan that leaves it with "Planting" is
-refused. This holds between, before and behind the phases, for items, lines, bold
-lines, headings and rows, whatever stands between the name and "Done when" (a full
-stop, a dash, a bracket, the next line), and for the words for it in every language
-above. When you say later, in an answer to the Planner, that a part of a phase is a
-phase of its own, its criteria move with it. A cell or a criterion that only says
-"TBD", "n/a", "?" or a dash is open: the row without a name is asked about, and an
-open criterion is named and never checked as one. A head that a table repeats is no
-phase, the columns may stand in any order, and "# Milestone 2" above "## Phase 1"
-and "## Phase 2" holds the phases and is none, unless you say so.
+The question `M-reading-1` then says:
 
-The same holds for a heading on another level or below another heading, for a
-bold line and for a short line of its own between your phases, and beside phases
-that stand in a table or a list. Below a phase such a title is usually a part of it,
-so it is asked about only where a number is missing. When the numbers of your phases
-have a gap and no title stands in it, you are asked about the gap and see the first
-lines that stand there. A plan file with numbered sections, with one marked phase
-among its sections, or in a form that is not read (Jira, a plan inside a code fence)
-is asked about once. So is one with names in numbered bold lines, in a table that
-numbers them or below a heading "Phases". A table of times that repeats your phases
-in shorter words ("Discovery" for "Discovery (Week 1)") adds none.
+```
+Your plan was read as these 2 phases. Is that right?
+Maybe phases of their own, read as text now:
+  line 3: "- Harvest. Finished when the crop is counted." (now in phase 2)
+Phase 1 ("Phase 1", line 1): "Soil"
+  criterion (line 1): "the beds are dug"
+Phase 2 ("Phase 2", line 2): "Planting"
+  criterion (line 2): "the seeds are in"
+```
 
-Whatever is in no phase and in no question is not dropped: the check of the plan gets
-every such heading, table row, list item and short line word for word and has to say
-what became of it, also when your plan file marks no phase at all. Plain text, a
-quotation or code outside your phases is quoted there in numbered parts, and each part
-is answered. The Planner can make
-a phase of such a part, in the words and at the place your text gives it; the plan you
-are shown marks it as added. For something you called text, or that stands under a
-heading like "Non-goals", it has to ask you first, and only your yes admits it.
+It holds every phase with its title and its criteria word for word, and by line
+number everything else in your text: tasks and paragraphs in a phase, and what
+stands outside of them. A long part is cut, and the count and the range of its lines
+are said; a line that may be a phase is never cut. You answer with
 
-These rules know forms, not meaning. Between two phases they see no title in a
-sentence, in a line in lower case or of more than eight words, or in an item of
-another list: such a line belongs to the text of the phase before it. You are not asked
-about it. The Planner and the Implementer get that text word for word, and the check of
-the plan has to say for each part of it where it goes. With `plan.review off` nobody has
-to answer for a section of prose. Look at the phases when the plan is shown.
+- "right": the plan has exactly these phases, and all the rest is text;
+- "split", offered when lines are marked: each marked line is a phase of its own;
+- lines in words, for example `phase: 7, 12; text: 9`: the lines 7 and 12 begin
+  phases, and line 9, read as a phase, is only text;
+- "text", offered when nothing marks the phases for certain: the text has none.
+
+A line that becomes a phase takes along what stands below it, up to the next line
+of its level, with the criteria there. After every change you see the new reading
+once more, until you say that it is right. Only you can say so: "leave it to the
+Manager" is refused for this question, and the run waits for your answer.
+
+The plan is then held to that reading: its phases in this order, with these titles
+and criteria. A plan that leaves one out, adds one, or puts a criterion into another
+phase is refused. When the Planner is sure that a phase was missed, it names the
+line, and you are asked with the reading that has this phase; you can keep the one
+you confirmed.
+
+The check of the plan gets everything that is neither a title nor a criterion in
+numbered parts and has to say for each where it goes, and the Planner and the
+Implementer get the text of a phase word for word. A criterion that only says "TBD",
+"n/a", "?" or a dash is open: it is named, and never checked as one. A milestone
+above your phases, or a table of times that repeats them in shorter words, adds
+none. A plan file in a form that is not read (Jira, a plan inside a code fence), with
+numbered sections or with names below a heading "Phases" is shown in the same way.
 
 ### `GOAL`: a goal in your own words
 
@@ -483,8 +476,10 @@ Acceptance criteria:
 
 The plan is stored word for word, with its identifiers, order and criteria
 (R-PLANMODE-1). Missing technical checks are filled in. When nothing material
-is missing and the work is permitted, there is no introductory survey; only the
-related questions are asked on a gap, a conflict or a missing right. A
+is missing and the work is permitted, there is no introductory survey: you say that
+the plan was read right (this one has a sentence of its own in each phase, so not
+every line is certain), and only the related questions are asked on a gap, a
+conflict or a missing right. A
 dangerous decision of the last phase is asked before the first one starts.
 When the file does not exist, Gvidanto says which source it needs and invents
 nothing.
@@ -497,7 +492,7 @@ with it afterwards.
 
 | Mode | What happens |
 | --- | --- |
-| `auto` (default) | Marked phases are kept as they are; you are asked about unclear places |
+| `auto` (default) | The phases of the reading you confirmed are kept as they are |
 | `fixed` | The order, the names and the criteria of your phases stay exactly as written. A text without phases is refused |
 | `generated` | Your phases are input. The Planner makes phases of its own and keeps every requirement |
 

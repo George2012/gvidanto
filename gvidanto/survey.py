@@ -238,8 +238,12 @@ def validate_questions(
     where: str,
     require_reason: bool = False,
     existing_ids: Iterable[str] = (),
+    lines: bool = False,
 ) -> list[dict[str, Any]]:
     """Normalised product questions; every problem is added to ``problems``.
+
+    ``lines``: a question may name a line of the supplied plan that begins a
+    phase (``phase_line``); the module then shows the owner that reading.
 
     ``existing_ids`` are the identifiers already stored in the state: a new
     question must not reuse one, or an old answer would seem to answer it.
@@ -256,7 +260,9 @@ def validate_questions(
             problems.append(f"{place}: expected an object")
             continue
         before = len(problems)
-        _keys(problems, place, item, _QUESTION_REQUIRED, _QUESTION_OPTIONAL)
+        _keys(problems, place, item, _QUESTION_REQUIRED, _QUESTION_OPTIONAL | ({"phase_line"} if lines else set()))
+        if lines and "phase_line" in item and (not _is_int(item["phase_line"]) or item["phase_line"] < 1):
+            problems.append(f"{place}.phase_line: expected the number of a line of the supplied plan")
         identifier = item.get("id")
         if "id" in item:
             if not isinstance(identifier, str) or not _QUESTION_ID.match(identifier):
@@ -317,6 +323,7 @@ def validate_questions(
                     "recommended": recommended,
                     "material": material,
                     "reason": reason.strip() if isinstance(reason, str) else None,
+                    **({"phase_line": item["phase_line"]} if "phase_line" in item else {}),
                 }
             )
     return found
