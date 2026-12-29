@@ -10,7 +10,7 @@ from __future__ import annotations
 import re
 from typing import Any
 
-from gvidanto import models, survey
+from gvidanto import fileops, models, survey
 from gvidanto.errors import ValidationError
 from gvidanto.gitio import is_branch_name
 from gvidanto.state import (
@@ -34,7 +34,7 @@ RECOVERY_MODES = ("auto", "manual")
 STORE_KINDS = ("local", "branch")
 _GRANT_KEYS = {"kind", "decision", "quote"}
 _RESULT_REQUIRED = {"summary"}
-_RESULT_OPTIONAL = {"criteria", "findings", "proposed_checks", "blocked"}
+_RESULT_OPTIONAL = {"criteria", "findings", "proposed_checks", "blocked", "file_operations"}
 _BLOCKED_KEYS = {"reason", "needs"}
 _RESOLUTIONS = ("fixed", "disputed")
 
@@ -252,7 +252,7 @@ def validate_implementation(
         if not isinstance(item, dict) or not {"id", "resolution"} <= set(item):
             problems.append(f"{place}: expected id and resolution, optionally regression_test and note")
             continue
-        extra = sorted(str(key) for key in set(item) - {"id", "resolution", "regression_test", "note"})
+        extra = sorted(str(key) for key in set(item) - {"id", "resolution", "regression_test", "note", "new_evidence"})
         if extra:
             problems.append(f"{place}: unknown {', '.join(extra)}")
         identifier = item["id"]
@@ -277,12 +277,16 @@ def validate_implementation(
             problems.append(f"{place}.note: expected a text or null")
         elif resolution == "disputed" and not _is_text(note):
             problems.append(f"{place}.note: a disputed finding needs the evidence against it")
+        fresh = item.get("new_evidence")
+        if fresh is not None and (not _is_text(fresh) or resolution != "disputed"):
+            problems.append(f"{place}.new_evidence: expected a text, and only for a disputed finding")
         answers.append(
             {
                 "id": identifier,
                 "resolution": resolution,
                 "regression_test": _relative_file(test) if test is not None else None,
                 "note": note.strip() if isinstance(note, str) and note.strip() else None,
+                **({"new_evidence": fresh.strip()} if _is_text(fresh) else {}),
             }
         )
     blocked: dict[str, str | None] | None = None
@@ -308,6 +312,9 @@ def validate_implementation(
         # A report of a block answers no finding: the owner decides first.
         if finding.get("blocking") is True and identifier not in answered and raw_blocked is None:
             problems.append(f"result.findings: the blocking finding {identifier} is not answered")
+    operations = fileops.validate(obj.get("file_operations"), problems, criteria=criteria_ids, relative=_relative_file)
+    if operations and (raw_blocked is not None or any(item["resolution"] == "disputed" for item in answers)):
+        problems.append("result.file_operations: a result that disputes a finding or reports a block changes nothing")
     checks = survey.validate_checks(obj.get("proposed_checks", []), problems=problems, where="result.proposed_checks")
     if problems:
         raise ValidationError("the result of the Implementer is not valid", problems=problems)
@@ -317,6 +324,7 @@ def validate_implementation(
         "findings": answers,
         "proposed_checks": checks,
         "blocked": blocked,
+        "file_operations": operations,
     }
 
 

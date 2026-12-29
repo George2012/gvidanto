@@ -145,6 +145,12 @@ class KeysTest(ConfigCase):
         "review.minor_rounds": ["0", "31"],
         "review.suggestions": ["report", "ignore"],
         "review.style": ["report", "ignore"],
+        "expert.effort": ["inherit", "low", "medium", "high", "xhigh", "max"],
+        "expert.specialization": ["auto", "off"],
+        "expert.prefer_different": ["on", "off"],
+        "expert.max_per_dispute": ["1", "2"],
+        "expert.experiments": ["on", "off"],
+        "expert.experiment_minutes": ["1", "15"],
         "reports.detail": ["brief", "standard", "detailed"],
         "reports.model_switches": ["on", "off"],
         "reports.recovery_time": ["on", "off"],
@@ -178,6 +184,12 @@ class KeysTest(ConfigCase):
         "review.minor_rounds": ["-1", "32", "all"],
         "review.suggestions": ["fix", "block"],
         "review.style": ["fix", "on"],
+        "expert.effort": ["ultra", "5"],
+        "expert.specialization": ["on", "security"],
+        "expert.prefer_different": ["yes"],
+        "expert.max_per_dispute": ["0", "3"],
+        "expert.experiments": ["1"],
+        "expert.experiment_minutes": ["0", "16"],
         "reports.detail": ["full", "verbose"],
         "reports.model_switches": ["brief"],
         "reports.recovery_time": ["2"],
@@ -565,6 +577,10 @@ class ReviewSettingsTest(ConfigCase):
         self.assertEqual(self.stored()["schema"], 2)
         self.set("reports.detail", "brief")
         self.assertEqual(self.stored()["schema"], 2)
+        self.set("expert.max_per_dispute", "1")
+        self.assertEqual(self.stored()["schema"], 3)
+        config.reset_key("expert.max_per_dispute", project=self.repo, home=self.home)
+        self.assertEqual(self.stored()["schema"], 2)
         config.reset_key("review.style", project=self.repo, home=self.home)
         self.assertEqual(self.stored()["schema"], 1)
         self.assertEqual(self.resolve().problems, [])
@@ -855,7 +871,7 @@ class IdentityTest(ConfigCase):
         self.assertEqual(self.resolve(repo).policy()["models"]["mode"], "strict")
         return Path(self.resolve(repo).layers["project"].path)
 
-    def orphaned(self, repo: Path, old: Path) -> None:
+    def orphaned(self, repo: Path, old: Path, *, shared: bool = False) -> None:
         """A strict override whose project changed its identity is never replaced by the defaults in silence."""
         before = tree(self.tmp)
         error = self.refused(config.UNREADABLE, self.resolve, repo)
@@ -875,14 +891,15 @@ class IdentityTest(ConfigCase):
         # Nothing is changed on top of it, and nothing was written by looking.
         self.refused(config.UNREADABLE, self.set, "recovery.auto", "on", "project", repo)
         self.assertEqual(tree(self.tmp), before)
-        # The remedy works: the reset removes the file of the old identity, then the override is set again.
+        # The remedy works: the reset ends the matter for this checkout, then the override is set again. A file
+        # only this checkout can use goes; one that belongs to a repository stays for its other clones (F38).
         preview = config.reset_layer(layer="project", project=repo, home=self.home)
         self.assertEqual((preview["state"], preview["path"]), ("orphaned", str(old)))
         self.assertIn("Afterwards the override is set again", preview["text"])
         self.assertTrue(old.is_file())
         done = config.reset_layer(layer="project", confirm=preview["token"], project=repo, home=self.home)
-        self.assertTrue(done["removed"])
-        self.assertFalse(old.exists())
+        self.assertEqual((preview["detached"], done["detached"], done["removed"]), (shared, shared, not shared))
+        self.assertEqual(old.exists(), shared)
         self.assertEqual(self.resolve(repo).values, config.DEFAULTS)
         new = self.strict_project(repo)
         self.assertNotEqual(new, old)
@@ -898,7 +915,31 @@ class IdentityTest(ConfigCase):
         first = self.repository("first", ORIGIN)
         old = self.strict_project(first)
         real_git(first, "remote", "set-url", "origin", "https://github.com/example-owner/renamed-repo.git")
-        self.orphaned(first, old)
+        self.orphaned(first, old, shared=True)
+
+    def test_the_reset_in_one_clone_leaves_the_override_of_the_other_clone(self) -> None:
+        first = self.repository("first", ORIGIN)
+        second = self.repository("second", ORIGIN)
+        old = self.strict_project(second)
+        self.set("limits.fix_rounds", "4", layer="project", project=first)
+        kept = self.stored(old)["settings"]
+        real_git(first, "remote", "set-url", "origin", "https://github.com/example-owner/renamed-repo.git")
+        preview = config.reset_layer(layer="project", project=first, home=self.home)
+        self.assertIn("Other clones of that repository may use it, so its settings stay", preview["text"])
+        done = config.reset_layer(layer="project", confirm=preview["token"], project=first, home=self.home)
+        self.assertIn("The file stays with its settings for other clones", done["text"])
+        self.assertEqual(self.stored(old)["settings"], kept)
+        self.assertNotIn("checkout", self.stored(old))
+        self.assertEqual(self.resolve(first).values, config.DEFAULTS)
+        found = self.resolve(second)
+        self.assertEqual((found.policy()["models"]["mode"], found.values["limits.fix_rounds"]), ("strict", 4))
+        # The other clone goes on changing and resetting it as before.
+        self.set("limits.fix_rounds", "5", layer="project", project=second)
+        self.assertEqual(self.stored(old)["checkout"], str(second))
+        preview = config.reset_layer(layer="project", project=second, home=self.home)
+        self.assertTrue(config.reset_layer(layer="project", confirm=preview["token"], project=second,
+                                           home=self.home)["removed"])
+        self.assertFalse(old.exists())
 
     def test_another_checkout_of_the_old_identity_keeps_its_override(self) -> None:
         first = self.repository("first", ORIGIN)
@@ -990,6 +1031,26 @@ class PlacesTest(ConfigCase):
         tolerant = config.resolve(self.repo, home=inside, tolerant=True)
         self.assertIs(tolerant.values["recovery.auto"], True)
         self.assertIn("lies inside the project", tolerant.problems[0])
+
+    def test_the_owners_preferences_are_used_from_the_home_directory_and_any_other_one(self) -> None:
+        """The settings lie below the home directory, which is no project unless it is a Git repository (F39)."""
+        person = self.tmp / "person"
+        place = person / ".config" / "gvidanto"
+        (person / "notes").mkdir(parents=True)
+        for directory in (person, person / "notes", person / ".config"):
+            with self.subTest(directory=directory.name):
+                config.set_value("recovery.auto", "off", project=directory, home=place)
+                self.assertIs(config.resolve(directory, home=place).values["recovery.auto"], False)
+                self.assertIn("automatic after a usage limit: off [user]", config.show(directory, home=place)["text"])
+                self.assertTrue(config.validate(directory, home=place)["ok"])
+                self.assertEqual(config.reset_key("recovery.auto", project=directory, home=place)["changes"][0]["new"],
+                                 None)
+                error = self.refused(config.REFUSED, config.set_value, "recovery.auto", "off", layer="project",
+                                     project=directory, home=place)
+                self.assertIn("not a Git repository", error.message)
+        real_git(person, "init", "--quiet")
+        error = self.refused(config.REFUSED, config.set_value, "recovery.auto", "off", project=person, home=place)
+        self.assertIn("run this command from another directory", error.message)
 
     def test_a_relative_home_of_the_environment_is_not_replaced_by_the_defaults(self) -> None:
         with mock.patch.dict(os.environ, {config.HOME_VARIABLE: "relative/place"}):
@@ -1212,6 +1273,7 @@ class FakeStore:
     """Stand-in for the local store of a checkout with one active run."""
 
     state: dict[str, Any] = {}
+    journal: list[dict[str, Any]] = []
 
     def __init__(self, root: Path, clock: Any = None) -> None:
         self.root = root
@@ -1222,9 +1284,33 @@ class FakeStore:
     def read_only_load(self, project_id: str) -> dict[str, Any]:
         return dict(self.state)
 
+    def events(self, project_id: str) -> list[dict[str, Any]]:
+        return [dict(item) for item in self.journal]
+
 
 class DisplayTest(ConfigCase):
     NOW = "2030-06-01T12:00:00Z"
+
+    def test_the_run_shows_where_its_settings_came_from(self) -> None:
+        root = self.repo / ".gvidanto"
+        root.mkdir()
+        FakeStore.state = {}
+        self.addCleanup(setattr, FakeStore, "state", {})
+        self.addCleanup(setattr, FakeStore, "journal", [])
+        with mock.patch("gvidanto.store.LocalStore", FakeStore):
+            for origins, text in (
+                ({"models.mode": "run", "workflow.merge_method": "user", "limits.fix_rounds": "project"},
+                 "the options of its start: models.mode; your project override: limits.fix_rounds; your preference: "
+                 "workflow.merge_method; everything else is built in"),
+                ({}, "all are built in"),
+                ({"evil\nkey": "run", "models.mode": "somebody"}, "all are built in"),
+            ):
+                FakeStore.journal = [{"event": "run_started"}, {"event": "policy_recorded", "origins": origins}]
+                self.assertIn("Active run - where its settings came from: " + text + "\n", self.show()["text"])
+            FakeStore.journal = []  # a run of an earlier version says nothing, and nothing is guessed
+            shown = self.show()
+            self.assertIsNone(shown["run"]["sources"])
+            self.assertNotIn("where its settings came from", shown["text"])
 
     def show(self, **options: Any) -> dict[str, Any]:
         return config.show(self.repo, home=self.home, clock=lambda: self.NOW, **options)

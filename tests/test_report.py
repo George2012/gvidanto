@@ -100,7 +100,7 @@ class TheTwoScenariosTest(Scenarios):
                                              "stopped": 0, "open": 0})
         review = run["review"]
         self.assertEqual((review["first_review_pass"], review["phases_reviewed"]), (1, 2))
-        self.assertEqual((review["rounds"], review["fix_rounds"], review["fixes"]), (3, 1, 2))
+        self.assertEqual((review["rounds"], review["fix_rounds"], review["fixes"]), (3, 1, 1))  # one defect of both reviews is one finding
         # The checks of the first commit passed; the review found the defect they missed.
         self.assertEqual(review["caught_after_checks"], 1)
         self.assertEqual(review["stored_reports"], 6)
@@ -1002,6 +1002,8 @@ class ReviewRoundFourTest(RecordsCase):
             record.pop("routing")
             record.pop("review_limit")
             before_schema_9(record)
+            record.pop("technical")
+            record.pop("experiments")
         snapshot["files"]["state.json"] = json.dumps(state).encode()
         run = self.run_of(snapshot)
         self.assertTrue(run["readable"])
@@ -1136,9 +1138,9 @@ class RoutedReviewsTest(RecordsCase):
         """Schema 7: one review a round, no routing, no model beside a review and nothing left open."""
         def change(state: dict) -> None:
             state["schema"] = 7
-            del state["policy"]["review"]
+            del state["policy"]["review"], state["policy"]["expert"]
             for record in state["execution"]["phases"].values():
-                del record["routing"], record["review_limit"]
+                del record["routing"], record["review_limit"], record["technical"], record["experiments"]
                 before_schema_9(record)
                 record["reviews"] = [item for item in record["reviews"] if item["pass"] == 1]
                 for item in record["reviews"]:
@@ -1198,6 +1200,8 @@ class ReviewRoundFiveTest(RecordsCase):
             record.pop("routing")
             record.pop("review_limit")
             before_schema_9(record)
+            record.pop("technical")
+            record.pop("experiments")
         snapshot["files"]["state.json"] = json.dumps(state).encode()
         run = self.run_of(snapshot)
         self.assertIsNone(run["review"]["disputes"])
