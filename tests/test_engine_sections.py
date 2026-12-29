@@ -118,6 +118,68 @@ class SectionsTest(Scenario):
         self.assertLess(text.index("two farms tried it"), text.index("the notes are filed"))
         self.assertIn(FIELD, text)
 
+    #: One plan in every form: the middle part is on another level, below its own parent, underlined, bold, plain,
+    #: or beside a table or a list. ``#`` stands for what the part holds.
+    FORMS = {
+        "one level down": "## Phase 1: Discovery\n\nLook.\n\n### {}\n\n#\n\n## Phase 2: Launch\n\nGo.\n",
+        "one level up": "## Phase 1: Discovery\n\nLook.\n\n# {}\n\n#\n\n## Phase 2: Launch\n\nGo.\n",
+        "a parent of its own": "## Spring\n\n### Phase 1: Discovery\n\nLook.\n\n## Summer\n\n### {}\n\n#\n\n## Autumn\n\n"
+                               "### Phase 2: Launch\n\nGo.\n",
+        "===": "Plan\n====\n\nPhase 1: Discovery\n===\n\nLook.\n\n{}\n===\n\n#\n\nPhase 2: Launch\n===\n\nGo.\n",
+        "bold": "**Phase 1: Discovery**\n\nLook.\n\n**{}**\n\n#\n\n**Phase 2: Launch**\n\nGo.\n",
+        "plain": "Phase 1: Discovery\nLook.\n\n{}\n\n#\n\nPhase 2: Launch\nGo.\n",
+        "beside a table": "| Phase | Goal |\n|---|---|\n| 1 | Discovery |\n| 2 | Launch |\n\n## {}\n\n#\n",
+        "beside a list": "- Phase 1: Discovery\n- Phase 2: Launch\n\n## {}\n\n#\n",
+    }
+
+    def test_no_form_of_the_middle_part_passes_a_generic_check(self) -> None:
+        for form, text in self.FORMS.items():
+            with self.subTest(form=form):
+                self.setUp()
+                result = self.supplied(text.replace("\n#\n", "\nRun the whole day once.\n").format(STRANGE))
+                if result.action["action"] == "ASK_OWNER":
+                    self.assertIn(STRANGE, str(result.action["inputs"]["questions"]))
+                    continue
+                self.assertIn(STRANGE, self.brief(result))
+                checked = self.submit(result, self.planned(result.action["inputs"]["stages"]))
+                full = scripted.plan_review(checked.action["inputs"])
+                generic = {**full, "coverage": [row for row in full["coverage"] if STRANGE not in row["requirement"]]}
+                self.assertLess(len(generic["coverage"]), len(full["coverage"]))
+                self.assert_refused(ValidationError, lambda: self.submit(checked, generic), "is missing; start its row")
+
+    def test_a_missing_number_is_asked_about_in_every_form(self) -> None:
+        for form, text in self.FORMS.items():
+            with self.subTest(form=form):
+                self.setUp()
+                text = text.replace("Phase 2", "Phase 3").replace("| 2 |", "| 3 |")
+                result = self.supplied(text.replace("\n#\n", "\nRun the whole day once.\n").format(STRANGE))
+                self.assertEqual(result.action["action"], "ASK_OWNER")
+                self.assertIn(STRANGE, str(result.action["inputs"]["questions"]))
+        self.setUp()
+        result = self.supplied("## Phase 1: A\nDone when:\n- a\n## Phase 3: C\nDone when:\n- c\n")
+        question = self.asked(result)
+        self.assertIn("number 2", question["text"])
+        self.assertEqual(question["recommended"], "text")
+        result = self.answer(result, {"M-section-1": "text"})
+        checked = self.submit(result, self.planned(result.action["inputs"]["stages"]))
+        full = scripted.plan_review(checked.action["inputs"])
+        self.assertIn("nothing stands there", str(full["coverage"]))
+
+    def test_a_plan_file_with_numbered_sections_or_one_marked_phase_is_asked_about(self) -> None:
+        body = "\n\nDone when:\n- c{}\n\n"
+        for heads in (("1. Seed inventory", "2. Barn rehearsal", "3. Opening day"),
+                      ("Look around", FIELD, "Final phase: Launch")):
+            with self.subTest(heads=heads):
+                self.setUp()
+                text = "# Plan\n\n## Background\n\nWe sell.\n\n" + "".join(
+                    f"## {head}{body.format(number)}" for number, head in enumerate(heads))
+                result = self.submit(self.supplied(text), survey_payload())
+                question, = [item for item in result.action["inputs"]["questions"] if item["id"] == "M-stages"]
+                self.assertEqual(question["recommended"], "phases")
+                result = self.answer(result, {"M-stages": "phases"})
+                self.assertEqual([stage["criteria"] for stage in result.action["inputs"]["stages"]], [["c0"], ["c1"], ["c2"]])
+                self.assertIn("Background: We sell.", self.brief(result))
+
     def test_as_text_its_criteria_have_to_be_answered(self) -> None:
         result = self.answer(self.supplied(plan_text(STRANGE, "Phase 2: Launch")), {"M-section-1": "text"})
         stages = result.action["inputs"]["stages"]

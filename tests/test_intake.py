@@ -978,7 +978,7 @@ class UnreadCriteriaTest(unittest.TestCase):
 
     def read(self, body: str) -> tuple[list[str], list[str]]:
         found = intake.detect(f"## Phase 1: A\n{body}\n## Phase 2: B\n")
-        return found.stages[0].criteria, [item["text"] for item in found.unread]
+        return found.stages[0].criteria, [item["text"] for item in found.unread if item["kind"] not in intake.SOFT]
 
     def test_everything_under_a_heading_of_criteria_belongs_to_them(self) -> None:
         self.assertEqual(self.read("### Acceptance criteria\n#### Functional\n- f1\n\n#### Speed\n- s1\n\nSecurity:\n- x"),
@@ -1008,7 +1008,8 @@ class UnreadCriteriaTest(unittest.TestCase):
             "### Acceptance criteria\n- a\n#### Notes\n- only EUR\n- later\n## Phase 2: API\nDone when:\n- b\n\n"
             "The rest is prose.\n<!-- hidden\nas well -->\n")
         self.assertEqual([stage.criteria for stage in found.stages], [["a"], ["b"]])
-        self.assertEqual((found.unread, found.ambiguous), ([], []))
+        self.assertEqual(([(item["kind"], item["text"]) for item in found.unread], found.ambiguous),
+                         ([("section", "Notes: - only EUR | - later")], []))
         self.assertEqual([line for line in found.evidence if "passed over" in line], [
             "line 5: passed over: the row 'Total' adds up the others and is no stage",
             "lines 11 to 12: passed over: stands under 'Notes' among the criteria",
@@ -1093,10 +1094,10 @@ class CorpusTest(unittest.TestCase):
     def test_every_document_is_read_as_recorded(self) -> None:
         with open(Path(__file__).with_name("plan_corpus.json"), encoding="utf-8") as handle:
             corpus = json.load(handle)
-        self.assertGreater(len(corpus), 270)
+        self.assertGreater(len(corpus), 350)
         for entry in corpus:
             with self.subTest(document=entry["name"]):
-                found = intake.detect(entry["text"])
+                found = intake.detect(entry["text"], from_plan_flag=entry.get("plan_file", False))
 
                 def listed(stages: list[intake.Stage]) -> list[list[object]]:
                     return [[stage.id, stage.title, stage.criteria] for stage in stages]
@@ -1211,7 +1212,7 @@ class CorpusTest(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertEqual(self._lost(text), [])
         lines = [line for text in texts for line in text.replace("\r", "").split("\n")]
-        lines = [line for line in lines if not re.search(r"```|~~~|<!--|-->|<h[1-6]|^ *(=+|--+) *$", line)]  # one alone changes all below it
+        lines = [line for line in lines if not re.search(r"```|~~~|<!--|-->|<h[1-6]|<details|> ?#|^ *(=+|--+) *$", line)]  # one alone changes all below it
         lines += ["```\nmake all\n```", "<!-- not yet -->"] * 5
         chance = random.Random(20)
         for _ in range(1500):
@@ -1222,6 +1223,79 @@ class CorpusTest(unittest.TestCase):
                 found = intake.detect(text)
                 for stages in (found.stages, found.alternative, [peer.stage for peer in found.peers]):
                     self.assertEqual(len({stage.id for stage in stages}), len(stages))
+
+    #: Titles of three words that are in no list, in several languages.
+    STRANGE = ("Greenhouse shakedown week", "Ensayo de invernadero", "Probelauf im Gewächshaus", "Полевые испытания теплицы",
+               "Essai sous serre", "Próba w szklarni", "Prova in serra", "Ensaio na estufa", "Випробування у теплиці",
+               "温室 现场 试验", "温室 現地 試験", "Seradaki saha denemesi")
+    #: What may stand below one: prose, a list, criteria.
+    BELOW = ("Two farms try it for a week.", "- two farms try it\n- the notes are filed", "Done when:\n- two farms tried it")
+
+    @staticmethod
+    def _middle(text: str, title: str, below: str) -> dict[str, str]:
+        """``text`` with a part called ``title`` between its first two stages, or beside the table or list of them."""
+        found = intake.detect(text, from_plan_flag=True)
+        stages = sorted(found.stages if len(found.stages) > 1 else found.alternative, key=lambda stage: stage.line)
+        if len(stages) < 2 or stages[0].line == stages[1].line:
+            return {}
+        lines = text.split("\n")
+        place = stages[1].line - 1
+        mark = re.match(r" {0,3}(#+) ", lines[place])
+        level = len(mark[1]) if mark is not None else 2
+
+        def put(at: int, *part: str) -> str:
+            return "\n".join([*lines[:at], "", *part, "", below, "", *lines[at:]])
+
+        if re.match(r"\s*(\||[-*+] |[0-9]+[.)] )", lines[place]) or "|" in lines[place]:
+            return {"beside": put(len(lines), "#" * level + f" {title}"), "beside, underlined": put(len(lines), title, "---")}
+        forms = {
+            "same": put(place, "#" * level + f" {title}"), "down": put(place, "#" * min(level + 1, 6) + f" {title}"),
+            "parent": put(place, "#" * max(level - 1, 1) + " Kestrel", "", "#" * level + f" {title}"),
+            "===": put(place, title, "=" * 12), "---": put(place, title, "-" * 12), "bold": put(place, f"**{title}**"),
+            "plain": put(place, title),
+        }
+        return {**forms, "up": put(place, "#" * (level - 1) + f" {title}")} if level > 1 else forms
+
+    def test_a_strange_part_between_the_stages_is_never_silent(self) -> None:
+        """The property F07 is about: its name is in a question or in a row the check of the plan has to give."""
+        with open(Path(__file__).with_name("plan_corpus.json"), encoding="utf-8") as handle:
+            corpus = json.load(handle)
+        chance, tried = random.Random(7), 0
+        for entry in corpus:
+            title = chance.choice(self.STRANGE)
+            for below in self.BELOW:
+                for form, text in self._middle(entry["text"], title, below).items():
+                    tried += 1
+                    found = intake.detect(text, from_plan_flag=True)
+                    asked = [value for peer in found.peers for value in (peer.stage.title, peer.stage.label)]
+                    asked += [value for place in found.ambiguous for value in (place["title"], place["label"])]
+                    rows = [item["text"] for item in [*found.unread, *found.alternative_unread]]
+                    with self.subTest(document=entry["name"], form=form, below=below, title=title):
+                        self.assertTrue(any(title in value for value in [*asked, *rows]))
+                        self.assertNotIn(title, [stage.title for stage in found.stages])  # never a phase by itself
+        self.assertGreater(tried, 3000)
+
+    def test_the_usual_sections_raise_no_question(self) -> None:
+        with open(Path(__file__).with_name("plan_corpus.json"), encoding="utf-8") as handle:
+            corpus = json.load(handle)
+        names = sorted(stagewords.SECTIONS - stagewords.WEAK_NAMES)  # "Implementation" may be a phase as well
+        chance, tried = random.Random(8), 0
+
+        def questions(found: intake.Detection) -> int:
+            return len(found.peers) + len(found.ambiguous)
+
+        for entry in corpus:
+            before = questions(intake.detect(entry["text"], from_plan_flag=True))
+            for below in self.BELOW[:2]:
+                name = chance.choice(names).capitalize()
+                for form, text in self._middle(entry["text"], name, below).items():
+                    if form in ("up", "parent"):
+                        continue  # it takes the stages below it apart
+                    tried += 1
+                    with self.subTest(document=entry["name"], form=form, name=name, below=below):
+                        # Where a number is missing already, the question names the section instead of nothing.
+                        self.assertLessEqual(questions(intake.detect(text, from_plan_flag=True)), before)
+        self.assertGreater(tried, 1000)
 
     def test_every_listed_word_is_found_again(self) -> None:
         for word in stagewords.ORDINAL_WORDS:
