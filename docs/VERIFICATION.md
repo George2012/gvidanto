@@ -876,8 +876,8 @@ Get-FileHash "$Root\one\*.zip", "$Root\two\*.zip" | Format-Table Hash, Path
 ```
 
 The fallback with converted line ends (F19, F20). Expected: the second
-installation writes nothing, the removal is clean, and `git status` shows
-nothing but the removed files:
+installation writes nothing, the removal is clean, and the last `git status`, which
+leaves out the removed files, shows nothing:
 
 ```powershell
 foreach ($Crlf in "true", "false") {
@@ -889,6 +889,7 @@ foreach ($Crlf in "true", "false") {
   Remove-Item -Recurse -Force "$P\.claude"; git -C $P checkout -q -- .
   py scripts\gvidanto.py install-fallback --project "$P"
   py scripts\gvidanto.py uninstall-fallback --project "$P"
+  git -C $P status --short | Select-String -NotMatch "^ D"
   "autocrlf ${Crlf}: exit $LASTEXITCODE"
 }
 ```

@@ -23,7 +23,9 @@ session runs.
 - The plugin has two hooks. They only record, for the one session that
   holds a run, that a turn ended at a rate limit and which model family the
   session runs on. They store no text of the event.
-- Nothing is deleted for you. The last section says what to delete.
+- No record of a run is deleted for you; only the readable history of a
+  finished run expires, after 90 days unless you set another number. The last
+  section says what to delete.
 
 ## Who handles what
 
