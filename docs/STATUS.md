@@ -279,7 +279,7 @@ evidence of every finding are in [COVERAGE-0.5.0.md](COVERAGE-0.5.0.md).
 | P12-AC5 | Done (roles simulated; the sandbox ran for real on Linux) | Coverage, section 5: F08, F13, F41, F42 and the Expert. D-153 to D-158 |
 | P12-AC6 | Done (Linux) | Coverage, section 6: F17 to F21, F38 to F40 and the doctor. D-161 to D-167 |
 | P12-AC7 | Done (simulated) | Coverage, section 7: F22, F26, F27, F30 to F37 and the history. D-168 to D-176 |
-| P12-AC8 | In progress: the reviews of the whole tree and the checks of the final commit are not finished | `docs/VERIFICATION.md`, section 14 |
+| P12-AC8 | Done on Linux; the owner's independent retest, Windows and every live check are open | `docs/VERIFICATION.md`, section 14 |
 
 ## Known gaps
 

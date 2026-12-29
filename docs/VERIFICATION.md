@@ -808,7 +808,26 @@ code: their reports are no replacement for the owner's own retest.
 
 ### Checks of the final commit
 
-<!-- final -->
+These ran for real, on Linux with Python 3.13.18 and Git 2.43.0 unless a row
+says otherwise, in a clean clone at commit `cbfa49b`. The last change of the
+module and its tests is `af61412`; what follows it changes documents only.
+They say something about the module and its files, not about a host or an
+agent. The output is sanitized.
+
+| Check | Result |
+| --- | --- |
+| The suite on Python 3.13.18, 3.12.3 and 3.11.18, at commit `1ebb6d9`, test classes in parallel processes, `bwrap` 0.9.0 on `PATH` | 3107 tests on each, 0 failed; 5, 5 and 6 skipped |
+| `python scripts/gvidanto.py acceptance` (network off) | OK, 4 of 4 scenarios; its `unit` is `python -m unittest discover -s tests` in one process: 3107 tests, OK, 5 skipped |
+| `claude plugin validate .`, also with `--profile directory --strict`, with `CLAUDE_CONFIG_DIR` in a temporary directory, Claude Code 2.1.358 | Passed, both, without a warning |
+| `python scripts/gvidanto.py doctor --allow-self` | 36 PASS, 0 FAIL, 6 NOT_RUN, 2 UNSUPPORTED; exit code 0 (without `bwrap`) |
+| `python scripts/gvidanto.py demo`, also with `--handover` | OK, both (scripted roles) |
+| `python scripts/gvidanto.py package --out <dir>`, twice, compared byte for byte | 100 files, the same bytes: SHA-256 `ccdc72c972fd60f735a4bb6245ff6e80437b4ac44b141b2e3297a3f3e653b696` for `cbfa49b`; a later commit of documents has another one |
+| Runs of 0.4.0 continued by the new version at 21 stages, in the local store and on a service branch, at commit `98a87ef` | No crash and no loss; every open run finished but the one whose target had moved, which names what to do |
+
+The skipped tests: three need Windows (batch files, drive letters); two compare
+something only the local store has, in the class that repeats the others on a
+service branch; on 3.11 one more needs the tokens of a newer Python. Without
+`bwrap` on `PATH` the tests of the real sandbox are skipped as well (8).
 
 ### Findings of the owner's preliminary QA
 
