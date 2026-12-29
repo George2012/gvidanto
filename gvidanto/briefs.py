@@ -12,6 +12,7 @@ expected verdict, or anything of the conversation.
 
 from __future__ import annotations
 
+import json
 import re
 import shlex
 import textwrap
@@ -627,8 +628,20 @@ def implement(state: dict[str, Any], phase_id: str, paths: Mapping[str, Any]) ->
     return "\n".join(lines)
 
 
+_KEPT = {
+    "phase": "the side of the phase was kept whole", "target": "the side of the target branch was kept whole",
+    "merged": "it was left at the place Git moved it to",
+}
+
+
+def _paths(names: Sequence[str]) -> str:
+    """File names as data, whole: the reader has to use exactly these."""
+    return ", ".join(json.dumps(name, ensure_ascii=False) for name in names)
+
+
 def _conflict_part(state: dict[str, Any], record: dict[str, Any], fix: Mapping[str, Any]) -> list[str]:
     """What an Implementer is told about a conflict with the target branch."""
+    silent = (record["updates"]["active"] or {}).get("silent") or []
     lines = [
         "## What to do: resolve a conflict with the target branch",
         "",
@@ -638,11 +651,20 @@ def _conflict_part(state: dict[str, Any], record: dict[str, Any], fix: Mapping[s
         fenced("\n".join(fix["files"])),
         "",
         "- Keep what the target branch gained and what this phase is for. Read both sides before you decide.",
-        "- Remove every conflict marker (`<<<<<<<`, `=======`, `>>>>>>>`). A listed file without markers was deleted on "
-        "one side, or is not text: leave it in the state that is right. To delete a listed file, name it in "
+        "- Remove every conflict marker (`<<<<<<<`, `=======`, `>>>>>>>`). To delete a listed file, name it in "
         "`file_operations` as a deletion.",
         "- Change only the files of this list. Anything else is refused; a check that then fails comes back to you as "
         "a fix of its own.",
+        *([
+            "- These listed files have no markers, because one side deleted or moved the file or it is not text: "
+            f"{_paths(silent)}. Say of each what becomes of it: edit it, delete it as above, or name "
+            'it in `conflicts` with the side to keep, for example `"conflicts": [{"path": '
+            f"{_paths(silent[:1])}, "
+            '"keep": "phase"}]`. `phase` is the file as this phase left it, `target` as the target branch has it; the '
+            "module puts that side there, also when it means that the file is gone. `merged` is for a file neither side "
+            "has at that place, because one side moved its directory: it stays as it is now. A result that leaves one "
+            "out is refused.",
+        ] if silent else []),
         "- `findings` stays empty. When you cannot tell which side is right, return `blocked` with the reason.",
         "",
     ]
@@ -1151,6 +1173,16 @@ def review(state: dict[str, Any], phase_id: str, paths: Mapping[str, Any]) -> st
         for finding in standing:
             lines.extend(_finding_lines(finding))
         lines.append("")
+    conflicts = [commit for commit in record["commits"] if commit.get("conflict")]
+    if conflicts:
+        lines += ["## Conflicts with the target branch that were resolved by hand", ""]
+        for commit in conflicts:
+            found = commit["conflict"]
+            lines += [f"- {commit['sha']}: {_paths(found['files'])}"]
+            lines += [f"  - {_paths([item['path']])}: Git could not show both sides in it; {_KEPT[item['keep']]}"
+                      for item in found["kept"]]
+            lines += [f"  - {_paths([name])}: deleted" for name in found["deleted"]]
+        lines += ["", "Judge whether these files still hold what the target branch gained and what the phase is for.", ""]
     operations = [commit["file_operations"] for commit in record["commits"] if commit.get("file_operations")]
     if operations:
         lines += ["## Files the module renamed or deleted for the author", ""]

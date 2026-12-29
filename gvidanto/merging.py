@@ -778,10 +778,15 @@ class Merging:
         intent: dict[str, Any] = {"pr": number, "sha": head, "method": method}
         if entry is not None and _unconfirmed_methods(entry):
             intent["unconfirmed_methods"] = _unconfirmed_methods(entry)
+        spent = self._count_request(state, number, now)
+        if spent is not None:
+            self._back_to_gate(state, phase_id)
+            return spent
         self._intend(state, key, "merge", phase_id, intent, self.clock())
         kinds, refused = self._last_look(state, phase_id, hub, name, method)
         if refused is not None:
             journal.fail(state, key, error=f"not sent: {refused}", now=self.clock())
+            self._uncount_request(state)
             self._back_to_gate(state, phase_id)
             return [{"event": "merge_not_sent", "phase": phase_id, "pr": number, "reason": refused}]
         # Reading took a moment: the run, the lock and the rights once more, right before the request.
@@ -789,6 +794,7 @@ class Merging:
         ended = self._ended_right(state, kinds)
         if ended is not None:
             journal.fail(state, key, error=f"not sent: {ended}", now=self.clock())
+            self._uncount_request(state)
             self._back_to_gate(state, phase_id)
             return [_block(state, "merge_right", now=now, detail=ended, recheck=True)]
         try:

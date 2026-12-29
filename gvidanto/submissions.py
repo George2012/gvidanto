@@ -34,7 +34,9 @@ RECOVERY_MODES = ("auto", "manual")
 STORE_KINDS = ("local", "branch")
 _GRANT_KEYS = {"kind", "decision", "quote"}
 _RESULT_REQUIRED = {"summary"}
-_RESULT_OPTIONAL = {"criteria", "findings", "proposed_checks", "blocked", "file_operations"}
+_RESULT_OPTIONAL = {"criteria", "findings", "proposed_checks", "blocked", "file_operations", "conflicts"}
+#: What is kept of a file of a conflict that has no markers: a side, or the file as Git put it at a new place.
+CONFLICT_SIDES = ("phase", "target", "merged")
 _BLOCKED_KEYS = {"reason", "needs"}
 _RESOLUTIONS = ("fixed", "disputed")
 
@@ -196,6 +198,7 @@ def validate_implementation(
     criteria_ids: list[str],
     findings: list[dict[str, Any]],
     dispute_minor: bool = True,
+    conflict: bool = False,
 ) -> dict[str, Any]:
     """A normalised copy of the Implementer's result, or every problem at once.
 
@@ -204,7 +207,9 @@ def validate_implementation(
     result may report a block instead of a change (``blocked``): what stops
     the work inside the phase, and what would have to change outside it.
     Without ``dispute_minor`` only a blocking finding can be disputed: one
-    that need not be fixed is no matter for an expert.
+    that need not be fixed is no matter for an expert. With ``conflict`` the
+    result resolves a conflict with the target branch and may say which side
+    is kept of a file without markers.
     """
     if not isinstance(obj, dict):
         raise ValidationError("the result is not a JSON object", problems=["result: expected an object"])
@@ -315,6 +320,7 @@ def validate_implementation(
     operations = fileops.validate(obj.get("file_operations"), problems, criteria=criteria_ids, relative=_relative_file)
     if operations and (raw_blocked is not None or any(item["resolution"] == "disputed" for item in answers)):
         problems.append("result.file_operations: a result that disputes a finding or reports a block changes nothing")
+    conflicts = _validate_conflicts(obj.get("conflicts"), problems, wanted=conflict and raw_blocked is None)
     checks = survey.validate_checks(obj.get("proposed_checks", []), problems=problems, where="result.proposed_checks")
     if problems:
         raise ValidationError("the result of the Implementer is not valid", problems=problems)
@@ -325,7 +331,30 @@ def validate_implementation(
         "proposed_checks": checks,
         "blocked": blocked,
         "file_operations": operations,
+        "conflicts": conflicts,
     }
+
+
+def _validate_conflicts(value: Any, problems: list[str], *, wanted: bool) -> list[dict[str, str]]:
+    """Which side is kept of each file of a conflict that has no markers, in its normal form."""
+    if value is None or value == []:
+        return []
+    if not wanted:
+        problems.append("result.conflicts: only the resolution of a conflict with the target branch names files here")
+        return []
+    if not isinstance(value, list):
+        problems.append("result.conflicts: expected a list")
+        return []
+    found: list[dict[str, str]] = []
+    for index, item in enumerate(value):
+        name = item["path"] if isinstance(item, dict) and set(item) == {"path", "keep"} else None
+        if not _is_text(name) or item["keep"] not in CONFLICT_SIDES:
+            problems.append(f"result.conflicts[{index}]: expected exactly path and keep ({', '.join(CONFLICT_SIDES)})")
+        elif any(entry["path"] == name for entry in found):
+            problems.append(f"result.conflicts[{index}].path: {name} is named twice")
+        else:
+            found.append({"path": name, "keep": item["keep"]})
+    return found
 
 
 __all__ = [

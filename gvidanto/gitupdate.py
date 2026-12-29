@@ -44,6 +44,8 @@ class Update:
     #: With a conflict: a commit of what Git put together by itself, conflict markers included. Every file
     #: outside the conflict has to come out of its resolution as it is there.
     automatic: str | None = None
+    #: With a conflict: the files Git could not put together.
+    files: tuple[str, ...] = ()
 
 
 def _identity(project: str, runner: proc.Runner) -> dict[str, str]:
@@ -110,28 +112,31 @@ def compute(
             workspace.GitWrite(source, runner, env=workspace.no_hook_env()).run([*_FETCH, str(box), commit])
             return commit
 
-        def together(start: str, args: list[str], text: str) -> tuple[str, bool]:
-            """Merge at ``start`` and commit what came out; the commit, and whether the sides conflict."""
+        def together(start: str, args: list[str], text: str) -> tuple[str, tuple[str, ...]]:
+            """Merge at ``start`` and commit what came out; the commit, and the files that conflict."""
             write.run(["checkout", "--quiet", "--detach", start])
             try:
                 write.run(["merge", "--quiet", "--no-commit", *args])
             except GitError:
-                if not _unmerged(git):
+                files = tuple(_unmerged(git))
+                if not files:
                     raise
                 write.run(["add", "-A"])
+                if "--squash" in args and git.read_raw(["diff", "--cached", "--quiet"]).returncode == 0:
+                    return start, files  # Git left every conflicting file as it is at the start
                 write.run(["commit", "--quiet", "-F", "-"], input="gvidanto: both sides of a conflict")
-                return workspace.head_sha(box, runner=runner), True
+                return workspace.head_sha(box, runner=runner), files
             if "--squash" in args and git.read_raw(["diff", "--cached", "--quiet"]).returncode == 0:
-                return start, False
+                return start, ()
             write.run(["commit", "--quiet", "-F", "-"], input=text)
-            return workspace.head_sha(box, runner=runner), False
+            return workspace.head_sha(box, runner=runner), ()
 
         merged, conflict = together(head, ["--no-ff", base], message)
         if method == "merge" and conflict:
-            return Update(None, "conflict", keep(merged))
+            return Update(None, "conflict", keep(merged), conflict)
         whole, whole_conflict = together(base, ["--squash", head], whole_message or message)
         if conflict or whole_conflict:
-            return Update(None, "conflict", keep(whole))
+            return Update(None, "conflict", keep(whole), whole_conflict or conflict)
         if _same_files(git, base, merged):
             return Update(None, "empty")
         made = merged if method == "merge" else whole
@@ -161,27 +166,60 @@ def _same_files(git: Git, one: str, other: str) -> bool:
     return done.returncode == 0
 
 
-def conflicted(worktree: os.PathLike[str] | str, *, runner: proc.Runner = proc.run) -> list[str]:
-    """The files of the work tree both sides changed in ways Git could not put together."""
-    return _unmerged(workspace.tree_reader(worktree, runner))
-
-
 def _unmerged(git: Git) -> list[str]:
     out = git.read(["diff", "--name-only", "-z", "--diff-filter=U"])
     return sorted({path for path in out.split("\0") if path})
 
 
-def move_tree(worktree: os.PathLike[str] | str, commit: str, *, runner: proc.Runner = proc.run) -> None:
-    """Move the branch and the files of a phase work tree to ``commit``.
+def keep_untracked(worktree: os.PathLike[str] | str, commit: str, *, runner: proc.Runner = proc.run) -> None:
+    """Raise when putting the files of ``commit`` into the work tree would overwrite something Git does not track.
 
-    Git refuses to overwrite a changed file. It would overwrite a file it
-    was told to ignore, so a file in the way of a new one is refused here.
+    Git itself refuses to overwrite a changed file, but not one it was told
+    to ignore. In the way of a new file can be a file or a link of its name,
+    one that has the name of a directory on the way to it, and anything in a
+    directory that has its name. Names are looked up on the disk, so that
+    one that differs only in case is found where the disk does not tell them
+    apart; a tracked file that only changes its case is not in the way.
     """
-    git = workspace.tree_reader(worktree, runner)
-    added = git.read(["diff", "--name-only", "-z", "--no-renames", "--diff-filter=A", "HEAD", commit, "--"]).split("\0")
-    in_the_way = [name for name in added if name and os.path.lexists(Path(worktree) / name)]
-    if in_the_way and workspace.head_sha(worktree, runner=runner) != commit:
-        raise GitError(f"files Git does not track are in the way: {', '.join(sorted(in_the_way)[:5])}")
+    git, root = workspace.tree_reader(worktree, runner), Path(worktree)
+    tracked = {name for name in git.read(["ls-files", "-z", "--cached"]).split("\0") if name}
+    added = {name for name in git.read(
+        ["diff", "--name-only", "-z", "--no-renames", "--diff-filter=A", "HEAD", commit, "--"]).split("\0") if name}
+    folded: dict[str, list[str]] = {}
+    for name in tracked:
+        folded.setdefault(name.casefold(), []).append(name)
+
+    def known(name: str) -> bool:
+        if name in tracked:
+            return True
+        there = os.lstat(root / name)
+        return any(os.path.lexists(root / other) and os.path.samestat(os.lstat(root / other), there)
+                   for other in folded.get(name.casefold(), ()))
+
+    found: set[str] = set()
+    for name in added:
+        parts = name.split("/")
+        for depth in range(1, len(parts) + 1):
+            place = "/".join(parts[:depth])
+            path = root / place
+            if not os.path.lexists(path):
+                break
+            if path.is_symlink() or not path.is_dir():
+                if not known(place):
+                    found.add(place)
+                break
+        else:  # a directory has the name of the new file
+            for folder, folders, files in os.walk(root / name):
+                inside = [*files, *(item for item in folders if os.path.islink(os.path.join(folder, item)))]
+                names = [Path(folder, item).relative_to(root).as_posix() for item in inside]
+                found.update(item for item in names if not known(item))
+    if found:
+        raise GitError(f"files Git does not track are in the way: {', '.join(sorted(found)[:5])}")
+
+
+def move_tree(worktree: os.PathLike[str] | str, commit: str, *, runner: proc.Runner = proc.run) -> None:
+    """Move the branch and the files of a phase work tree to ``commit``; nothing Git does not track is overwritten."""
+    keep_untracked(worktree, commit, runner=runner)
     workspace.GitWrite(worktree, runner, env=workspace.checkout_env()).run(["reset", "--keep", "--quiet", commit])
     if workspace.head_sha(worktree, runner=runner) != commit:
         raise GitError(f"the phase work tree is not at {commit[:12]}")
@@ -203,32 +241,48 @@ def merge_started(worktree: os.PathLike[str] | str, *, runner: proc.Runner = pro
 
 
 def staged(worktree: os.PathLike[str] | str, *, runner: proc.Runner = proc.run) -> bool:
-    """Whether the index of the work tree differs from its commit: a merge writes it last."""
+    """Whether the index of the work tree differs from its commit."""
     return workspace.tree_reader(worktree, runner).read_raw(["diff", "--cached", "--quiet"]).returncode == 1
 
 
 def lay_out_conflict(
-    worktree: os.PathLike[str] | str, *, method: str, head: str, base: str, runner: proc.Runner = proc.run
-) -> list[str]:
-    """Put the two sides together in the phase work tree, uncommitted; the files that conflict.
+    worktree: os.PathLike[str] | str, *, method: str, start: str, base: str, automatic: str,
+    runner: proc.Runner = proc.run,
+) -> None:
+    """Put what Git made of the two sides (``automatic``) into the phase work tree at ``start``, uncommitted.
 
-    With ``merge`` the target is merged into the branch. With ``rebase`` the
-    whole change of the phase is put on top of the target as one change: a
-    conflict is resolved once and not once for every commit. An empty list
-    means that nothing conflicts that way.
+    With ``merge`` the merge of the target is begun as well, so that its
+    commit gets both parents. With ``rebase`` the whole change of the phase
+    lies on top of the target as one change: a conflict is resolved once and
+    not once for every commit. The sides are not merged a second time here:
+    a merge driver or a recorded resolution of the user's repository, which
+    the copy did not have, would give other files. It can be repeated after
+    an interruption, and Git refuses it over a change somebody made.
     """
+    keep_untracked(worktree, automatic, runner=runner)
     write = workspace.GitWrite(worktree, runner, env=workspace.checkout_env())
-    try:
-        if method == "merge":
-            write.run(["merge", "--quiet", "--no-ff", "--no-commit", base])
-        else:
-            write.run(["merge", "--quiet", "--squash", "--no-commit", head])
-    except GitError:
-        found = _unmerged(workspace.tree_reader(worktree, runner))
-        if not found:
-            raise
-        return found
-    return []
+    if method == "merge" and merge_started(worktree, runner=runner) != base:
+        write.run(["merge", "--quiet", "--no-ff", "--no-commit", "--strategy=ours", base])
+    write.run(["read-tree", "-m", "-u", start, automatic])
+
+
+def same_files(project: os.PathLike[str] | str, one: str, other: str, *, runner: proc.Runner = proc.run) -> bool:
+    """Whether two commits hold the same files."""
+    return _same_files(Git(str(project), runner=runner), one, other)
+
+
+def has_file(project: os.PathLike[str] | str, commit: str, path: str, *, runner: proc.Runner = proc.run) -> bool:
+    return Git(str(project), runner=runner).read_raw(["cat-file", "-e", f"{commit}:{path}"]).ok
+
+
+def put_side(worktree: os.PathLike[str] | str, commit: str, path: str, *, runner: proc.Runner = proc.run) -> None:
+    """Give a file of the conflict the state it has in ``commit``, whole; it is deleted when it is not there."""
+    if has_file(worktree, commit, path, runner=runner):
+        env = {**workspace.checkout_env(), "GIT_LITERAL_PATHSPECS": "1"}
+        workspace.GitWrite(worktree, runner, env=env).run(
+            ["checkout", "--quiet", "--pathspec-from-file=-", "--pathspec-file-nul", commit], input=path + "\0")
+    elif os.path.lexists(Path(worktree) / path):
+        os.unlink(Path(worktree) / path)
 
 
 def outside_conflict(
@@ -238,11 +292,15 @@ def outside_conflict(
 
     The files as they are now count, whatever was staged or committed on the way.
     """
+    return sorted(changed_since(worktree, automatic, runner=runner) - set(files))
+
+
+def changed_since(worktree: os.PathLike[str] | str, commit: str, *, runner: proc.Runner = proc.run) -> set[str]:
+    """The files of the work tree that are not as ``commit`` has them, those Git does not track yet included."""
     git = workspace.tree_reader(worktree, runner)
     changed = {path for path in git.read(
-        ["diff", "--name-only", "-z", "--no-renames", "--ignore-submodules=none", automatic, "--"]).split("\0") if path}
-    changed |= {path for path in git.read(["ls-files", "-z", "--others", "--exclude-standard"]).split("\0") if path}
-    return sorted(changed - set(files))
+        ["diff", "--name-only", "-z", "--no-renames", "--ignore-submodules=none", commit, "--"]).split("\0") if path}
+    return changed | {path for path in git.read(["ls-files", "-z", "--others", "--exclude-standard"]).split("\0") if path}
 
 
 #: A line Git writes between the sides of a conflict: with the usual length, a longer one (nested conflicts) or
@@ -399,7 +457,7 @@ def complete_history(
 
 
 __all__ = [
-    "METHODS", "Update", "complete_history", "compute", "conflict_markers", "conflicted", "fetch_branch", "is_ancestor", "is_shallow",
-    "keep_commit", "lay_out_conflict", "lines_kept",
-    "left_markers", "merge_base", "merge_started", "move_tree", "outside_conflict", "replace_branch", "staged",
+    "METHODS", "Update", "changed_since", "complete_history", "compute", "conflict_markers", "fetch_branch", "has_file",
+    "is_ancestor", "is_shallow", "keep_commit", "keep_untracked", "lay_out_conflict", "left_markers", "lines_kept",
+    "merge_base", "merge_started", "move_tree", "outside_conflict", "put_side", "replace_branch", "same_files", "staged",
 ]

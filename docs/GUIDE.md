@@ -1941,7 +1941,10 @@ the run goes on from fresh facts, by itself where it can, else on
   "Update branch" on the pull request and resume.
 - **The two sides conflict.** The Implementer resolves the conflict in the
   files that conflict; if it cannot, an expert looks, then you decide with
-  `fix` or `stop-phase`.
+  `fix` or `stop-phase`. For a file that cannot show both sides, such as an
+  image or one that a side deleted, it names the side to keep, and the
+  reviewer is told. A file your `.gitignore` hides is not overwritten by a
+  new file of the target: the run stops and names it; move it and resume.
 - **The target keeps moving.** After three updates in a row an expert looks at
   why, and the run stops with the recommendation; `resume` allows as many
   again.

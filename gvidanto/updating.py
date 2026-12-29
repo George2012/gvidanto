@@ -156,7 +156,7 @@ class Updating:
             detail = f"{target} at {_short(active['base'])} holds the whole change of the phase already"
             return [_block(state, "update_stopped", now=now, detail=detail, recheck=True)]
         record["updates"]["active"] = active
-        active["automatic"] = found.automatic
+        active.update(automatic=found.automatic, files=list(found.files))
         if found.head is None:
             active["state"] = "laying"
             self._note_update(state, phase_id, now)
@@ -189,34 +189,29 @@ class Updating:
     def _interrupted_update(self, state: dict[str, Any], phase_id: str, now: str) -> list[dict[str, Any]] | None:
         """Go on with an update that was interrupted; ``None`` when nothing of it was done.
 
-        What the work tree shows decides: as it was, finished, or with the
-        conflict laid out. Anything else is not guessed at and not cleaned
-        away: the run stops and names it.
+        What the work tree shows decides: as it was, finished, or where the
+        conflict is laid out, which is repeated and refused by Git over a
+        change somebody made. Anything else is not guessed at and not
+        cleaned away: the run stops and names it.
         """
         record = state["execution"]["phases"][phase_id]
         active, worktree = record["updates"]["active"], self._worktree(record)
         here = workspace.head_sha(worktree, runner=self.runner)
         clean = not workspace.tree_reader(worktree, self.runner).dirty_paths()
-        if active["state"] == "again" and here == active["from"] and clean:
-            return self._lay_out_again(state, phase_id, now)
         merging = gitupdate.merge_started(worktree, runner=self.runner)
+        on_base = active["method"] == "rebase" and here == active["base"]
+        if active["state"] == "again" and (here == active["from"] or on_base) and clean and merging is None:
+            return self._lay_out_again(state, phase_id, now)
         if here == active["from"] and clean and merging is None:
             record["updates"]["active"] = None
             return None
         if active["state"] == "moving":
             if here == active["head"] and clean:
                 return self._updated(state, phase_id, here, now)
-        elif active["automatic"] is None:
-            pass  # laid out by nobody this version knows
-        elif active["method"] == "merge" and here == active["from"] and merging == active["base"]:
-            return self._conflict_laid_out(state, phase_id, now)
-        elif active["method"] == "rebase" and here == active["base"]:
-            if clean:
-                return self._lay_out(state, phase_id, now)
-            if gitupdate.staged(worktree, runner=self.runner):
-                return self._conflict_laid_out(state, phase_id, now)
-        elif clean and gitupdate.is_ancestor(self.project, active["base"], here, runner=self.runner):
-            return self._updated(state, phase_id, here, now)  # nothing conflicted, and it was committed
+        elif active["automatic"] is not None and (
+            on_base or (active["method"] == "merge" and here == active["from"] and merging == active["base"])
+        ):
+            return self._lay_out(state, phase_id, now)
         detail = f"an update was interrupted, and the phase work tree at {_short(here)} is neither as before nor finished"
         return [_block(state, "update_stopped", now=now, detail=detail, recheck=True)]
 
@@ -225,16 +220,21 @@ class Updating:
         record = state["execution"]["phases"][phase_id]
         active, worktree = record["updates"]["active"], self._worktree(record)
         try:
-            if active["method"] == "rebase" and workspace.head_sha(worktree, runner=self.runner) != active["base"]:
-                gitupdate.move_tree(worktree, active["base"], runner=self.runner)
-            files = gitupdate.lay_out_conflict(worktree, method=active["method"], head=active["from"],
-                                               base=active["base"], runner=self.runner)
-            if not files:
-                made = workspace.commit_all(worktree, self._update_message(state, phase_id), runner=self.runner)
-                return self._updated(state, phase_id, made or workspace.head_sha(worktree, runner=self.runner), now)
+            # Both moves are looked at before the first one is made.
+            gitupdate.keep_untracked(worktree, active["automatic"], runner=self.runner)
+            start = self._start_of(active)
+            if workspace.head_sha(worktree, runner=self.runner) != start:
+                gitupdate.move_tree(worktree, start, runner=self.runner)
+            gitupdate.lay_out_conflict(worktree, method=active["method"], start=start, base=active["base"],
+                                       automatic=active["automatic"], runner=self.runner)
         except GitError as error:
             return [_block(state, "update_stopped", now=now, detail=error.message, recheck=True)]
-        return self._conflict_laid_out(state, phase_id, now, files)
+        return self._conflict_laid_out(state, phase_id)
+
+    @staticmethod
+    def _start_of(active: dict[str, Any]) -> str:
+        """The commit a conflict is laid out on, and its resolution is committed on."""
+        return str(active["base"] if active["method"] == "rebase" else active["from"])
 
     def _update_message(self, state: dict[str, Any], phase_id: str) -> str:
         active = state["execution"]["phases"][phase_id]["updates"]["active"]
@@ -243,16 +243,15 @@ class Updating:
         # The commits of the phase become one commit on the new base.
         return squeeze(f"{phase_id}: {phase_plan(state, phase_id)['title']}")
 
-    def _conflict_laid_out(
-        self, state: dict[str, Any], phase_id: str, now: str, files: list[str] | None = None
-    ) -> list[dict[str, Any]]:
+    def _conflict_laid_out(self, state: dict[str, Any], phase_id: str) -> list[dict[str, Any]]:
         record = state["execution"]["phases"][phase_id]
         active = record["updates"]["active"]
         worktree, earlier = self._worktree(record), record["pending_fix"] or {}
-        if files is None:
-            files = gitupdate.conflicted(worktree, runner=self.runner)
+        files = active["files"]
         markers = gitupdate.conflict_markers(worktree, files, (active["from"], active["base"]), runner=self.runner)
-        active.update(state="conflict", files=files, markers=markers)
+        # Without a marker nothing in the file shows that it is open: the result has to say what became of it.
+        silent = [name for name in files if not markers.get(name) and os.path.lexists(worktree / name)]
+        active.update(state="conflict", markers=markers, silent=silent)
         # Laid out again (another checkout), the conflict keeps what an expert or the owner already said about it.
         said = {key: earlier[key] for key in ("analysis", "owner") if earlier.get("source") == "conflict" and key in earlier}
         record["pending_fix"] = {"source": "conflict", "sha": active["from"], "base": active["base"], "files": files,
@@ -290,7 +289,7 @@ class Updating:
         """
         record = state["execution"]["phases"][phase_id]
         updates, active = record["updates"], record["updates"]["active"]
-        old, old_base, base = active["from"], active["base_from"], active["base"]
+        old, old_base, base, files = active["from"], active["base_from"], active["base"], active["files"]
         if not gitupdate.is_ancestor(self.project, base, head, runner=self.runner):
             # Never recorded as up to date when it is not: the review would compare with a base it does not hold.
             detail = f"the updated commit {_short(head)} does not contain {_short(base)} of the target"
@@ -313,6 +312,12 @@ class Updating:
             "summary": result["summary"] if result is not None else f"brought up to date with {state['repo']['target']}",
             "criteria": [], "fixes": [], "proposed_checks": [], "adopted": False,
         })
+        if result is not None:
+            # Work nobody could make again: it is never dropped for a commit from outside, and the reviewer is told.
+            record["commits"][-1]["conflict"] = {
+                "files": files, "kept": result["conflicts"],
+                "deleted": [item["path"] for item in result["file_operations"]],
+            }
         if result is not None and state["policy"] is not None:
             record["commits"][-1]["model"] = self._used_model(state, "implementer")
         name = "branch_rebased" if active["method"] == "rebase" else "branch_updated"
@@ -342,42 +347,93 @@ class Updating:
         git = workspace.tree_reader(worktree, self.runner)
         if git.current_branch() != record["branch"]:
             raise StateError(f"the work tree of phase {phase_id} is not on its branch {record['branch']}")
-        start = active["base"] if active["method"] == "rebase" else active["from"]
-        here, dirty = workspace.head_sha(worktree, runner=self.runner), bool(git.dirty_paths())
+        start, here = self._start_of(active), workspace.head_sha(worktree, runner=self.runner)
+        if self._conflict_gone(record, active):
+            return self._given_up(state, phase_id, now)
         if not gitupdate.is_ancestor(self.project, start, here, runner=self.runner):
             raise StateError(f"the branch of phase {phase_id} is at {_short(here)}, not where the conflict began")
         merging = active["method"] == "merge" and not gitupdate.is_ancestor(
             self.project, active["base"], here, runner=self.runner)
-        if merging and gitupdate.merge_started(worktree, runner=self.runner) != active["base"]:
-            # The merge was given up in the work tree: a commit now would lack the target. What is there is kept,
-            # and the conflict is laid out once more.
-            kept = self._keep(state, phase_id, worktree, None)
-            if here != active["from"] or dirty:
-                gitupdate.move_tree(worktree, active["from"], runner=self.runner)
-            events = self._ask_layout(record, phase_id)
-            events[0]["kept"] = kept
-            return events
         # What counts is what the files hold now, whoever staged or committed them on the way.
         try:
-            outside = gitupdate.outside_conflict(worktree, active["files"], active["automatic"], runner=self.runner)
+            changed = gitupdate.changed_since(worktree, active["automatic"], runner=self.runner)
         except GitError as error:
             raise StateError(f"the resolution could not be compared with the automatic merge: {error.message}") from None
+        outside = sorted(changed - set(active["files"]))
         dropped = [item["path"] for item in result["file_operations"] if item["op"] == "delete"]
+        sides = {"phase": active["from"], "target": active["base"]}
+        chosen = {item["path"]: item["keep"] for item in result["conflicts"]}
         problems = [f"{name}: a conflict marker is left"
                     for name in gitupdate.left_markers(worktree, active["markers"]) if name not in dropped]
         problems += [f"{name}: not one of the files that conflict; undo the change there" for name in outside]
         problems += [f"file_operations: {item['op']} {item['path']}: here only a file that conflicts can be deleted"
                      for item in result["file_operations"] if item["op"] != "delete" or item["path"] not in active["files"]]
+        problems += [f"{name}: it conflicts and has no markers; name it in conflicts with the side to keep, or in "
+                     "file_operations to delete it" for name in active["silent"]
+                     if name not in changed and name not in chosen and name not in dropped]
+        for name, side in chosen.items():
+            if name not in active["silent"] or name in dropped:
+                problems.append(f"conflicts: {name}: only a file that conflicts, has no markers and is not deleted is "
+                                "named here; edit any other file itself")
+            elif (side == "merged") == any(
+                gitupdate.has_file(self.project, sha, name, runner=self.runner) for sha in sides.values()
+            ):
+                # A side moved the directory: Git put a file where neither side has one.
+                problems.append(f"conflicts: {name}: merged is for a file at a place where neither side has one, and "
+                                "phase or target for any other")
+            elif side == "merged" and name.endswith(("~HEAD", f"~{active['from']}", f"~{active['base']}")):
+                problems.append(f"conflicts: {name}: this name is Git's, for a file whose place is a directory on the "
+                                "other side; delete it, or report the conflict as blocked")
+            elif side != "merged" and name in changed and name in gitupdate.changed_since(worktree, sides[side], runner=self.runner):
+                problems.append(f"conflicts: {name}: it was changed in the work tree as well; do one of the two")
+        problems += [f"{name}: a directory is not deleted here" for name in {*dropped, *chosen}
+                     if (worktree / name).is_dir() and not (worktree / name).is_symlink()]
         if problems:
             raise ValidationError("the conflict is not resolved", problems=problems[:20])
         for name in dropped:  # one side deleted the file, and the resolution goes with it
             if os.path.lexists(worktree / name):
                 os.unlink(worktree / name)
+        for name, side in chosen.items():
+            if side != "merged":
+                gitupdate.put_side(worktree, sides[side], name, runner=self.runner)
         head = workspace.commit_all(worktree, self._update_message(state, phase_id), merging=merging, runner=self.runner)
         head = head or here
         if head == start:
             raise ValidationError("the conflict is not resolved", problems=["the result keeps nothing of the phase"])
         return self._updated(state, phase_id, head, now, result=result)
+
+    def _conflict_gone(self, record: dict[str, Any], active: dict[str, Any]) -> bool:
+        """Whether the phase work tree does not have the laid-out conflict (any more): put back, or another checkout."""
+        worktree = self._worktree(record)
+        here = workspace.head_sha(worktree, runner=self.runner)
+        if active["method"] == "merge":
+            return (gitupdate.merge_started(worktree, runner=self.runner) != active["base"]
+                    and not gitupdate.is_ancestor(self.project, active["base"], here, runner=self.runner))
+        if here == active["from"]:
+            return True
+        # The layout is staged. Where Git put nothing together by itself, the start is the layout.
+        return (here == active["base"] and not gitupdate.staged(worktree, runner=self.runner)
+                and not gitupdate.same_files(self.project, active["base"], active["automatic"], runner=self.runner))
+
+    def _given_up(self, state: dict[str, Any], phase_id: str, now: str) -> list[dict[str, Any]]:
+        """The Implementer put the conflict back: what is there is kept, and it is laid out once more.
+
+        A commit now would lack one of the two sides. Done a second time, it
+        counts as a conflict the Implementer could not resolve.
+        """
+        record = state["execution"]["phases"][phase_id]
+        active, worktree = record["updates"]["active"], self._worktree(record)
+        kept, start = self._keep(state, phase_id, worktree, None), self._start_of(active)
+        if workspace.head_sha(worktree, runner=self.runner) != start:
+            gitupdate.move_tree(worktree, start, runner=self.runner)
+        active["given_up"] = active.get("given_up", 0) + 1
+        if active["given_up"] > 1:
+            blocked = {"reason": "put the conflict back instead of resolving it, more than once"}
+            events = self._conflict_failed(state, phase_id, {"blocked": blocked}, now)
+        else:
+            events = self._ask_layout(record, phase_id)
+        events[0]["kept"] = kept
+        return events
 
     def _conflict_failed(self, state: dict[str, Any], phase_id: str, result: dict[str, Any], now: str) -> list[dict[str, Any]]:
         """The Implementer could not resolve the conflict: an expert looks at it once, then the owner decides."""
@@ -412,7 +468,7 @@ class Updating:
         if cause == "conflict":
             record["pending_fix"]["analysis"] = entry["analysis"]
             record["stage"] = "FIX"
-            if self._as_before(record, updates["active"]):
+            if self._put_back(record, updates["active"]):
                 events += self._ask_layout(record, phase_id)
             return events
         record["stage"] = "MERGE_CHECK"
@@ -484,7 +540,7 @@ class Updating:
         if record is None or record["pr"] is None or record["stage"] not in _WATCHED:
             return []
         fix, active = record["pending_fix"] or {}, record["updates"]["active"]
-        if record["stage"] == "FIX" and fix.get("source") == "conflict" and self._as_before(record, active):
+        if record["stage"] == "FIX" and fix.get("source") == "conflict" and self._put_back(record, active):
             return self._ask_layout(record, str(current))
         try:
             pull = self._hub(state).get_pull(int(record["pr"]))
@@ -494,12 +550,12 @@ class Updating:
             return []  # read again before anything is sent
         return self._outside(state, str(current), pull, now) or []
 
-    def _as_before(self, record: dict[str, Any], active: dict[str, Any]) -> bool:
-        """Whether the phase work tree is exactly as it was before the update ``active``."""
+    def _put_back(self, record: dict[str, Any], active: dict[str, Any]) -> bool:
+        """Whether the conflict is gone and nothing in the phase work tree would be lost by laying it out again."""
         worktree = self._worktree(record)
         return (
-            workspace.head_sha(worktree, runner=self.runner) == active["from"]
-            and gitupdate.merge_started(worktree, runner=self.runner) is None
+            self._conflict_gone(record, active)
+            and workspace.head_sha(worktree, runner=self.runner) in (active["from"], self._start_of(active))
             and not workspace.tree_reader(worktree, self.runner).dirty_paths()
         )
 
@@ -588,7 +644,7 @@ class Updating:
                 why.append(f"it changes automation or instructions: {_names(guarded)}")
             index = next((n for n, item in enumerate(record["commits"]) if item["sha"] == published), None)
             later = record["commits"][index + 1:] if index is not None else []
-            if any(item["kind"] != "update" and not gitupdate.is_ancestor(
+            if any((item["kind"] != "update" or item.get("conflict")) and not gitupdate.is_ancestor(
                 self.project, item["sha"], sha, runner=self.runner
             ) for item in later):
                 why.append("the run has a commit of its own that was not pushed and is not part of it")
@@ -616,24 +672,30 @@ class Updating:
     def _keep(self, state: dict[str, Any], phase_id: str, worktree: Any, sha: str | None) -> str | None:
         """Keep the work in the phase work tree that nothing else names, on a local branch; that branch, or ``None``.
 
-        Uncommitted files become a commit first. So does nothing that is
-        recorded already or part of the commit ``sha`` the phase goes on
-        from. The branch is made before the work tree moves, so that no
-        interruption leaves the work without a name.
+        Uncommitted files become a commit first. Only what is part of the
+        commit ``sha`` the phase goes on from, of the published commit or of
+        the target needs no name: that a commit is recorded in the state
+        keeps no object of Git. The branch is made before the work tree
+        moves, so that no interruption leaves the work without a name.
         """
         record = state["execution"]["phases"][phase_id]
         made = workspace.commit_all(worktree, f"{phase_id}: kept before the branch moved", runner=self.runner)
         here = made or workspace.head_sha(worktree, runner=self.runner)
-        known = {record["base_sha"], record["head_sha"], *(item["sha"] for item in record["commits"])}
+        named = {sha, self._last_published(state, phase_id), record["base_sha"]}
         active = record["updates"]["active"]
         if active is not None:
-            known |= {active["from"], active["base"], active["head"]}
-        if here in known or (sha is not None and gitupdate.is_ancestor(self.project, here, sha, runner=self.runner)):
-            return None
-        name = gitupdate.keep_commit(self.project, state["project_id"], here, runner=self.runner)
-        if name not in record["updates"]["kept"]:
-            record["updates"]["kept"].append(name)
-        return name
+            named.add(active["base"])
+        first = None
+        # The recorded head as well: somebody may have moved the branch off it.
+        for commit in dict.fromkeys((here, record["head_sha"])):
+            if any(gitupdate.is_ancestor(self.project, commit, item, runner=self.runner) for item in named if item):
+                continue
+            name = gitupdate.keep_commit(self.project, state["project_id"], commit, runner=self.runner)
+            named.add(commit)
+            if name not in record["updates"]["kept"]:
+                record["updates"]["kept"].append(name)
+            first = first or name
+        return first
 
     def _take_over(
         self, state: dict[str, Any], phase_id: str, sha: str, base: str, now: str, *, accepted: bool
@@ -709,10 +771,9 @@ class Updating:
             return []
         chosen, count = state["workflow"], state["technical"].get(code, 0)
         if code == "merge_unknown" and sent:
-            # A request went out and no answer came. It counts as an attempt, also the first one and also in a run
-            # without the settings, and no second request follows in this step: that is for a later look.
-            if self._counted != code:
-                state["technical"][code] = count = count + 1
+            # A request went out and no answer came. It was counted before it was sent (:meth:`_count_request`),
+            # and no second request follows in this step: that is for a later look.
+            pass
         elif chosen is None or not chosen["auto_recover"]:
             return []
         else:
@@ -731,6 +792,33 @@ class Updating:
                 next_step=f"{count} automatic attempts in a row failed, and no more are made. " + state["wait"]["next_step"],
             )
         return []
+
+    def _count_request(self, state: dict[str, Any], number: int, now: str) -> list[dict[str, Any]] | None:
+        """Count a merge request before it is sent, or a stop when no further one may be sent.
+
+        The count is stored with the intent of the request, so that it
+        holds when the process dies before an answer. It counts from the
+        first request, and in a run without the settings as well.
+        """
+        cause, chosen = "merge_unknown", state["workflow"]
+        if self._counted == cause:
+            return None  # the wake-up counted this attempt
+        count = state["technical"].get(cause, 0)
+        if count >= (1 if chosen is not None and not chosen["auto_recover"] else self._most(state)):
+            detail = f"pull request #{number}: {count} requests to merge it were sent in a row, and none was confirmed"
+            return [_block(state, cause, now=now, detail=detail, recheck=True)]
+        state["technical"][cause] = count + 1
+        self._counted = cause
+        return None
+
+    def _uncount_request(self, state: dict[str, Any]) -> None:
+        """The request that was counted was not sent after all."""
+        left = state["technical"].get("merge_unknown", 0) - 1
+        self._counted = None
+        if left > 0:
+            state["technical"]["merge_unknown"] = left
+        else:
+            state["technical"].pop("merge_unknown", None)
 
     @staticmethod
     def _most(state: dict[str, Any]) -> int:

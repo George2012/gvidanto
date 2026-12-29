@@ -51,6 +51,8 @@ FORM_NAMES = [
     "push (updated phase branch)",
     "reset --keep",
     "merge (phase)",
+    "read-tree",
+    "checkout (one side)",
     "merge (update)",
     "rebase (update)",
     "fetch (from a sandbox)",
@@ -121,8 +123,9 @@ SIMULATOR_ONLY = (
 #: Accepted only in a phase work tree, never in a sandbox that is not one (D-134).
 PHASE_ONLY = (
     ["reset", "--keep", "--quiet", SHA],
-    ["merge", "--quiet", "--no-ff", "--no-commit", SHA],
-    ["merge", "--quiet", "--squash", "--no-commit", SHA],
+    ["merge", "--quiet", "--no-ff", "--no-commit", "--strategy=ours", SHA],
+    ["read-tree", "-m", "-u", SHA, "b" * 40],
+    ["checkout", "--quiet", "--pathspec-from-file=-", "--pathspec-file-nul", SHA],
 )
 
 LEASE = f"--force-with-lease=refs/heads/{BRANCH}:{'b' * 40}"
@@ -713,7 +716,7 @@ class WriteListTest(PlacesCase):
         self.assertEqual(
             sorted({form.words[0] for form in workspace.ALLOWED_FORMS}),
             ["add", "branch", "checkout", "clone", "commit", "commit-tree", "config", "fetch", "hash-object", "init",
-             "merge", "mktree", "push", "rebase", "remote", "reset", "worktree"],
+             "merge", "mktree", "push", "read-tree", "rebase", "remote", "reset", "worktree"],
         )
 
     def test_the_forms_of_the_service_branch_store(self) -> None:
@@ -875,6 +878,10 @@ class WriteListTest(PlacesCase):
         for args in (["reset", "--keep", "main"], ["reset", "--hard", SHA], ["reset", "--keep", "--hard", SHA],
                      ["rebase", "--onto", "main", SHA], ["rebase", "--onto", SHA], ["merge", "--squash", SHA],
                      ["merge", "--no-ff", SHA], ["merge", "--abort"], ["rebase", "--abort"],
+                     ["merge", "--no-ff", "--no-commit", "--strategy=theirs", SHA], ["read-tree", SHA],
+                     ["read-tree", "--reset", "-u", SHA, SHA], ["read-tree", "-m", "-u", "HEAD", SHA],
+                     ["checkout", SHA, "--", "app.py"], ["checkout", "--pathspec-from-file=-", "--pathspec-file-nul", "main"],
+                     ["checkout", "--pathspec-from-file=names", "--pathspec-file-nul", SHA],
                      [*FETCH, "--deepen=1", "origin", "main"], [*FETCH, "--unshallow", "origin"],
                      [*FETCH, self.plain.as_posix(), SHA]):
             with self.subTest(args=args):

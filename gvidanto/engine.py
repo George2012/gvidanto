@@ -1984,6 +1984,8 @@ class Engine(recovering.Recovery, Merging, Updating, Closing, Renewing, Rounds):
             new["counters"].pop("recheck", None)
             events.append({"event": "fix_round_granted", "phase": phase_id, "answer": number,
                            "owner_rounds": loop["owner_rounds"], "since": loop["owner_since"]})
+            if fix.get("source") == "conflict" and self._put_back(record, record["updates"]["active"]):
+                events += self._ask_layout(record, phase_id)
         else:
             record["stage"] = "STOPPED"
             record["pending_fix"] = None
@@ -2862,7 +2864,7 @@ class Engine(recovering.Recovery, Merging, Updating, Closing, Renewing, Rounds):
         result = _clean(
             validate_implementation(
                 obj, criteria_ids=[item["id"] for item in phase["criteria"]], findings=reviewed,
-                dispute_minor=routing.review_policy(state) is None,
+                dispute_minor=routing.review_policy(state) is None, conflict=fix.get("source") == "conflict",
             )
         )
         if fix.get("source") == "conflict":

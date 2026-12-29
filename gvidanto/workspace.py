@@ -383,11 +383,22 @@ ALLOWED_FORMS: tuple[_Form, ...] = (
         "reset --keep", ("reset", "--keep"),
         flags=_flags("--quiet"), positional=(_commit,), place=_PHASE_ONLY,
     ),
-    # Brings the target into a phase, or the phase onto the target, without a commit.
+    # Lay out a conflict in a phase work tree: the merge is begun without touching a file, and the files Git
+    # put together in the throw-away clone take the place of the unchanged ones.
     _Form(
         "merge (phase)", ("merge",),
-        flags=_flags("--quiet", "--no-ff", "--no-commit", "--squash"), required=_flags("--no-commit"),
-        positional=(_commit,), place=_PHASE_ONLY,
+        flags=_flags("--quiet", "--no-ff", "--no-commit"), required=_flags("--no-ff", "--no-commit", "--strategy"),
+        assigned={"--strategy": _exactly("ours")}, positional=(_commit,), place=_PHASE_ONLY,
+    ),
+    _Form(
+        "read-tree", ("read-tree",),
+        flags=_flags("-m", "-u"), required=_flags("-m", "-u"), positional=(_commit, _commit), place=_PHASE_ONLY,
+    ),
+    # Gives files of a conflict the state one side has; their names come on standard input.
+    _Form(
+        "checkout (one side)", ("checkout",),
+        flags=_flags("--quiet", "--pathspec-file-nul"), required=_flags("--pathspec-file-nul", "--pathspec-from-file"),
+        assigned={"--pathspec-from-file": _exactly("-")}, positional=(_commit,), place=_PHASE_ONLY,
     ),
     # A clean update is made in a throw-away clone, and its result is read from there.
     _Form(

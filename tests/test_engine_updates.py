@@ -11,6 +11,8 @@ import contextlib
 import copy
 import dataclasses
 import json
+import os
+import subprocess
 import unittest
 from pathlib import Path
 from typing import Any
@@ -31,6 +33,7 @@ from gvidanto.clock import shifted
 from gvidanto.engine import Engine
 from gvidanto.errors import GitError, NotContinued, ServerError, StaleRevision, StateError, ValidationError
 from gvidanto.state import STOP_CHOICES
+from gvidanto.submissions import validate_implementation
 
 OWNER = ("-c", "user.name=O", "-c", "user.email=o@example.invalid")
 QUOTES = '"' * 3
@@ -468,6 +471,241 @@ class ShortReviewTest(Updates):
 
 
 class ConflictTest(Updates):
+    def target_does(self, change: Any) -> None:
+        """The target gets the change ``change(clone)`` makes in a clone of somebody else."""
+        self.push_to_target({"zz.py": "V = 1\n"})
+        clone = self.base / "someone"
+        change(clone)
+        real_git(clone, "add", "-A", "-f")
+        real_git(clone, *OWNER, "commit", "--quiet", "-m", "target")
+        real_git(clone, "push", "--quiet", "origin", "HEAD:refs/heads/main")
+        real_git(self.project, "fetch", "--quiet", "origin", "+refs/heads/main:refs/remotes/origin/main")
+
+    def reached(self, method: str) -> tuple[Any, Path]:
+        """A run whose reviewer is about to answer, and its work tree; the next answer meets the moved target."""
+        self.setUp()
+        self.settings = FakeSettings({"workflow.update_method": method})
+        result = self.to_gate(stop_before_report=True)
+        return result, self.project / self.record()["worktree"]
+
+    def passed(self, result: Any) -> Any:
+        return self.submit(result, report(result.action["inputs"]))
+
+    @staticmethod
+    def common(worktree: Path) -> Path:
+        return Path(real_git(worktree, "rev-parse", "--path-format=absolute", "--git-common-dir").strip())
+
+    def test_an_ignored_file_is_never_overwritten(self) -> None:
+        ways = {
+            "a file": ("secret.env", "secret.env", None), "a file with a conflict": ("secret.env", "secret.env", "app.py"),
+            "a file where a directory comes": ("cache", "cache/x.py", None),
+            "a directory where a file comes": ("cache/own.txt", "cache", "app.py"),
+        }
+        for method in ("rebase", "merge"):
+            for name, (mine, theirs, conflict) in ways.items():
+                with self.subTest(name, method=method):
+                    result, worktree = self.reached(method)
+                    exclude = self.common(worktree) / "info" / "exclude"
+                    write(exclude, "/secret.env\n/cache\n")
+                    write(worktree / mine, "mine\n")
+
+                    def change(clone: Path) -> None:
+                        write(clone / theirs, "from the target\n")
+                        if conflict:
+                            write(clone / conflict, self.THEIRS[conflict])
+
+                    self.target_does(change)
+                    result = self.passed(result)
+                    self.assertTrue(result.action["reason"].startswith(BLOCKS["update_stopped"].reason), result.action)
+                    self.assertIn(mine, result.action["reason"])
+                    self.assertEqual((worktree / mine).read_text(encoding="utf-8"), "mine\n")
+                    # Nothing moved, and the run goes on once the file is out of the way.
+                    self.assertEqual(real_git(worktree, "status", "--porcelain"), "")
+                    self.assertEqual(real_git(worktree, "rev-parse", "HEAD").strip(), self.record()["head_sha"])
+                    (worktree / mine).unlink()
+                    if "/" in mine:
+                        (worktree / mine).parent.rmdir()
+                    result = self.note(self.engine().resume())
+                    self.assertEqual(result.action["action"], "IMPLEMENT" if conflict else "REVIEW", result.action)
+
+    def test_a_tracked_file_that_changes_its_case_is_not_in_the_way(self) -> None:
+        """Two links to one file stand for a disk that does not tell the two names apart."""
+        self.to_gate(stop_before_report=True)
+        worktree = self.project / self.record()["worktree"]
+        here = real_git(worktree, "rev-parse", "HEAD").strip()
+        real_git(worktree, "mv", "README.md", "Readme.md")
+        real_git(worktree, *OWNER, "commit", "--quiet", "-m", "case")
+        later = real_git(worktree, "rev-parse", "HEAD").strip()
+        real_git(worktree, "reset", "--quiet", "--hard", here)
+        (worktree / "Readme.md").hardlink_to(worktree / "README.md")
+        gitupdate.keep_untracked(worktree, later)
+        (worktree / "Readme.md").unlink()
+        write(worktree / "Readme.md", "another file\n")
+        with self.assertRaises(GitError):
+            gitupdate.keep_untracked(worktree, later)
+
+    def test_the_merge_settings_of_the_repository_change_no_layout(self) -> None:
+        """A merge driver and recorded resolutions of the user's repository are not in the copy (D-134)."""
+        for method in ("rebase", "merge"):
+            with self.subTest(method):
+                result, worktree = self.reached(method)
+                real_git(self.project, "config", "merge.keep.driver", "true")
+                real_git(self.project, "config", "rerere.enabled", "true")
+                real_git(self.project, "config", "rerere.autoupdate", "true")
+                write(self.common(worktree) / "info" / "attributes", "tests/* merge=keep\n")
+                self.target_does(lambda clone: (write(clone / "app.py", self.THEIRS["app.py"]),
+                                                write(clone / "tests" / "test_bye.py", "# other\n")))
+                head, tip = self.record()["head_sha"], self.sha("refs/heads/main", self.origin)
+                other = self.base / "by-hand"  # somebody resolved the same conflict here once
+                one, two = (tip, head) if method == "rebase" else (head, tip)
+                real_git(self.project, "worktree", "add", "--quiet", "--detach", str(other), one)
+                with contextlib.suppress(AssertionError, RuntimeError, OSError, subprocess.CalledProcessError):
+                    real_git(other, *OWNER, "merge", "--no-commit", two)
+                write(other / "app.py", self.BOTH)
+                real_git(other, "add", "-A")
+                real_git(other, *OWNER, "commit", "--quiet", "-m", "by hand")
+                result = self.passed(result)
+                self.assertEqual(result.action["inputs"].get("conflicts"), ["app.py", "tests/test_bye.py"], result.action)
+                for name in ("app.py", "tests/test_bye.py"):
+                    self.assertIn("<<<<<<<", (worktree / name).read_text(encoding="utf-8"))
+                write(worktree / "app.py", self.BOTH)
+                write(worktree / "tests" / "test_bye.py", BYE_TEST)
+                self.assertEqual(self.submit(result, {"summary": "both"}).action["action"], "REVIEW")
+
+    def test_a_file_without_markers_has_to_be_named_with_the_side_that_is_kept(self) -> None:
+        phase, target = APP + BYE, APP + "# theirs \0\n"  # Git merges no file that is not text
+        ways = {
+            "deleted on the target, kept": (None, {"conflicts": [{"path": "app.py", "keep": "phase"}]}, phase),
+            "deleted on the target, gone": (None, {"conflicts": [{"path": "app.py", "keep": "target"}]}, None),
+            "deleted on the target, deleted": (
+                None, {"file_operations": [{"op": "delete", "path": "app.py", "criterion": "P1-AC1"}]}, None),
+            "not text, the phase": (target, {"conflicts": [{"path": "app.py", "keep": "phase"}]}, phase),
+            "not text, the target": (target, {"conflicts": [{"path": "app.py", "keep": "target"}]}, target),
+        }
+        for method in ("rebase", "merge"):
+            for name, (theirs, said, expected) in ways.items():
+                with self.subTest(name, method=method):
+                    result, worktree = self.reached(method)
+                    self.target_does(lambda clone: write(clone / "app.py", theirs) if theirs else (clone / "app.py").unlink())
+                    result = self.passed(result)
+                    self.assertEqual(result.action["inputs"].get("conflicts"), ["app.py"], result.action)
+                    self.assertNotIn("<<<<<<<", (worktree / "app.py").read_text(encoding="utf-8"))
+                    self.assertIn('"conflicts": [{"path": "app.py"',
+                                  Path(result.action["inputs"]["brief_file"]).read_text(encoding="utf-8"))
+                    self.not_taken(result, "app.py: it conflicts and has no markers")
+                    # The module makes it again after a death before the commit was recorded.
+                    payload = json.dumps({"summary": "decided", **said})
+                    with mock.patch.object(workspace, "commit_all", side_effect=Interrupted()), \
+                            self.assertRaises(Interrupted):
+                        self.engine().submit("IMPLEMENT", result.action["expected_revision"], payload)
+                    self.submit(result, {"summary": "decided", **said})
+                    record = self.record()
+                    there = [entry for entry in self.git(None, "ls-tree", "-r", "--name-only", record["head_sha"]).split()
+                             if entry == "app.py"]
+                    self.assertEqual(there, ["app.py"] if expected else [])
+                    if expected:
+                        self.assertEqual(self.git(None, "show", f"{record['head_sha']}:app.py"), expected)
+                    commit = next(item for item in record["commits"] if item["kind"] == "update")
+                    self.assertEqual(commit["conflict"], {
+                        "files": ["app.py"], "kept": said.get("conflicts", []),
+                        "deleted": ["app.py"] if "file_operations" in said else []})
+                    if self.state()["wait"] is None and record["stage"] == "REVIEW":
+                        brief = Path(self.step().action["inputs"]["brief_file"]).read_text(encoding="utf-8")
+                        self.assertIn("resolved by hand", brief)
+                        self.assertIn("was kept whole" if "conflicts" in said else "deleted", brief)
+
+    def test_what_a_result_says_about_a_conflict_is_checked(self) -> None:
+        result = self.before_the_pass(self.THEIRS)
+        with self.assertRaises(ValidationError) as caught:
+            self.submit(result, {"summary": "x", "conflicts": [{"path": "app.py", "keep": "phase"}]})
+        self.assertIn("has no markers and is not deleted", " ".join(caught.exception.problems))
+        for said, named in (
+            ([{"path": "app.py", "keep": "mine"}], "expected exactly path and keep"),
+            ([{"path": "app.py", "keep": "phase"}] * 2, "named twice"), ("app.py", "expected a list"),
+        ):
+            with self.subTest(named), self.assertRaises(ValidationError) as caught:
+                validate_implementation({"summary": "x", "conflicts": said}, criteria_ids=["P1-AC1"], findings=[],
+                                        conflict=True)
+            self.assertIn(named, " ".join(caught.exception.problems))
+        with self.assertRaises(ValidationError) as caught:
+            validate_implementation({"summary": "x", "conflicts": [{"path": "app.py", "keep": "phase"}]},
+                                    criteria_ids=["P1-AC1"], findings=[])
+        self.assertIn("only the resolution of a conflict", " ".join(caught.exception.problems))
+
+    def test_a_file_git_moved_with_its_directory_can_stay_there(self) -> None:
+        def move(clone: Path) -> None:
+            real_git(clone, "mv", "tests", "checks")
+
+        for method in ("rebase", "merge"):
+            with self.subTest(method):
+                result, _ = self.reached(method)
+                self.target_does(move)
+                result = self.passed(result)
+                if result.action["action"] != "IMPLEMENT":
+                    self.skipTest("this Git moves the file without a conflict")
+                self.assertEqual(result.action["inputs"]["conflicts"], ["checks/test_bye.py"])
+                with self.assertRaises(ValidationError):
+                    self.submit(result, {"summary": "x", "conflicts": [{"path": "checks/test_bye.py", "keep": "phase"}]})
+                self.submit(result, {"summary": "x", "conflicts": [{"path": "checks/test_bye.py", "keep": "merged"}]})
+                self.assertEqual(self.git(None, "show", f"{self.record()['head_sha']}:checks/test_bye.py"), BYE_TEST)
+
+    def test_a_conflict_that_was_thrown_away_is_laid_out_again_and_not_without_end(self) -> None:
+        for method in ("rebase", "merge"):
+            with self.subTest(method):
+                self.setUp()
+                self.settings = FakeSettings({"workflow.update_method": method})
+                result = self.before_the_pass(self.THEIRS)
+                worktree = Path(result.action["inputs"]["worktree"])
+
+                def start_over() -> None:
+                    real_git(worktree, "reset", "--quiet", "--hard")
+                    write(worktree / "app.py", "half done\n")
+
+                start_over()
+                result = self.submit(result, {"summary": "x"})
+                self.assertEqual(result.action["inputs"].get("conflicts"), ["app.py"], result.action)
+                self.assertIn("<<<<<<<", (worktree / "app.py").read_text(encoding="utf-8"))
+                (kept,) = self.record()["updates"]["kept"]
+                self.assertEqual(self.git(None, "show", f"{kept}:app.py"), "half done\n")
+                # Put back and resumed: laid out once more, and a second resume changes nothing.
+                real_git(worktree, "reset", "--quiet", "--hard")
+                result = self.note(self.engine().resume())
+                self.assertIn("<<<<<<<", (worktree / "app.py").read_text(encoding="utf-8"))
+                self.assertEqual(self.note(self.engine().resume()).action["expected_revision"],
+                                 result.action["expected_revision"])
+                # Given up a second time, it is no longer the Implementer's: an expert, then the owner.
+                start_over()
+                result = self.submit(result, {"summary": "x"})
+                self.assertEqual(result.action["action"], "ANALYZE", result.action)
+                result = self.submit(result, analysis(result.action["inputs"], recommendation="Keep both."))
+                self.assertIn("<<<<<<<", (worktree / "app.py").read_text(encoding="utf-8"))
+                start_over()
+                result = self.submit(result, {"summary": "x"})
+                self.assertTrue(result.action["reason"].startswith(BLOCKS["update_conflict"].reason), result.action)
+                result = self.note(self.engine().answer("fix", result.action["expected_revision"], {"quote": "again"}))
+                self.assertIn("<<<<<<<", (worktree / "app.py").read_text(encoding="utf-8"))
+                write(worktree / "app.py", self.BOTH)
+                self.assertEqual(self.submit(result, {"summary": "both"}).action["action"], "REVIEW")
+
+    def test_a_conflict_where_git_put_nothing_together_survives_a_death(self) -> None:
+        """The whole change of the phase is one file the target deleted: the layout is the start itself."""
+        for point in ("lay_out_conflict", "conflict_markers"):
+            with self.subTest(point):
+                self.setUp()
+                result = self.answer(self.submit(self.start(), survey_payload(permissions=self.rights)))
+                result = self.submit(self.submit(result, plan_payload(permissions=self.rights)), {})
+                result = self.implement(result, {"app.py": APP + BYE})
+                self.target_does(lambda clone: (clone / "app.py").unlink())
+                payload = json.dumps(report(result.action["inputs"]))
+                with mock.patch.object(gitupdate, point, side_effect=Interrupted()), self.assertRaises(Interrupted):
+                    self.engine().submit("REVIEW", result.action["expected_revision"], payload)
+                result = self.note(self.engine().resume())
+                self.assertEqual(result.action["inputs"].get("conflicts"), ["app.py"], result.action)
+                again = self.note(self.engine().resume())
+                self.assertEqual(again.action["expected_revision"], result.action["expected_revision"])
+                self.submit(again, {"summary": "x", "conflicts": [{"path": "app.py", "keep": "phase"}]})
+                self.assertEqual(self.git(None, "show", f"{self.record()['head_sha']}:app.py"), APP + BYE)
+
     THEIRS = {"app.py": APP + "\n\ndef wave(name):\n    return 'Waves at ' + name\n"}
     BOTH = APP + "\n\ndef wave(name):\n    return 'Waves at ' + name\n" + BYE
 
@@ -843,6 +1081,55 @@ class OutsideCommitTest(Updates):
         result = self.note(self.engine().resume())
         self.assertTrue(result.action["reason"].startswith(BLOCKS["head_unexpected"].reason), result.action["reason"])
         self.assertIn("a commit of its own that was not pushed", result.action["reason"])
+        # The owner decides for the other commit: the fix keeps a name, although the state still records it.
+        mine = self.record()["head_sha"]
+        self.note(self.engine().answer("accept", result.action["expected_revision"], {"quote": "take theirs"}))
+        (kept,) = self.record()["updates"]["kept"]
+        self.assertEqual((self.sha(f"refs/heads/{kept}"), self.events("head_taken_over")[0]["kept"]), (mine, kept))
+
+    def test_a_resolution_that_was_not_pushed_is_not_dropped_for_a_commit_from_outside(self) -> None:
+        for method, place in (("rebase", (gitupdate, "replace_branch")), ("merge", (workspace, "push_branch"))):
+            with self.subTest(method):
+                self.setUp()
+                self.settings = FakeSettings({"workflow.update_method": method})
+                result = self.before_the_pass(ConflictTest.THEIRS)
+                write(Path(result.action["inputs"]["worktree"]) / "app.py", ConflictTest.BOTH)
+                with mock.patch.object(*place, side_effect=Interrupted()), self.assertRaises(Interrupted):
+                    self.engine().submit("IMPLEMENT", result.action["expected_revision"], json.dumps({"summary": "both"}))
+                mine = self.record()["head_sha"]
+                self.outside_commit({"app.py": APP + BYE + "# theirs\n"})
+                result = self.note(self.engine().resume())
+                self.assertTrue(result.action["reason"].startswith(BLOCKS["head_unexpected"].reason), result.action)
+                self.assertIn("a commit of its own that was not pushed", result.action["reason"])
+                self.note(self.engine().answer("accept", result.action["expected_revision"], {"quote": "take theirs"}))
+                (kept,) = self.record()["updates"]["kept"]
+                self.assertEqual(self.sha(f"refs/heads/{kept}"), mine)
+
+
+class LinesKeptTest(MergeScenario):
+    """Whether a later file still holds what a phase did to it (D-138)."""
+
+    def test_every_line_added_and_every_line_removed_counts(self) -> None:
+        repository = self.base / "lines"
+        repository.mkdir()
+        real_git(repository, "init", "--quiet")
+
+        def commit(data: bytes) -> str:
+            (repository / "f").write_bytes(data)
+            real_git(repository, "add", "-A")
+            real_git(repository, *OWNER, "commit", "--quiet", "--allow-empty", "-m", "x")
+            return real_git(repository, "rev-parse", "HEAD").strip()
+
+        base, head = commit(b"a\nold\nb\n"), commit(b"a\nnew\nb\n")
+        for name, data, kept in (
+            ("the same", b"a\nnew\nb\n", True), ("more around it", b"x\na\nnew\ny\nb\n", True),
+            ("moved", b"b\nnew\na\n", True), ("the added line is gone", b"a\nb\n", False),
+            ("a removed line is back", b"a\nnew\nold\nb\n", False), ("both", b"a\nold\nb\n", False),
+            ("another line changed", b"A\nnew\nb\n", True), ("not text", b"a\nnew\0\nb\n", False),
+        ):
+            with self.subTest(name):
+                self.assertIs(gitupdate.lines_kept(repository, base, head, commit(data), "f"), kept)
+        self.assertFalse(gitupdate.lines_kept(repository, base, head, "a" * 40, "f"))
 
 
 class OutsidePullTest(Updates):
@@ -1208,6 +1495,62 @@ class TechnicalTest(Updates):
         self.to_gate(self.fault)
         self.clock.advance(leases.DEFAULT_SECONDS + 1)
         self.assert_refused(NotContinued, lambda: self.engine(session=self.WAKE).continue_run(), "switched off")
+
+    def test_a_process_that_dies_after_sending_a_merge_is_counted(self) -> None:
+        for name, chosen, most in (("the settings", {}, 3), ("switched off", {"workflow.auto_recover": False}, 1)):
+            with self.subTest(name):
+                self.setUp()
+                self.settings, sent = FakeSettings(chosen), []
+                result = self.to_gate(stop_before_report=True)
+
+                def dying(**options: Any) -> Any:
+                    engine = MergeScenario.engine(self, **options)
+
+                    def die(*args: Any, **kwargs: Any) -> Any:
+                        sent.append(1)
+                        raise Interrupted()
+
+                    engine.github.merge_pull = die
+                    return engine
+
+                with self.assertRaises(Interrupted):
+                    dying().submit("REVIEW", result.action["expected_revision"], json.dumps(report(result.action["inputs"])))
+                for _ in range(6):
+                    self.clock.advance(leases.DEFAULT_SECONDS + 1)
+                    with contextlib.suppress(Interrupted, NotContinued):
+                        dying(session=self.WAKE).continue_run()
+                self.assertEqual((len(sent), self.state()["technical"]), (most, {"merge_unknown": most}))
+                self.note(self.engine().resume())
+                self.assertEqual((self.record()["stage"], self.state()["technical"]), ("DONE", {}))
+
+    def test_a_merge_that_was_not_sent_after_all_is_not_counted(self) -> None:
+        result = self.to_gate(stop_before_report=True)
+        engine, looks = self.engine(), []
+        real = engine._last_look
+
+        def look(*args: Any, **kwargs: Any) -> Any:
+            looks.append(self.state()["technical"])
+            return ((), "a fact changed") if len(looks) == 1 else real(*args, **kwargs)
+
+        engine._last_look = look
+        engine.submit("REVIEW", result.action["expected_revision"], json.dumps(report(result.action["inputs"])))
+        # Stored before the request each time, and the one that was not sent is gone from the count.
+        self.assertEqual(looks, [{"merge_unknown": 1}] * 2)
+        self.assertEqual((self.record()["stage"], self.state()["technical"]), ("DONE", {}))
+
+    def test_switched_off_a_step_does_not_try_again_itself_either(self) -> None:
+        self.settings = FakeSettings({"workflow.auto_recover": False})
+        result = self.to_gate(stop_before_report=True)
+        self.down, slept = True, []
+        engine = self.engine(wait_limit=60.0, sleep=slept.append)
+        with mock.patch.object(updating, "RETRY_PAUSE", 7.5):
+            engine.submit("REVIEW", result.action["expected_revision"], json.dumps(report(result.action["inputs"])))
+        self.assertNotIn(7.5, slept)
+        self.assertEqual((self.state()["technical"], self.events("technical_retry")), ({}, []))
+        self.assertTrue(self.state()["wait"]["observation"].startswith(BLOCKS["gate_wait"].reason))
+        self.down = False  # the owner's resume looks again
+        self.note(self.engine().resume())
+        self.assertEqual(self.record()["stage"], "DONE")
 
     def losing(self, **options: Any) -> Any:
         """An engine whose merge requests all get no answer, and which counts them."""
