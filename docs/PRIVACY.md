@@ -256,6 +256,17 @@ refused:
   anything is written, and a command that is refused before it moves the
   branch leaves no copy of the branch behind that it made itself.
 
+  The readable **history** of the run goes to the same branch, in the same
+  commits, when the repository is private. In a public repository it does
+  not, also with `--store-public`: that needs `--history-public`, a consent
+  of its own for that one run. Without it the history stays on your machine.
+  A repository can be opened later: before each commit to the branch the
+  module reads whether it is private, unless you accepted a public one. When
+  it is public by then, the history is left out and the records are not
+  written until you say so (`--store-public` with `pause`, `archive` or
+  `resume`). When GitHub does not say, nothing is written either. What was
+  pushed before is public with the repository.
+
 The module writes nothing else to GitHub: no comment, label, review, status,
 issue, release or setting, and it deletes nothing there.
 
@@ -298,6 +309,7 @@ module keeps out of Git through a line in `.git/info/exclude`:
 | Place | Content |
 | --- | --- |
 | `.gvidanto/gvidanto.json` and `.gvidanto/projects/<run>/` | The state of the run: your request, your answers in your own words, the rights you gave, the plan, the journal of what was done, the review reports, why each review was asked for as it was (below), and the results of checks with parts of their output |
+| `.gvidanto/HISTORY.md` and `.gvidanto/history/<date>_<run>/` | A readable export of each run: summary, report, a copy of the journal, the reviews, the experts' reports, the results of the checks without their output and, unless you set `history.detail full`, without their command lines. Then the directories of the project and of the user are written as `<project>` and `<home>`, and any other absolute path in what was said about an error as `<path>`; other paths a reviewer or an expert wrote stay. Every text of it, the copy of the journal included, passes the redaction of credentials once more before it is written |
 | `.gvidanto/run/<run>/` | Working files: the briefs for the agents and their answers, a copy of the source of the target branch for the Planner and the agents that check a plan, and for each review a copy of the source, the diff and the check results |
 | `.gvidanto/work/<run>/<phase>` | The Git work tree in which the Implementer changes files |
 | `.gvidanto/sim/` | Simulated pull requests of a run started with `--simulate` |
@@ -365,6 +377,9 @@ still contain some, because they describe your work:
   with their reach and reset time, and the kind of an error that ended a
   turn. No model identifier of your account is stored, only the family, and
   none of it is verified;
+- the time zone you named at the start, when you named one. When you named
+  none, times are shown in the zone of your computer; that zone is not stored,
+  but its offset can be seen in what the module prints;
 - GitHub logins: the authors and reviewers of the pull requests it read;
 - the version of your operating system, and paths of your machine where the
   output of a check shows them;
@@ -387,7 +402,8 @@ sends nothing, and sharing it is up to you.
 
 ## How long it is kept, and how to remove it
 
-There is no expiry. Finishing, pausing or closing a run deletes nothing, and
+There is no expiry for the records of a run (its readable history has one,
+below). Finishing, pausing or closing a run deletes nothing of them, and
 uninstalling the plugin does not remove the records, the branches, the pull
 requests, the service branch or the settings. A run keeps the snapshot of
 the settings it started with for as long as its records exist, whatever you
@@ -398,6 +414,14 @@ folder `.gvidanto/`, the exclude line and the service branch. What was merged
 into your target branch, and the text of the pull requests, stays in your
 repository like any other history.
 
+- **The history:** the folder of a finished run under `.gvidanto/history/` is
+  removed 90 days after the run's end (`history.retention_days`), when the
+  next run starts or is closed; reading never removes one. A run that did not
+  finish and every file you added or changed are kept. This is about the
+  export alone: the records it was made from, under `.gvidanto/projects/`,
+  hold the same facts and stay until you delete them. On a service branch the
+  folder is removed by a new commit; the earlier commits still hold it, and
+  only deleting the branch, or rewriting it yourself, removes them.
 - **The settings:** `/gvidanto:config reset --user` and, in a project,
   `/gvidanto:config reset --project` each show a preview and then remove one
   file; or delete the settings directory yourself. A file the reset does not

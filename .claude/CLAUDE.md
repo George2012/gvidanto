@@ -32,7 +32,7 @@ A Claude Code plugin. The repository root is the plugin root.
 
 | Module | Role |
 | --- | --- |
-| `cli.py` | Commands: `doctor`, `actions`, `version`, `start`, `step`, `submit`, `status`, `pause`, `limit`, `model-report`, `resume`, `continue`, `answer`, `order`, `replan`, `archive`, `report`, `demo`, `observe`, `package`, `acceptance`, `install-fallback`, `uninstall-fallback`, `config`, `hook`. `start` takes `--merge-method`, `--store-public`, `--store-deploy-unknown`, `--models`, `--strict-model` and `--recovery` among its options; `limit` takes `--until`, `--shared`, `--model` and `--reason`; `submit` takes `--model`; `start`, `step`, `submit`, `resume` and `continue` take `--manager-model`; `demo --handover` runs the handover scenario. |
+| `cli.py` | Commands: `doctor`, `actions`, `version`, `start`, `step`, `submit`, `status`, `pause`, `limit`, `model-report`, `resume`, `continue`, `answer`, `order`, `replan`, `archive`, `report`, `history`, `demo`, `observe`, `package`, `acceptance`, `install-fallback`, `uninstall-fallback`, `config`, `hook`. `start` takes `--merge-method`, `--store-public`, `--history-public`, `--store-deploy-unknown`, `--timezone`, `--models`, `--strict-model` and `--recovery` among its options; `limit` takes `--until`, `--shared`, `--model` and `--reason`; `submit` takes `--model`; `start`, `step`, `submit`, `resume` and `continue` take `--manager-model`; `demo --handover` runs the handover scenario. |
 | `engine.py` | The pure rule `next_action`, the handlers of submissions, the module's own actions (push, pull request, merge gate, merge, check after the merge), the lease, pause, the usage limit, the identifiers of issued actions and recovery. |
 | `merging.py` | The part of the engine around the merge: the gate on fresh facts, the one merge request, waits outside the run, the check after the merge (mixed into `Engine`). |
 | `planflow.py`, `planreview.py`, `planchange.py` | The part of the engine around the plan: how supplied stages are read, the independent check of a plan with its corrections, and a change of a plan with its approval (mixed into `Engine`); validation of the reports of that check; the comparison of two plans by a closed list of codes (D-140 to D-144). |
@@ -62,6 +62,8 @@ A Claude Code plugin. The repository root is the plugin root.
 | `quarantine.py`, `partial.py`, `repair.py` | Leftovers of interrupted commands: directories noted while they are made and moved aside; a phase work tree whose creation was cut off; the scan and the repairs of `doctor --fix` and of a start or resume (D-162, D-166). |
 | `transaction.py` | One change of the files of an installation as a whole, with a journal and a roll-back, and when two files count as the same (D-163, D-164). |
 | `report.py` | The read-only run report (`report`, `/gvidanto:report`) and its shareable summary, built from an allowlist (D-091). |
+| `history.py` | The history of the runs: the texts and files of the export under `.gvidanto/history/`, its index, its retention, the intent of an export under way, and the read-only `history` command (D-168 to D-171). The store decides when it is written and whether it may go to a service branch. |
+| `zones.py` | The time zone in which times are shown to a person. Stored times and files are UTC. |
 | `fallback.py` | The fallback installation into a project's `.claude/` (`install-fallback`, `uninstall-fallback`) and the check that the plugin is not enabled as well. |
 | `doctor.py`, `clock.py`, `textutil.py`, `errors.py` | Diagnostics and small shared helpers. |
 

@@ -669,7 +669,8 @@ class LongWorkTest(MergeScenario):
                 def beat() -> None:
                     if pause and len(looked) == 3:
                         self.engine(session="owner-shell").pause()
-                    proc._give_beat(now=True)  # as if the file before had taken the time between two beats
+                    with mock.patch.object(proc, "BEAT_SECONDS", 0):  # as if the file before had taken long
+                        proc._give_beat()
 
                 with quick, mock.patch.object(material, "_document", look), mock.patch.object(proc, "BEAT_SECONDS", 60), \
                         mock.patch.object(proc, "keep_alive", beat):

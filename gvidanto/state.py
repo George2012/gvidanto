@@ -134,6 +134,7 @@ _TOP_LEVEL = {
     "policy": (dict, type(None)),
     "recovery": dict,
     "planning": dict,
+    "history": dict,
 }
 
 #: Loop protection (R-WAIT-9): the defaults and the bounds of each counter.
@@ -159,6 +160,15 @@ PLANNING_STAGES = (None, "review", "dispute")
 _ASKED_ABOUT = ("stages", "gaps")
 _VERSION_KEYS = {"version", "at", "reason", "actor", "approval", "digest", "impact", "rechecks"}
 _VERSION_ACTORS = ("planner", "manager", "owner")
+#: What the owner decided about the history of a run at its start: whether it may go to the service branch and
+#: why (``no``, always for a local store; ``private``: only while the repository is private; ``consent``: the
+#: owner's own yes to a public one), whether the records of the run may be on the branch of a public repository
+#: (``records_public``, the consent ``--store-public``), for how many days a finished run is kept, and how much
+#: detail is written.
+HISTORY_UPLOADS = ("no", "private", "consent")
+HISTORY_DETAILS = ("standard", "full")
+HISTORY_DEFAULTS = {"upload": "no", "records_public": False, "retention_days": 90, "detail": HISTORY_DETAILS[0]}
+RETENTION_BOUNDS = (1, 3650)
 
 _QUESTION_KEYS = {
     "id",
@@ -383,6 +393,7 @@ def new_state(
     target_checks: str = "auto",
     policy: dict[str, Any] | None = None,
     planning: dict[str, Any] | None = None,
+    history: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """The state of a run that has just been started.
 
@@ -431,6 +442,7 @@ def new_state(
         "policy": copy.deepcopy(policy) if policy is not None else models.default_policy(),
         "recovery": models.new_recovery(),
         "planning": copy.deepcopy(planning) if planning is not None else new_planning(),
+        "history": {**HISTORY_DEFAULTS, **(history or {})},
     }
     return validate_state(state)
 
@@ -1205,7 +1217,7 @@ def _to_schema_9(value: dict[str, Any]) -> dict[str, Any]:
     policy, recovery = value.get("policy"), value.get("recovery")
     rules = policy.get("recovery") if isinstance(policy, dict) else None
     added = {"intervals", "long_interval_minutes", "max_wait_days", "reset_margin_minutes"}
-    if "planning" in value or isinstance(rules, dict) and added & set(rules) or isinstance(recovery, dict) and (
+    if {"planning", "history"} & set(value) or isinstance(rules, dict) and added & set(rules) or isinstance(recovery, dict) and (
         {"since", "step", "issue", "waited"} & set(recovery)
     ) or any({"technical", "experiments"} & set(item) for item in phases.values()) or (
         isinstance(policy, dict) and "expert" in policy
@@ -1235,7 +1247,10 @@ def _to_schema_9(value: dict[str, Any]) -> dict[str, Any]:
     # A plan made before is not checked again, and its phases are verified as they were started.
     planning = new_planning(review=False, evidence=False)
     planning["ordered"] = value.get("prep") in ("EXEC", "DONE")
-    return {**value, "schema": 9, "planning": planning, "execution": {**execution, "phases": phases}}
+    # The history of a run under way stays in this checkout: nobody was asked about a branch. Whether its
+    # records were accepted in a public repository was not recorded, so it counts as not given.
+    return {**value, "schema": 9, "execution": {**execution, "phases": phases}, "planning": planning,
+            "history": dict(HISTORY_DEFAULTS)}
 
 
 def validate_state(value: Any) -> dict[str, Any]:
@@ -1392,6 +1407,18 @@ def validate_state(value: Any) -> dict[str, Any]:
         problems.append("execution.phases: a run without a review policy routes no review and limits no round")
     _check_planning(problems, value["planning"], value["prep"])
     problems.extend(models.recovery_problems(value["recovery"]))
+    history = value["history"]
+    if _keys(problems, "history", history, set(HISTORY_DEFAULTS)):
+        if history["upload"] not in HISTORY_UPLOADS:
+            problems.append(f"history.upload: expected one of {', '.join(HISTORY_UPLOADS)}")
+        if not isinstance(history["records_public"], bool):
+            problems.append("history.records_public: expected true or false")
+        days = history["retention_days"]
+        if not _is(days, int) or not RETENTION_BOUNDS[0] <= days <= RETENTION_BOUNDS[1]:
+            problems.append("history.retention_days: expected a number from "
+                            f"{RETENTION_BOUNDS[0]} to {RETENTION_BOUNDS[1]}")
+        if history["detail"] not in HISTORY_DETAILS:
+            problems.append(f"history.detail: expected one of {', '.join(HISTORY_DETAILS)}")
     if value["policy"] is None and value["recovery"] != models.new_recovery():
         problems.append("recovery: a run without a model policy records nothing here")
 

@@ -25,7 +25,7 @@ from gvidanto import proc, quarantine, verify, workspace
 from gvidanto.clock import Clock, utc_now
 from gvidanto.errors import GvidantoError, ToolMissing, ToolTimeout
 from gvidanto.fileops import unusable_name
-from gvidanto.textutil import redact, sha256_text, tail
+from gvidanto.textutil import ending, redact, sha256_text, tail
 
 SANDBOX = "bwrap"
 ISOLATION = "bubblewrap"
@@ -273,7 +273,7 @@ def _run(
                     "duration_s": round(timer() - begin, 3)}
         except ToolMissing as error:
             return {**record, "reason": f"{UNPROVEN}: {redact(error.message)}"}
-        output = "\n".join(part for part in (done.stdout, done.stderr) if part)
+        output = "\n".join(ending(part, verify.OUTPUT_END) for part in (done.stdout, done.stderr) if part)
         if done.returncode != 0 and done.stderr.lstrip().startswith((f"{SANDBOX}: ", "prlimit: failed to execute")):
             # The sandbox itself could not start the program, for example one outside the system's directories.
             return {**record, "reason": "the check cannot run inside the isolated copy: "

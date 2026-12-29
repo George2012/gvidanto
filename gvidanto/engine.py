@@ -34,7 +34,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping
 
 from gvidanto import actions, agentio, briefs, ghapi, ghrest, guide, intake, journal, models, partial, paths, proc
-from gvidanto import fileops, quarantine, render
+from gvidanto import fileops, quarantine, render, zones
 from gvidanto import grants as rights
 from gvidanto import lease as leases
 from gvidanto import loop as loops
@@ -720,6 +720,10 @@ class Engine(recovering.Recovery, Holding, PlanFlow, Evidence, Merging, Rounds):
         #: Whether the target branch of that decision requires a linear history,
         #: as the gate read it in the same step (review round 4 of P3, F3).
         self._linear = False
+        #: What a start on a service branch found out: whether the repository is private, and whether the
+        #: history of the run may go to the branch.
+        self._branch_private = False
+        self._history_upload: dict[str, Any] = {"upload": "no", "records_public": False}
 
     #: The pure rule of the engine, also reachable from an instance.
     next_action = staticmethod(next_action)
@@ -756,7 +760,11 @@ class Engine(recovering.Recovery, Holding, PlanFlow, Evidence, Merging, Rounds):
         if not isinstance(branch, str) or not branch.startswith(prefix) or not isinstance(remote, str):
             raise ValidationError(f"{MARKER_NAME} names no service branch")
         return BranchStore(self.root, self.project, target=branch[len(prefix):], remote=remote, clock=clock,
-                           runner=self.runner)
+                           runner=self.runner, private=self._private_now)
+
+    def _private_now(self, repo: dict[str, Any]) -> bool:
+        """Whether the repository of a run is private now; the error of GitHub when that cannot be read."""
+        return self._hub({"repo": repo}).repo_facts().private is True
 
     # -- the lock of the run ------------------------------------------------------
 
@@ -859,7 +867,8 @@ class Engine(recovering.Recovery, Holding, PlanFlow, Evidence, Merging, Rounds):
         if not reached(issued["deadline"], now):
             return []
         issued.update(last_at=now, deadline=deadline, count=issued["count"] + 1)
-        return [{"event": "action_reissued", "id": key, "action": waited.name, "count": issued["count"]}]
+        return [{"event": "action_reissued", "id": key, "action": waited.name, "phase": waited.phase_id,
+                 "count": issued["count"]}]
 
     def _overdue(self, state: dict[str, Any], now: str) -> bool:
         issued = state["issued"]
@@ -951,6 +960,13 @@ class Engine(recovering.Recovery, Holding, PlanFlow, Evidence, Merging, Rounds):
         if wanted["store"] == "branch":
             self._use_branch_store(target, backend, push, host, slug, public=wanted["store_public"],
                                    deploy_unknown=wanted["store_deploy_unknown"])
+            # The history goes to the branch with the run's memory where nobody but the repository's own people
+            # reads it. In a public repository it needs a consent of its own (D-171).
+            # The reason is kept: ``private`` holds only while the repository is (D-171).
+            self._history_upload = {
+                "upload": "consent" if wanted["history_public"] else "private" if self._branch_private else "no",
+                "records_public": wanted["store_public"],
+            }
             active = self.store.read_only_index()["active"]
             # Before anything is written into the run directory, as in every other way a checkout
             # comes to a run: its files are never left untracked and not ignored.
@@ -985,6 +1001,8 @@ class Engine(recovering.Recovery, Holding, PlanFlow, Evidence, Merging, Rounds):
                 target_checks=resolved.target_checks(),
                 policy=policy,
                 planning=new_planning(plan_mode["mode"], review=plan_mode["review"]),
+                timezone=wanted["timezone"] or resolved.timezone(),
+                history={**resolved.history(), **self._history_upload},
             )
             if state["mode"] == "PLAN":
                 planflow.ask_stages(state)  # a goal has its survey, which asks it beside the other questions
@@ -1024,6 +1042,7 @@ class Engine(recovering.Recovery, Holding, PlanFlow, Evidence, Merging, Rounds):
                     raise ProjectError(self._unread(target, error)) from error
             event = {
                 "event": "run_started",
+                "results": "recorded",  # an accepted result of an agent is journalled from the first one on
                 "mode": detection.mode,
                 "backend": backend,
                 "push": push,
@@ -1054,7 +1073,13 @@ class Engine(recovering.Recovery, Holding, PlanFlow, Evidence, Merging, Rounds):
             raise
         if plan_text is not None:
             write_text_atomic(self.store.project_dir(project_id) / SOURCE_PLAN_NAME, plan_text)
-        return self._step({})
+        said = {}
+        if not zones.is_known(state["timezone"]):
+            said["timezone_notice"] = (
+                f"This computer has no data for the time zone {state['timezone']}: times are shown in the zone of the "
+                "computer instead, always with their offset from UTC. Check the spelling of the name."
+            )
+        return self._step(said)
 
     def step(self) -> Result:
         """Perform the module's own actions and return the first one for somebody else."""
@@ -1155,6 +1180,10 @@ class Engine(recovering.Recovery, Holding, PlanFlow, Evidence, Merging, Rounds):
         now = self.clock()  # a result may have been checked for long
         if notes:
             events.append({"event": "result_repaired", "action": action_name, "notes": notes})
+        if by_agent:
+            # One result was taken, however often an agent was launched for it.
+            events.append({"event": "result_accepted", "id": action_key(state, pending) or action_name,
+                           "action": action_name, "phase": pending.phase_id})
         if by_agent and new["policy"] is not None:
             # An agent answered: the run made progress, so a later limit starts a new row of attempts.
             events += self._note_success(new, model, expected_revision)
@@ -1219,8 +1248,13 @@ class Engine(recovering.Recovery, Holding, PlanFlow, Evidence, Merging, Rounds):
             problems=error.problems,
         ) from None
 
-    def run_records(self, last: int = 1, target: str | None = None) -> list[dict[str, Any]]:
+    def run_records(
+        self, last: int = 1, target: str | None = None, run: str | None = None
+    ) -> list[dict[str, Any]]:
         """The records of the newest ``last`` runs of this project, newest first; reads only.
+
+        ``run`` names one run instead: only its records are read, and an
+        unknown one is refused.
 
         The active run comes first, then the archived ones from the most
         recently closed. Each is one snapshot of the store
@@ -1234,7 +1268,9 @@ class Engine(recovering.Recovery, Holding, PlanFlow, Evidence, Merging, Rounds):
         with self.store.read_only_pinned():
             index = self.store.read_only_index()
             order = [*index["archived"], *([index["active"]] if index["active"] is not None else [])]
-            for project_id in list(reversed(order))[: max(1, last)]:
+            if run is not None and run not in order:
+                raise NoActiveRun(f"this project has no run {run!r}; history lists the runs it has")
+            for project_id in list(reversed(order))[: max(1, last)] if run is None else [run]:
                 status = "active" if project_id == index["active"] else "archived"
                 try:
                     snapshot = self.store.read_only_run(project_id)
@@ -1277,27 +1313,49 @@ class Engine(recovering.Recovery, Holding, PlanFlow, Evidence, Merging, Rounds):
             actions.actor_of(action),
             actions.role_of(action),
             guide.for_status(),
-            render.status_text(state, now=now),
+            render.status_text(state, now=now, zone=zones.resolve(state["timezone"])),
             _summary(state, now),
         )
 
-    def pause(self, target: str | None = None) -> Result:
+    def pause(self, target: str | None = None, *, store_public: bool = False) -> Result:
         """Store a pause request. Nothing is closed, deleted or undone.
+
+        ``store_public`` is the owner's consent of :meth:`resume`, given with
+        this command: it is recorded with the pause, and nothing goes on.
 
         A run on the service branch of the origin is found from a checkout
         without a run of its own, as ``resume`` finds it (F10).
         """
         with self._found_store(target=target):
-            return self._pause()
+            self._for_command("pause", store_public)
+            return self._pause(store_public)
 
-    def _pause(self) -> Result:
+    def _for_command(self, name: str, store_public: bool) -> None:
+        """Tell a service-branch store which command it works for; the consent is about such a store only."""
+        if isinstance(self.store, BranchStore):
+            self.store.asked = name
+        elif store_public:
+            raise StateError("--store-public is about a run kept on a service branch; this one is kept in this checkout")
+
+    @staticmethod
+    def _accept_public(state: dict[str, Any]) -> list[dict[str, Any]]:
+        """The owner's consent to records in a public repository, in ``state``; the event of a new one."""
+        if state["history"]["records_public"]:
+            return []
+        state["history"]["records_public"] = True
+        return [{"event": "public_records_accepted"}]
+
+    def _pause(self, store_public: bool = False) -> Result:
         state = self.store.load(self._active())
+        new = copy.deepcopy(state)
+        events = self._accept_public(new) if store_public else []
         if not state["pause_requested"]:
-            new = copy.deepcopy(state)
             new["pause_requested"] = True
+            events.append({"event": "pause_requested"})
+        if events:
             _record_hold(new, state)
             settle(new, self.clock())
-            self.store.save(new, expected_revision=state["revision"], events=[{"event": "pause_requested"}])
+            self.store.save(new, expected_revision=state["revision"], events=events)
         return self._shown()
 
     def _shown(self) -> Result:
@@ -1323,8 +1381,12 @@ class Engine(recovering.Recovery, Holding, PlanFlow, Evidence, Merging, Rounds):
             return []
         return [{"event": "lease_released", "owner": owner, "generation": generation, "reason": reason}]
 
-    def resume(self, payload: Any = None, target: str | None = None) -> Result:
+    def resume(self, payload: Any = None, target: str | None = None, *, store_public: bool = False) -> Result:
         """Continue the run. Resuming carries no answer and grants nothing.
+
+        ``store_public`` is the owner's consent, given with this command, that
+        the records of a run on a service branch are in a public repository:
+        the one the start asks for, for a repository that was opened since.
 
         ``payload`` may name the language the user writes in now, as
         ``{"language": tag}``, and give what a blocked review said it needs
@@ -1334,7 +1396,22 @@ class Engine(recovering.Recovery, Holding, PlanFlow, Evidence, Merging, Rounds):
         language, evidence = _resume_payload(payload) if payload is not None else (None, None)
         self._repair()
         with self._found_store(target=target):
+            self._for_command("resume", store_public)
+            if store_public:
+                self._accept_public_records()
             return self._resume(language, evidence)
+
+    def _accept_public_records(self) -> None:
+        """Record the owner's consent to records in a public repository, before anything else of a resume."""
+        state = self.store.load(self._active())
+        new = copy.deepcopy(state)
+        events = self._accept_public(new)
+        if not events:
+            return
+        self._lease_free(state, self.clock())  # refused while another manager holds the run
+        if actions.spec_for(next_action(state, ignore_pause=True).name).actor == actions.ACTOR_AGENT:
+            _record_hold(new, state)  # the result of the agent that is out is still taken once
+        self.store.save(new, expected_revision=state["revision"], events=events)
 
     def _resume(self, language: str | None, evidence: str | None = None) -> Result:
         self._refuse_two_copies()
@@ -1698,7 +1775,7 @@ class Engine(recovering.Recovery, Holding, PlanFlow, Evidence, Merging, Rounds):
             return
         stores = {
             name: BranchStore(self.root, self.project, target=name, remote="origin", clock=self.clock,
-                              runner=self.runner)
+                              runner=self.runner, private=self._private_now)
             for name in targets
         }
         if len(stores) > 1:
@@ -1814,7 +1891,7 @@ class Engine(recovering.Recovery, Holding, PlanFlow, Evidence, Merging, Rounds):
         )
         text = (
             f"The run {active!r} already exists, so nothing was started, continued or changed. {options}\n\n"
-            + render.status_text(state, now=now)
+            + render.status_text(state, now=now, zone=zones.resolve(state["timezone"]))
         )
         return Result(
             action, actions.ACTOR_NONE, None, guide.for_existing_run(), text, _summary(state, now)
@@ -1955,12 +2032,14 @@ class Engine(recovering.Recovery, Holding, PlanFlow, Evidence, Merging, Rounds):
         self.store.save(new, expected_revision=state["revision"], events=events)
         return self._step({"answered": number})
 
-    def archive(self, payload: Any = None, target: str | None = None) -> str:
+    def archive(self, payload: Any = None, target: str | None = None, *, store_public: bool = False) -> str:
         """Close the active run, so that a new one can be started; returns its id.
 
         Nothing is deleted: the branches, the work trees and the records of
         the run stay where they are. A payload is the owner's order in their
-        own words; it is kept in the journal of the run.
+        own words; it is kept in the journal of the run. ``store_public`` is
+        the owner's consent of :meth:`resume`, given with this order: it is
+        recorded, the run is closed, and nothing goes on.
         """
         event: dict[str, Any] = {"event": "archived"}
         if payload is not None:
@@ -1974,7 +2053,15 @@ class Engine(recovering.Recovery, Holding, PlanFlow, Evidence, Merging, Rounds):
             event["quote"] = redact(payload["quote"].strip())
         # The owner's order reaches a run on a service branch from any checkout, as ``resume`` does.
         with self._found_store(target=target):
+            self._for_command("archive", store_public)
             active = self._active()
+            if store_public:
+                state = self.store.load(active)
+                new = copy.deepcopy(state)
+                accepted = self._accept_public(new)
+                if accepted:
+                    _record_hold(new, state)
+                    self.store.save(new, expected_revision=state["revision"], events=accepted)
             self.store.append_event(active, event)
             self.store.archive(active)
         return active
@@ -2222,6 +2309,7 @@ class Engine(recovering.Recovery, Holding, PlanFlow, Evidence, Merging, Rounds):
                 f"the visibility of the repository could not be read ({error}), so a service branch could make "
                 "the memory of the run public" + alternative
             ) from None
+        self._branch_private = facts.private is True
         if not facts.private and not public:
             raise ProjectError(
                 "the repository is public: the service branch would publish the request, the plan and the reviews "
@@ -2263,7 +2351,8 @@ class Engine(recovering.Recovery, Holding, PlanFlow, Evidence, Merging, Rounds):
         if kept is None:
             self.store = BranchStore(self.root, self.project, target=target, remote="origin", clock=self.clock,
                                      runner=self.runner,
-                                     repo=(str(host), str(slug)) if backend == "rest" else None)
+                                     repo=(str(host), str(slug)) if backend == "rest" else None,
+                                     private=self._private_now)
 
     def _backend(self, git: Git, simulate: bool, local_remote_push: bool) -> tuple[str | None, str | None, str, bool]:
         """Host, repository, backend and whether phase branches are pushed."""
@@ -3316,6 +3405,7 @@ class Engine(recovering.Recovery, Holding, PlanFlow, Evidence, Merging, Rounds):
             inputs["recommendation"] = wait.get("next_step") or block.recommendation
             inputs["question"] = block.question
             inputs["resume_rechecks"] = bool(counters.get("recheck"))
+            inputs["next_actor"] = render.next_actor(state)
             if answerable(state) is not None:
                 result = run / "results" / f"{ANSWER_RESULT_NAME}-{len(state['answers']) + 1}.json"
                 relative = self._relative(result)
@@ -3369,7 +3459,7 @@ class Engine(recovering.Recovery, Holding, PlanFlow, Evidence, Merging, Rounds):
             actions.role_of(action),
             guide.for_action(action, launcher_hint=guide.launcher_for(self.plugin_root), session=self._session,
                              manager_option=state["policy"] is not None),
-            render.status_text(state, now=self.clock()),
+            render.status_text(state, now=self.clock(), zone=zones.resolve(state["timezone"])),
             _summary(state, self.clock()),
         )
 

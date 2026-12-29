@@ -1153,7 +1153,7 @@ class CorpusTest(unittest.TestCase):
                 parts, places = [line], kept  # another label
             else:
                 item = re.sub(r"^\s*([-*+]|[0-9]+[.)])\s+(\[.\]\s+)?", "", line)
-                parts, places = [item if bare(item) in "".join(read) else re.split("[:：]", item)[-1]], read
+                parts, places = [item if any(bare(item) in entry for entry in read) else re.split("[:：]", item)[-1]], read
             if any(bare(part) and not any(bare(part) in place for place in places) for part in parts):
                 lost.append(f"{number}: {line}")
         return lost

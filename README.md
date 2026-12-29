@@ -780,17 +780,18 @@ lists every key.
 | `/gvidanto:continue` | The continuation handler for wake-ups: continues only a run you already started and permitted |
 | `/gvidanto:version` | Read-only: the version of the plugin this session runs and the state schema it reads and writes |
 | `/gvidanto:report` | Read-only: what a run did - phases merged and checked, review rounds and findings, fix rounds, waits, owner interventions, recovery. `--last N` compares up to 10 runs; `--share` prints a summary of counts, codes, the version and the kind of system that you may share |
+| `/gvidanto:history` | Read-only: the runs of this project with their outcome; `--last N` (10 without it), `--run ID` shows one in full. Each run also has a readable folder under `.gvidanto/history/` |
 | `/gvidanto:config` | Optional: show the settings the next run would use, or change one. Never starts, pauses or resumes a run and never grants a right |
 
 `start`, `pause`, `resume` and `config` run only when you type them; Claude
-never invokes them on its own. The other five may also be asked for in words,
+never invokes them on its own. The other six may also be asked for in words,
 such as "run the Gvidanto doctor".
 
 Options of `/gvidanto:start`: `--plan FILE`, `--target BRANCH`, `--plan-only`,
 `--simulate` (no push; stops at the merge gate), `--plan-mode
 auto|fixed|generated` (how binding the phases of your plan are), `--store-branch`,
-`--store-public` and `--store-deploy-unknown` (keep the run on a service
-branch), `--merge-method
+`--store-public`, `--history-public` and `--store-deploy-unknown` (keep the
+run on a service branch), `--timezone NAME`, `--merge-method
 merge|squash|rebase`, `--target-checks required` (wait for the remote checks
 of every merge commit on the target branch), the loop counters `--same-error N`, `--fix-rounds N`
 and `--after-analysis N`, and the model choice of a new run: `--models

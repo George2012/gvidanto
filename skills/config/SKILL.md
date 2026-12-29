@@ -72,13 +72,14 @@ reset
   `review.style`, `expert.effort`, `expert.specialization`,
   `expert.prefer_different`, `expert.max_per_dispute`, `expert.experiments`,
   `expert.experiment_minutes`, `reports.detail`,
-  `reports.model_switches`, `reports.recovery_time`.
+  `reports.model_switches`, `reports.recovery_time`, `reports.timezone`,
+  `history.retention_days`, `history.detail`.
 - `VALUE` is one word made only of small letters, digits, `_` and commas:
   model aliases (`fable`, `opus`, `sonnet`, `haiku`; a list is written
   `opus,sonnet` without spaces), `on` or `off`, `auto`, `strict`, `custom`,
   `merge`, `squash`, `rebase`, `required`, `adaptive`, `fixed`, `report`,
   `ignore`, `generated`, `brief`, `standard`, `detailed`, `inherit`, `low`, `medium`,
-  `high`, `xhigh`, `max`,
+  `high`, `xhigh`, `max`, `full`, `utc`, `local`,
   or a whole number (for `recovery.intervals` one or more, written
   `30,60,90` without spaces).
 - `N` is a number of the menu, `TOKEN` sixteen characters of `0-9a-f`.
