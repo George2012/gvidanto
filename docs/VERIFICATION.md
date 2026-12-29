@@ -839,7 +839,23 @@ input (exit code 0, no output, no file in the project), the removal and an
 empty listing. No session ran the plugin. Claude Code left its cached copies
 of the two versions on the disk.
 
-<!-- final2 -->
+### Checks of the corrected candidate
+
+These ran for real at commit `931cf7a`, the last change of the module and its
+tests, in a clean clone unless a row says otherwise; what follows it changes
+documents only. Linux, Python 3.13.18 and Git 2.43.0 unless a row says
+otherwise. They say something about the module and its files, not about a host
+or an agent. The output is sanitized.
+
+| Check | Result |
+| --- | --- |
+| The suite on Python 3.13.18, 3.12.3 and 3.11.18, test classes in parallel processes, `bwrap` 0.9.0 on `PATH` | 3284 tests on each, 0 failed; 5, 5 and 6 skipped, for the reasons named below for the earlier version |
+| `python scripts/gvidanto.py acceptance` (network off) | OK, 4 of 4 scenarios; its `unit` is `python -m unittest discover -s tests` from the root in one process: 3284 tests, OK, 5 skipped |
+| `claude plugin validate .`, also with `--profile directory --strict`, with `CLAUDE_CONFIG_DIR` in a temporary directory, Claude Code 2.1.358 | Passed, both, without a warning |
+| `python scripts/gvidanto.py doctor --allow-self`, in the checkout of the session | 37 PASS, 0 FAIL, 6 NOT_RUN, 2 UNSUPPORTED; exit code 0 (without `bwrap`) |
+| `python scripts/gvidanto.py demo`, also with `--handover` | OK, both (scripted roles) |
+| `python scripts/gvidanto.py package --out <dir>`, twice, compared byte for byte | 106 files, the same bytes: SHA-256 `c9c49c502ebab25b34d1acbc46886f9dbbdf3998fcf7d42de51a215cfca9fdc3`. This document, the coverage, the status and the plan are not part of the package, so a commit that changes only them gives the same one |
+| Runs made by the code of 0.4.0 and of `253707f`, stopped at 21 stages, in the local store and on a service branch, continued by the new version (84 runs) | No crash and no loss. 78 finished; four had been closed; two of 0.4.0 whose target had moved stop, because that run has no right to replace its branch |
 
 ### Checks of `253707f`, before it failed the retest
 
