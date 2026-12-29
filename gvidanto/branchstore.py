@@ -58,7 +58,7 @@ from gvidanto.store import (
     _remove,
 )
 from gvidanto.textutil import dump_json, replace_file, write_text_atomic
-from gvidanto.workspace import REMOTE_TIMEOUT, GitWrite, is_commit_sha, no_hook_env, store_branch
+from gvidanto.workspace import REMOTE_TIMEOUT, GitWrite, complete_history, is_commit_sha, no_hook_env, store_branch
 
 #: The file that says which commit of the service branch the directory holds.
 MARKER_NAME = BRANCH_MARKER_NAME
@@ -188,6 +188,7 @@ class BranchStore(LocalStore):
         self._unread: GvidantoError | None = None
         self.remote = remote
         self.branch = store_branch(target)
+        self._runner = runner
         self._git = Git(self.project, runner=runner, timeout=REMOTE_TIMEOUT)
         # The store's pushes carry the user's credentials: the hooks folder is off for them (D-044).
         self._writer = GitWrite(self.project, runner, env=no_hook_env())
@@ -611,7 +612,7 @@ class BranchStore(LocalStore):
             raise ValidationError(
                 "the service branch is gone from the remote", problems=[f"{self.branch}: last seen at {known}"]
             )
-        if known is not None and not self._git.read_raw(["merge-base", "--is-ancestor", known, head]).ok:
+        if known is not None and not self._continues(known, head):
             raise ValidationError(
                 "the service branch was rewritten: it no longer holds what this checkout read",
                 problems=[f"{self.branch}: {head} does not continue {known}"],
@@ -619,6 +620,20 @@ class BranchStore(LocalStore):
         self._materialize(head, new=marker is None)
         self._set_marker(head)
         return head
+
+    def _continues(self, known: str, head: str) -> bool:
+        """Whether ``head`` has ``known`` in its history.
+
+        In a shallow clone a commit whose parents were cut off looks like the
+        first of its branch. That is no rewritten branch: the clone gets the
+        history it lacks first, and only then it is judged (D-138).
+        """
+        def contained() -> bool:
+            return self._git.read_raw(["merge-base", "--is-ancestor", known, head]).ok
+
+        if not contained():
+            complete_history(self.project, self.branch, known, contained, remote=self.remote, runner=self._runner)
+        return contained()
 
     def _refuse_foreign(self, names: list[str]) -> None:
         """Files the branch does not account for, in a checkout that holds no copy of it, are kept."""

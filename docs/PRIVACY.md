@@ -214,8 +214,8 @@ limit is recorded by the Manager or by you.
   `ls-remote`; `fetch` of the target branch, of the service branch when a
   run is kept there, and of a phase branch when a run is continued in
   another checkout or when somebody else pushed to it; in a shallow clone,
-  more of the history of the target branch when a merge cannot be checked
-  without it; `push` of the branches of a run.
+  a single commit of the run, or more of the history of those three branches,
+  when the run cannot go on without it; `push` of the branches of a run.
 - `gh api` sends REST requests to the GitHub host named by the URL of your
   remote `origin`: github.com, or your GitHub Enterprise host. It reads the
   repository, its branches and their rules, pull requests, reviews, checks,

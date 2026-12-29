@@ -2194,7 +2194,9 @@ the run goes on from fresh facts, by itself where it can, else on
   seconds and wake-ups try again, three times in a row for one cause; then
   only your `resume` does. A merge whose answer was lost is looked up first
   and sent at most three times in a row.
-- **Your clone is shallow.** What is missing after a merge is fetched. This
+- **Your clone is shallow.** What a run needs of the missing history is
+  fetched: for a clean copy, an update of a branch, a phase another session
+  began, the check after a merge, or the records on the service branch. This
   adds history to the clone and changes no branch and no file of yours.
 
 A race remains: the target can move between the last look and the merge, and

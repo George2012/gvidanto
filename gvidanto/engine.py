@@ -34,7 +34,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator, Mapping
 
 from gvidanto import actions, agentio, briefs, ghapi, ghrest, guide, intake, journal, models, partial, paths, proc
-from gvidanto import fileops, quarantine, render, zones
+from gvidanto import fileops, gitupdate, quarantine, render, zones
 from gvidanto import grants as rights
 from gvidanto import lease as leases
 from gvidanto import loop as loops
@@ -1916,6 +1916,7 @@ class Engine(recovering.Recovery, Holding, PlanFlow, Evidence, Merging, Updating
         record = state["execution"]["phases"].get(current) if current is not None else None
         if record is None or record["branch"] is None or record["stage"] in ("READY", "DONE", "STOPPED"):
             return []
+        self._complete_records(record, state["repo"]["target"])
         if len(self._missing_work(state)) != 2 and partial.noted(self._worktree(record)) is None:
             return []  # one of them is here: what is missing is named, not recreated (missing_work)
         sha = record["head_sha"] or record["base_sha"]
@@ -1929,6 +1930,29 @@ class Engine(recovering.Recovery, Holding, PlanFlow, Evidence, Merging, Updating
         if not work.created:
             return []
         return [{"event": "work_restored", "phase": current, "branch": record["branch"], "sha": sha}]
+
+    def _complete_records(self, record: dict[str, Any], target: str) -> None:
+        """Give a shallow clone the base and the head of the phase with what lies between them (D-138).
+
+        A session that goes on with a run in such a clone may have neither.
+        What cannot be fetched is named afterwards by what needs it.
+        """
+        base, head = record["base_sha"], record["head_sha"]
+        git = Git(str(self.project), runner=self.runner)
+        if base is None or git.remote_url("origin") is None or not gitupdate.is_shallow(self.project, runner=self.runner):
+            return
+
+        def there(commit: str) -> bool:
+            return git.read_raw(["cat-file", "-e", f"{commit}^{{commit}}"]).ok
+
+        with contextlib.suppress(GitError):
+            gitupdate.complete_history(self.project, target, base, lambda: there(base), runner=self.runner)
+        if head is not None:
+            with contextlib.suppress(GitError):
+                if not there(head):
+                    gitupdate.fetch_branch(self.project, record["branch"], runner=self.runner)
+                if there(head):
+                    self._linked(base, head, record["branch"])
 
     def _existing_run(self, active: str, wanted: dict[str, Any]) -> Result:
         """What ``start`` answers when the project has a run: the run as it stands, read only.

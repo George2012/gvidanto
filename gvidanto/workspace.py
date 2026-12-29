@@ -999,15 +999,64 @@ def target_commit(
     return _fresh_target(root, _reader(root, runner), target, remote, fetch, runner)
 
 
-def _fork_point(git: Git, branch: str, target: str, remote: str) -> str:
+# -- a history a shallow clone left out (D-138) ----------------------------------------------
+
+
+def is_shallow(project: os.PathLike[str] | str, *, runner: proc.Runner = proc.run) -> bool:
+    common = Git(str(project), runner=runner).read(["rev-parse", "--git-common-dir"]).strip()
+    path = Path(str(project)) / common / "shallow"
+    return path.is_file() and path.stat().st_size > 0
+
+
+def complete_history(
+    project: os.PathLike[str] | str, target: str | None, commit: str, enough: Callable[[], bool], *, remote: str = "origin",
+    runner: proc.Runner = proc.run,
+) -> list[str]:
+    """Bring in what a shallow clone lacks until ``enough`` says so; the steps that were made.
+
+    The commit itself first, then more of the branch ``target``, then all of
+    it. Only objects and tracking refs are added: no branch and no file of
+    the user changes. Nothing happens in a clone that is not shallow. Without
+    a branch only the commit is asked for, which some hosts refuse.
+    """
+    steps: list[str] = []
+    fetch = ("fetch", "--quiet", "--no-tags", "--no-recurse-submodules")
+    write = GitWrite(project, runner, env=no_hook_env())
+    plans = (
+        ("commit", [*fetch, remote, commit]),
+        ("deepen", [*fetch, f"--deepen={DEEPEN_BY}", remote, target]),
+        ("unshallow", [*fetch, "--unshallow", remote, target]),
+    )
+    failed: GitError | None = None
+    for name, args in plans if target is not None else plans[:1]:
+        if enough() or not is_shallow(project, runner=runner):
+            return steps
+        try:
+            write.run(args)
+        except GitError as error:
+            failed = error  # a host may refuse one of the ways: the next one is tried
+            continue
+        steps.append(name)
+    if failed is not None and not enough():
+        raise failed
+    return steps
+
+
+def _fork_point(git: Git, branch: str, target: str, remote: str, runner: proc.Runner) -> str:
     """Where an existing phase branch left the target branch."""
     for ref in (f"refs/remotes/{remote}/{target}", f"refs/heads/{target}"):
         if _commit_of(git, ref) is None:
             continue
-        done = git.read_raw(["merge-base", f"refs/heads/{branch}", ref])
-        found = done.stdout.strip()
-        if done.ok and is_commit_sha(found):
-            return found
+        def found() -> str | None:
+            done = git.read_raw(["merge-base", f"refs/heads/{branch}", ref])
+            return done.stdout.strip() if done.ok and is_commit_sha(done.stdout.strip()) else None
+
+        if found() is None and git.remote_url(remote) is not None and is_shallow(git.directory, runner=runner):
+            complete_history(git.directory, target, str(_commit_of(git, ref)), lambda: found() is not None, remote=remote,
+                             runner=runner)
+        fork = found()
+        if fork is not None:
+            return fork
         break
     raise GitError(f"branch {branch} has no common commit with the target branch {target!r}")
 
@@ -1055,13 +1104,13 @@ def prepare_phase(
         if not path.is_dir():
             raise ProjectError(f"the work tree at {path} is registered but missing; run `git worktree prune`")
         partial.refuse_partial(root, path, runner)
-        return PhaseWork(branch, path, _fork_point(git, branch, target, remote), False)
+        return PhaseWork(branch, path, _fork_point(git, branch, target, remote, runner), False)
     if os.path.lexists(path) and (not path.is_dir() or any(path.iterdir())):
         raise ProjectError(f"{path} exists and is not the work tree of this phase")
 
     write = GitWrite(root, runner, env=no_hook_env())
     if exists:
-        base = _fork_point(git, branch, target, remote)
+        base = _fork_point(git, branch, target, remote, runner)
         ensure_excluded(root, runner=runner)
     else:
         base = _fresh_target(root, git, target, remote, fetch, runner)
@@ -1391,7 +1440,8 @@ def clean_checkout(
     """A fresh copy of exactly ``sha`` in the new directory ``dest``.
 
     Nothing of the source work tree is copied: uncommitted changes cannot
-    reach a check or a review. The source repository is only read.
+    reach a check or a review. The source repository is only read, except that
+    a shallow one fetches ``sha`` when it does not have it.
     """
     sha = _require_sha(sha, "sha")
     source = os.path.abspath(str(repo))
@@ -1399,6 +1449,12 @@ def clean_checkout(
     if os.path.lexists(target):
         raise ProjectError(f"the directory for a clean checkout already exists: {target}")
     target.parent.mkdir(parents=True, exist_ok=True)
+    mine = _reader(source, runner)
+    if _commit_of(mine, sha) is None and mine.remote_url("origin") is not None and is_shallow(source, runner=runner):
+        # A shallow clone gets the commit it never had: the only case in which the source gains an object.
+        done = mine.read_raw(["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"])
+        branch = done.stdout.strip().partition("/")[2] if done.ok else ""
+        complete_history(source, branch or None, sha, lambda: _commit_of(mine, sha) is not None, runner=runner)
     try:
         env = checkout_env()
         GitWrite(source, runner, env=env).run(

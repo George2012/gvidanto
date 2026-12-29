@@ -156,6 +156,8 @@ class Updating:
         record, target = state["execution"]["phases"][phase_id], state["repo"]["target"]
         scratch = self.store.run_dir(state["project_id"]) / "update"
         try:
+            for later, branch in ((active["base"], target), (active["from"], record["branch"])):
+                self._linked(active["base_from"], later, branch)  # without it the two sides look unrelated
             with self._held(state):  # a large repository takes long to copy and to merge
                 found = gitupdate.compute(
                     self.project, scratch=scratch, head=active["from"],
@@ -1054,12 +1056,22 @@ class Updating:
 
     def _in_target(self, merge_sha: str, target_sha: str, target: str) -> tuple[bool, list[str]]:
         """Whether the merge is in the history of the target; a shallow clone gets what it lacks to say so."""
+        return self._linked(merge_sha, target_sha, target)
+
+    def _linked(self, older: str, later: str, branch: str) -> tuple[bool, list[str]]:
+        """Whether ``older`` is in the history of ``later``, a commit of ``branch``, and what was fetched to know it.
+
+        Where a shallow clone was cut off, a commit looks like the first one
+        of all: that is completed before anything is said about the history.
+        """
         def contained() -> bool:
-            return gitupdate.is_ancestor(self.project, merge_sha, target_sha, runner=self.runner)
+            return gitupdate.is_ancestor(self.project, older, later, runner=self.runner)
 
         steps: list[str] = []
-        if not contained() and gitupdate.is_shallow(self.project, runner=self.runner):
-            steps = gitupdate.complete_history(self.project, target, merge_sha, contained, runner=self.runner)
+        if not contained() and gitupdate.is_shallow(self.project, runner=self.runner) and (
+            Git(str(self.project), runner=self.runner).remote_url("origin") is not None
+        ):
+            steps = gitupdate.complete_history(self.project, branch, older, contained, runner=self.runner)
         return contained(), steps
 
     def _successor(
