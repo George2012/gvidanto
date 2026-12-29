@@ -17,12 +17,13 @@ import _support  # noqa: F401
 from _support import real_git
 
 from _engine_support import (
-    APP, BYE, BYE_TEST, Interrupted, MergeScenario, plan_payload, report, setUpModule, survey_payload, two_phase_plan,
+    APP, BYE, BYE_TEST, FakeSettings, Interrupted, MergeScenario, plan_payload, report, setUpModule, survey_payload, two_phase_plan,
     write,
 )
 
 from gvidanto import gitupdate, workspace
 from gvidanto import lease as leases
+from gvidanto.blocks import BLOCKS
 from gvidanto.errors import GitError, ValidationError
 
 SOMEBODY = ("-c", "user.name=S", "-c", "user.email=s@example.invalid")
@@ -228,6 +229,24 @@ class ServiceBranchTest(Shallow):
                     self.engine().step()
                 self.assertIn("is gone from the remote", str(caught.exception))
 
+    def test_a_remote_that_is_shallow_itself_shows_no_rewritten_branch(self) -> None:
+        self.use()
+        self.start(store="branch")
+        known = self.sha(f"origin/{STATE}")
+        self.peer()
+        short = self.base / "short.git"
+        real_git(self.base, "clone", "--quiet", "--mirror", "--depth", "1", "--no-single-branch", self.origin.as_uri(), str(short))
+        clone = self.base / "cut"
+        real_git(self.base, "clone", "--quiet", "--branch", STATE, short.as_uri(), str(clone))
+        with self.assertRaises(GitError) as caught:
+            workspace.is_ancestor(clone, known, self.sha(f"refs/heads/{STATE}", short), branches=(STATE,))
+        self.assertIn("may be shallow itself", str(caught.exception))
+        real_git(self.project, "remote", "set-url", "origin", str(short))
+        self.refetch("--depth", "1", branch=STATE)
+        with self.assertRaises(GitError) as caught:
+            self.engine().step()
+        self.assertNotIn("rewritten", str(caught.exception))
+
     def test_a_history_that_cannot_be_fetched_is_not_judged(self) -> None:
         self.use("--depth", "1")
         self.start(store="branch")
@@ -261,6 +280,400 @@ class OutsideCommitTest(Shallow):
         result = self.note(self.engine().resume())
         self.assertEqual(result.action["action"], "REVIEW", result.action)
         self.assertEqual(result.action["inputs"]["head_sha"], real_git(other, "rev-parse", "HEAD").strip())
+
+
+LIMIT = "LIMIT = 10\n"
+DEPTHS = {"full": (), **{f"depth {number}": ("--depth", str(number), "--no-single-branch") for number in (1, 2, 3, 50)}}
+
+
+class CutHistory(Shallow):
+    """The same run in a full clone and in clones that were cut off at different places (D-183).
+
+    The oracle is the full clone: a cut one gives the same files, or the run
+    stops before it did anything.
+    """
+
+    def reviewing(self) -> Any:
+        """P1 is published and out for its review, and its records are on the service branch."""
+        self.setUp()
+        result = self.implement(self.to_work(store="branch"), {"app.py": APP + BYE, "tests/test_bye.py": BYE_TEST})
+        self.assertEqual(result.action["action"], "REVIEW", result.action)
+        self.head, self.branch = self.record()["head_sha"], self.record()["branch"]
+        self.other = self.base / "colleague"
+        real_git(self.base, "clone", "--quiet", str(self.origin), str(self.other))
+        return result
+
+    def theirs(self, *args: str, input: str | None = None) -> str:
+        return real_git(self.other, *SOMEBODY, *args, input=input)
+
+    def commits(self, files: dict[str, str], message: str = "outside") -> str:
+        for name, text in files.items():
+            write(self.other / name, text)
+        self.theirs("add", "-A")
+        self.theirs("commit", "--quiet", "--allow-empty", "-m", message)
+        return self.theirs("rev-parse", "HEAD").strip()
+
+    def empty_commits(self, number: int) -> None:
+        """Many commits on the branch that is checked out, in one go."""
+        branch = self.theirs("symbolic-ref", "HEAD").strip()
+        lines = [f"commit {branch}\ncommitter S <s@example.invalid> {1893456000 + n} +0000\ndata 1\nn\n"
+                 + (f"from {branch}^0\n" if n == 0 else "") + "\n" for n in range(number)]
+        self.theirs("fast-import", "--quiet", "--force", input="".join(lines))
+
+    def second_session(self, *args: str) -> Any:
+        """A new checkout goes on with the run."""
+        pulls, second = self.root / "sim", self.clone("second", *args)
+        shutil.copytree(pulls, second / ".gvidanto" / "sim")
+        self.go_to(second)
+        self.clock.advance(leases.AGENT_SECONDS + 1)
+        return self.note(self.engine().resume(target="main"))
+
+    def reviews(self, result: Any) -> Any:
+        """Passing reviews until the run asks for something else."""
+        for _ in range(5):
+            if result.action["action"] != "REVIEW":
+                return result
+            result = self.submit(result, report(result.action["inputs"]))
+        self.fail("the reviews did not end")
+
+    def files(self) -> str:
+        return self.sha("refs/heads/main^{tree}", self.origin)
+
+    def remote(self) -> str:
+        """Every branch of the origin but the one of the records."""
+        lines = real_git(self.origin, "for-each-ref", "--format=%(refname) %(objectname)", "refs/heads").splitlines()
+        return "\n".join(line for line in lines if STATE not in line)
+
+    def reverted_line(self, padding: int = 1) -> None:
+        """The target took a line and took it back; the phase got it through a merge, and an old side branch hides that.
+
+        In a clone cut off behind the merge of ``side`` the newest common
+        commit that shows is the start of the project, where the line was not
+        there yet: a merge from there brings it back.
+        """
+        self.theirs("branch", "side")
+        added = self.commits({"app.py": LIMIT + APP}, "I")
+        self.theirs("checkout", "--quiet", self.branch)
+        self.theirs("merge", "--quiet", "--no-ff", "-m", "main into phase", "main")
+        self.assertIn(LIMIT, (self.other / "app.py").read_text(encoding="utf-8"))
+        self.theirs("checkout", "--quiet", "main")
+        self.theirs("revert", "--no-edit", added)
+        self.empty_commits(padding)
+        self.theirs("checkout", "--quiet", "side")
+        self.commits({"side.txt": "side\n"})
+        self.theirs("checkout", "--quiet", "main")
+        self.theirs("merge", "--quiet", "--no-ff", "-m", "side into main", "side")
+        self.theirs("push", "--quiet", "origin", "main", self.branch)
+
+    def assert_no_limit(self) -> None:
+        text = real_git(self.origin, "show", "main:app.py")
+        self.assertNotIn(LIMIT, text)
+        self.assertIn("def bye", text)
+
+    def cut_reads(self) -> None:
+        """The fixture is what it says: this clone shows Git an older common commit than there is."""
+        shown = real_git(self.project, "merge-base", "origin/main", f"origin/{self.branch}").strip()
+        self.assertEqual(shown, self.base_sha)
+
+    def assert_stopped_unproven(self, result: Any, remote: str) -> None:
+        self.assertEqual(result.action["action"], "ESCALATE", result.action)
+        self.assertIn("the history in this clone is cut off", result.action["reason"])
+        self.assertIn("git fetch --unshallow origin", result.action["reason"])
+        self.assertEqual((self.remote(), self.merges()), (remote, []))
+
+
+class RevertedLineTest(CutHistory):
+    """The owner's topology: three of three runs were DONE with the line back."""
+
+    def test_a_line_the_target_took_back_stays_away_at_every_depth(self) -> None:
+        for method in ("rebase", "merge"):
+            self.settings, trees = FakeSettings({"workflow.update_method": method}), {}
+            for kind, args in DEPTHS.items():
+                with self.subTest(method, clone=kind):
+                    self.reviewing()
+                    self.reverted_line(padding=60 if kind == "depth 50" else 1)
+                    result = self.reviews(self.second_session(*args))
+                    self.assertEqual((result.action["action"], self.record()["stage"]), ("NONE", "DONE"), result.action)
+                    self.assert_no_limit()
+                    trees[kind] = self.files()
+            self.assertEqual(set(trees.values()), {trees["full"]}, trees)
+
+    def test_the_clones_of_the_fixture_show_the_wrong_common_commit(self) -> None:
+        """Without this the test above could pass for a history that hides nothing."""
+        for kind, padding in (("depth 3", 1), ("depth 50", 60), ("depth 50", 300)):
+            with self.subTest(kind, padding=padding):
+                self.reviewing()
+                self.reverted_line(padding)
+                self.go_to(self.clone("second", *DEPTHS[kind]))
+                self.cut_reads()
+                tip, head = self.sha("origin/main"), self.sha(f"origin/{self.branch}")
+                found = workspace.merge_base(self.project, tip, head, branches=("main", self.branch))
+                self.assertEqual(found, real_git(self.origin, "merge-base", "main", self.branch).strip())
+
+    def test_a_fetch_with_a_depth_in_the_same_checkout_changes_nothing_either(self) -> None:
+        for method in ("rebase", "merge"):
+            with self.subTest(method):
+                self.settings = FakeSettings({"workflow.update_method": method})
+                self.reviewing()
+                self.reverted_line()
+                work = self.project / self.record()["worktree"]
+                write(work / "note.txt", "not committed\n")
+                write(self.project / "mine.txt", "not committed\n")
+                for branch in ("main", self.branch):
+                    self.refetch("--depth", "3", branch=branch)
+                self.assertTrue(gitupdate.is_shallow(self.project))
+                result = self.reviews(self.note(self.engine().resume()))
+                self.assertEqual(result.action["action"], "NONE", result.action)
+                self.assert_no_limit()
+                (kept,) = self.record()["updates"]["kept"]
+                self.assertEqual(real_git(self.project, "show", f"{kept}:note.txt"), "not committed\n")
+                self.assertEqual((self.project / "mine.txt").read_text(encoding="utf-8"), "not committed\n")
+
+    def test_a_partial_clone_gives_the_same_files_or_stops(self) -> None:
+        for extra in ((), ("--depth", "3")):
+            with self.subTest(extra):
+                self.reviewing()
+                self.reverted_line()
+                real_git(self.origin, "config", "uploadpack.allowFilter", "true")
+                before = self.remote()
+                result = self.reviews(self.second_session("--filter=blob:none", "--no-single-branch", *extra))
+                if not extra or result.action["action"] == "NONE":
+                    self.assertEqual(result.action["action"], "NONE", result.action)
+                    self.assert_no_limit()
+                else:
+                    self.assertEqual((result.action["action"], self.remote(), self.merges()), ("ESCALATE", before, []))
+
+    def test_a_copy_of_a_partial_clone_has_every_file(self) -> None:
+        """Git checks a commit out without a file it lacks and reports success: a check or a review missed it."""
+        self.reviewing()
+        real_git(self.origin, "config", "uploadpack.allowFilter", "true")
+        self.go_to(self.clone("second", "--filter=blob:none"))
+        real_git(self.project, "remote", "set-url", "origin", self.origin.as_uri())  # a fetch leaves files out as well
+        base = self.sha("HEAD")
+        tip = self.push_to_target({"new.txt": "new\n", "app.py": LIMIT + APP})
+        real_git(self.project, "fetch", "--quiet", "origin")
+        copy = workspace.clean_checkout(self.project, tip, self.base / "copy", keep_git=False)
+        self.assertEqual((copy / "new.txt").read_text(encoding="utf-8"), "new\n")
+        gone = self.push_to_target({"newer.txt": "newer\n"})
+        real_git(self.project, "fetch", "--quiet", "origin")
+        with mock.patch.object(workspace, "fill_files"), self.assertRaises(GitError) as caught:
+            workspace.clean_checkout(self.project, gone, self.base / "other", keep_git=False)
+        self.assertIn("lacks files of the commit (1, such as 'newer.txt')", str(caught.exception))
+        self.assertFalse((self.base / "other").exists())
+        self.assertTrue(workspace.is_ancestor(self.project, base, gone))
+
+
+class UnprovenHistoryTest(CutHistory):
+    """What cannot be proven stops the run before a side effect, and the run goes on once it can."""
+
+    def at_the_gate(self) -> tuple[Any, str]:
+        self.reviewing()
+        self.reverted_line()
+        return self.clone("second", *DEPTHS["depth 3"]), self.remote()
+
+    def resume_in(self, second: Path) -> Any:
+        shutil.copytree(self.root / "sim", second / ".gvidanto" / "sim")
+        self.go_to(second)
+        self.clock.advance(leases.AGENT_SECONDS + 1)
+        return self.note(self.engine().resume(target="main"))
+
+    def goes_on(self) -> None:
+        self.runner.after = None
+        result = self.reviews(self.note(self.engine().resume()))
+        self.assertEqual(result.action["action"], "NONE", result.action)
+        self.assert_no_limit()
+
+    def test_a_remote_that_does_not_give_the_rest(self) -> None:
+        second, remote = self.at_the_gate()
+        real = workspace.GitWrite.run
+
+        def refusing(git: Any, args: Any, **options: Any) -> Any:
+            if any(str(part).startswith(("--unshallow", "--deepen")) for part in args):
+                raise GitError("the remote refused")
+            return real(git, args, **options)
+
+        with mock.patch.object(workspace.GitWrite, "run", refusing):
+            result = self.resume_in(second)
+            self.assertIn("the remote refused", result.action["reason"])
+            self.assert_stopped_unproven(result, remote)
+            again = self.note(self.engine().resume())  # and it says the same again
+            self.assert_stopped_unproven(again, remote)
+        self.goes_on()
+
+    def test_an_origin_that_is_shallow_itself(self) -> None:
+        second, remote = self.at_the_gate()
+        short = self.base / "short.git"
+        real_git(self.base, "clone", "--quiet", "--mirror", "--depth", "3", "--no-single-branch", self.origin.as_uri(), str(short))
+        real_git(second, "remote", "set-url", "origin", str(short))
+        result = self.resume_in(second)
+        self.assert_stopped_unproven(result, remote)
+        self.assertIn("may be shallow itself", result.action["reason"])
+
+    def test_another_process_that_cuts_the_history_off_again(self) -> None:
+        """The race: ``git fetch --depth`` of another session right after the history was completed."""
+        for always in (False, True):
+            with self.subTest(always=always):
+                second, remote = self.at_the_gate()
+                cuts: list[str] = []
+
+                def cut(args: list[str]) -> None:
+                    if any(part.startswith(("--unshallow", "--deepen")) for part in args) and (always or not cuts):
+                        cuts.append(args[-1])
+                        real_git(second, "fetch", "--quiet", "--depth", "3", self.origin.as_uri(),
+                                 "+refs/heads/*:refs/remotes/origin/*")
+
+                self.runner.after = cut
+                result = self.resume_in(second)
+                self.assertTrue(cuts)
+                if always:
+                    self.assertLess(len(cuts), 20)
+                    self.assert_stopped_unproven(result, remote)
+                    self.assertIn("another process keeps cutting it off", result.action["reason"])
+                self.goes_on()
+
+    def test_a_cut_between_the_proof_and_the_use_is_noticed(self) -> None:
+        """The answer counts only when the boundary is the same after it as before it."""
+        self.reviewing()
+        self.reverted_line()
+        self.go_to(self.clone("second", *DEPTHS["full"]))
+        tip, head, seen = self.sha("origin/main"), self.sha(f"origin/{self.branch}"), []
+
+        def ask() -> str | None:
+            if not seen:
+                real_git(self.project, "fetch", "--quiet", "--depth", "3", self.origin.as_uri(),
+                         "+refs/heads/*:refs/remotes/origin/*")
+            seen.append(workspace.common_commit(self.project, tip, head))
+            return seen[-1]
+
+        found = workspace.settled(self.project, ask, lambda _: True, branches=("main",))
+        self.assertEqual(seen[0], self.base_sha)
+        self.assertEqual(found, real_git(self.origin, "merge-base", "main", self.branch).strip())
+
+    def test_without_a_remote_the_question_is_not_answered(self) -> None:
+        self.reviewing()
+        self.reverted_line()
+        self.go_to(self.clone("second", *DEPTHS["depth 1"]))
+        tip = self.sha("origin/main")
+        real_git(self.project, "remote", "remove", "origin")
+        with self.assertRaises(GitError) as caught:
+            workspace.is_ancestor(self.project, self.base_sha, tip, branches=("main",))
+        self.assertIn("there is no remote origin", str(caught.exception))
+        self.assertTrue(workspace.is_ancestor(self.project, tip, tip, branches=("main",)))
+
+
+class RecordedHeadTest(CutHistory):
+    """A recorded commit behind the boundary is fetched before anything is called missing: eight of eight were."""
+
+    def test_a_colleagues_commit_on_the_phase_hides_the_recorded_head(self) -> None:
+        for kind, args in DEPTHS.items():
+            with self.subTest(kind):
+                self.reviewing()
+                self.theirs("checkout", "--quiet", self.branch)
+                sha = self.commits({"app.py": APP + BYE + "# colleague\n"})
+                self.theirs("push", "--quiet")
+                result = self.second_session(*args)
+                self.assertEqual(result.action["action"], "REVIEW", result.action)
+                self.assertEqual(result.action["inputs"]["head_sha"], sha)
+                self.assertEqual([item["sha"] for item in self.events("work_restored")], [self.head])
+                self.reviews(result)
+                self.assertEqual(self.record()["stage"], "DONE")
+
+    def test_a_merge_from_outside_with_a_deleted_branch_hides_it_too(self) -> None:
+        for method in ("merge", "squash"):
+            for kind, args in {**DEPTHS, "one branch": ("--depth", "1")}.items():
+                with self.subTest(method, clone=kind):
+                    self.reviewing()
+                    self.push_to_target({"later.txt": "later\n"})
+                    self.refetch()
+                    self.sim().merge_pull(1, sha=self.head, method=method)
+                    self.push_to_target({"last.txt": "last\n"})
+                    real_git(self.origin, "update-ref", "-d", f"refs/heads/{self.branch}")
+                    result = self.second_session(*args)
+                    self.assertTrue(result.action["reason"].startswith(BLOCKS["merged_unreviewed"].reason), result.action)
+                    self.assertEqual([item["sha"] for item in self.events("work_restored")], [self.head])
+                    self.note(self.engine().answer("accept", result.action["expected_revision"], {"quote": "it is mine"}))
+                    self.assertEqual(self.record()["stage"], "DONE", self.state()["wait"])
+
+    def test_every_way_to_the_commit_is_tried(self) -> None:
+        """A host may refuse a commit by its name; the ref of a pull request outlives the branch."""
+        self.reviewing()
+        real_git(self.origin, "update-ref", "-d", f"refs/heads/{self.branch}")
+        self.theirs("checkout", "--quiet", "-B", "later", self.head)
+        later, real = self.commits({"x.txt": "x\n"}), workspace.GitWrite.run
+        self.theirs("push", "--quiet", "origin", "HEAD:refs/heads/kept")
+
+        def by_name_refused(git: Any, args: Any, **options: Any) -> Any:
+            if args[0] == "fetch" and args[-1] == self.head:
+                raise GitError("not our ref")
+            return real(git, args, **options)
+
+        for way, ref, sha in (("branch", "refs/heads/there", self.head), ("pull", "refs/pull/7/head", self.head),
+                              ("deepen", "refs/heads/there", later), (None, "refs/heads/there", self.base_sha)):
+            with self.subTest(way):
+                real_git(self.origin, "update-ref", ref, sha)
+                clone = self.clone(f"way {way}", "--depth", "1", "--no-single-branch" if way == "deepen" else "--single-branch",
+                                   "--branch", "main")
+                with mock.patch.object(workspace.GitWrite, "run", by_name_refused):
+                    steps = workspace.recover_commit(clone, self.head, branches=("there", "main"), pull=7)
+                self.assertEqual(gitupdate.has_file(clone, self.head, "app.py"), way is not None)
+                if way is not None:
+                    self.assertEqual(steps[-1], way)
+                real_git(self.origin, "update-ref", "-d", ref)
+
+    def test_a_commit_that_is_really_gone_is_still_missing(self) -> None:
+        for kind, args in DEPTHS.items():
+            with self.subTest(kind):
+                self.reviewing()
+                real_git(self.origin, "update-ref", "-d", f"refs/heads/{self.branch}")
+                real_git(self.origin, "reflog", "expire", "--expire=now", "--all")
+                real_git(self.origin, "gc", "--quiet", "--prune=now")
+                result = self.second_session(*args)
+                self.assertTrue(result.action["reason"].startswith(BLOCKS["missing_work"].reason), result.action)
+                self.assertIn("is neither in this checkout nor on the remote", result.action["reason"])
+
+    def test_a_remote_that_cannot_be_read_is_no_lost_commit(self) -> None:
+        self.reviewing()
+        state = self.state()
+        self.go_to(self.clone("second", "--depth", "1"))
+        engine = self.engine()
+        real_git(self.project, "remote", "set-url", "origin", str(self.base / "away.git"))
+        block = engine._missing_block(state, ["branch x"], self.clock())
+        self.assertIn("the remote could not be read", state["wait"]["observation"], block)
+        self.assertNotIn("nor on the remote", state["wait"]["observation"])
+
+
+class RewrittenTest(CutHistory):
+    """A boundary is no rewritten phase branch (two of two were called one), and a rewritten branch is none."""
+
+    def test_a_commit_and_a_merge_of_the_target_from_outside_are_taken_over(self) -> None:
+        for depth in ((), ("--depth", "1"), ("--depth", "2"), ("--depth", "3")):
+            with self.subTest(depth):
+                self.reviewing()
+                self.push_to_target({"later.txt": "later\n"})
+                self.theirs("checkout", "--quiet", self.branch)
+                self.commits({"app.py": APP + BYE + "# colleague\n"})
+                self.theirs("pull", "--quiet", "--no-rebase", "--no-edit", "origin", "main")
+                self.theirs("push", "--quiet", "origin", f"HEAD:{self.branch}")
+                for branch in ("main", self.branch):
+                    self.refetch(*depth, branch=branch)
+                result = self.note(self.engine().resume())
+                self.assertEqual(result.action["action"], "REVIEW", result.action)
+                self.assertEqual(result.action["inputs"]["head_sha"], self.theirs("rev-parse", "HEAD").strip())
+                self.assertEqual(self.record()["base_sha"], self.sha("refs/heads/main", self.origin))
+
+    def test_a_branch_that_was_rewritten_is_shown_to_the_owner(self) -> None:
+        for depth in ((), ("--depth", "1"), ("--depth", "2"), ("--depth", "50")):
+            with self.subTest(depth):
+                self.reviewing()
+                self.theirs("checkout", "--quiet", self.branch)
+                self.theirs("commit", "--quiet", "--amend", "-m", "something else")
+                self.commits({"app.py": APP + BYE + "# colleague\n"})
+                self.theirs("push", "--quiet", "--force", "origin", f"HEAD:{self.branch}")
+                for branch in ("main", self.branch):
+                    self.refetch(*depth, branch=branch)
+                result = self.note(self.engine().resume())
+                self.assertTrue(result.action["reason"].startswith(BLOCKS["head_unexpected"].reason), result.action)
+                self.assertIn("the branch was rewritten", result.action["reason"])
 
 
 if __name__ == "__main__":

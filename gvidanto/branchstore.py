@@ -58,7 +58,7 @@ from gvidanto.store import (
     _remove,
 )
 from gvidanto.textutil import dump_json, replace_file, write_text_atomic
-from gvidanto.workspace import REMOTE_TIMEOUT, GitWrite, complete_history, is_commit_sha, no_hook_env, store_branch
+from gvidanto.workspace import REMOTE_TIMEOUT, GitWrite, is_ancestor, is_commit_sha, no_hook_env, store_branch
 
 #: The file that says which commit of the service branch the directory holds.
 MARKER_NAME = BRANCH_MARKER_NAME
@@ -506,7 +506,14 @@ class BranchStore(LocalStore):
             return None
         # NUL ends an entry: on no system is a line end rewritten on the way in.
         listing = "".join(f"{mode} {kind} {sha}\t{name}\0" for name, (mode, kind, sha) in sorted(entries.items()))
-        made = self._writer.run(["mktree", "-z"], input=listing).stdout.strip()
+        try:
+            made = self._writer.run(["mktree", "-z"], input=listing).stdout.strip()
+        except GitError:
+            # A partial clone (``--filter``) lacks the files nobody read, and mktree does not fetch them; a read does.
+            present = [self._git.read_raw(["cat-file", "-e", sha]).ok for _, _, sha in entries.values()]
+            if not all(present):
+                raise
+            made = self._writer.run(["mktree", "-z"], input=listing).stdout.strip()
         if not is_commit_sha(made):
             raise GitError("git mktree did not name a tree")
         return made
@@ -626,14 +633,9 @@ class BranchStore(LocalStore):
 
         In a shallow clone a commit whose parents were cut off looks like the
         first of its branch. That is no rewritten branch: the clone gets the
-        history it lacks first, and only then it is judged (D-138).
+        history it lacks first, and only then it is judged (D-138, D-183).
         """
-        def contained() -> bool:
-            return self._git.read_raw(["merge-base", "--is-ancestor", known, head]).ok
-
-        if not contained():
-            complete_history(self.project, self.branch, known, contained, remote=self.remote, runner=self._runner)
-        return contained()
+        return is_ancestor(self.project, known, head, branches=(self.branch,), remote=self.remote, runner=self._runner)
 
     def _refuse_foreign(self, names: list[str]) -> None:
         """Files the branch does not account for, in a checkout that holds no copy of it, are kept."""

@@ -618,6 +618,10 @@ _LOST_COMMIT_ADVICE = (
     "still exists. When it is gone (a cloud session that ended, a deleted clone), the commit cannot be brought "
     "back: close this run and start a new one."
 )
+_UNREAD_COMMIT_ADVICE = (
+    "Check the connection and the access to the remote, then resume: the commit is looked for again. Do not close the "
+    "run for this: nothing shows that the work is lost."
+)
 
 def settle(state: dict[str, Any], now: str) -> None:
     """Make the recorded wait state say what the run is waiting for."""
@@ -1940,7 +1944,7 @@ class Engine(recovering.Recovery, Holding, PlanFlow, Evidence, Merging, Updating
         sha = record["head_sha"] or record["base_sha"]
         try:
             work = workspace.restore_phase(self.project, project_id=state["project_id"], phase_id=str(current),
-                                           sha=sha, runner=self.runner)
+                                           sha=sha, target=state["repo"]["target"], pull=record["pr"], runner=self.runner)
         except (GitError, ProjectError) as error:
             if partial.noted(self._worktree(record)) is not None:
                 raise  # an incomplete work tree that is not replaced: the owner is told what is there (F17)
@@ -1959,18 +1963,12 @@ class Engine(recovering.Recovery, Holding, PlanFlow, Evidence, Merging, Updating
         git = Git(str(self.project), runner=self.runner)
         if base is None or git.remote_url("origin") is None or not gitupdate.is_shallow(self.project, runner=self.runner):
             return
-
-        def there(commit: str) -> bool:
-            return git.read_raw(["cat-file", "-e", f"{commit}^{{commit}}"]).ok
-
-        with contextlib.suppress(GitError):
-            gitupdate.complete_history(self.project, target, base, lambda: there(base), runner=self.runner)
+        branches = (target, record["branch"])
+        workspace.recover_commit(self.project, base, branches=branches, runner=self.runner)
         if head is not None:
+            workspace.recover_commit(self.project, head, branches=branches[::-1], pull=record["pr"], runner=self.runner)
             with contextlib.suppress(GitError):
-                if not there(head):
-                    gitupdate.fetch_branch(self.project, record["branch"], runner=self.runner)
-                if there(head):
-                    self._linked(base, head, record["branch"])
+                self._linked(base, head, record["branch"])
 
     def _existing_run(self, active: str, wanted: dict[str, Any]) -> Result:
         """What ``start`` answers when the project has a run: the run as it stands, read only.
@@ -3083,7 +3081,7 @@ class Engine(recovering.Recovery, Holding, PlanFlow, Evidence, Merging, Updating
             raise StateError(f"the work tree of phase {phase_id} is not on its branch {record['branch']}")
         recorded = record["head_sha"] or record["base_sha"]
         before = workspace.head_sha(worktree, runner=self.runner)
-        if not git.read_raw(["merge-base", "--is-ancestor", recorded, before]).ok:
+        if not self._in_history(state, phase_id, recorded, before):
             raise StateError(f"the branch of phase {phase_id} no longer contains the recorded commit {_short(recorded)}")
         operations = result["file_operations"]
         if before != recorded:
@@ -3309,8 +3307,14 @@ class Engine(recovering.Recovery, Holding, PlanFlow, Evidence, Merging, Updating
         detail, advice = "; ".join(missing), ""
         git = Git(str(self.project), runner=self.runner)
         if not git.read_raw(["cat-file", "-e", f"{sha}^{{commit}}"]).ok:
-            detail += f"; the recorded commit {_short(sha)} is neither in this checkout nor on the remote"
-            advice = _LOST_COMMIT_ADVICE
+            if git.remote_url("origin") is not None and not git.read_raw(["ls-remote", "--heads", "origin"]).ok:
+                # Nobody could look for it: that is no lost commit.
+                detail += (f"; the recorded commit {_short(sha)} is not in this checkout, and the remote could not be "
+                           "read, so it is not known whether it is there")
+                advice = _UNREAD_COMMIT_ADVICE
+            else:
+                detail += f"; the recorded commit {_short(sha)} is neither in this checkout nor on the remote"
+                advice = _LOST_COMMIT_ADVICE
         return _block(state, "missing_work", now=now, detail=detail, recheck=True, advice=advice)
 
     # -- files around the state -----------------------------------------------------------

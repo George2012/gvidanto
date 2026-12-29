@@ -2218,7 +2218,14 @@ the run goes on from fresh facts, by itself where it can, else on
   began, the check after a merge, or the records on the service branch. This
   adds history to the clone and changes no branch and no file of yours. The
   clone may no longer be shallow afterwards, and that holds for all of its
-  branches, not only for those of the run.
+  branches, not only for those of the run. When the missing part is needed
+  and the remote does not give it, or another program keeps running
+  `git fetch --depth` in the same clone, the run stops before it merges,
+  commits or pushes anything. Run `git fetch --unshallow origin`, or use a
+  full clone, then `/gvidanto:resume`.
+- **Your clone was made with `--filter`.** Git fetches the files it left out
+  when they are needed. When a copy still lacks one, the run stops; a clone
+  that is shallow as well may stop this way. Use a clone without `--filter`.
 
 A race remains: the target can move between the last look and the merge, and
 GitHub's request names only the head. The check after the merge finds that.

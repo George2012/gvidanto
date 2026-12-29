@@ -24,7 +24,7 @@ import stat
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence, TypeVar
 
 from gvidanto import partial, proc
 from gvidanto.errors import GitError, ProjectError, ReadOnlyViolation, ToolMissing, ToolTimeout, UsageError
@@ -53,6 +53,14 @@ SIMULATOR_MARKER = "gvidanto-simulated-github"
 UPDATE_MARKER = "gvidanto-update"
 #: How many more commits of the target a shallow clone asks for before it asks for all of them.
 DEEPEN_BY = 200
+#: How often a shallow history is completed for one question before the run stops (:func:`settled`): more of the
+#: branches once, then all of it. Another process can cut the history off again at any time.
+HISTORY_ROUNDS = 4
+_INCOMPLETE = (
+    "the history in this clone is cut off (a shallow clone), and the missing part is needed and could not be had: "
+    "{reason}. Nothing was decided from a part of the history. Run git fetch --unshallow origin, or use a full clone, "
+    "and make sure that nothing runs git fetch --depth here meanwhile; then resume"
+)
 
 #: Seconds for a command that stays on this machine.
 LOCAL_TIMEOUT = 120.0
@@ -68,6 +76,7 @@ _CONTROL = re.compile(r"[\x00-\x1f\x7f]")
 _MESSAGE_CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
 
 _Check = Callable[[str], "str | None"]
+_T = TypeVar("_T")
 
 # Where a form may run.
 _ANYWHERE = "anywhere"
@@ -1002,10 +1011,193 @@ def target_commit(
 # -- a history a shallow clone left out (D-138) ----------------------------------------------
 
 
-def is_shallow(project: os.PathLike[str] | str, *, runner: proc.Runner = proc.run) -> bool:
+def _boundary(project: os.PathLike[str] | str, runner: proc.Runner) -> tuple[int, int, frozenset[str]] | None:
+    """The commits at which a shallow clone was cut off, with what shows that the list was written again; or ``None``."""
     common = Git(str(project), runner=runner).read(["rev-parse", "--git-common-dir"]).strip()
-    path = Path(str(project)) / common / "shallow"
-    return path.is_file() and path.stat().st_size > 0
+    try:
+        with open(Path(str(project)) / common / "shallow", encoding="ascii", errors="replace") as handle:
+            facts, cut = os.fstat(handle.fileno()), frozenset(handle.read().split())
+    except FileNotFoundError:
+        return None
+    return (facts.st_ino, facts.st_mtime_ns, cut) if cut else None
+
+
+def is_shallow(project: os.PathLike[str] | str, *, runner: proc.Runner = proc.run) -> bool:
+    return _boundary(project, runner) is not None
+
+
+def cut_off(
+    project: os.PathLike[str] | str, commits: Sequence[str], *, behind: str | None = None, runner: proc.Runner = proc.run
+) -> bool:
+    """Whether part of the history of ``commits`` is hidden by a boundary of a shallow clone.
+
+    Git shows a commit at such a boundary as one without parents, so every
+    answer about what lies behind it is a guess. With ``behind``, a commit
+    known to be in the history of all of them, only a boundary on a way that
+    does not lead through it counts: what is hidden behind a common commit
+    cannot give a newer one.
+    """
+    found = _boundary(project, runner)
+    if found is None:
+        return False
+    git = Git(str(project), runner=runner, timeout=LOCAL_TIMEOUT)
+    roots = git.read(["rev-list", "--max-parents=0", *commits, *([f"^{behind}"] if behind is not None else [])])
+    return not found[2].isdisjoint(roots.split())
+
+
+def settled(
+    project: os.PathLike[str] | str, ask: Callable[[], _T], proven: Callable[[_T], bool], *, branches: Sequence[str],
+    remote: str = "origin", runner: proc.Runner = proc.run, steps: list[str] | None = None,
+) -> _T:
+    """The answer of ``ask`` to a question about the history, once ``proven`` says that no boundary could change it.
+
+    This is the one place where an answer is taken from the history of a
+    clone that may be shallow (D-183). An answer that is not proven is
+    dropped, the history is completed from the remote (more of ``branches``
+    first, then all of it) and the question is asked again. An answer also
+    counts only when the boundary is the same after it as before it: another
+    process can cut the history off at any time. After a few rounds without a
+    proven answer this raises, before anything was done with one. Only
+    objects and tracking refs are added; ``steps`` collects what was fetched.
+    """
+    reason = "the remote gave no more of it (it may be shallow itself), or another process keeps cutting it off"
+    failed: GitError | None = None
+    write = GitWrite(project, runner, env=no_hook_env())
+    fetch = ("fetch", "--quiet", "--no-tags", "--no-recurse-submodules")
+    for number in range(HISTORY_ROUNDS + 1):
+        before = _boundary(project, runner)
+        try:
+            answer = ask()
+            if proven(answer) and _boundary(project, runner) == before:
+                return answer
+        except GitError as error:
+            if before is None and _boundary(project, runner) is None:
+                raise  # the history is whole: it is no boundary that stands in the way
+            reason = error.message
+        if number == HISTORY_ROUNDS or _boundary(project, runner) is None:
+            continue
+        if not branches or Git(str(project), runner=runner).remote_url(remote) is None:
+            reason = f"there is no remote {remote} to fetch it from"
+            break
+        # More of the branches first: that is often enough, and all of a long history is much to fetch.
+        done, failed = False, None
+        for branch in dict.fromkeys(branches):
+            if done and number > 0:
+                break  # one branch brings the whole history of the repository
+            try:
+                write.run([*fetch, f"--deepen={DEEPEN_BY}" if number == 0 else "--unshallow", remote, branch])
+            except GitError as error:
+                failed = error  # the branch may be gone, or another process just writes the boundary
+                continue
+            except ToolTimeout as error:
+                raise GitError(_INCOMPLETE.format(reason=error.message)) from None
+            done = True
+            if steps is not None:
+                steps.append("deepen" if number == 0 else "unshallow")
+        if done:
+            failed = None
+    raise GitError(_INCOMPLETE.format(reason=failed.message if failed is not None else reason))
+
+
+def common_commit(
+    project: os.PathLike[str] | str, one: str, other: str, *, runner: proc.Runner = proc.run
+) -> str | None:
+    """The newest commit both have as far as the clone shows it: no answer yet, see :func:`merge_base`."""
+    git = _reader(project, runner)
+    done = git.read_raw(["merge-base", one, other])
+    found = done.stdout.strip()
+    if done.returncode == 0 and is_commit_sha(found):
+        return found
+    if done.returncode == 1:
+        return None
+    raise GitError(f"the commits {one[:12]} and {other[:12]} could not be compared: {_git_failure(done)}")
+
+
+def merge_base(
+    project: os.PathLike[str] | str, one: str, other: str, *, branches: Sequence[str] = (), remote: str = "origin",
+    runner: proc.Runner = proc.run,
+) -> str | None:
+    """The newest commit both have, ``None`` when they have none; raises when the history does not prove it."""
+    return settled(
+        project, lambda: common_commit(project, one, other, runner=runner),
+        lambda found: not cut_off(project, (one, other), behind=found, runner=runner),
+        branches=branches, remote=remote, runner=runner,
+    )
+
+
+def seen_ancestor(project: os.PathLike[str] | str, older: str, newer: str, *, runner: proc.Runner = proc.run) -> bool:
+    """Whether the clone shows ``older`` in the history of ``newer``. ``True`` is certain; ``False`` proves nothing."""
+    return _reader(project, runner).read_raw(["merge-base", "--is-ancestor", older, newer]).ok
+
+
+def ancestry(
+    project: os.PathLike[str] | str, older: str, newer: str, *, branches: Sequence[str] = (), remote: str = "origin",
+    runner: proc.Runner = proc.run,
+) -> tuple[bool, list[str]]:
+    """Whether ``older`` is in the history of ``newer``, and what was fetched to know it.
+
+    A way that is there is there. That there is none is said only once the
+    history proves it; when that cannot be had, this raises.
+    """
+    steps: list[str] = []
+    if seen_ancestor(project, older, newer, runner=runner):
+        return True, steps
+    git = _reader(project, runner)
+    if _commit_of(git, older) is None and is_shallow(project, runner=runner):
+        steps += recover_commit(project, older, branches=branches, remote=remote, runner=runner)
+
+    def common() -> str | None:
+        return common_commit(project, older, newer, runner=runner) if _commit_of(git, older) is not None else None
+
+    def proven(found: str | None) -> bool:
+        # A commit that is nowhere in this clone is in no history that is whole.
+        both = (older, newer) if _commit_of(git, older) is not None else (newer,)
+        return not cut_off(project, both, behind=found, runner=runner)
+
+    return settled(project, common, proven, branches=branches, remote=remote, runner=runner, steps=steps) == older, steps
+
+
+def is_ancestor(
+    project: os.PathLike[str] | str, older: str, newer: str, *, branches: Sequence[str] = (), remote: str = "origin",
+    runner: proc.Runner = proc.run,
+) -> bool:
+    """Whether ``older`` is in the history of ``newer``, proven (:func:`ancestry`)."""
+    return ancestry(project, older, newer, branches=branches, remote=remote, runner=runner)[0]
+
+
+def recover_commit(
+    project: os.PathLike[str] | str, sha: str, *, branches: Sequence[str], pull: int | None = None, remote: str = "origin",
+    runner: proc.Runner = proc.run,
+) -> list[str]:
+    """Look for a recorded commit on the remote in every way there is, before anybody calls it lost; the steps made.
+
+    By its name, which some hosts refuse; by the branches it may be on; by
+    the pull request, whose ref outlives a deleted branch; and in a shallow
+    clone by completing the history of the branches, because the commit may
+    lie behind the boundary. Whether it is there now, the caller reads.
+    """
+    git, steps = _reader(project, runner), []
+    if _commit_of(git, sha) is not None or git.remote_url(remote) is None:
+        return []
+    fetch = ("fetch", "--quiet", "--no-tags", "--no-recurse-submodules")
+    write = GitWrite(project, runner, env=no_hook_env())
+    names = list(dict.fromkeys(branches))
+    plans = [("commit", [*fetch, remote, sha]), *(("branch", [*fetch, remote, name]) for name in names)]
+    if pull is not None:
+        plans.append(("pull", [*fetch, remote, f"refs/pull/{int(pull)}/head"]))
+    more = [("deepen", [*fetch, f"--deepen={DEEPEN_BY}", remote, name]) for name in names]
+    more += [("unshallow", [*fetch, "--unshallow", remote, name]) for name in names]
+    for number, (name, args) in enumerate([*plans, *more]):
+        if number >= len(plans) and not is_shallow(project, runner=runner):
+            break
+        try:
+            write.run(args)
+        except GitError:
+            continue  # refused, or gone: the next way is tried
+        steps.append(name)
+        if _commit_of(git, sha) is not None:
+            break
+    return steps
 
 
 def complete_history(
@@ -1044,21 +1236,38 @@ def complete_history(
 
 def _fork_point(git: Git, branch: str, target: str, remote: str, runner: proc.Runner) -> str:
     """Where an existing phase branch left the target branch."""
+    head = _commit_of(git, f"refs/heads/{branch}")
     for ref in (f"refs/remotes/{remote}/{target}", f"refs/heads/{target}"):
-        if _commit_of(git, ref) is None:
+        tip = _commit_of(git, ref)
+        if tip is None or head is None:
             continue
-        def found() -> str | None:
-            done = git.read_raw(["merge-base", f"refs/heads/{branch}", ref])
-            return done.stdout.strip() if done.ok and is_commit_sha(done.stdout.strip()) else None
-
-        if found() is None and git.remote_url(remote) is not None and is_shallow(git.directory, runner=runner):
-            complete_history(git.directory, target, str(_commit_of(git, ref)), lambda: found() is not None, remote=remote,
-                             runner=runner)
-        fork = found()
+        fork = merge_base(git.directory, head, tip, branches=(target,), remote=remote, runner=runner)
         if fork is not None:
             return fork
         break
     raise GitError(f"branch {branch} has no common commit with the target branch {target!r}")
+
+
+#: The tree without files, by the length of a name (SHA-1 and SHA-256).
+_EMPTY_TREES = {
+    40: "4b825dc642cb6eb9a060e54bf8d69288fbee4904",
+    64: "6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b9b939dd74decc5321",
+}
+
+
+def fill_files(project: os.PathLike[str] | str, commits: Sequence[str], *, runner: proc.Runner = proc.run) -> None:
+    """Let a partial clone (``git clone --filter``) fetch the files of ``commits`` it left out; nothing in any other.
+
+    A copy of such a clone does not know where to fetch from, and Git checks
+    a commit out there without the files it lacks, and without an error. A
+    read that needs every file of the commit makes Git fetch them together.
+    """
+    git = Git(str(project), runner=runner, timeout=REMOTE_TIMEOUT, env=no_hook_env())
+    if not any(git.read_raw(["config", "--get", key]).ok for key in ("extensions.partialclone", "remote.origin.promisor")):
+        return
+    for commit in dict.fromkeys(commits):
+        if _commit_of(git, commit) is not None:
+            git.read(["diff", "--numstat", "--no-renames", _EMPTY_TREES[len(commit)], commit, "--"])
 
 
 def prepare_phase(
@@ -1137,14 +1346,16 @@ def restore_phase(
     project_id: str,
     phase_id: str,
     sha: str,
+    target: str | None = None,
+    pull: int | None = None,
     remote: str = "origin",
     runner: proc.Runner = proc.run,
 ) -> PhaseWork:
     """Recreate the branch and the work tree of a phase at ``sha`` in a checkout that has neither.
 
     This is how a run goes on in another checkout (a handover, P4-AC3): the
-    recorded commit comes from the remote, where the phase branch was pushed,
-    and nothing is guessed. A branch or a work tree that exists is never
+    recorded commit comes from the remote, where the phase branch was pushed
+    (:func:`recover_commit` looks there in every way), and nothing is guessed. A branch or a work tree that exists is never
     replaced; a commit that is neither here nor on the remote is refused.
     The hooks folder is switched off, as in :func:`prepare_phase`.
     """
@@ -1171,13 +1382,8 @@ def restore_phase(
         raise ProjectError(f"the branch {branch} or its work tree exists in this checkout; nothing is restored over it")
     if os.path.lexists(path) and (not path.is_dir() or any(path.iterdir())):
         raise ProjectError(f"{path} exists and is not the work tree of this phase")
-    if _commit_of(git, sha) is None and git.remote_url(remote) is not None:
-        try:
-            GitWrite(root, runner, env=no_hook_env()).run(
-                ["fetch", "--quiet", "--no-tags", "--no-recurse-submodules", remote, branch]
-            )
-        except GitError:
-            pass  # the branch was never pushed: the commit is looked for below all the same
+    recover_commit(root, sha, branches=[name for name in (branch, target) if name is not None], pull=pull, remote=remote,
+                   runner=runner)
     if _commit_of(git, sha) is None:
         raise GitError(f"the recorded commit {sha[:12]} of {branch} is neither in this checkout nor on {remote}")
     ensure_excluded(root, runner=runner)
@@ -1455,6 +1661,7 @@ def clean_checkout(
         done = mine.read_raw(["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"])
         branch = done.stdout.strip().partition("/")[2] if done.ok else ""
         complete_history(source, branch or None, sha, lambda: _commit_of(mine, sha) is not None, runner=runner)
+    fill_files(source, [sha], runner=runner)
     try:
         env = checkout_env()
         GitWrite(source, runner, env=env).run(
@@ -1470,6 +1677,11 @@ def clean_checkout(
         GitWrite(target, runner, env=env).run(["checkout", "--quiet", "--detach", sha])
         if head_sha(target, runner=runner) != sha:
             raise GitError(f"the clean checkout is not at {sha}")
+        # Git leaves out a file it cannot read and reports success: a check, a review or a merge would miss it.
+        absent = [name for name in _reader(target, runner).read(["ls-files", "-z", "--deleted"]).split("\0") if name]
+        if absent:
+            raise GitError(f"the copy of {sha[:12]} lacks files of the commit ({len(absent)}, such as {absent[0]!r}): this "
+                           "clone does not hold them (a partial clone). Use a clone made without --filter")
         if not keep_git:
             remove_tree(target / ".git")
     except BaseException:
