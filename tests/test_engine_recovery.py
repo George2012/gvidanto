@@ -143,7 +143,8 @@ class ModelDirectiveTest(Runs):
         status = self.engine().status().text
         self.assertIn("Models: automatic, an order for each role: manager opus, sonnet, fable; planner fable, opus, "
                       "sonnet; implementer opus, fable, sonnet;", status)
-        self.assertIn("Passed over: fable (not available here; recorded 2030-01-01 00:00 UTC); opus (usage limit, "
+        # The clock of the tests goes on a second with every look at it: the second record is in the minute after.
+        self.assertIn("Passed over: fable (not available here; recorded 2030-01-01 00:01 UTC); opus (usage limit, "
                       "reset 2030-01-01 05:00 UTC as recorded; recorded 2030-01-01 00:00 UTC).", status)
 
         # The recorded reset of opus passed: it is issued again, journalled as a return. Nothing proves
