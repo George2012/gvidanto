@@ -34,7 +34,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator, Mapping
 
 from gvidanto import actions, agentio, briefs, ghapi, ghrest, guide, intake, journal, limitnote, models, partial, paths, proc
-from gvidanto import fileops, gitupdate, quarantine, render, zones
+from gvidanto import fileops, gitupdate, quarantine, render, runindex, zones
 from gvidanto import grants as rights
 from gvidanto import lease as leases
 from gvidanto import loop as loops
@@ -66,7 +66,9 @@ from gvidanto.errors import (
     LeaseHeld,
     NoActiveRun,
     NotContinued,
+    RunClosed,
     RunConflict,
+    RunUnlisted,
     ProjectError,
     SourceMissing,
     StaleRevision,
@@ -127,7 +129,7 @@ from gvidanto.state import (
 from gvidanto.recovery import MODEL_TEXT, held_from, limit_observation, limit_state, model_wait, still_taken
 from gvidanto.recovery import owner_behind as behind_limit
 from gvidanto.recovery import record_hold as _record_hold
-from gvidanto.store import INDEX_NAME, SOURCE_PLAN_NAME, LocalStore
+from gvidanto.store import INDEX_NAME, LATER_VERSION, SOURCE_PLAN_NAME, LocalStore, redacted
 from gvidanto.textutil import (
     dump_json,
     MASK,
@@ -186,6 +188,14 @@ REFUSAL_TEXT = 600
 ORDER_REASON = "the plan is ready; execution was not ordered"
 DONE_REASON = "every phase is done"
 NO_RUN_REASON = "there is no Gvidanto run in this project"
+#: What the store journals about its own files: nothing the run did.
+STORE_EVENTS = ("state_saved", "journal_gap", "review_file_replaced", "view_preserved")
+#: A run whose closing was journalled while the list of runs still names it, or names it again.
+CLOSED_BY_JOURNAL = (
+    "The journal of the run {run!r} records that you closed it, but the list of runs still names it as active: the "
+    "command that closed it was interrupted, or an older list was put back. Nothing is done for it. Close it again "
+    "(tell the session to close it, which runs `archive`), or let `doctor --fix` correct the list."
+)
 
 #: How a request, a survey or a plan names workflow files of GitHub Actions.
 _WORKFLOW_WORDS = re.compile(
@@ -785,6 +795,9 @@ class Engine(recovering.Recovery, Holding, PlanFlow, Evidence, Merging, Updating
         self._branch_private = False
         self._history_upload: dict[str, Any] = {"upload": "no", "records_public": False}
 
+    #: Whether this command carries out the owner's order to close the run.
+    _closing = False
+
     #: The pure rule of the engine, also reachable from an instance.
     next_action = staticmethod(next_action)
     _settle = staticmethod(settle)
@@ -977,6 +990,7 @@ class Engine(recovering.Recovery, Holding, PlanFlow, Evidence, Merging, Updating
             )
         if active is not None:
             return self._existing_run(active, wanted)
+        self.store.refuse_unlisted(read_only=True)
         # A new task is kept where its own request says (D-115). That a checkout holds the runs of a
         # service branch never sends a task there, and local files are not mixed into that copy.
         if isinstance(self.store, BranchStore) and wanted["store"] != "branch":
@@ -1041,6 +1055,7 @@ class Engine(recovering.Recovery, Holding, PlanFlow, Evidence, Merging, Updating
             if active is not None:
                 # Another checkout started a run on this service branch: it is shown, not doubled.
                 return self._existing_run(active, wanted)
+            self.store.refuse_unlisted(read_only=True)
         try:
             plan_mode = resolved.planning()
             detection = planflow.choose(planflow.read_plan(wanted["text"], plan_text), plan_mode["mode"],
@@ -1295,13 +1310,19 @@ class Engine(recovering.Recovery, Holding, PlanFlow, Evidence, Merging, Updating
             return
         project_id = state["project_id"]
         key = action_key(state, pending) or pending.name
-        row = 1
-        for entry in reversed(self.store.events(project_id)):
-            if entry.get("event") in ("state_saved", "journal_gap"):
-                continue  # what the store says about itself is nothing the run did
+        after, known = 1, 1
+        for entry in reversed(self.store.entries(project_id)):
+            if entry is None or entry.get("event") in STORE_EVENTS:
+                # What the store says about itself is nothing the run did. A line that cannot be read ends no row
+                # either, so damage never gives a new count. It is not counted: the command whose entry was cut off
+                # gave no answer, and its result is handed in again.
+                continue
             if entry.get("event") != "result_refused" or entry.get("id") != key:
                 break
-            row += 1
+            counted = entry.get("n")  # its own place in the row: refusals before it whose lines were lost are in it
+            known = max(known, after + (counted if isinstance(counted, int) and not isinstance(counted, bool) else 1))
+            after += 1
+        row = max(known, after)
         reason = squeeze(redact("; ".join([error.message, *error.problems])))[:REFUSAL_TEXT]
         event = {
             "event": "result_refused", "action": pending.name, "id": key, "phase": pending.phase_id, "n": row,
@@ -1343,6 +1364,9 @@ class Engine(recovering.Recovery, Holding, PlanFlow, Evidence, Merging, Updating
         with self.store.read_only_pinned():
             index = self.store.read_only_index()
             order = [*index["archived"], *([index["active"]] if index["active"] is not None else [])]
+            if index["active"] is None and (run is None or run not in order):
+                # A run the list lost is not left out without a word.
+                self.store.refuse_unlisted(read_only=True)
             if run is not None and run not in order:
                 raise NoActiveRun(f"this project has no run {run!r}; history lists the runs it has")
             for project_id in list(reversed(order))[: max(1, last)] if run is None else [run]:
@@ -1371,12 +1395,14 @@ class Engine(recovering.Recovery, Holding, PlanFlow, Evidence, Merging, Updating
         self._discover_store(read_only=True, target=target)
         active = self.store.read_only_index()["active"]
         if active is None:
+            self.store.refuse_unlisted(read_only=True)
             action = actions.make_action("NONE", NO_RUN_REASON, phase_id=None, expected_revision=0)
             text = "There is no Gvidanto run in this project. Start one with /gvidanto:start\n"
             return Result(action, actions.ACTOR_NONE, None, guide.for_status(), text, dict(_EMPTY_SUMMARY))
         state = self.store.read_only_load(active)
         now = self.clock()
         noted = limitnote.standing(self.root, state, now)
+        records = self._records_notice(active)
         pending = next_action(state)
         inputs: dict[str, Any] = {"read_only": True}
         if pending.name == "ASK_OWNER":
@@ -1390,9 +1416,28 @@ class Engine(recovering.Recovery, Holding, PlanFlow, Evidence, Merging, Updating
             actions.role_of(action),
             guide.for_status(),
             render.status_text(state, now=now, zone=zones.resolve(state["timezone"]))
-            + (render.limit_note_line(noted) if noted is not None else ""),
-            {**_summary(state, now), **({"limit_noted_at": noted["at"]} if noted is not None else {})},
+            + (render.limit_note_line(noted) if noted is not None else "")
+            + "".join(f"{line}\n" for line in records),
+            {**_summary(state, now), **({"limit_noted_at": noted["at"]} if noted is not None else {}),
+             **({"records": records} if records else {})},
         )
+
+    def _records_notice(self, active: str) -> list[str]:
+        """What of the records of the active run is not whole, for a person. Reads only; empty when all is well."""
+        found = []
+        with self.store.read_only_pinned():
+            data = self.store.read_only_journal(active)
+            others = self.store.unlisted(self.store.read_only_index(), read_only=True)
+        damage = runindex.damage_text(data)
+        if damage is not None:
+            found.append(f"The journal of this run is damaged: {damage}. The run goes on from its state; what the "
+                         "damage said is not known, it is kept as it is, and it never gives a new count of attempts.")
+        if runindex.says_closed(data):
+            found.append(CLOSED_BY_JOURNAL.format(run=active))
+        if others:
+            found.append("The list of runs does not know " + "; ".join(run.text for run in others) + ". Nothing is done "
+                         "for it. Finish or close the active run first; `doctor` says what can be done then.")
+        return found
 
     def pause(self, target: str | None = None, *, store_public: bool = False) -> Result:
         """Store a pause request. Nothing is closed, deleted or undone.
@@ -1641,11 +1686,17 @@ class Engine(recovering.Recovery, Holding, PlanFlow, Evidence, Merging, Updating
         active = index["active"]
         if active is None:
             archived = index["archived"]
+            try:
+                self.store.refuse_unlisted(read_only=on_branch)
+            except RunUnlisted as error:
+                raise NotContinued(f"nothing was continued: {error.message}") from None
             raise NotContinued(
                 "there is no active Gvidanto run in this repository"
                 + (" (the last one was archived)" if archived else "")
                 + "; a wake-up never starts one. Disable the scheduled task if it is no longer needed"
             )
+        if runindex.says_closed(self.store.read_only_journal(active)):
+            raise NotContinued(f"nothing was continued: {CLOSED_BY_JOURNAL.format(run=active)}")
         state = self.store.read_only_load(active) if on_branch else self.store.load(active)
         now = self.clock()
         problem = self._repository_problem(state, git)
@@ -1850,6 +1901,8 @@ class Engine(recovering.Recovery, Holding, PlanFlow, Evidence, Merging, Updating
             if target is not None and kept not in (None, target):
                 raise StateError(f"the runs of this checkout are local and aim at {kept}, not at {target}")
             return
+        if any(run.known for run in self.store.unlisted(self.store.read_only_index(), read_only=True)):
+            return  # the runs are here and only their list is gone: no other store is looked for
         git = Git(str(self.project), runner=self.runner)
         if git.remote_url("origin") is None:
             return
@@ -2202,7 +2255,18 @@ class Engine(recovering.Recovery, Holding, PlanFlow, Evidence, Merging, Updating
         # The owner's order reaches a run on a service branch from any checkout, as ``resume`` does.
         with self._found_store(target=target):
             self._for_command("archive", store_public)
+            self._closing = True
             active = self._active()
+            self._closing = False
+            state = self._closable(active)
+            if state is None:
+                if store_public:
+                    raise StateError("the state of the run cannot be used, so no consent can be recorded in it; close "
+                                     "it without --store-public")
+                self.store.append_closing(active, {**event, "state": "unusable"})
+                self.store.archive(active)
+                limitnote.close(self.root, active)
+                return active
             if store_public:
                 state = self.store.load(active)
                 new = copy.deepcopy(state)
@@ -2220,11 +2284,29 @@ class Engine(recovering.Recovery, Holding, PlanFlow, Evidence, Merging, Updating
                 self._look_up_open(active)
         return active
 
+    def _closable(self, active: str) -> dict[str, Any] | None:
+        """The state of the run to close; ``None`` when it cannot be used and the run is kept in this checkout.
+
+        The owner's order must reach such a run too, or its project could
+        never start another. On a service branch the earlier versions are in
+        its commits, so the state is put back there first.
+        """
+        try:
+            return self.store.load(active)
+        except (ValidationError, NoActiveRun) as error:
+            if isinstance(self.store, BranchStore) or error.detail == LATER_VERSION:
+                raise
+            return None
+
     # -- the loop ---------------------------------------------------------------
 
     def _active(self) -> str:
+        """The active run. One its owner closed by the journal is refused, unless it is about to be closed."""
         active = self.store.active_project()
+        if active is not None and not self._closing and self.store.closing_recorded(active):
+            raise RunClosed(CLOSED_BY_JOURNAL.format(run=active))
         if active is None:
+            self.store.refuse_unlisted()
             closed = self.store.read_index()["archived"][-1:]
             last = f" (the last one, {closed[0]!r}, was closed; /gvidanto:report shows it)" if closed else ""
             raise NoActiveRun(f"{NO_RUN_REASON}{last}; start one with /gvidanto:start")
@@ -3343,9 +3425,22 @@ class Engine(recovering.Recovery, Holding, PlanFlow, Evidence, Merging, Updating
                 attempt = entry.get("attempt")
                 name = f"{entry['round']}" + (f"-p{number}" if number else "") + (f"-t{attempt}" if attempt else "") + ".json"
                 path = directory / "reviews" / phase_id / entry["head_sha"] / name
-                if not path.is_file():
+                if not self._says(path, review.report_of(entry)):
                     self.store.write_review(project_id, phase_id, entry["head_sha"], entry["round"],
-                                            review.report_of(entry), number, attempt)
+                                            review.report_of(entry), number, attempt, by_state=True)
+
+    @staticmethod
+    def _says(path: Path, expected: dict[str, Any]) -> bool:
+        """Whether a review file says what the state holds; a field an earlier version did not write is no difference."""
+        try:
+            found = read_json(path)
+        except FileNotFoundError:
+            return False
+        except (OSError, ValueError, RecursionError):
+            return False
+        return isinstance(found, dict) and "verdict" in found and all(
+            found[key] == value for key, value in redacted(expected).items() if key in found
+        )
 
     def _snapshot_dir(self, state: dict[str, Any], phase_id: str) -> Path:
         record = state["execution"]["phases"][phase_id]

@@ -249,7 +249,8 @@ class DoctorTest(RepairCase):
     def test_the_settings_are_looked_at_without_a_project(self) -> None:
         self.lock(self.settings / config.LOCK_NAME)
         shutil.rmtree(self.project / ".git")
-        self.assertEqual(self.status(self.doctor()), {"state.locks": doctor.FAIL, "state.recovery": doctor.NOT_RUN})
+        self.assertEqual(self.status(self.doctor()), {"state.locks": doctor.FAIL, "state.recovery": doctor.NOT_RUN,
+                                                        "state.records": doctor.NOT_RUN})
         self.assertEqual([item["done"] for item in self.doctor("--fix")["repairs"]], [True])
         self.assertEqual(self.status(self.doctor())["state.locks"], doctor.PASS)
 
@@ -267,11 +268,13 @@ class DoctorTest(RepairCase):
         report = self.doctor()
         self.assertEqual(tree(self.top), before)
         self.assertEqual((report["repairs"], report["mutations"]), (None, 0))
-        self.assertEqual(self.status(report), {"state.locks": doctor.FAIL, "state.recovery": doctor.FAIL})
+        self.assertEqual(self.status(report), {"state.locks": doctor.FAIL, "state.recovery": doctor.FAIL,
+                                               "state.records": doctor.PASS})
         self.assertNotIn("state.locks", report["blocking"])
         report = self.doctor("--fix")
         self.assertEqual((len(report["repairs"]), report["mutations"]), (5, 5))
-        self.assertEqual(self.status(report), {"state.locks": doctor.PASS, "state.recovery": doctor.PASS})
+        self.assertEqual(self.status(report), {"state.locks": doctor.PASS, "state.recovery": doctor.PASS,
+                                               "state.records": doctor.PASS})
         self.assertEqual(self.doctor("--fix")["repairs"], [])
 
     def test_fix_is_accepted_only_in_the_place_the_skill_does_not_approve(self) -> None:

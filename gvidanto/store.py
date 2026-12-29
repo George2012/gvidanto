@@ -21,10 +21,18 @@ import time
 from pathlib import Path
 from typing import Any, Iterable, Iterator
 
-from gvidanto import history, locks, render
+from gvidanto import history, locks, quarantine, render, runindex
 from gvidanto.clock import Clock, compact, is_time, seconds_between, utc_now
-from gvidanto.errors import GvidantoError, NoActiveRun, RunClosed, StoreConflict, ValidationError
-from gvidanto.state import MAX_SEQ, VIEW_NAMES, is_phase_id, is_project_id, upgrade, validate_state
+from gvidanto.errors import (
+    GvidantoError,
+    NoActiveRun,
+    RunClosed,
+    RunUnlisted,
+    StateBehind,
+    StoreConflict,
+    ValidationError,
+)
+from gvidanto.state import MAX_SEQ, SCHEMA, VIEW_NAMES, is_phase_id, is_project_id, upgrade, validate_state
 from gvidanto.textutil import dump_json, redact, sha256_bytes, sha256_text, write_text_atomic
 from gvidanto.workspace import REMOTE_TIMEOUT
 
@@ -45,6 +53,8 @@ LOCK_GUARD_NAME = "store.lock.break"
 EVENT_SCHEMA = 1
 #: The folders of a run that hold records: review reports and verification results.
 RECORD_FOLDERS = ("reviews", "verifications")
+#: The detail of the refusal of a state that is whole, but newer than this version reads.
+LATER_VERSION = {"state": "later_version"}
 #: Keys of a journal entry that only the store sets.
 EVENT_KEYS = ("v", "seq", "revision")
 
@@ -52,6 +62,9 @@ EVENT_KEYS = ("v", "seq", "revision")
 LOCK_STALE_SECONDS = 60
 #: The same lock may cover two remote Git calls while a branch is copied.
 BRANCH_LOCK_STALE_SECONDS = 2 * REMOTE_TIMEOUT + 300
+
+#: How often a start under way in another process is waited for before its run is called unlisted, and how long each time.
+UNLISTED_TRIES, UNLISTED_PAUSE = 40, 0.05
 
 _INDEX_KEYS = {"schema", "target", "active", "archived"}
 _SHA = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})\Z")
@@ -132,14 +145,14 @@ def _remove(path: Path) -> None:
         os.unlink(path)
 
 
-def _redacted(value: Any) -> Any:
+def redacted(value: Any) -> Any:
     """A copy of ``value`` with every text inside it passed through ``redact``."""
     if isinstance(value, str):
         return redact(value)
     if isinstance(value, dict):
-        return {key: _redacted(item) for key, item in value.items()}
+        return {key: redacted(item) for key, item in value.items()}
     if isinstance(value, (list, tuple)):
-        return [_redacted(item) for item in value]
+        return [redacted(item) for item in value]
     return value
 
 
@@ -257,20 +270,24 @@ class LocalStore:
 
     def read_index(self) -> dict[str, Any]:
         """The list of runs. A missing file is an empty index; nothing is created."""
-        return self._parse_index(_read_bytes(self.root / INDEX_NAME))
+        return self._parse_index(_read_bytes(self.root / INDEX_NAME), self.branch)
 
     def read_only_index(self) -> dict[str, Any]:
         """The list of runs, read without creating or changing a file of the store."""
         return self.read_index()
 
+    #: The service branch the files are the copy of; ``None`` for runs kept in this checkout.
+    branch: str | None = None
+
     @staticmethod
-    def _parse_index(data: bytes | None) -> dict[str, Any]:
+    def _parse_index(data: bytes | None, branch: str | None = None) -> dict[str, Any]:
         if data is None:
             return {"schema": INDEX_SCHEMA, "target": None, "active": None, "archived": []}
         try:
             value = json.loads(data.decode("utf-8"))
         except (ValueError, RecursionError) as error:
-            raise ValidationError(f"{INDEX_NAME} is damaged", problems=[str(error)]) from None
+            raise ValidationError(f"{INDEX_NAME} is damaged; {runindex.index_advice(branch)}",
+                                  problems=[str(error)]) from None
         problems: list[str] = []
         if not isinstance(value, dict) or set(value) != _INDEX_KEYS:
             problems.append("expected exactly: " + ", ".join(sorted(_INDEX_KEYS)))
@@ -285,12 +302,93 @@ class LocalStore:
             if not isinstance(archived, list) or not all(is_project_id(item) for item in archived):
                 problems.append("archived: expected a list of project identifiers")
         if problems:
-            raise ValidationError(f"{INDEX_NAME} is not valid", problems=problems)
+            raise ValidationError(f"{INDEX_NAME} is not valid; {runindex.index_advice(branch)}", problems=problems)
         return value
+
+    # -- the list of runs and the runs themselves ------------------------------
+
+    def _run_files(self, read_only: bool, skip: set[str]) -> dict[str, tuple[bytes, bytes]]:
+        """The state and the journal of every run on disk but those in ``skip``, by the name of its directory."""
+        found: dict[str, tuple[bytes, bytes]] = {}
+        top = self.root / "projects"
+        for name in sorted(os.listdir(top)) if top.is_dir() else []:
+            if is_project_id(name) and name not in skip:
+                journal = _read_bytes(top / name / EVENTS_NAME)
+                state = _read_bytes(top / name / STATE_NAME)
+                if state is not None or journal is not None:
+                    found[name] = (state or b"", journal or b"")
+        return found
+
+    def runs(self, read_only: bool = False, skip: Iterable[str] = ()) -> dict[str, runindex.Run]:
+        """What the records of each run say about it, whatever the list of runs says; without those in ``skip``."""
+        files = self._run_files(read_only, set(skip))
+        closed = set()
+        if files:
+            with contextlib.suppress(OSError, GvidantoError, ValueError):
+                area = history.LocalArea(self.root)
+                for folder in area.folders():
+                    value = history.read_report(area.read(f"{history.FOLDER}/{folder}/{history.REPORT}"))
+                    if value is not None and value.get("status") == "archived":
+                        closed.add(value.get("run"))
+        return {name: runindex.judge(name, state, journal, exported_closed=name in closed)
+                for name, (state, journal) in files.items()}
+
+    def unlisted(self, index: dict[str, Any], *, read_only: bool = False) -> tuple[runindex.Run, ...]:
+        """The runs ``index`` does not know and nobody is known to have closed: the list was lost or is an old one."""
+        listed = {*index["archived"], *([index["active"]] if index["active"] is not None else [])}
+        return tuple(run for run in self.runs(read_only, listed).values() if run.closed is not True)
+
+    def refuse_unlisted(self, *, read_only: bool = False) -> None:
+        """:class:`RunUnlisted` when no run is active by the list, but one that is not closed is there.
+
+        A start stores its run before the list. One that is under way holds
+        the lock, so it is waited for before anything is said about its run.
+        """
+        quiet = 0  # how often in a row it was seen while no writer held the lock, before and after
+        for _ in range(UNLISTED_TRIES):
+            busy = self.branch is None and os.path.lexists(self.root / LOCK_NAME)
+            index = self.read_only_index() if read_only else self.read_index()
+            found = self.unlisted(index, read_only=read_only) if index["active"] is None else ()
+            if not found:
+                return
+            if self.branch is not None:
+                break
+            quiet = 0 if busy or os.path.lexists(self.root / LOCK_NAME) else quiet + 1
+            if quiet > 1:
+                break
+            if not quiet:
+                time.sleep(UNLISTED_PAUSE)
+        raise RunUnlisted(runindex.unlisted_text(found, branch=self.branch),
+                          detail={"runs": [run.project_id for run in found]})
+
+    def closing_recorded(self, project_id: str) -> bool:
+        """Whether the journal says that the owner closed the run, whatever the list of runs says."""
+        return runindex.says_closed(_read_bytes(self.project_dir(project_id) / EVENTS_NAME) or b"")
+
+    def rebuild_index(self) -> dict[str, Any]:
+        """Make the list of runs from the runs, where their records prove it; the old one is moved aside first."""
+        with self._locked() as now:
+            path = self.root / INDEX_NAME
+            old = _read_bytes(path)
+            index = None
+            with contextlib.suppress(ValidationError):
+                index = self._parse_index(old, self.branch) if old is not None else None
+            found = runindex.look(index, self.runs())
+            if found.rebuilt is None:
+                raise ValidationError(f"{INDEX_NAME} was not changed: {found.why}")
+            if found.rebuilt == index:
+                return found.rebuilt
+            if old is not None:
+                quarantine.put_aside(self.root, path, "run_index", "it did not match the runs", lambda: now, seen=old)
+            else:
+                quarantine.log(self.root, {"code": "run_index", "made": INDEX_NAME, "why": "it was missing",
+                                           "undo": "remove the file"}, lambda: now)
+            self._put(path, dump_json(found.rebuilt))
+        return found.rebuilt
 
     def is_closed(self, project_id: str) -> bool:
         """Whether the run was closed, by the files read last: right after ``load`` that is now."""
-        return project_id in self._parse_index(_read_bytes(self.root / INDEX_NAME))["archived"]
+        return project_id in self._parse_index(_read_bytes(self.root / INDEX_NAME), self.branch)["archived"]
 
     def active_project(self) -> str | None:
         return self.read_index()["active"]
@@ -304,19 +402,41 @@ class LocalStore:
         A missing run is :class:`NoActiveRun`. A damaged file is a
         :class:`ValidationError`: it is reported, never repaired silently.
         """
-        data = _read_bytes(self._state_path(project_id))
+        # The journal first: a writer stores the state before the entry, so an entry seen here never names a
+        # revision the state read after it does not have yet.
+        journal = _read_bytes(self.project_dir(project_id) / EVENTS_NAME)
+        return self._checked(project_id, _read_bytes(self._state_path(project_id)), journal)
+
+    @staticmethod
+    def _checked(project_id: str, data: bytes | None, journal: bytes | None) -> dict[str, Any]:
+        """The state in ``data``, when it is whole and not older than ``journal``; every refusal says what to do."""
         if data is None:
+            if journal is not None:
+                raise NoActiveRun(f"the state of the run {project_id!r} is missing, but its journal is there; "
+                                  + runindex.state_advice(project_id))
             raise NoActiveRun(f"there is no stored run {project_id!r}")
         try:
             value = json.loads(data.decode("utf-8"))
         except (ValueError, RecursionError) as error:
-            raise ValidationError(f"{STATE_NAME} of {project_id!r} is damaged", problems=[str(error)]) from None
-        state = validate_state(upgrade(value))
+            raise ValidationError(f"{STATE_NAME} of {project_id!r} is damaged; {runindex.state_advice(project_id)}",
+                                  problems=[str(error)]) from None
+        try:
+            state = validate_state(upgrade(value))
+        except ValidationError as error:
+            if isinstance(value, dict) and _is_revision(value.get("schema")) and value["schema"] > SCHEMA:
+                # It is whole: a later version wrote it, and the text says so.
+                raise ValidationError(error.message, problems=error.problems, detail=LATER_VERSION) from None
+            raise ValidationError(f"{error.message} ({STATE_NAME} of {project_id!r}); "
+                                  f"{runindex.state_advice(project_id)}", problems=error.problems) from None
         if state["project_id"] != project_id:
             raise ValidationError(
-                f"{STATE_NAME} of {project_id!r} belongs to another run",
+                f"{STATE_NAME} of {project_id!r} belongs to another run; {runindex.state_advice(project_id)}",
                 problems=[f"project_id: found {state['project_id']!r}"],
             )
+        known = runindex.top_revision(journal or b"", state["revision"])
+        if known is not None:
+            raise StateBehind(runindex.behind_text(project_id, state["revision"], known),
+                              detail={"stored": state["revision"], "journal": known})
         return state
 
     @contextlib.contextmanager
@@ -332,7 +452,7 @@ class LocalStore:
         return self.load(project_id)
 
     def events(self, project_id: str) -> list[dict[str, Any]]:
-        """The journal of a run, oldest entry first."""
+        """The journal of a run, oldest entry first; a damaged one is refused. For a decision see :meth:`entries`."""
         data = _read_bytes(self._require(project_id) / EVENTS_NAME)
         if data is None:
             return []
@@ -350,6 +470,19 @@ class LocalStore:
         except (ValueError, RecursionError) as error:
             raise ValidationError(f"{EVENTS_NAME} of {project_id!r} is damaged", problems=[str(error)]) from None
         return entries
+
+    def entries(self, project_id: str) -> list[dict[str, Any] | None]:
+        """The journal of a run line by line, with ``None`` for a line that cannot be read.
+
+        What the module decides from the journal uses this: damage neither
+        stops the decision nor counts as something the run did.
+        """
+        lines = (_read_bytes(self._require(project_id) / EVENTS_NAME) or b"").split(b"\n")
+        return [runindex.entry_of(line) for line in lines if line.strip()]
+
+    def read_only_journal(self, project_id: str) -> bytes:
+        """The bytes of the journal of a run; empty when it has none. Nothing is created or changed."""
+        return _read_bytes(self.project_dir(project_id) / EVENTS_NAME) or b""
 
     def read_only_run(self, project_id: str) -> dict[str, Any]:
         """Every record of one run, read without the lock: nothing is created or changed.
@@ -419,6 +552,10 @@ class LocalStore:
             index = self.read_index()
             if index["active"] is not None:
                 raise StoreConflict(f"another run is active: {index['active']!r}")
+            hidden = self.unlisted(index)
+            if hidden and any(run.project_id != project_id for run in hidden):
+                raise RunUnlisted(runindex.unlisted_text(hidden, branch=self.branch),
+                                  detail={"runs": [run.project_id for run in hidden]})
             if project_id in index["archived"] or os.path.lexists(directory):
                 raise StoreConflict(f"the project identifier {project_id!r} is already used")
             self._commit(fresh, {}, now, records, previous=None)
@@ -433,7 +570,8 @@ class LocalStore:
             self._put(self.root / INDEX_NAME, dump_json(index))
             # The new run's own folder was written with its first change; the runs before it follow here.
             self._keep_history(now, index)
-        state["views"] = fresh["views"]
+        for key in ("views", "views_before"):
+            state[key] = fresh[key]
         return state
 
     def save(
@@ -489,7 +627,7 @@ class LocalStore:
             fresh["revision"] = expected_revision + 1
             fresh["updated_at"] = now
             self._commit(fresh, stored["views"], now, records, previous=stored)
-        for key in ("revision", "updated_at", "views"):
+        for key in ("revision", "updated_at", "views", "views_before"):
             state[key] = fresh[key]
         return state
 
@@ -506,6 +644,14 @@ class LocalStore:
                 index["archived"].append(project_id)
             self._put(self.root / INDEX_NAME, dump_json(index))
             self._keep_history(now, index, project_id)
+
+    def append_closing(self, project_id: str, event: dict[str, Any]) -> None:
+        """Journal the owner's order to close a run whose state cannot be used; the state is not read."""
+        records = self._event_records([event])
+        with self._locked() as now:
+            path = self.project_dir(project_id) / EVENTS_NAME
+            if path.parent.is_dir():
+                self._append(project_id, records, now, runindex.top_revision(self._current(path)) or 0)
 
     def append_event(self, project_id: str, event: dict[str, Any]) -> None:
         """Add one entry to the journal. Token-like text never reaches the file."""
@@ -531,6 +677,8 @@ class LocalStore:
         report: dict[str, Any],
         number: int | None = None,
         attempt: int | None = None,
+        *,
+        by_state: bool = False,
     ) -> Path:
         """Keep a review report under ``reviews/<phase>/<head>/<round>.json``.
 
@@ -540,7 +688,10 @@ class LocalStore:
         not judge the change: ``-t<attempt>`` before the suffix.
 
         A stored report is evidence: writing the same report again is
-        accepted, a different one for the same round is a conflict.
+        accepted, a different one for the same round is a conflict. With
+        ``by_state`` the report is the one the state holds, and the state is
+        the record: a file that says something else was left by a state that
+        no longer stands. It is kept aside, and the journal names it.
         """
         directory = self._require(project_id)
         problems: list[str] = []
@@ -566,14 +717,25 @@ class LocalStore:
                     problems.append(f"report.{key}: {report[key]!r} does not match {expected!r}")
         if problems:
             raise ValidationError("the review report cannot be stored", problems=problems)
-        text = _json_text(_redacted(report), "the review report")
+        text = _json_text(redacted(report), "the review report")
         path = directory / "reviews" / phase_id / head_sha / (
             f"{round}" + (f"-p{number}" if number is not None else "") + (f"-t{attempt}" if attempt else "") + ".json"
         )
-        with self._locked():
+        with self._locked() as now:
             found = _read_bytes(path)
             if found is None:
                 self._put(path, text)
+            elif found != text.encode("utf-8") and by_state:
+                number = 1
+                while not self._put_new(path.with_name(f"{path.stem}.replaced-{compact(now)}-{number}.txt"), found):
+                    number += 1
+                kept = path.with_name(f"{path.stem}.replaced-{compact(now)}-{number}.txt")
+                self._put(path, text)
+                revision = self.load(project_id)["revision"]
+                self._append(project_id, self._gap(project_id, revision) + [{
+                    "event": "review_file_replaced", "phase": phase_id, "round": round,
+                    "file": path.relative_to(directory).as_posix(), "copy": kept.relative_to(directory).as_posix(),
+                }], now, revision)
             elif found != text.encode("utf-8"):
                 raise StoreConflict(f"another report is already stored for round {round} of {phase_id}")
         return path
@@ -596,7 +758,7 @@ class LocalStore:
             problems.append(f"record.sha: {record['sha']!r} does not match {sha!r}")
         if problems:
             raise ValidationError("the verification record cannot be stored", problems=problems)
-        text = _json_text(_redacted(record), "the verification record")
+        text = _json_text(redacted(record), "the verification record")
         folder = directory / "verifications" / phase_id
         name = re.compile(rf"^{sha}-([1-9][0-9]*)\.json\Z")
         with self._locked():
@@ -628,11 +790,19 @@ class LocalStore:
         ``previous`` is the stored state this change replaces: what changed
         in its wait and in the action that is out is journalled with it.
         """
-        fresh["views"] = {}  # the hashes are the store's to set, never the caller's
+        fresh["views"], fresh["views_before"] = {}, {}  # the hashes are the store's to set, never the caller's
         validate_state(fresh)
         directory = self.project_dir(fresh["project_id"])
         texts = render.views(fresh)
         fresh["views"] = {name: sha256_text(texts[name]) for name in VIEW_NAMES}
+        # A save that was cut off after the state left the views of the save before it. Their hashes are kept, so
+        # that the next save knows them as the module's own.
+        before = previous["views_before"] if previous is not None else {}
+        on_disk = {name: _read_bytes(directory / name) for name in VIEW_NAMES}
+        fresh["views_before"] = {
+            name: digest for name, data in on_disk.items() if data is not None
+            and (digest := sha256_bytes(data)) in (known_views.get(name), before.get(name))
+        }
         validate_state(fresh)
         state_text = _json_text(fresh, "the state")
 
@@ -643,14 +813,18 @@ class LocalStore:
         self._journal_bytes(fresh["project_id"], derived, now, fresh["revision"])
         preserved: list[dict[str, Any]] = []
         for name in VIEW_NAMES:
-            found = _read_bytes(directory / name)
-            if found is None or sha256_bytes(found) == known_views.get(name):
+            found = on_disk[name]
+            if found is None or name in fresh["views_before"]:
                 continue
-            # Somebody edited a generated view: keep their text before it is replaced.
-            kept = self._keep_copy(directory, name, found, now)
-            preserved.append(
-                {"event": "manual_edit_preserved", "file": name, "copy": kept, "sha256": sha256_bytes(found)}
-            )
+            # Not a view of the module: keep its text before it is replaced. It is an edit when the last save was
+            # finished or what it found is on record; otherwise the file may be older than that save.
+            edited = not gap or name in before
+            kept = self._kept_already(directory, name, found) if gap else None
+            kept = kept or self._keep_copy(directory, name, found, now)
+            preserved.append({
+                "event": "manual_edit_preserved" if edited else "view_preserved", "file": name, "copy": kept,
+                "sha256": sha256_bytes(found),
+            })
 
         if not derived and not preserved and previous is not None:
             derived = [{"event": "state_saved"}]  # every later revision leaves an entry: one without any was cut off
@@ -664,7 +838,7 @@ class LocalStore:
             self._add(journal[0], journal[1])
         if any(item.get("event") in history.MILESTONES for item in derived):
             # The folder of a closed run says so: which run is the active one is then read, not assumed.
-            index = self._parse_index(self._current(self.root / INDEX_NAME) or None)
+            index = self._parse_index(self._current(self.root / INDEX_NAME) or None, self.branch)
             closed = fresh["project_id"] in index["archived"]
             self._keep_history(now, index if closed else None, fresh["project_id"])
 
@@ -758,6 +932,13 @@ class LocalStore:
         data = self._current(self.project_dir(project_id) / STATE_NAME)
         return dict(upgrade(json.loads(data.decode("utf-8")))["history"])
 
+    @staticmethod
+    def _kept_already(directory: Path, name: str, data: bytes) -> str | None:
+        """The copy of an edited view the save that was cut off made already, if it did."""
+        stem, _, suffix = name.rpartition(".")
+        return next((path.name for path in sorted(directory.glob(f"{stem}.manual-*.{suffix}"))
+                     if path.is_file() and _read_bytes(path) == data), None)
+
     def _keep_copy(self, directory: Path, name: str, data: bytes, now: str) -> str:
         stem, _, suffix = name.rpartition(".")
         base = f"{stem}.manual-{compact(now)}"
@@ -796,7 +977,7 @@ class LocalStore:
             reserved = [key for key in EVENT_KEYS if key in event]
             if reserved:
                 raise ValidationError("an event carries keys only the store sets", problems=reserved)
-            record = _redacted(event)
+            record = redacted(event)
             if "at" in record and not is_time(record["at"]):
                 raise ValidationError("an event carries a UTC time in 'at'", problems=[f"at: {record['at']!r}"])
             _json_text(record, "an event")

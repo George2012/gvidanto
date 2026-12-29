@@ -74,6 +74,7 @@ def new_state(project_id: str = PROJECT, target: str = "main") -> dict:
                      "last_models": {}, "since": None, "step": 0, "issue": None, "waited": 0},
         "workflow": None,
         "technical": {},
+        "views_before": {},
     }
 
 
@@ -333,6 +334,7 @@ class SaveTest(StoreCase):
         value = self.created()
         value["language"] = "ru"
         value["counters"]["actions"] = 3
+        before = dict(value["views"])
         returned = self.store.save(value, expected_revision=0, events=[{"event": "language_set", "language": "ru"}])
         self.assertIs(returned, value)
         self.assertEqual(returned["revision"], 1)
@@ -343,6 +345,7 @@ class SaveTest(StoreCase):
         expected.update({"revision": 1, "updated_at": T1, "language": "ru"})
         expected["counters"]["actions"] = 3
         expected["views"] = {name: sha256((self.project / name).read_bytes()) for name in VIEWS}
+        expected["views_before"] = before  # what the module left there, to know it after a save that is cut off
         self.assertEqual(self.read_json("projects/reports-export/state.json"), expected)
         self.assertEqual(returned, expected)
         self.assertEqual(store.LocalStore(self.root, FakeClock(T2)).load(PROJECT), expected)
