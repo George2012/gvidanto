@@ -1147,9 +1147,9 @@ def ancestry(
         return common_commit(project, older, newer, runner=runner) if _commit_of(git, older) is not None else None
 
     def proven(found: str | None) -> bool:
-        # A commit that is nowhere in this clone is in no history that is whole.
-        both = (older, newer) if _commit_of(git, older) is not None else (newer,)
-        return not cut_off(project, both, behind=found, runner=runner)
+        # Only the newer side has to be whole. A commit that is nowhere in this clone is in no history that is, and
+        # what the older one hides behind itself or behind ``found`` cannot lead to it.
+        return not cut_off(project, (newer,), behind=found, runner=runner)
 
     return settled(project, common, proven, branches=branches, remote=remote, runner=runner, steps=steps) == older, steps
 
@@ -1173,7 +1173,7 @@ def recover_commit(
     clone by completing the history of the branches, because the commit may
     lie behind the boundary. Whether it is there now, the caller reads.
     """
-    git, steps = _reader(project, runner), []
+    git, steps, late = _reader(project, runner), [], None
     if _commit_of(git, sha) is not None or git.remote_url(remote) is None:
         return []
     fetch = ("fetch", "--quiet", "--no-tags", "--no-recurse-submodules")
@@ -1191,9 +1191,14 @@ def recover_commit(
             write.run(args)
         except GitError:
             continue  # refused, or gone: the next way is tried
+        except ToolTimeout as error:
+            late = error.message  # another way may bring less
+            continue
         steps.append(name)
         if _commit_of(git, sha) is not None:
-            break
+            return steps
+    if late is not None:
+        raise GitError(_INCOMPLETE.format(reason=late))  # nobody looked to the end: it is not lost
     return steps
 
 

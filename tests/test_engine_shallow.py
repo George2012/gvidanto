@@ -22,10 +22,10 @@ from _engine_support import (
     write,
 )
 
-from gvidanto import gitupdate, workspace
+from gvidanto import gitupdate, proc, workspace
 from gvidanto import lease as leases
 from gvidanto.blocks import BLOCKS
-from gvidanto.errors import GitError, ValidationError
+from gvidanto.errors import GitError, ToolTimeout, ValidationError
 
 SOMEBODY = ("-c", "user.name=S", "-c", "user.email=s@example.invalid")
 STATE = "gvidanto/_state/main"
@@ -675,6 +675,38 @@ class RecordedHeadTest(CutHistory):
                 result = self.second_session(*args)
                 self.assertTrue(result.action["reason"].startswith(BLOCKS["missing_work"].reason), result.action)
                 self.assertIn("is neither in this checkout nor on the remote", result.action["reason"])
+
+    def test_a_fetch_that_takes_too_long_is_no_lost_commit(self) -> None:
+        self.reviewing()
+        self.theirs("checkout", "--quiet", self.branch)
+        self.commits({"app.py": APP + BYE + "# colleague\n"})
+        self.theirs("push", "--quiet")
+        self.go_to(self.clone("second", *DEPTHS["depth 1"]))
+
+        def slow(argv: Any, *args: Any, **kwargs: Any) -> Any:
+            if "fetch" in argv and (every or self.head in argv):
+                raise ToolTimeout("git took too long")
+            return proc.run(argv, *args, **kwargs)
+
+        every = True
+        with self.assertRaises(GitError) as caught:
+            workspace.recover_commit(self.project, self.head, branches=(self.branch, "main"), runner=slow)
+        self.assertIn("git fetch --unshallow", caught.exception.message)
+        every = False  # only the way by its name is slow: another one brings it
+        workspace.recover_commit(self.project, self.head, branches=(self.branch, "main"), runner=slow)
+        self.assertTrue(real_git(self.project, "cat-file", "-t", self.head).strip() == "commit")
+
+    def test_an_old_history_nobody_has_any_more_does_not_stand_in_the_way(self) -> None:
+        """Only the newer side of the question has to be whole: the old one can never be completed."""
+        self.reviewing()
+        self.go_to(self.clone("second", *DEPTHS["depth 1"]))
+        self.theirs("checkout", "--quiet", "--orphan", "again")
+        self.commits({"app.py": "# new\n"})
+        self.theirs("push", "--quiet", "--force", "origin", f"again:{self.branch}")
+        real_git(self.origin, "gc", "--quiet", "--prune=now")
+        real_git(self.project, "fetch", "--quiet", "--unshallow", "origin", f"+{self.branch}:refs/remotes/origin/new")
+        new = self.sha("origin/new")
+        self.assertFalse(workspace.is_ancestor(self.project, self.head, new, branches=(self.branch, "main")))
 
     def test_a_remote_that_cannot_be_read_is_no_lost_commit(self) -> None:
         self.reviewing()
