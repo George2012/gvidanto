@@ -156,12 +156,11 @@ class Updating:
         record, target = state["execution"]["phases"][phase_id], state["repo"]["target"]
         scratch = self.store.run_dir(state["project_id"]) / "update"
         try:
-            for later, branch in ((active["base"], target), (active["from"], record["branch"])):
-                self._linked(active["base_from"], later, branch)  # without it the two sides look unrelated
             with self._held(state):  # a large repository takes long to copy and to merge
                 found = gitupdate.compute(
                     self.project, scratch=scratch, head=active["from"],
                     old_base=active["base_from"], base=active["base"], method=active["method"],
+                    branches=(target, record["branch"]),
                     message=f"{phase_id}: bring the branch up to date with {target}",
                     whole_message=squeeze(f"{phase_id}: {phase_plan(state, phase_id)['title']}"), runner=self.runner,
                 )
@@ -316,7 +315,7 @@ class Updating:
         record = state["execution"]["phases"][phase_id]
         updates, active = record["updates"], record["updates"]["active"]
         old, old_base, base, files = active["from"], active["base_from"], active["base"], active["files"]
-        if not gitupdate.is_ancestor(self.project, base, head, runner=self.runner):
+        if not self._in_history(state, phase_id, base, head):
             # Never recorded as up to date when it is not: the review would compare with a base it does not hold.
             detail = f"the updated commit {_short(head)} does not contain {_short(base)} of the target"
             return [_block(state, "update_stopped", now=now, detail=detail, recheck=True)]
@@ -376,10 +375,9 @@ class Updating:
         start, here = self._start_of(active), workspace.head_sha(worktree, runner=self.runner)
         if self._conflict_gone(record, active):
             return self._given_up(state, phase_id, now)
-        if not gitupdate.is_ancestor(self.project, start, here, runner=self.runner):
+        if not self._in_history(state, phase_id, start, here):
             raise StateError(f"the branch of phase {phase_id} is at {_short(here)}, not where the conflict began")
-        merging = active["method"] == "merge" and not gitupdate.is_ancestor(
-            self.project, active["base"], here, runner=self.runner)
+        merging = active["method"] == "merge" and not self._in_history(state, phase_id, active["base"], here)
         # What counts is what the files hold now, whoever staged or committed them on the way.
         try:
             changed = gitupdate.changed_since(worktree, active["automatic"], runner=self.runner)
@@ -434,7 +432,8 @@ class Updating:
         here = workspace.head_sha(worktree, runner=self.runner)
         if active["method"] == "merge":
             return (gitupdate.merge_started(worktree, runner=self.runner) != active["base"]
-                    and not gitupdate.is_ancestor(self.project, active["base"], here, runner=self.runner))
+                    and not gitupdate.is_ancestor(self.project, active["base"], here, branches=(record["branch"],),
+                                                  runner=self.runner))
         if here == active["from"]:
             return True
         # The layout is staged. Where Git put nothing together by itself, the start is the layout.
@@ -735,14 +734,27 @@ class Updating:
         sha, where = pull.head_sha, f"pull request #{pull.number} is at {_short(pull.head_sha)}"
         try:
             base = self._base_of(state, record, sha)
+            why = self._not_ours_to_take(state, phase_id, sha, base)
         except GitError as error:
-            detail = f"{where}, verified {_short(record['head_sha'])}; it could not be fetched: {error.message}"
+            detail = f"{where}, verified {_short(record['head_sha'])}; it could not be fetched and judged: {error.message}"
             return [_block(state, "pr_head", now=now, detail=detail, recheck=True)]
-        published = self._last_published(state, phase_id)
+        if why:
+            record["updates"]["foreign"] = {"sha": sha, "merged": False, "why": "; ".join(why)}
+            return [_block(state, "head_unexpected", now=now, detail=f"{where}: {'; '.join(why)}", recheck=True)]
+        return self._take_over(state, phase_id, sha, str(base), now, accepted=False)
+
+    def _in_history(self, state: dict[str, Any], phase_id: str, older: str, newer: str) -> bool:
+        """Whether ``older`` is in the history of ``newer``, commits of this phase or its target; raises when unproven."""
+        branches = (state["execution"]["phases"][phase_id]["branch"], state["repo"]["target"])
+        return gitupdate.is_ancestor(self.project, older, newer, branches=branches, runner=self.runner)
+
+    def _not_ours_to_take(self, state: dict[str, Any], phase_id: str, sha: str, base: str | None) -> list[str]:
+        """Why the run does not take over the commit ``sha`` from outside by itself; empty when it does."""
+        record, published = state["execution"]["phases"][phase_id], self._last_published(state, phase_id)
         why = []
         if base is None:
             why.append(f"it has no commit in common with {state['repo']['target']}")
-        elif not gitupdate.is_ancestor(self.project, published, sha, runner=self.runner):
+        elif not self._in_history(state, phase_id, published, sha):
             why.append(f"the published commit {_short(published)} is not in its history: the branch was rewritten")
         else:
             ours = set(workspace.changed_paths(self.project, record["base_sha"], record["head_sha"], runner=self.runner))
@@ -756,30 +768,24 @@ class Updating:
                 why.append(f"it changes automation or instructions: {_names(guarded)}")
             index = next((n for n, item in enumerate(record["commits"]) if item["sha"] == published), None)
             later = record["commits"][index + 1:] if index is not None else []
-            if any((item["kind"] != "update" or item.get("conflict")) and not gitupdate.is_ancestor(
-                self.project, item["sha"], sha, runner=self.runner
-            ) for item in later):
+            if any((item["kind"] != "update" or item.get("conflict")) and not self._in_history(
+                state, phase_id, item["sha"], sha) for item in later):
                 why.append("the run has a commit of its own that was not pushed and is not part of it")
-        if why:
-            record["updates"]["foreign"] = {"sha": sha, "merged": False, "why": "; ".join(why)}
-            return [_block(state, "head_unexpected", now=now, detail=f"{where}: {'; '.join(why)}", recheck=True)]
-        return self._take_over(state, phase_id, sha, str(base), now, accepted=False)
+        return why
 
     def _base_of(self, state: dict[str, Any], record: dict[str, Any], sha: str) -> str | None:
-        """Where the commit ``sha`` of the phase branch left the target, both as the remote has them now."""
+        """Where the commit ``sha`` of the phase branch left the target, both as the remote has them now.
+
+        Raises when a boundary of a shallow clone could hide a newer common
+        commit: an older one would bring back what the target took out since.
+        """
         push, target = state["repo"]["push"], state["repo"]["target"]
         if push:
             gitupdate.fetch_branch(self.project, record["branch"], runner=self.runner)
         tip = workspace.target_commit(self.project, target, fetch=push, runner=self.runner)
         if not Git(str(self.project), runner=self.runner).read_raw(["cat-file", "-e", f"{sha}^{{commit}}"]).ok:
             raise GitError(f"the commit {_short(sha)} is not on the branch any more")
-
-        def found() -> str | None:
-            return gitupdate.merge_base(self.project, sha, tip, runner=self.runner)
-
-        if found() is None and gitupdate.is_shallow(self.project, runner=self.runner):
-            gitupdate.complete_history(self.project, target, tip, lambda: found() is not None, runner=self.runner)
-        return found()
+        return gitupdate.merge_base(self.project, sha, tip, branches=(target, record["branch"]), runner=self.runner)
 
     def _keep(self, state: dict[str, Any], phase_id: str, worktree: Any, sha: str | None) -> str | None:
         """Keep the work in the phase work tree that nothing else names, on a local branch; that branch, or ``None``.
@@ -807,7 +813,8 @@ class Updating:
         first = None
         # The recorded head as well: somebody may have moved the branch off it.
         for commit in dict.fromkeys((here, record["head_sha"])):
-            if any(gitupdate.is_ancestor(self.project, commit, item, runner=self.runner) for item in named if item):
+            # Where a shallow clone does not show it, the commit gets a name it may not need: nothing is lost by that.
+            if any(gitupdate.seen_ancestor(self.project, commit, item, runner=self.runner) for item in named if item):
                 continue
             name = gitupdate.keep_commit(self.project, state["project_id"], commit, runner=self.runner)
             named.add(commit)
@@ -900,11 +907,13 @@ class Updating:
         try:
             base = self._base_of(state, record, head)
         except GitError:
-            pass  # the branch is gone after the merge
-        if base is None or gitupdate.is_ancestor(self.project, head, base, runner=self.runner):
+            pass  # the branch is gone after the merge, or a shallow clone cannot say where it began
+        if base is None or gitupdate.seen_ancestor(self.project, head, base, runner=self.runner):
             # Merged with its own commit, the head is in the target itself, or it is not there to be read. Everything
             # the target gained since the phase began is more than the phase, and never less.
             tip = pull.merge_commit_sha
+            if workspace.is_commit_sha(tip):  # behind the boundary of a shallow clone when the target went on
+                workspace.recover_commit(self.project, str(tip), branches=(state["repo"]["target"],), runner=self.runner)
             if not workspace.is_commit_sha(tip) or not Git(str(self.project), runner=self.runner).read_raw(
                 ["cat-file", "-e", f"{tip}^{{commit}}"]
             ).ok:
@@ -1062,17 +1071,10 @@ class Updating:
         """Whether ``older`` is in the history of ``later``, a commit of ``branch``, and what was fetched to know it.
 
         Where a shallow clone was cut off, a commit looks like the first one
-        of all: that is completed before anything is said about the history.
+        of all: that is completed before anything is said about the history,
+        and this raises when it cannot be.
         """
-        def contained() -> bool:
-            return gitupdate.is_ancestor(self.project, older, later, runner=self.runner)
-
-        steps: list[str] = []
-        if not contained() and gitupdate.is_shallow(self.project, runner=self.runner) and (
-            Git(str(self.project), runner=self.runner).remote_url("origin") is not None
-        ):
-            steps = gitupdate.complete_history(self.project, branch, older, contained, runner=self.runner)
-        return contained(), steps
+        return workspace.ancestry(self.project, older, later, branches=(branch,), runner=self.runner)
 
     def _successor(
         self, hub: Any, record: dict[str, Any], failed: ciwait.Results, merge_sha: str, target_sha: str, target: str

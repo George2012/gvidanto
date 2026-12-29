@@ -1456,8 +1456,8 @@ class AfterMergeTest(Updates):
         tip, old = self.sha("refs/heads/main", self.origin), self.sha("refs/heads/main~3", self.origin)
         clone = self.base / "short"
         real_git(self.base, "clone", "--quiet", "--depth", "1", self.origin.as_uri(), str(clone))
-        self.assertFalse(gitupdate.is_ancestor(clone, old, tip))
-        steps = gitupdate.complete_history(clone, "main", old, lambda: gitupdate.is_ancestor(clone, old, tip))
+        self.assertFalse(gitupdate.seen_ancestor(clone, old, tip))
+        steps = gitupdate.complete_history(clone, "main", old, lambda: gitupdate.seen_ancestor(clone, old, tip))
         self.assertTrue(gitupdate.is_ancestor(clone, old, tip))
         self.assertEqual(steps, ["commit", "deepen"])
         with mock.patch.object(workspace, "DEEPEN_BY", 200):

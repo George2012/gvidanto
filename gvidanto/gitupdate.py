@@ -16,19 +16,20 @@ service branch cannot be named in it.
 
 from __future__ import annotations
 
+import contextlib
 import os
 import re
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Mapping
+from typing import Mapping, Sequence
 
 from gvidanto import proc, workspace
 from gvidanto.errors import GitError, ProjectError, ReadOnlyViolation, UsageError
 from gvidanto.gitio import Git
 from gvidanto.state import phase_branch
 from gvidanto.textutil import write_text_atomic
-from gvidanto.workspace import complete_history, is_shallow
+from gvidanto.workspace import complete_history, is_ancestor, is_shallow, merge_base, seen_ancestor
 
 #: Ways to bring a phase branch up to date.
 METHODS = ("rebase", "merge")
@@ -64,24 +65,9 @@ def _identity(project: str, runner: proc.Runner) -> dict[str, str]:
     return found
 
 
-def _is_ancestor(git: Git, older: str, newer: str) -> bool:
-    return git.read_raw(["merge-base", "--is-ancestor", older, newer]).ok
-
-
-def merge_base(project: os.PathLike[str] | str, one: str, other: str, *, runner: proc.Runner = proc.run) -> str | None:
-    """The newest commit both have, or ``None``."""
-    done = Git(str(project), runner=runner).read_raw(["merge-base", one, other])
-    found = done.stdout.strip()
-    return found if done.ok and workspace.is_commit_sha(found) else None
-
-
-def is_ancestor(project: os.PathLike[str] | str, older: str, newer: str, *, runner: proc.Runner = proc.run) -> bool:
-    return _is_ancestor(Git(str(project), runner=runner), older, newer)
-
-
 def compute(
     project: os.PathLike[str] | str, *, scratch: Path, head: str, old_base: str, base: str, method: str, message: str,
-    whole_message: str | None = None, runner: proc.Runner = proc.run,
+    branches: Sequence[str] = (), whole_message: str | None = None, runner: proc.Runner = proc.run,
 ) -> Update:
     """Bring ``head`` up to date with ``base`` in a throw-away clone; the project only gains the new commits.
 
@@ -93,6 +79,11 @@ def compute(
     commit. In every case the files of the result are compared with an
     independent merge of ``head`` and ``base``, and a difference is an error
     and no result. No hook runs and no credential is handed down.
+
+    What a merge gives depends on where the two sides parted. So the clone
+    is used only when its history proves that place: when a boundary of a
+    shallow clone could hide a newer common commit, the project is completed
+    from ``branches`` and the clone is made again, or this raises (D-183).
     """
     if method not in METHODS:
         raise UsageError(f"not a way to update a branch: {method!r}")
@@ -100,15 +91,13 @@ def compute(
     scratch.mkdir(parents=True, exist_ok=True)
     temporary = Path(tempfile.mkdtemp(prefix="update-", dir=scratch))
     try:
-        box = workspace.clean_checkout(source, head, temporary / "clone", keep_git=True, runner=runner)
+        box = _whole_copy(source, temporary / "clone", head=head, base=base, old_base=old_base, branches=branches,
+                          runner=runner)
         write_text_atomic(box / ".git" / workspace.UPDATE_MARKER,
                           "Gvidanto brings a phase branch up to date here; this clone may be deleted.\n")
         env = {**workspace.checkout_env(), **_identity(source, runner)}
         replay = {key: value for key, value in env.items() if not key.startswith("GIT_AUTHOR_")}  # authors stay
         git, write = Git(str(box), runner=runner, env=env), workspace.GitWrite(box, runner, env=env)
-        for commit in (base, old_base):
-            if not git.read_raw(["cat-file", "-e", f"{commit}^{{commit}}"]).ok:
-                write.run([*_FETCH, "--update-shallow", "origin", commit])
 
         def keep(commit: str) -> str:
             workspace.GitWrite(source, runner, env=workspace.no_hook_env()).run([*_FETCH, str(box), commit])
@@ -143,7 +132,7 @@ def compute(
             return Update(None, "empty")
         made = merged if method == "merge" else whole
         merges = git.read(["rev-list", "--count", "--merges", f"{old_base}..{head}"]).strip()
-        if method == "rebase" and merges == "0" and _is_ancestor(git, old_base, head):
+        if method == "rebase" and merges == "0" and seen_ancestor(box, old_base, head, runner=runner):
             write.run(["checkout", "--quiet", "--detach", head])
             try:
                 workspace.GitWrite(box, runner, env=replay).run(["rebase", "--quiet", "--onto", base, old_base])
@@ -154,11 +143,44 @@ def compute(
                 pass  # single commits conflict where the whole change does not: it becomes one commit
         if not _same_files(git, made, merged):
             raise GitError("the updated files are not what the phase and the target give together")
-        if not _is_ancestor(git, base, made):
+        if not seen_ancestor(box, base, made, runner=runner):
             raise GitError("the updated branch does not contain the target branch")
         return Update(keep(made))
     finally:
         workspace.remove_tree(temporary)
+
+
+def _whole_copy(
+    source: str, place: Path, *, head: str, base: str, old_base: str, branches: Sequence[str], runner: proc.Runner
+) -> Path:
+    """A clone to merge ``head`` and ``base`` in, whose own history proves where the two parted.
+
+    The proof is read in the clone and not in the project: nobody else
+    writes there, so it still holds when the merge is made.
+    """
+    def copy() -> Path:
+        workspace.remove_tree(place)
+        workspace.fill_files(source, [head, base, old_base], runner=runner)
+        with contextlib.suppress(GitError):  # the files both sides started from, as far as the clone shows it
+            parted = workspace.common_commit(source, head, base, runner=runner)
+            workspace.fill_files(source, [parted] if parted is not None else [], runner=runner)
+        box = workspace.clean_checkout(source, head, place, keep_git=True, runner=runner)
+        for commit in (base, old_base):
+            if not Git(str(box), runner=runner).read_raw(["cat-file", "-e", f"{commit}^{{commit}}"]).ok:
+                workspace.GitWrite(box, runner, env=workspace.checkout_env()).run(
+                    [*_FETCH, "--update-shallow", "origin", commit])
+        return box
+
+    def proven(box: Path) -> bool:
+        if workspace.several_common(box, head, base, runner=runner) and workspace.cut_off(
+            box, (head, base), runner=runner
+        ):
+            return False  # Git first merges the common commits with one another, from what lies behind them
+        parted = workspace.common_commit(box, head, base, runner=runner)
+        return not workspace.cut_off(box, (head, base), behind=parted, runner=runner) and (
+            not workspace.cut_off(box, (head,), behind=old_base, runner=runner))
+
+    return workspace.settled(source, copy, proven, branches=branches, runner=runner)
 
 
 def _same_files(git: Git, one: str, other: str) -> bool:
@@ -461,6 +483,7 @@ def replace_branch(
 __all__ = [
     "METHODS", "Update", "changed_since", "complete_history", "compute", "conflict_markers", "fetch_branch", "has_file",
     "is_ancestor", "is_shallow", "keep_commit", "keep_untracked", "lay_out_conflict", "left_markers", "lines_kept",
-    "merge_base", "merge_started", "move_tree", "outside_conflict", "put_side", "replace_branch", "same_files", "staged",
+    "merge_base", "merge_started", "move_tree", "outside_conflict", "put_side", "replace_branch", "same_files", "seen_ancestor",
+    "staged",
     "undo_partial",
 ]

@@ -481,18 +481,22 @@ class SimGitHub:
         self._enter("compare", {"base": base, "head": head})
         for value in (base, head):
             self._require_sha(value)
+        try:  # GitHub has the whole history; the clone this reads may be shallow
+            merge_base = workspace.merge_base(self.repo, base, head, branches=(self._facts()["repo"]["default_branch"],),
+                                              runner=self._runner)
+        except GitError:
+            raise NotFound("the simulator does not know one of the two commits") from None
         counts = self._git.read_raw(["rev-list", "--left-right", "--count", f"{base}...{head}"])
         parts = counts.stdout.split()
         if not counts.ok or len(parts) != 2 or not all(part.isdigit() for part in parts):
             raise NotFound("the simulator does not know one of the two commits")
         behind, ahead = int(parts[0]), int(parts[1])
-        merge_base = self._git.read_raw(["merge-base", base, head])
         status = "identical" if not ahead and not behind else "ahead" if not behind else "behind" if not ahead else "diverged"
         return Comparison(
             status=status,
             ahead_by=ahead,
             behind_by=behind,
-            merge_base_sha=merge_base.stdout.strip() if merge_base.ok and merge_base.stdout.strip() else None,
+            merge_base_sha=merge_base,
         )
 
     def branch_rules(self, branch: str) -> BranchRules:

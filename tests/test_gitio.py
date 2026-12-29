@@ -232,6 +232,7 @@ class ReadOnlyArgumentsTest(unittest.TestCase):
             ["log", "-n", "3", "--", "-a path that looks like an option"],
             ["diff", "--name-only", "-U3", "a..b"],
             ["rev-list", "--count", "a..b"],
+            ["rev-list", "--max-parents=0", "a", "b", "^c"],
             ["merge-base", "--is-ancestor", "a", "b"],
             ["config", "--get", "user.name"],
             ["worktree", "list", "--porcelain"],

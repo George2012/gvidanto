@@ -507,6 +507,7 @@ REFUSED = (
 
 #: Commands that only read. An explicit list, independent of the module.
 READ_PREFIXES = (
+    ("ls-files",),
     ("rev-parse",),
     ("status",),
     ("worktree", "list"),
@@ -875,6 +876,9 @@ class WriteListTest(PlacesCase):
             self.assertIsInstance(workspace.check_write(args, sandbox=True, simulator=True) or
                                   (args[0] == "merge" and "x"), str)
             self.assertIsNone(workspace.check_write(args, sandbox=True, update=True))
+        # The ref of a pull request can be fetched like a branch (D-183), and never written anywhere by it.
+        self.assertIsNone(workspace.check_write([*FETCH, "origin", "refs/pull/7/head"]))
+        self.assertIsInstance(workspace.check_write([*FETCH, "origin", "refs/pull/7/head:refs/heads/main"]), str)
         for args in (["reset", "--keep", "main"], ["reset", "--hard", SHA], ["reset", "--keep", "--hard", SHA],
                      ["rebase", "--onto", "main", SHA], ["rebase", "--onto", SHA], ["merge", "--squash", SHA],
                      ["merge", "--no-ff", SHA], ["merge", "--abort"], ["rebase", "--abort"],
