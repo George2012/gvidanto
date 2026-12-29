@@ -263,12 +263,24 @@ def _places(item: dict[str, Any], title: Any) -> list[tuple[int, bool]]:
     return [(line, key == "barred") for key in ("names", "barred") for line, name in item.get(key, []) if name == said]
 
 
-def _owner_asked(state: dict[str, Any], title: str) -> bool:
-    """Whether the owner answered a question of the Planner that names this phase."""
+#: The words an explicit yes begins with, in the languages of the module.
+_YES = frozenset("yes y ja sí si sim sì oui tak да так 是 是的 对 はい".split())
+
+
+def _owner_agreed(state: dict[str, Any], title: str) -> bool:
+    """Whether the owner said yes to a question of the Planner that names this phase: by an option or in words that
+    begin with yes. The last answer counts."""
     own = {item["id"] for item in state["planning"]["asked"]}
-    return any(
-        item["kind"] == "product" and item["id"] not in own and item["status"] == "resolved" and not item["answer"]["delegated"]
-        and _quotes(item["text"], title) for item in state["questions"])
+    agreed = False
+    for item in state["questions"]:
+        if item["kind"] != "product" or item["id"] in own or item["status"] != "resolved" or not _quotes(item["text"], title):
+            continue
+        answer = item["answer"]
+        option = next((option for option in item["options"] if option["id"] == answer["choice"]), None)
+        said = [option["id"], option["text"]] if option is not None else [answer["text"] or ""]
+        agreed = not answer["delegated"] and any(
+            (words := re.findall(r"[^\W\d_]+", text.casefold())) and words[0] in _YES for text in said)
+    return agreed
 
 
 def from_source(state: dict[str, Any], plan: dict[str, Any]) -> dict[str, dict[str, Any]]:
@@ -334,7 +346,7 @@ def _check_preservation(
             problems.append(
                 f"stage {identifier}: {name!r} is no phase: "
                 + ("the owner called it text" if name in called_text else "the supplied plan leaves it out of the work")
-                + "; ask the owner about it by its name (questions) before you make a phase of it"
+                + "; ask the owner about it by its name (questions, with the options yes and no) before you make a phase of it"
             )
         # The lines of another text have no order among these stages.
         if named and all(not free and _out_of_place(line, [stage for stage in stages if stage["id"] in found[:at]],
@@ -344,7 +356,7 @@ def _check_preservation(
                 f"stage {identifier}: out of order; {name!r} stands at line {named[0][0]} of the supplied text, so the phase "
                 "has its place among the stages there"
             )
-        if not named:
+        if not named and not agreed(name):
             problems.append(
                 f"stage {identifier}: the supplied plan has no such stage; "
                 "stages are not added, split or renamed without the owner"
@@ -543,7 +555,7 @@ def validate_plan(
                             titles=state["planning"]["mode"] == "fixed",
                             unread=state["detection"].get("unread") or [],
                             called_text=state["detection"].get("called_text") or [],
-                            agreed=lambda title: _owner_asked(state, title))
+                            agreed=lambda title: _owner_agreed(state, title))
 
     if problems:
         raise ValidationError("the plan is not valid", problems=problems)

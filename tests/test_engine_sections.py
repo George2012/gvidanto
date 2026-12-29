@@ -14,7 +14,7 @@ from typing import Any
 import _support  # noqa: F401
 from _engine_support import Scenario, real_git, setUpModule, survey_payload, write  # noqa: F401
 
-from gvidanto import briefs, scripted
+from gvidanto import briefs, planreview, scripted
 from gvidanto.errors import ValidationError
 from gvidanto.state import phase_exec, validate_state
 
@@ -386,15 +386,52 @@ class SectionsTest(Scenario):
         self.assertIn("Added from the supplied text (line 15)", shown.action["inputs"]["compact"])
         self.assertIn("Added from line 16 of the supplied text", Path(shown.action["inputs"]["plan_file"]).read_text("utf-8"))
 
-    def test_the_owner_may_change_an_answer_about_a_phase(self) -> None:
-        result = self.answer(self.supplied(self.LOOSE), {"M-stages": "text"})
-        asked = self.submit(result, {"questions": [{
-            "id": "Q1", "text": "Is Barn rehearsal a phase after all?", "reason": "the table names it with a criterion",
-            "options": [{"id": "yes", "text": "Yes", "consequence": "a phase"}, {"id": "no", "text": "No", "consequence": "none"}]}]})
-        result = self.answer(asked, {"Q1": "yes"})
-        plan = self.with_phases(result, (1, "Barn rehearsal"))
-        plan["coverage"] = [{"requirement": "Q1: a phase", "phase": "X0", "criteria": ["X0-AC1"]}]
-        self.assertEqual(self.submit(result, plan).action["action"], "PLAN_REVIEW")
+    def test_only_a_yes_of_the_owner_makes_a_phase_of_it(self) -> None:
+        for title, place in (("Barn rehearsal", 1), ("Billing module", 0), ("Seed count", 1)):  # the last one is only in a sentence
+            for choice in ("yes", "no"):
+                with self.subTest(title=title, choice=choice):
+                    self.setUp()
+                    text = self.LOOSE.replace("| Phase", "First comes the Seed count, on one day.\n\n| Phase", 1)
+                    result = self.answer(self.supplied(text), {"M-stages": "text"})
+                    result = self.answer(self.submit(result, {"questions": [{
+                        "id": "Q1", "text": f"Is {title} a phase after all?", "reason": "the text names it", "options": [
+                            {"id": "yes", "text": "Yes", "consequence": "a phase"},
+                            {"id": "no", "text": "No", "consequence": "none"}]}]}), {"Q1": choice})
+                    plan = self.with_phases(result, (place, title))
+                    plan["coverage"] = [{"requirement": "Q1: answered", "phase": "X0", "criteria": ["X0-AC1"]}]
+                    if choice == "yes":
+                        self.assertEqual(self.submit(result, plan).action["action"], "PLAN_REVIEW")
+                    else:
+                        self.assert_refused(ValidationError, lambda: self.submit(result, plan), "stage X0")
+
+    def test_text_outside_every_phase_is_answered_part_by_part(self) -> None:
+        table = "| Phase | Done when |\n|---|---|\n| Phase {}: {} | c{} |\n\n"
+        result = self.supplied("# Plan\n\nGrowers wait for it.\n\n```\nmake barn\n```\n\n" + table.format(1, "Discovery", 1)
+                               + "Then a barn rehearsal takes place.\n\n" + table.format(2, "Launch", 2) + "> Ana signs it off.\n")
+        self.assertEqual(result.action["action"], "PLAN", result.action)
+        checked = self.submit(result, self.planned(result.action["inputs"]["stages"]))
+        rows = [item for item in checked.action["inputs"]["requirements"] if item.get("kind") == "outside"]
+        self.assertEqual([item["text"] for item in rows], [
+            "outside the phases the plan says: (1) Growers wait for it.; (2) make barn; (3) > Ana signs it off.",
+            "between the phases P1 and P2, in none of them, the plan says: (1) Then a barn rehearsal takes place."])
+        self.assertEqual([item["line"] for item in self.state()["detection"]["unread"] if item["kind"] == "outside"], [3, 13])
+        for row in rows:
+            self.assertIn(row["text"], self.brief(result))
+        full = scripted.plan_review(checked.action["inputs"])
+        name = rows[0]["id"]
+        place = next(number for number, item in enumerate(full["coverage"]) if item["requirement"].startswith(f"{name}:"))
+        without = {**full, "coverage": [item for number, item in enumerate(full["coverage"]) if number != place]}
+        self.assert_refused(ValidationError, lambda: self.submit(checked, without), f"text outside the phases {name} is missing")
+        # One row for each part, or one row with a range: the notes count together.
+        row = full["coverage"].pop(place)
+        split = [{**row, "note": note} for note in ("(1) none: the reason", "(2) none: a command")]
+        odd = {**full, "coverage": [*full["coverage"], *split]}
+        self.assert_refused(ValidationError, lambda: self.submit(checked, odd), "not named: (3)")
+        self.assertEqual(planreview._left_open("(1) x; (2)", 3), [3])
+        for note in ("(1)…(3)", "1—3", "(1) through (3)", "1 bis 3", "(1) à (3)", "1..3", "1-3", "1 to 3"):
+            self.assertEqual(planreview._left_open(f"{note}: none", 3), [], note)
+        whole = {**full, "coverage": [*full["coverage"], *split, {**row, "note": "3: none, who signs"}]}
+        self.assertEqual(self.submit(checked, whole).action["action"], "SHOW_PLAN")
 
     QUIET = ("## Phase 1: Discovery\n\n**Barn rehearsal:** we try it with growers.\n\n```\nmake barn\n```\n\nAcceptance criteria:\n"
              "- five interviews\n\n## Phase 2: Launch\n\nLook at it once.\n\nAcceptance criteria:\n- it is live\n")

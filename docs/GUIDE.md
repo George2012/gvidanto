@@ -395,10 +395,12 @@ in shorter words ("Discovery" for "Discovery (Week 1)") adds none.
 
 Whatever is in no phase and in no question is not dropped: the check of the plan gets
 every such heading, table row, list item and short line word for word and has to say
-what became of it, also when your plan file marks no phase at all. The Planner can make
+what became of it, also when your plan file marks no phase at all. Plain text, a
+quotation or code outside your phases is quoted there in numbered parts, and each part
+is answered. The Planner can make
 a phase of such a part, in the words and at the place your text gives it; the plan you
 are shown marks it as added. For something you called text, or that stands under a
-heading like "Non-goals", it has to ask you first.
+heading like "Non-goals", it has to ask you first, and only your yes admits it.
 
 These rules know forms, not meaning. Between two phases they see no title in a
 sentence, in a line in lower case or of more than eight words, or in an item of

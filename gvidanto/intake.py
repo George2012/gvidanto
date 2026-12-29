@@ -201,7 +201,7 @@ _CELL_SPLIT = re.compile(r"(?<!\\)\|")
 _SHA = re.compile(r"^[0-9a-f]{40}(?:[0-9a-f]{24})?$")
 
 #: The kinds of ``unread`` that the check of the plan answers and the Planner need not.
-SOFT = frozenset({"section", "cell", "unplaced", "besides"})
+SOFT = frozenset({"section", "cell", "unplaced", "besides", "outside"})
 _KIND_NAMES = {"heading": "heading", "line": "line", "list": "list item", "table": "table row"}
 
 
@@ -222,7 +222,7 @@ class Stage:
     def to_dict(self) -> dict[str, Any]:
         """What the state keeps: the text as well, where it says more than the title and the criteria."""
         found = {"id": self.id, "label": self.label, "title": self.title, "criteria": list(self.criteria), "line": self.line}
-        said = self.text
+        said = self.text or ("" if self.criteria else self.body)
         if self.title and said.partition(": ")[2] == self.title:
             said = ""  # the cell of a table that gave the title
         return {**found, "text": said} if said.strip() else found
@@ -458,6 +458,13 @@ def _says(stage: str, parts: list[_Part], judged: bool) -> tuple[dict[str, Any] 
                            and parts[1].lines[0].kind == "list")
     ):
         return None, ()
+    return _quoted(f"besides its title and criteria, phase {stage} says", "besides", stage, parts)
+
+
+def _quoted(head: str, kind: str, stage: str | None, parts: list[_Part]) -> tuple[dict[str, Any], tuple[int, ...]]:
+    """An entry that quotes parts of the text by number, and the lines it stands for. Of a long text every part gives
+    its first line; what is left out is counted."""
+    size = sum(len(text) + 3 for part in parts for text in part.texts)
     quoted = []
     for number, part in enumerate(parts[:SAYS_PARTS], start=1):
         texts = part.texts
@@ -467,9 +474,50 @@ def _says(stage: str, parts: list[_Part], judged: bool) -> tuple[dict[str, Any] 
     if len(parts) > SAYS_PARTS:
         quoted.append(f"and {len(parts) - SAYS_PARTS} more parts, lines {parts[SAYS_PARTS].lines[0].number} to "
                       f"{parts[-1].lines[-1].number}")
-    held = tuple(line.number for part in parts[:SAYS_PARTS] for line in part.lines)
-    return {"line": held[0], "kind": "besides", "stage": stage, "parts": min(len(parts), SAYS_PARTS), "last": held[-1],
-            "text": f"besides its title and criteria, phase {stage} says: " + "; ".join(quoted)}, held
+    held = tuple(line.number for part in parts for line in part.lines)
+    return {"line": held[0], "kind": kind, "stage": stage, "parts": min(len(parts), SAYS_PARTS), "last": held[-1],
+            "text": f"{head}: " + "; ".join(quoted)}, held
+
+
+def _outside(lines: list[_Line], covered: set[int], marks: list[tuple[int, str]]) -> list[dict[str, Any]]:
+    """The entries for the text that is in no phase and that nothing names yet: paragraphs, code, quotations.
+
+    What stands between two phases (``marks``: their lines and names) has an
+    entry of its own, the rest of the document shares one.
+    """
+    rest = [line for line in lines if line.number not in covered and not (line.kind == "code" and _FENCE_OPEN.match(line.raw))
+            and not (_is_label(line) and not _beyond_criteria(line.content))]
+    if not any(line.kind != "blank" or line.passed is not None for line in rest):
+        return []
+    spots = [line for line, _ in marks]
+    groups: dict[int, list[_Line]] = {}
+    for line in rest:
+        place = bisect_left(spots, line.number)
+        groups.setdefault(place if 0 < place < len(spots) else 0, []).append(line)
+    entries = []
+    for place, group in sorted(groups.items()):
+        parts = _parts_of([replace(line, shown=None) if line.shown is not None else line for line in group], set())
+        if parts:
+            head = f"between the phases {marks[place - 1][1]} and {marks[place][1]}, in none of them, the plan says" if place else (
+                "outside the phases the plan says")
+            entries.append(_quoted(head, "outside", None, parts)[0])
+    return entries
+
+
+def _covered(
+    lines: list[_Line], given: dict[int, str | None], told: set[int], entries: Iterable[dict[str, Any]]
+) -> set[int]:
+    """The lines a phase or an entry gives back. The head of a table goes with its rows."""
+    said: dict[int, str] = {}
+    for entry in entries:
+        said[entry["line"]] = f"{said.get(entry['line'], '')} {entry['text']}"
+    found = set(told)
+    for line in lines:
+        if line.kind == "table" and not line.table_row and any(item.table_row for item in lines[line.number:line.number + 3]) or given.get(line.number, "") is None or (
+            line.number in given or line.number in said
+        ) and _spoken(line.raw) <= _spoken(f"{given.get(line.number) or ''} {said.get(line.number, '')}"):
+            found.add(line.number)
+    return found
 
 
 # -- reading one line ---------------------------------------------------------
@@ -1397,6 +1445,8 @@ class _Found:
     marks: set[int]
     #: The stage each of these lines gave its name or its text to.
     where: dict[int, str]
+    #: The lines of ``common`` that are criteria, introduce them, or stand in an entry.
+    used: set[int] = field(default_factory=set)
 
 
 def _title_key(text: str) -> str:
@@ -2241,27 +2291,39 @@ def _named_line(lines: list[_Line], before: _Line, after: _Line) -> _Line | None
 def _between_lines(lines: list[_Line], before: _Line, after: _Line) -> tuple[list[str], bool]:
     """The first lines of the parts between two stages, and whether one of them may be a stage nobody marked.
 
-    The first paragraph and the criteria are the text of the stage before.
+    The first paragraph, the first list and the criteria are the text of the
+    stage before. Where more stands there, that is given and not they.
     """
     found: list[str] = []
-    likely = judged = False
+    own: list[str] = []
+    judged = False
+    listed = False  # the first list has begun
+    first_list = True  # nothing but a paragraph stood before it
     for line in lines[before.number:after.number - 1]:
         text = squeeze(line.raw.strip())
+        if re.fullmatch(r"> ?\[!\w+\]", text):
+            continue  # the sign of a note; what it says stands below
         if line.kind == "blank":
             if line.passed is not None and len(text) > 7:
-                found.append(text)
+                own.append(text)
             continue
-        first = lines[line.number - 2].kind == "blank"
+        first = lines[line.number - 2].kind == "blank" or "[!" in lines[line.number - 2].raw
+        if line.kind == "list" and not judged and first_list:
+            listed = True
+            own.append(text)
+            continue
+        if listed and not (line.kind == "text" and (line.indent or not first)):
+            first_list = False
         if _is_label(line) or _inline_criterion(line) is not None:
             judged = True
-        elif line.kind == "text" and first and line.number > before.number + 2 or line.kind == "list" and not judged and first:
+        elif line.kind == "text" and first and line.number > before.number + 2:
+            (found if len(text.split()) <= 15 else own).append(text)
+            first_list = judged = False
+        elif line.kind == "list" and not judged and (first or line.indent) or line.table_row and (
+            not lines[line.number - 2].table_row and not judged):
             found.append(text)
-            likely = likely or line.kind == "text" and len(text.split()) <= 15 or line.kind == "list" and not line.indent
-            judged = False
-        elif line.kind == "list" and not judged and line.indent:
-            found.append(text)
-            likely = True
-    return [item[:100] for item in dict.fromkeys(found)][:4], likely
+            first_list = False
+    return [item[:100] for item in dict.fromkeys(found or own)][:4], bool(found)
 
 
 def _holds_work(section: _Section, *, bare: bool) -> str | None:
@@ -2422,9 +2484,8 @@ def _unheard(units: list[_Unit], stages: list[Stage], entries: list[dict[str, An
         parts = [unit.text] if " | " not in unit.text else unit.text.split(" | ")
         parts += [part for part in re.split(r": ", unit.text) if len(parts) == 1]
         keys = ["".join(sign for sign in _NUMBERING.sub("", _HTML_TAG.sub("", part)).casefold() if sign.isalnum()) for part in parts]
-        if not all(key in whole for key in keys if key) and not (
-            " | " not in unit.text and keys[0] and keys[0] in whole
-        ):
+        if not all(key in whole for key in keys if key) and not (" | " not in unit.text and (
+            keys[0] in whole or len(keys) > 2 and all(key in whole for key in keys[1:] if key))):
             left.append(unit)
     return left
 
@@ -2452,11 +2513,14 @@ def _asked_as_a_whole(text: str, goal: Detection) -> Detection:
             {"line": first + 1, "kind": "section", "stage": None, "text": f"beside these places: {beside}"[:STAGE_TEXT]}
             for first, last in zip(numbers, numbers[1:])
             if (beside := squeeze(" | ".join(filter(str.strip, lines[first:last - 1]))))])
-        unread = with_unread(unread, _net(_unheard(_units(_classify(_tidy(text))), stages, unread), set()))
     if recommended == "phases":
         stages, unread = _in_the_source(text, stages, unread)
-        unread = [item for item in unread if item["kind"] != "unplaced"]
-        unread = with_unread(unread, _net(_unheard(_units(_classify(_tidy(text))), stages, unread), set()))
+        unread = [item for item in unread if item["kind"] not in ("unplaced", "outside")]
+    source = _classify(_tidy(text))
+    unread = with_unread(unread, _net(_unheard(_units(source), stages, unread), set()))
+    every = [_Unit(line.number, line.raw, 0) for line in source if line.kind != "blank" or line.passed is not None]
+    left = {unit.line for unit in _unheard(every, stages, unread)}
+    unread = with_unread(unread, _outside(source, {line.number for line in source if line.number not in left}, []))
     ambiguous = [{"line": stage.line, "label": stage.label, "title": stage.title,
                   **({"criteria": stage.criteria} if stage.criteria else {})} for stage in stages]
     # The parts of the file as it was written anew: a form no rule reads hides them from the rows of the file itself.
@@ -2624,7 +2688,10 @@ def _peers(
                             if unit.line in mine], {}, told, [
             *unread, *({"line": number, "text": text} for text in stage.criteria)])
         loose += [{**item, "stage": None, "text": f"{section.title}: {item['text']}"} for item in left]
-        unread += [entry, *_net(rest, set())]
+        unread += [entry, *_net(rest, set(), told)]
+        body = lines[number - 1:max(mine)]
+        unread += [{**more, "text": more["text"].replace("outside the phases the plan says", f"{section.title} says as well", 1)}
+                   for more in _outside(body, _covered(body, {}, told, []), [])]
         if stage.says is not None:
             stage = replace(stage, says=_named_entries([stage.says], units, lines, spots)[0])
         found.append(Peer(number, section.asked, stage, tuple(_named_entries(unread, units, lines, spots)),
@@ -2639,7 +2706,7 @@ def _hole_peers(holes: list[_Hole], names: set[str]) -> list[Peer]:
         why = f"number {hole.numbers} is missing between {hole.before!r} and {hole.after!r}, " + (
             "where no line is marked; these stand there: " + "; ".join(hole.seen) if hole.seen else
             "and between them stands only what belongs to the first")
-        title = _clean_title(re.split(r"[:：](?:\s|$)", re.sub(r"^(?:[-*+•]|[0-9]{1,3}[.)])\s+", "", hole.seen[0]), maxsplit=1)[0]) if hole.likely and hole.seen else ""
+        title = _clean_title(re.split(r"[:：](?:\s|$)", re.sub(r"^(?:(?:[-*+•>|]|[0-9]{1,3}[.)])\s*)+", "", hole.seen[0]).partition(" |")[0], maxsplit=1)[0]) if hole.likely and hole.seen else ""
         stage = Stage(hole.id, f"number {hole.numbers}, which is missing", title, " | ".join(hole.seen), [], hole.line - 1)
         entry = {"line": hole.line, "kind": "section", "stage": None, "text": why,
                  **({"names": [[hole.line, title]]} if title else {})}
@@ -2669,7 +2736,11 @@ def _numbered(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
     same: none is lost in a number.
     """
     ordered = sorted(entries, key=lambda item: item["line"])
-    soft = [item for item in ordered if item["kind"] in SOFT]
+    soft = [item for item in ordered if item["kind"] in ("section", "cell")]
+    parts = [item for item in ordered if item["kind"] == "unplaced"]
+    whole = [item for item in ordered if item["kind"] in ("besides", "outside")]  # each part of these is answered
+    if len(parts) > MAX_UNREAD:  # headings without end: a file that is no plan
+        soft, parts = sorted([*soft, *parts], key=lambda item: item["line"]), []
     if len(soft) > MAX_SOFT:
         size = -(-len(soft) // MAX_SOFT)
         groups = [soft[place:place + size] for place in range(0, len(soft), size)]
@@ -2684,7 +2755,7 @@ def _numbered(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
             f"{len(rest)} more places from line {rest[0]['line']} to line {rest[-1]['line']} are not understood; read "
             "them in the text"
         )}]
-    ordered = sorted([*hard, *soft], key=lambda item: item["line"])
+    ordered = sorted([*hard, *soft, *parts, *whole], key=lambda item: item["line"])
     return [{"id": f"U{number}", **entry} for number, entry in enumerate(ordered, start=1)]
 
 
@@ -2754,7 +2825,8 @@ def _units(lines: list[_Line]) -> list[_Unit]:
                 cut = place > 0 and (
                     lines[place - 1].kind == "table" or lines[place - 1].raw.lstrip().startswith("|")
                     or "|" in lines[place - 1].raw and _TABLE_RULE.match(lines[place - 1].raw) is not None)
-                found.append(_Unit(line.number, " | ".join(cells), line.number, not cut))
+                bodied = any(item.table_row for item in lines[place + 1:place + 4])
+                found.append(_Unit(line.number, " | ".join(cells), line.number, bodied and not cut))
             continue
         if line.kind == "blank":
             said = squeeze(line.raw.replace("<!--", " ").replace("-->", " "))
@@ -2859,12 +2931,15 @@ def _not_placed(
     return left
 
 
-def _net(units: list[_Unit], above: set[int]) -> list[dict[str, Any]]:
+def _net(units: list[_Unit], above: set[int], told: set[int] | None = None) -> list[dict[str, Any]]:
     """An entry for each block with units in no stage, no question and no other entry; it names them word for word.
 
     ``above``: the headings the stages stand under and the title of the
-    document. They share one entry.
+    document. They share one entry. The lines that are named or counted are
+    added to ``told``.
     """
+    if told is not None:
+        told.update(unit.line for unit in units)
     groups: list[tuple[str, list[_Unit]]] = []
     over = [unit for unit in units if unit.line in above]
     if over:
@@ -2903,7 +2978,7 @@ def _named_entries(
     spots = spots if spots is not None else [unit.line for unit in units]
     found = []
     for entry in entries:
-        if "names" in entry or "barred" in entry or entry["kind"] in ("unplaced", "cell"):
+        if "names" in entry or "barred" in entry or entry["kind"] in ("unplaced", "cell", "outside"):
             found.append(entry)
             continue
         number = entry["line"]
@@ -2944,8 +3019,9 @@ def _built(
     passed = passed if passed is not None else []
     built = [draft.build(passed) for draft in found.drafts.values()]
     unread = [entry for stage, left in built for entry in [*left, *([stage.says] if stage.says is not None else [])]]
+    found.used = set()
     if built and found.common:
-        shared, left = _read_criteria(found.common, passed=passed)
+        shared, left = _read_criteria(found.common, passed=passed, used=found.used)
         known = {item for stage, _ in built for item in stage.criteria}
         numbers = {squeeze(line.content): line.number for line in found.common}
         entries = [(numbers.get(text, found.common[0].number), text) for text in shared if text not in known]
@@ -2979,6 +3055,25 @@ def _named_beside(lines: list[_Line], found: _Found, known: set[int], told: set[
                 [section for section in sections if section.line.number not in known], [], told)]
 
 
+def _rest_of(
+    lines: list[_Line], units: list[_Unit], found: _Found, stages: list[Stage], told: set[int], entries: list[dict[str, Any]],
+    asked: set[int], given: dict[int, str | None],
+) -> list[dict[str, Any]]:
+    """The entries for everything one reading leaves over: first what has a name, then the text."""
+    named = told.union(asked, *(stage.held for stage in stages))
+    net = _net(_not_placed([unit for unit in units if unit.line not in asked], given, named, entries),
+               _above(lines, found.marks), named)
+    marks = sorted((stage.line, stage.id) for stage in stages)
+    return [*net, *_outside(lines, _covered(lines, given, named | found.used, entries), marks)]
+
+
+def _whole_file(lines: list[_Line], units: list[_Unit]) -> list[dict[str, Any]]:
+    """The entries of a plan file no stage gives anything back of."""
+    told: set[int] = set()
+    net = _net(units, set(), told)
+    return [*net, *_outside(lines, _covered(lines, {}, told, []), [])]
+
+
 def _defect(lines: list[_Line], found: _Found, doubtful: list[_Line], noted: list[str], *, named: bool) -> Detection:
     """Numbered steps in a text about a defect: they may reproduce it or say what to do, so the owner is asked.
 
@@ -2991,9 +3086,9 @@ def _defect(lines: list[_Line], found: _Found, doubtful: list[_Line], noted: lis
     told: set[int] = set()
     unread += _named_beside(lines, found, set(), told)
     units = _units(lines)
-    unread += _net(_not_placed(units, _given_back(found), told, unread), _above(lines, found.marks))
+    unread += _rest_of(lines, units, found, stages, told, unread, set(), _given_back(found))
     return Detection("GOAL", [], evidence, False, places if len(stages) > 1 else [], stages if len(stages) > 1 else [],
-                     unread=_numbered(_net(units, set())) if named else [],
+                     unread=_numbered(_whole_file(lines, units)) if named else [],
                      alternative_unread=_numbered(_named_entries(unread, units, lines)),
                      recommended="text")
 
@@ -3123,15 +3218,13 @@ def detect(text: str, *, from_plan_flag: bool = False, once_more: bool = True) -
             other += extra
             if not plan:
                 other += _named_beside(lines, whole, {item["line"] for item in other}, told)
-            other += _net(_not_placed([unit for unit in units if unit.line not in asked], _given_back(whole),
-                                      told.union(*(stage.held for stage in alternative)), other), _above(lines, whole.marks))
+            other += _rest_of(lines, units, whole, alternative, told, other, asked, _given_back(whole))
     if plan:
         # A place the owner is asked about and calls text is named as well, wherever it stands: the answer may be wrong.
         given = {number: said for number, said in _given_back(found).items() if number not in group}
-        unread += _net(_not_placed([unit for unit in units if unit.line not in asked], given,
-                                   told.union(*(stage.held for stage in stages)), unread), above)
+        unread += _rest_of(lines, units, found, stages, told, unread, asked, given)
     elif from_plan_flag:
-        unread = _net(units, set())  # no stage gives anything back: the whole file is named
+        unread = _whole_file(lines, units)
     more = {"unread": _numbered(_named_entries(unread, units, lines)),
             "alternative_unread": _numbered(_named_entries(other, units, lines))}
 

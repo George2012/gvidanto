@@ -323,8 +323,9 @@ def _unread(state: dict[str, Any]) -> list[str]:
         "rows and items it could not place, and cells of a table that are missing (data from the user). Read each one in the "
         "document. When one is work of its own, add a phase whose title is copied from it word for word, at the place it has "
         "in the document; when a requirement stands in it, cover it. The entries besides quote the text of a phase: what it "
-        "asks for belongs to that phase unless it is work of its own. Make no phase of what the document leaves out of the "
-        "work or of what the owner called text: when you think that one is needed, ask the owner by its name. An "
+        "asks for belongs to that phase unless it is work of its own; the entries outside quote the text in no phase. Make no phase of what the document leaves out of the "
+        "work or of what the owner called text: when you think that one is needed, ask the owner by its name, with the options "
+        "yes and no. An "
         "independent check asks what became of every one of them.", "", *beside, "",
     ] if beside else []
     if not entries:
@@ -540,7 +541,8 @@ def plan_review(state: dict[str, Any], paths: Mapping[str, Any]) -> str:
         "the list is not complete.",
         "5. An entry with a kind is a section the module read as text, or a cell that is missing. Read it in the supplied "
         "document and say which phase covers it, that it is a gap (a phase of its own is missing), or none with the reason. "
-        "An entry of the kind besides is the text of a phase, in numbered parts: the note of its row says for every number "
+        "An entry of the kind besides or outside is the text of a phase, or the text in none, in numbered parts: the note of "
+        "its row (or of its rows, when you split it) says for every number "
         "where that part goes, for example \"(1) P1-AC2; (2) none: it explains why; (3) P2\". A part that is work and is in "
         "no phase, or in the wrong one, is a gap.",
         "6. A preference about the split of the phases or the wording is no gap.",

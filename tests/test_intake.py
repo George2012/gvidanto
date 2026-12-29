@@ -523,7 +523,9 @@ class StageTest(unittest.TestCase):
                     {"id": "P2", "label": "Phase 2", "title": "Download", "criteria": [], "line": 12, "text": "Add the button to the report screen."},
                 ],
                 "unread": [{"id": "U1", "line": 1, "kind": "unplaced", "stage": None,
-                            "text": "above the phases: Export plan"}],
+                            "text": "above the phases: Export plan"},
+                           {"id": "U2", "line": 3, "kind": "outside", "stage": None, "parts": 1, "last": 3,
+                            "text": "outside the phases the plan says: (1) Some introduction."}],
             },
         )
         goal = intake.detect("Add an export").to_dict()
@@ -1300,6 +1302,85 @@ class CorpusTest(unittest.TestCase):
                     with self.subTest(document=entry["name"], line=number, part=part):
                         self.assertTrue(any(self._in(part, place) for place in kept))
         self.assertGreater(tried, 4000)
+
+    def _unheard(self, text: str, plan_file: bool) -> list[str]:
+        """The lines of a text that are in no phase, no question, no row and no line of the evidence.
+
+        Lines without a letter or a digit, the number of an item or a row, the signs of a block of code, the
+        head of a table and a line that only says that criteria follow are
+        left out.
+        """
+        found = intake.detect(text, from_plan_flag=plan_file)
+        missed = []
+        readings = [(found.stages, found.unread)] if found.stages or plan_file else []
+        readings += [(found.alternative, found.alternative_unread)] if found.alternative else []
+        lines = text.replace("\r", "").split("\n")
+        for stages, unread in readings:
+            rows = [item["text"] for item in unread]
+            peers = [peer.stage for peer in found.peers]
+            kept = "\n".join([*rows, *(f"{stage.label} {stage.title}\n{stage.body}\n" + "\n".join(stage.criteria)
+                                      for stage in [*stages, *peers])])
+            words = [set(re.findall(r"\w+", place.casefold())) for place in kept.split("\n")]
+            bare = self._bare(kept)
+            counted = [range(int(first), int(last) + 1) for row in rows for first, last in re.findall(
+                r"from line ([0-9]+) to line ([0-9]+)|lines ([0-9]+) to ([0-9]+)", row) for first, last in [(first, last)] if first]
+            for number, line in enumerate(lines, start=1):
+                plain = re.sub(r"^[#\s]*[0-9]+[.)]\s|\]\([^()]*\)|\{#[^{}]*\}|<[^<>]*>|\[[ xX]\]", " ", line)
+                cells = [set(re.findall(r"\w+", cell.casefold())) for cell in plain.split("|") if not cell.strip().isdigit()]
+                if not self._bare(plain) or re.match(r"\s*(?:[-*+] )?(?:```|~~~)", line) or (
+                    "|" in line and number < len(lines) and re.fullmatch(r"[-:| ]*-[-:| ]*", lines[number])
+                    or len(line.split()) <= 6 and intake._CRITERIA.search(line)
+                ):
+                    continue
+                if self._bare(line) in bare or any(number in span for span in counted) or any(
+                        set(re.findall(r"\w+", plain.casefold())) <= place for place in words) or len(cells) > 2 and all(
+                        any(cell <= place for place in words) for cell in cells):
+                    continue
+                if not any(re.match(rf"lines? {number}\b", said) for said in found.evidence):
+                    missed.append(f"{number}: {line}")
+        return missed
+
+    #: Text that stands in no phase, in the forms of the owner's plans.
+    LOOSE = ("After discovery there is a barn rehearsal with growers.", "> The barn rehearsal takes a week.",
+             "```mermaid\ngraph LR\nDiscovery-->Barn\n```", "```\nmake barn\n```", "<p>The barn rehearsal</p>")
+
+    def test_every_line_of_a_document_is_somewhere(self) -> None:
+        with open(Path(__file__).with_name("plan_corpus.json"), encoding="utf-8") as handle:
+            corpus = json.load(handle)
+        chance, tried = random.Random(29), 0
+        for entry in corpus:
+            plan = entry.get("plan_file", False)
+            lines = entry["text"].replace("\r", "").split("\n")
+            loose = chance.choice(self.LOOSE)
+            texts = [entry["text"]]
+            if not re.search(r"```|~~~|<!--", entry["text"]):
+                at = chance.randint(0, len(lines))
+                texts += [f"{loose}\n\n{entry['text']}", f"{entry['text']}\n\n{loose}\n",
+                          "\n".join([*lines[:at], "", loose, "", *lines[at:]])]
+            for text in texts:
+                tried += 1
+                with self.subTest(document=entry["name"], text=text):
+                    self.assertEqual(self._unheard(text, plan), [])
+        self.assertGreater(tried, 1500)
+
+    def test_entries_with_parts_are_never_put_together(self) -> None:
+        text = "".join(f"## Phase {n}: Area {n}\n\nLook.\n\n**Shakedown {n}:** with growers.\n\nDone when:\n- a{n}\n\n"
+                       for n in range(1, 71)) + "".join(f"## Note {n}\n\nProse {n}.\n\n" for n in range(70))
+        entries = intake.detect(text).unread
+        self.assertEqual(sum(item["kind"] == "besides" for item in entries), 70)
+        self.assertLessEqual(sum(item["kind"] == "section" for item in entries), intake.MAX_SOFT)
+        self.assertTrue(any("Shakedown 3:" in item["text"] for item in entries))
+
+    def test_a_gap_after_the_first_list_of_a_phase_is_most_likely_none(self) -> None:
+        start, end = "## Phase 1: Discovery\n\nLook.\n\n- ten interviews\n- two reports\n\n", "## Phase 3: Launch\n\nGo.\n"
+        for middle, advice, title in (
+            ("", "text", ""), ("> [!NOTE]\n> Barn rehearsal\n\n", "phase", "Barn rehearsal"),
+            ("| Step | Result |\n|---|---|\n| Barn rehearsal | none lost |\n\n", "phase", "Barn rehearsal"),
+            ("Then the barn is tried.\n\n- none lost\n\n", "phase", "Then the barn is tried."),
+        ):
+            with self.subTest(middle=middle):
+                peer, = intake.detect(start + middle + end).peers
+                self.assertEqual((peer.recommended, peer.stage.title), (advice, title))
 
     @staticmethod
     def _run(found: intake.Detection) -> dict[str, Any]:

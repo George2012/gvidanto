@@ -109,10 +109,10 @@ def _stage_text(stage: dict[str, Any], entry: str | None) -> str:
 
 
 def _left_open(note: Any, parts: int) -> list[int]:
-    """The numbered parts of a text a note does not name. "(2) to (4)" and "2-4" name three."""
+    """The numbered parts of a text a note does not name. "(2) to (4)", "2-4" and "2 bis 4" name three."""
     said = str(note or "")
     named = {int(number) for number in re.findall(r"(?<![\w-])\(?([0-9]{1,3})\)?(?!\w)", said)}
-    for first, last in re.findall(r"(?<![\w-])\(?([0-9]{1,3})\)?\s*(?:-|–|to)\s*\(?([0-9]{1,3})\)?(?!\w)", said):
+    for first, last in re.findall(r"(?<![\w-])\(?([0-9]{1,3})\)?\s*(?:[-–—~…至]|\.{2,3}|to|through|thru|until|bis|à|a|al|até|do|до|по)\s*\(?([0-9]{1,3})\)?(?!\w)", said):
         named.update(range(int(first), min(int(last), int(first) + 200) + 1))
     return [number for number in range(1, parts + 1) if number not in named]
 
@@ -131,10 +131,11 @@ def validate_review(obj: Any, *, state: dict[str, Any]) -> dict[str, Any]:
         problems.append(f"report.verdict: expected {' or '.join(VERDICTS)}")
     phases = {phase["id"]: phase for phase in state["plan"]["phases"]}
     limit = MAX_ROWS + 3 * len(wanted(state))
-    parts = {item["id"]: item["parts"] for item in planning.read_as_text(state) if item["kind"] == "besides" and "parts" in item}
+    parts = {item["id"]: item["parts"] for item in planning.read_as_text(state) if "parts" in item}
     decided, unclear = answered(state), [
         item["id"] for item in [*planning.unread(state), *planning.read_as_text(state)]]
     rows: list[dict[str, Any]] = []
+    notes: dict[str, list[str | None]] = {}
     raw = obj["coverage"]
     if not isinstance(raw, list) or not raw or len(raw) > limit:
         problems.append(f"report.coverage: expected 1 to {limit} requirements")
@@ -169,17 +170,23 @@ def validate_review(obj: Any, *, state: dict[str, Any]) -> dict[str, Any]:
             problems.append(f"{where}: the status none is for an entry of the supplied text (U and a number) that asks for "
                             "nothing, with a note that says why")
         entry = next((name for name in parts if _begins(said, name)), None)
-        open_parts = _left_open(item["note"], parts[entry]) if entry is not None and item["status"] != "gap" else []
-        if open_parts:
-            problems.append(f"{where}.note: say for each part of the text of the phase where it goes (a phase, a criterion, or "
-                            f"none and why); not named: {', '.join(f'({number})' for number in open_parts)}")
+        if entry is not None:
+            notes.setdefault(entry, []).append(None if item["status"] == "gap" else str(item["note"] or ""))
         if len(problems) == before:
             rows.append({**item, "requirement": item["requirement"].strip(), "criteria": criteria, "checks": checks})
+    for name, said_of in notes.items():
+        if None in said_of:
+            continue  # a gap: the Planner corrects it and the text is checked again
+        open_parts = _left_open(" ; ".join(map(str, said_of)), parts[name])
+        if open_parts:
+            problems.append(f"report.coverage: the notes of the rows of {name} say for each part of its text where it goes (a "
+                            f"phase, a criterion, or none and why); not named: "
+                            f"{', '.join(f'({number})' for number in open_parts)}")
     for item in wanted(state):
         if not any(_begins(row["requirement"], item["id"]) for row in rows):
             what = "answer to" if item["source"] == "answer" else "requirement"
             what = {"section": "section", "cell": "missing cell", "unplaced": "part of the text in no phase",
-                    "besides": "text of a phase"}.get(str(item.get("kind")), what)
+                    "besides": "text of a phase", "outside": "text outside the phases"}.get(str(item.get("kind")), what)
             problems.append(f"report.coverage: the {what} {item['id']} is missing; start its row with {item['id']}")
     gaps = _gaps(problems, obj["gaps"], limit)
     marked = sum(1 for row in rows if row["status"] == "gap")
