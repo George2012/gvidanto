@@ -46,7 +46,7 @@ def base():
         "wakeups": {"observed": 0, "last_at": None, "complete": True},
         "policy": None,
         "recovery": {"skipped": {}, "attempts": 0, "last_attempt_at": None, "exhausted": False, "manager": None,
-                     "last_models": {}},
+                     "last_models": {}, "since": None, "step": 0, "issue": None, "waited": 0},
     }
 
 
@@ -1856,6 +1856,7 @@ def with_policy(value: dict, **changes) -> dict:
     from gvidanto import models
 
     policy = models.default_policy()
+    policy["recovery"].update(intervals=None, reset_margin_minutes=0)  # the rule of a run of 0.4.0
     for key in ("mode", "priority", "return_preferred"):
         if key in changes:
             policy["models"][key] = changes.pop(key)
@@ -1932,10 +1933,10 @@ class ModelStatusTest(unittest.TestCase):
     def test_models_passed_over_and_the_manager_s_model_are_shown_as_recorded(self):
         value = self.an_earlier_run()
         value["recovery"].update(
-            skipped={"fable": {"reason": "limit", "at": T0, "until": T5, "tries": 0},
-                     "opus": {"reason": "limit", "at": T0, "until": None, "tries": 1},
-                     "sonnet": {"reason": "paid", "at": T0, "until": None, "tries": 0},
-                     "haiku": {"reason": "unavailable", "at": T0, "until": None, "tries": 0}},
+            skipped={"fable": {"reason": "limit", "at": T0, "until": T5, "tries": 0, "resets": 0, "began": None, "regular": None, "waited": 0},
+                     "opus": {"reason": "limit", "at": T0, "until": None, "tries": 1, "resets": 0, "began": None, "regular": None, "waited": 0},
+                     "sonnet": {"reason": "paid", "at": T0, "until": None, "tries": 0, "resets": 0, "began": None, "regular": None, "waited": 0},
+                     "haiku": {"reason": "unavailable", "at": T0, "until": None, "tries": 0, "resets": 0, "began": None, "regular": None, "waited": 0}},
             manager={"model": "opus", "source": "hook", "session": "session-0001", "at": T0},
         )
         (line,) = [item for item in self.lines(value) if item.startswith("Models:")]
@@ -1987,7 +1988,8 @@ class ModelStatusTest(unittest.TestCase):
                       "only /gvidanto:resume continues; automatic attempts used: 5 of 5.", self.lines(used))
         self.assertEqual(render.waiting(used)["recovery"],
                          {"mode": "manual", "reason": "automatic recovery was tried 5 times without a result",
-                          "attempts": 5, "max_attempts": 5, "exhausted": True})
+                          "attempts": 5, "max_attempts": 5, "exhausted": True,
+                          "next_try_at": None, "gives_up_at": None})
 
     def test_a_limit_names_what_it_covers_and_only_ways_out_that_exist(self):
         resume = "/gvidanto:resume at any time"
@@ -2001,7 +2003,7 @@ class ModelStatusTest(unittest.TestCase):
         self.assertIn(f"The limit covers: every model of the account. It can end by: {resume}; or a wake-up of the "
                       "scheduled task you created once the recorded time has passed.", dated)
         # The time of a wait for models is read from the models that were passed over, not from the limit alone.
-        passed = {name: {"reason": "limit", "at": T0, "until": T5, "tries": 0} for name in ("fable", "opus", "sonnet")}
+        passed = {name: {"reason": "limit", "at": T0, "until": T5, "tries": 0, "resets": 0, "began": None, "regular": None, "waited": 0} for name in ("fable", "opus", "sonnet")}
         models_limited = self.limited(self.a_run(), scope="model", until=T5)
         models_limited["recovery"]["skipped"] = passed
         models_only = self.lines(models_limited)

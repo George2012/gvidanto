@@ -421,6 +421,13 @@ class LocalStore:
                     f"the state to save was not read at revision {expected_revision}",
                     detail={"given": state.get("revision"), "expected": expected_revision},
                 )
+            held, on_record = ((item["lease"] or {}).get("generation", 0) for item in (state, stored))
+            if held < on_record:
+                # A writer whose lease another manager took meanwhile, whatever revision it names.
+                raise StoreConflict(
+                    "another manager took the run since this state was read; nothing was saved",
+                    detail={"generation": held, "stored_generation": on_record},
+                )
             fresh = copy.deepcopy(state)
             fresh["revision"] = expected_revision + 1
             fresh["updated_at"] = now

@@ -119,6 +119,10 @@ SPEC: dict[str, tuple[str, Any]] = {
     "recovery.auto": ("switch", None),
     "recovery.max_attempts": ("number", models.RECOVERY_BOUNDS["max_attempts"]),
     "recovery.cooldown_minutes": ("number", models.RECOVERY_BOUNDS["cooldown_minutes"]),
+    "recovery.intervals": ("minutes", (models.INTERVAL_BOUNDS, models.INTERVALS_MOST)),
+    "recovery.long_interval_minutes": ("number", models.RECOVERY_BOUNDS["long_interval_minutes"]),
+    "recovery.max_wait_days": ("number", models.RECOVERY_BOUNDS["max_wait_days"]),
+    "recovery.reset_margin_minutes": ("number", models.RECOVERY_BOUNDS["reset_margin_minutes"]),
     "workflow.merge_method": ("choice", _MERGE),
     "workflow.target_checks": ("choice", TARGET_CHECKS),
     **{f"limits.{name}": ("number", bounds) for name, bounds in LOOP_BOUNDS.items()},
@@ -148,8 +152,15 @@ REVIEW_KEYS = tuple(key for key in KEYS if key.startswith("review."))
 EXPERT_KEYS = tuple(key for key in KEYS if key.startswith("expert."))
 #: The keys version 0.5.0 added: a layer that sets one of them is written in schema 3.
 KEYS_SINCE_3: frozenset[str] = frozenset({
+    "recovery.intervals", "recovery.long_interval_minutes", "recovery.max_wait_days", "recovery.reset_margin_minutes",
     *EXPERT_KEYS, "reports.timezone", "history.retention_days", "history.detail",
 })
+#: How a limit without a reset time is tried again: the intervals, or the one waiting time and count of the
+#: versions before 0.5.0. The higher layer that sets one of either group decides, and within one layer the
+#: intervals do, so that settings saved for an earlier version keep their meaning.
+INTERVAL_KEYS = ("recovery.intervals", "recovery.long_interval_minutes", "recovery.max_wait_days")
+FIXED_KEYS = ("recovery.max_attempts", "recovery.cooldown_minutes")
+_RANK = {"default": 0, "derived": 0, "user": 1, "project": 2, "run": 3}
 
 #: The value of every key when no layer sets it. ``None``: not set (no strict model). The role lists hold in
 #: the automatic mode only: with an order of the owner a role without a list of its own inherits that order.
@@ -162,6 +173,10 @@ DEFAULTS: dict[str, Any] = {
     "recovery.auto": models.RECOVERY_DEFAULTS["auto"],
     "recovery.max_attempts": models.RECOVERY_DEFAULTS["max_attempts"],
     "recovery.cooldown_minutes": models.RECOVERY_DEFAULTS["cooldown_minutes"],
+    "recovery.intervals": list(models.RECOVERY_DEFAULTS["intervals"]),
+    "recovery.long_interval_minutes": models.RECOVERY_DEFAULTS["long_interval_minutes"],
+    "recovery.max_wait_days": models.RECOVERY_DEFAULTS["max_wait_days"],
+    "recovery.reset_margin_minutes": models.RECOVERY_DEFAULTS["reset_margin_minutes"],
     "workflow.merge_method": AUTO,
     "workflow.target_checks": TARGET_CHECKS[0],
     **{f"limits.{name}": value for name, value in LOOP_DEFAULTS.items()},
@@ -195,7 +210,8 @@ ADVANCED_KEYS = tuple(
 )
 
 ADVANCED_SUMMARY = (
-    "roles.<role> (" + ", ".join(models.ROLES) + "), models.return_preferred, recovery.max_attempts, "
+    "roles.<role> (" + ", ".join(models.ROLES) + "), models.return_preferred, recovery.intervals, "
+    "recovery.long_interval_minutes, recovery.max_wait_days, recovery.reset_margin_minutes, recovery.max_attempts, "
     "recovery.cooldown_minutes, workflow.target_checks, limits.same_error, limits.fix_rounds, "
     "limits.after_analysis, " + ", ".join((*REVIEW_KEYS, *EXPERT_KEYS)) + ", reports.model_switches, "
     "reports.recovery_time, reports.timezone, history.retention_days, history.detail"
@@ -246,6 +262,9 @@ def expected(key: str) -> str:
         return "one of " + ", ".join(models.ALIASES)
     if kind == "switch":
         return "on or off"
+    if kind == "minutes":
+        (low, high), most = detail
+        return f"1 to {most} whole numbers from {low} to {high}, separated by commas"
     return f"a whole number from {detail[0]} to {detail[1]}"
 
 
@@ -263,6 +282,8 @@ def _typed_problem(key: str, value: Any) -> str | None:
         good = isinstance(value, str) and value in models.ALIASES
     elif kind == "switch":
         good = isinstance(value, bool)
+    elif kind == "minutes":
+        good = models.is_intervals(value)
     else:
         good = isinstance(value, int) and not isinstance(value, bool) and detail[0] <= value <= detail[1]
     return None if good else f"{key}: expected {expected(key)}"
@@ -296,6 +317,12 @@ def parse_value(key: str, text: Any) -> Any:
         if word not in _SWITCH:
             raise problem
         return word == "on"
+    if kind == "minutes":
+        parts = word.split(",")
+        found = [int(part) for part in parts if part.isdigit() and len(part) <= 6]
+        if len(found) != len(parts) or not models.is_intervals(found):
+            raise problem
+        return found
     if not word.isdigit() or len(word) > 6 or not detail[0] <= int(word) <= detail[1]:
         raise problem
     return int(word)
@@ -314,7 +341,7 @@ def format_value(value: Any) -> str:
     if isinstance(value, bool):
         return "on" if value else "off"
     if isinstance(value, list):
-        return ",".join(value)
+        return ",".join(map(str, value))
     return str(value)
 
 
@@ -721,9 +748,17 @@ class Resolved:
                 role: None if strict or values[f"roles.{role}"] is None else list(values[f"roles.{role}"])
                 for role in models.ROLES
             },
-            "recovery": {name: values[f"recovery.{name}"] for name in models.RECOVERY_DEFAULTS},
+            "recovery": {
+                **{name: values[f"recovery.{name}"] for name in models.RECOVERY_DEFAULTS},
+                "intervals": None if self.fixed_recovery() else list(values["recovery.intervals"]),
+            },
             "reports": {name: values[f"reports.{name}"] for name in models.REPORT_DEFAULTS},
         }
+
+    def fixed_recovery(self) -> bool:
+        """Whether an unknown reset is tried the way of the versions before 0.5.0, because the owner set that."""
+        ranks = [max(_RANK[self.origins[key]] for key in keys) for keys in (FIXED_KEYS, INTERVAL_KEYS)]
+        return ranks[0] > ranks[1]
 
     def tier_orders(self) -> dict[str, tuple[list[str], str]]:
         """The order of the Reviewer for each risk, with where it comes from (``models.TIER_BASES``).
@@ -1232,6 +1267,14 @@ def _warnings(key: str, name: str, after: Resolved, changed: Mapping[str, Any]) 
         found.append("a sensitive change gets one review instead of two independent ones")
     if key in changed and (key in REVIEW_KEYS or key.startswith("limits.")):
         found += coherence(values, after.origins)
+    if key in changed and key in FIXED_KEYS:
+        found.append(
+            "one fixed waiting time and count, as before 0.5.0, take the place of recovery.intervals for a limit "
+            "without a reset time" if after.fixed_recovery()
+            else f"without effect: {key} (recovery.intervals or a setting beside it comes first)"
+        )
+    if key in changed and key in INTERVAL_KEYS and after.fixed_recovery():
+        found.append(f"without effect: {key} (a higher layer sets the fixed rule of recovery.cooldown_minutes)")
     if key == "recovery.auto" and changed.get(key) is False:
         found.append("after a usage limit the run waits for your /gvidanto:resume")
     if name == "user":
@@ -1509,8 +1552,21 @@ def policy_line(policy: Mapping[str, Any]) -> str:
     recovery = policy["recovery"]
     text += "; automatic recovery " + format_value(recovery["auto"])
     if recovery["auto"]:
-        text += f" ({recovery['max_attempts']} attempts, {recovery['cooldown_minutes']} min apart)"
+        text += f" ({recovery_text(recovery)})"
     return text
+
+
+def recovery_text(recovery: Mapping[str, Any]) -> str:
+    """When a usage limit without a reset time is tried again, and the margin after a recorded one."""
+    if models.fixed_rule(recovery):
+        text = f"{recovery['max_attempts']} attempts, {recovery['cooldown_minutes']} min apart"
+    else:
+        text = (
+            f"with no reset time after {', '.join(map(str, recovery['intervals']))} min, then every "
+            f"{recovery['long_interval_minutes']} min for at most {recovery['max_wait_days']} days"
+        )
+    margin = recovery["reset_margin_minutes"]
+    return text + (f"; {margin} min after a recorded reset" if margin else "")
 
 
 def _loop_text(limits: Mapping[str, Any]) -> str:
@@ -1529,8 +1585,7 @@ def _policy_parts(policy: Mapping[str, Any]) -> dict[str, tuple[Any, str]]:
     return {
         "models": (chosen, text),
         "roles": (policy["roles"], ", ".join(roles) if roles else "every role uses the order of the run"),
-        "recovery": (recovery, f"automatic {format_value(recovery['auto'])}; {recovery['max_attempts']} attempts, "
-                               f"{recovery['cooldown_minutes']} min apart"),
+        "recovery": (recovery, f"automatic {format_value(recovery['auto'])}; {recovery_text(recovery)}"),
         "reports": (reports, f"detail {reports['detail']}; model switches "
                              f"{format_value(reports['model_switches'])}; recovery time "
                              f"{format_value(reports['recovery_time'])}"),
@@ -1680,9 +1735,16 @@ def _group_lines(resolved: Resolved) -> list[str]:
             lines.append(f"                 {key}: {' > '.join(values[key])} {_tag(resolved, key)}{note}")
     recovery = "automatic after a usage limit: " + format_value(values["recovery.auto"])
     recovery += " " + _tag(resolved, "recovery.auto")
-    for key, label in (("recovery.max_attempts", "attempts"), ("recovery.cooldown_minutes", "minutes apart")):
+    fixed = resolved.fixed_recovery()
+    for key, label in (
+        ("recovery.intervals", "minutes between tries"), ("recovery.long_interval_minutes", "then every, in minutes"),
+        ("recovery.max_wait_days", "at most, in days"), ("recovery.reset_margin_minutes", "minutes after a reset"),
+        ("recovery.max_attempts", "attempts"), ("recovery.cooldown_minutes", "minutes apart"),
+    ):
         if resolved.origins[key] != "default":
-            recovery += f"; {label}: {values[key]} {_tag(resolved, key)}"
+            unused = key in INTERVAL_KEYS and fixed or key in FIXED_KEYS and not fixed
+            recovery += f"; {label}: {format_value(values[key])} {_tag(resolved, key)}"
+            recovery += " (without effect)" if unused else ""
     lines.append("Recovery         " + recovery)
     lines.append(
         "Workflow         merge method: " + values["workflow.merge_method"] + " "

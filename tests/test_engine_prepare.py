@@ -1301,12 +1301,17 @@ class StartTest(Scenario):
                 "review": None,
                 # No agreement to wake-ups is recorded yet: nothing recovers by itself.
                 "recovery": {"mode": "manual", "reason": "no agreement to wake-ups is recorded", "attempts": 0,
-                             "max_attempts": 3, "exhausted": False},
+                             "max_attempts": None, "exhausted": False, "next_try_at": None,
+                             "gives_up_at": None},
                 "limit_scope": None,
             },
         })
         self.assertEqual(state["policy"], models.default_policy())
-        self.assertEqual(state["recovery"], {**models.new_recovery(), "last_models": {"planner": "fable"}})
+        self.assertEqual(state["recovery"], {
+            **models.new_recovery(), "last_models": {"planner": "fable"},
+            # Which agent the first action went to: with which model, when and at which revision.
+            "issue": {"id": "survey-r1", "count": 1, "model": "fable", "at": state["issued"]["at"], "revision": 0},
+        })
         self.assertEqual(self.events("policy_recorded"),
                          [{**self.events("policy_recorded")[0], "mode": "auto", "recovery": "auto", "origins": {}}])
         self.assertEqual((result.action["inputs"]["model"], result.action["inputs"]["model_fallbacks"]),

@@ -248,7 +248,8 @@ def build_parser() -> argparse.ArgumentParser:
     cmd.add_argument(
         "--until",
         metavar="TIME",
-        help="when the limit resets, as a UTC time such as 2030-01-31T18:00:00Z; leave it out when it is unknown",
+        help="when the limit resets, with its time zone: 2030-01-31T18:00:00Z or 2030-01-31T19:00+01:00; leave it out "
+        "when it is unknown",
     )
     scope = cmd.add_mutually_exclusive_group()
     scope.add_argument(
@@ -1009,6 +1010,10 @@ def _main(argv: Sequence[str] | None) -> int:
         return EXIT_BLOCKED
     except BrokenPipeError:
         return EXIT_OK
+    except OSError as exc:
+        # A full or read-only disk, a missing right: a fault of the place the module writes to, not of the module.
+        sys.stderr.write(f"gvidanto: FILE_SYSTEM: {exc.strerror or type(exc).__name__}; nothing more was done\n")
+        return EXIT_BLOCKED
     except Exception as exc:  # noqa: BLE001 - last line of defence for a CLI
         _complain(f"gvidanto: internal error: {type(exc).__name__}: {exc}\n")
         return EXIT_INTERNAL

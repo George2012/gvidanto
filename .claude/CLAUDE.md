@@ -39,6 +39,7 @@ A Claude Code plugin. The repository root is the plugin root.
 | `rounds.py` | The part of the engine that takes reviews, disputes and analyses, begins a review round and decides what follows a failure (mixed into `Engine`). |
 | `risk.py`, `routing.py` | Pure rules: how risky a change is, from what Git reports and from nothing an agent wrote; who reviews it, how many reviews a round needs, when a round passed and when the rounds of a phase are used up (D-124 to D-126). A new reason is a code in `risk.REASONS`. |
 | `models.py`, `recovery.py`, `hooks.py` | The model policy of a run as pure rules (aliases, the built-in orders of the roles and risks, modes, when a passed-over model is used again); the part of the engine that names a model for an agent action, records limits by scope and recovers from them (mixed into `Engine`); what a hook of the host tells the module. The module never selects or verifies a model and never touches billing (D-117 to D-120, D-123). |
+| `holding.py` | Keeping the lease while the module works for long, through the beat of `proc.heartbeat` (mixed into `Engine`, D-151). |
 | `config.py`, `configcli.py` | The owner's settings: the closed list of keys and values, the layers (defaults, user, project, run options), the private store outside the project and the plugin, and the snapshot a start takes; the `config` command (D-121, D-127). |
 | `defects.py` | Pure rules: when a disputed defect was decided before, by the defect, the code and the evidence, and what opens it again (D-156). |
 | `experiments.py` | The proof of isolation and the run of an expert's experiment: an agreed check in `bwrap`, or nothing (D-158). |
@@ -106,9 +107,11 @@ into `tests/test_engine_prepare.py`, `test_engine_execute.py`,
 with `test_engine_modes.py`, `test_engine_storage.py` and
 `test_engine_concurrency.py` for what a second `start` may do, where a task
 is kept and what two sessions of one checkout leave to each other,
-`test_engine_recovery.py` for models, limits and recovery, and
+`test_engine_recovery.py` for models, limits and recovery,
+`test_engine_waits.py` for the times a limit is tried again and the lease
+during long work, and
 `test_engine_review.py` for the choice of the reviewer, two reviews in a
-round and the ceiling of rounds (`-p "test_engine_*.py"` runs all ten);
+round and the ceiling of rounds (`-p "test_engine_*.py"` runs all twelve);
 their scenarios and doubles are in `tests/_engine_support.py`. The model
 rules are tested in `tests/test_models.py`, the risk of a change in `tests/test_risk.py`, the
 rules of review rounds in `tests/test_routing.py`, disputes, replaced reviewers

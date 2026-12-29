@@ -60,6 +60,8 @@ reset
 - `KEY` is one of: `models.mode`, `models.priority`, `models.strict`,
   `models.return_preferred`, `roles.manager`, `roles.planner`,
   `roles.implementer`, `roles.reviewer`, `roles.expert`, `recovery.auto`,
+  `recovery.intervals`, `recovery.long_interval_minutes`,
+  `recovery.max_wait_days`, `recovery.reset_margin_minutes`,
   `recovery.max_attempts`, `recovery.cooldown_minutes`,
   `workflow.merge_method`, `workflow.target_checks`, `limits.same_error`,
   `limits.fix_rounds`, `limits.after_analysis`, `review.routing`,
@@ -77,7 +79,8 @@ reset
   `merge`, `squash`, `rebase`, `required`, `adaptive`, `fixed`, `report`,
   `ignore`, `brief`, `standard`, `detailed`, `inherit`, `low`, `medium`,
   `high`, `xhigh`, `max`, `full`, `utc`, `local`,
-  or a whole number.
+  or a whole number (for `recovery.intervals` one or more, written
+  `30,60,90` without spaces).
 - `N` is a number of the menu, `TOKEN` sixteen characters of `0-9a-f`.
 
 Copy the key and the value from what the user typed, unchanged. If anything

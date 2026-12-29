@@ -14,9 +14,10 @@ import signal
 import subprocess
 import threading
 import time
+from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Iterator, Mapping, Protocol, Sequence
+from typing import Any, Callable, Iterator, Mapping, Protocol, Sequence
 
 from gvidanto.errors import NetworkOff, ToolMissing, ToolTimeout
 from gvidanto.textutil import redact
@@ -988,6 +989,46 @@ def _kill_tree(family: _Family, *, grace: float = 0.0) -> None:
         pass
 
 
+@dataclass
+class _Heartbeat:
+    beat: Callable[[], None]
+    last: float
+
+
+#: What the program running now has to call from time to time (:func:`heartbeat`).
+_HEARTBEAT: ContextVar[_Heartbeat | None] = ContextVar("gvidanto-heartbeat", default=None)
+#: Seconds between two calls of it.
+BEAT_SECONDS = 15.0
+
+
+@contextlib.contextmanager
+def heartbeat(beat: Callable[[], None]) -> Iterator[None]:
+    """Call ``beat`` about every ``BEAT_SECONDS`` while programs run inside the block, from the thread that waits.
+
+    Between two programs it is called when the next one starts. Programs
+    that ``beat`` starts itself give no beat. When it raises, the running
+    program is stopped with everything it started and the error is the
+    caller's.
+    """
+    token = _HEARTBEAT.set(_Heartbeat(beat, time.monotonic()))
+    try:
+        yield
+    finally:
+        _HEARTBEAT.reset(token)
+
+
+def _give_beat() -> None:
+    current = _HEARTBEAT.get()
+    if current is None or time.monotonic() - current.last < BEAT_SECONDS:
+        return
+    token = _HEARTBEAT.set(None)
+    try:
+        current.beat()
+    finally:
+        _HEARTBEAT.reset(token)
+        current.last = time.monotonic()
+
+
 def run(
     argv: Sequence[str],
     *,
@@ -1089,6 +1130,7 @@ def _run(
         options["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
     else:
         options["start_new_session"] = True
+    _give_beat()
     child_env = dict(env) if env is not None else base_env()
     # The output is read as UTF-8: a Python child is asked to write it, also in an environment its caller
     # built on a console without UTF-8 mode (review round 1 of P4, F3). A caller's own choice is kept.
@@ -1189,6 +1231,10 @@ def _wait(family: _Family, readers: Sequence[threading.Thread], timeout: float |
                 pass
         if ended_at is None and time.monotonic() - now >= left:
             family.look()
+            began = time.monotonic()
+            _give_beat()
+            # A slow beat is not the program's: one that ended meanwhile must not count as out of time.
+            started += time.monotonic() - began
 
 
 def _reap(child: "subprocess.Popen[bytes]", readers: Sequence[threading.Thread]) -> None:
