@@ -118,7 +118,7 @@ you gave.
 - **Fix and re-review rounds with limits.** Blocking findings go back to the
   Implementer, the fix lands in the same pull request, and the new commit is
   reviewed again, at most four rounds a phase by default. A disputed finding
-  or a repeated failure goes to the Expert, and a phase that does not
+  or a repeated failure goes to the Expert (a grave one to two), and a phase that does not
   converge comes to you with its pull request open. Small findings that need
   not block are fixed along at first and then only reported.
 - **Pull requests and merges you control.** Pushing, opening a pull request
@@ -772,7 +772,7 @@ lists every key.
 
 | Skill | What it does |
 | --- | --- |
-| `/gvidanto:doctor` | Read-only diagnostics of the environment and the repository; changes nothing |
+| `/gvidanto:doctor` | Read-only diagnostics of the environment and the repository; changes nothing. With `--fix`, typed by you, it first moves aside what interrupted commands left, and logs it |
 | `/gvidanto:start` | Start a run from a goal or a plan. Where the project already holds a run it shows that run, or says why the request does not match it; it never continues it |
 | `/gvidanto:status` | Read-only: where the run stands, what it waits for, what comes next |
 | `/gvidanto:pause` | Pause before the next external action; closes and deletes nothing |

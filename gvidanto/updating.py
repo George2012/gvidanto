@@ -21,6 +21,7 @@ service branch are never rewritten (D-134 to D-139).
 
 from __future__ import annotations
 
+import os
 from typing import TYPE_CHECKING, Any
 
 from gvidanto import ciwait, gate, gitupdate, journal, risk, routing, workspace
@@ -56,13 +57,22 @@ def _names(paths: Any) -> str:
 
 
 def passed_at(record: dict[str, Any], head: str) -> bool:
-    """Whether the latest complete review round of exactly ``head`` passed, with every review it needed."""
+    """Whether the latest complete review round of exactly ``head`` passed, with every review it needed.
+
+    A report that was replaced because it could not judge does not count, and
+    a round with a blocking finding of such a report has not passed.
+    """
     rounds: dict[int, list[dict[str, Any]]] = {}
     for entry in record["reviews"]:
         if entry["head_sha"] == head:
             rounds.setdefault(entry["round"], []).append(entry)
     for number in sorted(rounds, reverse=True):
-        entries = rounds[number]
+        if any(item.get("blocking") for entry in rounds[number] if entry.get("replaced")
+               for item in entry.get("findings", [])):
+            return False
+        entries = [entry for entry in rounds[number] if not entry.get("replaced")]
+        if not entries:
+            continue
         needed = (entries[0].get("routing") or {}).get("passes", 1)
         if any(entry["verdict"] != "PASS" for entry in entries):
             return False
@@ -296,7 +306,8 @@ class Updating:
             updates["published"] = old
         updates["count"] += 1
         updates["active"] = None
-        record.update(head_sha=head, base_sha=base, stage="VERIFY", pending_fix=None, merge=None, waiting=None)
+        record.update(head_sha=head, base_sha=base, stage="VERIFY", pending_fix=None, merge=None, waiting=None,
+                      accepted=None)  # what the owner accepted about missing results was about the earlier commit
         record["commits"].append({
             "sha": head, "kind": "update", "at": now,
             "summary": result["summary"] if result is not None else f"brought up to date with {state['repo']['target']}",
@@ -351,10 +362,17 @@ class Updating:
             outside = gitupdate.outside_conflict(worktree, active["files"], active["automatic"], runner=self.runner)
         except GitError as error:
             raise StateError(f"the resolution could not be compared with the automatic merge: {error.message}") from None
-        problems = [f"{name}: a conflict marker is left" for name in gitupdate.left_markers(worktree, active["markers"])]
+        dropped = [item["path"] for item in result["file_operations"] if item["op"] == "delete"]
+        problems = [f"{name}: a conflict marker is left"
+                    for name in gitupdate.left_markers(worktree, active["markers"]) if name not in dropped]
         problems += [f"{name}: not one of the files that conflict; undo the change there" for name in outside]
+        problems += [f"file_operations: {item['op']} {item['path']}: here only a file that conflicts can be deleted"
+                     for item in result["file_operations"] if item["op"] != "delete" or item["path"] not in active["files"]]
         if problems:
             raise ValidationError("the conflict is not resolved", problems=problems[:20])
+        for name in dropped:  # one side deleted the file, and the resolution goes with it
+            if os.path.lexists(worktree / name):
+                os.unlink(worktree / name)
         head = workspace.commit_all(worktree, self._update_message(state, phase_id), merging=merging, runner=self.runner)
         head = head or here
         if head == start:
@@ -536,7 +554,7 @@ class Updating:
     @staticmethod
     def _drop_open_work(record: dict[str, Any]) -> None:
         """The phase goes on from a commit made outside: what was still asked about the earlier one is over."""
-        record.update(pending_fix=None, merge=None, waiting=None)
+        record.update(pending_fix=None, merge=None, waiting=None, accepted=None)
         record["disputes"]["pending"] = None
         record["loop"]["analysis"] = None
         record["updates"].update(active=None, asked=None, foreign=None, published=None, unchanged=None)

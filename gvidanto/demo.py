@@ -24,7 +24,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Sequence, TextIO
 
-from gvidanto import proc, scripted, workspace
+from gvidanto import config, proc, scripted, workspace
 from gvidanto.clock import Clock, utc_now
 from gvidanto.engine import DONE_REASON, Engine
 from gvidanto.errors import NotPermitted, StateError, UsageError
@@ -387,7 +387,7 @@ def run(
 
     def engine(project: Path) -> Engine:
         # A new engine for every call, as every call of the command line makes one.
-        return Engine(project, runner=guard, clock=clock, ids=ids)
+        return Engine(project, runner=guard, clock=clock, ids=ids, settings=config.builtin)
 
     try:
         box = workspace.create_sandbox(top, scripted.BASE_FILES, runner=guard)

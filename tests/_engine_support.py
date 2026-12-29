@@ -299,6 +299,11 @@ def before_schema_9(stored: dict[str, Any]) -> dict[str, Any]:
         item.pop("accepted", None)
         (item.get("merge") or {}).pop("accepted", None)
         (item.get("post_merge") or {}).pop("target_checks", None)
+    if stored.get("policy") is not None:
+        stored["policy"].pop("expert", None)
+    for item in stored["execution"]["phases"].values():
+        item.pop("technical", None)
+        item.pop("experiments", None)
     return stored
 
 

@@ -399,6 +399,22 @@ class RebaseTest(Updates):
         self.assertNotEqual(phase["head_sha"], published)
         self.assertEqual(phase["updates"]["published"], published)
 
+    def test_what_was_accepted_about_missing_results_ends_with_the_commit_it_was_about(self) -> None:
+        result = self.to_gate(stop_before_report=True)
+        store = self.engine().store
+        state = store.load(self.state()["project_id"])
+        state["execution"]["phases"]["P1"]["accepted"] = {"stop": "checks_unreported", "n": 1}
+        engine = self.engine()
+        active = {"method": "rebase", "from": result.action["inputs"]["head_sha"], "base_from": self.base_sha,
+                  "base": self.moved({"other.py": "VALUE = 1\n"}), "head": None, "state": "moving", "files": [],
+                  "markers": {}, "automatic": None, "at": self.clock()}
+        engine._note_update = lambda *args: None
+        engine._make_update(state, "P1", active, self.clock())
+        self.assertIsNone(state["execution"]["phases"]["P1"]["accepted"])
+        state["execution"]["phases"]["P1"]["accepted"] = {"stop": "checks_unreported", "n": 1}
+        engine._drop_open_work(state["execution"]["phases"]["P1"])
+        self.assertIsNone(state["execution"]["phases"]["P1"]["accepted"])
+
 
 class ShortReviewTest(Updates):
     def text(self, result: Any) -> str:
@@ -667,6 +683,33 @@ class ConflictTest(Updates):
                 write(worktree / "app.py", self.BOTH)
                 self.assertEqual(self.submit(result, {"summary": "both"}).action["action"], "REVIEW")
 
+    def test_a_file_the_target_deleted_can_go_with_the_resolution(self) -> None:
+        for method in ("rebase", "merge"):
+            with self.subTest(method):
+                self.setUp()
+                self.settings = FakeSettings({"workflow.update_method": method})
+                held = self.to_gate(stop_before_report=True)
+                self.push_to_target({"other.py": "VALUE = 1\n"})
+                clone = self.base / "someone"
+                (clone / "app.py").unlink()
+                real_git(clone, *OWNER, "commit", "--quiet", "-am", "the app is gone")
+                real_git(clone, "push", "--quiet", "origin", "HEAD:refs/heads/main")
+                real_git(self.project, "fetch", "--quiet", "origin", "+refs/heads/main:refs/remotes/origin/main")
+                result = self.submit(held, report(held.action["inputs"]))
+                self.assertEqual(result.action["inputs"]["conflicts"], ["app.py"], result.action)
+
+                def gone(path: str) -> dict[str, Any]:
+                    return {"summary": "the app is gone", "file_operations": [
+                        {"op": "delete", "path": path, "criterion": "P1-AC1"}]}
+
+                with self.assertRaises(ValidationError) as caught:
+                    self.submit(result, gone("README.md"))
+                self.assertIn("only a file that conflicts", " ".join(caught.exception.problems))
+                result = self.submit(result, gone("app.py"))
+                files = self.git(None, "ls-tree", "-r", "--name-only", self.record()["head_sha"]).split()
+                self.assertNotIn("app.py", files)
+                self.assertIn("other.py", files)
+
 
 class OutsideCommitTest(Updates):
     """Somebody pushes to the phase branch while the run waits (D-136)."""
@@ -914,7 +957,11 @@ class OutsidePullTest(Updates):
         entry = {"round": 1, "head_sha": head, "verdict": "PASS", "review_run": "r-1", "routing": {"passes": 2}}
         second = {**entry, "review_run": "r-2"}
         for reviews, passed in (([entry], False), ([entry, second], True), ([entry, dict(entry)], False),
-                                ([entry, {**second, "verdict": "BLOCKED"}], False)):
+                                ([entry, {**second, "verdict": "BLOCKED"}], False),
+                                # A report that was replaced does not count, and what blocked in it still stands.
+                                ([{**entry, "verdict": "BLOCKED", "replaced": True, "findings": []}, second, entry], True),
+                                ([{**entry, "verdict": "BLOCKED", "replaced": True, "findings": [{"blocking": True}]},
+                                  second, entry], False)):
             with self.subTest(reviews=reviews):
                 self.assertIs(updating.passed_at({"reviews": reviews}, head), passed)
 
@@ -1206,11 +1253,12 @@ class NoAbsorbingStopTest(unittest.TestCase):
     """Every stop has a way on: it is read again on resume, takes an answer, or says to close the run."""
 
     #: Stops the code records without a recheck, and how each one goes on.
-    ANSWERED = {"loop", "checks_unreported", "target_unconfirmed", "successor_unclear", "dispute_unsettled", "update_conflict", "head_unexpected", "merged_unreviewed"}
+    ANSWERED = {"loop", "checks_unreported", "target_unconfirmed", "successor_unclear", "dispute_unsettled",
+                "update_conflict", "head_unexpected", "merged_unreviewed"}
     ENDS = {"merge_without_push", "simulation_end", "no_adapter", "right_refused", "right_undecided", "dependency",
             "not_converged", "phase_stopped", "inconsistent", "not_supported"}
     #: Recorded without a recheck: named, so that nothing new joins them unseen.
-    KNOWN = {"review_blocked"}
+    KNOWN: set[str] = set()
 
     def test_every_code_is_reread_answered_or_ends_the_run(self) -> None:
         source = "".join((ROOT / "gvidanto" / name).read_text(encoding="utf-8")

@@ -66,8 +66,13 @@ def build_parser() -> argparse.ArgumentParser:
     cmd = commands.add_parser(
         "doctor",
         help="read-only diagnostics of the environment and the project",
-        description="Report what this environment can do. Changes nothing: only GET requests and "
+        description="Report what this environment can do. Without --fix it changes nothing: only GET requests and "
         "read-only Git commands are used.",
+    )
+    cmd.add_argument(
+        "--fix", action="store_true",
+        help="first repair what interrupted commands of Gvidanto left behind, where that is safe, proven and can be "
+        "undone; each repair is logged. Must come right after the word doctor",
     )
     cmd.add_argument("--repo", metavar="PATH", help="project directory (default: the current directory)")
     cmd.add_argument("--target", metavar="BRANCH", help="target branch (default: the repository default branch)")
@@ -506,6 +511,7 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
         offline=args.offline,
         allow_self=args.allow_self,
         host=args.host,
+        fix=args.fix,
     )
     _write(_dump(report.to_dict()) if args.json else doctor.render_text(report))
     return EXIT_BLOCKED if report.blocking else EXIT_OK
@@ -903,11 +909,15 @@ def _configure_streams() -> None:
 def main(argv: Sequence[str] | None = None) -> int:
     _configure_streams()
     parser = build_parser()
+    given = list(argv) if argv is not None else sys.argv[1:]
     try:
-        args = parser.parse_args(list(argv) if argv is not None else None)
+        args = parser.parse_args(given)
         if args.command is None:
             parser.print_help()
             return EXIT_USAGE
+        if getattr(args, "fix", False) and given[:2] != ["doctor", "--fix"]:
+            # The skill pre-approves "doctor --repo ...": an option that writes must not hide behind that.
+            raise UsageError("--fix comes right after the word doctor: doctor --fix [--repo PATH] ...")
         command = _COMMANDS.get(args.command)
         if command is None:
             raise UsageError(f"unknown command: {args.command}")

@@ -64,6 +64,10 @@ def minimal() -> dict:
                           "complex": ["fable", "opus", "sonnet"], "sensitive": ["fable", "opus", "sonnet"]},
                 "basis": {"simple": "default", "normal": "default", "complex": "default", "sensitive": "default"},
             },
+            "expert": {
+                "effort": "max", "specialization": "auto", "prefer_different": True, "max_per_dispute": 2,
+                "experiments": True, "experiment_minutes": 15,
+            },
         },
         "recovery": {"skipped": {}, "attempts": 0, "last_attempt_at": None, "exhausted": False, "manager": None,
                      "last_models": {}},
@@ -156,6 +160,8 @@ def phase_record(stage: str = "READY") -> dict:
         "routing": None,
         "review_limit": None,
         "accepted": None,
+        "technical": None,
+        "experiments": [],
     }
 
 
@@ -1293,6 +1299,12 @@ def before_schema_9(value: dict) -> dict:
         item.pop("accepted", None)
         (item.get("merge") or {}).pop("accepted", None)
         (item.get("post_merge") or {}).pop("target_checks", None)
+    if isinstance(value.get("policy"), dict):
+        value["policy"].pop("expert", None)
+    phases = value.get("execution", {}).get("phases", {}) if isinstance(value.get("execution"), dict) else {}
+    for item in phases.values():
+        item.pop("technical", None)
+        item.pop("experiments", None)
     return value
 
 
@@ -1902,6 +1914,8 @@ class OperationsAndLeaseTest(Base):
                 before = copy.deepcopy(old)
                 new = state.upgrade(old)
                 self.assertEqual(old, before)  # the value that was read is left as it is
+                if policy:
+                    expected["policy"]["expert"] = None  # schema 9: disputes are settled as before
                 self.assertEqual(state.validate_state(new), expected)
                 self.assertEqual(new["loop_limits"], {"same_error": 3, "fix_rounds": 9, "after_analysis": 4})
                 for record in new["execution"]["phases"].values():

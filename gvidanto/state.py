@@ -196,6 +196,8 @@ _PHASE_EXEC_KEYS = {
     "routing",
     "review_limit",
     "accepted",
+    "technical",
+    "experiments",
     "updates",
 }
 #: What a phase keeps of changes from outside (``gvidanto.updating``): ``count`` of updates in a row, the update
@@ -207,6 +209,9 @@ _PHASE_EXEC_KEYS = {
 _UPDATES_KEYS = {
     "count", "active", "published", "unchanged", "asked", "analyses", "foreign", "merged_by", "target_failed", "kept",
 }
+#: The attempts at one review that failed for a technical reason (F08): which review of which round, how often
+#: another reviewer was asked, the failures in a row, the models tried and what the owner gave as evidence.
+_TECHNICAL_KEYS = {"round", "pass", "asked", "failures", "avoid", "evidence"}
 #: Why the current review round is reviewed as it is (``gvidanto.routing``): the risk of the change with its
 #: reasons, how many reports the round needs, and which model families wrote the change.
 _ROUTING_KEYS = {"round", "base_sha", "head_sha", "risk", "reasons", "files", "lines", "passes", "authors"}
@@ -321,6 +326,9 @@ def new_phase_exec() -> dict[str, Any]:
         "review_limit": None,
         "updates": new_updates(),
         "accepted": None,
+        "technical": None,
+        # What the experiments of experts showed (``gvidanto.experiments``).
+        "experiments": [],
     }
 
 
@@ -808,6 +816,18 @@ def _check_phase_exec(problems: list[str], where: str, item: Any) -> None:
         for key in ("target_failed", "kept"):
             if not isinstance(updates[key], list) or not all(isinstance(one, str) for one in updates[key]):
                 problems.append(f"{where}.updates.{key}: expected a list of names")
+    technical = item["technical"]
+    if technical is not None and not isinstance(technical, dict):
+        problems.append(f"{where}.technical: expected an object or null")
+    elif technical is not None and _keys(problems, f"{where}.technical", technical, _TECHNICAL_KEYS):
+        for key, low in (("round", 0), ("pass", 1), ("asked", 0), ("failures", 0)):
+            if not _is(technical[key], int) or technical[key] < low:
+                problems.append(f"{where}.technical.{key}: expected a number from {low}")
+        if not isinstance(technical["avoid"], list) or any(name not in models.ALIASES for name in technical["avoid"]):
+            problems.append(f"{where}.technical.avoid: expected a list of model aliases")
+        _optional_text(problems, f"{where}.technical.evidence", technical["evidence"])
+    if not isinstance(item["experiments"], list) or not all(isinstance(entry, dict) for entry in item["experiments"]):
+        problems.append(f"{where}.experiments: expected a list of objects")
     if item["stage"] == "DISPUTE" and not (isinstance(item["disputes"], dict) and item["disputes"].get("pending")):
         problems.append(f"{where}: a phase in DISPUTE records the open dispute")
     if item["stage"] == "ANALYZE" and not (isinstance(item["loop"], dict) and item["loop"].get("analysis")):
@@ -1215,7 +1235,10 @@ def _to_schema_9(value: dict[str, Any]) -> dict[str, Any]:
         or not all(isinstance(item, dict) and "updates" not in item for item in phases.values())
     ):
         return value
-    if any("accepted" in item for item in phases.values()):
+    policy = value.get("policy")
+    if any({"accepted", "technical", "experiments"} & set(item) for item in phases.values()) or (
+        isinstance(policy, dict) and "expert" in policy
+    ):
         return value
     moved = {}
     for key, item in phases.items():
@@ -1224,10 +1247,14 @@ def _to_schema_9(value: dict[str, Any]) -> dict[str, Any]:
             **item,
             "accepted": None,
             "updates": new_updates(),
+            "technical": None,
+            "experiments": [],
             **({"merge": {**merge, "accepted": None}} if isinstance(merge, dict) else {}),
             # What an earlier version saw on the merge commit is in the journal; nothing is guessed here.
             **({"post_merge": {**after, "target_checks": None}} if isinstance(after, dict) else {}),
         }
+    if isinstance(policy, dict):
+        value = {**value, "policy": {**policy, "expert": None}}  # disputes are settled as before
     return {
         **value, "schema": 9,
         # No branch is updated and no fault is tried again by itself: the owner was not asked.

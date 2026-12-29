@@ -11,6 +11,7 @@ import contextlib
 import copy
 import io
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -29,7 +30,14 @@ RUN: list[Any] = []
 def setUpModule() -> None:  # noqa: N802 - unittest API
     base = Path(tempfile.mkdtemp(prefix="gvidanto handover ü ")).resolve()
     out = io.StringIO()
-    result = handover.run(base / "sandbox", out=out)
+    # Settings of an owner that would refuse the start if they were read (F21).
+    home = base / "settings"
+    home.mkdir()
+    (home / "config.json").write_text("{ damaged", encoding="utf-8")
+    with mock.patch.dict(os.environ, {"GVIDANTO_CONFIG_HOME": str(home)}):
+        result = handover.run(base / "sandbox", out=out)
+    if [path.name for path in home.iterdir()] != ["config.json"]:
+        raise AssertionError("the scenario wrote into the settings of the owner")
     RUN.extend([result, out.getvalue(), base])
 
 
@@ -61,7 +69,7 @@ class HandoverTest(unittest.TestCase):
         self.assertIn("Not carried over:", self.text)
         carried = "\n".join(self.result.carried)
         self.assertIn("phase P1 at stage FIX, pull request #1, review round 1", carried)
-        self.assertIn("open findings of the review: P1-R1, P2-R1", carried)
+        self.assertIn("open findings of the review: P1-R1", self.result.carried)
         self.assertIn("store: service branch gvidanto/_state/main", carried)
         self.assertIn("RESTORE      branch gvidanto/handover/p1", self.text)
         self.assertEqual(self.text.count("PREPARE_PHASE branch gvidanto/handover/p1"), 1)
