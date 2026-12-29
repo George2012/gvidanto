@@ -314,6 +314,11 @@ class FakeSettings:
 def before_schema_9(stored: dict[str, Any]) -> dict[str, Any]:
     """A stored state without what schema 9 added, as schema 8 left it."""
     stored.pop("history", None)
+    execution = stored.get("execution")
+    for item in (execution.get("phases") or {}).values() if isinstance(execution, dict) else ():
+        item.pop("accepted", None)
+        (item.get("merge") or {}).pop("accepted", None)
+        (item.get("post_merge") or {}).pop("target_checks", None)
     if isinstance(stored.get("policy"), dict) and isinstance(stored["policy"].get("recovery"), dict):
         for key in ("intervals", "long_interval_minutes", "max_wait_days", "reset_margin_minutes"):
             stored["policy"]["recovery"].pop(key, None)
@@ -567,6 +572,7 @@ def planned_state(stage: str | None = None) -> dict[str, Any]:
             record["merge"] = {
                 "head": "1" * 40, "base": "2" * 40, "method": None, "merge_sha": None, "merged_at": None,
                 "external": False,
+                "accepted": None,
             }
         state["execution"] = {"current": "P1", "phases": {"P1": record}}
     return validate_state(state)

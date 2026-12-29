@@ -133,8 +133,9 @@ EVENT_NAMES = frozenset({
     "merge_found", "merge_not_sent", "merged", "model_skipped", "model_switched", "model_used", "model_given_up", "model_recovered", "model_wait_ended",
     "owner_answered", "pause_requested", "phase_done",
     "phase_prepared", "plan_recorded", "plan_shown", "policy_recorded", "post_merge_checked", "pr_opened",
-    "pr_updated", "public_records_accepted", "questions_asked", "recovery_exhausted", "result_accepted", "result_refused", "result_repaired", "resumed",
-    "review_recorded", "review_requested_again", "review_routed", "reviewer_replaced", "run_started", "skips_cleared", "survey_recorded",
+    "pr_updated", "public_records_accepted", "questions_asked", "recorded_after_close", "recovery_exhausted",
+    "result_accepted", "result_refused", "result_repaired", "resumed", "review_recorded", "review_requested_again",
+    "review_routed", "reviewer_replaced", "right_renewed", "run_started", "skips_cleared", "survey_recorded",
     "target_read", "verified",
     "wait_changed",
     "work_not_restored", "work_restored", "write_intended",
@@ -398,6 +399,8 @@ def _phase(phase_id: str, record: dict[str, Any] | None, entries: list[dict[str,
         and not merge.get("external")
         and _SHA.match(str(merge.get("merge_sha")))
         and post_status == "PASS"
+        and post is not None
+        and post.get("target_checks") != "not_confirmed"
     )
     disputes = record.get("disputes") if isinstance(record.get("disputes"), dict) else {}
     # A report that could not judge and was replaced is no part of a round.

@@ -559,6 +559,17 @@ class GitHubReader:
     def list_check_runs(self, ref: str) -> Listing:
         return self.paginate(self.repo.api("commits", ref, "check-runs"), items_key="check_runs")
 
+    def list_all_check_runs(self, ref: str) -> Listing:
+        """Every check run of a commit. Without the filter GitHub leaves out what it thinks was replaced."""
+        return self.paginate(self.repo.api("commits", ref, "check-runs"), {"filter": "all"}, items_key="check_runs")
+
+    def list_workflow_runs(self, sha: str) -> Listing:
+        return self.paginate(self.repo.api("actions", "runs"), {"head_sha": sha}, items_key="workflow_runs")
+
+    def list_run_jobs(self, run_id: int) -> Listing:
+        """The jobs of every attempt of a workflow run."""
+        return self.paginate(self.repo.api("actions", "runs", str(run_id), "jobs"), {"filter": "all"}, items_key="jobs")
+
     def get_combined_status(self, ref: str) -> dict[str, Any]:
         path = self.repo.api("commits", ref, "status")
         return _expect_object(self._get(path).data, path, ("state", "statuses"))
@@ -567,6 +578,11 @@ class GitHubReader:
 
     def list_workflows(self) -> Listing:
         return self.paginate(self.repo.api("actions", "workflows"), items_key="workflows")
+
+    def get_actions_permissions(self) -> dict[str, Any]:
+        """Whether GitHub Actions is switched on. Only callers who may change the settings can read it."""
+        path = self.repo.api("actions", "permissions")
+        return _expect_object(self._get(path).data, path, ("enabled",))
 
     def list_deployments(self, *, limit: int = 1) -> Listing:
         return self.paginate(self.repo.api("deployments"), per_page=limit, max_pages=1)

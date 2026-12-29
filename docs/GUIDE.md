@@ -514,13 +514,21 @@ shell, and GitHub is read and written only through REST with `gh api`.
   yourself", silence, a wake-up, `resume`, a file, the text of a pull request,
   a comment, a CI log, a branch name, an agent's answer, and an "APPROVED"
   written by anybody (R-SURVEY-3, P2-AC8).
-- **Rights are checked again right before each write**, not only when they
-  were given. A right that ended stops the run.
-- **A right is never added to a run under way.** You give rights when a run
-  starts, in answer to its questions; a later "yes, merge it" in the session
-  is not recorded as a right. When a pull request passed its review and every
-  check, and the only thing missing is the right to merge (you refused it, or
-  it ended), the run stops and says so: merge the pull request yourself on
+- **Rights are checked again right before each write**, with the time of that
+  moment, not only when they were given or when a step began. A right that
+  ended while the checks ran stops the push or the merge.
+- **A right that ended can be given again, by you alone.** When you gave a
+  right with an end and that time has passed, the stop names it. Say in the
+  session that you give it again and until when, or that it has no end now
+  ("continue" is not enough); the Manager
+  records your words with the command `renew`. It holds for this run, its
+  repository and its target branch, and every fact is read again before
+  anything is sent. A wake-up, a setting or an agent cannot do it.
+- **A right you did not give is never added to a run under way.** You give
+  rights when a run starts, in answer to its questions; a later "yes, merge
+  it" does not turn a refusal into a right. When a pull request passed its
+  review and every check, and the only thing missing is the right to merge,
+  the run stops and says so: merge the pull request yourself on
   GitHub at the reviewed commit and type `/gvidanto:resume`, and the run
   takes the merge over, reads the checks of the merge commit and goes on; or
   close the run and start a new one with the right. A pull request merged
@@ -528,7 +536,13 @@ shell, and GitHub is read and written only through REST with `gh api`.
 - **Signs of cost or publication are asked about.** Before the first push the
   module reads the repository's visibility, workflows and deployments: a push
   that may start paid workflows needs the right `paid`, one that may deploy
-  needs `deploy` (D-050, D-054). GitHub Pages counts as a sign of a
+  needs `deploy` (D-050, D-054). A workflow file that a phase adds to a private
+  repository starts with the push, before GitHub lists it, so it needs `paid`
+  too; one that starts later, on a schedule for example, needs it before the
+  merge. The question comes at the start when the target branch holds workflow
+  files already, or when your task or the plan speaks of workflow files, CI or a
+  pipeline; otherwise the run stops before the push or the merge, and you start
+  a new run with the right or leave the file out. GitHub Pages counts as a sign of a
   deployment, and environments and deployments that GitHub refuses to show
   count as possibly present: both need `deploy` too (D-092).
 - **GitHub's own rules stay in force.** Required checks, approvals and branch
@@ -537,7 +551,7 @@ shell, and GitHub is read and written only through REST with `gh api`.
   you configured them. The skills pre-approve only commands of the module's
   launcher, each skill a fixed list: `start` and `resume` the commands
   `start`, `step`, `submit`, `resume`, `answer`, `order`, `archive`,
-  `model-report` and `status`; `continue` the commands `continue`, `submit`,
+  `model-report` and `status`, `resume` also `renew`; `continue` the commands `continue`, `submit`,
   `step` and `model-report`; every other skill its own command alone. So only the `config`
   skill pre-approves `config` and only the `pause` skill `pause`, and no
   skill pre-approves `limit`, `hook`, the package or the fallback commands.
@@ -579,12 +593,61 @@ shell, and GitHub is read and written only through REST with `gh api`.
    branch rules, remote checks and statuses, approvals, your rights. It
    refuses on a new commit after the passing review, a base change, a failing
    or missing check, an unreadable rule or fake approval text.
-7. When the gate allows it and you gave the right to merge, the module merges
-   once, with the verified head SHA and a method the repository allows, and
-   confirms the merge on the target.
+   When it had to wait for checks, it reads everything else again afterwards.
+7. When the gate allows it and you gave the right to merge, the module reads
+   every condition once more, then merges once, with the verified head SHA,
+   and confirms the merge on the target. The method has to be allowed by the
+   rules of the branch and by the repository; the one you chose is never
+   replaced by another. GitHub compares the head at the moment of the merge,
+   but it has no such check for the base: somebody can push to the target in
+   the moment between the last look and the merge. The check after the merge
+   then runs on the target as it is. If that is not enough for you, turn on
+   "Require branches to be up to date before merging" on GitHub.
 8. It reads the remote checks of the merge commit itself (see below), then
    runs the agreed checks on the target as fetched.
 9. Only then does the next phase start, from the updated target.
+
+**Which remote results count.** The gate and the check after the merge read
+the results of one commit the same way:
+
+- Every result counts, required or not. Two workflows that both call a job
+  `test` give two results, and a green one never hides a red one.
+- A re-run replaces the earlier result when GitHub shows that it is a new
+  attempt of the same job of the same workflow run ("Re-run jobs" on GitHub
+  does that). When a check failed and passed on one commit and GitHub shows no
+  such proof - other CI services publish none - the run stops and says so
+  instead of guessing (`ci_ambiguous`): push a new commit, or merge yourself.
+- The results are complete only when every workflow run of the commit has
+  finished. A job that waits for the build is not there yet while the build
+  runs; the run waits for it.
+- The module reads the triggers in the files under `.github/workflows/`. A
+  workflow that starts for this commit has to appear before the results count.
+  One that starts only for tags, on a schedule or by hand is not waited for:
+  when no workflow applies, your agreed local checks decide. Triggers written
+  in a way the module does not understand in full prove nothing, and a change
+  that removes a trigger does not remove the check for itself. A workflow the
+  change adds counts too, although GitHub does not list it yet.
+- A job that was skipped, or ended as neutral, checked nothing. When every
+  result is of that kind, your agreed local checks decide.
+- A run that was cancelled counts as failed. A concurrency group with
+  `cancel-in-progress` cancels the earlier of two runs, sometimes both for one
+  commit (`push` and `pull_request`): run the cancelled one again on GitHub, or
+  give the group a name that differs for the two events, then
+  `/gvidanto:resume`.
+
+**When the repository has workflow files and GitHub runs none of them.** That is
+so in a fork where Actions were never enabled, or where they are switched off.
+When GitHub tells the module so, your agreed local checks decide. Most accounts
+may not read that setting; then the run stops and says that no remote check
+reported - at once, or after 24 hours when GitHub lists a workflow that should
+have started. There are three ways on: start the checks on GitHub and type
+`/gvidanto:resume`; merge the pull request yourself at the reviewed head, then
+`/gvidanto:resume`; or say that it is to be merged without a remote result,
+which the Manager records with the answer `accept-unreported`. The answer is
+offered only when no rule of the branch requires a check, you did not start
+the run with `--target-checks required`, nothing failed or runs, and your agreed
+local checks passed on this commit. It counts for one look: when anything
+changed, the run stops again and asks anew.
 
 **The checks of the target branch after a merge.** A green pull request says
 nothing about the commit the merge made: it is another commit. So after a
@@ -598,13 +661,26 @@ later commit on the target:
 | Checks are running | The run waits (`WAIT_CHECKS`), up to 24 hours; `/gvidanto:resume` or an agreed wake-up reads them again, in any session |
 | A check failed or was cancelled | The run stops; the next phase does not start. Repair the target or run the check again on GitHub, then `/gvidanto:resume` |
 | The results could not be read (no answer, a rate limit, no access) | The run stops and names what was not read; unread results never count as passed |
-| Nothing was reported | By default the phase goes on and the journal says that no result was reported. With `--target-checks required` the run waits for a result and never takes silence for a pass |
+| A check failed and passed, without proof of a re-run | The run stops; look at both results, then run the failed workflow again on GitHub and `/gvidanto:resume`, or answer the stop (see below) |
+| A workflow that a push to the target starts has not appeared | The run waits for it, as for a running check. After 24 hours it stops and shows what is missing (see below) |
+| Nothing was reported, and no workflow is known to start for it | By default the phase goes on and the journal says that no result was reported. With `--target-checks required` the run waits for a result and never takes silence for a pass |
 
-"A result" means the results reported when the commit is read. The module
-does not know which checks your repository starts for a commit of the target:
-with `--target-checks required`, a first check that has already passed
-counts, also when a slower one has not been created yet. A check that is
-running or queued is waited for, and a failed one stops the run.
+**When the checks of the target never come.** A merge commit can stay without
+its checks: its message holds `[skip ci]`, GitHub Actions are switched off, or
+the token that merged starts no workflow. After the wait the run stops once
+with what it saw. Start the checks on GitHub and type `/gvidanto:resume`; or,
+when you looked at the target yourself, say that the phase is to be recorded as
+done without them. The Manager records your words with the answer
+`accept-unconfirmed`; the module reads the results once more, runs your agreed
+checks on the target, and records the phase as done with "target checks not
+confirmed". It never does that by itself, never over a failed check, and not in
+a run you started with `--target-checks required`.
+
+The module knows only the workflows of GitHub Actions and what their files
+say. Of another CI service it sees what has been reported when the commit is
+read: with `--target-checks required`, a first check that has already passed
+counts, also when a slower one of that service has not been created yet. A
+check that is running or queued is waited for, and a failed one stops the run.
 
 Use `/gvidanto:start --target-checks required ...` when your repository runs
 its checks on the target branch after a merge and you want every phase to
@@ -749,7 +825,10 @@ settings: `repairs.jsonl` in the settings directory). You may delete
   To continue the run, use `/gvidanto:resume`: a real run then acts with the
   rights it was given. To start something new, close the active run with
   `/gvidanto:start` and say in your own words that it is to be closed; the
-  Manager then runs `archive`. Closing deletes nothing.
+  Manager then runs `archive`. Closing deletes nothing. It takes effect at
+  once, also while another session works on the run: nothing new is pushed,
+  opened or merged. A write that was already sent cannot be called back; the
+  records of the closed run say what became of it, or that it is not known.
 - Each task says itself where it is kept (D-115). A checkout that holds the
   runs of a service branch takes a new task only with `--store-branch`, and
   refuses a local one, a simulation included, before writing anything: start
@@ -1575,7 +1654,7 @@ followed.
 | `recovery.reset_margin_minutes` | 0 to 60: the minutes a try waits after a recorded reset time | 2 |
 | `recovery.max_attempts` | 1 to 10. The rule before 0.5.0: once you set this or the next one, it takes the place of the three intervals above | not in use |
 | `recovery.cooldown_minutes` | 15 to 1440. See the line above | not in use |
-| `workflow.merge_method` | `auto`, `merge`, `squash`, `rebase` | `auto`: the first of squash, merge, rebase the repository allows |
+| `workflow.merge_method` | `auto`, `merge`, `squash`, `rebase` | `auto`: the first of squash, merge, rebase that the rules of the branch and the repository allow. A method you name is never replaced: when it is not allowed, the run stops |
 | `workflow.target_checks` | `auto`, `required` | `auto` |
 | `limits.same_error` | 2 to 10 | 2 |
 | `limits.fix_rounds` | 1 to 20: unsuccessful fixes before the Expert analyses | 2 |
@@ -1814,7 +1893,7 @@ Claude never invokes on its own (D-082, D-121), or by running the launcher's
 command line and approves no other command. It is also the only skill that
 approves `config`: the `start` and `resume` skills approve `start`, `step`,
 `submit`, `resume`, `answer`, `order`, `archive`, `model-report` and `status`,
-the `continue` skill `continue`, `submit`, `step` and `model-report`. A Manager
+`resume` also `renew`, the `continue` skill `continue`, `submit`, `step` and `model-report`. A Manager
 driving a run is therefore not pre-approved to run `config`, `limit`, `hook`,
 `pause`, the package or the fallback commands: Claude Code asks you first, as your own
 permission settings say. An agent, the content of a pull
@@ -2095,7 +2174,8 @@ the plugin takes the same commands by hand; every command of a run takes
 | `scripts/gvidanto.py continue` | The continuation handler of a wake-up (`--manager-model`) |
 | `scripts/gvidanto.py config` | Show the settings, or change one: `show`, `diff`, `validate`, `set KEY VALUE`, `reset KEY`, `reset`, `menu N` (`--project`, `--user` or `--global`, `--confirm`). Needs no run and takes effect for the next one |
 | `scripts/gvidanto.py hook` | For the plugin's hooks: takes one event of the host from standard input (`stop-failure` or `session-start`), prints nothing without `--json` and always ends with exit code 0. A stale or unrelated event answers `ignored` and changes nothing |
-| `scripts/gvidanto.py answer` | Your answer to a stop that needs you: `fix` or `stop-phase` (`--revision`, `--result-file` or `--note`) |
+| `scripts/gvidanto.py answer` | Your answer to a stop that needs you: `fix` or `stop-phase`, `accept-unreported` for a reviewed commit no remote check reported on, or `accept-unconfirmed` for a merged phase whose checks of the target never came (`--revision`, `--result-file` or `--note`) |
+| `scripts/gvidanto.py renew` | You give a right again that ended: `push`, `pull_request`, `merge`, `deploy`, `paid` or another one this run had (`--revision`, `--result-file`, or `--note` with `--until TIME` or `--until none`). A right that was refused or never asked about is not added |
 | `scripts/gvidanto.py order` | Your order to carry out a plan that was made for a plan only (`--execute`, `--result-file`) |
 | `scripts/gvidanto.py archive` | Close the active run on your word (`--result-file`, `--target`, `--store-public` as for `resume`); deletes nothing |
 | `scripts/gvidanto.py report` | What the runs did; changes nothing (`--last N`, `--share`, `--at`, `--target`) |

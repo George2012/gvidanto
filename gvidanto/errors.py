@@ -131,6 +131,12 @@ class StoreConflict(StateError):
     code = "STORE_CONFLICT"
 
 
+class RunClosed(StoreConflict):
+    """The run was closed since it was read: nothing more is stored for its next step."""
+
+    code = "RUN_CLOSED"
+
+
 class WorkStopped(StoreConflict):
     """The run moved while the module worked on it: the work ends, and the run is read again."""
 

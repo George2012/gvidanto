@@ -23,6 +23,7 @@ from gvidanto.errors import GitHubError
 from gvidanto.github import Automation, BranchRules, GitHub, PullRequest, RepoFacts, Review
 from gvidanto.grants import Permit
 from gvidanto.textutil import quoted_names
+from gvidanto.triggers import Scope
 
 # -- reasons for a refusal ------------------------------------------------------
 LEASE = "lease"
@@ -49,6 +50,7 @@ NO_CHECKS = "no_checks"
 CI_STALE = "ci_stale"
 CI_NOT_REPORTED = "ci_not_reported"
 CI_REQUIRED_MISSING = "ci_required_missing"
+CI_AMBIGUOUS = "ci_ambiguous"
 CI_PENDING = "ci_pending"
 CI_FAILURE = "ci_failure"
 CI_DENIED = "ci_denied"
@@ -112,8 +114,6 @@ class Expected:
     paused: bool
     #: The answer for every right, already compared with scope and time (``gvidanto/grants.py``).
     permits: Mapping[str, Permit]
-    #: The owner decided that a commit nobody reported on needs no remote result.
-    allow_unreported: bool = False
     #: Who opened the pull request, as the run recorded it when it opened it; ``None`` when not recorded.
     author: str | None = None
 
@@ -130,6 +130,11 @@ class Observed:
     repo: RepoFacts | None = None
     #: One line for every read that got no complete answer.
     errors: tuple[str, ...] = ()
+    #: The commit the target branch points at. A pull request names a base commit of its own, which
+    #: GitHub does not always move with the branch.
+    tip: str | None = None
+    #: Workflows GitHub does not list and that the merge may start: their files are in the tree of the head.
+    unlisted: tuple[str, ...] = ()
     #: The longest time, in seconds, GitHub named for staying away when it refused one of these reads.
     #: The results of the head commit carry their own.
     retry_after: float | None = None
@@ -232,6 +237,7 @@ def decide(expected: Expected, observed: Observed) -> Decision:
             name
             for name, value in (
                 ("the rules of the branch", observed.rules),
+                ("the tip of the target branch", observed.tip),
                 ("the reviews", observed.reviews),
                 ("the signs of automation", observed.automation),
                 ("the repository", observed.repo),
@@ -240,7 +246,7 @@ def decide(expected: Expected, observed: Observed) -> Decision:
             if value is None
         ]
         for name in unread:
-            refuse(ENDPOINT_UNAVAILABLE, f"{name} were not read" if name.endswith("s") else f"{name} was not read")
+            refuse(ENDPOINT_UNAVAILABLE, f"{name} were not read" if name.endswith("s") or name.startswith("the rules") else f"{name} was not read")
 
     head = base = None
     if pull is None:
@@ -284,8 +290,11 @@ def decide(expected: Expected, observed: Observed) -> Decision:
             refuse(REVIEW_STALE, "the review belongs to another pull request")
         if pull is not None and review.head != pull.head_sha:
             refuse(HEAD_MOVED, f"the head is {pull.head_sha[:12]}, the review passed {review.head[:12]}")
-        if pull is not None and review.base != pull.base_sha:
-            refuse(BASE_MOVED, f"the base is {pull.base_sha[:12]}, the review compared with {review.base[:12]}")
+        if observed.tip is not None and review.base != observed.tip:
+            refuse(BASE_MOVED, f"the target branch is at {observed.tip[:12]}, the review compared with {review.base[:12]}")
+        elif pull is not None and review.base != pull.base_sha:
+            refuse(BASE_MOVED, f"the pull request names the base {pull.base_sha[:12]}, the review compared with "
+                               f"{review.base[:12]}")
         if review.blocking > 0:
             refuse(BLOCKING_FINDING, f"{review.blocking} blocking finding(s) are not resolved")
 
@@ -308,20 +317,22 @@ def decide(expected: Expected, observed: Observed) -> Decision:
             refuse(CI_STALE, "the remote results belong to another commit")
         elif outcome == ciwait.SUCCESS:
             notes.append(f"remote results: {results.reason}")
-        elif outcome == ciwait.NO_CI:
+        elif outcome in (ciwait.NO_CI, ciwait.NOT_APPLICABLE):
+            why = "no remote CI" if outcome == ciwait.NO_CI else results.reason
             if local_ok:
-                notes.append("no remote CI; the agreed local checks passed on this commit")
+                notes.append(f"{why}; the agreed local checks passed on this commit")
             elif not expected.local_checks_agreed:
-                refuse(NO_CHECKS, "there is no remote CI and no agreed set of local checks")
+                refuse(NO_CHECKS, f"there is no agreed set of local checks, and {why}" if outcome != ciwait.NO_CI
+                       else "there is no remote CI and no agreed set of local checks")
         elif outcome == ciwait.NOT_REPORTED:
             if observed.automation is None:
                 pass  # nobody knows whether workflows exist; the unread fact is already a refusal
-            elif expected.allow_unreported and local_ok:
-                notes.append("workflows exist but none reported; the owner decided that this needs no remote result")
             else:
                 refuse(CI_NOT_REPORTED, results.reason)
         elif outcome == ciwait.REQUIRED_MISSING:
             refuse(CI_REQUIRED_MISSING, results.reason)
+        elif outcome == ciwait.AMBIGUOUS:
+            refuse(CI_AMBIGUOUS, results.reason)
         elif outcome == ciwait.PENDING:
             refuse(CI_PENDING, results.reason)
         elif outcome == ciwait.FAILURE:
@@ -384,7 +395,10 @@ def decide(expected: Expected, observed: Observed) -> Decision:
                    f"a merge may start a deployment ({'; '.join(signs)})")
             if unread and len(refusals) == before:
                 notes.append(f"{unread} could not be read; the owner allowed merges that may start a deployment")
-        if automation.workflows and repo is not None and repo.private:
+        if (
+            (automation.workflows or observed.unlisted) and automation.actions_enabled is not False
+            and repo is not None and repo.private is not False
+        ):
             _right(refusals, expected.permits, "paid", PAID_CI_UNAPPROVED, "a merge starts workflows of a private repository")
 
     return Decision(allowed=not refusals, refusals=tuple(refusals), head=head, base=base, notes=tuple(notes))
@@ -395,12 +409,33 @@ def observe(
     expected: Expected,
     *,
     results: Callable[..., ciwait.Results] = ciwait.read_once,
+    scope: Callable[[Automation, PullRequest], Scope] | None = None,
 ) -> Observed:
     """Read everything the decision needs, now. A read that fails becomes a line in ``errors``.
 
     ``results`` reads the remote results of the head commit; the default
     reads once and never sleeps. Pass :func:`gvidanto.ciwait.wait` to wait.
+    ``scope`` says which workflows can report for that commit; without it
+    every active workflow may.
+
+    The tip of the target branch is read as a fact of its own. When the head
+    or the tip is already not the reviewed one, nothing is waited for. After
+    a wait every other fact is read again: what was true before it is no
+    ground for a decision after it.
     """
+    outcome: ciwait.Results | None = None
+    while True:
+        observed = _observe_once(github, expected, results=results, scope=scope, known=outcome)
+        if outcome is not None or observed.results is None or observed.results.polls <= 1:
+            return observed
+        outcome = observed.results
+
+
+def _observe_once(
+    github: GitHub, expected: Expected, *, results: Callable[..., ciwait.Results],
+    scope: Callable[[Automation, PullRequest], Scope] | None, known: ciwait.Results | None,
+) -> Observed:
+    """One read of every fact; ``known`` is the outcome of a wait that just ended, which is not repeated."""
     errors: list[str] = []
     found: dict[str, Any] = {}
     named: list[float] = []
@@ -417,17 +452,25 @@ def observe(
         return found[name]
 
     pull = read("pull", lambda: github.get_pull(expected.pr_number))
+    tip = read("target", lambda: github.branch_sha(expected.target))
+    if tip is None and not errors:
+        errors.append("target: the target branch was not found")
     rules = read("rules", lambda: github.branch_rules(expected.target))
     automation = read("automation", github.automation)
     read("repo", github.repo_facts)
     reviews = read("reviews", lambda: tuple(github.list_reviews(expected.pr_number)))
-    outcome = None
-    if pull is not None:
-        outcome = results(
+    outcome = known
+    if pull is not None and known is None:
+        workflows: Any = True
+        if automation is not None:
+            workflows = scope(automation, pull) if scope is not None else bool(automation.workflows)
+        review = expected.review
+        moved = review is not None and (review.head != pull.head_sha or (tip is not None and review.base != tip))
+        outcome = (ciwait.read_once if moved else results)(
             github,
             pull.head_sha,
             required=rules.required_checks if rules is not None else (),
-            workflows=bool(automation.workflows) if automation is not None else True,
+            workflows=workflows,
         )
     return Observed(
         pull=pull,
@@ -436,6 +479,7 @@ def observe(
         reviews=reviews,
         automation=automation,
         repo=found["repo"],
+        tip=tip,
         errors=tuple(errors),
         retry_after=max(named) if named else None,
     )
@@ -446,9 +490,10 @@ def check(
     expected: Expected,
     *,
     results: Callable[..., ciwait.Results] = ciwait.read_once,
+    scope: Callable[[Automation, PullRequest], Scope] | None = None,
 ) -> tuple[Decision, Observed]:
     """Read fresh facts and decide."""
-    observed = observe(github, expected, results=results)
+    observed = observe(github, expected, results=results, scope=scope)
     return decide(expected, observed), observed
 
 
@@ -460,6 +505,7 @@ def record(decision: Decision, observed: Observed) -> dict[str, Any]:
         "pull": {key: value for key, value in observed.pull.to_dict().items() if key not in ("title", "body")}
         if observed.pull is not None
         else None,
+        "tip": observed.tip,
         "rules": observed.rules.to_dict() if observed.rules is not None else None,
         "results": observed.results.to_dict() if observed.results is not None else None,
         "reviews": [asdict(review) for review in observed.reviews] if observed.reviews is not None else None,

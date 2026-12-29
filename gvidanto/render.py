@@ -1412,6 +1412,10 @@ def _phase_status(state: dict[str, Any], phase_id: Any, title: Any) -> list[str]
     lines.append(f"- Merge: {_merge_line(record.get('merge'))}")
     after = record.get("post_merge")
     lines.append(f"- Check after the merge: {_verification_line(_after_merge(after)) if isinstance(after, dict) else 'none'}")
+    if _dict(record.get("merge")).get("accepted") is not None:
+        lines.append("- Merged without a remote result of the pull request, on the owner's answer")
+    if _dict(after).get("target_checks") == "not_confirmed":
+        lines.append("- Target checks not confirmed: the owner had the phase recorded as done without their result")
     planned = next((phase for phase in _phases(state) if phase.get("id") == phase_id), {})
     items = [_line(item) for item in _list(planned.get("post_merge")) if _line(item)]
     if isinstance(after, dict) and after.get("status") == "ABSENT" and items:

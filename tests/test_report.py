@@ -62,6 +62,14 @@ def setUpModule() -> None:
     _SANDBOX.update(demo=base / "demo" / "project", handover=base / "handover" / "second" / "project")
 
 
+def record_before_schema_9(record: dict) -> None:
+    """Take from a phase record what schema 9 added."""
+    record.pop("accepted")
+    for name, key in (("merge", "accepted"), ("post_merge", "target_checks")):
+        if record[name] is not None:
+            record[name].pop(key)
+
+
 class Scenarios(unittest.TestCase):
     """Tests on the records of the demo and of the handover scenario."""
 
@@ -995,6 +1003,7 @@ class ReviewRoundFourTest(RecordsCase):
             record.pop("waiting")
             record.pop("routing")
             record.pop("review_limit")
+            record_before_schema_9(record)
             record.pop("technical")
             record.pop("experiments")
         snapshot["files"]["state.json"] = json.dumps(state).encode()
@@ -1193,6 +1202,7 @@ class ReviewRoundFiveTest(RecordsCase):
             record.pop("waiting")
             record.pop("routing")
             record.pop("review_limit")
+            record_before_schema_9(record)
             record.pop("technical")
             record.pop("experiments")
         snapshot["files"]["state.json"] = json.dumps(state).encode()

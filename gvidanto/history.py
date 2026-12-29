@@ -53,7 +53,7 @@ CATCH_UP = 20
 
 #: The journal entries after which the folder of a run is brought up to date: its start, its plan, the end of
 #: a phase and every change of what it waits for, which includes its end.
-MILESTONES = frozenset({"run_started", "plan_recorded", "phase_done", "wait_changed"})
+MILESTONES = frozenset({"run_started", "plan_recorded", "phase_done", "wait_changed", "recorded_after_close"})
 
 _FOLDER = re.compile(r"^([0-9]{4}-[0-9]{2}-[0-9]{2})_([a-z0-9][a-z0-9-]{0,47})\Z")
 _UNSAFE = re.compile(r"[^A-Za-z0-9-]+")

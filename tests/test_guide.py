@@ -294,9 +294,37 @@ class OwnerActionTest(unittest.TestCase):
         self.assertTrue(found[0].endswith(
             f'gvidanto.py" answer --repo "${{CLAUDE_PROJECT_DIR}}" --session session-1 fix --revision 3 '
             f"--result-file {result} --json"))
+        # One answer does allow a merge, and the Manager says so instead of the opposite.
+        merging = {**inputs, "answer_choices": {"accept-unreported": "merged"}, "answer_args": {
+            "accept-unreported": ["answer", "accept-unreported", "--revision", "3", "--result-file", result, "--json"]}}
+        text = "\n".join(guide.for_action(make("ESCALATE", merging, phase_id="P1")))
+        self.assertNotIn("allows no merge", text)
+        self.assertIn("lets the pull request be merged without a remote result, once", text)
         # A command that cannot be trusted is not shown: the Manager builds none itself.
         inputs["answer_args"] = {"fix": ["answer", "fix; rm -rf .", "--json"]}
         lines = guide.for_action(make("ESCALATE", inputs, phase_id="P1"))
+        self.assertEqual(command_lines(lines), [])
+        self.assertIn("Nothing can be submitted for this stop in this version.", lines)
+
+    def test_a_right_that_ended_is_given_again_only_for_a_real_message(self) -> None:
+        """D-131: the command names one right; the Manager never renews one itself."""
+        result = ".gvidanto/run/demo-1/results/renew-4.json"
+        inputs = {
+            "evidence": [], "recommendation": "r", "question": "q", "resume_rechecks": True,
+            "renew_file": "/work/example reports/" + result,
+            "renew_args": {"merge": ["renew", "merge", "--revision", "3", "--result-file", result, "--json"]},
+        }
+        lines = guide.for_action(make("ESCALATE", inputs, phase_id="P1"), session="session-1")
+        text = "\n".join(lines)
+        self.assertIn("never renew a right on your own", text)
+        self.assertIn("ask whether, and until when", text)
+        self.assertIn("when the user named neither, ask", text)
+        self.assertIn("/gvidanto:resume checks again", text)
+        (found,) = command_lines(lines)
+        self.assertTrue(found.startswith("Only when the user gives the right merge again in a real message"))
+        self.assertTrue(found.endswith(f"--session session-1 merge --revision 3 --result-file {result} --json"), found)
+        inputs["renew_args"] = {"merge": ["renew", "merge; rm -rf .", "--json"]}
+        lines = guide.for_action(make("ESCALATE", {**inputs, "resume_rechecks": False}, phase_id="P1"))
         self.assertEqual(command_lines(lines), [])
         self.assertIn("Nothing can be submitted for this stop in this version.", lines)
 

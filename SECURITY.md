@@ -44,7 +44,9 @@ a late event of the session that still holds the run cannot be told from a
 fresh one; and the settings are ordinary files, which any process with
 unrestricted shell access under your account, a session you allowed to run
 arbitrary commands included, can edit. The skills pre-approve fixed lists of
-the launcher's commands, not the whole launcher; only `/gvidanto:config`
+the launcher's commands, not the whole launcher. A right that ended is given
+again only through the `resume` skill, on your words, and never by a wake-up,
+a setting or an agent; only `/gvidanto:config`
 pre-approves `config`, and none pre-approves `limit`, which any session may run
 and which ends the lease of the session that holds the run whenever it makes
 the run wait. What the Manager reports about a refused model goes through

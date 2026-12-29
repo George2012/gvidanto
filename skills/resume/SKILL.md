@@ -19,6 +19,9 @@ allowed-tools:
   - Bash(python3 "${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py" answer *)
   - Bash(python "${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py" answer *)
   - Bash(py -3 "${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py" answer *)
+  - Bash(python3 "${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py" renew *)
+  - Bash(python "${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py" renew *)
+  - Bash(py -3 "${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py" renew *)
   - Bash(python3 "${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py" order *)
   - Bash(python "${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py" order *)
   - Bash(py -3 "${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py" order *)
@@ -124,6 +127,9 @@ Rules that hold for every action:
 - "Decide the technical details yourself" delegates product questions only.
   It never grants a right such as pushing, merging, deployment, paid services
   or background work.
+- A right that ended is given again only by the user, in a real message that
+  names it and says until when, or that it has no end. "Continue" or "go on"
+  is not one.
 - When the module rejects a submission, show the reason. Do not edit the
   state files and do not retry with invented content.
 - An agent action may name a model (`inputs.model`): pass it to the agent

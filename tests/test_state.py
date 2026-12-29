@@ -156,6 +156,7 @@ def phase_record(stage: str = "READY") -> dict:
         "waiting": None,
         "routing": None,
         "review_limit": None,
+        "accepted": None,
         "technical": None,
         "experiments": [],
     }
@@ -240,6 +241,7 @@ class ValidFormsTest(Base):
                 value["execution"]["phases"]["P1"]["merge"] = {
                     "head": SHA_A, "base": SHA_B, "method": None, "merge_sha": None, "merged_at": None,
                     "external": False,
+                    "accepted": None,
                 }
             state.validate_state(value)
         for wait in ("NEEDS_OWNER", "WAIT_PERMISSION", "WAIT_CHECKS", "WAIT_EXTERNAL_REVIEW", "WAIT_LIMIT",
@@ -740,6 +742,9 @@ class ExecutionTest(Base):
             ("pending_fix", [], ".pending_fix:"),
             ("routing", "simple", ".routing:"),
             ("review_limit", 0, ".review_limit:"),
+            ("accepted", True, ".accepted:"),
+            ("accepted", {"stop": "loop", "n": 1, "head": "a" * 40}, ".accepted:"),
+            ("accepted", {"stop": "checks_unreported", "n": 0, "head": "a" * 40}, ".accepted:"),
         )
         for key, bad, fragment in cases:
             with self.subTest(key=key, bad=bad):
@@ -1252,6 +1257,11 @@ EARLIER_LIMITS = {"same_error": 2, "fix_rounds": 3, "after_analysis": 1}
 def before_schema_9(value: dict) -> dict:
     """``value`` without the fields schema 9 added: technical attempts, experiments, how experts are asked, the history."""
     value.pop("history", None)
+    execution = value.get("execution")
+    for item in (execution.get("phases") or {}).values() if isinstance(execution, dict) else ():
+        item.pop("accepted", None)
+        (item.get("merge") or {}).pop("accepted", None)
+        (item.get("post_merge") or {}).pop("target_checks", None)
     if isinstance(value.get("policy"), dict) and isinstance(value["policy"].get("recovery"), dict):
         for key in ("intervals", "long_interval_minutes", "max_wait_days", "reset_margin_minutes"):
             value["policy"]["recovery"].pop(key, None)
@@ -1731,8 +1741,8 @@ class OperationsAndLeaseTest(Base):
         value["prep"] = "EXEC"
         value["plan"] = two_phase_plan()
         merge = {"head": "a" * 40, "base": "b" * 40, "method": "squash", "merge_sha": "c" * 40,
-                 "merged_at": NOW, "external": False}
-        checked = {"status": "PASS", "target_sha": "c" * 40, "file": None, "at": NOW, "checks": [], "reason": None}
+                 "merged_at": NOW, "external": False, "accepted": None}
+        checked = {"status": "PASS", "target_sha": "c" * 40, "file": None, "at": NOW, "checks": [], "reason": None, "target_checks": None}
         record = phase_record("DONE")
         record.update(merge=merge, post_merge=checked)
         value["execution"] = {"current": "P1", "phases": {"P1": record}}

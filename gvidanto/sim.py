@@ -24,7 +24,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
-from gvidanto import ghapi, proc, workspace
+from gvidanto import ciwait, ghapi, proc, workspace
 from gvidanto.errors import (
     Conflict,
     GitError,
@@ -44,11 +44,13 @@ from gvidanto.github import (
     Comment,
     CommitStatus,
     Comparison,
+    Job,
     MergeResult,
     PullRequest,
     RepoFacts,
     RequiredCheck,
     Review,
+    WorkflowRun,
 )
 from gvidanto.gitio import Git, is_branch_name
 from gvidanto.textutil import read_json, write_json_atomic
@@ -73,7 +75,11 @@ _FACT_TYPES: dict[str, type] = {
     "statuses": dict,
     "rules": dict,
     "automation": dict,
+    "workflow_runs": dict,
+    "jobs": dict,
 }
+#: Sections a facts file of an earlier version does not have; they are empty then.
+_LATER_FACTS = ("workflow_runs", "jobs")
 #: What a test may set on a pull request beyond its stored record.
 _PULL_EXTRAS = {
     "mergeable": (bool, type(None)),
@@ -84,6 +90,8 @@ _PULL_EXTRAS = {
     # Who opened the pull request, and the repository of its head: a fork or a stranger for tests.
     "author": (str,),
     "head_repo": (str,),
+    # The base commit the pull request names, when GitHub has not moved it with the branch.
+    "base_sha": (str,),
 }
 #: Who the simulator's own merges are made by.
 MERGER_NAME = "GitHub Simulator"
@@ -211,7 +219,7 @@ class SimGitHub:
             head_ref=record["head_ref"],
             head_sha=str(shas["head_ref"]),
             base_ref=record["base_ref"],
-            base_sha=str(shas["base_ref"]),
+            base_sha=str(extras.get("base_sha", shas["base_ref"])),
             title=record["title"],
             body=record["body"],
             html_url=f"simulated://pulls/{record['number']}",
@@ -245,7 +253,10 @@ class SimGitHub:
             if approved < rules.required_approvals or any(item.state == "CHANGES_REQUESTED" for item in latest.values()):
                 return "blocked"
         if rules.required_checks:
-            runs, statuses = self._check_runs(head_sha), self._statuses(head_sha)
+            made = self._workflow_runs(head_sha)
+            jobs = [job for run in made for job in self._jobs(run.id)]
+            runs = ciwait.counting(self._check_runs(head_sha), made, jobs)[0]
+            statuses = self._statuses(head_sha)
             for check in rules.required_checks:
                 by_run = any(
                     run.name == check.context and (check.app_id is None or run.app_id == check.app_id)
@@ -369,6 +380,11 @@ class SimGitHub:
         repo = self._made(RepoFacts, self._facts()["repo"], "repo")
         if method not in repo.allowed_merge_methods():
             raise NotMergeable(f"{method} merges are not allowed on this repository", status=405)
+        rules = self._rules(record["base_ref"], self._facts()["rules"].get(record["base_ref"], {}))
+        if (rules.merge_methods is not None and method not in rules.merge_methods) or (
+            rules.linear_history and method == "merge"
+        ):
+            raise NotMergeable(f"Repository rule violations found: {method} merges are not allowed", status=405)
         extras = dict(self._facts()["pulls"].get(str(number), {}))
         if extras.get("mergeable") is False:
             raise NotMergeable("Pull Request is not mergeable", status=405)
@@ -488,7 +504,7 @@ class SimGitHub:
         checks = stored.pop("required_checks", [])
         if not isinstance(checks, list):
             raise ValidationError(f"the simulator file is damaged: {self.facts_file}", problems=["rules: required_checks"])
-        for key in ("required_deployments", "unknown", "unreadable"):
+        for key in ("required_deployments", "unknown", "unreadable", "merge_methods"):
             if key in stored:
                 stored[key] = tuple(stored[key]) if isinstance(stored[key], list) else stored[key]
         stored["required_checks"] = tuple(self._made(RequiredCheck, item, "rules") for item in checks)
@@ -497,7 +513,7 @@ class SimGitHub:
     def automation(self) -> Automation:
         self._enter("automation", {})
         stored = dict(self._facts()["automation"])
-        for key in ("workflows", "environments", "unreadable"):
+        for key in ("workflows", "environments", "unreadable", "workflow_paths", "disabled_paths"):
             if isinstance(stored.get(key), list):
                 stored[key] = tuple(stored[key])
         return self._made(Automation, stored, "automation")
@@ -508,13 +524,27 @@ class SimGitHub:
         return self._check_runs(sha)
 
     def _check_runs(self, sha: str) -> list[CheckRun]:
-        latest: dict[tuple[int | None, str], CheckRun] = {}
-        for item in self._facts()["check_runs"].get(sha, []):
-            run = self._made(CheckRun, {**item, "head_sha": sha} if isinstance(item, dict) else item, "check_runs")
-            key = (run.app_id, run.name)
-            if key not in latest or latest[key].id < run.id:
-                latest[key] = run
-        return sorted(latest.values(), key=lambda run: (run.name, run.id))
+        runs = [
+            self._made(CheckRun, {**item, "head_sha": sha} if isinstance(item, dict) else item, "check_runs")
+            for item in self._facts()["check_runs"].get(sha, [])
+        ]
+        return sorted(runs, key=lambda run: (run.name, run.id))
+
+    def list_workflow_runs(self, sha: str) -> list[WorkflowRun]:
+        self._enter("list_workflow_runs", {"sha": sha})
+        self._require_sha(sha)
+        return self._workflow_runs(sha)
+
+    def _workflow_runs(self, sha: str) -> list[WorkflowRun]:
+        runs = [self._made(WorkflowRun, item, "workflow_runs") for item in self._facts()["workflow_runs"].get(sha, [])]
+        return sorted(runs, key=lambda run: run.id)
+
+    def list_jobs(self, run_id: int) -> list[Job]:
+        self._enter("list_jobs", {"run_id": run_id})
+        return self._jobs(run_id)
+
+    def _jobs(self, run_id: int) -> list[Job]:
+        return [self._made(Job, item, "jobs") for item in self._facts()["jobs"].get(str(run_id), [])]
 
     def list_statuses(self, sha: str) -> list[CommitStatus]:
         self._enter("list_statuses", {"sha": sha})
@@ -577,12 +607,16 @@ class SimGitHub:
                 "statuses": {},
                 "rules": {},
                 "automation": {},
+                "workflow_runs": {},
+                "jobs": {},
             }
         try:
             data = read_json(self.facts_file)
         except (OSError, ValueError) as exc:
             raise ValidationError(f"the simulator file cannot be read: {self.facts_file}: {exc}") from exc
         problems: list[str] = []
+        if isinstance(data, dict):
+            data = {**{key: {} for key in _LATER_FACTS}, **data}
         if not isinstance(data, dict) or set(data) != set(_FACT_TYPES):
             problems.append("expected an object with the keys " + ", ".join(sorted(_FACT_TYPES)))
         else:
@@ -594,7 +628,7 @@ class SimGitHub:
             if not problems and data["next_id"] < 1:
                 problems.append("next_id: expected a positive whole number")
             if not problems:
-                for key in ("comments", "reviews", "check_runs", "statuses"):
+                for key in ("comments", "reviews", "check_runs", "statuses", *_LATER_FACTS):
                     if not all(isinstance(items, list) for items in data[key].values()):
                         problems.append(f"{key}: expected lists")
                 for key in ("pulls", "rules"):
@@ -680,6 +714,25 @@ class SimGitHub:
         facts["check_runs"][sha] = stored
         write_json_atomic(self.facts_file, facts)
 
+    def set_workflow_runs(self, sha: str, runs: list[dict[str, Any]], jobs: list[dict[str, Any]] | None = None) -> None:
+        """The workflow runs of one commit, and the jobs of all their attempts.
+
+        A job's ``id`` is the id of its check run, as on GitHub.
+        """
+        self._require_sha(sha)
+        for item in runs:
+            self._made(WorkflowRun, item, "workflow_runs")
+        kept: dict[str, list[dict[str, Any]]] = {str(item["id"]): [] for item in runs}
+        for item in jobs or []:
+            made = self._made(Job, item, "jobs")
+            if str(made.run_id) not in kept:
+                raise UsageError(f"a job names the workflow run {made.run_id}, which is not among the given ones")
+            kept[str(made.run_id)].append(dict(item))
+        facts = self._facts()
+        facts["workflow_runs"][sha] = [dict(item) for item in runs]
+        facts["jobs"].update(kept)
+        write_json_atomic(self.facts_file, facts)
+
     def set_statuses(self, sha: str, statuses: list[dict[str, Any]]) -> None:
         self._require_sha(sha)
         for item in statuses:
@@ -694,19 +747,24 @@ class SimGitHub:
         stored["required_checks"] = [
             item.to_dict() if isinstance(item, RequiredCheck) else item for item in stored.get("required_checks", [])
         ]
-        for key in ("required_deployments", "unknown", "unreadable"):
-            if key in stored:
+        for key in ("required_deployments", "unknown", "unreadable", "merge_methods"):
+            if stored.get(key) is not None:
                 stored[key] = list(stored[key])
         self._rules(branch, stored)  # a rule set that cannot be read back is refused before it is stored
         self._change("rules", branch, stored)
 
     def set_automation(self, *, workflows: list[str] | None = None, environments: list[str] | None = None,
-                       deployments: bool = False, unreadable: list[str] | None = None) -> None:
+                       deployments: bool = False, unreadable: list[str] | None = None,
+                       workflow_paths: list[str] | None = None, disabled_paths: list[str] | None = None,
+                       actions_enabled: bool | None = None) -> None:
         stored = {"workflows": list(workflows or []), "environments": list(environments or []), "deployments": deployments,
-                  "unreadable": list(unreadable or [])}
+                  "unreadable": list(unreadable or []), "workflow_paths": list(workflow_paths or []),
+                  "disabled_paths": list(disabled_paths or []), "actions_enabled": actions_enabled}
         self._made(Automation, {**stored, "workflows": tuple(stored["workflows"]),
                                 "environments": tuple(stored["environments"]),
-                                "unreadable": tuple(stored["unreadable"])}, "automation")
+                                "unreadable": tuple(stored["unreadable"]),
+                                "workflow_paths": tuple(stored["workflow_paths"]),
+                                "disabled_paths": tuple(stored["disabled_paths"])}, "automation")
         self._change("automation", None, stored)
 
     def add_review(self, number: int, state: str, *, user: str | None = None, commit_id: str | None = None) -> Review:

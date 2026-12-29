@@ -597,7 +597,11 @@ class RecoveryTest(Scenario):
         self.assertIn("push", result.action["reason"])
         self.assertEqual(self.pulls(), [])
         self.assertEqual(self.branches(self.origin), ["main"])
-        self.assertFalse(result.action["inputs"]["resume_rechecks"])
+        # The owner may give each of them again (D-131); until then every look finds the same stop.
+        self.assertEqual(list(result.action["inputs"]["renew_args"]), ["push", "pull_request"])
+        result = self.note(self.engine().resume())
+        self.assertTrue(result.action["reason"].startswith(BLOCKS["right_ended"].reason), result.action["reason"])
+        self.assertEqual(self.branches(self.origin), ["main"])
 
     def test_nothing_is_published_where_a_push_may_start_a_deployment(self) -> None:
         """Review round 2, F5: a pushed branch may start a deployment; that needs the right to deploy."""
