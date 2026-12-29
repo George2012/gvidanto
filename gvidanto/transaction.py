@@ -469,11 +469,18 @@ def run(
         journal["state"] = DONE
         _journal(base, journal)
     except (Exception, KeyboardInterrupt, SystemExit) as error:
-        _undo(project, tidy)
+        try:
+            _undo(project, tidy)
+        except OSError as again:
+            # The way back writes as well. What is kept stays, and the next command finishes from there.
+            raise TransactionError(
+                f"the {action} did not end, and could not be rolled back now ({again.strerror or type(again).__name__}): "
+                "the next install-fallback or uninstall-fallback does it, or doctor --fix. The files as they were are "
+                f"kept in {DIRECTORY}/{_OLD}" + writing.advice(again)) from error
         if isinstance(error, OSError):
             raise TransactionError(
                 f"the {action} failed ({error.strerror or type(error).__name__}) and was rolled back; every file is "
-                "as it was") from error
+                "as it was" + writing.advice(error)) from error
         raise
     return _clear(project, journal, set(unwanted), tidy)
 

@@ -14,6 +14,7 @@ directory is ever read to decide anything about a run.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import secrets
@@ -172,14 +173,16 @@ def put_aside(
         folder.rmdir()
         failed = {"code": code, "not_moved": was, "done": False, "why": error.strerror or type(error).__name__}
         if {key: value for key, value in _last(root).items() if key != "at"} != failed:
-            log(root, failed, clock)
+            with contextlib.suppress(OSError):  # the disk may be full: the move that failed is what is reported
+                log(root, failed, clock)
         raise
     if seen is not None and target.read_bytes() != seen:
         locks.put_back(target, path)
         about.unlink(missing_ok=True)
         folder.rmdir()
         raise GvidantoError("it changed hands")
-    log(root, entry, clock)
+    with contextlib.suppress(OSError):  # it is moved, and ``about.json`` beside it says the same
+        log(root, entry, clock)
     return target
 
 

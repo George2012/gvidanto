@@ -1115,7 +1115,9 @@ def _main(argv: Sequence[str] | None) -> int:
     except OSError as exc:
         # A full or read-only disk, a missing right: a fault of the place the module writes to, not of the module.
         # What was stored before it stays; the path is not named, as it may hold a private name.
-        message = f"{exc.strerror or type(exc).__name__}; nothing more was done"
+        from gvidanto import writing
+
+        message = f"{exc.strerror or type(exc).__name__}; nothing more was done{writing.advice(exc)}"
         return _refused(args, "FILE_SYSTEM", message, f"gvidanto: FILE_SYSTEM: {message}\n")
     except Exception as exc:  # noqa: BLE001 - last line of defence for a CLI
         _complain(f"gvidanto: internal error: {type(exc).__name__}: {exc}\n")
