@@ -400,7 +400,7 @@ class LocalStore:
             if project_id in index["archived"] or taken and not beginning.unfinished(directory):
                 raise StoreConflict(f"the project identifier {project_id!r} is already used; choose another one")
             if taken:
-                beginning.clear(self.root, directory, self._clock)
+                beginning.clear(self.root, directory, lambda: now)
             index = {
                 "schema": INDEX_SCHEMA,
                 "target": fresh["repo"]["target"],
