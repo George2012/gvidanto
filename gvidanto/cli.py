@@ -332,7 +332,8 @@ def build_parser() -> argparse.ArgumentParser:
         "is. For a commit or a merge somebody else made: accept goes on from exactly the commit the stop names. For a "
         "merged phase whose checks of the target branch never came: accept-unconfirmed records it as done with that "
         "said, never over a failed check. For a reviewed pull request no remote check reported on: accept-unreported "
-        "lets it be merged without a remote result, once. No answer approves a change, allows a merge, drops a finding or grants a right.",
+        "lets it be merged without a remote result, once, on its review and the agreed local checks, where the owner gave "
+        "the right to merge. It is the only answer that allows a merge. No answer approves a change, drops a finding or grants a right.",
     )
     cmd.add_argument("choice", choices=ANSWER_CHOICES, help="what the owner decided")
     cmd.add_argument("--revision", metavar="N", required=True, type=_revision, help="the revision of the stop")
@@ -1066,10 +1067,21 @@ def _refused(args: argparse.Namespace | None, code: str, message: str, text: str
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    from gvidanto import locks
+    from gvidanto.store import LocalStore
+
     _configure_streams()
+    LocalStore.landed = None
     try:
         with proc.cancellable():
-            return _main(argv)
+            code = _main(argv)
+            for path in locks.kept():  # the work is done and stored: this is no failure of the command
+                _complain(
+                    f"gvidanto: note: the lock file {path.name} could not be removed, because another program has it open or it "
+                    "is protected. What this command did and answered stands, do not repeat it. The next command removes "
+                    "the file; if it says that it cannot, close the program that holds it.\n"
+                )
+            return code
     except KeyboardInterrupt as exc:
         # Every program the command had started is stopped by now (gvidanto.proc). What was stored stays
         # as it was: the next call reads it again, as after any interruption.
@@ -1117,7 +1129,13 @@ def _main(argv: Sequence[str] | None) -> int:
         # What was stored before it stays; the path is not named, as it may hold a private name.
         from gvidanto import writing
 
-        message = f"{exc.strerror or type(exc).__name__}; nothing more was done{writing.advice(exc)}"
+        from gvidanto.store import LocalStore
+
+        saved = LocalStore.landed
+        done = "nothing more was done" if saved is None else (
+            f"the run was saved at revision {saved[1]} before that, and only what comes after it is missing. Look at the "
+            "status before you repeat anything")
+        message = f"{exc.strerror or type(exc).__name__}; {done}{writing.advice(exc)}"
         return _refused(args, "FILE_SYSTEM", message, f"gvidanto: FILE_SYSTEM: {message}\n")
     except Exception as exc:  # noqa: BLE001 - last line of defence for a CLI
         _complain(f"gvidanto: internal error: {type(exc).__name__}: {exc}\n")

@@ -584,7 +584,7 @@ def _existing_run_options(state: dict[str, Any], *, branch: str | None = None, s
         )
     return (
         text + ". To carry out the new request instead, the owner says that this run is to be closed, then starts "
-        f"again: with --store-branch to keep the new task on {branch}, or in a separate clone to keep it local. "
+        f"again: with --store branch (typed as /gvidanto:start --store-branch) to keep the new task on {branch}, or in a separate clone to keep it local. "
         "Closing deletes nothing."
     )
 
@@ -999,7 +999,8 @@ class Engine(recovering.Recovery, Holding, PlanFlow, Evidence, Merging, Updating
         # A new task is kept where its own request says (D-115). That a checkout holds the runs of a
         # service branch never sends a task there, and local files are not mixed into that copy.
         if isinstance(self.store, BranchStore) and wanted["store"] != "branch":
-            choice = "" if wanted["simulate"] else "start it with --store-branch to keep this task on that branch, or "
+            choice = "" if wanted["simulate"] else (
+                "start it with --store branch (typed as /gvidanto:start --store-branch) to keep this task on that branch, or ")
             raise StateError(
                 f"this checkout holds the runs of the service branch {self.store.branch}, and a new task goes there "
                 f"only when its own request asks for it: nothing was started or written. To go on, {choice}start "

@@ -1623,7 +1623,7 @@ class Doctor:
         if name in existing:
             detail = f"{name} exists: an earlier run can be resumed"
         else:
-            detail = f"{name} does not exist yet; it is created only by a run started with --store-branch"
+            detail = f"{name} does not exist yet; it is created only by a run started with --store branch (typed as /gvidanto:start --store-branch)"
         report.add(
             Capability(
                 "github.state_branch",

@@ -19,7 +19,7 @@ import re
 import secrets
 import time
 from pathlib import Path
-from typing import Any, Iterable, Iterator
+from typing import Any, ClassVar, Iterable, Iterator
 
 from gvidanto import beginning, history, locks, quarantine, render, runindex, writing
 from gvidanto import lease as leases
@@ -122,11 +122,6 @@ def _create_exclusive(path: Path, data: bytes) -> bool:
     return writing.create(path, data)
 
 
-def _remove(path: Path) -> None:
-    with contextlib.suppress(FileNotFoundError):
-        os.unlink(path)
-
-
 def redacted(value: Any) -> Any:
     """A copy of ``value`` with every text inside it passed through ``redact``."""
     if isinstance(value, str):
@@ -190,6 +185,9 @@ class LocalStore:
     ``root`` is ``<project>/.gvidanto``. Every operation that needs the time
     asks ``clock`` exactly once.
     """
+
+    #: The last revision any store of this process saved, for the message about a fault that comes after it.
+    landed: ClassVar[tuple[str, int] | None] = None
 
     #: A lock older than this was left behind by a writer that died.
     lock_stale_seconds: float = LOCK_STALE_SECONDS
@@ -870,7 +868,7 @@ class LocalStore:
 
     def _stands(self, project_id: str, revision: int) -> None:
         """The state of this change is written: from here on it counts, also when something after it fails."""
-        self.recorded = (project_id, revision)
+        self.recorded = LocalStore.landed = (project_id, revision)
 
     # -- the history of the runs ------------------------------------------------
 
@@ -1099,6 +1097,9 @@ class LocalStore:
         while True:
             try:
                 return self._take_lock(now)
+            except PermissionError as error:  # Windows: somebody reads or removes the file this moment
+                if time.monotonic() >= until or not locks.in_the_way(self.root / LOCK_NAME, error):
+                    raise
             except StoreConflict as busy:
                 if time.monotonic() >= until or self._is_own_lock():
                     raise busy  # a lock of this very process is not given back while it waits
@@ -1121,6 +1122,9 @@ class LocalStore:
             if _create_exclusive(path, data):
                 return token
             raise StoreConflict("another writer holds the lock of the store")
+        ours = locks.adopt(path, seen)
+        if ours is not None:
+            return ours  # given back before, by this process, and something kept the file from being removed
         if not self._is_stale(path, seen, now):
             fields = locks.fields_of(seen)
             since = fields.get("created_at")
@@ -1143,11 +1147,16 @@ class LocalStore:
             if _read_bytes(path) not in (None, seen):
                 raise StoreConflict("another writer took the lock of the store first")
             if not locks.remove_if(path, seen) and _read_bytes(path) is not None:
+                if _read_bytes(path) == seen:
+                    raise StoreConflict(
+                        f"the lock an ended command left ({LOCK_NAME}) cannot be removed: another program has the file open "
+                        "or it is protected. Nothing was written; close that program and run the command again"
+                    )
                 raise StoreConflict("another writer took the lock of the store first")
             if not _create_exclusive(path, data):
                 raise StoreConflict("another writer took the lock of the store first")
         finally:
-            _remove(guard)
+            locks.release(guard, token)
         return token
 
     def _is_stale(self, path: Path, data: bytes, now: str) -> bool:
@@ -1168,7 +1177,5 @@ class LocalStore:
             return False
 
     def _release(self, token: str) -> None:
-        path = self.root / LOCK_NAME
-        data = _read_bytes(path)
-        if data is not None and locks.fields_of(data).get("token") == token:
-            _remove(path)
+        """Give the lock back. What was stored under it stands, so a file that cannot be removed is no error (D-188)."""
+        locks.release(self.root / LOCK_NAME, token)

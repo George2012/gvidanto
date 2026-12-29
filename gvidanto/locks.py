@@ -23,6 +23,7 @@ import os
 import platform
 import secrets
 import sys
+import time
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
@@ -195,6 +196,61 @@ def left_behind(fields: Mapping[str, Any], age: float, stale_seconds: float) -> 
     if who in (LIVE, DEAD):
         return who == DEAD
     return age > (max(stale_seconds, REMOTE_STALE_SECONDS) if who == REMOTE else stale_seconds)
+
+
+#: Pauses between the tries to remove a lock that something else has open for a moment, about two seconds.
+RELEASE_TRIES = (0.0, 0.01, 0.02, 0.05, 0.1, 0.2, 0.4, 0.5, 0.7)
+#: The locks this process gave back and could not remove, by path, each with its token.
+_kept: dict[str, str] = {}
+
+
+def release(path: Path, token: str) -> bool:
+    """Give back the lock ``path`` that this process took with ``token``; ``False`` when its file is still there.
+
+    On Windows a file cannot be removed while a virus scanner or another
+    writer that reads it has it open. That is over in a moment, so it is
+    tried again, and every time only after the file was read and still holds
+    this very token: a lock somebody else took is never touched. It raises
+    nothing, because the work under the lock is done and stored by now. A
+    file that stays is noted (:func:`kept`): this process may take it up
+    again (:func:`adopt`), and for every other one it is the lock of an
+    ended process as soon as this one is over.
+    """
+    for pause in RELEASE_TRIES:
+        time.sleep(pause)
+        try:
+            if fields_of(path.read_bytes()).get("token") != token:
+                break  # it is not ours any more
+            os.unlink(path)
+            break
+        except FileNotFoundError:
+            break
+        except OSError:
+            continue
+    else:
+        _kept[str(path)] = token
+        return False
+    _kept.pop(str(path), None)
+    return True
+
+
+def adopt(path: Path, seen: bytes) -> str | None:
+    """The token of a lock this process gave back and could not remove, which it holds again now; else ``None``."""
+    token = fields_of(seen).get("token")
+    if token is None or _kept.get(str(path)) != token or holder(fields_of(seen)) != LIVE:
+        return None
+    _kept.pop(str(path), None)
+    return str(token)
+
+
+def kept() -> list[Path]:
+    """The locks that were given back and are still there, after one more try for each."""
+    return [path for path, token in [(Path(name), token) for name, token in _kept.items()] if not release(path, token)]
+
+
+def in_the_way(path: Path, error: OSError) -> bool:
+    """Whether ``error`` may only say that a lock is being read or removed this moment, and not that the place is closed."""
+    return isinstance(error, PermissionError) and (os.name == "nt" or os.path.lexists(path))
 
 
 def remove_if(path: Path, seen: bytes) -> bool:

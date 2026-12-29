@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import contextlib
 import io
 import json
@@ -284,6 +285,32 @@ class LauncherTest(unittest.TestCase):
 
 
 class InProcessTest(unittest.TestCase):
+    def test_a_message_names_only_options_the_launcher_takes(self) -> None:
+        """``--store-branch`` belongs to the skill, which hands it on as ``--store branch``; the launcher ends with 2 on it."""
+        with tempfile.TemporaryDirectory() as place:  # no repository: the launcher takes the option and stops later
+            for option in (["--store-branch"], ["--store", "branch"]):
+                with contextlib.redirect_stderr(io.StringIO()) as said, contextlib.redirect_stdout(io.StringIO()):
+                    self.assertNotEqual(cli.main(["start", "--repo", place, "--text", "x", "--session", "s", *option]), 0)
+                self.assertEqual("unrecognized arguments" in said.getvalue(), option == ["--store-branch"])
+        named = []
+        for path in sorted((ROOT / "gvidanto").glob("*.py")):
+            for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+                if isinstance(node, ast.Constant) and isinstance(node.value, str) and "--store-branch" in node.value:
+                    named.append((path.name, node.value.strip()))
+        self.assertEqual({name for name, _ in named}, {"doctor.py", "engine.py"})
+        for name, text in named:
+            with self.subTest(name):
+                self.assertIn("--store branch (typed as /gvidanto:start --store-branch)", text)
+                self.assertEqual(text.count("--store-branch"), 1)
+
+    def test_the_help_of_answer_says_which_answer_allows_a_merge(self) -> None:
+        with contextlib.redirect_stdout(io.StringIO()) as out, self.assertRaises(SystemExit):
+            cli.main(["answer", "--help"])
+        text = " ".join(out.getvalue().split()).replace("accept- ", "accept-")
+        self.assertIn("accept-unreported lets it be merged without a remote result, once", text)
+        self.assertIn("the only answer that allows a merge", text)
+        self.assertNotIn("allows a merge, drops", text)
+
     def test_main_returns_usage_code_without_raising(self) -> None:
         self.assertEqual(cli.main(["doctor", "--bogus"]), cli.EXIT_USAGE)
 

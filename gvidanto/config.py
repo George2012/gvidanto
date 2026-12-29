@@ -1043,11 +1043,6 @@ def _create_exclusive(path: Path, data: bytes) -> bool:
     return writing.create(path, data, mode=0o600)
 
 
-def _remove(path: Path) -> None:
-    with contextlib.suppress(FileNotFoundError):
-        os.unlink(path)
-
-
 def _bytes_of(path: Path) -> bytes | None:
     try:
         with open(path, "rb") as handle:
@@ -1102,10 +1097,17 @@ def _locked(config_home: Path) -> Iterator[None]:
             if _create_exclusive(path, data):
                 break
         except OSError as error:
+            if locks.in_the_way(path, error) and time.monotonic() < deadline:
+                time.sleep(pause)  # Windows: somebody reads or removes the file this moment
+                continue
             raise ConfigError(
                 REFUSED, f"the settings directory cannot be written ({error.strerror or type(error).__name__}); "
                 "nothing was changed" + writing.advice(error)
             ) from None
+        ours = locks.adopt(path, _bytes_of(path) or b"")
+        if ours is not None:
+            token = ours  # given back before, by this process, and something kept the file from being removed
+            break
         if _stale(path):
             seen = _bytes_of(path)
             if _create_exclusive(guard, data):
@@ -1113,7 +1115,7 @@ def _locked(config_home: Path) -> Iterator[None]:
                     if seen is not None and _bytes_of(path) == seen and _stale(path):
                         locks.remove_if(path, seen)
                 finally:
-                    _remove(guard)
+                    locks.release(guard, token)
                 continue
             left = _bytes_of(guard)
             if left is not None and _stale(guard):
@@ -1128,9 +1130,7 @@ def _locked(config_home: Path) -> Iterator[None]:
     try:
         yield
     finally:
-        found = _bytes_of(path)
-        if found is not None and token.encode("utf-8") in found:
-            _remove(path)
+        locks.release(path, token)
 
 
 def _write_private(path: Path, text: str) -> None:
@@ -1209,7 +1209,7 @@ def _store(write: _Write, settings: dict[str, Any], clock: Clock) -> int:
     if trouble is not None or (sha256_bytes(again) if again is not None else None) != write.layer.digest:
         raise ConfigError(CONFLICT, "the settings changed while they were being written; nothing was changed, try again")
     if not settings:
-        _remove(write.path)
+        writing.remove(write.path)
         return 0
     revision = write.layer.revision + 1
     value: dict[str, Any] = {
@@ -1499,7 +1499,7 @@ def reset_layer(
         if detached:
             _detach(write.path, data)
         else:
-            _remove(write.path)
+            writing.remove(write.path)
         result = {
             "ok": True, "action": "reset-layer", "layer": layer, "path": str(write.path), "preview": False,
             "removed": not detached, "detached": detached, "exists": detached, "damaged": found.status != "ok", "state": found.status,

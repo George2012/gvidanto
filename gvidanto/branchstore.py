@@ -55,7 +55,6 @@ from gvidanto.store import (
     STATE_NAME,
     LocalStore,
     _read_bytes,
-    _remove,
 )
 from gvidanto.textutil import dump_json, replace_file, write_text_atomic
 from gvidanto.workspace import REMOTE_TIMEOUT, GitWrite, is_ancestor, is_commit_sha, no_hook_env, store_branch
@@ -444,6 +443,8 @@ class BranchStore(LocalStore):
                 raise
         if self._pending is not None:
             self.recorded = self._pending
+            if self._pending is not None:
+                LocalStore.landed = self._pending
         for name, data in staged.items():
             # The history of this checkout is made after this, by the same rules as in a local store.
             if data is not None and name != history.INDEX and not name.startswith(history.FOLDER + "/"):
@@ -641,7 +642,7 @@ class BranchStore(LocalStore):
                 if any(_read_bytes(self.root / name) not in (None, data) for name, data in self._added.items()):
                     return kept + "its files were changed since"
                 for name in [*self._added, MARKER_NAME, CLAIM_NAME]:
-                    _remove(self.root / name)
+                    writing.remove(self.root / name)
                 self._added = {}
         except StoreConflict:
             return kept + "another session holds the lock of the store"
@@ -684,7 +685,7 @@ class BranchStore(LocalStore):
         known = marker["commit"] if marker is not None else None
         claim = self.root / CLAIM_NAME
         if marker is not None and _read_bytes(claim) not in (None, self._claim):
-            _remove(claim)  # used by a second object: the one that made the copy no longer removes it
+            writing.remove(claim)  # used by a second object: the one that made the copy no longer removes it
         head = self._remote_head()
         if head == known:
             if head is not None:
@@ -774,7 +775,7 @@ class BranchStore(LocalStore):
                 self._added[name] = data
             _write_bytes(self.root / name, data)
         for name in extra:
-            _remove(self.root / name)
+            writing.remove(self.root / name)
             self._added.pop(name, None)
 
     def _local_names(self) -> list[str]:

@@ -84,6 +84,21 @@ def _unlink(path: Path) -> None:
     os.unlink(path)
 
 
+def remove(path: Path) -> None:
+    """Remove ``path``; one that is gone is fine. Tried again for a moment while something has it open, then raised."""
+    for pause in _REMOVE_TRIES:
+        time.sleep(pause)
+        try:
+            _unlink(path)
+            return
+        except FileNotFoundError:
+            return
+        except PermissionError:
+            continue
+    with contextlib.suppress(FileNotFoundError):
+        _unlink(path)
+
+
 def _discard(path: Path) -> None:
     """Remove a file of this process that is not wanted. The error that led here is the one to report."""
     for pause in _REMOVE_TRIES:
@@ -198,4 +213,4 @@ def left(directory: Path, name: str | None = None) -> Iterator[Path]:
             yield path
 
 
-__all__ = ["OLD_SECONDS", "advice", "append", "create", "fill", "left", "replace", "write_all"]
+__all__ = ["OLD_SECONDS", "advice", "append", "create", "fill", "left", "remove", "replace", "write_all"]
