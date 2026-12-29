@@ -23,9 +23,10 @@ import _support
 import _plan_forms as forms
 from _support import FakeRunner, Reply, git_args, real_git
 
-from gvidanto import briefs, intake, plan as planning, planflow, planreview, proc, stagewords, state
+from gvidanto import briefs, intake, plan as planning, planreview, proc, reading, stagewords, state
 from gvidanto.criterion import split_tail
 from gvidanto.errors import SourceMissing, ToolMissing, ValidationError
+from gvidanto.textutil import squeeze
 
 EXAMPLE_TABLE = """The plan for the report export:
 
@@ -1156,7 +1157,9 @@ class PeersTest(unittest.TestCase):
                 with self.subTest(document=entry["name"], title=stage.title):
                     again = intake.detect(text, from_plan_flag=True)
                     kept = [other.criteria for other in again.stages if name in other.title]
-                    self.assertTrue(name in forms.questions(again) or kept == [stage.criteria], forms.shape(again.stages))
+                    question = reading.read(text, file=True, found=again, proposed=again.mode != "PLAN").show()
+                    self.assertTrue(f'"{squeeze(bare)}"' in question or kept == [stage.criteria] or re.search(
+                        rf'(?m)^Phase \d+ \(.*\): "{re.escape(name)}', question) is not None, question)
         self.assertGreater(tried, 250)
 
     HEADS = (("Phase", "Name", "Done when"), ("#", "Phase", "Done when"), ("Stage", "Title", "Acceptance criteria"),
@@ -1751,15 +1754,13 @@ class CorpusTest(unittest.TestCase):
     def _shown(found: intake.Detection) -> tuple[str, str]:
         """What the owner reads in the questions, and what the check of the plan has to give a row for."""
         run = {"detection": found.to_dict(), "counters": {"survey_rounds": 1}, "questions": [], "planning": {"asked": []}}
-        questions = [question["text"] for question, _ in planflow.section_questions(run)]
-        one = planflow.stage_question(run)
         rows = [item["text"] for item in planreview.wanted(run)]
         for peer in run["detection"].get("peers", []):  # as a phase and as text it has the same name in a row
             inside = {"stages": [peer["stage"]], "unread": [{"id": "U1", **item} for item in peer.get("inside", [])]}
             as_phase = [item["text"] for item in planreview.wanted({**run, "detection": inside})]
             rows += as_phase
         run["detection"]["unread"] = run["detection"].get("alternative_unread") or []
-        return "\n".join([*questions, *([one["text"]] if one is not None else [])]), "\n".join(
+        return forms.questions(found), "\n".join(
             [*rows, *(item["text"] for item in planreview.wanted(run))])
 
     #: Tables of phases in which the middle row lost its number: the head, and the rows around it.

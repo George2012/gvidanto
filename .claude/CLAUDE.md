@@ -55,7 +55,7 @@ A Claude Code plugin. The repository root is the plugin root.
 | `state.py`, `store.py`, `branchstore.py`, `render.py` | State schema (9 since 0.5.0); the local store under `<project>/.gvidanto/`; the store on a service branch; the generated `PLAN.md`, `DECISIONS.md`, `STATUS.md`. |
 | `stagewords.py` | The closed word lists by which `intake.py` knows a stage, in many languages. |
 | `criterion.py` | Where a line names its own criterion ("Harvest. Done when: …"): its name and the criterion taken apart, and what only says that something is open (D-182). |
-| `exactplan.py`, `reading.py` | When a supplied plan needs no question: a closed grammar over the source, which asks nothing of `intake.py`; the reading of every other plan shown whole for the owner, its corrections by line, and the entries of what is neither a title nor a criterion (D-182). |
+| `reading.py` | How a supplied plan was read, shown whole for the owner: every line that is neither a title nor a criterion in its own words, what is marked and recommended, the corrections by line, and the entries for the check of the plan (D-182). |
 | `intake.py`, `survey.py`, `plan.py`, `review.py`, `agentio.py` | Mode detection; questions, answers and rights; plan and review-report validation; reading an agent's result. |
 | `briefs.py`, `guide.py` | Texts for the agents and for the Manager. |
 | `workspace.py`, `verify.py` | The allowed Git writes, the phase work tree, clean checkouts; running the agreed checks. |
@@ -129,7 +129,7 @@ round and the ceiling of rounds, `test_engine_plan.py` for the check and the cha
 plan and for what a phase has to show, `test_engine_replan.py` for a change of the
 plan during a review, `test_engine_sections.py` for a phase of a supplied plan no rule reads, `test_engine_updates.py` for a moved target,
 conflicts and what somebody else does to a pull request, `test_engine_shallow.py`
-for a clone that lacks part of the history or of the files, `tests/test_reading.py` for the exact grammar and the reading the owner confirms, `test_engine_records.py` for a journal
+for a clone that lacks part of the history or of the files, `tests/test_reading.py` for the reading the owner confirms, `test_engine_records.py` for a journal
 that was cut off and the copy of a supplied plan, `test_engine_damage.py` for a
 damaged journal, a lost list of runs, a state that was put back, a stale review file and records that cannot be read (`-p "test_engine_*.py"`
 runs all of them);

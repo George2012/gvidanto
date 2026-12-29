@@ -1,7 +1,7 @@
-"""The reading of a supplied plan: exact by a closed grammar, or shown whole so that no line of the source is silent.
+"""The reading of a supplied plan: shown whole, so that no line of the source is silent, and corrected by lines.
 
 The checks here do not ask the module what it recognised. ``silent`` goes
-over the source line by line and looks for each in the text of the question;
+over the source word by word and looks for each in the text of the question;
 the generator of ``_plan_forms.py`` knows the phases by construction. The
 properties also hold when the recognition is taken out or is wrong.
 """
@@ -11,7 +11,6 @@ from __future__ import annotations
 import json
 import random
 import re
-import unicodedata
 import unittest
 from dataclasses import replace
 from pathlib import Path
@@ -22,111 +21,22 @@ import _support  # noqa: F401
 import _plan_forms as forms
 
 from gvidanto import intake, plan as planning, reading
-from gvidanto.exactplan import exact
-from gvidanto.stagewords import CRITERIA_WORDS
 
 
-def bare(text: str) -> str:
-    return "".join(sign for sign in unicodedata.normalize("NFC", text).casefold() if sign.isalnum())
-
-
-LABELS = sorted({bare(word) for word in CRITERIA_WORDS} | {
-    f"{word}criteria" for word in ("", "acceptance", "exit", "success", "completion", "entry")}, key=len, reverse=True)
-
-
-def silent(text: str, shown: str, parts: list[reading.Part]) -> list[str]:
-    """The lines of a source that the question neither shows as a title or a criterion nor names or counts by their line."""
-    lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
-    named = set[int]()
-    for line in shown.split("\n"):
-        for pattern in (r"  (?:text, )?line (\d+): .*, up to line (\d+)$", r"  and \d+ more places, lines (\d+) to (\d+)$",
-                        r"  (?:text, )?line ((\d+)): "):
-            found = re.match(pattern, line)
-            if found is not None:
-                named.update(range(int(found[1]), int(found[2]) + 1))
-    criteria = [bare(said) for part in parts for said, _ in part.criteria]
-
-    def judged(said: str) -> bool:
-        return any(not rest or any(rest in item for item in criteria)
-                   for rest in (said, *(said[len(label):] for label in LABELS if said.startswith(label))))
-
-    missing = []
-    for number, line in enumerate(lines, start=1):
-        words = bare(re.sub(r"<[^<>]*>", " ", line))
-        if not words or number in named:
-            continue
-        if "|" in line and number < len(lines) and re.fullmatch(r"[\s:|+=-]*", lines[number]) and lines[number].strip():
-            continue  # the head of a table
-        cut = {words, re.sub(r"^x?\d{0,3}x?", "", words)}
-        fits = any(map(judged, cut))
-        for part in parts:
-            if part.line == number:
-                heads = {bare(part.label + part.title), bare(part.title), bare(part.label)} - {""}
-                fits = fits or any(judged(re.sub(r"^\d{0,3}", "", said.replace(head, "", 1))) for said in cut for head in heads if head in said)
-        known = {bare(name) for part in parts if part.line == number for name in (part.label + part.title, part.title, part.label)}
-        cells = [bare(cell) for cell in line.strip().strip("|").split("|")]
-        fits = fits or "|" in line and all(cell in ("", *known, *criteria) or cell.isdigit() for cell in cells)
-        if not fits:
-            missing.append(f"{number}: {line}")
-    return missing
+def silent(text: str, question: str) -> list[str]:
+    """The lines of a source with a word that the question does not have. It knows no form and no exception."""
+    words = set(re.findall(r"[^\W_]+", question.casefold()))
+    lines = re.split("\r\n|[\n\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029]", text)
+    return [f"{number}: {line}" for number, line in enumerate(lines, start=1)
+            if not words.issuperset(re.findall(r"[^\W_]+", line.casefold()))]
 
 
 def shown(text: str, found: intake.Detection | None = None) -> reading.Reading | None:
-    """The reading the owner is asked about; ``None`` for a goal and for an exact plan."""
+    """The reading of a text with phases, as they are recognised or as ``found`` says; ``None`` where there are none."""
     found = found or intake.detect(text, from_plan_flag=True)
     if found.mode != "PLAN" and not found.ambiguous:
         return None
-    if found.mode == "PLAN" and not found.ambiguous and not found.peers and reading.is_exact(text, found.stages):
-        return None
     return reading.read(text, file=True, found=found, proposed=found.mode != "PLAN")
-
-
-class ExactTest(unittest.TestCase):
-    EXACT = (
-        "- Phase 1: Soil. Done when: a\n- Phase 2: Planting. Done when: b\n",
-        "# Garden\n\n## Phase 1: Soil\n\nAcceptance criteria:\n\n- a\n\n## Phase 2: Planting\n\n### Acceptance criteria\n\n- [ ] b\n",
-        "**Phase 1: Soil**\n**Done when:** a\n\n**Phase 2: Planting**\n\nDone when: b\n",
-        "Phase 1: Soil (done when: a)\nPhase 2: Planting (done when: b)\n",
-        "| # | Phase | Done when |\n|---|---|---|\n| 1 | Soil | a |\n| 2 | Planting | b |\n",
-        "| Done when | Phase |\n|---|---|\n| a | Phase 1: Soil |\n| b | Phase 2: Planting |\n",
-        "- المرحلة ١: Soil. تم عندما: a\n- المرحلة ٢: Planting. تم عندما: b\n",
-    )
-
-    def test_these_plans_are_exact(self) -> None:
-        for text in self.EXACT:
-            with self.subTest(text=text):
-                self.assertEqual(exact(text), [("Soil", ["a"]), ("Planting", ["b"])])
-
-    def test_one_other_line_anywhere_makes_a_plan_not_exact(self) -> None:
-        lines = ("Harvest", "- Harvest", "- Harvest. Finished when c", "Harvest. Done when: c", "- dig the beds", "We work on it.", "## Harvest",
-                 "**Harvest**", "> Harvest", "<!-- Harvest -->", "```", "* x", "| Harvest | | |", "| 9 | Harvest | c |", "  - Harvest",
-                 "Finished when: c", "1. Harvest", "Harvest:", "\tHarvest", "# Harvest", "Phase 9: Harvest", "- Phase 9: Harvest")
-        for text in self.EXACT:
-            source = text.split("\n")[:-1]
-            for line in lines:
-                for place in range(len(source) + 1):
-                    if place == 0 and line == "# Harvest" and not text.startswith("#"):
-                        continue  # the title line
-                    with self.subTest(text=text, line=line, place=place):
-                        found = exact("\n".join([*source[:place], line, *source[place:]]))
-                        if "Phase 9" in line or "Done when" in line:
-                            self.assertIsNone(found)
-                        if found is not None:  # an item below a label of criteria is one of them
-                            self.assertIn(re.sub(r"^\s*- ", "", line), [item for _, criteria in found for item in criteria])
-
-    def test_no_word_the_grammar_does_not_know_is_passed_over(self) -> None:
-        for text in ("- Phase 1: Soil. Finished when a.\n- Phase 2: Planting. Finished when b.\n", "- Phase 1: Soil\n- Phase 3: Planting\n",
-                     "- Phase 1: Soil - dig\n- Phase 2: Planting - sow\n", "- Phase 1: Soil. Done when: TBD\n- Phase 2: Planting. Done when: b\n",
-                     "- Phase 1: Soil\n- Stage 2: Planting\n", "- Phase 1: Soil\n* Phase 2: Planting\n", "- Phase 1: Soil\n", "",
-                     "| # | Phase | Owner | Done when |\n|---|---|---|---|\n| 1 | Soil | Ann | a |\n| 2 | Planting | Bob | b |\n",
-                     "| # | Phase | Done when |\n|---|---|---|\n| 1 | Soil | a |\n| 2 | Planting | |\n"):
-            self.assertIsNone(exact(text), text)
-
-    def test_an_exact_plan_that_is_recognised_differently_is_not_taken(self) -> None:
-        found = intake.detect(self.EXACT[0])
-        self.assertTrue(reading.is_exact(self.EXACT[0], found.stages))
-        self.assertFalse(reading.is_exact(self.EXACT[0], found.stages[:1]))
-        self.assertFalse(reading.is_exact(self.EXACT[0], [found.stages[0], replace(found.stages[1], criteria=["c"])]))
 
 
 class NothingSilentTest(unittest.TestCase):
@@ -153,15 +63,14 @@ class NothingSilentTest(unittest.TestCase):
         made = shown(text)
         if made is not None:
             said = made.show()
-            self.assertEqual(silent(text, said, made.parts), [])
+            self.assertEqual(silent(text, said), [])
             for number in made.marked:  # by its name, never only by a count
                 self.assertRegex(said, rf"(?m)^  line {number}: ")
         with mock.patch.object(reading, "_marks", return_value=[]):
             for found in self.wrong(text, chance):
                 without = shown(text, found)
                 if without is not None:
-                    self.assertEqual(silent(text, without.show(), without.parts), [])
-                    self.assertEqual(without.marked, {})
+                    self.assertEqual(silent(text, without.show()), [])
         return made is not None
 
     def test_every_line_of_the_corpus_and_of_random_plans_is_shown(self) -> None:
@@ -178,21 +87,6 @@ class NothingSilentTest(unittest.TestCase):
             with self.subTest(text=text):
                 self.nothing_silent(text, chance)
 
-    def test_a_plan_is_exact_only_when_nothing_else_is_in_it(self) -> None:
-        exacts = 0
-        for text in self.corpus():
-            known = exact(text)
-            if known is None:
-                continue
-            exacts += 1
-            words = "".join(bare(title) + "".join(map(bare, criteria)) for title, criteria in known)
-            left = [line for line in text.split("\n") if bare(line) and not any(
-                bare(item) in bare(line) for title, criteria in known for item in (title, *criteria)) and not any(
-                    label in bare(line) for label in LABELS)]
-            self.assertLessEqual(len(left), 1, text)  # the title of the document
-            self.assertTrue(words)
-        self.assertGreater(exacts, 3)
-
     def test_a_name_that_a_criterion_holds_as_well_is_shown(self) -> None:
         text = "- Phase 1: Soil. Done when: a\n- Phase 2: Planting. Done when: the Harvest is in and counted\n\nHarvest\n\ncounted\n"
         made = shown(text)
@@ -200,16 +94,79 @@ class NothingSilentTest(unittest.TestCase):
         for number in (4, 6):
             self.assertRegex(made.show(), rf"(?m)^  (?:text, )?line {number}: ")
 
-    def test_a_long_part_is_cut_with_its_count_and_never_a_marked_line(self) -> None:
-        tasks = "".join(f"- task {number}\n" for number in range(300))
-        peers = "".join(f"## Trial {number}\n\nDone when: t{number}\n\n" for number in range(40))
-        made = shown(f"## Phase 1: A\n\n{tasks}\n{peers}## Phase 2: B\n\nDone when: b\n")
+    def test_nothing_is_folded_and_a_long_list_shares_a_line(self) -> None:
+        tasks = "".join(f"- task {number}\n" for number in range(40))
+        for peer in ("- Harvest", "- **Harvest**", "- Harvest. Finished when it is in", "Harvest", "### Harvest", "> Harvest", "`Harvest`",
+                     "- <Harvest>", "<!-- Harvest -->", "  - Harvest", "| Harvest | x |", "\u2028Harvest", "* Harvest"):
+            for place in (0, 7, 20, 40):
+                lines = tasks.split("\n")
+                text = "\n".join(["## Phase 1: A", "", *lines[:place], peer, *lines[place:], "Done when: a", "", "## Phase 2: B", "", "Done when: b"])
+                with self.subTest(peer=peer, place=place):
+                    made = shown(text)
+                    assert made is not None
+                    said = made.show()
+                    self.assertEqual(silent(text, said), [])
+                    self.assertIn("Harvest", said)
+                    self.assertLess(said.count("\n"), 45)
+
+    def test_a_peer_at_every_place_of_a_plan_with_many_tasks_is_in_the_question(self) -> None:
+        chance, tried = random.Random(33), 0
+        peers = ("## Harvest\n\nFinished when it is in.", "**Harvest**", "**Harvest.** Finished when it is in.", "Harvest", "- Harvest",
+                 "- Harvest. Done when: it is in", "3. Harvest", "  - Harvest", "> Harvest", "<h2>Harvest</h2>", "| Harvest | it is in |",
+                 "After that comes the Harvest.", "- <Harvest>")
+        for form, indent in (("## Phase {}: {}", ""), ("**Phase {}: {}**", ""), ("- Phase {}: {}", "  "), ("Phase {}: {}", "")) * 2:
+            lines = ["# Plan", "", "We do it in steps.", ""]
+            for number, name in enumerate(chance.sample(("Audit", "Theme", "Launch", "Import", "Export"), 3), start=1):
+                lines += [form.format(number, name), ""]
+                lines += [f"{indent}- {chance.choice(('dig', 'test', 'write'))} part {place}" for place in range(chance.randint(15, 20))]
+                lines += ["", f"{indent}Done when: it works", ""]
+            for place in range(len(lines) + 1):
+                text = "\n".join([*lines[:place], "", peers[place % len(peers)], "", *lines[place:]])
+                tried += 1
+                with self.subTest(form=form, place=place):
+                    made = shown(text)
+                    assert made is not None
+                    said = made.show()
+                    self.assertIn("Harvest", said)
+                    self.assertEqual(silent(text, said), [])
+        self.assertGreater(tried, 450)
+
+    def test_only_the_middle_of_a_very_long_line_is_left_out_and_counted(self) -> None:
+        for middle, whole in (("word " * 700, False), ("word " * 350 + "Phase 3: Harvest " + "word " * 350, True),
+                              ("word " * 350 + "Harvest, finished when it is in " + "word " * 350, True)):
+            made = shown(f"## Phase 1: A\n\nIt begins {middle}and ends\n\nDone when: a\n\n## Phase 2: B\n\nDone when: b\n")
+            assert made is not None
+            said = made.show()
+            self.assertEqual("characters are left out here" in said, not whole)
+            self.assertEqual("Harvest" in middle, "Harvest" in said)
+            self.assertTrue("It begins" in said and "and ends" in said)
+
+    def test_a_name_that_says_when_is_marked_below_a_phase_that_has_its_criterion(self) -> None:
+        body = "## Phase 1: Soil\n\nDone when: a\n\n## Phase 2: Planting\n\n- sow\n- water\n\nDone when: b\n\n"
+        for peer in ("**Harvest**\n\nFinished when it is in.", "**Harvest.** Finished when it is in.", "Harvest. Finished when it is in.",
+                     "Harvest\n\nDone when: it is in", "### Harvest\n\nFinished when it is in.", "## Harvest\n\nFinished when it is in.",
+                     "Harvest: finished when it is in.", "- Harvest. Done when: it is in", "3. Harvest. Finished when it is in.",
+                     "<h2>Harvest</h2>\n\nFinished when it is in."):
+            with self.subTest(peer=peer):
+                made = shown(body + peer + "\n")
+                assert made is not None
+                self.assertEqual((sorted(made.marked), made.offered()), ([12], [12]))
+        tasks = "## Phase 1: API\n\n- Endpoint. Done when: it returns 200\n- Docs. Done when: they list it\n\n## Phase 2: B\n\nDone when: b\n"
+        for text in (tasks, body + "We sow by hand. That is all.\n", body.replace("Done when: b", "We are done when the rows are full."),
+                     "Phase 1: Draft\nWrite the draft, done when Ann has read it.\n\nPhase 2: Print\nDone when: b\n"):
+            with self.subTest(text=text):
+                made = shown(text)
+                assert made is not None
+                self.assertEqual(made.marked, {})
+
+    def test_a_criterion_says_what_stands_above_it_and_what_may_hold_more(self) -> None:
+        made = shown("## Phase 1: A\n\nDone when: a\n\n**Harvest**\n\n- cut\n\nDone when: c\n\n## Phase 2: B\n\nDone when: b; Phase 3: X. Done when: x\n")
         assert made is not None
         said = made.show()
-        self.assertIn("  and 288 more places, lines 15 to 302", said)
-        for number in range(40):
-            self.assertIn(f'"## Trial {number}"; its criterion "t{number}"', said)
-        self.assertLess(said.count("\n"), 75)
+        self.assertIn('criterion (line 9): Done when: "c"  <- stands below "**Harvest**", line 5', said)
+        self.assertIn('"b; Phase 3: X. Done when: x" <- may hold more than one', said)
+        self.assertEqual(sorted(made.marked), [5])
+        self.assertTrue(made.doubtful())
 
     def test_a_list_below_a_paragraph_of_its_own_is_shown_and_not_marked(self) -> None:
         made = shown("Build a tracker.\n\n- Phase 1: Model. Done when: a\n- Phase 2: Screen. Done when: b\n\nRules:\n- No services\n- Tests\n")
@@ -260,7 +217,7 @@ class ReachableTest(unittest.TestCase):
                         first = shown(text)
                         assert first is not None
                         tried += 1
-                        self.assertEqual(silent(text, first.show(), first.parts), [])
+                        self.assertEqual(silent(text, first.show()), [])
                         have = [part.line for part in first.parts]
                         first.correct([line for line in places if line not in have], [line for line in have if line not in places], text)
                         self.assertEqual([part.line for part in first.parts], places)
@@ -272,7 +229,7 @@ class ReachableTest(unittest.TestCase):
                                 self.assertEqual(criteria, [said, "and more"] if body == "a list" else [said])  # and no task among them
                             else:
                                 self.assertEqual(criteria, [])
-                        self.assertEqual(silent(text, first.show(), first.parts), [])
+                        self.assertEqual(silent(text, first.show()), [])
                         self.assertEqual({entry["kind"] for entry in first.entries()} - {"besides"}, set())
         self.assertEqual(tried, 384)
 

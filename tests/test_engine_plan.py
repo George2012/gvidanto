@@ -208,7 +208,7 @@ class ReadingTest(PlanScenario):
         result = self.start("Fix it", plan_file="docs/plan.md", plan_mode="generated")
         detection = self.state()["detection"]
         self.assertEqual((result.action["action"], detection["stages"]), ("SURVEY", []))
-        self.assertEqual([item["kind"] for item in detection["unread"]], ["unplaced"])  # named, and no stage
+        self.assertIsNone(detection["reading"])  # no stage, and nothing to ask about
 
     def test_the_owner_may_say_that_it_is_text(self) -> None:
         self.commit_plan(UNSURE)
@@ -220,19 +220,19 @@ class ReadingTest(PlanScenario):
         self.commit_plan(PLAN_FILE.replace("- greet still works\n", "- greet still works\n\nPerformance:\n- it is fast\n"))
         result = self.start("Carry out the plan", plan_file="docs/plan.md")
         with open(result.action["inputs"]["brief_file"], encoding="utf-8") as handle:
-            self.assertIn("U2 (line 12, criteria, stage P1): Performance: it is fast", handle.read())
-        self.assert_refused(ValidationError, lambda: self.submit(result, source_plan_payload()), "(U2) is not answered")
+            self.assertIn("U3 (line 12, criteria, stage P1): Performance: it is fast", handle.read())
+        self.assert_refused(ValidationError, lambda: self.submit(result, source_plan_payload()), "(U3) is not answered")
         plan = source_plan_payload()
         plan["phases"][0]["criteria"].append({"id": "P1-AC3", "text": "it is fast", "origin": "source"})
-        plan["coverage"] = [{"requirement": "U2: speed", "phase": "P1", "criteria": ["P1-AC3"]}]
+        plan["coverage"] = [{"requirement": "U3: speed", "phase": "P1", "criteria": ["P1-AC3"]}]
         invented = copy.deepcopy(plan)
         invented["phases"][0]["criteria"][-1]["text"] = "it is very fast"
         self.assert_refused(ValidationError, lambda: self.submit(result, invented), "has origin source")
         checked = self.submit(result, plan)
         inputs = checked.action["inputs"]
-        self.assertEqual([item["id"] for item in inputs["requirements"]], ["P1", "P1-C1", "P1-C2", "P2", "P2-C1", "U2", "U1"])
+        self.assertEqual([item["id"] for item in inputs["requirements"]], ["P1", "P1-C1", "P1-C2", "P2", "P2-C1", "U3", "U1", "U2"])
         whole = scripted.plan_review(inputs)
-        for name in ("P1", "P2-C1", "U2"):
+        for name in ("P1", "P2-C1", "U3"):
             odd = {**whole, "coverage": [row for row in whole["coverage"] if not row["requirement"].startswith(f"{name}:")]}
             self.assert_refused(ValidationError, lambda: self.submit(checked, odd), f"the requirement {name} is missing")
         odd = copy.deepcopy(whole)

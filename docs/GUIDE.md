@@ -361,19 +361,8 @@ Italian, Polish, Ukrainian, Russian, Chinese, Japanese, Arabic and Hebrew. An or
 like a number ("Final phase: Launch"), and in a table with a column of phases
 every row is one, also a row that only has a name such as "User testing".
 
-A plan you supply is acted on in two cases only. The first: every line of it has
-one certain role. That is so for a plan like
-
-```
-# Garden
-
-- Phase 1: Soil. Done when: the beds are dug
-- Phase 2: Planting. Done when: the seeds are in
-```
-
-or for a table with nothing but the number, the title and the criterion of each
-phase. The second case is every other plan: you are shown once how it was read, and
-you say whether that is right, before anything is planned. Take
+A plan you supply is acted on only after you confirmed how it was read. You are asked
+once, before anything is planned, also when the plan is as plain as can be. Take
 
 ```
 - Phase 1: Soil. Done when: the beds are dug
@@ -388,26 +377,42 @@ Your plan was read as these 2 phases. Is that right?
 Maybe phases of their own, read as text now:
   line 3: "- Harvest. Finished when the crop is counted." (now in phase 2)
 Phase 1 ("Phase 1", line 1): "Soil"
-  criterion (line 1): "the beds are dug"
+  criterion (line 1): Done when: "the beds are dug"
 Phase 2 ("Phase 2", line 2): "Planting"
-  criterion (line 2): "the seeds are in"
+  criterion (line 2): Done when: "the seeds are in"
+  text, line 3 (maybe a phase): "- Harvest. Finished when the crop is counted."
 ```
 
-It holds every phase with its title and its criteria word for word, and by line
-number everything else in your text: tasks and paragraphs in a phase, and what
-stands outside of them. A long part is cut, and the count and the range of its lines
-are said; a line that may be a phase is never cut. You answer with
+It holds every phase with its title and its criteria word for word, and every other
+line of your text in its own words, with its number: tasks, paragraphs, tables, code,
+comments, and what stands outside of the phases. Nothing is left out; a list of more
+than twelve plain items stands on one line, all of them, and only of a line of more
+than 2,000 signs the middle is left out, with the number of signs. A criterion says
+under which name it stands when that is not the title of its phase. Read it. You
+answer with
 
 - "right": the plan has exactly these phases, and all the rest is text;
-- "split", offered when lines are marked: each marked line is a phase of its own;
+- "split", with the numbers of the lines that would begin phases as well. It is
+  offered when marked lines have a criterion or a "when" of their own, or when they are
+  no more than the phases that were read; more lines without one are most likely tasks;
+- "text": these are no phases. Your text is the description of the goal then, every
+  line of it, and the phases are planned after a survey;
 - lines in words, for example `phase: 7, 12; text: 9`: the lines 7 and 12 begin
-  phases, and line 9, read as a phase, is only text;
-- "text", offered when nothing marks the phases for certain: the text has none.
+  phases, and line 9, read as a phase, is only text.
+
+One answer is recommended where the lines say which. "Right" never is while a line is
+marked, or while a title or a criterion "may hold more than one": a further sentence, a
+second "done when", or another numbered phase on the same line. A line is never cut in
+two: give each phase a line of its own in the plan, close the run and start again.
 
 A line that becomes a phase takes along what stands below it, up to the next line
 of its level, with the criteria there. After every change you see the new reading
 once more, until you say that it is right. Only you can say so: "leave it to the
 Manager" is refused for this question, and the run waits for your answer.
+
+A file you give with `--plan` is always shown, also when nothing in it was recognised as
+a phase. So is a request that names numbered stages ("Phase 1", "P1", "M1") in two
+lines or more. Any other request is a goal and raises no such question.
 
 The plan is then held to that reading: its phases in this order, with these titles
 and criteria. A plan that leaves one out, adds one, or puts a criterion into another
@@ -415,13 +420,11 @@ phase is refused. When the Planner is sure that a phase was missed, it names the
 line, and you are asked with the reading that has this phase; you can keep the one
 you confirmed.
 
-The check of the plan gets everything that is neither a title nor a criterion in
-numbered parts and has to say for each where it goes, and the Planner and the
-Implementer get the text of a phase word for word. A criterion that only says "TBD",
-"n/a", "?" or a dash is open: it is named, and never checked as one. A milestone
-above your phases, or a table of times that repeats them in shorter words, adds
-none. A plan file in a form that is not read (Jira, a plan inside a code fence), with
-numbered sections or with names below a heading "Phases" is shown in the same way.
+The check of the plan gets every line that was shown as text, in numbered parts, and has
+to say for each where it goes, and the Planner and the Implementer get the text of a
+phase word for word. A criterion that only says "TBD", "n/a", "?" or a dash is open: it
+is named, and never checked as one. A run that an earlier version started and that has
+no plan yet is shown its reading at its next step; one with a plan goes on as it is.
 
 ### `GOAL`: a goal in your own words
 
@@ -477,8 +480,7 @@ Acceptance criteria:
 The plan is stored word for word, with its identifiers, order and criteria
 (R-PLANMODE-1). Missing technical checks are filled in. When nothing material
 is missing and the work is permitted, there is no introductory survey: you say that
-the plan was read right (this one has a sentence of its own in each phase, so not
-every line is certain), and only the related questions are asked on a gap, a
+the plan was read right, and only the related questions are asked on a gap, a
 conflict or a missing right. A
 dangerous decision of the last phase is asked before the first one starts.
 When the file does not exist, Gvidanto says which source it needs and invents

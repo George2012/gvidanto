@@ -353,6 +353,11 @@ def fingerprint(*parts: str) -> str:
     return sha256_text("\x00".join(parts))[:16]
 
 
+def one_break(text: str) -> str:
+    """The text with every sign that ends a line in some editor as a plain line break, so that nothing hides behind one."""
+    return re.sub("\r\n|[\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029]", "\n", text)
+
+
 def squeeze(text: str) -> str:
     """Collapse every run of white space, so that copies can be compared."""
     return " ".join(text.split())

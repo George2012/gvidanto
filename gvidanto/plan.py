@@ -313,9 +313,9 @@ def source_text(state: dict[str, Any], phase: dict[str, Any]) -> str | None:
 
 
 def confirmed(state: dict[str, Any]) -> bool:
-    """Whether the reading of the supplied plan is certain: exact, or confirmed by the owner. A run started by an earlier
-    version has none."""
-    return (state["detection"].get("reading") or {}).get("confirmed") in ("exact", "owner")
+    """Whether the owner confirmed the reading of the supplied plan. A run of an earlier version that had its plan already
+    has none."""
+    return (state["detection"].get("reading") or {}).get("confirmed") == "owner"
 
 
 def _names_it(title: str, source: str) -> bool:
@@ -342,8 +342,7 @@ def _check_preservation(
     the source leaves out of the work, and what the owner called text
     (``called_text``), becomes no phase unless the owner ``agreed``.
 
-    ``settled``: the reading of the source is exact or the owner confirmed
-    it. Then its phases are the plan's, with their titles, and no other one
+    ``settled``: the owner confirmed the reading of the source. Then its phases are the plan's, with their titles, and no other one
     is added on any ground: only a new reading the owner confirms adds one.
     """
     expected = [stage["id"] for stage in stages]
