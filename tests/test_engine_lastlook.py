@@ -228,6 +228,26 @@ class EndingRightsTest(LongLeaseScenario):
         self.assertEqual((result.action["action"], result.action["inputs"]["base_sha"]), ("REVIEW", moved))
         self.assertFalse(self.pulls()[0]["merged"])
 
+    def test_a_new_end_is_read_as_people_write_it_and_stored_in_one_spelling(self) -> None:
+        with ending("merge"):
+            self.to_gate(self.needs_approval)
+        self.clock.advance(DAY)
+        result = self.note(self.engine().resume())
+        for written, stored in (("2100-1-5T7:03Z", "2100-01-05T07:03:00Z"), ("2100-01-05 07:03 UTC", "2100-01-05T07:03:00Z"),
+                                ("2100-01-05T01:03:00+02:00", "2100-01-04T23:03:00Z"), ("none", None)):
+            with self.subTest(written):
+                store = self.engine().store
+                before = store.load(self.state()["project_id"])
+                self.engine().renew("merge", before["revision"], {"quote": "go on", "expires_at": written})
+                self.assertEqual(self.state()["grants"][-1]["expires_at"], stored)
+                put_back = {**before, "revision": self.state()["revision"]}
+                store.save(put_back, expected_revision=put_back["revision"])
+        revision = self.state()["revision"]
+        for written in ("2100-01-05T07:03:00", "2100-13-05T07:03:00Z", 7):  # no zone, no such month, no text
+            with self.subTest(written):
+                self.assert_refused(ValidationError, lambda: self.engine().renew(
+                    "merge", revision, {"quote": "go on", "expires_at": written}))
+
     def test_a_renewal_is_kept_with_its_words_its_scope_and_its_end(self) -> None:
         with ending("merge"):
             self.to_gate(self.needs_approval)

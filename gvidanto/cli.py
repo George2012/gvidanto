@@ -305,8 +305,9 @@ def build_parser() -> argparse.ArgumentParser:
     cmd.add_argument(
         "--result-file",
         metavar="FILE",
-        help='optional JSON file inside the project that names the language the user writes in now: '
-        '{"language": "..."}',
+        help='optional JSON file inside the project with the language the user writes in now, and, for a review that '
+        'could not judge, the evidence the owner adds in their own words: {"language": "...", "evidence": "..."}, '
+        "each optional",
     )
     _add_store_public(cmd, "the run then goes on")
 
@@ -356,7 +357,7 @@ def build_parser() -> argparse.ArgumentParser:
         help='a JSON file inside the project: {"quote": "the owner\'s words", "expires_at": "the new end, or none"}',
     )
     words.add_argument("--note", metavar="TEXT", help="the owner's words (for use by hand, with --until)")
-    cmd.add_argument("--until", metavar="TIME", help="with --note: the new end in UTC, or none for no end")
+    cmd.add_argument("--until", metavar="TIME", help="with --note: the new end with its time zone (Z for UTC, or an offset such as +02:00), or none for no end")
 
     cmd = _run_parser(
         commands,
