@@ -632,7 +632,9 @@ class UnconfirmedMergeTest(MergeScenario):
                                                               json.dumps(report(self.inputs, "PASS"))))
         self.assertEqual((paused, result.state["wait"], self.record()["stage"]), ([True], "PAUSED", "MERGING"))
         (entry,) = self.merges()
-        self.assertEqual((entry["status"], len(self.events("gate_checked"))), ("intended", 1))
+        # The command says itself that the request never left (D-184).
+        self.assertEqual((entry["status"], entry["error"]), ("failed", "not sent: a pause was requested"))
+        self.assertEqual(len(self.events("gate_checked")), 1)
         return sim
 
     def lost_at_the_request(self) -> Any:
@@ -1292,7 +1294,7 @@ class PauseMergeTest(MergeScenario):
         self.assert_paused_and_untouched(result)
         self.assertNotIn("merge_pull", [call[0] for call in sim.calls])
         (entry,) = self.merges()
-        self.assertEqual((entry["status"], entry["attempts"]), ("intended", 1))
+        self.assertEqual((entry["status"], entry["attempts"]), ("failed", 1))
         self.check_only_resume_ends_it()
         (entry,) = self.merges()
         self.assertEqual((entry["status"], entry["attempts"]), ("done", 2))

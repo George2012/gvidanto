@@ -25,6 +25,7 @@ from _engine_support import (  # noqa: F401  (setUpModule is called by unittest)
     BYE,
     BYE_TEST,
     ROOT,
+    Interrupted,
     MergeScenario,
     plan_payload,
     real_git,
@@ -37,7 +38,7 @@ from _engine_support import (  # noqa: F401  (setUpModule is called by unittest)
 from gvidanto import workspace
 from gvidanto.clock import shifted
 from gvidanto.engine import Engine
-from gvidanto.errors import GvidantoError, LeaseHeld, StoreConflict, TransportError
+from gvidanto.errors import GitError, GvidantoError, LeaseHeld, StoreConflict, TransportError
 from gvidanto.sim import SimGitHub
 
 ONE, TWO, THREE = "session-one", "session-two", "session-three"
@@ -542,6 +543,183 @@ class PublishRaceTest(Races):
 
 class PublishRaceOnABranchTest(PublishRaceTest):
     store_kind = "branch"
+
+
+class AbandonedAttemptTest(Races):
+    """A command begins a write and ends before or while it sends it; the run goes on in another container."""
+
+    store_kind = "branch"
+
+    def prepare(self, *, reviewed: bool) -> None:
+        result = self.answer(self.submit(self.start(), survey_payload(permissions=self.rights)))
+        result = self.submit(self.submit(result, plan_payload(permissions=self.rights)), {})
+        self.assertEqual(result.action["action"], "IMPLEMENT", result.action)
+        for name, text in {"app.py": APP + BYE, "tests/test_bye.py": BYE_TEST}.items():
+            write(Path(result.action["inputs"]["worktree"]) / name, text)
+        self.payload: Any = {"summary": "bye"}
+        if reviewed:
+            result = self.submit(result, self.payload)
+            self.payload = report(result.action["inputs"], "PASS")
+        self.out = result.action
+        self.clone = self.second_checkout()
+
+    def hand_in(self, engine: Engine) -> Any:
+        return engine.submit(self.out["action"], self.out["expected_revision"], json.dumps(self.payload))
+
+    def there(self) -> Engine:
+        """A session in a container that has nothing of the first checkout."""
+        return self.engine(project=self.clone, session=TWO)
+
+    def last(self) -> tuple[str, str, int]:
+        entry = self.state()["operations"][-1]
+        return entry["kind"], entry["status"], entry["attempts"]
+
+    def assert_merged_once(self) -> None:
+        self.assertEqual((self.requests("merge_pull"), len(self.first_parents())), (1, 1))
+
+    @staticmethod
+    def fails(*args: Any, **options: Any) -> Any:
+        raise TransportError("GitHub did not answer")
+
+    def test_the_last_look_before_a_merge_fails(self) -> None:
+        self.prepare(reviewed=True)
+        engine = self.engine()
+        engine._last_look = self.fails
+        with self.assertRaises(TransportError):
+            self.hand_in(engine)
+        self.assertEqual((self.last(), self.state()["technical"]), (("merge", "failed", 1), {}))
+        self.assertIn("not sent", self.state()["operations"][-1]["error"])
+        self.let_the_lease_end()
+        self.assertEqual(self.there().continue_run().action["action"], "NONE")  # a wake-up, no owner
+        self.assert_merged_once()
+
+    def test_a_pause_between_the_intent_of_a_merge_and_its_request(self) -> None:
+        self.prepare(reviewed=True)
+        engine = self.engine()
+        real = engine._last_look
+
+        def look(*args: Any) -> Any:
+            done = real(*args)
+            self.engine(session="a-terminal").pause()
+            return done
+
+        engine._last_look = look
+        self.hand_in(engine)
+        self.assertEqual((self.last(), self.state()["pause_requested"]), (("merge", "failed", 1), True))
+        self.assertEqual(self.requests("merge_pull"), 0)
+        self.let_the_lease_end()
+        self.assertEqual(self.there().resume().action["action"], "NONE")
+        self.assert_merged_once()
+
+    def test_the_look_for_a_pull_request_fails(self) -> None:
+        self.prepare(reviewed=False)
+        engine = self.engine()
+        engine._github._inner.find_pull = self.fails
+        with self.assertRaises(TransportError):
+            self.hand_in(engine)
+        self.assertEqual(self.last(), ("pull_request", "failed", 1))
+        self.let_the_lease_end()
+        real_git(self.clone, "fetch", "--quiet", "origin")
+        self.assertEqual(self.there().continue_run().action["action"], "REVIEW")
+        self.assertEqual(self.requests("create_pull"), 1)
+
+    def test_a_push_and_a_pull_request_that_got_no_answer(self) -> None:
+        for kind in ("push", "pull_request"):
+            with self.subTest(kind=kind):
+                self.setUp()
+                self.prepare(reviewed=False)
+                engine = self.engine()
+                broken = mock.patch.object(workspace, "push_branch", side_effect=GitError("could not resolve host"))
+                if kind == "pull_request":
+                    broken = mock.patch.object(engine._github._inner, "create_pull", side_effect=self.fails)
+                with broken, self.assertRaises(GvidantoError):
+                    self.hand_in(engine)
+                self.assertEqual(self.last(), (kind, "unknown", 1))
+                if kind == "push":
+                    # The commit is in the first container only, which pushes it again at once.
+                    self.assertEqual(self.engine().step().action["action"], "REVIEW")
+                else:
+                    self.let_the_lease_end()
+                    self.assertEqual(self.there().continue_run().action["action"], "REVIEW")
+                self.assertEqual(len(json.loads((self.base / "github" / "pulls.json").read_text())["pulls"]), 1)
+
+    def test_a_container_that_is_gone_while_it_opens_the_pull_request(self) -> None:
+        """Nothing says what it did. After its time the request is made again: GitHub holds one for a branch."""
+        self.prepare(reviewed=False)
+        meeting = Meeting(self.base / "meeting")
+
+        def die(name: str) -> None:
+            meeting.reach("sending")
+            time.sleep(PATIENCE)
+
+        first = self.child(meeting, "first", lambda: self.hand_in(self.engine(before=die)))
+        meeting.wait("sending", "first-done")
+        first.kill()
+        self.assertEqual(self.last(), ("pull_request", "intended", 1))
+        self.let_the_lease_end()
+        real_git(self.clone, "fetch", "--quiet", "origin")
+        early = self.there().resume()
+        self.assertIn("may be on its way until", early.text)
+        self.assertEqual(self.requests("create_pull"), 0)
+        self.clock.advance(1800)
+        self.assertEqual(self.there().continue_run().action["action"], "REVIEW")
+        self.assertEqual(self.requests("create_pull"), 1)
+
+    def test_an_attempt_that_cannot_be_closed_stays_an_open_intent(self) -> None:
+        self.prepare(reviewed=True)
+        engine = self.engine()
+
+        def look(*args: Any) -> Any:
+            engine.store.save = mock.Mock(side_effect=GitError("the remote does not answer"))
+            raise TransportError("GitHub did not answer")
+
+        engine._last_look = look
+        with self.assertRaises(TransportError):
+            self.hand_in(engine)
+        self.assertEqual(self.last(), ("merge", "intended", 1))
+        # This checkout still knows that nothing was sent; another one asks the owner.
+        self.assertEqual(self.engine().resume().action["action"], "NONE")
+        self.assert_merged_once()
+
+    def test_a_request_the_lease_does_not_outlast_does_not_leave(self) -> None:
+        """The time runs out between the last read of the run and the request itself."""
+        self.prepare(reviewed=True)
+        engine = self.engine()
+        real, late = engine._ended_right, []
+
+        def ended(state: dict[str, Any], kinds: Any) -> Any:
+            if not late and "merge" in tuple(kinds):
+                late.append(self.requests("merge_pull"))
+                self.clock.at(shifted(state["lease"]["expires_at"], -30))
+            return real(state, kinds)
+
+        engine._ended_right = ended
+        self.assertEqual(self.hand_in(engine).action["action"], "NONE")
+        self.assertEqual(late, [0])
+        merge = self.state()["operations"][-1]
+        self.assertEqual((merge["kind"], merge["status"], merge["attempts"]), ("merge", "done", 2))
+        self.assert_merged_once()
+
+    def test_the_module_acts_only_with_its_lease_on_record(self) -> None:
+        """A session goes on with an action of the module after the holder died: the takeover is saved before it."""
+        self.prepare(reviewed=False)
+        dying = self.engine()
+        dying._perform = mock.Mock(side_effect=Interrupted("the process ended"))
+        with self.assertRaises(Interrupted):
+            self.hand_in(dying)
+        self.assertEqual((self.record()["stage"], self.state()["lease"]["owner"]), ("VERIFY", ONE))
+        self.let_the_lease_end()
+        engine, seen = self.engine(session=TWO), []
+        real = engine._perform
+
+        def perform(state: dict[str, Any], pending: Any) -> None:
+            stored = self.state()["lease"]
+            seen.append((stored["owner"], stored["expires_at"] >= shifted(self.clock(), 450)))
+            real(state, pending)
+
+        engine._perform = perform
+        self.assertEqual(engine.step().action["action"], "REVIEW")
+        self.assertEqual(set(seen), {(TWO, True)}, seen)
 
 
 class LateReviewTest(Races):

@@ -1000,6 +1000,7 @@ class Updating:
             return [_block(state, cause, now=now, detail=detail, recheck=True)]
         state["technical"][cause] = count + 1
         self._counted = cause
+        self._request_counted = True
         return None
 
     def _uncount_request(self, state: dict[str, Any]) -> None:

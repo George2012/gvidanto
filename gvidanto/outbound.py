@@ -104,7 +104,11 @@ def still_out(directory: Path, entry: dict[str, Any] | None, now: str) -> Out | 
 
     A process of this machine is asked for itself: one that has ended sends
     nothing, one that only sleeps still may. About any other one nothing can
-    be proven; the time of its request passes, and then the owner decides.
+    be proven once the time of its request has passed. A merge, and a push
+    that replaces the branch, are then the owner's to judge. An ordinary
+    push and the opening of a pull request are not held up: a second one has
+    no second effect, since the remote moves a branch to a commit it has not
+    yet, and opens one pull request for a branch at a time (D-184).
     """
     if entry is None or entry["status"] not in (journal.INTENDED, journal.UNKNOWN):
         return None
@@ -115,6 +119,9 @@ def still_out(directory: Path, entry: dict[str, Any] | None, now: str) -> Out | 
     def until(moment: str, why: str) -> Out | None:
         return None if reached(moment, now) else Out(why, moment)
 
+    repeats = entry["kind"] in ("push", "pull_request") and "replaces" not in intent
+    if entry["status"] == journal.UNKNOWN and entry["kind"] == "push":
+        return None  # its program ended, and the same commit on the same branch changes nothing
     if entry["status"] == journal.UNKNOWN:
         return until(quiet, "a request was sent and no answer came")
     token = intent.get("sender")
@@ -127,7 +134,7 @@ def still_out(directory: Path, entry: dict[str, Any] | None, now: str) -> Out | 
         who = locks.holder(note)
         here = who == locks.LIVE and note["pid"] == os.getpid()  # it is not under way, so it is over
         if who == locks.DEAD or here or (who == locks.LIVE and note["ended"] is not None):
-            if not note["sent"] or (here and note["ended"] is None):
+            if not note["sent"]:
                 return None
             if note["ended"] is None:
                 return until(quiet, "the command that sent it ended before it stored the answer")
@@ -139,7 +146,7 @@ def still_out(directory: Path, entry: dict[str, Any] | None, now: str) -> Out | 
                        "suspended). It is left alone; let it finish, or end it")
     if not reached(quiet, now):
         return Out("a command of another session or checkout was about to send it", quiet)
-    if intent.get("released"):
+    if repeats or intent.get("released"):
         return None
     return Out("a command that cannot be asked from this checkout was about to send it and never said what became of it",
                ask=True)
