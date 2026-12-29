@@ -358,7 +358,9 @@ def _stages(state: dict[str, Any]) -> list[str]:
         "The user supplied a plan. Its stages stay as they are: the same identifiers, the same order, and "
         "every criterion with its exact text and origin source. You do not add, drop, merge, split, rename "
         "or reorder a stage. A criterion you add yourself has origin added. What the text of a stage asks for beyond "
-        "its criteria becomes a criterion of that phase, or an assumption that says why it does not.",
+        "its criteria becomes a criterion of that phase, or an assumption that says why it does not. Where the owner "
+        "answered yes to your question whether a part of a stage is a phase of its own, that phase has its title and its "
+        "criteria copied from the document with origin source, and they no longer stand in the stage that held them.",
         "",
     ]
     for stage in stages:
