@@ -31,7 +31,8 @@ from _support import ROOT, FakeClock, real_git
 
 from gvidanto import actions, config, proc, scripted, workspace
 from gvidanto.branchstore import BranchStore
-from gvidanto.errors import GvidantoError, StateError
+from gvidanto.blocks import BLOCKS
+from gvidanto.errors import ApprovalNeeded, GvidantoError, StateError
 from gvidanto import engine as engine_module
 from gvidanto.engine import Engine
 from gvidanto.state import HISTORY_DEFAULTS, LOOP_DEFAULTS, WORKFLOW_DEFAULTS, new_phase_exec, new_state, validate_state
@@ -1232,3 +1233,52 @@ class StorageScenario(ModeScenario):
             self.assertEqual(after[key], value, f"{request} changed: {key}")
         self.assertNotIn(NEW_TASK, after["text"])
         return outcome
+
+
+class Replan(MergeScenario):
+    push = True
+
+    def plan(self) -> dict[str, Any]:
+        return copy.deepcopy(self.engine().plan_now()["plan"])
+
+    def change(self, plan: dict[str, Any], **more: Any) -> Any:
+        engine = self.engine()
+        result = self.note(engine.replan(engine.plan_now()["revision"], {"reason": "learned", "plan": plan, **more}))
+        validate_state(self.state())
+        return result
+
+    def approved(self, plan: dict[str, Any]) -> Any:
+        with self.assertRaises(ApprovalNeeded) as caught:
+            self.change(plan)
+        self.asked = caught.exception.problems
+        return self.change(plan, quote="Yes", approves=caught.exception.detail["approves"])
+
+    def free(self, text: str = "split the helper", phase: int = 0) -> Any:
+        plan = self.plan()
+        plan["phases"][phase]["subtasks"] = [text]
+        return self.change(plan)
+
+    def with_criterion(self) -> Any:
+        plan = self.plan()
+        plan["phases"][0]["criteria"].append(
+            {"id": "P1-AC2", "text": "bye takes a language", "mandatory": True, "origin": "added"})
+        return self.approved(plan)
+
+    def outside_merge(self) -> None:
+        number = self.pulls()[0]["number"]
+        sim = self.sim()
+        sim.merge_pull(number, sha=sim.get_pull(number).head_sha, method="squash")
+        sim.set_pull(number, merged_by="maria")
+
+    def reviewing(self, **files: str) -> Any:
+        result = self.answer(self.submit(self.start(), survey_payload(permissions=self.rights)))
+        result = self.submit(self.submit(result, plan_payload(permissions=self.rights)), {})
+        return self.implement(result, {"app.py": APP + BYE, "tests/test_bye.py": BYE_TEST, **files})
+
+    def more_work(self, result: Any) -> Any:
+        write(Path(result.action["inputs"]["worktree"]) / "app.py", APP + BYE + "\n# with a language\n")
+        return self.submit(result, {"summary": "the language"})
+
+    def stopped(self, result: Any, code: str) -> None:
+        self.assertEqual(result.action["action"], "ESCALATE", result.action)
+        self.assertTrue(result.action["reason"].startswith(BLOCKS[code].reason), result.action["reason"])

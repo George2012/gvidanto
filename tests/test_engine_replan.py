@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import copy
 from pathlib import Path
 from typing import Any
 
@@ -12,19 +11,16 @@ from _engine_support import (
     BYE,
     BYE_TEST,
     FakeSettings,
-    MergeScenario,
+    Replan,
     plan_payload,
     setUpModule,  # noqa: F401
     survey_payload,
     two_phase_plan,
-    write,
 )
 
 from _engine_support import report as plain_report
 from gvidanto import planflow
-from gvidanto.blocks import BLOCKS
-from gvidanto.errors import ApprovalNeeded, ValidationError
-from gvidanto.state import validate_state
+from gvidanto.errors import ValidationError
 
 FAULT = {"id": "R1", "severity": "major", "blocking": True, "path": "app.py", "line": 1, "impact": "wrong greeting",
          "reproduce": "call bye", "expected": "bye greets by name"}
@@ -33,55 +29,6 @@ FAULT = {"id": "R1", "severity": "major", "blocking": True, "path": "app.py", "l
 def report(inputs: dict[str, Any], *args: Any, carried: Any = None, **options: Any) -> dict[str, Any]:
     found = plain_report(inputs, *args, **options)
     return found if carried is None else {**found, "carried": carried}
-
-
-class Replan(MergeScenario):
-    push = True
-
-    def plan(self) -> dict[str, Any]:
-        return copy.deepcopy(self.engine().plan_now()["plan"])
-
-    def change(self, plan: dict[str, Any], **more: Any) -> Any:
-        engine = self.engine()
-        result = self.note(engine.replan(engine.plan_now()["revision"], {"reason": "learned", "plan": plan, **more}))
-        validate_state(self.state())
-        return result
-
-    def approved(self, plan: dict[str, Any]) -> Any:
-        with self.assertRaises(ApprovalNeeded) as caught:
-            self.change(plan)
-        self.asked = caught.exception.problems
-        return self.change(plan, quote="Yes", approves=caught.exception.detail["approves"])
-
-    def free(self, text: str = "split the helper", phase: int = 0) -> Any:
-        plan = self.plan()
-        plan["phases"][phase]["subtasks"] = [text]
-        return self.change(plan)
-
-    def with_criterion(self) -> Any:
-        plan = self.plan()
-        plan["phases"][0]["criteria"].append(
-            {"id": "P1-AC2", "text": "bye takes a language", "mandatory": True, "origin": "added"})
-        return self.approved(plan)
-
-    def outside_merge(self) -> None:
-        number = self.pulls()[0]["number"]
-        sim = self.sim()
-        sim.merge_pull(number, sha=sim.get_pull(number).head_sha, method="squash")
-        sim.set_pull(number, merged_by="maria")
-
-    def reviewing(self, **files: str) -> Any:
-        result = self.answer(self.submit(self.start(), survey_payload(permissions=self.rights)))
-        result = self.submit(self.submit(result, plan_payload(permissions=self.rights)), {})
-        return self.implement(result, {"app.py": APP + BYE, "tests/test_bye.py": BYE_TEST, **files})
-
-    def more_work(self, result: Any) -> Any:
-        write(Path(result.action["inputs"]["worktree"]) / "app.py", APP + BYE + "\n# with a language\n")
-        return self.submit(result, {"summary": "the language"})
-
-    def stopped(self, result: Any, code: str) -> None:
-        self.assertEqual(result.action["action"], "ESCALATE", result.action)
-        self.assertTrue(result.action["reason"].startswith(BLOCKS[code].reason), result.action["reason"])
 
 
 class OldReviewTest(Replan):

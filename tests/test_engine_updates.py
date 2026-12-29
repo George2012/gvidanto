@@ -11,7 +11,6 @@ import contextlib
 import copy
 import dataclasses
 import json
-import os
 import subprocess
 import unittest
 from pathlib import Path
@@ -19,11 +18,10 @@ from typing import Any
 from unittest import mock
 
 import _support  # noqa: F401
-import test_engine_replan as replans
 from _support import ROOT, real_git
 
 from _engine_support import (
-    APP, BYE, BYE_TEST, FINDING, FakeSettings, FlakyStore, Interrupted, MergeScenario, analysis, disputed, expert_report, plan_payload, report,
+    APP, BYE, BYE_TEST, FINDING, FakeSettings, FlakyStore, Interrupted, MergeScenario, Replan, analysis, disputed, expert_report, plan_payload, report,
     setUpModule, survey_payload, two_phase_plan, write,
 )
 
@@ -1961,7 +1959,7 @@ class AtAStopTest(Stops):
         self.assertIn("could not be read", result.action["reason"])
 
 
-class ChangedPlanAtAStopTest(replans.Replan, Stops):
+class ChangedPlanAtAStopTest(Replan, Stops):
     """A change of the plan at a stop leaves a way on that is named, and settles no question it did not answer."""
 
     #: The stops the matrix goes through: those an answer ends, and others the owner stands before.
