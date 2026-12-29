@@ -15,6 +15,8 @@ from unittest import mock
 from _engine_support import (  # noqa: F401  (setUpModule is called by unittest)
     APP,
     BYE,
+    FIXED_RULE,
+    FakeSettings,
     Scenario,
     StorageScenario,
     before_schema_7,
@@ -26,7 +28,7 @@ from _engine_support import (  # noqa: F401  (setUpModule is called by unittest)
 )
 from _support import LAUNCHER, ROOT
 
-from gvidanto import cli, hooks, models
+from gvidanto import cli, hooks, models, scripted
 from gvidanto.engine import Engine
 from gvidanto import lease as leases_module
 from gvidanto import recovery as recovery_module
@@ -76,6 +78,8 @@ class EventTest(unittest.TestCase):
 
 
 class HookScenario(Scenario):
+    settings = FakeSettings(FIXED_RULE)
+
     def fire(self, name: str, session: str = ONE, cwd: Any = None, **event: Any) -> dict[str, Any]:
         """One event as the host sends it; the engine of the hook is the scenario's, with its clock."""
         made: list[tuple[Path, str]] = []
@@ -108,6 +112,8 @@ class HookScenario(Scenario):
             "ASK_OWNER", result.action["expected_revision"], json.dumps({"answers": answers})))
         result = self.note(self.engine(session=session).submit(
             "PLAN", result.action["expected_revision"], json.dumps(plan_payload())))
+        result = self.note(self.engine(session=session).submit(
+            "PLAN_REVIEW", result.action["expected_revision"], json.dumps(scripted.plan_review(result.action["inputs"]))))
         result = self.note(self.engine(session=session).submit("SHOW_PLAN", result.action["expected_revision"], {}))
         self.assertEqual(result.action["action"], "IMPLEMENT", result.action)
         return result

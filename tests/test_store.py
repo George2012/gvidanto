@@ -34,7 +34,7 @@ PROJECT = "reports-export"
 def new_state(project_id: str = PROJECT, target: str = "main") -> dict:
     """A valid state written out by hand; the request is not ASCII on purpose."""
     return {
-        "schema": 9,
+        "schema": 9, "history": {"upload": "no", "records_public": False, "retention_days": 90, "detail": "standard"},
         "project_id": project_id,
         "revision": 0,
         "created_at": T0,
@@ -66,8 +66,12 @@ def new_state(project_id: str = PROJECT, target: str = "main") -> dict:
         "answers": [],
         "wakeups": {"observed": 0, "last_at": None, "complete": True},
         "policy": None,
+        "planning": {
+            "mode": "auto", "review": True, "evidence": True, "ordered": False, "asked": [], "stage": None,
+            "corrections": 0, "gaps": [], "reviews": [], "versions": [],
+        },
         "recovery": {"skipped": {}, "attempts": 0, "last_attempt_at": None, "exhausted": False, "manager": None,
-                     "last_models": {}},
+                     "last_models": {}, "since": None, "step": 0, "issue": None, "waited": 0},
         "workflow": None,
         "technical": {},
     }

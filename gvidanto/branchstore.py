@@ -23,16 +23,20 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
+import math
 import os
 import re
 import secrets
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 
-from gvidanto import ghapi, proc
+from gvidanto import ghapi, history, proc
+from gvidanto.ciwait import asked_wait
 from gvidanto.clock import Clock, utc_now
 from gvidanto.errors import (
     GitError,
+    GitHubError,
+    GvidantoError,
     NoActiveRun,
     ProjectError,
     StateError,
@@ -101,6 +105,55 @@ def _write_bytes(path: Path, data: bytes) -> None:
         raise
 
 
+class BranchArea:
+    """The history on the service branch, as the change set of the store that is open will leave it."""
+
+    atomic = True
+
+    def __init__(self, store: "BranchStore") -> None:
+        self._store = store
+        self._blobs: dict[str, str] = {}
+        if store._base is None:
+            return
+        for record in store._git.read(["ls-tree", "-r", "-z", store._base]).split("\0"):
+            meta, tab, name = record.partition("\t")
+            parts = meta.split(" ")
+            if tab and len(parts) == 3 and parts[0] == _FILE_MODE and (
+                    name == history.INDEX or name.startswith(history.FOLDER + "/")):
+                self._blobs[name] = parts[2]
+
+    def _all(self) -> set[str]:
+        staged = self._store._open()
+        return ({name for name in self._blobs if name not in staged}
+                | {name for name, data in staged.items() if data is not None})
+
+    def folders(self) -> list[str]:
+        prefix = history.FOLDER + "/"
+        return sorted({name.split("/")[1] for name in self._all() if name.startswith(prefix) and name.count("/") > 1})
+
+    def linked(self) -> list[str]:
+        return []  # only plain files of the branch are looked at
+
+    def names(self, folder: str) -> list[str]:
+        prefix = f"{history.FOLDER}/{folder}/"
+        return sorted(name[len(prefix):] for name in self._all() if name.startswith(prefix))
+
+    def read(self, name: str) -> bytes | None:
+        staged = self._store._open()
+        if name in staged:
+            return staged[name]
+        blob = self._blobs.get(name)
+        return self._store._git.read_bytes(["cat-file", "blob", blob]) if blob is not None else None
+
+    def write(self, name: str, data: bytes) -> None:
+        if not _safe_name(name):
+            raise ValidationError(f"not a file name of the store: {name!r}")
+        self._store._open()[name] = data
+
+    def remove(self, name: str) -> None:
+        self._store._open()[name] = None
+
+
 class BranchStore(LocalStore):
     """Runs kept on the service branch of one target branch.
 
@@ -122,17 +175,28 @@ class BranchStore(LocalStore):
         clock: Clock = utc_now,
         runner: proc.Runner = proc.run,
         repo: tuple[str, str] | None = None,
+        private: Callable[[dict[str, Any]], bool] | None = None,
     ) -> None:
         super().__init__(root, clock)
         self.project = str(project)
         #: Host and repository of the GitHub run this store belongs to, when it is known at the start.
         self.repo = repo
+        #: Asks whether the repository of a run (``repo`` of its state) is private now, and raises the error of
+        #: GitHub when that cannot be read. Without it, nothing is known and nothing is asked.
+        self._private = private
+        self._private_now: list[bool | None] = []
+        self._unread: GvidantoError | None = None
         self.remote = remote
         self.branch = store_branch(target)
         self._git = Git(self.project, runner=runner, timeout=REMOTE_TIMEOUT)
         # The store's pushes carry the user's credentials: the hooks folder is off for them (D-044).
         self._writer = GitWrite(self.project, runner, env=no_hook_env())
-        self._staged: dict[str, bytes] | None = None
+        #: The files of the open change set; ``None`` as content removes a file (only the history does).
+        self._staged: dict[str, bytes | None] | None = None
+        #: The histories to bring up to date in this checkout once the open change set is on the branch.
+        self._local_history: list[tuple[str, dict[str, Any] | None, str | None]] = []
+        #: The command the store works for, when a refusal has to name the one the owner may give.
+        self.asked: str | None = None
         #: Whether this store has moved the branch of the remote.
         self.wrote = False
         #: What names this object in the claim on a copy it made, and the files it added there.
@@ -147,7 +211,7 @@ class BranchStore(LocalStore):
     def _name(self, path: Path) -> str:
         return Path(path).relative_to(self.root).as_posix()
 
-    def _open(self) -> dict[str, bytes]:
+    def _open(self) -> dict[str, bytes | None]:
         if self._staged is None:
             raise StateError("the service-branch store writes only inside a change set")
         return self._staged
@@ -166,13 +230,110 @@ class BranchStore(LocalStore):
     def _add(self, path: Path, data: bytes) -> None:
         staged = self._open()
         name = self._name(path)
-        before = staged[name] if name in staged else (_read_bytes(Path(path)) or b"")
+        before = (staged[name] if name in staged else _read_bytes(Path(path))) or b""
         staged[name] = before + data
 
     def _current(self, path: Path) -> bytes:
         staged = self._open()
         name = self._name(path)
-        return staged[name] if name in staged else (_read_bytes(Path(path)) or b"")
+        return (staged[name] if name in staged else _read_bytes(Path(path))) or b""
+
+    def _keep_history(self, now: str, index: dict[str, Any] | None, project_id: str | None = None) -> None:
+        """The history goes to the branch in the same commit as the records, for the runs whose owner allowed it.
+
+        In this checkout it is kept for every run, after the commit was
+        accepted. What goes wrong with it is taken out of the change set.
+        """
+        staged = self._open()
+        before = dict(staged)
+        try:
+            self._export(BranchArea(self), now, index, project_id, upload=True)
+        except (OSError, GvidantoError, ValueError, TypeError, KeyError, AttributeError, RecursionError):
+            staged.clear()
+            staged.update(before)
+        self._local_history.append((now, index, project_id))
+
+    def _is_private(self, repo: Any) -> bool | None:
+        """Whether the repository is private now, read once for each change set."""
+        if not self._private_now:
+            known, self._unread = None, None
+            if self._private is not None and isinstance(repo, dict):
+                try:
+                    known = self._private(repo)
+                except GvidantoError as error:
+                    self._unread = error
+            self._private_now.append(known)
+        return self._private_now[0]
+
+    def _may_upload(self, decided: dict[str, Any]) -> bool:
+        """``private`` allows a history only while the repository is: read now, not remembered from the start."""
+        if decided["upload"] == "consent":
+            return True
+        if decided["upload"] != "private":
+            return False
+        state = self._state_in(self._open())
+        return state is not None and self._is_private(state["repo"]) is True
+
+    def _state_in(self, staged: dict[str, bytes | None]) -> dict[str, Any] | None:
+        """The state of the run a change set is about: the one whose files it holds, else the one it closes."""
+        names = sorted({name.split("/")[1] for name in staged if name.startswith(PROJECTS + "/") and name.count("/") > 1})
+        for project_id in names or [self._parse_index(_read_bytes(self.root / INDEX_NAME))["active"]]:
+            if project_id is None:
+                continue
+            name = f"{PROJECTS}/{project_id}/{STATE_NAME}"
+            data = staged.get(name) or _read_bytes(self.root / name)
+            try:
+                state = upgrade(json.loads((data or b"").decode("utf-8")))
+                if isinstance(state["repo"], dict) and isinstance(state["history"], dict):
+                    return state
+            except (ValueError, TypeError, KeyError, RecursionError):
+                continue
+        return None
+
+    def _check_public(self, staged: dict[str, bytes | None]) -> None:
+        """Refuse to write into a repository that is public now, unless the owner accepted that for the run (R-STORE-2).
+
+        The start asked the same question once; a repository can be opened
+        later. Nothing of the change is written then, here or there, as when
+        the push itself fails: the run stands at its last saved step, and
+        what was handed in can be handed in again. A visibility that cannot
+        be read is refused as well: nobody knows then who would read it.
+        """
+        if self._private is None:
+            return
+        state = self._state_in(staged)
+        if state is None or state["history"].get("records_public") is True:
+            return
+        private = self._is_private(state["repo"])
+        if private is True:
+            return
+        lost = "nothing was written and nothing is lost, the run stands at its last saved step"
+        own = {
+            "pause": "pause the run with --store-public (/gvidanto:pause --store-public); it is then paused and "
+            "nothing else happens",
+            "archive": "close the run with archive --store-public; it is then closed and nothing else happens",
+        }.get(str(self.asked))
+        if private is None:
+            error = self._unread
+            said = f" ({error.message})" if error is not None else ""
+            asked = asked_wait(error) if isinstance(error, GitHubError) else None
+            again = "when GitHub answers" if asked is None else f"in {math.ceil(asked)} s, as GitHub asks"
+            raise ProjectError(
+                f"whether the repository is private could not be read{said}, so the records of this run on "
+                f"{self.branch} might become public: {lost}. Run the command again {again}"
+                + (f". Or accept that the request, the plan and the reviews may be public: {own}" if own else ""),
+                detail={"problems": ["visibility: it could not be read"],
+                        "retry_after": None if asked is None else math.ceil(asked)},
+            )
+        accept = own or (
+            "resume the run with --store-public (/gvidanto:resume --store-public), which goes on with it; pause and "
+            "archive take the same option and do nothing else")
+        raise ProjectError(
+            f"the repository is public now, and the records of this run on {self.branch} were not accepted there: "
+            f"{lost}. Make the repository private again, or accept that the request, the plan and the reviews are "
+            f"public: {accept}. What was pushed before is public already",
+            detail={"problems": ["visibility: the repository is public"], "option": "--store-public"},
+        )
 
     # -- one change set is one commit ----------------------------------------
 
@@ -183,6 +344,8 @@ class BranchStore(LocalStore):
         with super()._locked() as now:
             self._base = self._sync()
             self._staged = {}
+            self._local_history = []
+            self._private_now = []
             try:
                 yield now
                 staged = self._staged
@@ -190,8 +353,16 @@ class BranchStore(LocalStore):
                 self._staged = None
             if staged:
                 self._publish(staged)
+            waiting, self._local_history = self._local_history, []
+            self._staged = {}  # nothing is staged: the export reads the records from the files just written
+            try:
+                for item in waiting:
+                    super()._keep_history(*item)
+            finally:
+                self._staged = None
 
-    def _publish(self, staged: dict[str, bytes]) -> None:
+    def _publish(self, staged: dict[str, bytes | None]) -> None:
+        self._check_public(staged)
         base = self._base
         before = self._tree_of(base) if base is not None else None
         tree = self._tree(before, staged)
@@ -217,10 +388,12 @@ class BranchStore(LocalStore):
                     ) from None
                 raise
         for name, data in staged.items():
-            _write_bytes(self.root / name, data)
+            # The history of this checkout is made after this, by the same rules as in a local store.
+            if data is not None and name != history.INDEX and not name.startswith(history.FOLDER + "/"):
+                _write_bytes(self.root / name, data)
         self._set_marker(commit)
 
-    def _run_repo(self, staged: dict[str, bytes]) -> tuple[str, str] | None:
+    def _run_repo(self, staged: dict[str, bytes | None]) -> tuple[str, str] | None:
         """Host and repository of the GitHub run this change set belongs to; ``None`` for a run off GitHub.
 
         The state of the run says it: the one in this change set, or the one
@@ -248,7 +421,7 @@ class BranchStore(LocalStore):
                 return str(host), str(slug)
         return None
 
-    def _check_push_target(self, staged: dict[str, bytes]) -> None:
+    def _check_push_target(self, staged: dict[str, bytes | None]) -> None:
         """Refuse the push unless every push URL of the remote is the repository of the GitHub run (D-053).
 
         The store's push carries the user's credentials, like the push of a
@@ -270,7 +443,7 @@ class BranchStore(LocalStore):
         self.wrote = True
 
     @staticmethod
-    def _message(staged: dict[str, bytes]) -> str:
+    def _message(staged: dict[str, bytes | None]) -> str:
         projects = sorted({name.split("/")[1] for name in staged if name.startswith(PROJECTS + "/")})
         if len(projects) != 1 or not is_project_id(projects[0]):
             return "gvidanto: index"
@@ -303,21 +476,33 @@ class BranchStore(LocalStore):
             entries[name] = (parts[0], parts[1], parts[2])
         return entries
 
-    def _tree(self, tree: str | None, changes: dict[str, bytes]) -> str:
-        """The tree that is ``tree`` with ``changes``; everything else in it stays."""
+    def _tree(self, tree: str | None, changes: dict[str, bytes | None]) -> str:
+        """The tree that is ``tree`` with ``changes``; everything else in it stays. ``None`` removes a file."""
+        return str(self._subtree(tree, changes, top=True))
+
+    def _subtree(self, tree: str | None, changes: dict[str, bytes | None], *, top: bool = False) -> str | None:
+        """One level of :meth:`_tree`; ``None`` for a folder that would be left empty, which Git does not keep."""
         entries = self._entries(tree)
-        folders: dict[str, dict[str, bytes]] = {}
+        folders: dict[str, dict[str, bytes | None]] = {}
         for path, data in changes.items():
             head, slash, rest = path.partition("/")
             if not _safe_name(path):
                 raise ValidationError(f"not a file name of the store: {path!r}")
             if slash:
                 folders.setdefault(head, {})[rest] = data
+            elif data is None:
+                entries.pop(head, None)
             else:
                 entries[head] = (_FILE_MODE, "blob", self._writer.hash_object(data))
         for name, inner in folders.items():
             found = entries.get(name)
-            entries[name] = (_TREE_MODE, "tree", self._tree(found[2] if found and found[1] == "tree" else None, inner))
+            made = self._subtree(found[2] if found and found[1] == "tree" else None, inner)
+            if made is None:
+                entries.pop(name, None)
+            else:
+                entries[name] = (_TREE_MODE, "tree", made)
+        if not entries and not top:
+            return None
         # NUL ends an entry: on no system is a line end rewritten on the way in.
         listing = "".join(f"{mode} {kind} {sha}\t{name}\0" for name, (mode, kind, sha) in sorted(entries.items()))
         made = self._writer.run(["mktree", "-z"], input=listing).stdout.strip()

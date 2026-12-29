@@ -19,7 +19,7 @@ SHA_B = "2" * 40
 def minimal() -> dict:
     """A valid state written out by hand, so that it does not depend on ``new_state``."""
     return {
-        "schema": 9,
+        "schema": 9, "history": {"upload": "no", "records_public": False, "retention_days": 90, "detail": "standard"},
         "project_id": "reports-export",
         "revision": 0,
         "created_at": NOW,
@@ -55,7 +55,8 @@ def minimal() -> dict:
             "roles": {"manager": ["opus", "sonnet", "fable"], "planner": ["fable", "opus", "sonnet"],
                       "implementer": ["opus", "fable", "sonnet"], "reviewer": ["fable", "opus", "sonnet"],
                       "expert": ["fable", "opus", "sonnet"]},
-            "recovery": {"auto": True, "max_attempts": 3, "cooldown_minutes": 60},
+            "recovery": {"auto": True, "max_attempts": 3, "cooldown_minutes": 60, "intervals": [30, 60, 90, 130],
+                         "long_interval_minutes": 300, "max_wait_days": 7, "reset_margin_minutes": 2},
             "reports": {"detail": "standard", "model_switches": True, "recovery_time": True},
             "review": {
                 "routing": "adaptive", "prefer_different": True, "second_pass": True, "max_rounds": 4,
@@ -69,8 +70,12 @@ def minimal() -> dict:
                 "experiments": True, "experiment_minutes": 15,
             },
         },
+        "planning": {
+            "mode": "auto", "review": True, "evidence": True, "ordered": False, "asked": [], "stage": None,
+            "corrections": 0, "gaps": [], "reviews": [], "versions": [],
+        },
         "recovery": {"skipped": {}, "attempts": 0, "last_attempt_at": None, "exhausted": False, "manager": None,
-                     "last_models": {}},
+                     "last_models": {}, "since": None, "step": 0, "issue": None, "waited": 0},
         "workflow": None,
         "technical": {},
     }
@@ -260,7 +265,7 @@ class ValidFormsTest(Base):
             ("state_write", "push", "pull_request", "merge", "comment", "deploy", "paid", "background", "run_checks",
              "rewrite"),
         )
-        self.assertEqual(state.PREP_STAGES, ("SURVEY", "ASK", "PLAN", "SHOW", "ORDER", "EXEC", "DONE"))
+        self.assertEqual(state.PREP_STAGES, ("SURVEY", "ASK", "PLAN", "COVERAGE", "SHOW", "ORDER", "EXEC", "DONE"))
         self.assertEqual(
             state.PHASE_STAGES,
             ("READY", "IMPLEMENT", "VERIFY", "PR", "REVIEW", "FIX", "DISPUTE", "ANALYZE", "MERGE_CHECK", "MERGING",
@@ -304,6 +309,7 @@ class TopLevelTest(Base):
 
     def test_every_field_has_one_type(self):
         wrong = {
+            "planning": [],
             "schema": "1",
             "project_id": 5,
             "revision": "0",
@@ -338,6 +344,7 @@ class TopLevelTest(Base):
             "recovery": None,
             "workflow": [],
             "technical": [],
+            "history": None,
         }
         self.assertEqual(set(wrong), set(minimal()))
         for key, bad in wrong.items():
@@ -776,8 +783,8 @@ class ExecutionTest(Base):
             ("routing", "simple", ".routing:"),
             ("review_limit", 0, ".review_limit:"),
             ("accepted", True, ".accepted:"),
-            ("accepted", {"stop": "loop", "n": 1}, ".accepted:"),
-            ("accepted", {"stop": "checks_unreported", "n": 0}, ".accepted:"),
+            ("accepted", {"stop": "loop", "n": 1, "head": "a" * 40}, ".accepted:"),
+            ("accepted", {"stop": "checks_unreported", "n": 0, "head": "a" * 40}, ".accepted:"),
         )
         for key, bad, fragment in cases:
             with self.subTest(key=key, bad=bad):
@@ -1288,17 +1295,31 @@ EARLIER_LIMITS = {"same_error": 2, "fix_rounds": 3, "after_analysis": 1}
 
 
 def before_schema_9(value: dict) -> dict:
-    """``value`` without the fields schema 9 added."""
+    """``value`` without the fields schema 9 added: updates, technical attempts, experiments, how experts are asked, the plan, the
+    history."""
     value.pop("workflow", None)
     value.pop("technical", None)
     phases = value.get("execution", {}).get("phases", {}) if isinstance(value.get("execution"), dict) else {}
     for item in phases.values():
         item.pop("updates", None)
+    value.pop("history", None)
     execution = value.get("execution")
     for item in (execution.get("phases") or {}).values() if isinstance(execution, dict) else ():
         item.pop("accepted", None)
         (item.get("merge") or {}).pop("accepted", None)
         (item.get("post_merge") or {}).pop("target_checks", None)
+    value.pop("planning", None)
+    if isinstance(value.get("policy"), dict) and isinstance(value["policy"].get("recovery"), dict):
+        for key in ("intervals", "long_interval_minutes", "max_wait_days", "reset_margin_minutes"):
+            value["policy"]["recovery"].pop(key, None)
+    if isinstance(value.get("recovery"), dict):
+        value["recovery"].pop("since", None)
+        value["recovery"].pop("step", None)
+        value["recovery"].pop("issue", None)
+        value["recovery"].pop("waited", None)
+        for skip in value["recovery"].get("skipped", {}).values():
+            for key in ("resets", "began", "regular", "waited"):
+                skip.pop(key, None)
     if isinstance(value.get("policy"), dict):
         value["policy"].pop("expert", None)
     phases = value.get("execution", {}).get("phases", {}) if isinstance(value.get("execution"), dict) else {}
@@ -1353,12 +1374,20 @@ def migrated(value: dict) -> dict:
     return without_policy(value)
 
 
+def before_plans(value: dict) -> dict:
+    """``value`` as a run of schema 8 arrives: its plan is not checked again, its phases need no other evidence."""
+    value = copy.deepcopy(value)
+    value["planning"] = {**value["planning"], "review": False, "evidence": False,
+                         "ordered": value["prep"] in ("EXEC", "DONE")}
+    return value
+
+
 def without_policy(value: dict) -> dict:
     """``value`` as a run of schema 6 arrives: it has no model policy, and nothing is added to it."""
-    value = copy.deepcopy(value)
+    value = before_plans(value)
     value["policy"] = None
     value["recovery"] = {"skipped": {}, "attempts": 0, "last_attempt_at": None, "exhausted": False,
-                         "manager": None, "last_models": {}}
+                         "manager": None, "last_models": {}, "since": None, "step": 0, "issue": None, "waited": 0}
     return value
 
 
@@ -1900,8 +1929,8 @@ class OperationsAndLeaseTest(Base):
         current["policy"]["roles"] = {"manager": None, "planner": None, "implementer": ["sonnet"], "reviewer": None,
                                       "expert": None}
         current["policy"]["review"] = None
-        if not policy:
-            current = without_policy(current)
+        current["policy"]["recovery"].update(intervals=None, reset_margin_minutes=0)  # the rule it was started with
+        current = before_plans(current) if policy else without_policy(current)
         old = before_schema_8(copy.deepcopy(current))
         old["schema"] = 7
         return old, current
@@ -2087,9 +2116,9 @@ class OperationsAndLeaseTest(Base):
             (lambda v: v["recovery"].update(last_attempt_at="soon"), "recovery.last_attempt_at:"),
             (lambda v: v["recovery"].update(skipped={"gpt": {}}), "recovery.skipped.gpt:"),
             (lambda v: v["recovery"].update(skipped={"opus": {"reason": "tired", "at": NOW, "until": None,
-                                                              "tries": 0}}), "recovery.skipped.opus.reason:"),
+                                                              "tries": 0, "resets": 0, "began": None, "regular": None, "waited": 0}}), "recovery.skipped.opus.reason:"),
             (lambda v: v["recovery"].update(skipped={"opus": {"reason": "limit", "at": NOW, "until": "x",
-                                                              "tries": 0}}), "recovery.skipped.opus.until:"),
+                                                              "tries": 0, "resets": 0, "began": None, "regular": None, "waited": 0}}), "recovery.skipped.opus.until:"),
             (lambda v: v["recovery"].update(manager={"model": "gpt", "source": "hook", "session": None, "at": NOW}),
              "recovery.manager.model:"),
             (lambda v: v["recovery"].update(manager={"model": "opus", "source": "guess", "session": None,

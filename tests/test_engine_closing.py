@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import unittest
 from typing import Any
 from unittest import mock
@@ -97,6 +98,10 @@ class ClosedUnderWayTest(MergeScenario):
         self.assertEqual(len(self.closed_events("merged")), 1)
         (kept,) = self.closed_events("recorded_after_close")
         self.assertEqual(kept["operations"], [{"key": entry["key"], "status": "done"}])
+        (folder,) = (self.project / ".gvidanto" / "history").iterdir()
+        told = json.loads((folder / "report.json").read_text(encoding="utf-8"))
+        self.assertEqual(told["status"], "archived")
+        self.assertIn(tip, json.dumps(told["report"] if "report" in told else told))
 
     def test_closed_while_an_action_without_a_write_runs_nothing_of_it_is_kept(self) -> None:
         self.to_implement_with_rights()

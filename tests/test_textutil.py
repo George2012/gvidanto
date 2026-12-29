@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-import _support  # noqa: F401
+import _support
 from gvidanto import clock, textutil
 
 from _support import FakeClock
@@ -94,6 +94,117 @@ class RedactTest(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertEqual(textutil.redact(text), expected)
                 self.assertTrue(textutil.looks_secret(text))
+
+    def test_a_secret_that_something_unseen_divides_or_precedes_is_masked(self):
+        """What a person reads as a token is one, whatever stands before it or inside it."""
+        secret = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2"
+        for text in (
+            "\x1b[33m" + secret + "\x1b[0m", secret[:12] + "\x1b[0m" + secret[12:], "a\u200b" + secret,
+            secret[:7] + "\u200d" + secret[7:], secret[:7] + "\xad" + secret[7:], secret[:3] + "\u202e" + secret[3:],
+            secret[:9] + "\x9b1m" + secret[9:], "\x1b]0;" + secret + "\x07", "9" + secret,
+            secret[:9] + "\x1b[K\r" + secret[9:], '{"a": "\\u001b[31m' + secret[:9] + "\\u001b[0m" + secret[9:] + '"}',
+            "\x1b[31m" + secret + "\x1b[0m\x1b[32m" + secret[:10] + "\x07" + secret[10:],
+            secret[:5] + "\x00" + secret[5:], secret[:5] + "\U000e0041" + secret[5:],
+        ):
+            with self.subTest(text=text):
+                self.assertTrue(textutil.looks_secret(text))
+                self.assertIn(textutil.MASK, textutil.redact(text))
+                for shown in (textutil.redact(text), textutil.visible(textutil.redact(text))):
+                    self.assertNotIn(secret[12:], shown)
+                self.assertEqual(textutil.redact(textutil.redact(text)), textutil.redact(text))
+        value = secret[4:]
+        for text in ("bea\u200brer " + value, "\x1b[1mbearer\x1b[0m " + value, "Authorization:\x1b[0m Basic " + value,
+                     "https://user\u200b:" + value + "@example.invalid"):
+            with self.subTest(text=text):
+                self.assertNotIn(value, textutil.redact(text))
+        # Colours alone are no secret, and nothing of such a text is changed.
+        plain = "\x1b[32m12 passed\x1b[0m in 3 s \u200f"
+        self.assertEqual(textutil.redact(plain), plain)
+
+    def test_names_and_lists_of_programs_are_no_secrets(self):
+        for text in (
+            "highs_aggregationfunctionvalues = 1", "test_laughs_internationalisation", "a\x00b",
+            "https://example.com:8080\x00me@example.com\x00", "\x1b[32mhighs_\x1b[0maggregationfunctionvalues",
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(textutil.redact(text), text)
+
+    def test_a_token_right_after_something_written_out_is_masked(self):
+        """``\\n`` ends with a letter: that made the token after it look like the end of a name."""
+        body = "Ab1" * 12
+        for token in ("ghp_" + body, "github_pat_" + body):
+            for before in ("\\n", "\\t", "\\x0b", "%2F", "%0A", "\\r\\n", "\\u000a", "x", "KEY", "9", "_", " ", ""):
+                with self.subTest(before=before, prefix=token[:5]):
+                    self.assertEqual(textutil.redact(before + token + '"'), before + textutil.MASK + '"')
+        # One case and no digit is still a token where nothing stands before it.
+        self.assertEqual(textutil.redact("ghp_" + "a" * 20), textutil.MASK)
+
+    def test_what_is_hidden_is_seen_where_it_is_written_out(self):
+        secret = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2"
+        for hidden in ("\\u200b", "\\u200D", "\\u00ad", "\\xad", "\\x00", "\\ufeff", "\\U0000200b", "\\U000e0041",
+                       "\\udb40\\udc41", "\\u001b[0m", "\\x1b[1;31m", "\\u001b", "\\u202e", "\\ufe0f"):
+            with self.subTest(hidden=hidden):
+                text = "a " + secret[:9] + hidden + secret[9:]
+                self.assertEqual(textutil.redact(text), "a " + textutil.MASK)
+
+    def test_the_names_of_this_repository_are_no_secrets(self):
+        import re
+
+        names = set()
+        for folder, pattern in (("gvidanto", "*.py"), ("tests", "*.py"), ("docs", "*.md"), ("skills", "*/SKILL.md")):
+            for path in (_support.ROOT / folder).glob(pattern):
+                names |= set(re.findall(r"[A-Za-z][A-Za-z0-9_]{2,}", path.read_text(encoding="utf-8")))
+        ordinary = {name for name in names if not name.startswith(("ghp_", "ghs_", "gho_", "ghu_", "ghr_", "github_pat_"))
+                    and not re.search(r"gh[pousr]_[A-Za-z0-9]*[0-9]", name)}
+        self.assertGreater(len(ordinary), 10_000)
+        words = [name for name in ordinary if name.isalpha() and name.islower() and len(name) >= 16]
+        self.assertGreater(len(words), 5)
+        for name in [*ordinary, *(before + word for before in ("highs_", "laughs_", "sighs_") for word in words)]:
+            if textutil.redact(name) != name:
+                self.fail(f"masked: {name}")
+
+    def test_a_long_output_costs_little_more_than_itself(self):
+        """The places of what is hidden are kept, not one number for every character (measured with tracemalloc)."""
+        import tracemalloc
+
+        secret = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2"
+        line = "\x1b[32mok\x1b[0m test_name passed in 3 ms\n"
+        text = line * 60_000 + secret[:9] + "\x1b[0m" + secret[9:] + "\n" + "plain line\n" * 200_000
+        tracemalloc.start()
+        self.addCleanup(tracemalloc.stop)
+        masked = textutil.redact(text)
+        peak = tracemalloc.get_traced_memory()[1]
+        self.assertLess(peak, 3 * len(text))
+        self.assertIn(textutil.MASK, masked)
+        self.assertNotIn(secret[9:], masked)
+        self.assertEqual(len(masked), len(text) - len(secret) - 4 + len(textutil.MASK))
+
+    def test_a_secret_across_the_border_of_two_blocks_is_masked(self):
+        secret = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2"
+        for before in range(textutil._BLOCK - 40, textutil._BLOCK + 40, 7):
+            text = "\x1b[0m" + "x " * (before // 2) + secret[:15] + "\u200b" + secret[15:] + " " + "y" * 200_000
+            self.assertNotIn(secret[15:], textutil.redact(text), before)
+
+    def test_many_sequences_without_an_end_are_read_once(self):
+        import time
+
+        for text in ("\x9d" * 100_000, "\x1b]" * 100_000, "\x9da" * 100_000, "\x1b" + " " * 100_000, "://a1a1" * 50_000):
+            started = time.monotonic()
+            textutil.visible(textutil.redact(text))
+            self.assertLess(time.monotonic() - started, 10.0)  # it took minutes when each looked for its end
+
+    def test_the_ending_of_a_text_starts_with_a_line(self):
+        self.assertEqual(textutil.ending("one\ntwo\nthree", 8), "three")
+        self.assertEqual(textutil.ending("one\ntwo", 80), "one\ntwo")
+        self.assertEqual(textutil.ending("x" * 20, 5), "xxxxx")
+        self.assertEqual(textutil.ending("aaaa\n", 3), "aa\n")
+
+    def test_a_sequence_without_its_end_takes_no_text_along(self):
+        self.assertEqual(textutil.visible("a\x1b]0;title\x07b"), "ab")
+        self.assertEqual(textutil.visible("a \x9d is wrong.\nSecond line: critical\nthird"),
+                         "a   is wrong.\nSecond line: critical\nthird")
+        self.assertEqual(textutil.visible("a\x1b]0;no end\nthe rest\x07"), "a0;no end\nthe rest ")
+        self.assertEqual(textutil.escaped_json('"\u202e\x9b"'), '"\\u202e\\u009b"')
 
     def test_the_excerpt_shows_the_place_and_not_the_secret(self):
         secret = "ghp_" + "a1B2" * 9

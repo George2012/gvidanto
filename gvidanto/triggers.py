@@ -100,7 +100,7 @@ def _scalar(text: str) -> str:
         if text[0] in inner or "\\" in inner:
             raise _Unclear
         return inner
-    if not _PLAIN.match(text):
+    if not _PLAIN.match(text) or text in ("null", "Null", "NULL"):  # "~" is no plain text here either
         raise _Unclear
     return text
 
@@ -285,7 +285,9 @@ def verdict(event: str, filters: Mapping[str, Sequence[str]] | None, *, branch: 
     answer = YES
     name = str(target) if pull else branch
     if "branches" in filters:
-        answer = _matches(filters["branches"], name)
+        # GitHub asks for at least one pattern without "!"; what it does without one is not guessed.
+        alone = all(pattern.startswith("!") for pattern in filters["branches"])
+        answer = MAYBE if alone else _matches(filters["branches"], name)
     elif "branches-ignore" in filters:
         answer = _left_out(filters["branches-ignore"], name)
     elif not pull and ("tags" in filters or "tags-ignore" in filters):

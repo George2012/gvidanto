@@ -28,6 +28,7 @@ Contents:
 12. [Settings: `/gvidanto:config`](#settings-gvidantoconfig)
 13. [Loop protection, disputes and the owner's answer](#loop-protection-disputes-and-the-owners-answer)
 14. [Run reports](#run-reports)
+    and [the history of the runs](#the-history-of-the-runs)
 15. [Command reference](#command-reference)
 16. [Known limitations](#known-limitations)
 17. [Disabling and removal](#disabling-and-removal)
@@ -341,7 +342,24 @@ model (D-028). A request is a plan only when it marks its stages itself, with a
 stage word and a number ("Phase 2", "Stage 2", "Этап 2") or with a stage
 identifier ("P2"). Without such markers the mode is `GOAL`, which leads to
 questions instead of assumptions. A numbered list of wishes is a goal, not a
-plan.
+plan, and the steps of a defect report ("Steps to reproduce") are not phases.
+
+The stage words are known in English, German, French, Spanish, Portuguese,
+Italian, Polish, Ukrainian, Russian, Chinese and Japanese. An ordinal counts
+like a number ("Final phase: Launch"), and in a table with a column of phases
+every row is one, also a row that only has a name such as "User testing".
+
+When a place may be a phase and may be text, for example a section "Launch"
+beside "Phase 1" and "Phase 2", Gvidanto keeps it and asks you once whether it
+is a phase. The same holds for a number in an unusual form ("Phases 2 and 3",
+"Phase 4/5") and for a defect report that numbers its steps without saying that
+they reproduce the defect. A line among your acceptance criteria that is not
+understood, for example a paragraph or a quote, is handed on by name: the plan
+has to answer it and the check of the plan has to find the answer.
+
+These rules know words and forms, not meaning. A phase you name in a way they do
+not know, beside phases they do, is found by the check of the plan or not at
+all: look at the phases when the plan is shown.
 
 ### `GOAL`: a goal in your own words
 
@@ -401,6 +419,50 @@ related questions are asked on a gap, a conflict or a missing right. A
 dangerous decision of the last phase is asked before the first one starts.
 When the file does not exist, Gvidanto says which source it needs and invents
 nothing.
+
+A file without any phases works as well: it is a specification then. The
+Planner reads it in full before it asks you anything, and the plan is compared
+with it afterwards.
+
+`--plan-mode` says how binding your phases are:
+
+| Mode | What happens |
+| --- | --- |
+| `auto` (default) | Marked phases are kept as they are; you are asked about unclear places |
+| `fixed` | The order, the names and the criteria of your phases stay exactly as written. A text without phases is refused |
+| `generated` | Your phases are input. The Planner makes phases of its own and keeps every requirement |
+
+### The check of the plan
+
+Before you see a plan, a second agent that did not write it lists every
+requirement of your request, your file and your answers and looks for the
+criterion that proves it. Gaps go back to the Planner, at most twice. Then an
+Expert settles what is left, and only what stays open comes to you: correct the
+plan once more, or carry it out as it is. `PLAN.md` shows what the check found.
+A plan that covers everything is carried out at once when the rights are given;
+there is no extra approval. The check costs one more agent run for each version
+of a plan; `/gvidanto:config set plan.review off` switches it off.
+
+### Changing a plan
+
+Tell the Manager what shall change. It hands the changed plan to the module
+(`replan`), and the module compares both:
+
+- **Taken at once:** more checks, technical subtasks (steps inside a phase,
+  which never widen it), another order of
+  independent phases of a plan Gvidanto made. A new command is asked about
+  before it runs for the first time.
+- **Needs you:** a phase, a check or a criterion removed, a changed scope or
+  criterion, a requirement proven in another way, a new merge condition or
+  assumption, one more right, another order of your own plan.
+  You see every line of the impact, and your words count for exactly that
+  change, once, while the run stands where it stood.
+- **Never:** a change of a phase that is merged, or the removal of one that has
+  work.
+
+A commit that was reviewed against the plan before is checked and reviewed
+again. `PLAN.md` lists every version with its reason, who made it, what changed
+and your approval.
 
 ## The first survey
 
@@ -484,6 +546,8 @@ repository (D-047). From the state the module writes `PLAN.md`,
 `DECISIONS.md` and `STATUS.md` of the run, the review reports under
 `reviews/<phase>/<head>/<round>.json` (with two reviews in a round
 `<round>-p1.json` and `<round>-p2.json`) and a journal `events.jsonl`.
+Beside them it keeps a readable history of every run ("The history of the
+runs").
 
 What you write reaches the module in files, never as part of a command line
 (D-021). External programs are started with argument vectors, never through a
@@ -548,7 +612,7 @@ shell, and GitHub is read and written only through REST with `gh api`.
 - **No global setting is changed.** Permission prompts of Claude Code stay as
   you configured them. The skills pre-approve only commands of the module's
   launcher, each skill a fixed list: `start` and `resume` the commands
-  `start`, `step`, `submit`, `resume`, `answer`, `order`, `archive`,
+  `start`, `step`, `submit`, `resume`, `answer`, `order`, `replan`, `archive`,
   `model-report` and `status`, `resume` also `renew`; `continue` the commands `continue`, `submit`,
   `step` and `model-report`; every other skill its own command alone. So only the `config`
   skill pre-approves `config` and only the `pause` skill `pause`, and no
@@ -644,8 +708,27 @@ have started. There are three ways on: start the checks on GitHub and type
 which the Manager records with the answer `accept-unreported`. The answer is
 offered only when no rule of the branch requires a check, you did not start
 the run with `--target-checks required`, nothing failed or runs, and your agreed
-local checks passed on this commit. It counts for one look: when anything
+local checks passed on this commit. It is never offered for code that no command
+checked. It counts for one look: when anything
 changed, the run stops again and asks anew.
+
+**What a phase has to show.** The files it changed decide, not what the plan
+calls the phase:
+
+| Changed files | What is needed |
+| --- | --- |
+| Code, settings, build files, anything of an unknown kind | A command you agreed to that ran on the commit. Without one the run stops before it publishes anything, unless the repository has remote checks: then a check run of a workflow or a required check must have run and succeeded before the merge. A skipped run or a bare commit status does not count |
+| Documents | The module checks that they can be read, that code blocks are closed and that links lead to files and headings of the repository |
+| Translations (`.json`, `.properties`, `.po`, `.strings`, `.arb`) | Every text of the reference language and the same placeholders. A file counts as a translation when its name or its directory is a language (`locales/de.json`); a text you add to the reference is missing until its translations have it |
+| Images | The format the name says and a width and a height |
+
+The review judges every criterion with evidence in each case. A phase with
+several kinds needs all of it, and an empty list of commands is never taken for
+a success. The module does not follow links to other sites, does not judge
+wording, and compares a translation only when it finds the English file or the
+one without a language beside it. When a run stops because nothing checks its
+code, tell the Manager which command does; the change of the plan is taken
+without another approval.
 
 **The checks of the target branch after a merge.** A green pull request says
 nothing about the commit the merge made: it is another commit. So after a
@@ -857,6 +940,20 @@ what was observed last, what comes next, and whether anything will wake it up.
 | `PAUSED` | You paused the run | Only `/gvidanto:resume` |
 | `DONE` | The run is finished | Nothing; disable the wake-ups you created |
 
+Four situations are easily taken for each other, and the status and the
+reports keep them apart: **paused** (you asked for it), **stopped** (you ended
+a phase without a merge), **blocked** (the run cannot go on until something
+is done or changes) and **failed** (what was merged does not pass on the
+target branch). While checks run or a review on GitHub is missing, the one who
+acts next is named as such, and not as you.
+
+Times are shown with their date and their offset from UTC, in the zone you
+gave at the start (`--timezone Europe/Berlin`), else as `reports.timezone`
+says, else in the zone of the computer, else in UTC. Windows has no zone data
+for Python without an extra package: a name it does not know falls back to
+the zone of the computer, and the first answer of the run says so. The files of a run are always written in UTC, but
+for a history whose run has a named zone.
+
 A time is shown only when a process really runs or a time was recorded.
 Otherwise the status says plainly that nothing will wake the run, and gives
 the command to continue it (R-CMD-8).
@@ -1048,8 +1145,8 @@ changes billing.
 | `haiku` | Only when you name it | |
 | Back to the preferred model after a recorded reset | on | `models.return_preferred` |
 | Recovery after a usage limit | automatic, inside the agreement to wake-ups | `recovery.auto` |
-| Automatic attempts in a row | 3 | `recovery.max_attempts` (1 to 10) |
-| Wait before a limit without a known reset is tried again | 60 minutes | `recovery.cooldown_minutes` (15 to 1440) |
+| A limit with a recorded reset time is tried again | 2 minutes after it | `recovery.reset_margin_minutes` (0 to 60) |
+| A limit without one is tried again | after 30, 60, 90 and 130 minutes in turn, then every 5 hours, for at most 7 days | `recovery.intervals`, `recovery.long_interval_minutes`, `recovery.max_wait_days` |
 
 **The policy of a run.** A run takes its model policy when it starts and
 keeps it to its end; a later change of the settings is for the next run.
@@ -1146,8 +1243,11 @@ python "<plugin>/scripts/gvidanto.py" limit --repo "<project>" --shared --until 
 python "<plugin>/scripts/gvidanto.py" limit --repo "<project>"
 ```
 
-`--until` is the reset time in UTC, when the host names one; leave it out
-when it is unknown. With `--model`, `--reason` says why the model is passed
+`--until` is the reset time with its time zone, when the host names one:
+`2030-01-31T18:00:00Z`, `2030-1-31T19:00+01:00` and `2030-01-31 18:00 UTC`
+are the same moment, and it is stored as the first of them. A time without a
+zone is refused, because a guess could be wrong by hours. Leave it out when
+it is unknown. With `--model`, `--reason` says why the model is passed
 over: `limit` (its usage limit, the default), `unavailable` (not offered to
 this account, organisation or host) or `paid` (usable only on paid usage
 credits). A record of the whole run also ends the lease of the session that
@@ -1156,9 +1256,11 @@ action that was out when a limit or a model was recorded is still accepted
 once.
 
 **Return to the preferred model.** A model passed over for its usage limit
-is used again from its recorded reset time; without a recorded time, after
-the cooldown, and at most as often as the attempts allow when it is recorded
-as limited again each time. With `models.return_preferred off` a role does
+is used again 2 minutes after its recorded reset time; without a recorded
+time, after the waiting times below, for as long as they last when it is
+recorded as limited again each time. A result of that model that the run
+accepts ends its row: the next limit of the same model starts at the first
+waiting time again. A result of another model does not. With `models.return_preferred off` a role does
 not move back up its order: a model that was passed over stays so while the
 role still has a model that was never passed over. Only when none of those
 is left are the models whose limit is over as recorded used again, so that a
@@ -1176,7 +1278,7 @@ never comes back by itself. `/gvidanto:resume` clears the records for a
 limit and for `unavailable`, so those models are tried again; a model
 recorded as `paid` stays passed over for the whole run. That record is
 final: a later record of the same model as limited or unavailable changes
-nothing, a reset time or a cooldown never applies to it, and `resume` does
+nothing, a reset time or a waiting time never applies to it, and `resume` does
 not clear it. The other way round, a model first recorded as limited or
 unavailable and later as `paid` becomes `paid` and stays so. Gvidanto never
 enables or spends paid usage credits and never switches to API credentials.
@@ -1198,6 +1300,42 @@ project that already holds a run never continues or changes that run
 (D-113), whatever options it carries: the policy of a run is the one it
 took when it started.
 
+**When a limit is tried again.** The module cannot see a limit or its end:
+it only decides from which moment the run may be tried again.
+
+| What is recorded | Tried again |
+| --- | --- |
+| A reset time | 2 minutes after it (`recovery.reset_margin_minutes`) |
+| No reset time | 30 minutes after the record; when the limit is recorded again without an accepted result in between, 60, then 90, then 130 minutes after that record (`recovery.intervals`), then every 5 hours (`recovery.long_interval_minutes`) |
+| No reset time, and the next try would be later than 7 days after the 5-hour tries began (`recovery.max_wait_days`) | Not by itself: the run waits for you (`NEEDS_OWNER`), and `/gvidanto:resume` continues it |
+
+These are the earliest moments, not appointments. Gvidanto creates no
+schedule and watches nothing, so the try happens at the first wake-up of
+your scheduled task after the moment, or when you type `/gvidanto:resume`: with an
+hourly task up to an hour later. A wake-up that comes too early does nothing
+and changes nothing. The agreement to wake-ups lasts 7 days unless you named
+another end, counted from your answer, so it ends before the tries do unless
+you name a later end; then only you continue. The status names no next try
+that would come after it. A limit that covers every model or whose reach is not
+known, and the limit of one model, count their tries apart. The count, its
+beginning and the settings are stored with the run: a restart or another
+session finds the same moments. A reset time you record starts a new row. For
+one model only the time counts in which the run itself waited at a limit:
+while it works on with another model the days stand still, and only the
+number of tries (37 with the defaults) ends the row. Reset times the Manager
+reports again and again without a result in between are bounded the same
+way; each is waited for however far away it is, and from the third in a row
+on the days count. When a model is given up, the journal says so and
+`/gvidanto:resume` brings it back.
+
+Settings of an earlier version keep their meaning: when you set
+`recovery.max_attempts` or `recovery.cooldown_minutes`, an unknown reset is
+tried after that one waiting time, that many times in a row, as before
+0.5.0. `recovery.intervals`, `recovery.long_interval_minutes` or
+`recovery.max_wait_days` in the same or a higher layer (user, project, the
+run) comes first. A run that was started before 0.5.0 goes on with the rule
+it was started with.
+
 **Automatic recovery.** A wake-up you agreed to (`/gvidanto:continue`, from
 the scheduled task you created) ends a recorded usage limit only when all of
 this holds:
@@ -1215,18 +1353,18 @@ this holds:
 - no other session holds the run;
 - the session of the wake-up is not known to run on a model outside the
   run's order for the Manager (for a strict run: on another model than the strict one);
-- the limit may be tried again as recorded: the recorded reset time has
-  passed; or, with no recorded time, the cooldown has passed since the limit
-  or since the last attempt; and in every case a model of the role that acts
-  next can be used, or used again;
-- fewer automatic attempts than `recovery.max_attempts` were made in a row.
+- the limit may be tried again as the table above says, and a model of the
+  role that acts next can be used, or used again;
+- the tries are not used up.
 
 Otherwise the wake-up changes nothing and says exactly why. Each automatic
 recovery counts as one attempt; a result the run accepts afterwards starts
-the count again. When the attempts are used up without an accepted result,
-that is journalled once (`recovery_exhausted`) and only `/gvidanto:resume`
-continues. That one entry is the only thing a refused wake-up ever writes:
-every other refusal leaves the run byte for byte as it was.
+the count again. When the tries are used up without an accepted result,
+that is journalled once (`recovery_exhausted`), the run waits for you, and
+only `/gvidanto:resume` continues. A refused wake-up writes nothing: it
+leaves the run byte for byte as it was (in a run with the earlier rule it
+writes that one entry). Two wake-ups at the same moment recover the run
+once: the second one finds it changed or held and does nothing.
 `/gvidanto:resume` works at any time, whatever the limit says (only a wait for
 models that all need paid credits stays, see above), and resets
 the count.
@@ -1246,8 +1384,7 @@ the plugin's hook recorded the limit for exactly that session and the same
 session calls the module again, its model evidently answers: the module ends
 that limit when all of this holds: recovery is automatic for the run
 (`recovery.auto`), the limit was recorded by the hook for exactly this
-session, the run is not paused, fewer automatic attempts than
-`recovery.max_attempts` were made, a model of the role that acts next can be
+session, the run is not paused, the tries are not used up, a model of the role that acts next can be
 used, and you did not refuse wake-ups at the start. A refusal is manual operation, and in manual operation nothing
 recovers by itself, this path included. No wake-up is involved, so the
 agreement does not have to be granted or still in force: a run whose
@@ -1330,7 +1467,7 @@ took the run over, which moves the generation of the lease - is ignored. A
 late `StopFailure` of the session that still holds the lease is therefore
 recorded as a limit of unknown reach, like a fresh one. That session ends
 the record itself at its next call of the module (counted as an automatic
-attempt, bounded by `recovery.max_attempts`), or a wake-up or
+attempt, inside the same bound), or a wake-up or
 `/gvidanto:resume` does (`tests/test_hooks.py`; no host event was observed).
 
 **A limit that stops only a subagent is not recorded by a hook.** That
@@ -1592,9 +1729,15 @@ followed.
 | `roles.implementer` | A list of aliases | `opus,fable,sonnet` |
 | `roles.reviewer` | A list of aliases; once you set it, it is used as it is for every risk | `fable,opus,sonnet` |
 | `recovery.auto` | `on`, `off` | `on` |
-| `recovery.max_attempts` | 1 to 10 | 3 |
-| `recovery.cooldown_minutes` | 15 to 1440 | 60 |
+| `recovery.intervals` | 1 to 12 whole numbers from 15 to 1440, written `30,60,90,130`: the minutes before each next try of a limit without a reset time | `30,60,90,130` |
+| `recovery.long_interval_minutes` | 15 to 1440: the minutes between the tries after those | 300 |
+| `recovery.max_wait_days` | 1 to 14: after that many days of the regular tries without an accepted result you decide | 7 |
+| `recovery.reset_margin_minutes` | 0 to 60: the minutes a try waits after a recorded reset time | 2 |
+| `recovery.max_attempts` | 1 to 10. The rule before 0.5.0: once you set this or the next one, it takes the place of the three intervals above | not in use |
+| `recovery.cooldown_minutes` | 15 to 1440. See the line above | not in use |
 | `workflow.merge_method` | `auto`, `merge`, `squash`, `rebase` | `auto`: the first of squash, merge, rebase that the rules of the branch and the repository allow. A method you name is never replaced: when it is not allowed, the run stops |
+| `plan.mode` | `auto`, `fixed`, `generated` | `auto` |
+| `plan.review` | `on`, `off` | `on` |
 | `workflow.target_checks` | `auto`, `required` | `auto` |
 | `workflow.auto_update` | `on`, `off`: bring a phase up to date when the target branch moved | `on` |
 | `workflow.update_method` | `rebase`, `merge`: how a phase gets the changes of the target. Not the method of the final merge | `rebase` |
@@ -1624,6 +1767,9 @@ followed.
 | `reports.detail` | `brief`, `standard`, `detailed` | `standard` |
 | `reports.model_switches` | `on`, `off` | `on` |
 | `reports.recovery_time` | `on`, `off` | `on` |
+| `reports.timezone` | `auto` (the zone given at the start, else the one of the computer, else UTC), `utc`, `local` | `auto` |
+| `history.retention_days` | 1 to 3650: how long the history of a finished run is kept | 90 |
+| `history.detail` | `standard`, `full` | `standard` |
 
 The keys for reviews are explained in the section before. They are reached
 like every other one, or through entry 7 of the menu:
@@ -1795,6 +1941,7 @@ Reviews          adaptive: the order follows the risk of the change [default]; a
                  sensitive: fable > opus > sonnet [default]
                  at most 4 completed review rounds a phase [default]; minor findings go along with a fix up to round 2 [default]; suggestions: report [default]; style: ignore [default]
 Reports          detail: standard [default]
+History          a finished run is kept 90 days [default]; detail: standard [default]
 
 Built-in orders: manager opus > sonnet > fable; planner fable > opus > sonnet; implementer opus > fable > sonnet; reviewer fable > opus > sonnet; expert fable > opus > sonnet. haiku is used only when you name it.
 The risk of a change is read from the changed files and lines, never from what an agent says. It chooses who reviews; every review reads the whole change. No setting lets a critical, major, security, rights, data-loss or required-criterion finding pass, and reaching a limit never approves anything.
@@ -1810,7 +1957,7 @@ Menu - /gvidanto:config N [VALUE]; add --project to keep the choice for this pro
   6  Report detail                           VALUE: brief | standard | detailed
   7  Advanced                                KEY VALUE; without them the list of the other settings
   8  Reset                                   KEY; without it what can be reset
-  Advanced holds: roles.<role> (manager, planner, implementer, reviewer, expert), models.return_preferred, recovery.max_attempts, recovery.cooldown_minutes, workflow.target_checks, workflow.auto_update, workflow.update_method, workflow.max_updates, workflow.auto_recover, workflow.max_recoveries, limits.same_error, limits.fix_rounds, limits.after_analysis, review.routing, review.prefer_different, review.second_pass, review.simple, review.normal, review.complex, review.sensitive, review.max_rounds, review.minor_rounds, review.suggestions, review.style, expert.effort, expert.specialization, expert.prefer_different, expert.max_per_dispute, expert.experiments, expert.experiment_minutes, reports.model_switches, reports.recovery_time
+  Advanced holds: roles.<role> (manager, planner, implementer, reviewer, expert), models.return_preferred, recovery.intervals, recovery.long_interval_minutes, recovery.max_wait_days, recovery.reset_margin_minutes, recovery.max_attempts, recovery.cooldown_minutes, plan.mode, plan.review, workflow.target_checks, workflow.auto_update, workflow.update_method, workflow.max_updates, workflow.auto_recover, workflow.max_recoveries, limits.same_error, limits.fix_rounds, limits.after_analysis, review.routing, review.prefer_different, review.second_pass, review.simple, review.normal, review.complex, review.sensitive, review.max_rounds, review.minor_rounds, review.suggestions, review.style, expert.effort, expert.specialization, expert.prefer_different, expert.max_per_dispute, expert.experiments, expert.experiment_minutes, reports.model_switches, reports.recovery_time, reports.timezone, history.retention_days, history.detail
 
 Files (private to you, outside the project):
   user: <settings directory>/config.json (not created yet)
@@ -1833,7 +1980,7 @@ Claude never invokes on its own (D-082, D-121), or by running the launcher's
 `config` yourself. The skill puts only words of the closed forms on the
 command line and approves no other command. It is also the only skill that
 approves `config`: the `start` and `resume` skills approve `start`, `step`,
-`submit`, `resume`, `answer`, `order`, `archive`, `model-report` and `status`,
+`submit`, `resume`, `answer`, `order`, `replan`, `archive`, `model-report` and `status`,
 `resume` also `renew`, the `continue` skill `continue`, `submit`, `step` and `model-report`. A Manager
 driving a run is therefore not pre-approved to run `config`, `limit`, `hook`,
 `pause`, the package or the fallback commands: Claude Code asks you first, as your own
@@ -1990,6 +2137,11 @@ middle, and on the most recent archived run.
   fixed codes, the version, the kind of system and duration buckets: no
   project, phase, branch, commit, pull request, path, time, text of a
   review, quote or log. It is printed, never sent; sharing it is your choice.
+- When a run is over, the report and the last status end with a **final
+  table**: for each phase the pull request as a link, the reviewed head, the
+  merge commit, the commit of the target the checks ran on, the tests and the
+  review rounds; then the limitations, the documents and what is left to do.
+  A run whose repository has no name on GitHub shows numbers without links.
 - `--json` gives the same report as data; `--at TIME` measures an open run to
   a given time, so that the same records give the same report.
 
@@ -2006,6 +2158,18 @@ What it counts:
   refused or that was issued again cost usage as well. For every review the
   report says why it was asked for as it was: the risk with its reasons, the
   model the module named and the one the Manager reported.
+- Agents: launches asked for, repeated launches (no result in time, or a
+  refused one), accepted results, refused results and review rounds are five
+  numbers. A run started before version 0.5.0 did not record accepted
+  results; the report says "unknown" and not zero.
+- A command of the module that is cancelled (Ctrl+C, a stopped session) stops
+  the programs it had started, and nothing else. A check that ended while a
+  process it left in the background kept its output open counts with its own
+  exit code and is no timeout: the record says `output_pipe_open`. That process
+  is stopped when it is proven to be the check's own: seen below it while it
+  ran, or in its process group. Anything else goes on, a service of yours
+  that was handed the output included, and so does a process that detached
+  itself at once. On Windows every process that outlives its check goes on.
 - What the reviews of a phase left open on purpose (minor findings,
   suggestions) is listed with the file and the Reviewer's words. It waits for
   nobody. The summary of `--share` holds only the number.
@@ -2020,8 +2184,9 @@ What it counts:
 - Time is elapsed time between records, divided by the wait state the run
   was in. A finished run ends when it was done: closing it later, or looking
   at it, adds no time. A time with no wait is not agent working time: nobody may have run
-  the plugin then. The longest time without a record is shown; the report
-  never claims tokens, cost or agent effort.
+  the plugin then. The longest time without a record is shown, and in a run
+  that is not finished the time since its last record counts as well and is
+  named; the report never claims tokens, cost or agent effort.
 - Recovery: actions issued and reissued under the same identifier, work
   trees restored, retried writes, and writes whose result was never
   confirmed. The report never retries anything.
@@ -2051,6 +2216,83 @@ by an older version and resumed by this one counts its repeated findings and
 disputes only from the version that recorded them, so those two numbers are
 the least that happened.
 
+## The history of the runs
+
+`/gvidanto:history` (`/gvidanto-history` in the fallback) lists the runs of
+the project, newest first, with their outcome: ten of them, or `--last N` (1
+to 100). `--run ID` shows one run in full. It reads the records of the runs
+and changes nothing.
+
+So that a run can be read without Gvidanto, the module also writes it down:
+
+```text
+.gvidanto/HISTORY.md                     the index
+.gvidanto/history/<date>_<run>/
+    SUMMARY.md                           one page, in your language where the module speaks it
+    REPORT.md, report.json               the run report, for reading and as data
+    events.jsonl                         a copy of the journal
+    reviews/, experts/                   the reports of the Reviewers, a replaced one and the check of the
+                                         plan too, and of the Expert: decisions, second opinions,
+                                         analyses, experiments
+    diagnostics/                         results of the checks, versions of the plan, stops, retried writes
+```
+
+- The date is the UTC day the run was started. It and the folder never change.
+- A folder is written when the run starts, when its plan is recorded or changed, when a
+  phase is done, whenever what the run waits for changes, and when it ends or
+  is closed; a folder for reviews or experts exists once there is one. In between it can be behind: `/gvidanto:status`,
+  `/gvidanto:report` and `/gvidanto:history` read the records themselves.
+- It is an export. The records under `.gvidanto/projects/` stay the only
+  source; nothing is read back from the folder, and `report.json` names the
+  journal it was made from by its checksum. The copy of the journal passes the
+  masking of credentials once more; `report.json` says in how many lines that
+  changed something. A folder that is a link, or holds one, is passed over and
+  named in the index. When writing it fails, the run
+  goes on and the next change writes it again. Runs of earlier versions get
+  their folder when the next run starts or is closed.
+- `SUMMARY.md` is written in English, German, French, Portuguese, Russian or
+  Spanish, after the language of the run, else in English. Codes, names and
+  what people and agents wrote are not translated.
+- It says how long each phase took and waited, what was retried, the findings,
+  the models that were reported and switched, what the Expert decided, and
+  updates and conflicts of branches. Costs are "not known": the plugin sees no
+  bill and no token count.
+- **A finished run is kept for 90 days** after its end
+  (`history.retention_days`, 1 to 3650; the setting of the run that writes
+  counts for all). Then its folder is removed when the next run starts or is
+  closed, never by reading. A run that did not finish is kept until you
+  remove it. So is every file you added or changed: an edited file is never
+  overwritten or removed, and a new version is written beside a copy of
+  yours (`SUMMARY.manual-<time>.md`). The records under
+  `.gvidanto/projects/` are not removed at all.
+- `history.detail full` adds the command lines and directories of the checks
+  and of experiments, and what an experiment printed,
+  which may name places on your computer; `standard`, the default, leaves
+  them out and writes `<project>`, `<home>` and `<path>` for the places that
+  stand in other texts.
+
+**On the service branch.** A run with the local store writes its history in
+this checkout and nowhere else. With `--store-branch` the history goes into
+the same commits as the records, as `HISTORY.md` and `history/` of the
+service branch, when the repository is private. In a **public** repository it
+stays in this checkout, also with `--store-public`, unless you add
+`--history-public`: publishing a readable history is a consent of its own,
+given for one run. The days are applied there by a new commit. Git keeps the
+earlier commits, so what was published once can still be read from them;
+Gvidanto never rewrites the history of a branch.
+
+**When a private repository is made public** during a run, no further history
+is published without `--history-public`, and no further records without your
+word: a command that would save something says so and changes nothing. Make
+the repository private again, or give `--store-public` with the command you
+mean: `/gvidanto:pause --store-public` pauses the run, closing it takes the
+same option, and `/gvidanto:resume --store-public` goes on with it. When
+GitHub does not say whether the repository is private, the command is refused
+as well; run it again later. What
+was pushed while it was private is public from then on. A run of version
+0.4.0 in a public repository asks this once, because that version did not
+record your answer.
+
 ## Command reference
 
 The skills are the normal way to work. The launcher `scripts/gvidanto.py` of
@@ -2063,22 +2305,24 @@ the plugin takes the same commands by hand; every command of a run takes
 | `scripts/gvidanto.py actions` | Print the closed list of actions and who performs each |
 | `scripts/gvidanto.py version` | Print the version; with `--json` also the state schema this version reads and writes |
 | `scripts/gvidanto.py observe` | A read-only look at one pull request as the merge gate sees it (`--pr N`) |
-| `scripts/gvidanto.py start` | Start a run (`--text` or `--request-json`, `--plan`, `--target`, `--plan-only`, `--simulate`, `--store`, `--store-public`, `--store-deploy-unknown`, `--merge-method`, `--target-checks`; the model choice of the new run: `--models`, `--strict-model`, `--recovery`; `--manager-model`). It never continues or changes a run that exists |
+| `scripts/gvidanto.py start` | Start a run (`--text` or `--request-json`, `--plan`, `--target`, `--plan-only`, `--simulate`, `--store`, `--store-public`, `--history-public`, `--store-deploy-unknown`, `--plan-mode`, `--merge-method`, `--target-checks`, `--timezone`; the model choice of the new run: `--models`, `--strict-model`, `--recovery`; `--manager-model`). It never continues or changes a run that exists |
 | `scripts/gvidanto.py step` | Perform the module's own actions and print the next one (`--manager-model`) |
 | `scripts/gvidanto.py submit` | Hand in the result of the pending action (`--action`, `--revision`, `--result-file` or `--empty`; `--model` with the alias the agent ran on, as the Manager reports it; `--manager-model`) |
 | `scripts/gvidanto.py status` | Where the run stands; changes nothing (`--target`) |
-| `scripts/gvidanto.py pause` | Pause before the next external action (`--target`) |
+| `scripts/gvidanto.py pause` | Pause before the next external action (`--target`, `--store-public` as for `resume`) |
 | `scripts/gvidanto.py limit` | Record a Claude usage limit: of unknown reach by default, `--shared` for every model, `--model` for one model with `--reason` (`limit`, `unavailable`, `paid`); `--until` with the reset time. The owner's record, taken from any session; no skill pre-approves it |
 | `scripts/gvidanto.py model-report` | For the Manager, as an agent action names it: the host refused the model that action was issued with (`--action`, `--revision`, `--model`, `--reason`, `--until`, `--session`). Refused unless the session, the revision, the action and the model are the ones that are out |
-| `scripts/gvidanto.py resume` | Continue from the stored state; clears a recorded limit and the models passed over for a limit or as unavailable, never one recorded as `paid` (`--target`, `--manager-model`) |
+| `scripts/gvidanto.py resume` | Continue from the stored state; `--store-public` accepts that the records of a run on a service branch are in a repository that is public now; clears a recorded limit and the models passed over for a limit or as unavailable, never one recorded as `paid` (`--target`, `--manager-model`) |
 | `scripts/gvidanto.py continue` | The continuation handler of a wake-up (`--manager-model`) |
 | `scripts/gvidanto.py config` | Show the settings, or change one: `show`, `diff`, `validate`, `set KEY VALUE`, `reset KEY`, `reset`, `menu N` (`--project`, `--user` or `--global`, `--confirm`). Needs no run and takes effect for the next one |
 | `scripts/gvidanto.py hook` | For the plugin's hooks: takes one event of the host from standard input (`stop-failure` or `session-start`), prints nothing without `--json` and always ends with exit code 0. A stale or unrelated event answers `ignored` and changes nothing |
 | `scripts/gvidanto.py answer` | Your answer to a stop that needs you: `fix` or `stop-phase`, `accept-unreported` for a reviewed commit no remote check reported on, or `accept-unconfirmed` for a merged phase whose checks of the target never came (`--revision`, `--result-file` or `--note`) |
 | `scripts/gvidanto.py renew` | You give a right again that ended: `push`, `pull_request`, `merge`, `deploy`, `paid` or another one this run had (`--revision`, `--result-file`, or `--note` with `--until TIME` or `--until none`). A right that was refused or never asked about is not added |
 | `scripts/gvidanto.py order` | Your order to carry out a plan that was made for a plan only (`--execute`, `--result-file`) |
-| `scripts/gvidanto.py archive` | Close the active run on your word (`--result-file`, `--target`); deletes nothing |
+| `scripts/gvidanto.py replan` | Show the plan with its revision (`--show`), or hand in a changed one with its reason (`--revision`, `--result-file`). What needs you is refused with its impact until your own words approve exactly that change |
+| `scripts/gvidanto.py archive` | Close the active run on your word (`--result-file`, `--target`, `--store-public` as for `resume`); deletes nothing |
 | `scripts/gvidanto.py report` | What the runs did; changes nothing (`--last N`, `--share`, `--at`, `--target`) |
+| `scripts/gvidanto.py history` | The runs of the project, newest first; changes nothing (`--last N`, `--run ID`, `--target`) |
 | `scripts/gvidanto.py demo` | The offline demo of two phases (`--keep`, `--answers A or B`, `--handover`) |
 | `scripts/gvidanto.py package` | Build the reproducible zip (`--out`) |
 | `scripts/gvidanto.py acceptance` | Run the offline acceptance suite with the network switched off (`--only`, `--fast`) |
@@ -2090,7 +2334,7 @@ skills pass it only when it is stated, and the module records it as
 reported. `python scripts/gvidanto.py <command> --help` describes each one. In a new
 checkout of a run kept on a service branch, run `resume` before `step`,
 `submit`, `answer`, `limit` or `order`: only `status`, `pause`, `resume`,
-`continue`, `report` and `archive` find such a run by themselves. All of
+`continue`, `report`, `history` and `archive` find such a run by themselves. All of
 them but `continue`, which a wake-up runs, take `--target BRANCH`
 where several service branches of the repository hold an active run.
 
@@ -2175,8 +2419,9 @@ likely to meet:
   branch a hook needs the remote to answer in time; otherwise nothing is
   recorded and the lease has to end first.
 - No reset time is read from the host. A time is recorded only when the
-  Manager or you give one; without it the module tries again after the
-  cooldown, a bounded number of times.
+  Manager or you give one; without it the module tries again after waiting
+  times of its own, for a bounded time. None of these times was compared with
+  a real limit: every limit and reset in the tests is made by the test.
 - Settings stay on the device that saved them: a cloud session starts from
   the defaults unless the options of `/gvidanto:start` say otherwise. Any
   process with unrestricted shell access under your account, a session you

@@ -2,7 +2,7 @@
 name: start
 description: Start a Gvidanto project in this repository, or show the one that already exists without continuing it. Use when the user runs /gvidanto:start, or asks Gvidanto to build, add or change something through phases, pull requests and independent review, or hands over a plan to carry out.
 disable-model-invocation: true
-argument-hint: "<what to build> | --plan FILE [--target BRANCH] [--plan-only] [--simulate] [--store-branch] [--store-public] [--store-deploy-unknown] [--merge-method merge|squash|rebase] [--target-checks required] [--same-error N] [--fix-rounds N] [--after-analysis N] [--models LIST] [--strict-model ALIAS] [--recovery auto|manual]"
+argument-hint: "<what to build> | --plan FILE [--target BRANCH] [--plan-only] [--simulate] [--store-branch] [--store-public] [--history-public] [--store-deploy-unknown] [--plan-mode auto|fixed|generated] [--merge-method merge|squash|rebase] [--target-checks required] [--same-error N] [--fix-rounds N] [--after-analysis N] [--models LIST] [--strict-model ALIAS] [--recovery auto|manual] [--timezone NAME]"
 allowed-tools:
   - Bash(python3 "${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py" start *)
   - Bash(python "${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py" start *)
@@ -22,6 +22,9 @@ allowed-tools:
   - Bash(python3 "${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py" order *)
   - Bash(python "${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py" order *)
   - Bash(py -3 "${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py" order *)
+  - Bash(python3 "${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py" replan *)
+  - Bash(python "${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py" replan *)
+  - Bash(py -3 "${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py" replan *)
   - Bash(python3 "${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py" archive *)
   - Bash(python "${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py" archive *)
   - Bash(py -3 "${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py" archive *)
@@ -58,22 +61,25 @@ these fields:
   "simulate": false,
   "store": "local",
   "store_public": false,
+  "history_public": false,
   "store_deploy_unknown": false,
+  "plan_mode": null,
   "merge_method": null,
   "target_checks": null,
   "loop": null,
   "model_priority": null,
   "model_strict": null,
   "recovery": null,
+  "timezone": null,
   "language": "en"
 }
 ```
 
 - `text`: what the user asks for, in their own words, unchanged and
   untranslated. The options `--plan FILE`, `--target BRANCH`, `--plan-only`,
-  `--simulate`, `--store-branch`, `--store-public`, `--store-deploy-unknown`,
-  `--merge-method`, `--target-checks`, `--same-error`, `--fix-rounds`, `--after-analysis`,
-  `--models`, `--strict-model` and `--recovery` are
+  `--simulate`, `--store-branch`, `--store-public`, `--history-public`, `--store-deploy-unknown`,
+  `--plan-mode`, `--merge-method`, `--target-checks`, `--same-error`, `--fix-rounds`, `--after-analysis`,
+  `--models`, `--strict-model`, `--recovery` and `--timezone` are
   not part of the request: leave them out of `text` and set the fields below instead. With
   `--plan FILE` and no other text, use a short sentence such as "Carry out
   the plan in FILE".
@@ -90,11 +96,19 @@ these fields:
   it because a start was refused.
 - `store_public`: `true` only when the user gave `--store-public`: a service
   branch in a public repository publishes the memory of the run.
+- `history_public`: `true` only when the user gave `--history-public` with
+  `--store-branch`: in a public repository the history of the run (its
+  summary, report and journal, the reviews and the experts' reports) is then
+  published on the service branch as well. `--store-public` does not include
+  it. Never set it yourself and never suggest it as a remedy: without it the
+  history stays in this checkout.
 - `store_deploy_unknown`: `true` only when the user gave
   `--store-deploy-unknown`: where the environments and deployments of the
   repository cannot be read, a push to the service branch may start a
   deployment this session cannot see. Never set it because a start was
   refused: show the refusal and let the user decide.
+- `plan_mode`: the word after `--plan-mode` (`"auto"`, `"fixed"` or
+  `"generated"`), else `null`: how the stages of a supplied plan are read.
 - `merge_method`: the method after `--merge-method` (`"merge"`, `"squash"`
   or `"rebase"`), else `null`.
 - `target_checks`: `"required"` only when the user gave
@@ -117,6 +131,9 @@ these fields:
   saved setting, or the default (an order for each role, a reviewer chosen by
   the risk of the change, and automatic recovery within the wake-up
   agreement).
+- `timezone`: the name after `--timezone`, such as `"Europe/Berlin"`, or the
+  zone the user states in this request, else `null` (the saved setting, or
+  the zone of this computer). Never guess one from a language or a place.
 - `language`: the language the user writes in, as a tag such as `en` or `ru`.
 
 Then run exactly this command. Start with `python3`; only if the shell answers
@@ -161,9 +178,12 @@ Rules that hold for every action:
   add your own view, an expected verdict or parts of this conversation. A
   round may ask for two reviews of the same commit: each is a new subagent,
   and neither is told what the other one found.
-- `DISPUTE` and `ANALYZE` are agent actions for the **expert**
-  (`gvidanto:expert`): a disputed review finding, or a phase whose fixes keep
-  failing. Launch a new expert subagent as for any agent action, never the
+- `PLAN_REVIEW` is an agent action for a **reviewer** that did not write the
+  plan: it compares the plan with every requirement before you show it. You
+  never judge the plan yourself and never tell the agent what you think of it.
+- `DISPUTE`, `ANALYZE` and `PLAN_DISPUTE` are agent actions for the **expert**
+  (`gvidanto:expert`): a disputed review finding, a phase whose fixes keep
+  failing, or a plan whose gaps two corrections did not close. Launch a new expert subagent as for any agent action, never the
   Reviewer or the Implementer of the phase, and never settle a finding or
   judge a failure yourself. A finding stays open until a review drops it.
 - An owner action means: show it and wait. Only a real message of the user is
@@ -180,7 +200,30 @@ Rules that hold for every action:
   names for that case and follow its answer. Never accept a prompt to enable
   or spend paid usage credits.
 
-## 3. When the project already has a run
+## 3. When the plan has to change
+
+A plan changes only through the module. Read the plan as it is:
+
+```
+python3 "${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py" replan --repo "${CLAUDE_PROJECT_DIR}" --session "${CLAUDE_SESSION_ID}" --show --json
+```
+
+Write `.gvidanto/run/inbox/change.json` with `reason` (why, in one or two
+sentences) and `plan` (the whole plan with the change), then run the same
+command with `--revision <the revision printed> --result-file
+.gvidanto/run/inbox/change.json` in place of `--show`.
+
+- More checks, technical subtasks and another order of independent phases of
+  a plan Gvidanto made are taken at once. You may propose them, for example
+  when the module stops because nothing checks the code of a phase.
+- `APPROVAL_NEEDED`: the change removes, adds or weakens something, changes a
+  supplied order, or may cost something. Show the user every line of
+  `error.problems` and wait for a real message. Only when they approve exactly
+  this change, add `quote` (their own words) and `approves` (the identity
+  `error.message` names) to the file and run the command again. Never write an
+  approval the user did not give, and change nothing else in the file.
+
+## 4. When the project already has a run
 
 A project has one run at a time, and `start` never continues it (D-113).
 
@@ -205,6 +248,11 @@ it is to be closed. Write `.gvidanto/run/inbox/close.json` with exactly
 ```
 python3 "${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py" archive --repo "${CLAUDE_PROJECT_DIR}" --session "${CLAUDE_SESSION_ID}" --result-file .gvidanto/run/inbox/close.json --json
 ```
+
+When the module refuses to close it because the repository is public now,
+show the message and stop. Add `--store-public` to that command, before
+`--json`, only when the user then says in a real message that the records of
+that run may be public.
 
 Closing deletes nothing: branches, work trees and records of the closed run
 stay where they are. After that, hand the new request in as in section 1.

@@ -282,6 +282,45 @@ def plan(inputs: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
+def plan_review(inputs: Mapping[str, Any]) -> dict[str, Any]:
+    """Result of PLAN_REVIEW: the map of the requirements of a plan this script wrote.
+
+    It reads the plan like a Reviewer: a requirement no coverage entry, no
+    phase and no criterion names is a gap.
+    """
+    phases = inputs["plan"]["phases"]
+    named = inputs["plan"].get("coverage", [])
+    rows: list[dict[str, Any]] = []
+    gaps: list[dict[str, str]] = []
+
+    def row(requirement: str, source: str, phase: Mapping[str, Any] | None, criteria: list[str]) -> None:
+        rows.append({
+            "requirement": requirement, "source": source, "status": "covered" if phase else "gap",
+            "phase": phase["id"] if phase else None, "criteria": criteria,
+            "checks": [check["id"] for check in phase["checks"]] if phase else [], "note": None,
+        })
+        if phase is None:
+            gaps.append({"id": f"G{len(gaps) + 1}", "requirement": requirement, "problem": "nothing covers this",
+                         "correction": "map it to a criterion"})
+
+    for item in inputs.get("requirements", []):
+        entry = next((found for found in named if found["requirement"].startswith(f"{item['id']}:")), None)
+        phase, criteria = None, []
+        if entry is not None:
+            phase, criteria = next(found for found in phases if found["id"] == entry["phase"]), list(entry["criteria"])
+        else:
+            for found in phases:
+                proofs = [entry["id"] for entry in found["criteria"] if entry["text"] == item["text"]]
+                if found["id"] == item["id"] or proofs:
+                    phase, criteria = found, proofs or [entry["id"] for entry in found["criteria"]]
+                    break
+        row(f"{item['id']}: {item['text']}", item["source"], phase, criteria)
+    for phase in phases:
+        row(phase["title"], "request", phase, [item["id"] for item in phase["criteria"]])
+    return {"project_id": inputs["project_id"], "plan_version": inputs["plan_version"],
+            "verdict": "GAPS" if gaps else "PASS", "coverage": rows, "gaps": gaps}
+
+
 # -- the owner -----------------------------------------------------------------------
 
 

@@ -60,7 +60,10 @@ reset
 - `KEY` is one of: `models.mode`, `models.priority`, `models.strict`,
   `models.return_preferred`, `roles.manager`, `roles.planner`,
   `roles.implementer`, `roles.reviewer`, `roles.expert`, `recovery.auto`,
+  `recovery.intervals`, `recovery.long_interval_minutes`,
+  `recovery.max_wait_days`, `recovery.reset_margin_minutes`,
   `recovery.max_attempts`, `recovery.cooldown_minutes`,
+  `plan.mode`, `plan.review`,
   `workflow.merge_method`, `workflow.target_checks`, `workflow.auto_update`,
   `workflow.update_method`, `workflow.max_updates`, `workflow.auto_recover`,
   `workflow.max_recoveries`, `limits.same_error`,
@@ -71,14 +74,16 @@ reset
   `review.style`, `expert.effort`, `expert.specialization`,
   `expert.prefer_different`, `expert.max_per_dispute`, `expert.experiments`,
   `expert.experiment_minutes`, `reports.detail`,
-  `reports.model_switches`, `reports.recovery_time`.
+  `reports.model_switches`, `reports.recovery_time`, `reports.timezone`,
+  `history.retention_days`, `history.detail`.
 - `VALUE` is one word made only of small letters, digits, `_` and commas:
   model aliases (`fable`, `opus`, `sonnet`, `haiku`; a list is written
   `opus,sonnet` without spaces), `on` or `off`, `auto`, `strict`, `custom`,
   `merge`, `squash`, `rebase`, `required`, `adaptive`, `fixed`, `report`,
-  `ignore`, `brief`, `standard`, `detailed`, `inherit`, `low`, `medium`,
-  `high`, `xhigh`, `max`,
-  or a whole number.
+  `ignore`, `generated`, `brief`, `standard`, `detailed`, `inherit`, `low`, `medium`,
+  `high`, `xhigh`, `max`, `full`, `utc`, `local`,
+  or a whole number (for `recovery.intervals` one or more, written
+  `30,60,90` without spaces).
 - `N` is a number of the menu, `TOKEN` sixteen characters of `0-9a-f`.
 
 Copy the key and the value from what the user typed, unchanged. If anything

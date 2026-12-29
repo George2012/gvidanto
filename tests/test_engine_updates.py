@@ -26,7 +26,7 @@ from _engine_support import (
     setUpModule, survey_payload, write,
 )
 
-from gvidanto import gitupdate, updating, verify, workspace
+from gvidanto import gitupdate, history, proc, updating, verify, workspace
 from gvidanto import lease as leases
 from gvidanto.blocks import BLOCKS
 from gvidanto.clock import shifted
@@ -1590,6 +1590,145 @@ class TechnicalTest(Updates):
                 # The owner looks again: one more request, and an answer ends the row.
                 self.note(self.engine().resume())
                 self.assertEqual((self.record()["stage"], self.state()["technical"]), ("DONE", {}))
+
+
+class WithTheOtherPartsTest(Updates):
+    """An update beside the lease, the history, a changed plan and the evidence of a phase."""
+
+    def test_a_long_update_keeps_the_lease_and_a_pause_stops_it(self) -> None:
+        for pause in (False, True):
+            for name in ("compute", "move_tree"):
+                with self.subTest(name, pause=pause):
+                    self.setUp()
+                    result = self.to_gate(stop_before_report=True)
+                    self.moved({"other.py": "VALUE = 1\n"})
+                    ends, real = [], getattr(gitupdate, name)
+
+                    def slow(*args: Any, **kwargs: Any) -> Any:
+                        for _ in range(3):
+                            self.clock.advance(leases.DEFAULT_SECONDS * 3 // 4)
+                            if pause and not ends:
+                                self.engine(session="another").pause()
+                            proc.keep_alive()
+                            ends.append(self.state()["lease"]["expires_at"])
+                        return real(*args, **kwargs)
+
+                    payload = json.dumps(report(result.action["inputs"]))
+                    with mock.patch.object(gitupdate, name, slow), mock.patch.object(proc, "BEAT_SECONDS", 0.0):
+                        self.engine().submit("REVIEW", result.action["expected_revision"], payload)
+                    if pause:
+                        self.assertEqual(self.events("branch_rebased"), [])
+                        result = self.note(self.engine().resume())
+                    else:
+                        self.assertEqual((len(set(ends)), ends), (3, sorted(ends)))
+                        result = self.step()
+                    self.assertEqual((result.action["action"], len(self.events("branch_rebased"))), ("REVIEW", 1))
+
+    def test_updates_and_conflicts_are_counted_in_the_history(self) -> None:
+        result = self.before_the_pass(ConflictTest.THEIRS)
+        real_git(Path(result.action["inputs"]["worktree"]), "reset", "--quiet", "--hard")
+        result = self.note(self.engine().resume())  # laid out again: the same conflict
+        self.assertEqual(len(self.events("update_laid_out")), 1)
+        write(Path(result.action["inputs"]["worktree"]) / "app.py", ConflictTest.BOTH)
+        result = self.submit(result, {"summary": "both"})
+        self.submit(result, report(result.action["inputs"]))
+        journal = self.root / "projects" / self.state()["project_id"] / "events.jsonl"
+        entries = [json.loads(line) for line in journal.read_text(encoding="utf-8").splitlines()]
+        story = history._story(self.state(), entries)
+        self.assertEqual((story["branch_updates"], story["conflicts"], story["analyses"]), (1, 1, 0))
+
+    def test_the_evidence_of_a_phase_is_made_again_for_the_updated_commit(self) -> None:
+        self.before_the_pass({"docs/page.md": "# Page\n"})
+        first, second = self.record()["verifications"]
+        self.assertEqual((first["sha"], second["sha"]), (self.old_head, self.record()["head_sha"]))
+        self.assertEqual(first["kinds"], second["kinds"])  # the page is the target's, not the phase's
+
+    def changed_plan(self) -> Any:
+        engine = self.engine()
+        now = engine.plan_now()
+        now["plan"]["phases"][0]["subtasks"] = ["split the helper"]
+        return self.note(engine.replan(now["revision"], {"reason": "learned something", "plan": now["plan"]}))
+
+    def test_a_changed_plan_voids_the_update_under_way_and_keeps_the_work(self) -> None:
+        for method in ("rebase", "merge"):
+            for worked in (True, False):
+                with self.subTest(method, worked=worked):
+                    self.setUp()
+                    self.settings = FakeSettings({"workflow.update_method": method})
+                    result = self.before_the_pass(ConflictTest.THEIRS)
+                    worktree = Path(result.action["inputs"]["worktree"])
+                    if worked:
+                        write(worktree / "app.py", "half done\n")
+                    result = self.changed_plan()
+                    record = self.record()
+                    self.assertEqual((result.action["action"], record["updates"]["active"], record["pending_fix"]),
+                                     ("REVIEW", None, None), result.action)
+                    self.assertEqual((record["head_sha"], result.action["inputs"]["head_sha"]), (self.old_head,) * 2)
+                    self.assertEqual(real_git(worktree, "rev-parse", "HEAD").strip(), self.old_head)
+                    self.assertEqual(real_git(worktree, "status", "--porcelain"), "")
+                    self.assertEqual(len(record["updates"]["kept"]), 1 if worked else 0)
+                    if worked:
+                        kept = record["updates"]["kept"][0]
+                        self.assertEqual(self.git(None, "show", f"{kept}:app.py"), "half done\n")
+                    # Reviewed against the new plan, the phase meets the moved target again.
+                    result = self.submit(result, report(result.action["inputs"]))
+                    self.assertEqual(result.action["inputs"].get("conflicts"), ["app.py"], result.action)
+
+    def test_a_changed_plan_makes_no_short_review(self) -> None:
+        result = self.before_the_pass({"docs/page.md": "# Page\n"})
+        self.assertIsNotNone(self.record()["updates"]["unchanged"])
+        result = self.changed_plan()
+        self.assertNotIn("What changed since the last passing review",
+                         Path(result.action["inputs"]["brief_file"]).read_text(encoding="utf-8"))
+
+    def test_code_only_a_remote_check_can_judge_needs_one_after_an_outside_change(self) -> None:
+        """No agreed command runs this code: neither an accepted commit nor an accepted merge passes in silence."""
+        for merged in (False, True):
+            with self.subTest(merged=merged):
+                self.setUp()
+                result = self.answer(self.submit(self.start(), survey_payload(permissions=self.rights, checks=[])))
+                result = self.submit(self.submit(result, plan_payload(checks=(), permissions=self.rights)), {})
+                sim = self.sim()
+                sim.set_automation(workflows=["ci"])
+                sim.set_repo(private=False)
+                result = self.implement(result, {"app.py": APP + BYE})
+                self.assertEqual(result.action["action"], "REVIEW", result.action)
+                sha = self.outside_commit({"extra.py": "x = 1\n"})
+                number = self.pulls()[0]["number"]
+                if merged:
+                    self.sim().merge_pull(number, sha=sha, method="squash")
+                result = self.note(self.engine().resume())
+                code = "merged_unreviewed" if merged else "head_unexpected"
+                self.assertTrue(result.action["reason"].startswith(BLOCKS[code].reason), result.action["reason"])
+                result = self.note(self.engine().answer("accept", result.action["expected_revision"], {"quote": "yes"}))
+                record = self.record()
+                self.assertEqual(record["head_sha"], sha)
+                if merged:
+                    self.assertTrue(result.action["reason"].startswith(BLOCKS["target_unconfirmed"].reason), result.action)
+                    result = self.note(self.engine().answer(
+                        "accept-unconfirmed", result.action["expected_revision"], {"quote": "as it is"}))
+                    self.assertEqual((self.record()["stage"], self.record()["post_merge"]["target_checks"]),
+                                     ("DONE", "not_confirmed"))
+                    continue
+                self.assertEqual((record["verifications"][-1]["sha"], record["verifications"][-1]["remote_needed"]),
+                                 (sha, True))
+                result = self.submit(result, report(result.action["inputs"]))
+                self.assertEqual(result.action["action"], "ESCALATE", result.action)
+                self.assertFalse(self.pulls()[0]["merged"])
+                self.sim().set_check_runs(sha, [{"name": "tests", "app_slug": "github-actions"}])
+                self.note(self.engine().resume())
+                self.assertTrue(self.pulls()[0]["merged"])
+
+    def test_a_merge_whose_branch_is_gone_can_still_be_accepted(self) -> None:
+        self.to_gate(stop_before_report=True)
+        sha = self.outside_commit({"extra.py": "x = 1\n"})
+        self.sim().merge_pull(self.pulls()[0]["number"], sha=sha, method="squash")
+        real_git(self.origin, "update-ref", "-d", f"refs/heads/{self.record()['branch']}")
+        result = self.note(self.engine().resume())
+        self.assertTrue(result.action["reason"].startswith(BLOCKS["merged_unreviewed"].reason), result.action["reason"])
+        self.note(self.engine().answer("accept", result.action["expected_revision"], {"quote": "yes"}))
+        record = self.record()
+        self.assertEqual((record["stage"], record["head_sha"]), ("DONE", record["merge"]["merge_sha"]))
 
 
 class NoAbsorbingStopTest(unittest.TestCase):

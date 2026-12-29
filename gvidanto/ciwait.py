@@ -192,6 +192,11 @@ def counting(
     return [run for run in check_runs if run.id not in dropped], frozenset(unclear - dropped)
 
 
+def not_started(item: Item) -> bool:
+    """Whether an item is a workflow that should run for the commit and of which GitHub shows no run."""
+    return item.kind == "workflow_run" and item.state == "pending" and item.detail.endswith("not started")
+
+
 def _workflow_items(runs: Sequence[WorkflowRun], counted: Sequence[CheckRun], expected: Sequence[tuple[str, str]]) -> list[Item]:
     """What the workflow runs say beyond their jobs: not finished, not started, or failed without a failed job."""
     items = []
@@ -269,16 +274,26 @@ def classify(
             "it again on GitHub, or change the group so that it does not cancel a run of the same commit"
         ) if cancelled else ""
         return result(FAILURE, "failed: " + quoted_names(sorted(set(failed))) + note)
+    names = sorted(set(disputed))
+    contradiction = (
+        f"{quoted_names(names, len(names))} failed and passed on this commit, and GitHub does not show that the later "
+        "result is a new attempt of the same job"
+    ) if names else ""
+    absent = sorted({item.name for item in marked if not_started(item)})
+    started = f"expected for this commit and not started: {quoted_names(absent)}" if absent else ""
+    running = any(item.state == "pending" and not not_started(item) for item in marked)
+    if disputed and not running:
+        # Nothing that runs can settle it. What else is open is said beside it, never in its place.
+        more = "; ".join(part for part in (started, f"required and not reported: {quoted_names(sorted(set(missing)))}"
+                                           if missing else "") if part)
+        return result(AMBIGUOUS, f"{contradiction}; a new commit, or a merge by the owner, settles it"
+                                 + (f"; {more}" if more else ""))
     if pending:
         waiting_for = sorted(set(pending) | set(missing))
-        absent = sorted({item.name for item in marked if item.kind == "workflow_run" and "not started" in item.detail})
-        note = f" (expected for this commit and not started: {quoted_names(absent)})" if absent else ""
-        return result(PENDING, "not finished: " + quoted_names(waiting_for) + note)
-    if disputed:
-        return result(AMBIGUOUS, (
-            f"{quoted_names(sorted(set(disputed)))} failed and passed on this commit, and GitHub does not show that the "
-            "later result is a new attempt of the same job; a new commit, or a merge by the owner, settles it"
-        ))
+        note = f" ({started})" if started else ""
+        # A new attempt that runs may prove which result counts, so it is waited for; the doubt is named meanwhile.
+        doubt = f"; {contradiction} so far" if disputed else ""
+        return result(PENDING, "not finished: " + quoted_names(waiting_for) + note + doubt)
     if missing:
         return result(REQUIRED_MISSING, "required and not reported for this commit: " + quoted_names(sorted(set(missing))))
     if any(item.detail == "success" for item in marked):

@@ -131,6 +131,28 @@ class DecideTest(unittest.TestCase):
             with self.subTest(outcome=outcome):
                 self.assertEqual(self.codes(seen=observed(results=results(outcome))), codes)
 
+    def test_code_nothing_local_checked_needs_a_check_that_ran_and_succeeded(self) -> None:
+        """F06: a skipped or neutral run and a bare commit status let code pass that nobody ran anything on."""
+        def item(kind: str = "check_run", detail: str = "success", source: str | None = "github-actions",
+                 required: bool = False) -> ciwait.Item:
+            return ciwait.Item(kind, "tests", "success", detail, source, required)
+
+        def seen(outcome: str, *items: ciwait.Item) -> gate.Observed:
+            return observed(results=ciwait.Results(outcome, HEAD, "as set by the test", items))
+
+        for want in (expected(remote_needed=True, local_checks_agreed=False, verification=None),
+                     expected(remote_needed=True)):  # the documents of the same change passed the module's checks
+            for good in (item(), item(source="other-ci", required=True)):
+                self.assertEqual(self.codes(want, seen(ciwait.SUCCESS, item(detail="skipped"), good)), [])
+            for bad in (item(detail="skipped"), item(detail="neutral"), item("status", source="cla-bot"),
+                        item("status", source="cla-bot", required=True), item(source="other-app"), item(source=None)):
+                with self.subTest(item=bad):
+                    self.assertEqual(self.codes(want, seen(ciwait.SUCCESS, bad)), [gate.NO_CHECKS])
+            self.assertIn(gate.NO_CHECKS, self.codes(want, seen(ciwait.NO_CI)))
+            self.assertEqual(self.codes(want, seen(ciwait.NOT_REPORTED)), [gate.CI_NOT_REPORTED])
+            self.assertIn(gate.NO_CHECKS, self.codes(want, seen(ciwait.NOT_APPLICABLE, item(detail="skipped"))))
+            self.assertEqual(self.codes(want, seen(ciwait.AMBIGUOUS)), [gate.CI_AMBIGUOUS])
+
     def test_results_of_another_commit_are_stale_even_when_they_are_green(self) -> None:
         self.assertEqual(self.codes(seen=observed(results=results(ciwait.SUCCESS, sha=NEWER))), [gate.CI_STALE])
 

@@ -101,7 +101,8 @@ you gave.
 
 - **One task in, reviewed pull requests out.** Start from a goal in a
   sentence, or from a plan you already wrote (`--plan FILE`): your phases,
-  their order and their acceptance criteria are kept.
+  their order and their acceptance criteria are kept. Before anything is
+  implemented a second agent compares the plan with everything you asked for.
 - **A team of agents, coordinated for you.** A Planner, an Implementer, a
   Reviewer and an Expert, each launched when its step comes. You talk to the
   Manager only and never relay a message between agents.
@@ -590,7 +591,7 @@ What a run uses when you configure nothing:
 | The Manager's own model | The model your session runs on. Gvidanto cannot switch or verify it; when the session says it runs on another model than the preferred one, you are told once, and you can change it with `/model` |
 | One model reaches its own usage limit, or is not offered to your account | That model is passed over and the next one of the order is used. After its recorded reset the preferred model is used again |
 | A usage limit that covers every model, or whose reach is not known | The run saves its state and waits |
-| Recovery after a usage limit | Automatic, and only inside the agreement to wake-ups you gave at the start: a wake-up of a scheduled task you created continues once the limit is over as recorded, at most 3 times in a row, 60 minutes apart when no reset time is known. If you refused wake-ups, nothing recovers by itself. Always possible: `/gvidanto:resume` |
+| Recovery after a usage limit | Automatic, and only inside the agreement to wake-ups you gave at the start: a wake-up of a scheduled task you created continues it 2 minutes after a recorded reset time. When none is known it is tried again after 30, 60, 90 and 130 minutes in turn, then every 5 hours for at most 7 days more; then you decide. The agreement to wake-ups ends after 7 days unless you name a later end. Gvidanto keeps no timer: a try happens at the first wake-up after that moment. If you refused wake-ups, nothing recovers by itself. Always possible: `/gvidanto:resume` |
 | Costs | Plan usage only. Gvidanto never enables or spends paid usage credits and never switches to API credentials; a model that could only run on paid credits is passed over for the rest of the run and never tried again |
 | Merge method | The first of squash, merge and rebase that the repository allows |
 | Loop protection | At most 4 completed review rounds a phase; another diagnostic method after the same error twice, an independent analysis after 2 unsuccessful fixes, then 1 more fix |
@@ -705,8 +706,8 @@ has every rule and key.
 4. What happens at a usage limit: when one model reaches its own limit, the
    agents go on with the next model of the order. When the limit covers every
    model, or its reach is not known, the run saves a checkpoint and waits; the
-   next wake-up that comes after the recorded reset (or after the cooldown)
-   continues it, a bounded number of times. The module cannot see your usage:
+   next wake-up that comes after the recorded reset (or, with none known,
+   after a waiting time that grows) continues it, for a bounded time. The module cannot see your usage:
    it acts on what the session or a hook recorded. A task pinned to a model
    that is itself at its limit cannot wake anything until that limit is over.
 5. In the morning: `/gvidanto:status` says where the run stands and what it
@@ -780,16 +781,18 @@ lists every key.
 | `/gvidanto:continue` | The continuation handler for wake-ups: continues only a run you already started and permitted |
 | `/gvidanto:version` | Read-only: the version of the plugin this session runs and the state schema it reads and writes |
 | `/gvidanto:report` | Read-only: what a run did - phases merged and checked, review rounds and findings, fix rounds, waits, owner interventions, recovery. `--last N` compares up to 10 runs; `--share` prints a summary of counts, codes, the version and the kind of system that you may share |
+| `/gvidanto:history` | Read-only: the runs of this project with their outcome; `--last N` (10 without it), `--run ID` shows one in full. Each run also has a readable folder under `.gvidanto/history/` |
 | `/gvidanto:config` | Optional: show the settings the next run would use, or change one. Never starts, pauses or resumes a run and never grants a right |
 
 `start`, `pause`, `resume` and `config` run only when you type them; Claude
-never invokes them on its own. The other five may also be asked for in words,
+never invokes them on its own. The other six may also be asked for in words,
 such as "run the Gvidanto doctor".
 
 Options of `/gvidanto:start`: `--plan FILE`, `--target BRANCH`, `--plan-only`,
-`--simulate` (no push; stops at the merge gate), `--store-branch`,
-`--store-public` and `--store-deploy-unknown` (keep the run on a service
-branch), `--merge-method
+`--simulate` (no push; stops at the merge gate), `--plan-mode
+auto|fixed|generated` (how binding the phases of your plan are), `--store-branch`,
+`--store-public`, `--history-public` and `--store-deploy-unknown` (keep the
+run on a service branch), `--timezone NAME`, `--merge-method
 merge|squash|rebase`, `--target-checks required` (wait for the remote checks
 of every merge commit on the target branch), the loop counters `--same-error N`, `--fix-rounds N`
 and `--after-analysis N`, and the model choice of a new run: `--models

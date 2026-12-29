@@ -23,6 +23,7 @@ import unittest.mock
 from pathlib import Path
 
 import _support  # noqa: F401
+from _engine_support import before_schema_9
 from gvidanto import cli, demo, handover, models, report
 from gvidanto import state as state_module
 from gvidanto.clock import seconds_between, shifted
@@ -61,7 +62,7 @@ def setUpModule() -> None:
     _SANDBOX.update(demo=base / "demo" / "project", handover=base / "handover" / "second" / "project")
 
 
-def before_schema_9(record: dict) -> None:
+def record_before_schema_9(record: dict) -> None:
     """Take from a phase record what schema 9 added."""
     record.pop("accepted")
     record.pop("updates")
@@ -536,7 +537,7 @@ class ModelsAndRecoveryTest(RecordsCase):
         expected = (
             "usage limit recorded, scope unknown, by hook.",
             "usage limit ended by a wake-up, attempt 1, scope unknown, after 1 h 10 min.",
-            "fable passed over (limit), try 1, recorded reset 2030-01-01T11:00:00Z.",
+            "fable passed over (limit), try 1, recorded reset 2030-01-01 11:00 UTC.",
             "implementer switched from fable to opus (fallback).",
             "implementer switched from opus to fable (returned).",
             "interruption noted: server_error.",
@@ -991,8 +992,9 @@ class ReviewRoundFourTest(RecordsCase):
         snapshot = self.snapshot()
         state = json.loads(snapshot["files"]["state.json"])
         state["schema"] = 3
-        for key in ("loop_limits", "issued", "limit", "answers", "wakeups", "policy", "recovery", "workflow",
-                    "technical"):
+        state.pop("history")
+        for key in ("loop_limits", "issued", "limit", "answers", "wakeups", "policy", "recovery",
+                    "planning", "workflow", "technical"):
             state.pop(key, None)
         state["request"].pop("target_checks", None)
         for key in ("actor", "deadline"):
@@ -1003,7 +1005,7 @@ class ReviewRoundFourTest(RecordsCase):
             record.pop("waiting")
             record.pop("routing")
             record.pop("review_limit")
-            before_schema_9(record)
+            record_before_schema_9(record)
             record.pop("technical")
             record.pop("experiments")
         snapshot["files"]["state.json"] = json.dumps(state).encode()
@@ -1139,11 +1141,11 @@ class RoutedReviewsTest(RecordsCase):
     def test_a_run_of_an_earlier_version_is_reported_as_before(self) -> None:
         """Schema 7: one review a round, no routing, no model beside a review and nothing left open."""
         def change(state: dict) -> None:
+            before_schema_9(state)
             state["schema"] = 7
-            del state["policy"]["review"], state["policy"]["expert"], state["workflow"], state["technical"]
+            del state["policy"]["review"]
             for record in state["execution"]["phases"].values():
-                del record["routing"], record["review_limit"], record["technical"], record["experiments"]
-                before_schema_9(record)
+                del record["routing"], record["review_limit"]
                 record["reviews"] = [item for item in record["reviews"] if item["pass"] == 1]
                 for item in record["reviews"]:
                     for key in ("pass", "routing", "model"):
@@ -1190,8 +1192,9 @@ class ReviewRoundFiveTest(RecordsCase):
         snapshot = self.snapshot()
         state = json.loads(snapshot["files"]["state.json"])
         state["schema"] = 3
-        for key in ("loop_limits", "issued", "limit", "answers", "wakeups", "policy", "recovery", "workflow",
-                    "technical"):
+        state.pop("history")
+        for key in ("loop_limits", "issued", "limit", "answers", "wakeups", "policy", "recovery",
+                    "planning", "workflow", "technical"):
             state.pop(key, None)
         state["request"].pop("target_checks", None)
         for key in ("actor", "deadline"):
@@ -1202,7 +1205,7 @@ class ReviewRoundFiveTest(RecordsCase):
             record.pop("waiting")
             record.pop("routing")
             record.pop("review_limit")
-            before_schema_9(record)
+            record_before_schema_9(record)
             record.pop("technical")
             record.pop("experiments")
         snapshot["files"]["state.json"] = json.dumps(state).encode()
@@ -1499,6 +1502,144 @@ class AfterTheEndTest(RecordsCase):
         run = self.run_of(snapshot)
         self.assertEqual(run["completion"]["external_merges"], 1)
         self.assertEqual((run["autonomy"]["completed_without_rescue"], run["autonomy"]["completed"]), (1, 2))
+
+
+class StandingTest(RecordsCase):
+    """How a run ended or where it stands, who acts next and what still goes on (F22, F30, F31, F33, F37)."""
+
+    def changed(self, change, entries=()) -> dict:
+        """The report of the demo's run after ``change`` of its state, with entries added to its journal."""
+        snapshot = self.snapshot()
+        state = json.loads(snapshot["files"]["state.json"])
+        change(state)
+        snapshot["files"]["state.json"] = json.dumps(state).encode()
+        lines = self.lines(snapshot)
+        number = json.loads(lines[-1])["seq"]
+        for entry in entries:
+            number += 1
+            lines.append(json.dumps({"v": 1, "seq": number, "revision": state["revision"], **entry}).encode())
+        snapshot["files"]["events.jsonl"] = b"\n".join(lines) + b"\n"
+        return snapshot
+
+    @staticmethod
+    def stop(code: str, stage: str, actor: str = "owner", wait: str = "BLOCKED"):
+        def change(state: dict) -> None:
+            state["prep"] = "EXEC"
+            state["execution"]["current"] = "P2"
+            record = state["execution"]["phases"]["P2"]
+            record.update(stage=stage)
+            state["wait"] = {"state": wait, "since": state["updated_at"], "observation": BLOCKS[code].reason,
+                             "next_step": "x", "wake": "manual", "actor": actor, "deadline": None}
+        return change
+
+    def test_five_ends_that_look_alike_have_five_names(self) -> None:
+        def paused(state: dict) -> None:
+            self.stop("gate_wait", "MERGE_CHECK", wait="PAUSED")(state)
+            state["pause_requested"] = True
+
+        for change, expected in (
+            (self.stop("phase_stopped", "STOPPED"), "stopped"),
+            (self.stop("post_merge_failed", "POST_MERGE"), "failed"),
+            (self.stop("target_checks_failed", "POST_MERGE"), "failed"),
+            (self.stop("gate_refused", "MERGE_CHECK"), "blocked"),
+            (paused, "paused"),
+        ):
+            with self.subTest(expected=expected):
+                snapshot = self.changed(change)
+                run = self.run_of(snapshot)
+                self.assertEqual((run["outcome"], run["closed_while"]), (expected, None))
+                closed = self.run_of({**snapshot, "status": "archived"})
+                if expected == "stopped":  # the owner's decision ended the phase: closing the run changes nothing
+                    self.assertEqual(closed["outcome"], "stopped")
+                else:
+                    self.assertEqual((closed["outcome"], closed["closed_while"]), ("abandoned", expected))
+                    self.assertIn(f"Outcome: abandoned (closed while {expected}).", "\n".join(report.render_run(closed)))
+
+    def test_while_the_checks_run_the_checks_act_next(self) -> None:
+        run = self.run_of(self.changed(self.stop("checks_wait", "MERGE_CHECK", "checks", "WAIT_CHECKS")))
+        self.assertEqual((run["outcome"], run["next"]["actor"], run["block"]["next_actor"]),
+                         ("waiting", "checks", "checks"))
+        text = "\n".join(report.render_run(run))
+        self.assertIn("Waiting (WAIT_CHECKS, code checks_wait). Next: the checks of the repository.", text)
+        self.assertNotIn("Next: the owner", text)
+
+    def test_a_silence_that_still_goes_on_counts(self) -> None:
+        snapshot = self.changed(self.stop("gate_refused", "MERGE_CHECK"))
+        last = json.loads(self.lines(snapshot)[-1])["at"]
+        for hours in (1, 50):
+            run = report.build([snapshot], now=shifted(last, hours * 3600), version="0.1.0")["runs"][0]
+            self.assertEqual((run["time"]["longest_silence_seconds"], run["time"]["ongoing_silence_seconds"]),
+                             (hours * 3600, hours * 3600))
+        self.assertIn("(the last record is 2 d 2 h old, and the run is not finished)", "\n".join(report.render_run(run)))
+        done = self.run_of(self.snapshot())
+        self.assertIsNone(done["time"]["ongoing_silence_seconds"])  # nothing goes on after the end
+
+    def test_launches_results_and_rounds_are_counted_apart(self) -> None:
+        plain = self.run_of(self.snapshot())["agents"]
+        self.assertEqual(plain["launches"], plain["accepted"])
+        self.assertEqual((plain["relaunched"], plain["refused"], plain["review_rounds"]), (0, 0, 3))
+        self.assertGreater(plain["launches"], plain["review_rounds"])
+        at = json.loads(self.lines(self.snapshot())[-1])["at"]
+        more = [{"event": "action_reissued", "id": "P2-implement-1", "action": "IMPLEMENT", "count": 2, "at": at},
+                {"event": "result_refused", "id": "P2-review-r1-p1", "action": "REVIEW", "phase": "P2", "at": at}]
+        run = self.run_of(self.changed(lambda state: None, more))
+        # Nothing followed the refusal: no agent is known to have been launched for it.
+        self.assertEqual(run["agents"], {**plain, "launches": plain["launches"] + 1, "relaunched": 1, "refused": 1})
+        self.assertEqual((run["phases"][1]["agents"]["relaunched"], run["phases"][0]["agents"]["relaunched"]), (1, 0))
+        more.append({**more[-1], "event": "result_accepted"})
+        run = self.run_of(self.changed(lambda state: None, more))
+        self.assertEqual((run["agents"]["launches"], run["agents"]["relaunched"], run["agents"]["accepted"]),
+                         (plain["launches"] + 2, 2, plain["accepted"] + 1))
+        refused = [{"event": "action_issued", "id": "a"}] + [{"event": "result_refused", "id": "a"}] * 3
+        self.assertEqual(report._agents(refused), {"launches": 3, "relaunched": 2, "accepted": 0, "refused": 3})
+        self.assertIn("2 of them repeated", "\n".join(report.render_run(run)))
+
+    def test_a_run_from_before_accepted_results_were_recorded_does_not_say_zero(self) -> None:
+        snapshot = self.snapshot()
+        kept = [json.loads(line) for line in self.lines(snapshot)]
+        kept[[item["event"] for item in kept].index("run_started")].pop("results")
+        snapshot["files"]["events.jsonl"] = b"".join(json.dumps(item).encode() + b"\n" for item in kept)
+        run = self.run_of(snapshot)
+        self.assertIsNone(run["agents"]["accepted"])
+        self.assertIn("unknown result(s) accepted", "\n".join(report.render_run(run)))
+
+    def test_the_time_of_a_phase_and_of_its_waits(self) -> None:
+        run = self.run_of(self.snapshot())
+        first, second = (phase["time"] for phase in run["phases"])
+        self.assertLessEqual(seconds_between(first["ended_at"], second["started_at"]), 60)
+        self.assertGreater(first["elapsed_seconds"], 0)
+        self.assertLessEqual(sum(first["waits"].values()), first["elapsed_seconds"])
+
+    def test_the_final_table_and_a_run_without_a_repository_name(self) -> None:
+        def named(state: dict) -> None:
+            state["repo"].update(backend="rest", host="github.com", slug="example/reports")
+
+        run = self.run_of(self.changed(named))
+        text = "\n".join(report.render_run(run))
+        number = run["phases"][0]["pr"]
+        self.assertIn(f"[#{number}](https://github.com/example/reports/pull/{number})", text)
+        self.assertIn("Final report for example/reports on github.com:", text)
+        self.assertEqual(len(run["phases"][0]["commits"]["merge"]), 40)
+        head = run["phases"][0]["commits"]["head"]
+        self.assertEqual(run["phases"][0]["commits"]["reviewed"], head)
+        self.assertIn(f" | {head[:12]} | ", text)
+
+        def moved(state: dict) -> None:
+            state["execution"]["phases"]["P1"]["head_sha"] = "a" * 40  # a commit no review looked at
+
+        run = self.run_of(self.changed(moved))
+        self.assertIsNone(run["phases"][0]["commits"]["reviewed"])
+        self.assertIn("no review passed the last commit of P1 (aaaaaaaaaaaa)", "\n".join(report.render_run(run)))
+
+        def unnamed(state: dict) -> None:
+            state["repo"].update(backend="rest", host=None, slug=None)
+
+        run = self.run_of(self.changed(unnamed))
+        text = "\n".join(report.render_run(run))
+        self.assertIsNone(run["phases"][0]["pr_url"])
+        self.assertIn("Final report for the local repository of this project", text)
+        self.assertNotIn("None", text.replace("None of this", ""))
+        json.dumps(report.share(report.build([self.changed(named)], now=NOW, version="0.1.0")))
 
 
 if __name__ == "__main__":

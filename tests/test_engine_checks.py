@@ -14,6 +14,7 @@ from _engine_support import (  # noqa: F401 - setUpModule makes the shared sandb
 from _support import real_git
 
 from gvidanto import engine as engine_module
+from gvidanto import merging
 from gvidanto import report as run_report
 from gvidanto.blocks import BLOCKS
 from gvidanto.engine import Engine
@@ -288,6 +289,17 @@ class ReviewedDefectsTest(WorkflowScenario):
         self.assertTrue(result.action["reason"].startswith(stop), result.action["reason"])
         self.assertEqual(self.record()["stage"], "POST_MERGE")
 
+    def test_a_contradiction_on_the_merge_commit_is_part_of_what_the_owner_answers(self) -> None:
+        result = self.merged_without_a_run()
+        both = [{"name": "tests", "conclusion": "failure"}, {"name": "tests"}]
+        self.sim().set_check_runs(self.record()["merge"]["merge_sha"], both)
+        result = self.accept(result)  # given before the contradiction was there
+        self.assertTrue(result.action["reason"].startswith(BLOCKS["target_unconfirmed"].reason), result.action["reason"])
+        self.assertIn('"tests" failed and passed', result.action["reason"])
+        self.assertEqual(self.record()["stage"], "POST_MERGE")
+        self.accept(result)
+        self.assertIn('"tests" failed and passed', self.events("post_merge_checked")[-1]["target_checks"]["reason"])
+
     def test_a_run_that_requires_the_checks_of_the_target_is_told_what_to_do_and_offered_nothing(self) -> None:
         result = self.merged_without_a_run(target_checks="required")
         self.assertTrue(result.action["reason"].startswith(BLOCKS["wait_expired"].reason), result.action["reason"])
@@ -319,6 +331,14 @@ class NoRunsAtAllTest(WorkflowScenario):
         args = result.action["inputs"]["answer_args"]["accept-unreported"]
         return self.note((engine or self.engine()).answer(
             "accept-unreported", int(args[args.index("--revision") + 1]), {"quote": "There is no CI here, merge it."}))
+
+    def test_silence_is_never_accepted_for_code_that_only_a_remote_result_could_check(self) -> None:
+        """F06 beside F14: the module read the documents of the phase, and no command ran on its code."""
+        with unittest.mock.patch.object(merging, "awaits_remote", return_value=True):
+            result = self.silent()
+            self.assertIn("ci_not_reported", result.action["reason"])
+            self.assertNotIn("answer_args", result.action["inputs"])
+        self.assertEqual(self.merges(), [])
 
     def test_a_file_github_never_listed_is_not_waited_for_and_the_owner_decides_once(self) -> None:
         result = self.silent()
@@ -384,6 +404,65 @@ class NoRunsAtAllTest(WorkflowScenario):
                               result.action["inputs"]["recommendation"])
                 self.assertEqual(self.merges(), [])
                 self.doCleanups()
+
+    def test_a_contradiction_is_named_and_never_set_aside_as_silence(self) -> None:
+        both = [{"name": "tests", "conclusion": "failure"}, {"name": "tests"}]
+        result = self.silent(lambda sim, head: sim.set_check_runs(head, both), listed=True)
+        for _ in range(2):
+            self.assertIn("ci_ambiguous", result.action["reason"])
+            for part in ('"tests" failed and passed', f'not started: "{CI}"'):
+                self.assertIn(part, result.action["reason"])
+            self.assertNotIn("answer_args", result.action["inputs"])
+            self.clock.advance(25 * 3600)
+            result = self.note(self.engine().resume())
+        # An answer given before the contradiction showed up does not cover it.
+        self.sim().set_check_runs(self.inputs["head_sha"], [])
+        result = self.note(self.engine().resume())
+        if self.state()["wait"]["state"] == "WAIT_CHECKS":
+            self.clock.advance(25 * 3600)
+            result = self.note(self.engine().resume())
+        self.assert_offered(result)
+        self.sim().set_check_runs(self.inputs["head_sha"], both)
+        result = self.accept(result)
+        self.assertIn("ci_ambiguous", result.action["reason"])
+        self.assertEqual((self.pulls()[0]["merged"], self.merges()), (False, []))
+
+    def test_an_outage_at_the_deadline_begins_no_second_wait(self) -> None:
+        self.silent(listed=True)
+        self.clock.advance(25 * 3600)
+        engine = self.engine()
+        engine.github.fail("list_check_runs", ServerError("bad gateway"))
+        result = self.note(engine.resume())
+        self.assertTrue(result.action["reason"].startswith(BLOCKS["wait_expired"].reason), result.action["reason"])
+        self.assert_offered(self.note(self.engine().resume()))
+
+    def test_a_result_that_came_before_the_request_takes_the_place_of_the_answer(self) -> None:
+        result, real = self.silent(), Engine._last_look
+
+        def green(engine: Engine, *args: Any) -> Any:
+            self.sim().set_check_runs(self.inputs["head_sha"], [{"name": "test"}])
+            return real(engine, *args)
+
+        with unittest.mock.patch.object(Engine, "_last_look", green):
+            self.accept(result)
+        self.assertTrue(self.pulls()[0]["merged"])
+        self.assertIsNone(self.record()["merge"]["accepted"])
+
+    def test_the_answer_names_the_reviewed_head(self) -> None:
+        result = self.silent()
+
+        class Died(BaseException):
+            pass
+
+        with unittest.mock.patch.object(Engine, "_step", side_effect=Died), self.assertRaises(Died):
+            self.accept(result)
+        self.assertEqual(self.record()["accepted"],
+                         {"stop": "checks_unreported", "n": 1, "head": self.inputs["head_sha"]})
+        state = self.state()
+        state["execution"]["phases"]["P1"]["accepted"]["head"] = "a" * 40
+        self.store().save(state, expected_revision=state["revision"])
+        self.assert_offered(self.note(self.engine().step()))
+        self.assertEqual(self.merges(), [])
 
     def test_a_merge_by_hand_at_the_reviewed_head_is_taken_over(self) -> None:
         self.silent()
@@ -490,11 +569,18 @@ class PaidWorkflowOfTheChangeTest(MergeScenario):
                 self.submit(self.start(text), survey_payload(permissions=self.rights))
                 self.assertEqual("G-paid" in [item["id"] for item in self.state()["questions"]], asked)
                 self.doCleanups()
-        for words in ("Run the tests in CI", "Set up continuous integration", "Add a CI/CD pipeline"):
+        for words in ("Run the tests in CI", "Set up continuous integration", "Add a CI/CD pipeline", "Add a build pipeline",
+                      "Write the pipeline for deployment"):
             with self.subTest(words=words):
                 self.setUp()
                 self.submit(self.start(words), survey_payload(permissions=self.rights))
                 self.assertIn("G-paid", [item["id"] for item in self.state()["questions"]])
+                self.doCleanups()
+        for words in ("Add the data pipeline for reports", "Ci sono errori: ripara il saluto"):
+            with self.subTest(words=words):
+                self.setUp()
+                self.submit(self.start(words), survey_payload(permissions=self.rights))
+                self.assertNotIn("G-paid", [item["id"] for item in self.state()["questions"]])
                 self.doCleanups()
         # Only the plan says it: the right is asked once the plan was shown, before anything is implemented.
         self.setUp()

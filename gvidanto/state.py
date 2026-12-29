@@ -38,7 +38,7 @@ MODES = ("GOAL", "PLAN")
 BACKENDS = ("sim", "rest", "none")
 
 #: Where the preparation of a run stands. ``EXEC`` means phases are executed.
-PREP_STAGES = ("SURVEY", "ASK", "PLAN", "SHOW", "ORDER", "EXEC", "DONE")
+PREP_STAGES = ("SURVEY", "ASK", "PLAN", "COVERAGE", "SHOW", "ORDER", "EXEC", "DONE")
 
 PHASE_STAGES = (
     "READY",
@@ -146,6 +146,8 @@ _TOP_LEVEL = {
     "recovery": dict,
     "workflow": (dict, type(None)),
     "technical": dict,
+    "planning": dict,
+    "history": dict,
 }
 
 #: Loop protection (R-WAIT-9): the defaults and the bounds of each counter.
@@ -157,6 +159,29 @@ LOOP_DEFAULTS = {"same_error": 2, "fix_rounds": 2, "after_analysis": 1}
 #: The defaults before P11: what a run of schema 3 gets, which named no limits.
 _LOOP_DEFAULTS_BEFORE_8 = {"same_error": 2, "fix_rounds": 3, "after_analysis": 1}
 LOOP_BOUNDS = {"same_error": (2, 10), "fix_rounds": (1, 20), "after_analysis": (0, 10)}
+
+#: How a supplied plan is read: by the fixed rules (``auto``), as binding stages, or as input of a plan of its own.
+PLAN_MODES = ("auto", "fixed", "generated")
+#: The plan of a run beside its content (schema 9): how it is read (``mode``); whether an independent agent checks
+#: it (``review``) and whether each phase needs the evidence its files call for (``evidence``), both false for a
+#: run started before; whether the execution was ordered; the module's own questions (``asked``); which agent
+#: checks the plan now (``stage``); the corrections made, the open gaps, the reports, and every version.
+_PLANNING_KEYS = {
+    "mode", "review", "evidence", "ordered", "asked", "stage", "corrections", "gaps", "reviews", "versions",
+}
+PLANNING_STAGES = (None, "review", "dispute")
+_ASKED_ABOUT = ("stages", "gaps")
+_VERSION_KEYS = {"version", "at", "reason", "actor", "approval", "digest", "impact", "rechecks"}
+_VERSION_ACTORS = ("planner", "manager", "owner")
+#: What the owner decided about the history of a run at its start: whether it may go to the service branch and
+#: why (``no``, always for a local store; ``private``: only while the repository is private; ``consent``: the
+#: owner's own yes to a public one), whether the records of the run may be on the branch of a public repository
+#: (``records_public``, the consent ``--store-public``), for how many days a finished run is kept, and how much
+#: detail is written.
+HISTORY_UPLOADS = ("no", "private", "consent")
+HISTORY_DETAILS = ("standard", "full")
+HISTORY_DEFAULTS = {"upload": "no", "records_public": False, "retention_days": 90, "detail": HISTORY_DETAILS[0]}
+RETENTION_BOUNDS = (1, 3650)
 
 _QUESTION_KEYS = {
     "id",
@@ -264,7 +289,8 @@ _MERGE_KEYS = {"head", "base", "method", "merge_sha", "merged_at", "external", "
 #: phase recorded without them.
 _POST_MERGE_KEYS = {"status", "target_sha", "file", "at", "checks", "reason", "target_checks"}
 #: An answer that sets aside a missing result: it counts for the look right after it and for no other.
-_ACCEPTED_KEYS = {"stop", "n"}
+#: ``head`` is the reviewed head it was given for.
+_ACCEPTED_KEYS = {"stop", "n", "head"}
 _WAIT_KEYS = {"state", "since", "observation", "next_step", "wake", "actor", "deadline"}
 _OPERATION_KEYS = {
     "key", "kind", "phase_id", "intent", "status", "result", "error", "attempts", "intended_at", "finished_at",
@@ -336,6 +362,13 @@ def new_updates() -> dict[str, Any]:
     """The record of a phase nothing outside the run has changed yet."""
     return {"count": 0, "active": None, "published": None, "unchanged": None, "asked": None, "analyses": [],
             "foreign": None, "merged_by": None, "target_failed": [], "kept": []}
+
+
+def new_planning(mode: str = "auto", *, review: bool = True, evidence: bool = True) -> dict[str, Any]:
+    return {
+        "mode": mode, "review": review, "evidence": evidence, "ordered": False, "asked": [], "stage": None,
+        "corrections": 0, "gaps": [], "reviews": [], "versions": [],
+    }
 
 
 def new_loop() -> dict[str, Any]:
@@ -427,6 +460,8 @@ def new_state(
     target_checks: str = "auto",
     policy: dict[str, Any] | None = None,
     workflow: dict[str, Any] | None = None,
+    planning: dict[str, Any] | None = None,
+    history: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """The state of a run that has just been started.
 
@@ -479,6 +514,8 @@ def new_state(
         "recovery": models.new_recovery(),
         "workflow": dict(workflow) if workflow is not None else None,
         "technical": {},
+        "planning": copy.deepcopy(planning) if planning is not None else new_planning(),
+        "history": {**HISTORY_DEFAULTS, **(history or {})},
     }
     return validate_state(state)
 
@@ -794,8 +831,9 @@ def _check_phase_exec(problems: list[str], where: str, item: Any) -> None:
         problems.append(f"{where}.accepted: expected null or an object with {', '.join(sorted(_ACCEPTED_KEYS))}")
     elif accepted is not None and (
         accepted["stop"] not in ("target_unconfirmed", "checks_unreported") or not _is(accepted["n"], int) or accepted["n"] < 1
+        or not isinstance(accepted["head"], str)
     ):
-        problems.append(f"{where}.accepted: expected the stop and the number of an answer")
+        problems.append(f"{where}.accepted: expected the stop, the number of an answer and the head it is about")
     if item["review_limit"] is not None and (not _is(item["review_limit"], int) or item["review_limit"] < 1):
         problems.append(f"{where}.review_limit: expected null or a number from 1")
     updates = item["updates"]
@@ -910,6 +948,48 @@ def _check_disputes(problems: list[str], where: str, disputes: Any) -> None:
             problems.append(f"{where}.{key}: expected a list of objects")
     if not _is(disputes["count"], int) or disputes["count"] < 0:
         problems.append(f"{where}.count: expected a number from 0")
+
+
+def _check_planning(problems: list[str], planning: Any, prep: Any) -> None:
+    if not _keys(problems, "planning", planning, _PLANNING_KEYS):
+        return
+    if planning["mode"] not in PLAN_MODES:
+        problems.append(f"planning.mode: expected one of {', '.join(PLAN_MODES)}")
+    for key in ("review", "evidence", "ordered"):
+        if not isinstance(planning[key], bool):
+            problems.append(f"planning.{key}: expected true or false")
+    if planning["stage"] not in PLANNING_STAGES:
+        problems.append("planning.stage: expected review, dispute or null")
+    elif (planning["stage"] is None) == (prep == "COVERAGE"):
+        problems.append("planning.stage: an agent checks the plan exactly in the stage COVERAGE")
+    if not _is(planning["corrections"], int) or planning["corrections"] < 0:
+        problems.append("planning.corrections: expected a number from 0")
+    for key in ("asked", "gaps", "reviews", "versions"):
+        if not isinstance(planning[key], list) or not all(isinstance(item, dict) for item in planning[key]):
+            problems.append(f"planning.{key}: expected a list of objects")
+            return
+    for index, item in enumerate(planning["asked"]):
+        if set(item) != {"id", "about"} or not isinstance(item["id"], str) or item["about"] not in _ASKED_ABOUT:
+            problems.append(f"planning.asked[{index}]: expected id and about")
+    for index, item in enumerate(planning["versions"]):
+        where = f"planning.versions[{index}]"
+        if not _keys(problems, where, item, _VERSION_KEYS):
+            continue
+        if not _is(item["version"], int) or item["version"] < 1:
+            problems.append(f"{where}.version: expected a number from 1")
+        if not is_time(item["at"]):
+            problems.append(f"{where}.at: expected a time")
+        if item["actor"] not in _VERSION_ACTORS:
+            problems.append(f"{where}.actor: expected one of {', '.join(_VERSION_ACTORS)}")
+        for key in ("reason", "digest"):
+            if not isinstance(item[key], str) or not item[key]:
+                problems.append(f"{where}.{key}: expected text")
+        _optional_text(problems, f"{where}.approval", item["approval"])
+        if (item["actor"] == "owner") != (item["approval"] is not None):
+            problems.append(f"{where}.approval: the words of the owner go with a version of the owner, and only there")
+        for key in ("impact", "rechecks"):
+            if not isinstance(item[key], list):
+                problems.append(f"{where}.{key}: expected a list")
 
 
 def _check_plan(problems: list[str], plan: dict[str, Any]) -> None:
@@ -1197,7 +1277,8 @@ def upgrade(value: Any) -> Any:
             value["schema"] = 7
             # Nothing is added to a run under way: it names no model and recovers from no limit by itself.
             value["policy"] = None
-            value["recovery"] = models.new_recovery()
+            value["recovery"] = {key: item for key, item in models.new_recovery().items()
+                                 if key not in ("since", "step", "issue", "waited")}  # those came with schema 9
             if limit is not None:
                 value["limit"] = {**limit, "scope": "unknown", "source": "owner", "session": None}
     if isinstance(value, dict) and value.get("schema") == 7:
@@ -1235,11 +1316,33 @@ def _to_schema_9(value: dict[str, Any]) -> dict[str, Any]:
         or not all(isinstance(item, dict) and "updates" not in item for item in phases.values())
     ):
         return value
-    policy = value.get("policy")
-    if any({"accepted", "technical", "experiments"} & set(item) for item in phases.values()) or (
+    policy, recovery = value.get("policy"), value.get("recovery")
+    rules = policy.get("recovery") if isinstance(policy, dict) else None
+    added = {"intervals", "long_interval_minutes", "max_wait_days", "reset_margin_minutes"}
+    if {"planning", "history"} & set(value) or isinstance(rules, dict) and added & set(rules) or isinstance(recovery, dict) and (
+        {"since", "step", "issue", "waited"} & set(recovery)
+    ) or any({"accepted", "technical", "experiments"} & set(item) for item in phases.values()) or (
         isinstance(policy, dict) and "expert" in policy
     ):
         return value
+    if isinstance(policy, dict) and isinstance(rules, dict):
+        # A run under way keeps when it tries a limit again: one waiting time, a fixed number of times.
+        value = {**value, "policy": {**policy, "recovery": {
+            **rules, "intervals": None,
+            "long_interval_minutes": models.RECOVERY_DEFAULTS["long_interval_minutes"],
+            "max_wait_days": models.RECOVERY_DEFAULTS["max_wait_days"], "reset_margin_minutes": 0,
+        }}}
+    if isinstance(recovery, dict):
+        skipped = recovery.get("skipped")
+        if isinstance(skipped, dict):
+            skipped = {
+                key: {**item, "resets": 0, "began": None, "regular": None, "waited": 0}
+                if isinstance(item, dict) and not {"resets", "began", "regular", "waited"} & set(item) else item
+                for key, item in skipped.items()
+            }
+        value = {**value, "recovery": {
+            **recovery, "skipped": skipped, "since": None, "step": 0, "issue": None, "waited": 0,
+        }}
     moved = {}
     for key, item in phases.items():
         merge, after = item.get("merge"), item.get("post_merge")
@@ -1254,13 +1357,16 @@ def _to_schema_9(value: dict[str, Any]) -> dict[str, Any]:
             **({"post_merge": {**after, "target_checks": None}} if isinstance(after, dict) else {}),
         }
     if isinstance(policy, dict):
-        value = {**value, "policy": {**policy, "expert": None}}  # disputes are settled as before
-    return {
-        **value, "schema": 9,
-        # No branch is updated and no fault is tried again by itself: the owner was not asked.
-        "workflow": None, "technical": {},
-        "execution": {**execution, "phases": moved},
-    }
+        value = {**value, "policy": {**value["policy"], "expert": None}}  # disputes are settled as before
+    # A plan made before is not checked again, and its phases are verified as they were started.
+    planning = new_planning(review=False, evidence=False)
+    planning["ordered"] = value.get("prep") in ("EXEC", "DONE")
+    # The history of a run under way stays in this checkout: nobody was asked about a branch. Whether its
+    # records were accepted in a public repository was not recorded, so it counts as not given.
+    return {**value, "schema": 9, "execution": {**execution, "phases": moved}, "planning": planning,
+            # No branch is updated and no fault is tried again by itself: the owner was not asked.
+            "workflow": None, "technical": {},
+            "history": dict(HISTORY_DEFAULTS)}
 
 
 def validate_state(value: Any) -> dict[str, Any]:
@@ -1420,7 +1526,20 @@ def validate_state(value: Any) -> dict[str, Any]:
         for item in phases.values()
     ):
         problems.append("execution.phases: a run without a review policy routes no review and limits no round")
+    _check_planning(problems, value["planning"], value["prep"])
     problems.extend(models.recovery_problems(value["recovery"]))
+    history = value["history"]
+    if _keys(problems, "history", history, set(HISTORY_DEFAULTS)):
+        if history["upload"] not in HISTORY_UPLOADS:
+            problems.append(f"history.upload: expected one of {', '.join(HISTORY_UPLOADS)}")
+        if not isinstance(history["records_public"], bool):
+            problems.append("history.records_public: expected true or false")
+        days = history["retention_days"]
+        if not _is(days, int) or not RETENTION_BOUNDS[0] <= days <= RETENTION_BOUNDS[1]:
+            problems.append("history.retention_days: expected a number from "
+                            f"{RETENTION_BOUNDS[0]} to {RETENTION_BOUNDS[1]}")
+        if history["detail"] not in HISTORY_DETAILS:
+            problems.append(f"history.detail: expected one of {', '.join(HISTORY_DETAILS)}")
     if value["policy"] is None and value["recovery"] != models.new_recovery():
         problems.append("recovery: a run without a model policy records nothing here")
 
@@ -1450,7 +1569,7 @@ def validate_state(value: Any) -> dict[str, Any]:
     for name, digest in value["views"].items():
         if name not in VIEW_NAMES or not isinstance(digest, str):
             problems.append(f"views.{name}: expected the hash of a generated view")
-    if value["plan"] is None and value["prep"] in ("SHOW", "ORDER", "EXEC", "DONE"):
+    if value["plan"] is None and value["prep"] in ("COVERAGE", "SHOW", "ORDER", "EXEC", "DONE"):
         problems.append("plan: a run cannot be past planning without a plan")
     if value["plan"] is not None:
         _check_plan(problems, value["plan"])

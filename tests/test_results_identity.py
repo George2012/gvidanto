@@ -154,6 +154,22 @@ class IdentityTest(Rest):
                 self.assertEqual(found.outcome, ciwait.AMBIGUOUS)
                 self.assertIn("a new commit, or a merge by the owner, settles it", found.reason)
 
+    def test_a_contradiction_is_never_hidden_behind_what_is_open(self) -> None:
+        facts = [check(10, "build", 1, "failure", OTHER_APP), check(12, "build", 1, "success", OTHER_APP)]
+        scope = Scope(expected=((NIGHT, "push"),))
+        found = self.read(facts, [], workflows=scope, required=[RequiredCheck("audit")])
+        self.assertEqual(found.outcome, ciwait.AMBIGUOUS)
+        for part in ('"build" failed and passed', f'not started: "{NIGHT}"', 'not reported: "audit"'):
+            self.assertIn(part, found.reason)
+        # Something runs, and it may be the new attempt that settles it: waited for, with the doubt named.
+        found = self.read(facts, [made(100, 1, status="in_progress", conclusion=None)])
+        self.assertEqual(found.outcome, ciwait.PENDING)
+        self.assertIn('"build" failed and passed', found.reason)
+        many = [item for number in range(8) for item in (
+            check(10 + number, f"job {number}", 1, "failure", OTHER_APP), check(50 + number, f"job {number}", 1, "success", OTHER_APP))]
+        reason = self.read(many, []).reason
+        self.assertTrue(all(f'"job {number}"' in reason for number in range(8)), reason)
+
     def test_another_app_never_proves_a_rerun(self) -> None:
         checks = [check(10, "build", 1, "failure", OTHER_APP), check(12, "build", 1, "success", OTHER_APP)]
         self.assertEqual(self.read(checks, []).outcome, ciwait.AMBIGUOUS)

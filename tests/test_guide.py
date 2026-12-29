@@ -250,6 +250,18 @@ class OwnerActionTest(unittest.TestCase):
         self.assertNotIn("gvidanto.py", text)
         self.assertNotIn("/gvidanto:resume", text)
 
+    def test_a_wait_for_checks_is_not_told_as_one_for_the_owner(self) -> None:
+        """F33: the stop is shown to the owner, and the checks are what the run waits for."""
+        inputs = {"evidence": [], "recommendation": "r", "question": "q", "resume_rechecks": True}
+        for actor, words in (("checks", "the checks of the repository"), ("reviewer", "a review on GitHub"),
+                             ("service", "an answer of GitHub")):
+            lines = guide.for_action(make("ESCALATE", {**inputs, "next_actor": actor}, phase_id="P1"))
+            self.assertTrue(lines[0].startswith(f"The run waits for {words}, not for the owner"), lines[0])
+            self.assertNotIn("needs the owner", " ".join(lines))
+            self.assertIn("`inputs.evidence`", lines[0])
+        lines = guide.for_action(make("ESCALATE", {**inputs, "next_actor": "owner"}, phase_id="P1"))
+        self.assertIn("The run stopped and needs the owner.", lines[0])
+
     def test_an_escalation_that_resume_checks_again_says_so(self) -> None:
         inputs = {"evidence": [], "recommendation": "r", "question": "q", "resume_rechecks": True}
         lines = guide.for_action(make("ESCALATE", inputs, phase_id="P1"))
@@ -282,6 +294,12 @@ class OwnerActionTest(unittest.TestCase):
         self.assertTrue(found[0].endswith(
             f'gvidanto.py" answer --repo "${{CLAUDE_PROJECT_DIR}}" --session session-1 fix --revision 3 '
             f"--result-file {result} --json"))
+        # One answer does allow a merge, and the Manager says so instead of the opposite.
+        merging = {**inputs, "answer_choices": {"accept-unreported": "merged"}, "answer_args": {
+            "accept-unreported": ["answer", "accept-unreported", "--revision", "3", "--result-file", result, "--json"]}}
+        text = "\n".join(guide.for_action(make("ESCALATE", merging, phase_id="P1")))
+        self.assertNotIn("allows no merge", text)
+        self.assertIn("lets the pull request be merged without a remote result, once", text)
         # A command that cannot be trusted is not shown: the Manager builds none itself.
         inputs["answer_args"] = {"fix": ["answer", "fix; rm -rf .", "--json"]}
         lines = guide.for_action(make("ESCALATE", inputs, phase_id="P1"))

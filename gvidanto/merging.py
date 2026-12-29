@@ -19,6 +19,7 @@ from gvidanto import lease as leases
 from gvidanto.blocks import _block, _short
 from gvidanto.clock import seconds_between, shifted
 from gvidanto.errors import GitError, GitHubError
+from gvidanto.evidence import awaits_remote
 from gvidanto.gitio import Git
 from gvidanto.state import MERGE_METHODS, phase_plan
 from gvidanto.textutil import quoted_names, redact, squeeze
@@ -256,10 +257,12 @@ class Merging:
         verification = None
         if checked is not None and checked["status"] != verify.STATUS_ABSENT:
             verification = gate.VerificationFact(sha=checked["sha"], passed=checked["status"] == verify.STATUS_PASS)
+        module_checked = verification is not None and "kinds" in checked
         return gate.Expected(
             project_id=state["project_id"], repo=name, target=state["repo"]["target"], phase_id=phase_id,
             pr_number=int(record["pr"]), head_ref=record["branch"], review=review_fact, verification=verification,
-            local_checks_agreed=bool(state["agreed_checks"]),
+            local_checks_agreed=module_checked or bool(state["agreed_checks"]) and not awaits_remote(record),
+            remote_needed=awaits_remote(record),
             lease_held=leases.status(state, self.owner, now) == leases.MINE,
             paused=state["pause_requested"],
             permits=rights.permits(state, repo=state["repo"]["slug"], branch=state["repo"]["target"], now=now),
@@ -381,12 +384,13 @@ class Merging:
 
         def results(github: Any, sha: str, *, required: Any, workflows: Any) -> ciwait.Results:
             found = ciwait.wait(github, sha, required=required, workflows=workflows, limit=self.wait_limit,
-                                sleep=self._sleep)
+                                sleep=self._awake)
             read.append(found)
             return found
 
         scope = self._scope_of(state, phase_id, hub)
-        observed = gate.observe(hub, expected, results=results, scope=scope)
+        with self._held(state):
+            observed = gate.observe(hub, expected, results=results, scope=scope)
         decision = self._decide_now(state, phase_id, name, observed, hub)
         earlier: list[dict[str, Any]] = []
         if self.wait_limit > 0 and {item.code for item in decision.refusals if item.right is None} == {
@@ -401,7 +405,8 @@ class Merging:
             earlier.append({"event": "gate_checked", "phase": phase_id, "pr": record["pr"], **decision.to_dict()})
             self._sleep(min(self.wait_limit, BLOCKED_SETTLE_SECONDS))
             read.clear()
-            observed = gate.observe(hub, expected, results=results, scope=scope)
+            with self._held(state):
+                observed = gate.observe(hub, expected, results=results, scope=scope)
             decision = self._decide_now(state, phase_id, name, observed, hub)
         self._rules_read = observed.rules
         event = {"event": "gate_checked", "phase": phase_id, "pr": record["pr"], **decision.to_dict()}
@@ -430,7 +435,9 @@ class Merging:
             event["retry_after"] = round(retry_after)
             reasons += f"; GitHub asks to wait {round(retry_after)} s before the next read"
         silence = self._only_silence(state, record, decision, observed)
-        accepted = silence is not None and self._answer_fits(state, answered, "checks_unreported", silence)
+        accepted = silence is not None and self._answer_fits(
+            state, answered, "checks_unreported", decision.head, silence
+        )
         if accepted:
             event["accepted"] = answered["n"]
         if decision.allowed or accepted:
@@ -452,7 +459,10 @@ class Merging:
             # rules would turn into a wait: the running wait is not replaced on half the facts. It
             # keeps its start and its deadline, and past the deadline it is the owner's, as ever.
             if seconds_between(waited["deadline"], now) >= 0:
-                return [*earlier, event, _outside_wait(state, record, waited["kind"], waited, now=now, detail=reasons)]
+                stopped = _outside_wait(state, record, waited["kind"], waited, now=now, detail=reasons)
+                if waited["kind"] == "checks":
+                    record["waiting"] = waited  # an outage begins no second wait: the next look finds this one over
+                return [*earlier, event, stopped]
             record["waiting"] = waited
             return [*earlier, event, _block(state, "gate_wait", now=now, detail=reasons, recheck=True)]
         kind = _wait_kind(codes)
@@ -492,9 +502,11 @@ class Merging:
         return [*earlier, event, _block(state, "gate_refused", now=now, detail=reasons, recheck=True, advice=advice)]
 
     @staticmethod
-    def _answer_fits(state: dict[str, Any], answered: dict[str, Any] | None, stop: str, seen: str) -> bool:
-        """Whether the owner's last answer is about exactly what is seen now: the same stop with the same facts."""
-        if answered is None or answered["stop"] != stop or not 0 < answered["n"] <= len(state["answers"]):
+    def _answer_fits(
+        state: dict[str, Any], answered: dict[str, Any] | None, stop: str, head: str | None, seen: str
+    ) -> bool:
+        """Whether the owner's last answer is about exactly what is seen now: the stop, the reviewed head, the facts."""
+        if answered is None or (answered["stop"], answered["head"]) != (stop, head) or not 0 < answered["n"] <= len(state["answers"]):
             return False
         return squeeze(redact(seen)) in state["answers"][answered["n"] - 1]["observation"]
 
@@ -503,25 +515,23 @@ class Merging:
     ) -> str | None:
         """What the remote results say when their silence is all that stands against a merge, else ``None``.
 
-        Silence is no result at all: nothing was reported, or every open item
-        is a workflow that has not started. It is never offered to the owner
+        Silence is no result at all: what was reported is good or skipped, and
+        every open item is a workflow that has not started. It is never offered to the owner
         beside a rule that requires a check, in a run started to require the
         checks of the target, or without agreed local checks that passed on
-        this commit.
+        this commit; code that no command checked is left to a remote result,
+        so its silence can never be accepted (F06).
         """
         codes, results = {item.code for item in decision.refusals}, observed.results
         if results is None or codes not in ({gate.CI_NOT_REPORTED}, {gate.CI_PENDING}):
             return None
-        if codes == {gate.CI_PENDING} and not all(
-            item.kind == "workflow_run" and item.detail.endswith("not started")
-            for item in results.items if item.state == "pending"
-        ):
-            return None
+        if not all(ciwait.not_started(item) or item.state == "success" for item in results.items):
+            return None  # something runs, failed, is missing or contradicts itself: that is no silence
         checked = record["verifications"][-1] if record["verifications"] else None
         if (
             not state["repo"]["push"] or observed.rules is None or observed.rules.required_checks
             or state["request"]["target_checks"] == "required" or not state["agreed_checks"]
-            or checked is None or checked["status"] != verify.STATUS_PASS or checked["sha"] != decision.head
+            or awaits_remote(record) or checked is None or checked["status"] != verify.STATUS_PASS or checked["sha"] != decision.head
         ):
             return None
         return results.reason
@@ -625,7 +635,7 @@ class Merging:
             workflows = self._workflow_scope(hub, hub.automation(), head=merge_sha, branch=target, settled=before)
         except GitHubError:
             workflows = True
-        return ciwait.wait(hub, merge_sha, required=(), workflows=workflows, limit=self.wait_limit, sleep=self._sleep)
+        return ciwait.wait(hub, merge_sha, required=(), workflows=workflows, limit=self.wait_limit, sleep=self._awake)
 
     @staticmethod
     def _merge_method(state: dict[str, Any], phase_id: str, facts: Any, rules: Any) -> tuple[str | None, str]:
@@ -839,9 +849,12 @@ class Merging:
         record = state["execution"]["phases"][phase_id]
         number = record["merge"]["accepted"]
         accepted = number is not None and self._answer_fits(
-            state, {"stop": "checks_unreported", "n": number}, "checks_unreported",
+            state, {"stop": "checks_unreported", "n": number, "head": record["merge"]["head"]}, "checks_unreported",
+            decision.head,
             self._only_silence(state, record, decision, observed) or "\0",
         )
+        if decision.allowed:
+            record["merge"]["accepted"] = None  # a result came meanwhile: the merge no longer rests on the answer
         if not decision.allowed and not accepted:
             reasons = "; ".join(f"{item.code}: {item.text}" for item in decision.refusals)
             return (), f"a fact changed since the gate decided; {reasons}"
@@ -982,7 +995,8 @@ class Merging:
         # The remote checks of the target are those of the merge commit itself: results of the
         # pull request's head belong to another commit, and so do those of a later commit (P8-AC3).
         waited, record["waiting"] = record["waiting"], None
-        results = self._target_results(hub, merge_sha, target, record["base_sha"])
+        with self._held(state):
+            results = self._target_results(hub, merge_sha, target, record["base_sha"])
         required = state["request"]["target_checks"] == "required"
         where = f"merge commit {_short(merge_sha)} of pull request #{number}"
         if results.outcome in (ciwait.UNAVAILABLE, ciwait.ACCESS_DENIED):
@@ -1005,10 +1019,16 @@ class Merging:
             basis, results = "successor", later
         elif results.outcome == ciwait.SUCCESS and known:
             basis = "rerun"
-        unconfirmed = results.outcome in (ciwait.PENDING, ciwait.AMBIGUOUS)
-        accepted = unconfirmed and not required and self._answer_fits(state, answered, "target_unconfirmed", results.reason)
+        unread = results.outcome not in (ciwait.PENDING, ciwait.AMBIGUOUS, ciwait.SUCCESS)
+        unshown = unread and self._left_to_remote(state, phase_id)
+        unconfirmed = results.outcome in (ciwait.PENDING, ciwait.AMBIGUOUS) or unshown
+        accepted = unconfirmed and not required and self._answer_fits(
+            state, answered, "target_unconfirmed", record["merge"]["head"], results.reason
+        )
         over = waited is not None and seconds_between(waited["deadline"], now) >= 0
-        if unconfirmed and not required and not accepted and (over or results.outcome == ciwait.AMBIGUOUS):
+        if unconfirmed and not required and not accepted and (
+            over or unshown or results.outcome == ciwait.AMBIGUOUS
+        ):
             # Waiting longer brings nothing: the owner sees the facts once and decides. The wait keeps its
             # deadline, so that a ``resume`` reads the results again and starts no new wait (D-129).
             record["waiting"] = waited
@@ -1028,18 +1048,9 @@ class Merging:
             # The check failed on the merge first: it was run again there, or a later commit repaired it (D-138).
             remote.update(basis=basis, verified_sha=target_sha if basis == "successor" else merge_sha,
                           failed_before=list(record["updates"]["target_failed"]))
-        planned = phase_plan(state, phase_id)["checks"]
-        agreed = [check for check in planned if check["argv"] in state["agreed_checks"]]
         try:
-            verification = verify.run_checks(
-                self.project,
-                target_sha,
-                agreed,
-                agreed=state["agreed_checks"],
-                workdir=self.store.run_dir(state["project_id"]) / "verify",
-                runner=self.runner,
-                clock=self.clock,
-            )
+            with self._held(state):
+                verification, _ = self._phase_checks(state, phase_id, target_sha)
         except GitError as error:
             # The merge is made and confirmed: only the copy to check it in could not be made, and is made again.
             return unknown(f"{target} at {_short(target_sha)} could not be checked out: {error.message}", waited)

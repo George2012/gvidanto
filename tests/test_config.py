@@ -38,6 +38,11 @@ def tree(top: Path) -> dict[str, Any]:
     return found
 
 
+#: How the built-in waiting times are shown.
+WAITS = ("with no reset time after 30, 60, 90, 130 min, then every 300 min for at most 7 days; 2 min after a recorded "
+         "reset")
+
+
 class ConfigCase(unittest.TestCase):
     def setUp(self) -> None:
         holder = tempfile.TemporaryDirectory(prefix="gvidanto-config-")
@@ -129,6 +134,10 @@ class KeysTest(ConfigCase):
         "recovery.auto": ["on", "off"],
         "recovery.max_attempts": ["1", "10"],
         "recovery.cooldown_minutes": ["15", "1440"],
+        "recovery.intervals": ["15", "30,60,90,130", "1440,15"],
+        "recovery.long_interval_minutes": ["15", "1440"],
+        "recovery.max_wait_days": ["1", "14"],
+        "recovery.reset_margin_minutes": ["0", "60"],
         "workflow.merge_method": ["auto", "merge", "squash", "rebase"],
         "workflow.target_checks": ["auto", "required"],
         "workflow.auto_update": ["on", "off"],
@@ -159,6 +168,11 @@ class KeysTest(ConfigCase):
         "reports.detail": ["brief", "standard", "detailed"],
         "reports.model_switches": ["on", "off"],
         "reports.recovery_time": ["on", "off"],
+        "plan.mode": ["auto", "fixed", "generated"],
+        "plan.review": ["on", "off"],
+        "reports.timezone": ["auto", "utc", "local"],
+        "history.retention_days": ["1", "90", "3650"],
+        "history.detail": ["standard", "full"],
     }
     INVALID = {
         "models.mode": ["manual", "", "strict", "custom"],
@@ -173,6 +187,10 @@ class KeysTest(ConfigCase):
         "recovery.auto": ["auto", "0"],
         "recovery.max_attempts": ["0", "11", "-1", "3.0", "three", "0x3"],
         "recovery.cooldown_minutes": ["14", "1441", "60m"],
+        "recovery.intervals": ["14", "30,1441", "30,", ",30", "30,,60", "30m", "off", ",".join(["15"] * 13)],
+        "recovery.long_interval_minutes": ["14", "1441", "5h"],
+        "recovery.max_wait_days": ["0", "15", "7d"],
+        "recovery.reset_margin_minutes": ["61", "-1", "2m"],
         "workflow.merge_method": ["fast-forward", "SQUASH MERGE"],
         "workflow.target_checks": ["none", "optional"],
         "workflow.auto_update": ["auto"],
@@ -203,6 +221,11 @@ class KeysTest(ConfigCase):
         "reports.detail": ["full", "verbose"],
         "reports.model_switches": ["brief"],
         "reports.recovery_time": ["2"],
+        "plan.mode": ["always", "on"],
+        "plan.review": ["sometimes"],
+        "reports.timezone": ["Europe/Berlin", "on"],
+        "history.retention_days": ["0", "3651", "-1", "forever", "off"],
+        "history.detail": ["detailed", "everything"],
     }
 
     def test_the_tables_cover_every_key(self) -> None:
@@ -243,6 +266,31 @@ class KeysTest(ConfigCase):
                 self.refused(config.INVALID, config.parse_value, name, str(high + 1))
                 if low > 0:
                     self.refused(config.INVALID, config.parse_value, name, str(low - 1))
+
+    def test_which_rule_for_an_unknown_reset_a_run_takes(self) -> None:
+        """The higher layer that sets either rule decides; within one layer the intervals do (D-148)."""
+        def fixed(**options: Any) -> bool:
+            return self.resolve(**options).policy()["recovery"]["intervals"] is None
+
+        self.assertFalse(fixed())
+        done = self.set("recovery.cooldown_minutes", "45")  # a file of 0.4.0 holds this
+        self.assertTrue(any("one fixed waiting time" in item for item in done["warnings"]))
+        self.assertEqual(self.stored()["schema"], 1)
+        self.assertTrue(fixed())
+        self.assertEqual(self.resolve().policy()["recovery"]["cooldown_minutes"], 45)
+        self.set("recovery.reset_margin_minutes", "5")  # belongs to a known reset: it decides nothing here
+        self.assertTrue(fixed())
+        self.assertEqual(self.stored()["schema"], 3)
+        self.set("recovery.intervals", "20,40")
+        self.assertEqual(self.resolve().policy()["recovery"]["intervals"], [20, 40])
+        self.assertIn("minutes apart: 45 [user] (without effect)", config.show(self.repo, home=self.home)["text"])
+        done = self.set("recovery.max_attempts", "2")
+        self.assertTrue(any("without effect: recovery.max_attempts" in item for item in done["warnings"]))
+        self.set("recovery.max_attempts", "4", layer="project")
+        self.assertTrue(fixed())
+        done = self.set("recovery.max_wait_days", "3")
+        self.assertTrue(any("a higher layer sets the fixed rule" in item for item in done["warnings"]))
+        self.assertFalse(fixed(explicit={"recovery.intervals": [30]}))
 
     def test_aliases_are_deduplicated_and_lower_case(self) -> None:
         self.set("models.priority", "Opus,sonnet,OPUS")
@@ -1389,6 +1437,19 @@ class DisplayTest(ConfigCase):
         self.assertEqual(set(plain["settings"]), set(config.KEYS))
         self.assertEqual(plain["settings"]["models.mode"], {"value": "auto", "origin": "default"})
 
+    def test_the_settings_of_0_5_0_reach_a_run_and_are_written_in_their_own_schema(self) -> None:
+        """How times are shown and how long a finished run is kept; where the history goes is no setting."""
+        plain = self.resolve()
+        self.assertEqual((plain.timezone(), plain.history()), (None, {"retention_days": 90, "detail": "standard"}))
+        self.set("reports.timezone", "utc")
+        self.set("history.retention_days", "30")
+        self.set("history.detail", "full")
+        found = self.resolve()
+        self.assertEqual((found.timezone(), found.history()), ("UTC", {"retention_days": 30, "detail": "full"}))
+        self.assertEqual(self.stored()["schema"], 3)
+        self.assertIn("a finished run is kept 30 days", self.show()["text"])
+        self.assertFalse([key for key in config.KEYS if "public" in key or "upload" in key])
+
     def test_origins_are_shown_per_value(self) -> None:
         self.set("models.priority", "opus,sonnet")
         self.set("roles.reviewer", "sonnet", layer="project")
@@ -1474,8 +1535,8 @@ class DisplayTest(ConfigCase):
             "        - next run: every role uses the order of the run",
             f"  reviews - this run: adaptive by risk ({built_in}), another model than the author's on{rest}",
             f"          - next run: opus (strict){rest}",
-            "  recovery - this run: automatic on; 3 attempts, 60 min apart",
-            "           - next run: automatic off; 3 attempts, 60 min apart",
+            f"  recovery - this run: automatic on; {WAITS}",
+            f"           - next run: automatic off; {WAITS}",
         ):
             self.assertIn(line + "\n", shown["text"])
 
@@ -1501,7 +1562,8 @@ class DisplayTest(ConfigCase):
                        "automatic, by role; return to the preferred model off"),
             "roles": (by_role.format("opus"), by_role.format("fable > opus > sonnet")),
             "reviews": (config.review_text(policy["review"]), config.review_text(reviews)),
-            "recovery": ("automatic on; 3 attempts, 60 min apart", "automatic on; 3 attempts, 120 min apart"),
+            "recovery": (f"automatic on; {WAITS}",
+                         "automatic on; 3 attempts, 120 min apart; 2 min after a recorded reset"),
             "reports": ("detail brief; model switches on; recovery time on",
                         "detail standard; model switches on; recovery time on"),
             "merge method": ("rebase", "squash"),

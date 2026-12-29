@@ -420,6 +420,15 @@ BLOCKS: Mapping[str, Block] = {
         "same brief, resume.",
         "Do you want to ask a new agent once more?",
     ),
+    "code_unchecked": Block(
+        "the phase changes code or settings, and nothing checks them",
+        "The changed files decide what a phase needs, not its type in the plan. No command that checks this code was "
+        "agreed and run, and no remote check would report on it. Nothing was published. Add a command that checks the "
+        "phase with a change of the plan (replan: a check is added without another approval of the plan; the owner is "
+        "asked once whether the command may run). When the right to run commands was refused, it is not asked again: "
+        "close the run and start one that is given it.",
+        "Which command checks this code?",
+    ),
     "outside_plan": Block(
         "the Implementer reports that the work cannot be done inside this phase",
         "Nothing was committed, pushed or merged for this report. The ways on: when the cause lies in the target "

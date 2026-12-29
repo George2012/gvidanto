@@ -29,12 +29,12 @@ from unittest import mock
 import _support  # noqa: F401
 from _support import ROOT, FakeClock, real_git
 
-from gvidanto import actions, config, proc, workspace
+from gvidanto import actions, config, proc, scripted, workspace
 from gvidanto.branchstore import BranchStore
 from gvidanto.errors import GvidantoError, StateError
 from gvidanto import engine as engine_module
 from gvidanto.engine import Engine
-from gvidanto.state import LOOP_DEFAULTS, WORKFLOW_DEFAULTS, new_phase_exec, new_state, validate_state
+from gvidanto.state import HISTORY_DEFAULTS, LOOP_DEFAULTS, WORKFLOW_DEFAULTS, new_phase_exec, new_state, validate_state
 from gvidanto.store import LocalStore
 
 #: Git settings that keep the user's and the machine's configuration out of a test.
@@ -162,17 +162,29 @@ def tree(directory: Path, skip: Sequence[str] = ()) -> dict[str, bytes]:
 
 
 class Guard:
-    """The real runner, refusing ``gh`` and every network address."""
+    """The real runner, refusing ``gh`` and every network address.
+
+    One read is answered: whether the repository of a run on a service
+    branch is private, which the store asks before it writes there (D-171).
+    """
 
     def __init__(self) -> None:
         self.calls: list[list[str]] = []
         #: The environment each call was given, in the order of ``calls``.
         self.envs: list[dict[str, str] | None] = []
         self.after: Callable[[list[str]], None] | None = None
+        #: The answer to that read, and how often it was asked.
+        self.private = True
+        self.visibility_reads = 0
 
     def __call__(self, argv: Sequence[str], **options: Any) -> proc.Completed:
         args = [str(part) for part in argv]
         program = os.path.basename(args[0]).lower().removesuffix(".exe")
+        if program == "gh" and "GET" in args and re.fullmatch(r"repos/[^/]+/[^/]+", args[-1]):
+            self.visibility_reads += 1
+            body = json.dumps({"full_name": args[-1][len("repos/"):], "default_branch": "main", "private": self.private,
+                               "archived": False, "permissions": {}, "has_pages": False})
+            return proc.Completed(tuple(args), 0, "HTTP/2.0 200 OK\r\nContent-Type: application/json\r\n\r\n" + body, "")
         if program == "gh":
             raise AssertionError(f"gh was called: {args}")
         for arg in args:
@@ -255,14 +267,30 @@ class FakeResolved:
         found = self.values.get("workflow.merge_method", "auto")
         return None if found == "auto" else found
 
+    def planning(self) -> dict[str, Any]:
+        return {"mode": self.values.get("plan.mode", "auto"), "review": self.values.get("plan.review", True),
+                "explicit": self.origins.get("plan.mode") == "run"}
+
     def target_checks(self) -> str:
         return self.values.get("workflow.target_checks", "auto")
 
     def workflow(self) -> dict[str, Any]:
         return {name: self.values.get(f"workflow.{name}", default) for name, default in WORKFLOW_DEFAULTS.items()}
 
+    def timezone(self) -> str | None:
+        return {"utc": "UTC", "local": "local"}.get(self.values.get("reports.timezone"))
+
+    def history(self) -> dict[str, Any]:
+        return {name: self.values.get(f"history.{name}", HISTORY_DEFAULTS[name]) for name in ("retention_days", "detail")}
+
     def loop(self) -> dict[str, int]:
         return {name: self.values.get(f"limits.{name}", default) for name, default in LOOP_DEFAULTS.items()}
+
+
+#: When a run of 0.4.0 tried a limit again: one waiting time, a fixed number of times, and exactly at a recorded
+#: reset. The scenarios about everything else keep this rule, which runs under way and settings saved for it
+#: still have; the waiting times of 0.5.0 have scenarios of their own (``test_engine_waits.py``).
+FIXED_RULE = {"recovery.max_attempts": 3, "recovery.cooldown_minutes": 60, "recovery.reset_margin_minutes": 0}
 
 
 class FakeSettings:
@@ -281,7 +309,9 @@ class FakeSettings:
         self.calls.append((Path(project), copy.deepcopy(explicit)))
         if self.error is not None:
             raise self.error
-        origins = {**{key: self.origin for key in self.saved}, **{key: "run" for key in explicit}}
+        # The rule every scenario shares is no choice a test made: it is not named among the origins.
+        origins = {**{key: self.origin for key in self.saved if self.saved[key] != FIXED_RULE.get(key)},
+                   **{key: "run" for key in explicit}}
         return FakeResolved({**copy.deepcopy(self.saved), **copy.deepcopy(explicit)}, origins)
 
 
@@ -294,11 +324,24 @@ def before_schema_9(stored: dict[str, Any]) -> dict[str, Any]:
     stored.pop("technical", None)
     for item in stored["execution"]["phases"].values():
         item.pop("updates", None)
+    stored.pop("planning", None)
+    stored.pop("history", None)
     execution = stored.get("execution")
     for item in (execution.get("phases") or {}).values() if isinstance(execution, dict) else ():
         item.pop("accepted", None)
         (item.get("merge") or {}).pop("accepted", None)
         (item.get("post_merge") or {}).pop("target_checks", None)
+    if isinstance(stored.get("policy"), dict) and isinstance(stored["policy"].get("recovery"), dict):
+        for key in ("intervals", "long_interval_minutes", "max_wait_days", "reset_margin_minutes"):
+            stored["policy"]["recovery"].pop(key, None)
+    if isinstance(stored.get("recovery"), dict):
+        stored["recovery"].pop("since", None)
+        stored["recovery"].pop("step", None)
+        stored["recovery"].pop("issue", None)
+        stored["recovery"].pop("waited", None)
+        for skip in stored["recovery"].get("skipped", {}).values():
+            for key in ("resets", "began", "regular", "waited"):
+                skip.pop(key, None)
     if stored.get("policy") is not None:
         stored["policy"].pop("expert", None)
     for item in stored["execution"]["phases"].values():
@@ -559,6 +602,8 @@ class Scenario(unittest.TestCase):
     wakeups = "grant"
     #: The saved settings every engine of the scenario resolves a start with (``FakeSettings``); ``None``: the defaults.
     settings: Any = None
+    #: Whether a scripted Reviewer checks every plan as soon as it is due; ``False`` for a test of that check itself.
+    check_plans = True
 
     def setUp(self) -> None:
         self.base = Path(tempfile.mkdtemp(prefix="gvidanto тест é ")).resolve()
@@ -610,6 +655,14 @@ class Scenario(unittest.TestCase):
         store = self.store()
         return store.load(str(store.active_project()))
 
+    def before_evidence(self) -> None:
+        """Make the run one that an earlier version started: its phases need no evidence for their files (F06)."""
+        store = self.store()
+        path = self.root / "projects" / str(store.active_project()) / "state.json"
+        stored = json.loads(path.read_text(encoding="utf-8"))
+        stored["planning"]["evidence"] = False
+        path.write_text(json.dumps(stored), encoding="utf-8")
+
     def spy_on_loads(self, engine: Engine) -> list[tuple[dict[str, Any], dict[str, Any]]]:
         """Every state the store hands out from now on, with a copy of how it was handed out."""
         loaded: list[tuple[dict[str, Any], dict[str, Any]]] = []
@@ -641,7 +694,15 @@ class Scenario(unittest.TestCase):
     def submit(self, result: engine_module.Result, payload: Any) -> engine_module.Result:
         action = result.action
         text = payload if isinstance(payload, str) else json.dumps(payload)
-        return self.note(self.engine().submit(action["action"], action["expected_revision"], text))
+        return self.plan_checked(self.note(self.engine().submit(action["action"], action["expected_revision"], text)))
+
+    def plan_checked(self, result: engine_module.Result, submit: Any = None) -> engine_module.Result:
+        """The run after the check of its plan, when that is what comes next; tests of other things never see it."""
+        if not self.check_plans or result.action["action"] != "PLAN_REVIEW":
+            return result
+        self.seen.pop()
+        report = scripted.plan_review(result.action["inputs"])
+        return (submit or self.submit)(result, report)
 
     def answer(
         self,
@@ -886,6 +947,8 @@ class MergeScenario(Scenario):
                     payload: dict[str, Any] = {"summary": f"{action['phase_id']} is done"}
                 elif name == "REVIEW":
                     payload = report(action["inputs"], "PASS", phase_id=action["phase_id"])
+                elif name == "PLAN_REVIEW":
+                    payload = scripted.plan_review(action["inputs"])
                 elif name == "SHOW_PLAN":
                     payload = {}
                 else:

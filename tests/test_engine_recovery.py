@@ -17,6 +17,7 @@ from unittest import mock
 from _engine_support import (  # noqa: F401  (setUpModule is called by unittest)
     APP,
     BYE,
+    FIXED_RULE,
     FakeSettings,
     MergeScenario,
     Scenario,
@@ -54,6 +55,8 @@ MODEL_KEYS = {"model", "model_fallbacks", "model_policy", "model_preferred", "mo
 
 class Runs(Scenario):
     """What the scenarios below share: wake-ups, limits and a look at what was issued."""
+
+    settings = FakeSettings(FIXED_RULE)
 
     def wake(self, session: str = WAKE, **options: Any) -> Any:
         return self.note(self.engine(session=session, **options).continue_run())
@@ -140,7 +143,8 @@ class ModelDirectiveTest(Runs):
         status = self.engine().status().text
         self.assertIn("Models: automatic, an order for each role: manager opus, sonnet, fable; planner fable, opus, "
                       "sonnet; implementer opus, fable, sonnet;", status)
-        self.assertIn("Passed over: fable (not available here; recorded 2030-01-01 00:00 UTC); opus (usage limit, "
+        # The clock of the tests goes on a second with every look at it: the second record is in the minute after.
+        self.assertIn("Passed over: fable (not available here; recorded 2030-01-01 00:01 UTC); opus (usage limit, "
                       "reset 2030-01-01 05:00 UTC as recorded; recorded 2030-01-01 00:00 UTC).", status)
 
         # The recorded reset of opus passed: it is issued again, journalled as a return. Nothing proves
@@ -170,7 +174,7 @@ class ModelDirectiveTest(Runs):
         return json.dumps({"summary": "bye was added"})
 
     def test_with_return_preferred_off_the_fallback_stays(self) -> None:
-        self.settings = FakeSettings({"models.return_preferred": False})
+        self.settings = FakeSettings({**FIXED_RULE, "models.return_preferred": False})
         result = self.to_implement()
         self.assertEqual(self.names("policy_recorded")[0]["origins"], {"models.return_preferred": "user"})
         on_fable = self.limit(T5, model="opus")
@@ -186,7 +190,7 @@ class ModelDirectiveTest(Runs):
 
     def test_with_return_preferred_off_a_strict_run_recovers_at_the_recorded_reset(self) -> None:
         """A wait for models must be able to end: off stops returning up the order, not recovering at all."""
-        self.settings = FakeSettings({"models.strict": "opus", "models.return_preferred": False})
+        self.settings = FakeSettings({**FIXED_RULE, "models.strict": "opus", "models.return_preferred": False})
         result = self.to_implement()
         waiting = self.limit(T5, model="opus")
         self.assertEqual((waiting.state["wait"], self.state()["limit"]["until"]), ("WAIT_LIMIT", T5))
@@ -200,7 +204,7 @@ class ModelDirectiveTest(Runs):
         self.assertEqual([item["path"] for item in self.names("limit_recovered")], ["wake-up"])
 
     def test_with_return_preferred_off_every_model_at_its_limit_recovers_and_a_fallback_that_remains_is_kept(self) -> None:
-        self.settings = FakeSettings({"models.return_preferred": False})
+        self.settings = FakeSettings({**FIXED_RULE, "models.return_preferred": False})
         self.to_implement()
         self.limit(T5, model="opus")
         on_sonnet = self.limit("2030-01-01T07:00:00Z", model="fable")
@@ -218,7 +222,7 @@ class ModelDirectiveTest(Runs):
         self.assertEqual(self.names("limit_recorded"), [])
         # All three at their limit until the same time: the run waits, and a wake-up after it recovers.
         self.setUp()
-        self.settings = FakeSettings({"models.return_preferred": False})
+        self.settings = FakeSettings({**FIXED_RULE, "models.return_preferred": False})
         result = self.to_implement()
         for name in ("opus", "fable", "sonnet"):
             waiting = self.limit(T5, model=name)
@@ -232,7 +236,7 @@ class ModelDirectiveTest(Runs):
                          (result.action["inputs"]["action_id"], ("opus", ["fable", "sonnet"])))
 
     def test_a_wait_for_models_that_nothing_on_record_can_end_names_only_resume(self) -> None:
-        self.settings = FakeSettings({"models.strict": "opus"})
+        self.settings = FakeSettings({**FIXED_RULE, "models.strict": "opus"})
         self.to_implement()
         waiting = self.limit(model="opus", reason="unavailable")
         self.assertEqual((waiting.state["wait"], self.state()["limit"]["until"]), ("WAIT_LIMIT", None))
@@ -296,6 +300,7 @@ class ModelDirectiveTest(Runs):
                          [{"role": "planner", "from": "fable", "to": "opus", "reason": "fallback"}])
 
     def test_a_strict_model_waits_and_no_other_model_is_ever_issued(self) -> None:
+        self.settings = None  # the real settings: a strict option sets the mode as well
         result = self.to_implement_with(model_strict="opus")
         self.assertEqual(self.names("policy_recorded"),
                          [{"mode": "strict", "recovery": "auto", "origins": {"models.mode": "run", "models.priority": "run", "models.strict": "run"}}])
@@ -319,9 +324,9 @@ class ModelDirectiveTest(Runs):
         self.assertIn("The limit covers: the models of this run's policy.", waiting.text)
         self.assertIn("Models: strict: opus; no other model is used.", waiting.text)
         self.assertEqual(self.step().action["action"], "NONE")
-        self.refused_wake("waits at a Claude usage limit", "it is tried again from 2030-01-01T05:00:00Z",
+        self.refused_wake("waits at a Claude usage limit", "it is tried again from 2030-01-01T05:02:00Z",
                           "not proof that the limit is over")
-        self.clock.advance(5 * HOUR)
+        self.clock.advance(5 * HOUR + 2 * 60)
         woken = self.wake()
         self.assertEqual((woken.action["action"], self.models_of(woken)), ("IMPLEMENT", ("opus", [])))
         self.assertEqual(woken.action["inputs"]["action_id"], inputs["action_id"])
@@ -340,7 +345,7 @@ class ModelDirectiveTest(Runs):
         return result
 
     def test_a_role_has_its_own_list_and_a_strict_policy_overrides_it(self) -> None:
-        self.settings = FakeSettings({"roles.reviewer": ["opus", "haiku"], "roles.planner": ["sonnet"]}, "project")
+        self.settings = FakeSettings({**FIXED_RULE, "roles.reviewer": ["opus", "haiku"], "roles.planner": ["sonnet"]}, "project")
         result = self.start()
         self.assertEqual(self.models_of(result), ("sonnet", []))
         self.assertEqual(self.names("policy_recorded")[0]["origins"],
@@ -356,7 +361,7 @@ class ModelDirectiveTest(Runs):
                          {"planner": "sonnet", "implementer": "opus", "reviewer": "opus"})
         # The same saved lists under a strict run: only the strict model, for every role.
         self.setUp()
-        self.settings = FakeSettings({"roles.reviewer": ["opus", "haiku"], "roles.planner": ["sonnet"]}, "project")
+        self.settings = FakeSettings({**FIXED_RULE, "roles.reviewer": ["opus", "haiku"], "roles.planner": ["sonnet"]}, "project")
         result = self.start(model_strict="fable")
         self.assertEqual(self.models_of(result), ("fable", []))
         self.assertEqual(self.state()["policy"]["models"], {"mode": "strict", "priority": ["fable"],
@@ -365,7 +370,7 @@ class ModelDirectiveTest(Runs):
 
     def test_a_role_whose_own_list_is_passed_over_waits_while_the_run_order_still_has_a_model(self) -> None:
         """Conflicting choices: the owner gave the Reviewer one model; the run never reviews on another one."""
-        self.settings = FakeSettings({"roles.reviewer": ["opus"]})
+        self.settings = FakeSettings({**FIXED_RULE, "roles.reviewer": ["opus"], "plan.review": False})
         result = self.to_implement()
         # Opus is recorded while the Implementer works on fable: the run goes on, nothing waits.
         same = self.limit(model="opus", reason="unavailable")
@@ -454,7 +459,8 @@ class ModelDirectiveTest(Runs):
         self.limit("2030-01-01T06:00:00Z", model="opus")
         self.assertEqual(self.recovery()["skipped"]["opus"],
                          {"reason": "limit", "at": first.state["waiting"]["models"]["skipped"]["opus"]["at"],
-                          "until": "2030-01-01T06:00:00Z", "tries": 0})
+                          "until": "2030-01-01T06:00:00Z", "tries": 0,
+                          "resets": 0, "began": 0, "regular": None, "waited": 0})
         # A model tried again after its reset that still does not answer counts one more try.
         self.clock.advance(7 * HOUR)
         self.limit(model="opus")
@@ -463,7 +469,7 @@ class ModelDirectiveTest(Runs):
         self.assertEqual([item["tries"] for item in self.names("model_skipped")], [0, 0, 1])
 
     def test_the_model_the_manager_reports_is_checked_and_journalled_as_reported(self) -> None:
-        self.settings = FakeSettings({"roles.implementer": ["opus", "sonnet"]})
+        self.settings = FakeSettings({**FIXED_RULE, "roles.implementer": ["opus", "sonnet"]})
         result = self.to_implement()
         write(Path(result.action["inputs"]["worktree"]) / "app.py", APP + BYE)
         payload = json.dumps({"summary": "bye was added"})
@@ -617,7 +623,7 @@ class HeldResultTest(Runs):
                 self.assertEqual(self.models_of(self.step())[0], "opus")
         # The same record again after its waiting time, in a run that does not return by itself: it counts anew.
         self.setUp()
-        self.settings = FakeSettings({"models.return_preferred": False})
+        self.settings = FakeSettings({**FIXED_RULE, "models.return_preferred": False})
         self.to_implement()
         self.limit(model="opus")
         self.clock.advance(2 * HOUR)
@@ -652,7 +658,7 @@ class HeldResultTest(Runs):
             for first in ("models", "limit"):
                 with self.subTest(models=name, first=first):
                     self.setUp()
-                    self.settings = FakeSettings({"recovery.max_attempts": 1})
+                    self.settings = FakeSettings({**FIXED_RULE, "recovery.max_attempts": 1})
                     out = self.to_implement()
                     if first == "limit":
                         self.limit()
@@ -817,7 +823,7 @@ class ManagerModelTest(Runs):
 
     def test_every_command_that_moves_a_strict_run_is_refused_before_it_writes(self) -> None:
         """The refusal says that nothing was changed, so it comes before the first save, whatever the command."""
-        self.settings = FakeSettings({"models.strict": "opus"})
+        self.settings = FakeSettings({**FIXED_RULE, "models.strict": "opus", "plan.review": False})
         one = "session-one"
         result = self.note(self.engine(session=one).start(
             {"text": "Add a farewell function", "simulate": True, "project": "demo-1", "plan_only": True}))
@@ -847,7 +853,7 @@ class ManagerModelTest(Runs):
         self.assertNotEqual(self.state()["prep"], "ORDER")
 
     def test_a_wake_up_on_a_model_the_run_does_not_list_continues_nothing(self) -> None:
-        self.settings = FakeSettings({"models.priority": ["opus", "sonnet"]})
+        self.settings = FakeSettings({**FIXED_RULE, "models.priority": ["opus", "sonnet"]})
         result = self.to_implement()
         self.clock.advance(leases_module.AGENT_SECONDS + 1)
         self.refused_wake("runs on haiku, which is not among the models of the run", "opus, sonnet",
@@ -889,7 +895,7 @@ class ModelNotNeededTest(MergeScenario):
         self.assertEqual(len(self.merges()), 1)
 
     def test_a_model_only_another_role_uses_does_not_hold_up_the_merge(self) -> None:
-        self.settings = FakeSettings({"roles.expert": ["haiku"]})
+        self.settings = FakeSettings({**FIXED_RULE, "roles.expert": ["haiku"]})
         self.merged_by_a_wake_up({"model": "haiku", "reason": "unavailable"})
 
     def test_a_strict_model_at_its_limit_does_not_hold_up_the_merge(self) -> None:
@@ -912,8 +918,8 @@ class ResultDuringModelWaitTest(Runs):
         return result
 
     def hand_in(self, result: Any, payload: dict[str, Any]) -> Any:
-        return self.note(self.engine(session="session-one").submit(
-            result.action["action"], result.action["expected_revision"], json.dumps(payload)))
+        return self.plan_checked(self.note(self.engine(session="session-one").submit(
+            result.action["action"], result.action["expected_revision"], json.dumps(payload))), self.hand_in)
 
     def test_the_review_that_was_out_ends_the_wait_and_the_gate_is_reached(self) -> None:
         for record in ({"reason": "unavailable"}, {"until": T5}):
@@ -936,7 +942,7 @@ class ResultDuringModelWaitTest(Runs):
         self.assertEqual(self.hand_in(first, survey_payload()).action["action"], "ASK_OWNER")
 
     def test_the_wait_goes_on_for_the_role_that_is_next_with_its_own_time(self) -> None:
-        self.settings = FakeSettings({"roles.reviewer": ["sonnet"]})
+        self.settings = FakeSettings({**FIXED_RULE, "roles.reviewer": ["sonnet"]})
         result = self.to_implement()
         self.engine(session="a-terminal").limit("2030-01-01T09:00:00Z", model="sonnet")
         for name in ("fable", "opus"):
@@ -997,7 +1003,7 @@ class ResultDuringModelWaitTest(Runs):
                 self.assert_refused(StaleRevision, late)
 
     def test_a_paid_wait_with_nothing_out_offers_only_to_close_the_run(self) -> None:
-        self.settings = FakeSettings({"roles.reviewer": ["sonnet"]})
+        self.settings = FakeSettings({**FIXED_RULE, "roles.reviewer": ["sonnet"]})
         original = self.hand_in
 
         def hand_in(result: Any, payload: dict[str, Any]) -> Any:
@@ -1085,7 +1091,7 @@ class ModelWaitTextTest(Runs):
         self.assertNotIn("read-only look", " ".join(waits.guide))
 
     def test_only_the_models_the_next_step_may_use_are_named_as_its_reason(self) -> None:
-        self.settings = FakeSettings({"roles.implementer": ["opus"]})
+        self.settings = FakeSettings({**FIXED_RULE, "roles.implementer": ["opus"]})
         self.to_implement()
         self.limit(T5, model="fable")
         self.limit(model="opus", reason="paid")
@@ -1097,7 +1103,7 @@ class ModelWaitTextTest(Runs):
     def test_what_the_status_says_of_a_wake_up_is_what_the_wake_up_does(self) -> None:
         """Every way the text can call a wait automatic or manual, against the continuation handler itself."""
         def at_stage(stage: str, granted: bool, auto: bool) -> None:
-            self.settings = FakeSettings({} if auto else {"recovery.auto": False})
+            self.settings = FakeSettings(FIXED_RULE if auto else {**FIXED_RULE, "recovery.auto": False})
             self.wakeups = "grant" if granted else "refuse"
             if stage == "SURVEY":
                 grant = {"kind": "background", "decision": "granted" if granted else "refused", "quote": "yes"}
@@ -1387,6 +1393,7 @@ class StartSettingsTest(Runs):
 
     def test_the_options_of_the_run_win_and_the_resolved_values_are_stored(self) -> None:
         self.settings = FakeSettings({
+            **FIXED_RULE,
             "models.priority": ["sonnet", "opus"], "recovery.auto": False, "recovery.max_attempts": 2,
             "workflow.merge_method": "rebase", "workflow.target_checks": "required", "limits.fix_rounds": 7,
             "limits.same_error": 4,
@@ -1400,7 +1407,9 @@ class StartSettingsTest(Runs):
         state = self.state()
         self.assertEqual(state["policy"]["models"], {"mode": "custom", "priority": ["opus", "haiku"],
                                                      "return_preferred": True})
-        self.assertEqual(state["policy"]["recovery"], {"auto": True, "max_attempts": 2, "cooldown_minutes": 60})
+        self.assertEqual(state["policy"]["recovery"], {
+            "auto": True, "max_attempts": 2, "cooldown_minutes": 60, "intervals": None, "long_interval_minutes": 300,
+            "max_wait_days": 7, "reset_margin_minutes": 0})
         self.assertEqual((state["request"]["merge_method"], state["request"]["target_checks"]), ("squash", "required"))
         self.assertEqual(state["loop_limits"], {"same_error": 4, "fix_rounds": 2, "after_analysis": 1})
         self.assertEqual(self.models_of(result), ("opus", ["haiku"]))
@@ -1413,7 +1422,7 @@ class StartSettingsTest(Runs):
         self.assertIn("Models: custom order opus, haiku.", result.text)
 
     def test_without_an_option_the_saved_setting_is_used_and_no_file_is_needed(self) -> None:
-        self.settings = FakeSettings({"workflow.target_checks": "required", "workflow.merge_method": "auto"})
+        self.settings = FakeSettings({**FIXED_RULE, "workflow.target_checks": "required", "workflow.merge_method": "auto"})
         self.start()
         self.assertEqual(self.settings.calls[0][1], {})
         self.assertEqual(self.state()["request"]["target_checks"], "required")
@@ -1437,12 +1446,12 @@ class StartSettingsTest(Runs):
         self.assertFalse(self.root.exists())
         self.assert_untouched()
         # A policy that is not valid is refused as well, whoever resolved it.
-        self.settings = FakeSettings({"models.priority": ["opus", "gpt"]})
+        self.settings = FakeSettings({**FIXED_RULE, "models.priority": ["opus", "gpt"]})
         with self.assertRaises(ValidationError) as caught:
             self.start()
         self.assertIn("policy.models.priority", " ".join(caught.exception.problems))
         self.assertFalse(self.root.exists())
-        self.settings = FakeSettings({"workflow.target_checks": "sometimes", "workflow.merge_method": "fast-forward",
+        self.settings = FakeSettings({**FIXED_RULE, "workflow.target_checks": "sometimes", "workflow.merge_method": "fast-forward",
                                       "limits.fix_rounds": 0})
         with self.assertRaises(ValidationError) as caught:
             self.start()
@@ -1503,7 +1512,8 @@ class WakeUpRecoveryTest(Runs):
                       "only /gvidanto:resume continues; automatic attempts used: 3 of 3.", status.text)
         self.assertEqual(status.state["waiting"]["recovery"],
                          {"mode": "manual", "reason": "automatic recovery was tried 3 times without a result",
-                          "attempts": 3, "max_attempts": 3, "exhausted": True})
+                          "attempts": 3, "max_attempts": 3, "exhausted": True,
+                          "next_try_at": None, "gives_up_at": None})
         self.assertIn(render.NO_WAKEUP, status.text)
         # The owner's resume continues and starts a new row.
         resumed = self.note(self.engine().resume())
@@ -1945,7 +1955,10 @@ class NoPaidContinuationTest(Runs):
         self.assertEqual([item for item in self.state()["grants"] if item["kind"] == "paid"], [])
 
     def test_the_only_settings_of_recovery_are_the_documented_ones(self) -> None:
-        self.assertEqual(sorted(models.default_policy()["recovery"]), ["auto", "cooldown_minutes", "max_attempts"])
+        self.assertEqual(sorted(models.default_policy()["recovery"]),
+                         ["auto", "cooldown_minutes", "intervals", "long_interval_minutes", "max_attempts",
+                          "max_wait_days", "reset_margin_minutes"])
         self.assertEqual(sorted(models.new_recovery()),
-                         ["attempts", "exhausted", "last_attempt_at", "last_models", "manager", "skipped"])
+                         ["attempts", "exhausted", "issue", "last_attempt_at", "last_models", "manager", "since", "skipped",
+                          "step", "waited"])
         self.assertEqual(recovery_module.INTERRUPTION_KINDS.count("billing_error"), 1)
