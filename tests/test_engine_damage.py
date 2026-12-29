@@ -289,11 +289,18 @@ class LostListTest(Damage):
         self.engine().archive({"quote": "close it"})
         self.killed("create", run="demo-1")
         self.assertIsNone(json.loads((self.root / "gvidanto.json").read_bytes())["active"])
-        self.assertIn("'late' (revision 0)", str(self.refusal(self.second)))
-        self.doctor(fix=True)
-        self.assertEqual(json.loads((self.root / "gvidanto.json").read_bytes()),
-                         {"schema": 1, "target": "main", "active": "late", "archived": ["demo-1"]})
-        self.assertEqual(self.engine().resume().action["action"], "SURVEY")
+        self.assertEqual(self.engine().status().action["action"], "NONE")  # nobody was ever shown that run
+        self.assertEqual(self.second().state["project_id"], "second")
+
+    def test_a_run_that_was_saved_once_is_no_start_that_was_cut_off(self) -> None:
+        self.start()
+        self.engine().pause()
+        self.assertGreater(self.state()["revision"], 0)
+        (self.folder() / "starting.json").write_text(json.dumps({"project": "demo-1"}), encoding="utf-8")
+        (self.root / "gvidanto.json").unlink()
+        before = self.projects()
+        self.assert_refused_everywhere()
+        self.assertEqual(self.projects(), before)
 
     def test_two_open_runs_are_named_and_never_decided(self) -> None:
         self.start()

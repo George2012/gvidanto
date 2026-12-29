@@ -36,7 +36,7 @@ from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Iterable, Mapping
 
-from gvidanto import locks
+from gvidanto import locks, writing
 from gvidanto.errors import GvidantoError
 from gvidanto.textutil import dump_json, replace_file
 
@@ -112,10 +112,7 @@ def _point(name: str) -> None:
 
 def _put(path: Path, data: bytes) -> None:
     _point(f"write {path.name}")
-    with open(path, "wb") as handle:
-        handle.write(data)
-        handle.flush()
-        os.fsync(handle.fileno())
+    writing.fill(path, data)
 
 
 def _sync(directory: Path) -> None:
@@ -137,10 +134,7 @@ def _sync(directory: Path) -> None:
 def _journal(base: Path, journal: Mapping[str, Any]) -> None:
     temporary = base / (JOURNAL + ".tmp")
     _point("write journal")
-    with open(temporary, "wb") as handle:
-        handle.write(dump_json(journal).encode("utf-8"))
-        handle.flush()
-        os.fsync(handle.fileno())
+    writing.fill(temporary, dump_json(journal).encode("utf-8"))
     _point("replace journal")
     replace_file(temporary, base / JOURNAL)
     _sync(base)
@@ -392,16 +386,7 @@ def _older(path: Path) -> bool:
 
 def _create(path: Path, data: bytes) -> bool:
     _point(f"create {path.name}")
-    try:
-        handle = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_BINARY", 0))
-    except FileExistsError:
-        return False
-    try:
-        os.write(handle, data)
-        os.fsync(handle)
-    finally:
-        os.close(handle)
-    return True
+    return writing.create(path, data, sync=True)
 
 
 def run(
@@ -484,11 +469,18 @@ def run(
         journal["state"] = DONE
         _journal(base, journal)
     except (Exception, KeyboardInterrupt, SystemExit) as error:
-        _undo(project, tidy)
+        try:
+            _undo(project, tidy)
+        except OSError as again:
+            # The way back writes as well. What is kept stays, and the next command finishes from there.
+            raise TransactionError(
+                f"the {action} did not end, and could not be rolled back now ({again.strerror or type(again).__name__}): "
+                "the next install-fallback or uninstall-fallback does it, or doctor --fix. The files as they were are "
+                f"kept in {DIRECTORY}/{_OLD}" + writing.advice(again)) from error
         if isinstance(error, OSError):
             raise TransactionError(
                 f"the {action} failed ({error.strerror or type(error).__name__}) and was rolled back; every file is "
-                "as it was") from error
+                "as it was" + writing.advice(error)) from error
         raise
     return _clear(project, journal, set(unwanted), tidy)
 

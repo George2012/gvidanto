@@ -21,11 +21,11 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
-from gvidanto import proc, quarantine, verify, workspace
+from gvidanto import proc, quarantine, verify, workspace, writing
 from gvidanto.clock import Clock, utc_now
 from gvidanto.errors import GvidantoError, ToolMissing, ToolTimeout
 from gvidanto.fileops import unusable_name
-from gvidanto.textutil import ending, redact, sha256_text, tail
+from gvidanto.textutil import ending, redact, sha256_text, tail, write_text_atomic
 
 SANDBOX = "bwrap"
 ISOLATION = "bubblewrap"
@@ -182,7 +182,7 @@ def isolation_problem(workdir: Path, *, runner: proc.Runner = proc.run) -> str |
     area = quarantine.make("probe-", workdir)
     try:
         canary = area / "canary"
-        canary.write_text("outside\n", encoding="utf-8")
+        write_text_atomic(canary, "outside\n")
         copy = area / "copy"
         copy.mkdir()
         name = f"GVIDANTO_PROBE_{secrets.token_hex(4).upper()}"
@@ -294,7 +294,7 @@ def _forget_origin(copy: Path) -> None:
             inside = line.lstrip()[1:].lower().startswith(("remote", "branch", "user", "url"))
         if not inside:
             kept.append(line)
-    config.write_text("".join(kept), encoding="utf-8", errors="surrogateescape", newline="\n")
+    writing.replace(config, "".join(kept).encode("utf-8", "surrogateescape"))
     workspace.remove_tree(git / "logs")
     for name in ("FETCH_HEAD", "objects/info/alternates"):
         (git / name).unlink(missing_ok=True)
@@ -313,8 +313,7 @@ def _place_files(copy: Path, files: Sequence[Mapping[str, str]]) -> str | None:
         if os.path.lexists(target):
             return f"{item['path']} exists in the commit; an experiment adds files and changes none"
         current.mkdir(parents=True, exist_ok=True)
-        with open(target, "x", encoding="utf-8", newline="\n") as handle:
-            handle.write(item["content"])
+        writing.create(target, item["content"].encode("utf-8"))
     return None
 
 

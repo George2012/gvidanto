@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -160,6 +162,132 @@ class ApplyTest(RepairCase):
         self.assertEqual([item.text for item in done],
                          ["rolled the interrupted uninstall-fallback back: every file is as it was before it"])
         self.assertEqual(tree(self.project), before)
+
+
+class LogTest(RepairCase):
+    """The log of the repairs on a disk that is full (D-185)."""
+
+    def entry(self, code: str, limit: int | None = None) -> None:
+        real, left = os.write, [limit]
+
+        def write(handle: int, data: Any) -> int:
+            if left[0] == 0:
+                raise OSError(28, "No space left on device")
+            part = bytes(data)[:limit] if left[0] is None else bytes(data)[:left[0]]
+            left[0] = None if left[0] is None else 0
+            return real(handle, part)
+
+        with mock.patch.object(os, "write", write):
+            quarantine.log(self.root, {"code": code})
+
+    def test_a_torn_line_neither_swallows_the_next_one_nor_goes(self) -> None:
+        self.root.mkdir()
+        self.entry("first")
+        with self.assertRaises(OSError):
+            self.entry("cut off", limit=21)
+        self.entry("third")
+        lines = (self.root / quarantine.LOG_NAME).read_bytes().split(b"\n")
+        self.assertEqual([len(lines), len(lines[1]), lines[3]], [4, 21, b""])
+        self.assertEqual([json.loads(lines[number])["code"] for number in (0, 2)], ["first", "third"])
+
+    def test_a_disk_that_takes_little_at_a_time_gets_the_whole_line(self) -> None:
+        self.root.mkdir()
+        real = os.write
+        with mock.patch.object(os, "write", lambda handle, data: real(handle, bytes(data)[:5])):
+            quarantine.log(self.root, {"code": "whole"})
+        self.assertEqual([item["code"] for item in self.log(self.root)], ["whole"])
+
+    def test_a_move_that_could_not_be_logged_is_done_and_explained_beside_it(self) -> None:
+        self.root.mkdir()
+        path = self.root / "thing"
+        path.write_bytes(b"x")
+        with mock.patch.object(quarantine, "log", side_effect=OSError(28, "full")):
+            target = quarantine.put_aside(self.root, path, "leftover", "for the test")
+        self.assertEqual(json.loads((target.parent / quarantine.ABOUT).read_bytes())["moved"], "thing")
+        self.assertFalse(path.exists())
+
+    def test_the_guard_of_a_lock_is_whole_or_not_there(self) -> None:
+        self.root.mkdir()
+        self.lock(self.root / "store.lock")
+        real, taken = os.write, []
+
+        def write(handle: int, data: Any) -> int:
+            if taken:
+                raise OSError(28, "No space left on device")
+            taken.append(1)
+            return real(handle, bytes(data)[:10])
+
+        found = [item for item in self.scan() if item.code == "dead_lock"]
+        with mock.patch.object(os, "write", write):
+            [done] = repair.apply(found)
+        self.assertEqual((done.done, done.text), (False, "No space left on device"))
+        self.assertEqual(sorted(item.name for item in self.root.iterdir()), ["store.lock"])
+
+
+class CutOffTest(RepairCase):
+    """Temporary files and starts that were cut off: named by the diagnostics, moved aside by a start or resume."""
+
+    def left_by_a_killed_process(self, place: Path) -> Path:
+        code = ("import os, sys; sys.path.insert(0, sys.argv[1])\nfrom pathlib import Path\nfrom gvidanto import writing\n"
+                "writing.replace(Path(sys.argv[2]), b'half', move=lambda a, b: os._exit(9))\n")
+        self.assertEqual(subprocess.run([sys.executable, "-c", code, str(ROOT), str(place)], timeout=60).returncode, 9)
+        [path] = place.parent.glob(f"{place.name}.*.tmp")
+        os.utime(path, (946684800, 946684800))
+        return path
+
+    def test_a_write_that_was_cut_off_is_moved_aside(self) -> None:
+        run = self.root / "projects" / "demo" / "state.json"
+        other = self.root / "work" / "demo" / "P1" / "app.py"
+        paths = [self.left_by_a_killed_process(place) for place in (run, self.settings / "config.json")]
+        kept = self.left_by_a_killed_process(other)  # in a work tree nothing is looked for
+        found = [item for item in self.scan() if item.code == "cut_off_write"]
+        self.assertEqual([(item.where, item.proven) for item in found], [
+            (f".gvidanto/projects/demo/{paths[0].name}", True), (f"settings directory: {paths[1].name}", True)])
+        done = [item for item in repair.automatic(self.project, settings=self.settings) if item.code == "cut_off_write"]
+        self.assertEqual([item.done for item in done], [True, True])
+        self.assertEqual([path.exists() for path in (*paths, kept)], [False, False, True])
+        self.assertEqual(len(list(self.root.glob("quarantine/cut_off_write-*/state.json.*.tmp"))), 1)
+
+    def test_a_start_that_was_cut_off_is_moved_aside_and_a_run_never(self) -> None:
+        def run(name: str, files: dict[str, Any]) -> None:
+            (self.root / "projects" / name).mkdir(parents=True)
+            for file, value in files.items():
+                (self.root / "projects" / name / file).write_text(json.dumps(value), encoding="utf-8")
+
+        def note(name: str) -> dict[str, Any]:
+            return {"starting.json": {"project": name}}
+
+        run("cut-off", {**note("cut-off"), "state.json": {"revision": 0}})
+        run("begun", note("begun"))
+        run("empty", {})
+        run("active", {**note("active"), "state.json": {"revision": 0}})
+        run("closed", {**note("closed"), "state.json": {"revision": 0}})
+        run("at-work", {**note("at-work"), "state.json": {"revision": 1}})  # the list of the runs lost it
+        run("no-note", {"state.json": {"revision": 0}})
+        run("copied", {**note("another"), "state.json": {"revision": 0}})
+        run("damaged", {**note("damaged"), "state.json": ["not a state"]})
+        index = {"schema": 1, "target": "main", "active": "active", "archived": ["closed"]}
+        (self.root / "gvidanto.json").write_text(json.dumps(index), encoding="utf-8")
+
+        def names() -> list[str]:
+            return sorted(item.name for item in (self.root / "projects").iterdir())
+
+        everything = names()
+        found = [item.where for item in self.scan() if item.code == "unfinished_start"]
+        self.assertEqual(found, [f".gvidanto/projects/{name}" for name in ("begun", "cut-off", "empty")])
+        for stop in ({"store.lock": json.dumps(locks.stamp())}, {"gvidanto.json": "{"}, {"branch-store.json": "{}"}):
+            with self.subTest(stop=stop):  # a start at work, a damaged list, the copy of a branch: nothing is judged
+                [(name, text)] = stop.items()
+                before = (self.root / name).read_bytes() if (self.root / name).exists() else None
+                (self.root / name).write_text(text, encoding="utf-8")
+                self.assertEqual([item for item in self.scan() if item.code == "unfinished_start"], [])
+                (self.root / name).unlink()
+                if before is not None:
+                    (self.root / name).write_bytes(before)
+        self.assertEqual(names(), everything)
+        repair.automatic(self.project, settings=None)
+        self.assertEqual(names(), sorted(set(everything) - {"begun", "cut-off", "empty"}))
+        self.assertEqual(len(list(self.root.glob("quarantine/unfinished_start-*/cut-off/state.json"))), 1)
 
 
 class ProvenTest(RepairCase):

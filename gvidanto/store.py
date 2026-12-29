@@ -21,7 +21,7 @@ import time
 from pathlib import Path
 from typing import Any, Iterable, Iterator
 
-from gvidanto import history, locks, quarantine, render, runindex
+from gvidanto import beginning, history, locks, quarantine, render, runindex, writing
 from gvidanto.clock import Clock, compact, is_time, seconds_between, utc_now
 from gvidanto.errors import (
     GvidantoError,
@@ -68,7 +68,6 @@ UNLISTED_TRIES, UNLISTED_PAUSE = 40, 0.05
 
 _INDEX_KEYS = {"schema", "target", "active", "archived"}
 _SHA = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})\Z")
-_BINARY = getattr(os, "O_BINARY", 0)  # without it Windows rewrites every "\n"
 
 
 def _last_seq(journal: bytes | None) -> int:
@@ -110,13 +109,6 @@ def _has_entry(journal: bytes) -> bool:
     return False
 
 
-def _write_all(handle: int, data: bytes) -> None:
-    """Write every byte: a disk that is nearly full takes a part, and says so only at the next try."""
-    rest = memoryview(data)
-    while rest:
-        rest = rest[os.write(handle, rest):]
-
-
 def _read_bytes(path: Path) -> bytes | None:
     try:
         return path.read_bytes()
@@ -126,18 +118,7 @@ def _read_bytes(path: Path) -> bytes | None:
 
 def _create_exclusive(path: Path, data: bytes) -> bool:
     """Create ``path`` with ``data``; ``False`` when the name is taken."""
-    try:
-        handle = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | _BINARY)
-    except FileExistsError:
-        return False
-    try:
-        _write_all(handle, data)
-    except BaseException:
-        os.close(handle)
-        _remove(path)  # half of a file is not left under its name
-        raise
-    os.close(handle)
-    return True
+    return writing.create(path, data)
 
 
 def _remove(path: Path) -> None:
@@ -230,18 +211,8 @@ class LocalStore:
         return _create_exclusive(path, data)
 
     def _add(self, path: Path, data: bytes) -> None:
-        handle = os.open(path, os.O_CREAT | os.O_APPEND | os.O_WRONLY | _BINARY)
-        try:
-            size = os.fstat(handle).st_size
-            try:
-                _write_all(handle, data)
-            except OSError:
-                # All entries of a change or none: a change without any is found by its revision.
-                with contextlib.suppress(OSError):
-                    os.ftruncate(handle, size)
-                raise
-        finally:
-            os.close(handle)
+        # All entries of a change or none: a change without any is found by its revision.
+        writing.append(path, data, undo=True)
 
     # -- places ---------------------------------------------------------------
 
@@ -312,7 +283,8 @@ class LocalStore:
         found: dict[str, tuple[bytes, bytes]] = {}
         top = self.root / "projects"
         for name in sorted(os.listdir(top)) if top.is_dir() else []:
-            if is_project_id(name) and name not in skip:
+            # What a start left that was cut off was never a run anybody was shown (D-185): it hides nothing.
+            if is_project_id(name) and name not in skip and not beginning.unfinished(top / name):
                 journal = _read_bytes(top / name / EVENTS_NAME)
                 state = _read_bytes(top / name / STATE_NAME)
                 if state is not None or journal is not None:
@@ -394,7 +366,13 @@ class LocalStore:
         return self.read_index()["active"]
 
     def exists(self, project_id: str) -> bool:
-        return is_project_id(project_id) and self._state_path(project_id).is_file()
+        """Whether a run of this name is stored. What a start left that was cut off is none (D-185)."""
+        return (is_project_id(project_id) and self._state_path(project_id).is_file()
+                and not (beginning.unfinished(self.project_dir(project_id)) and not self._listed(project_id)))
+
+    def _listed(self, project_id: str) -> bool:
+        index = self._parse_index(_read_bytes(self.root / INDEX_NAME))
+        return project_id == index["active"] or project_id in index["archived"]
 
     def load(self, project_id: str) -> dict[str, Any]:
         """The validated state of a run.
@@ -556,23 +534,39 @@ class LocalStore:
             if hidden and any(run.project_id != project_id for run in hidden):
                 raise RunUnlisted(runindex.unlisted_text(hidden, branch=self.branch),
                                   detail={"runs": [run.project_id for run in hidden]})
-            if project_id in index["archived"] or os.path.lexists(directory):
-                raise StoreConflict(f"the project identifier {project_id!r} is already used")
-            self._commit(fresh, {}, now, records, previous=None)
-            if plan_text is not None:
-                self._put(directory / SOURCE_PLAN_NAME, plan_text)
+            taken = os.path.lexists(directory)
+            if project_id in index["archived"] or taken and not beginning.unfinished(directory):
+                raise StoreConflict(f"the project identifier {project_id!r} is already used; choose another one")
+            if taken:
+                beginning.clear(self.root, directory, lambda: now)
             index = {
                 "schema": INDEX_SCHEMA,
                 "target": fresh["repo"]["target"],
                 "active": project_id,
                 "archived": index["archived"],
             }
-            self._put(self.root / INDEX_NAME, dump_json(index))
+            with self._beginning(directory, project_id):
+                self._commit(fresh, {}, now, records, previous=None)
+                if plan_text is not None:
+                    self._put(directory / SOURCE_PLAN_NAME, plan_text)
+                self._put(self.root / INDEX_NAME, dump_json(index))
             # The new run's own folder was written with its first change; the runs before it follow here.
             self._keep_history(now, index)
         for key in ("views", "views_before"):
             state[key] = fresh[key]
         return state
+
+    @contextlib.contextmanager
+    def _beginning(self, directory: Path, project_id: str) -> Iterator[None]:
+        """The files of a new run are written inside: all of them, the index last, or the name stays free (D-185)."""
+        beginning.begin(directory, project_id)
+        try:
+            yield
+        except BaseException:
+            if self._parse_index(_read_bytes(self.root / INDEX_NAME))["active"] != project_id:
+                beginning.undo(directory)
+            raise
+        beginning.end(directory)
 
     def save(
         self,

@@ -30,7 +30,7 @@ import secrets
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
-from gvidanto import ghapi, history, proc
+from gvidanto import ghapi, history, proc, writing
 from gvidanto.ciwait import asked_wait
 from gvidanto.clock import Clock, utc_now
 from gvidanto.errors import (
@@ -91,18 +91,7 @@ def _blob_id(data: bytes, like: str) -> str:
 
 
 def _write_bytes(path: Path, data: bytes) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(f"{path.name}.{os.getpid()}.tmp")
-    try:
-        with open(temporary, "wb") as handle:
-            handle.write(data)
-            handle.flush()
-            os.fsync(handle.fileno())
-        replace_file(temporary, path)
-    except BaseException:
-        with contextlib.suppress(OSError):  # the first failure is the one to report
-            _remove(temporary)
-        raise
+    writing.replace(path, data, move=replace_file)
 
 
 class BranchArea:
@@ -206,6 +195,11 @@ class BranchStore(LocalStore):
         self._base: str | None = None
         #: The head every read-only call uses inside :meth:`read_only_pinned`.
         self._pinned: str | None = None
+
+    @contextlib.contextmanager
+    def _beginning(self, directory: Path, project_id: str) -> Iterator[None]:
+        """A new run reaches the branch in one commit, so nothing here can be half of one."""
+        yield
 
     # -- the three ways a file is written: all of them wait for the push -------
 

@@ -27,6 +27,7 @@ from gvidanto import proc, workspace
 from gvidanto.errors import GitError, ProjectError, ReadOnlyViolation, UsageError
 from gvidanto.gitio import Git
 from gvidanto.state import phase_branch
+from gvidanto.textutil import write_text_atomic
 from gvidanto.workspace import complete_history, is_shallow
 
 #: Ways to bring a phase branch up to date.
@@ -100,8 +101,8 @@ def compute(
     temporary = Path(tempfile.mkdtemp(prefix="update-", dir=scratch))
     try:
         box = workspace.clean_checkout(source, head, temporary / "clone", keep_git=True, runner=runner)
-        with open(box / ".git" / workspace.UPDATE_MARKER, "w", encoding="utf-8", newline="\n") as handle:
-            handle.write("Gvidanto brings a phase branch up to date here; this clone may be deleted.\n")
+        write_text_atomic(box / ".git" / workspace.UPDATE_MARKER,
+                          "Gvidanto brings a phase branch up to date here; this clone may be deleted.\n")
         env = {**workspace.checkout_env(), **_identity(source, runner)}
         replay = {key: value for key, value in env.items() if not key.startswith("GIT_AUTHOR_")}  # authors stay
         git, write = Git(str(box), runner=runner, env=env), workspace.GitWrite(box, runner, env=env)

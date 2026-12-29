@@ -29,7 +29,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterator, Mapping
 
-from gvidanto import locks, models, paths, proc, zones
+from gvidanto import locks, models, paths, proc, writing, zones
 from gvidanto.clock import Clock, is_time, parse_time, utc_now
 from gvidanto.risk import RISKS
 from gvidanto.errors import GvidantoError, ToolMissing, ToolTimeout, UsageError, ValidationError
@@ -47,7 +47,7 @@ from gvidanto.state import (
     WORKFLOW_DEFAULTS,
     workflow_problems,
 )
-from gvidanto.textutil import dump_json, replace_file, sha256_bytes, sha256_text
+from gvidanto.textutil import dump_json, sha256_bytes, sha256_text
 
 #: The newest schema of a layer file this version reads. A file is written in the oldest schema that has all its
 #: keys, so settings an earlier version knows stay readable for it.
@@ -1040,15 +1040,7 @@ def coherence(values: Mapping[str, Any], origins: Mapping[str, str]) -> list[str
 
 
 def _create_exclusive(path: Path, data: bytes) -> bool:
-    try:
-        handle = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | _BINARY, 0o600)
-    except FileExistsError:
-        return False
-    try:
-        os.write(handle, data)
-    finally:
-        os.close(handle)
-    return True
+    return writing.create(path, data, mode=0o600)
 
 
 def _remove(path: Path) -> None:
@@ -1086,6 +1078,7 @@ def _make_private(directory: Path) -> None:
     except OSError as error:
         raise ConfigError(
             REFUSED, f"the settings directory cannot be created ({error.strerror or type(error).__name__})"
+            + writing.advice(error)
         ) from None
 
 
@@ -1110,7 +1103,8 @@ def _locked(config_home: Path) -> Iterator[None]:
                 break
         except OSError as error:
             raise ConfigError(
-                REFUSED, f"the settings directory cannot be written ({error.strerror or type(error).__name__})"
+                REFUSED, f"the settings directory cannot be written ({error.strerror or type(error).__name__}); "
+                "nothing was changed" + writing.advice(error)
             ) from None
         if _stale(path):
             seen = _bytes_of(path)
@@ -1141,18 +1135,7 @@ def _locked(config_home: Path) -> Iterator[None]:
 
 def _write_private(path: Path, text: str) -> None:
     """Replace ``path`` in one step with a file only its owner reads."""
-    temporary = path.with_name(f"{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
-    handle = os.open(temporary, os.O_CREAT | os.O_EXCL | os.O_WRONLY | _BINARY, 0o600)
-    try:
-        try:
-            os.write(handle, text.encode("utf-8"))
-            os.fsync(handle)
-        finally:
-            os.close(handle)
-        replace_file(temporary, path)
-    except BaseException:
-        _remove(temporary)
-        raise
+    writing.replace(path, text.encode("utf-8"), mode=0o600)
 
 
 @dataclass
@@ -1242,7 +1225,8 @@ def _store(write: _Write, settings: dict[str, Any], clock: Clock) -> int:
         _write_private(write.path, dump_json(value))
     except OSError as error:
         raise ConfigError(
-            REFUSED, f"the settings file cannot be written ({error.strerror or type(error).__name__})"
+            REFUSED, f"the settings file cannot be written ({error.strerror or type(error).__name__}); nothing was "
+            "changed" + writing.advice(error)
         ) from None
     return revision
 
@@ -1447,7 +1431,8 @@ def _detach(path: Path, data: bytes) -> None:
         _write_private(path, dump_json(value))
     except OSError as error:
         raise ConfigError(
-            REFUSED, f"the settings file cannot be written ({error.strerror or type(error).__name__})"
+            REFUSED, f"the settings file cannot be written ({error.strerror or type(error).__name__}); nothing was "
+            "changed" + writing.advice(error)
         ) from None
 
 

@@ -26,12 +26,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
-from gvidanto import partial, proc
+from gvidanto import partial, proc, writing
 from gvidanto.errors import GitError, ProjectError, ReadOnlyViolation, ToolMissing, ToolTimeout, UsageError
 from gvidanto.gitio import Git, is_branch_name
 from gvidanto.paths import same_path
 from gvidanto.state import is_phase_id, is_project_id, phase_branch
-from gvidanto.textutil import redact, replace_file, tail
+from gvidanto.textutil import redact, tail, write_text_atomic
 
 #: Directory of the run inside the user's project, and the work trees in it.
 RUN_DIRECTORY = ".gvidanto"
@@ -812,16 +812,6 @@ def raw_changes(repo: os.PathLike[str] | str, base: str, head: str, *, runner: p
 # -- the run directory and the phase work tree --------------------------------
 
 
-def _write_bytes_atomic(path: Path, data: bytes) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(f"{path.name}.{os.getpid()}.tmp")
-    with open(temporary, "wb") as handle:
-        handle.write(data)
-        handle.flush()
-        os.fsync(handle.fileno())
-    replace_file(temporary, path)
-
-
 #: The run directory as a pathspec in any letter case: on a file system that
 #: ignores case, a tracked ``.GVIDANTO/`` is checked out into ``.gvidanto/``.
 TRACKED_PATHSPEC = ":(icase)" + RUN_DIRECTORY
@@ -903,7 +893,7 @@ def ensure_excluded(project: os.PathLike[str] | str, *, runner: proc.Runner = pr
     exclude = Path(str(project)) / common / "info" / "exclude"
     old = exclude.read_bytes() if exclude.is_file() else b""
     separator = b"" if not old or old.endswith(b"\n") else b"\n"
-    _write_bytes_atomic(exclude, old + separator + EXCLUDE_LINE.encode("utf-8") + b"\n")
+    writing.replace(exclude, old + separator + EXCLUDE_LINE.encode("utf-8") + b"\n")
     return True
 
 
@@ -1418,15 +1408,14 @@ def remove_tree(path: os.PathLike[str] | str) -> None:
 
 
 def _mark_sandbox(top: Path) -> None:
-    with open(top / ".git" / SANDBOX_MARKER, "w", encoding="utf-8", newline="\n") as handle:
-        handle.write("This repository was created by Gvidanto and may be deleted.\n")
+    write_text_atomic(top / ".git" / SANDBOX_MARKER, "This repository was created by Gvidanto and may be deleted.\n")
 
 
 def mark_simulator_clone(top: Path) -> None:
     """Mark a fresh clone of the simulated origin as the place where the simulator merges."""
     _mark_sandbox(top)
-    with open(top / ".git" / SIMULATOR_MARKER, "w", encoding="utf-8", newline="\n") as handle:
-        handle.write("The simulator of GitHub merges pull requests here; it is deleted after each merge.\n")
+    write_text_atomic(top / ".git" / SIMULATOR_MARKER,
+                      "The simulator of GitHub merges pull requests here; it is deleted after each merge.\n")
 
 
 def clean_checkout(
@@ -1535,10 +1524,7 @@ def create_sandbox(
         write.run(["config", "--local", key, value])
     write.run(["remote", "add", "origin", str(origin)])
     for name, text in files.items():
-        path = project / name
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with open(path, "w", encoding="utf-8", newline="\n") as handle:
-            handle.write(text)
+        write_text_atomic(project / name, text)
     write.run(["add", "-A"])
     write.run(["commit", "--quiet", "-F", "-"], input=message)
     write.run(["push", "--quiet", "--no-follow-tags", "origin", f"refs/heads/{target}:refs/heads/{target}"])
