@@ -2203,7 +2203,9 @@ the run goes on from fresh facts, by itself where it can, else on
 - **Your clone is shallow.** What a run needs of the missing history is
   fetched: for a clean copy, an update of a branch, a phase another session
   began, the check after a merge, or the records on the service branch. This
-  adds history to the clone and changes no branch and no file of yours.
+  adds history to the clone and changes no branch and no file of yours. The
+  clone may no longer be shallow afterwards, and that holds for all of its
+  branches, not only for those of the run.
 
 A race remains: the target can move between the last look and the merge, and
 GitHub's request names only the head. The check after the merge finds that.
@@ -2389,7 +2391,8 @@ The skills are the normal way to work. The launcher `scripts/gvidanto.py` of
 the plugin takes the same commands by hand; every command of a run takes
 `--repo PATH` and `--json`. With `--json` a refusal is one JSON object,
 `{"ok": false, "error": {...}}`, with exit code 1, also when the disk is full
-or read-only (`FILE_SYSTEM`).
+or read-only (`FILE_SYSTEM`). The exception is a wrong command line: it ends
+with exit code 2 and a line of text.
 
 | Command | What it does |
 | --- | --- |

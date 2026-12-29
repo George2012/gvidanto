@@ -130,6 +130,7 @@ from gvidanto.recovery import record_hold as _record_hold
 from gvidanto.store import INDEX_NAME, SOURCE_PLAN_NAME, LocalStore
 from gvidanto.textutil import (
     dump_json,
+    MASK,
     looks_secret,
     read_json,
     redact,
@@ -959,6 +960,9 @@ class Engine(recovering.Recovery, Holding, PlanFlow, Evidence, Merging, Updating
                 "request and give the secret to the project another way",
                 problems=_secret_places(wanted["text"], "request.text"),
             )
+        # The literal value of a password or key may be an example, so it refuses nothing. It is not stored either.
+        asked, wanted["text"] = wanted["text"], redact(wanted["text"])
+        masked = ["the request"] if wanted["text"] != asked else []
         git = Git(str(self.project), runner=self.runner)
         self._require_project(git, allow_self)
         self._refuse_two_copies()
@@ -1009,6 +1013,9 @@ class Engine(recovering.Recovery, Holding, PlanFlow, Evidence, Merging, Updating
                     "file and give the secret to the project another way",
                     problems=_secret_places(plan_text, "plan_file"),
                 )
+            if redact(plan_text) != plan_text:
+                masked.append("the copy of the plan file")
+                plan_text = redact(plan_text)
         target = self._target(git, wanted["target"])
         host, slug, backend, push = self._backend(git, wanted["simulate"], local_remote_push)
         try:
@@ -1132,6 +1139,12 @@ class Engine(recovering.Recovery, Holding, PlanFlow, Evidence, Merging, Updating
                 _say(error, self.store.forget())
             raise
         said = {}
+        if masked:
+            said["masked_notice"] = (
+                f"In {' and '.join(masked)} a value that looks like a password or a key was replaced by {MASK} before "
+                "anything was stored, and no agent is given it. If the task needs the value, give it to the project "
+                "another way; if it was only an example, say so in words."
+            )
         if not zones.is_known(state["timezone"]):
             said["timezone_notice"] = (
                 f"This computer has no data for the time zone {state['timezone']}: times are shown in the zone of the "
@@ -3314,7 +3327,7 @@ class Engine(recovering.Recovery, Holding, PlanFlow, Evidence, Merging, Updating
                     + (f" (commit {_short(source['commit'])} holds it)" if source["commit"] else "")
                     + ", or close the run and start one with the new plan"
                 )
-            self.store.write_source_plan(state["project_id"], text)
+            self.store.write_source_plan(state["project_id"], redact(text))
         return path
 
     def _ensure_records(self, state: dict[str, Any]) -> None:

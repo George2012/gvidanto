@@ -19,9 +19,11 @@ MASK = "[redacted]"
 # wrote (a request, a plan, a survey, an answer, a review report) is refused
 # when it holds one, never rewritten: see :func:`looks_secret`.
 #
-# The recognised shapes are: a GitHub token by its prefix, a value after the
-# word "bearer" or "token", a value in an authorization header, and a
-# credential inside a URL. Other kinds of secret are not recognised.
+# The recognised shapes are: a GitHub token by its prefix, an access key id of
+# AWS, a value after the word "bearer" or "token", a value in an authorization
+# header, and a credential inside a URL. A literal value assigned to a name
+# such as "password" or "api_key" (``_ASSIGNED``) is masked as well, but refuses
+# nothing: it may be an example. Other kinds of secret are not recognised.
 #
 # Prose must not match. After an authorization scheme a word counts when it
 # looks like a value: it has a digit, a capital letter after a small one, or
@@ -46,12 +48,39 @@ _SECRETS = (
         r"github_pat_(?:(?<![A-Za-z]...........)|(?=[A-Za-z0-9_]{0,19}[0-9])"
         r"|(?=[A-Za-z0-9_]{0,19}[a-z])(?=[A-Za-z0-9_]{0,19}[A-Z]))[A-Za-z0-9_]{20,}"
     ),
+    # The id in the documentation of AWS ends with EXAMPLE and opens nothing. A sign written as ``%2F`` ends with a
+    # capital letter or a digit, too.
+    re.compile(r"(?:(?<![A-Za-z0-9])|(?<=\\[a-z])|(?<=%[0-9A-F]{2}))A(?:KIA|SIA)(?![A-Z0-9]{9}EXAMPLE)[A-Z0-9]{16}(?![A-Za-z0-9])"),
     # A group is the word that names the value; it stays, and what follows it is masked.
     re.compile(r"\b((?i:bearer|token))\s+" + _STRONG + r"{20,}"),
     re.compile(r"((?i:authorization\s*[:=]\s*(?:basic|bearer|token|digest)\s+))" + _VALUE + r"{8,}"),
     re.compile(r"((?i:authorization\s*[:=]\s*))" + _VALUE + r"{16,}"),
     re.compile(r"(?<=://)[^/\s:@\x00]+:[^/\s@\x00]+(?=@)"),
     re.compile(r"(?<=://)(?=[^/\s:@\x00]*[0-9])[^/\s:@\x00]{16,}(?=@)"),
+)
+_NAMES = (
+    r"(?i:passw(?:or)?d|passphrase|api[_-]?key|secret[_-]?(?:access[_-]?)?key|client[_-]?secret|(?:access|auth)[_-]?token)"
+)
+#: What stands where a value belongs and is none: a place to fill in, a variable, a call, the name of a method to
+#: store passwords, an address, a word that says so.
+_NO_VALUE = (
+    r"(?![<$%{\[(/*]|https?:|(?i:argon2|sha-?[0-9]|pbkdf2|bcrypt|scrypt|md5|base64|oauth2|os\.|process\.)"
+    r"|[^\s\"'\\]{0,200}(?:\$\{|\{\{|\(|\[|<|(?i:change[_-]?me|example|placeholder|redacted|your|x{4}|\*{4}|password|secret"
+    r"|token|api_?key|environ|getenv)))"
+)
+#: Every look ahead is bounded: a long line without a space must not cost its square.
+#: A literal value assigned to one of the names. In quotes it has a digit or a sign that words do not have. Without
+#: them it has a digit and a letter, and after a colon, as people write in prose too, it ends the line.
+_ASSIGNED = (
+    re.compile(
+        r"(" + _NAMES + r"(?:\\?[\"'])?[ \t]{0,3}(?::=|=>|[:=])[ \t]{0,3}\\?[\"'])" + _NO_VALUE
+        + r"(?=[^\s\"'\\]{0,200}[0-9!@#^&+=?])[^\s\"'\\]{8,500}(?=\\?[\"'])"
+    ),
+    re.compile(
+        r"(" + _NAMES + r"[ \t]{0,3}(?:=[ \t]{0,3}|:[ \t]{0,3}(?=[^\s\"'\\]{1,500}[ \t]{0,20}(?:$|\r?\n))))" + _NO_VALUE
+        + r"(?![A-Za-z_][A-Za-z0-9_]{0,99}(?:\.[A-Za-z_][A-Za-z0-9_]{0,99}){1,9}(?![^\s,;]))"
+        r"(?=[^\s\"'\\,;]{0,200}[0-9])(?=[^\s\"'\\,;]{0,200}[A-Za-z])[^\s\"'\\,;]{8,}"
+    ),
 )
 
 
@@ -94,12 +123,12 @@ _MARKS = re.compile(f"{_HIDDEN.pattern}|{_WRITTEN.pattern}")
 _BLOCK, _OVERLAP = 64 * 1024, 32 * 1024
 
 
-def _spans(text: str) -> Iterator[tuple[int, int, bool]]:
-    """Where ``text`` holds a value that is masked, and whether an address says so.
+def _spans(text: str, shapes: Iterable[re.Pattern[str]]) -> Iterator[tuple[int, int, bool]]:
+    """Where ``text`` holds a value of these shapes, and whether an address says so.
 
     The word before a value (``bearer``) is no part of the place.
     """
-    for pattern in _SECRETS:
+    for pattern in shapes:
         for match in pattern.finditer(text):
             start = match.end(1) if pattern.groups else match.start()
             while start < match.end() and text[start].isspace():
@@ -154,7 +183,7 @@ def _blocks(text: str) -> Iterator[tuple[int, int]]:
         start = end
 
 
-def _secret_places(text: str) -> list[tuple[int, int]]:
+def _secret_places(text: str, shapes: tuple[re.Pattern[str], ...] = _SECRETS) -> list[tuple[int, int]]:
     """Every place of ``text`` that holds a credential, also one that something unseen divides or stands before.
 
     A colour before a token, or a zero-width space in the middle of one, is
@@ -164,14 +193,14 @@ def _secret_places(text: str) -> list[tuple[int, int]]:
     carry a credential itself), and with a space for each of them. A NUL
     separates two values in the lists of programs: no address reaches over one.
     """
-    found = [(start, end) for start, end, _ in _spans(text)]
+    found = [(start, end) for start, end, _ in _spans(text, shapes)]
     for begin, stop in _blocks(text):
         block = text[begin:stop]
         for patterns, put in (
             ((_WRITTEN, _SEQUENCE, _HIDDEN), ""), ((_HIDDEN,), ""), ((_WRITTEN, _SEQUENCE, _HIDDEN), " "),
         ):
             bare, original = _without(block, patterns, put)
-            for start, end, address in _spans(bare):
+            for start, end, address in _spans(bare, shapes):
                 first, last = original(start), original(end - 1) + 1
                 if not (address and "\0" in block[first:last]):
                     found.append((begin + first, begin + last))
@@ -185,25 +214,30 @@ def _secret_places(text: str) -> list[tuple[int, int]]:
 
 
 def redact(text: str) -> str:
-    """Mask credential-shaped strings and credentials inside URLs."""
+    """Mask credential-shaped strings, credentials inside URLs and literal values of passwords and keys."""
     parts, last = [], 0
-    for start, end in _secret_places(text):
+    for start, end in _secret_places(text, _SECRETS + _ASSIGNED):
         parts += [text[last:start], MASK]
         last = end
     return "".join([*parts, text[last:]]) if parts else text
 
 
 def looks_secret(text: str) -> bool:
-    """Whether ``text`` holds something :func:`redact` would mask."""
-    return redact(text) != text
+    """Whether ``text`` holds something with the shape of a credential.
+
+    A value assigned to a name like ``password`` alone is not enough: it may
+    be an example. :func:`redact` masks it all the same.
+    """
+    return bool(_secret_places(text))
 
 
 def secret_excerpt(text: str, *, around: int = 30) -> str:
     """The surroundings of the first masked place of ``text``, with the mask in it."""
-    masked = redact(text)
-    at = masked.find(MASK)
-    if at < 0:
+    places = _secret_places(text)
+    if not places:
         return ""
+    before = redact(text[: places[0][0]])
+    masked, at = before + MASK + redact(text[places[0][1]:]), len(before)
     return squeeze(masked[max(0, at - around): at + len(MASK) + around])
 
 

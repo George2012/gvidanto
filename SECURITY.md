@@ -62,7 +62,8 @@ published on a service branch of a public repository only with a consent of
 its own (`--history-public`), and nothing more is written to the branch of a
 repository that was made public during a run until the owner accepts it.
 Credentials are looked for in a text as it will be read, without what a
-terminal hides; only the shapes named in the privacy page are recognised.
+terminal hides; only the shapes named in the privacy page are recognised, and some of them
+are masked without refusing the text.
 
 Since version 0.4.0 the module reads from Git how risky a change is and asks
 for two reviews of a sensitive one. That is an aid and no safeguard to rely

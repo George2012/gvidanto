@@ -87,6 +87,16 @@ def _last_revision(journal: bytes) -> int | None:
     return None
 
 
+def _has_entry(journal: bytes) -> bool:
+    """Whether a journal holds any entry that can be read."""
+    for line in journal.split(b"\n"):
+        with contextlib.suppress(ValueError, RecursionError):
+            entry = json.loads(line.decode("utf-8", "replace"))
+            if isinstance(entry, dict) and isinstance(entry.get("event"), str):
+                return True
+    return False
+
+
 def _write_all(handle: int, data: bytes) -> None:
     """Write every byte: a disk that is nearly full takes a part, and says so only at the next try."""
     rest = memoryview(data)
@@ -769,8 +779,8 @@ class LocalStore:
         """
         current = self._current(self.project_dir(project_id) / EVENTS_NAME)
         last = _last_revision(current)
-        if last is None and _last_seq(current):
-            return []  # entries of a version that did not name the revision
+        if last is None and _has_entry(current):
+            return []  # entries of a version that did not name the revision, nor perhaps a number
         after = last if last is not None else 0  # a run whose creation was cut off is not the active one
         if after >= revision:
             return []
