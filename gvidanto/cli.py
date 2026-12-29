@@ -899,6 +899,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         return EXIT_BLOCKED
     except BrokenPipeError:
         return EXIT_OK
+    except OSError as exc:
+        # A full or read-only disk, a missing right: a fault of the place the module writes to, not of the module.
+        sys.stderr.write(f"gvidanto: FILE_SYSTEM: {exc.strerror or type(exc).__name__}; nothing more was done\n")
+        return EXIT_BLOCKED
     except Exception as exc:  # noqa: BLE001 - last line of defence for a CLI
         sys.stderr.write(f"gvidanto: internal error: {type(exc).__name__}: {exc}\n")
         return EXIT_INTERNAL

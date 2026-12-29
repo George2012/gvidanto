@@ -571,6 +571,27 @@ class LongExperimentTest(Experiments):
         self.assertTrue(refused)
         self.assertEqual((len(self.goes), self.state()["lease"]["owner"]), (1, "session-one"))
 
+    def test_a_later_block_of_the_work_judges_the_lease_that_was_renewed_before_it(self) -> None:
+        """One refused save after the first lease ran out ends nothing while the renewed lease is in force."""
+        self.to_expert()
+        self.clock.advance(2 * lease.AGENT_SECONDS)  # the lease of the session before is over
+        engine = self.engine(session="session-one")
+        engine.step()
+        state = engine.store.load(engine._active())
+        engine._stored_lease = copy.deepcopy(state["lease"])
+        self.clock.advance(lease.AGENT_SECONDS - 300)
+        with engine._held(state):
+            engine._beat()
+        self.assertEqual(state["lease"], engine.store.load(state["project_id"])["lease"])
+        self.clock.advance(600)
+        real, revision = engine.store.save, state["revision"]
+        with engine._held(state):
+            engine.store.save = mock.Mock(side_effect=GitError("the remote did not answer"))
+            engine._beat()
+            engine.store.save = real
+            engine._beat()
+        self.assertEqual(state["revision"], revision + 1)
+
     def test_a_pause_stops_an_experiment_and_is_no_result_of_it(self) -> None:
         def pause(count: int) -> None:
             if count == 2:

@@ -56,6 +56,14 @@ class LauncherTest(unittest.TestCase):
         self.assertEqual(sorted(found), ["ok", "state_schema", "text", "version"])
         self.assertEqual(list(self.tmp.iterdir()), [])  # nothing was written where it ran
 
+    def test_a_disk_that_cannot_be_written_is_no_internal_error(self) -> None:
+        said = io.StringIO()
+        full = mock.Mock(side_effect=OSError(28, "No space left on device", "/somewhere/private"))
+        with mock.patch.dict(cli._COMMANDS, {"version": full}), contextlib.redirect_stderr(said):
+            self.assertEqual(cli.main(["version"]), 1)
+        self.assertIn("FILE_SYSTEM: No space left on device", said.getvalue())
+        self.assertNotIn("private", said.getvalue())
+
     def test_version_flag(self) -> None:
         done = run_launcher("--version", cwd=self.tmp)
         self.assertEqual(done.returncode, 0)
