@@ -123,7 +123,7 @@ SIMULATOR_ONLY = (
 #: Accepted only in a phase work tree, never in a sandbox that is not one (D-134).
 PHASE_ONLY = (
     ["reset", "--keep", "--quiet", SHA],
-    ["merge", "--quiet", "--no-ff", "--no-commit", "--strategy=ours", SHA],
+    ["merge", "--quiet", "--no-ff", "--no-commit", "--no-verify-signatures", "--strategy=ours", SHA],
     ["read-tree", "-m", "-u", SHA, "b" * 40],
     ["checkout", "--quiet", "--pathspec-from-file=-", "--pathspec-file-nul", SHA],
 )
@@ -870,7 +870,7 @@ class WriteListTest(PlacesCase):
             for directory in (self.plain, self.sandbox, self.empty):
                 with self.subTest(args=args, place=directory.name), self.assertRaises(errors.ReadOnlyViolation):
                     workspace.GitWrite(directory, runner).run(args)
-        for args in (["rebase", "--quiet", "--onto", SHA, "b" * 40], ["merge", "--quiet", "--no-ff", "--no-commit", SHA]):
+        for args in (["rebase", "--quiet", "--onto", SHA, "b" * 40], ["merge", "--quiet", "--no-ff", "--no-commit", "--no-verify-signatures", SHA]):
             self.assertIsInstance(workspace.check_write(args, sandbox=True), str)
             self.assertIsInstance(workspace.check_write(args, sandbox=True, simulator=True) or
                                   (args[0] == "merge" and "x"), str)
@@ -878,7 +878,8 @@ class WriteListTest(PlacesCase):
         for args in (["reset", "--keep", "main"], ["reset", "--hard", SHA], ["reset", "--keep", "--hard", SHA],
                      ["rebase", "--onto", "main", SHA], ["rebase", "--onto", SHA], ["merge", "--squash", SHA],
                      ["merge", "--no-ff", SHA], ["merge", "--abort"], ["rebase", "--abort"],
-                     ["merge", "--no-ff", "--no-commit", "--strategy=theirs", SHA], ["read-tree", SHA],
+                     ["merge", "--no-ff", "--no-commit", "--no-verify-signatures", "--strategy=theirs", SHA],
+                     ["merge", "--no-ff", "--no-commit", "--strategy=ours", SHA], ["read-tree", SHA],
                      ["read-tree", "--reset", "-u", SHA, SHA], ["read-tree", "-m", "-u", "HEAD", SHA],
                      ["checkout", SHA, "--", "app.py"], ["checkout", "--pathspec-from-file=-", "--pathspec-file-nul", "main"],
                      ["checkout", "--pathspec-from-file=names", "--pathspec-file-nul", SHA],

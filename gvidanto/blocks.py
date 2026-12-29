@@ -283,9 +283,9 @@ BLOCKS: Mapping[str, Block] = {
     ),
     "phase_stopped": Block(
         "the owner stopped the phase without a merge",
-        "Nothing was merged and the following phases do not start. The pull request of the phase stays open: the "
-        "module never closes it, and the branch and the work tree stay where they are. Merge or close the pull "
-        "request yourself on GitHub if you want, and archive this run to start a new one.",
+        "The run merged nothing of it, and the following phases do not start. The module never closes a pull request: "
+        "that of the phase, its branch and its work tree stay as they are. While it is open, merge or close it "
+        "yourself on GitHub if you want, and archive this run to start a new one.",
         "Do you want to archive this run and start a new one?",
     ),
     "review_blocked": Block(

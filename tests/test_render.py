@@ -83,7 +83,7 @@ def record(stage="READY", **changes):
                      "owner_since": None},
             "disputes": {"pending": None, "results": [], "contested": [], "count": 0}, "waiting": None,
             "updates": {"count": 0, "active": None, "published": None, "unchanged": None, "asked": None, "analyses": [],
-                        "foreign": None, "merged_by": None, "target_failed": [], "kept": []},
+                        "foreign": None, "merged_by": None, "target_failed": [], "kept": [], "held": None},
             "routing": None, "review_limit": None, "accepted": None,
             "technical": None, "experiments": [], "voided": None}
     if stage == "DISPUTE" and "disputes" not in changes:
@@ -852,7 +852,7 @@ class PhaseStatusTest(Base):
         ("MERGING", "reconcile the merge with the repository", "module"),
         ("POST_MERGE", "verify the target branch after the merge", "module"),
         ("DONE", "start phase P2", "module"),
-        ("STOPPED", "the owner stopped the phase without a merge; its pull request stays open, archive the run and start a new one", "owner"),
+        ("STOPPED", "the owner stopped the phase without a merge; its pull request is left as it is, archive the run and start a new one", "owner"),
     )
 
     def test_the_table_covers_every_stage_in_order(self):

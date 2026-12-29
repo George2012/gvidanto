@@ -697,8 +697,7 @@ class RecoveryTest(Scenario):
         fixed = {"summary": "tested", "findings": [{"id": "R1", "resolution": "fixed", "regression_test": None}]}
         result = self.implement(result, {"tests/test_bye.py": BYE_TEST}, fixed)
         self.assertEqual(result.action["action"], "ESCALATE")
-        self.assertIn("the pull request does not point at the verified commit", result.action["reason"])
-        self.assertIn(f"#{stray.number}", result.action["reason"])
+        self.assertIn("the pull request of the phase was closed without a merge: pull request #1", result.action["reason"])
         self.assertIs(result.action["inputs"]["resume_rechecks"], True)
         pulls = {item["number"]: item for item in self.pulls()}
         self.assertEqual((pulls[stray.number]["title"], pulls[stray.number]["body"]), ("Not ours", "untouched"))

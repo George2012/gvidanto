@@ -17,7 +17,7 @@ from typing import Any
 from gvidanto import agentio
 from gvidanto import grants as rights
 from gvidanto.blocks import block_for, is_stop
-from gvidanto.clock import is_time, seconds_between
+from gvidanto.clock import read_time, seconds_between
 from gvidanto.errors import StaleRevision, StateError, ValidationError
 from gvidanto.state import PERMISSION_KINDS, grant_for
 from gvidanto.submissions import _is_text
@@ -73,11 +73,18 @@ class Renewing:
                           f"named, or {NO_END} when the owner said that the right has no end"],
             )
         now = self.clock()
-        end = payload["expires_at"] if payload["expires_at"] != NO_END else None
-        if payload["expires_at"] != NO_END and (not is_time(end) or seconds_between(now, end) <= 0):
+        end, problem = None, ""
+        if payload["expires_at"] != NO_END:
+            try:
+                end = read_time(payload["expires_at"])
+            except ValueError as error:
+                problem = f": {error}"
+            else:
+                problem = "; this one has already passed" if seconds_between(now, end) <= 0 else ""
+        if problem:
             raise ValidationError(
                 "the renewal is not valid; nothing was recorded",
-                problems=[f"expires_at: expected a time in the future such as 2030-01-01T00:00:00Z, or {NO_END}"],
+                problems=[f"expires_at: expected a time in the future such as 2030-01-01T00:00:00Z, or {NO_END}{problem}"],
             )
         state = self.store.load(self._active())
         self._refuse_strict(state)

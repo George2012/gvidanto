@@ -154,8 +154,8 @@ ANSWER_TEXT: Mapping[str, str] = {
     "fix": "The Implementer gets one more fix round for the open findings or the failed checks, which stay open. "
     "It may not dispute a finding in that round. If that round fails as well (a check fails, the review still "
     "requests changes, or the Implementer disputes), the run stops again and waits for the owner's answer.",
-    "stop-phase": "The phase ends without a merge. The run stops; the pull request of the phase stays open and its "
-    "branch and work tree stay where they are. The module never closes the pull request.",
+    "stop-phase": "The phase ends without a merge. The run stops; the pull request of the phase, its branch and "
+    "its work tree stay as they are. The module never closes the pull request.",
     "accept": "The run goes on from exactly the commit the stop names. A commit on the phase branch is checked and "
     "reviewed like any other. A merge nobody reviewed for the run is recorded as accepted by the owner without a "
     "review, and the target branch is checked as after any merge.",
@@ -1544,6 +1544,13 @@ class Engine(recovering.Recovery, Holding, PlanFlow, Evidence, Merging, Updating
             changed = self._outside_changes(new, now)
             events += changed
             at_work = at_work and not changed
+        elif not missing:
+            # A stop that only an answer ends asks the owner to act, also on GitHub: what they did there counts.
+            stood = new["wait"]["observation"]
+            new, changed = self._look_behind_stop(new, now)
+            if changed:
+                events += [{"event": "block_rechecked", "observation": stood}, *changed]
+                at_work = False
         settle(new, now)
         if new != state or self._overdue(new, now):
             events += self._take_lease(new, now)
@@ -2040,6 +2047,14 @@ class Engine(recovering.Recovery, Holding, PlanFlow, Evidence, Merging, Updating
             raise StateError(
                 f"this stop takes {' or '.join(STOP_CHOICES[code])}, and {choice} does not fit it; nothing was recorded"
             )
+        pull_text = ""
+        if choice in ("fix", "stop-phase"):
+            changed, pull_text = self._changed_behind(state, phase_id, code, choice)
+            if changed:
+                raise StateError(
+                    f"{changed}: that is another situation than the one the answer is about; nothing was recorded. "
+                    "Run /gvidanto:resume: the run goes on from the pull request as it is now, or asks about it"
+                )
         new = copy.deepcopy(state)
         number = len(new["answers"]) + 1
         entry = {
@@ -2110,11 +2125,8 @@ class Engine(recovering.Recovery, Holding, PlanFlow, Evidence, Merging, Updating
             record["stage"] = "STOPPED"
             record["pending_fix"] = None
             record["disputes"]["pending"] = None
-            record["updates"]["asked"] = None
-            left = (f"pull request #{record['pr']} " + ("is merged" if code == "merged_unreviewed" else "stays open")
-                    if record["pr"] is not None
-                    else "no pull request was opened")
-            events.append(_block(new, "phase_stopped", now=now, detail=f"{phase_id}: {left}"))
+            record["updates"].update(asked=None, held=None)
+            events.append(_block(new, "phase_stopped", now=now, detail=f"{phase_id}: {pull_text}"))
         settle(new, now)
         events += self._hold_for_agent(new, now)
         self.store.save(new, expected_revision=state["revision"], events=events)
@@ -2818,12 +2830,18 @@ class Engine(recovering.Recovery, Holding, PlanFlow, Evidence, Merging, Updating
                 elif arrived:
                     # The earlier attempt arrived; its answer was lost. Nothing is sent again.
                     pass
-                elif rest:
-                    # A push to GitHub carries the user's credentials: it is sent from the
-                    # user's checkout, with the hooks folder off (D-044).
-                    workspace.push_commit(self.project, branch, sha=head, runner=self.runner)
                 else:
-                    workspace.push_branch(self._worktree(record), branch, sha=head, runner=self.runner)
+                    try:
+                        if rest:
+                            # A push to GitHub carries the user's credentials: it is sent from the
+                            # user's checkout, with the hooks folder off (D-044).
+                            workspace.push_commit(self.project, branch, sha=head, runner=self.runner)
+                        else:
+                            workspace.push_branch(self._worktree(record), branch, sha=head, runner=self.runner)
+                    except GitError:
+                        refused = self._push_refused(state, phase_id, key, hub, now)
+                        if refused is not None:
+                            return refused
                 journal.complete(state, key, result={"branch": branch, "sha": head}, now=now)
                 # The push took its time and may have started something: the rights, the signs of cost and of
                 # a deployment are read again before the pull request.
