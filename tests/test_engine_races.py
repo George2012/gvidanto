@@ -18,6 +18,7 @@ import traceback
 import unittest
 from pathlib import Path
 from typing import Any, Callable
+from unittest import mock
 
 from _engine_support import (  # noqa: F401  (setUpModule is called by unittest)
     APP,
@@ -33,7 +34,7 @@ from _engine_support import (  # noqa: F401  (setUpModule is called by unittest)
     write,
 )
 
-from gvidanto import lease as leases_module
+from gvidanto import workspace
 from gvidanto.clock import shifted
 from gvidanto.engine import Engine
 from gvidanto.errors import GvidantoError, LeaseHeld, StoreConflict, TransportError
@@ -261,6 +262,8 @@ class MergeRaceTest(Races):
 
     def assert_one_merge(self) -> None:
         self.assertEqual((self.requests("merge_pull"), len(self.first_parents())), (1, 1), "requests, merges")
+        counted = getattr(SimGitHub(self.base / "github" / "pulls.json", self.project), "requests", self.requests)
+        self.assertEqual(counted("merge_pull"), 1)  # the simulator counts them as well, over all processes
 
     def test_eight_takeovers_during_the_request(self) -> None:
         self.prepare()
@@ -465,6 +468,79 @@ class MergeRaceOnABranchTest(MergeRaceTest):
         # The owner was told what the next resume means, and gives it.
         self.assertEqual(there().resume().action["action"], "NONE")
         self.assert_one_merge()
+
+
+class PublishRaceTest(Races):
+    """The same for the push of a phase branch and for its pull request."""
+
+    def prepare(self) -> None:
+        result = self.answer(self.submit(self.start(), survey_payload(permissions=self.rights)))
+        result = self.submit(self.submit(result, plan_payload(permissions=self.rights)), {})
+        self.assertEqual(result.action["action"], "IMPLEMENT", result.action)
+        for name, text in {"app.py": APP + BYE, "tests/test_bye.py": BYE_TEST}.items():
+            write(Path(result.action["inputs"]["worktree"]) / name, text)
+        self.revision = result.action["expected_revision"]
+
+    def pushed(self, before: Callable[[str], None] | None = None, after: Callable[[str], None] | None = None) -> Any:
+        """The push of a phase branch, counted when it leaves like a request to GitHub."""
+        real = workspace.push_branch
+
+        def push(*args: Any, **options: Any) -> None:
+            if before is not None:
+                before("push")
+            with open(self.log, "a", encoding="utf-8") as handle:
+                handle.write(f"{os.getpid()} push\n")
+            real(*args, **options)
+            if after is not None:
+                after("push")
+
+        return mock.patch.object(workspace, "push_branch", push)
+
+    def test_eight_takeovers_during_a_push_or_the_opening_of_a_pull_request(self) -> None:
+        self.prepare()
+        self.keep()
+        for number in range(8):
+            kind, asleep = ("push", "create_pull")[number & 1], bool(number & 2)
+            with self.subTest(number=number, kind=kind, asleep=asleep):
+                meeting = self.again()
+
+                def stop(name: str) -> None:
+                    if name == kind:
+                        meeting.reach("sending")
+                        meeting.wait("taken-over")
+
+                hooks = {"before" if asleep else "after": stop}
+
+                def first() -> Any:
+                    with self.pushed(**hooks):
+                        return self.engine(**hooks).submit("IMPLEMENT", self.revision, '{"summary": "bye"}')
+
+                def second() -> Any:
+                    with self.pushed():
+                        return self.engine(session=TWO).resume()
+
+                one = self.child(meeting, "first", first)
+                meeting.wait("sending", "first-done")
+                self.let_the_lease_end()
+                seen = self.child(meeting, "second", second).join()
+                self.assertTrue(seen["ok"], seen)
+                self.assertEqual(seen["action"]["action"], "ESCALATE" if asleep else "REVIEW", seen)
+                meeting.reach("taken-over")
+                lost = one.join()
+                self.assertTrue(lost["ok"], lost)
+                self.assert_told(lost, "Recorded: the result of IMPLEMENT", TWO,
+                                 "the remote took it" if kind == "push" else "GitHub opened #1")
+                if asleep:
+                    self.clock.advance(120)
+                    with self.pushed():
+                        self.assertEqual(self.engine(session=TWO).resume().action["action"], "REVIEW")
+                self.assertEqual((self.requests("push"), self.requests("create_pull")), (1, 1))
+                pulls = json.loads((self.base / "github" / "pulls.json").read_text(encoding="utf-8"))["pulls"]
+                self.assertEqual((len(pulls), self.record()["pr"], self.state()["lease"]["owner"]), (1, 1, TWO))
+
+
+class PublishRaceOnABranchTest(PublishRaceTest):
+    store_kind = "branch"
 
 
 class LateReviewTest(Races):

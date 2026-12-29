@@ -2928,8 +2928,8 @@ class Engine(recovering.Recovery, Holding, PlanFlow, Evidence, Merging, Updating
                     return [self._in_flight(state, key, f"the push of {_short(head)} to {branch}", out, now)]
                 self._intend(state, key, "push", phase_id, {"branch": branch, "sha": head}, self.clock())
                 replaced = record["updates"]["published"]
-                arrived = replaced is None and rest and journal.find(state, key)["attempts"] > 1 and (
-                    hub.branch_sha(branch) == head)
+                arrived = replaced is None and journal.find(state, key)["attempts"] > 1 and (
+                    self._remote_tip(state, hub, branch) == head)
                 # A push that replaces the branch reads the remote first and is stopped right before it is sent.
                 stop = None if arrived or replaced is not None else self._stopped_before(state, key)
                 if stop is not None:

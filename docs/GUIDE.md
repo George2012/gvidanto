@@ -840,6 +840,18 @@ pushes nothing, so such a run stops at the merge gate of its first phase.
   again, so a crash right after a pull request was opened finds that pull
   request (D-045). A lost answer of a merge request is never sent again
   blindly (D-057).
+- **No second request while the first may still arrive.** A session can lose
+  the run while its push, pull request or merge is on the way, or while the
+  computer sleeps. The next session reads GitHub first and records what
+  arrived. What did not arrive is sent again only when the first command is
+  over: a process of the same computer is asked for, also a suspended one;
+  otherwise its time has to pass. The stop says "a request of another command
+  may still be on its way" and until when. When the other session ran on
+  another computer or in another container, nobody here can ask it: end it
+  there, then resume once more, which says that it is over (D-184).
+- **The answer of a session that lost the run** says what it recorded, what it
+  sent and what GitHub answered, and which session holds the run now. Do not
+  hand the same result in again.
 - **One manager at a time.** The session that moves a run holds a lease. A
   second session is refused while the lease is in force; a session that died
   while an agent worked keeps the run for at most two hours (D-046).
