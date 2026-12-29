@@ -149,7 +149,7 @@ started with `--agent`.
 
 | Hook | When the host runs it | Used from the event | What is stored |
 | --- | --- | --- | --- |
-| `StopFailure` | A turn of a session ended with an API error | The session identifier (`session_id`), the working directory (`cwd`), the kind of the error (`error`); `agent_id` and `teammate_name` as marks | For the kind `rate_limit`: a usage limit of the run with the fixed scope `unknown`, the fixed source `hook`, the time, and the session identifier, which the run already holds as the owner of its lease; when it cannot be saved because others keep saving, one journal entry with the kind instead. For any other kind: one journal entry with the kind as a word of a fixed list (anything else becomes `unknown`), and nothing else changes; not for a run kept on a service branch |
+| `StopFailure` | A turn of a session ended with an API error | The session identifier (`session_id`), the working directory (`cwd`), the kind of the error (`error`); `agent_id` and `teammate_name` as marks | For the kind `rate_limit`: a usage limit of the run with the fixed scope `unknown`, the fixed source `hook`, the time, and the session identifier, which the run already holds as the owner of its lease; while it is not saved, a note with the run, the session identifier, the generation of the lease and the time in `.gvidanto/run/` of this checkout, removed once the limit is recorded or no longer true. For any other kind: one journal entry with the kind as a word of a fixed list (anything else becomes `unknown`), and nothing else changes; not for a run kept on a service branch |
 | `SessionStart` | A session starts or is resumed | The session identifier (`session_id`), the working directory (`cwd`), the model identifier (`model`); `agent_id` and `teammate_name` as marks | The family of the model as one word (`fable`, `opus`, `sonnet`, `haiku` or `other`), with the source `hook`, the session identifier and the time. Not for a run kept on a service branch: there this hook stores nothing and contacts nothing |
 
 Everything else in the event is discarded and never stored: the details of
@@ -176,9 +176,9 @@ that holds the run goes on: Git fetches the service branch with your
 sign-in, the lease is checked again on what the branch holds, and only then
 the limit is saved and pushed, as every save of such a run. When the branch
 moved in between, it is fetched and checked again and the push repeated, a
-bounded number of times, while the session still holds the same lease. When it
-does not, or when the remote does not answer within the 40 seconds a hook
-gives all its programs together, nothing is recorded. "Personal data in the records"
+for up to 30 seconds, while the session still holds the same lease. When it
+does not, nothing is recorded. When the remote does not answer, only the note
+described above stays, in this checkout. "Personal data in the records"
 says what then lies on the branch.
 
 A limit of the host's hook input: the event carries no time and no
@@ -215,7 +215,8 @@ limit is recorded by the Manager or by you.
   run is kept there, and of a phase branch when a run is continued in
   another checkout or when somebody else pushed to it; in a shallow clone,
   a single commit of the run, or more of the history of those three branches,
-  when the run cannot go on without it; `push` of the branches of a run.
+  when the run cannot go on without it (the clone may then no longer be
+  shallow, for all of its branches); `push` of the branches of a run.
 - `gh api` sends REST requests to the GitHub host named by the URL of your
   remote `origin`: github.com, or your GitHub Enterprise host. It reads the
   repository, its branches and their rules, pull requests, reviews, checks,
@@ -306,9 +307,20 @@ issue, release or setting, and it deletes nothing there.
   a program by an absolute path, or do not use one in a repository you run
   Gvidanto in.
 - A request, plan, answer or report that looks like it holds a GitHub token,
-  an authorization value or a password inside a URL is refused, and such text
-  in command output is masked before it is stored. Other kinds of secret are
-  not recognised: do not put secrets into a task.
+  an access key id of AWS, an authorization value (also a long value after
+  the word `Bearer`) or a password inside a URL is refused, and such text in
+  command output is masked before it is stored.
+- A literal value of 8 to 500 characters behind a name like `password`,
+  `api_key`, `client_secret` or `access_token` (`password = "..."`,
+  `api_key: ...`) may be an example, so it refuses nothing. It is masked in the
+  stored request, in the stored copy of your plan file, in answers, findings
+  and command output, and you are told when that happened at the start. It is
+  recognised only when it has a digit (in quotes, a digit or a sign such as
+  `!`), and without quotes after a colon only at the end of a line. A value made
+  of letters alone, a placeholder (`<...>`, `${...}`, `changeme`, `xxxx`) and a
+  call or a variable stay as they are. The plan the Planner writes and the
+  commands of the checks are stored as written.
+- Other kinds of secret are not recognised: do not put secrets into a task.
 
 ## What is stored on your machine
 

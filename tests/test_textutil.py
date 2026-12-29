@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -146,6 +147,73 @@ class RedactTest(unittest.TestCase):
             with self.subTest(hidden=hidden):
                 text = "a " + secret[:9] + hidden + secret[9:]
                 self.assertEqual(textutil.redact(text), "a " + textutil.MASK)
+
+    AWS = "AKIA" + "Q3EGR7XYZ2LMN4OP"
+
+    def test_an_access_key_id_and_a_long_bearer_value_are_credentials(self):
+        for text, shown in (
+            (f"key {self.AWS} here", f"key {textutil.MASK} here"),
+            (f"\\n{self.AWS}", f"\\n{textutil.MASK}"), (f"%2F{self.AWS}", f"%2F{textutil.MASK}"),
+            ("ASIA" + self.AWS[4:], textutil.MASK),
+            ("send Bearer " + "a1B2c3D4" * 4, f"send Bearer {textutil.MASK}"),
+        ):
+            with self.subTest(text=text[:12]):
+                self.assertEqual(textutil.redact(text), shown)
+                self.assertTrue(textutil.looks_secret(text))
+        for text in ("AKIA" + "IOSFODNN7EXAMPLE", "AKIA", "X" + self.AWS, self.AWS + "7", "ASIA PACIFIC REGION"):
+            with self.subTest(text=text):
+                self.assertEqual(textutil.redact(text), text)
+
+    def test_the_literal_value_of_a_password_is_masked_and_refuses_nothing(self):
+        mask = textutil.MASK
+        for text, shown in (
+            ('password = "hunter22x"', f'password = "{mask}"'), ("DB_PASSWORD=hunter22x", f"DB_PASSWORD={mask}"),
+            ("api_key: a1b2c3d4e5\nnext", f"api_key: {mask}\nnext"), ("apiKey: 'k9-abcdef'", f"apiKey: '{mask}'"),
+            ('{"password": "correct!horse"}', f'{{"password": "{mask}"}}'),
+            ('{\\"client_secret\\": \\"abc123def\\"}', f'{{\\"client_secret\\": \\"{mask}\\"}}'),
+            ("aws_secret_access_key = " + "wJalrXUt/K7MDENG+bPx" * 2, f"aws_secret_access_key = {mask}"),
+            ("curl -d password=hunter22x, then", f"curl -d password={mask}, then"),
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(textutil.redact(text), shown)
+                self.assertEqual(textutil.redact(shown), shown)
+                self.assertFalse(textutil.looks_secret(text))
+        for text in (
+            "password: required", 'password = "changeme1"', "password = <your-password-1>", "password=${DB_PASS_1}",
+            'password = os.environ["DB_PASSWORD_1"]', "password = settings.database1.value", "api_key = xxxxxxxx1",
+            "password = read_value1()", "password=$PASSWORD1", "Password: argon2id", "password: sha256-hashed",
+            'autocomplete password: "current-password"', "password: at least 12characters long", "password: str1ng",
+            "password == hunter22x", 'api_key = "{{ key_number_1 }}"', "Password: 12 characters or more",
+            "the access_token expires_in_3600_seconds", "password = new_password_2", '"password": "required"',
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(textutil.redact(text), text)
+
+    def test_a_line_full_of_names_does_not_cost_its_square(self):
+        began = time.monotonic()
+        for part in ("password=a", "password:", "password:a1", "password=a."):
+            textutil.redact(part * 40_000)
+        self.assertLess(time.monotonic() - began, 60)  # without bounds the time grew with the square
+
+    def test_the_excerpt_shows_the_place_that_refuses(self):
+        text = 'password = "hunter22x" and more words before the key ' + self.AWS
+        shown = textutil.secret_excerpt(text)
+        self.assertTrue(shown.endswith("before the key " + textutil.MASK), shown)
+        self.assertEqual(textutil.secret_excerpt('password = "hunter22x"'), "")
+
+    def test_the_plans_of_the_corpus_and_the_sources_of_this_repository_are_not_masked(self):
+        import json
+
+        for item in json.loads((_support.ROOT / "tests" / "plan_corpus.json").read_text(encoding="utf-8")):
+            if textutil.redact(item["text"]) != item["text"]:
+                self.fail(f"masked in the plan {item['name']}")
+        for folder, pattern in (("gvidanto", "*.py"), ("docs", "*.md"), ("skills", "*/SKILL.md"), ("agents", "*.md"),
+                                (".", "*.md")):
+            for path in sorted((_support.ROOT / folder).glob(pattern)):
+                for number, line in enumerate(path.read_text(encoding="utf-8").split("\n"), start=1):
+                    shapes = textutil._ASSIGNED + (textutil._SECRETS[2],)
+                    if textutil._secret_places(line, shapes):
+                        self.fail(f"masked: {path.name}:{number}: {line.strip()[:100]}")
 
     def test_the_names_of_this_repository_are_no_secrets(self):
         import re
