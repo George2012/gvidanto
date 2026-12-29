@@ -789,7 +789,22 @@ reported with the real engine and local repositories. What they found was
 fixed with a test that fails without the fix, where the table of the coverage
 does not say otherwise.
 
-<!-- reviews -->
+| Part | Rounds, each by a new agent | What the last one said |
+| --- | --- | --- |
+| 1 Merge safety | 3, then both reviews of the whole tree | One major in the third round, corrected and tried again with the script of the reviewer; none in the whole tree |
+| 2 Changes from outside | 3 | Pass on its own points; its stops were corrected again with the whole tree |
+| 3 Plans | 3, then 6 checks of F07 | The last one: no major; its points are corrected in `af61412` |
+| 4 Models, limits, lease, time | 3 | Pass |
+| 5 Reviews and disputes | 2 | Pass |
+| 6 Workspace, installation, settings | 2 | One major (two writers of one lock), corrected; a stress run of 23,049 acquisitions without an overlap |
+| 7 Reports and history | 3 | One major (a credential behind a written escape), corrected and tried again |
+| The whole tree | 2: what may be written and merged; data, privacy, use and documents with runs of 0.4.0 continued in 21 places in both stores | Four majors, all where parts meet, corrected and checked by a further agent |
+| The corrections after the owner's QA | 2 | No major after the hook was corrected a second time |
+
+The corrections of the last round of a part were tried again with the scripts
+of its reviewer; they were not reviewed by a further agent unless the table
+says so. The reviewers are agents of the same kind as the ones that wrote the
+code: their reports are no replacement for the owner's own retest.
 
 ### Checks of the final commit
 
