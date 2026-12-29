@@ -389,12 +389,20 @@ so it is asked about only where a number is missing. When the numbers of your ph
 have a gap and no title stands in it, you are asked about the gap and see the first
 lines that stand there. A plan file with numbered sections, with one marked phase
 among its sections, or in a form that is not read (Jira, a plan inside a code fence)
-is asked about once.
+is asked about once. So is one with names in numbered bold lines, in a table that
+numbers them or below a heading "Phases". A table of times that repeats your phases
+in shorter words ("Discovery" for "Discovery (Week 1)") adds none.
 
-These rules know forms, not meaning. They see no title in a sentence, in a line in
-lower case or of more than eight words, in an item of another list, or in the
-headings of reStructuredText. A plan that neither marks nor numbers its phases is
-read by the Planner like any other text. With `plan.review off` nobody has to
+Whatever is in no phase and in no question is not dropped: the check of the plan gets
+every such heading, table row, list item and short line word for word and has to say
+what became of it, also when your plan file marks no phase at all. When you answered
+"text" and it was a phase, the Planner can still add it, in the words and at the place
+your text gives it.
+
+These rules know forms, not meaning. Between two phases they see no title in a
+sentence, in a line in lower case or of more than eight words, or in an item of
+another list: such a line belongs to the text of the phase before it, and no question
+and no row names it. With `plan.review off` nobody has to
 answer for a section of prose. Look at the phases when the plan is shown.
 
 ### `GOAL`: a goal in your own words
