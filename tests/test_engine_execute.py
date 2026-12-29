@@ -946,13 +946,14 @@ class LimitTest(Scenario):
         waiting = limited.state["waiting"]
         self.assertEqual((waiting["condition"], waiting["limit_until"]), ("WAIT_LIMIT", None))
         self.assertEqual(waiting["wake_up"], "none by Gvidanto: while the agreement to wake-ups lasts, a wake-up of "
-                         "the owner's scheduled task tries again once the limit is over as recorded, or "
+                         "the owner's scheduled task, if there is one, tries again once the limit is over as recorded, or "
                          "/gvidanto:resume at any time")
         status_md = (self.root / "projects" / result.state["project_id"] / "STATUS.md").read_text(encoding="utf-8")
         self.assertIn("- State: WAIT_LIMIT", status_md)
         self.assertIn("- The usage limit resets: unknown; run /gvidanto:resume when the limit resets", status_md)
         self.assertIn("- Wake-up: none by Gvidanto: while the agreement to wake-ups lasts (it ends 2030-01-08 00:00 "
-                      "UTC), a wake-up of the scheduled task you created tries again",
+                      "UTC), a wake-up of a scheduled task, if you created one (none was seen in this run yet) "
+                      "tries again",
                       status_md)
         # Nothing new is issued, and nothing is taken for the current revision.
         self.assertEqual(self.step().action["action"], "NONE")
@@ -978,7 +979,7 @@ class LimitTest(Scenario):
         result = self.start()
         self.engine().limit()
         taken = self.submit(result, survey_payload())
-        self.assertEqual((taken.action["action"], taken.state["wait"]), ("NONE", "WAIT_LIMIT"))
+        self.assertEqual((taken.action["action"], taken.state["wait"]), ("NONE", "NEEDS_OWNER"))  # the questions first
         self.assertEqual(self.state()["prep"], "ASK")
         self.assert_refused(StaleRevision, lambda: self.submit(result, survey_payload()))
         self.assertEqual(self.note(self.engine().resume()).action["action"], "ASK_OWNER")

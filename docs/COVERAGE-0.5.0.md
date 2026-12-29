@@ -51,6 +51,19 @@ a real usage limit or Windows.
 | F43 | Eligibility of a retry and de-duplication agree at the exact second (tested one second before and after) | DONE | `tests/test_engine_waits.py` (`ExactSecondTest`: one second before, at and after, for a wake-up, a repeated record, a model that comes back, the session that goes on by itself, an overdue action, a lease and a right) | The defect was real for a repeated record: at the exact second a wake-up could try the limit while the record still counted as old. D-150 |
 | LIMITS | Role fallback, return to the preferred model, known reset plus two minutes, unknown intervals 30, 60, 90, 130 minutes, then every 5 hours for 7 days, then the owner; configurable; no phantom schedule; host billing warned about | DONE | `tests/test_engine_waits.py` (`UnknownResetTest`, `KnownResetTest`, `PendingPassTest`: the second review of a round goes on once after two wake-ups), `tests/test_models.py`, `tests/test_config.py`, `tests/test_state.py`, `tests/test_engine_recovery.py` (the earlier rule for runs under way), `tests/test_doctor.py` | Every limit, reset and wake-up is simulated; no usage limit was reached and no schedule ran. The 7 days are counted from the first of the 5-hour tries, and reset times the Manager reports in a row are bounded too. The model orders of 0.4.0 are unchanged. D-147, D-148 |
 
+Findings of the owner from a preliminary check of an earlier commit, reproduced
+on `99b513a` and decided in D-179. No real shared 5-hour refusal and no real
+recovery from one was seen: that stays not proven.
+
+| Finding | Before (`99b513a`) | Now | Tests |
+| --- | --- | --- | --- |
+| A save between the read and the write of `hook stop-failure`, by the same session or the owner's pause | Confirmed: the limit was lost without a word, the lease stayed for up to 2 hours | Recorded on what stands then; when every try loses, the journal says so | `tests/test_hooks.py` (`InterleavedTest`, `ServiceBranchTest`) |
+| The same by a wake-up or another manager that took the run | Already right: nothing is written | Unchanged, also when the first session holds a later lease again | the same |
+| The process ends during the save of the hook or a takeover | No half record: either the limit or the lease stands. A dead takeover holds the run for up to 2 hours, and the status did not say so | The lease is not shortened by a guess; the status, the JSON and `LEASE_HELD` name the session, the time and that nothing proves its end | the same, at every write of the store and around the push |
+| The first PASS and one second review | Already right | Unchanged: one second review is accepted after an interleaved limit and a dead takeover, and no stale session is heard | `tests/test_engine_waits.py` (`PendingPassTest`) |
+| `WAIT_LIMIT` hides `NEEDS_OWNER` | Confirmed for open questions and the order to execute; a stop hid the limit instead | Both are named, the owner's decision first | `tests/test_hooks.py` (`OwnerFirstTest`) |
+| Promises of a next try | Confirmed for a stop of the owner; the texts spoke of a scheduled task nobody had seen | No time where no wake-up may try, and the condition is said | the same, `tests/test_render.py` |
+
 ## 5. Reviews and disputes
 
 | ID | Requirement | State | Tests | Evidence |

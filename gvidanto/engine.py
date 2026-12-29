@@ -125,6 +125,7 @@ from gvidanto.state import (
     workflow_problems,
 )
 from gvidanto.recovery import MODEL_TEXT, held_from, limit_observation, limit_state, model_wait, still_taken
+from gvidanto.recovery import owner_behind as behind_limit
 from gvidanto.recovery import record_hold as _record_hold
 from gvidanto.store import INDEX_NAME, LocalStore
 from gvidanto.textutil import (
@@ -649,7 +650,7 @@ def settle(state: dict[str, Any], now: str) -> None:
             now=now,
             observation=limit_observation(state),
             next_step=render.limit_next(state),
-            wake="none",
+            wake="manual" if behind_limit(state) is not None else "none",
         )
     elif pending.name == "NONE":
         ordered = state["prep"] != "ORDER"
@@ -1660,11 +1661,11 @@ class Engine(recovering.Recovery, Holding, PlanFlow, Evidence, Merging, Updating
         limited = state["limit"] is not None
         probe = state
         if limited:
-            self._recovery_allowed(state, active, agreement[0])
-            # What the run waits for behind the limit: a decision of the owner is not answered by a wake-up.
+            # What the run waits for behind the limit: a decision of the owner is not answered by a wake-up,
+            # and it is named before the limit, whose end would not help.
             probe = copy.deepcopy(state)
             probe["limit"] = None
-            if probe["wait"] is not None and probe["wait"]["state"] == "WAIT_LIMIT":
+            if not is_stop(probe["wait"]):
                 probe["wait"] = None
         waiting = _owner_need(probe)
         if waiting is not None:
@@ -1678,6 +1679,8 @@ class Engine(recovering.Recovery, Holding, PlanFlow, Evidence, Merging, Updating
                 f"the run {active!r} waits for the owner: {spent}. Nothing was continued; the owner looks again with "
                 "/gvidanto:resume"
             )
+        if limited:
+            self._recovery_allowed(state, active, agreement[0])
         try:
             self._lease_free(state, now)
         except LeaseHeld:

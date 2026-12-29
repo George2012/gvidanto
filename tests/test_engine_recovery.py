@@ -194,7 +194,7 @@ class ModelDirectiveTest(Runs):
         result = self.to_implement()
         waiting = self.limit(T5, model="opus")
         self.assertEqual((waiting.state["wait"], self.state()["limit"]["until"]), ("WAIT_LIMIT", T5))
-        self.assertIn("a wake-up of the scheduled task you created once the recorded time has passed", waiting.text)
+        self.assertIn("a wake-up of a scheduled task, if you created one (none was seen in this run yet) once the recorded time has passed", waiting.text)
         self.assertIn(render.LIMIT_WAKEUP, waiting.text)
         self.refused_wake("it is tried again from 2030-01-01T05:00:00Z")
         self.clock.advance(30 * HOUR)
@@ -228,7 +228,7 @@ class ModelDirectiveTest(Runs):
             waiting = self.limit(T5, model=name)
         self.assertEqual((waiting.action["action"], waiting.state["wait"]), ("NONE", "WAIT_LIMIT"))
         self.assertEqual((self.state()["limit"]["scope"], self.state()["limit"]["until"]), ("model", T5))
-        self.assertIn("a wake-up of the scheduled task you created once the recorded time has passed", waiting.text)
+        self.assertIn("a wake-up of a scheduled task, if you created one (none was seen in this run yet) once the recorded time has passed", waiting.text)
         self.refused_wake("it is tried again from 2030-01-01T05:00:00Z")
         self.clock.advance(30 * HOUR)
         woken = self.wake()
@@ -244,7 +244,7 @@ class ModelDirectiveTest(Runs):
         self.assertIn("Recovery after a usage limit: manual (no model the next step may use has a time at which it is "
                       "tried again); only /gvidanto:resume continues.", waiting.text)
         self.assertIn(render.NO_WAKEUP, waiting.text)
-        self.assertNotIn("a wake-up of the scheduled task you created", waiting.text.split("Wake-ups:")[0])
+        self.assertNotIn("a wake-up of a scheduled task, if you created one (none was seen in this run yet)", waiting.text.split("Wake-ups:")[0])
         self.assertEqual(waiting.state["waiting"]["recovery"]["mode"], "manual")
         self.clock.advance(30 * HOUR)
         self.refused_wake("no time is recorded at which it could be tried again")
@@ -1142,7 +1142,7 @@ class ModelWaitTextTest(Runs):
                         self.clock.advance(6 * HOUR)
                         shown = self.engine().status()
                         promised = shown.state["waiting"]["recovery"]["mode"] == "automatic"
-                        self.assertEqual("a wake-up of the scheduled task you created" in shown.text, promised)
+                        self.assertEqual("a wake-up of a scheduled task, if you created one (none was seen in this run yet)" in shown.text, promised)
                         # Whatever words a promise uses, it stands only where the wake-up goes on.
                         # What is stored outlives the agreement, so it never promises anything.
                         for words in ("a wake-up may try again", "tried again from", "tries again from",
@@ -1474,7 +1474,7 @@ class WakeUpRecoveryTest(Runs):
         action_id = result.action["inputs"]["action_id"]
         limited = self.limit()
         self.assertIn("Recovery after a usage limit: automatic within the wake-up agreement.", limited.text)
-        self.assertIn("It can end by: /gvidanto:resume at any time; or a wake-up of the scheduled task you created, "
+        self.assertIn("It can end by: /gvidanto:resume at any time; or a wake-up of a scheduled task, if you created one (none was seen in this run yet), "
                       "tried at most 3 times, 60 minutes apart.", limited.text)
         self.clock.advance(30 * 60)
         self.refused_wake("waits at a Claude usage limit", "it is tried again from", "nothing was continued")
@@ -1513,7 +1513,7 @@ class WakeUpRecoveryTest(Runs):
         self.assertEqual(status.state["waiting"]["recovery"],
                          {"mode": "manual", "reason": "automatic recovery was tried 3 times without a result",
                           "attempts": 3, "max_attempts": 3, "exhausted": True,
-                          "next_try_at": None, "gives_up_at": None})
+                          "next_try_at": None, "gives_up_at": None, "wakeups_seen": 3})
         self.assertIn(render.NO_WAKEUP, status.text)
         # The owner's resume continues and starts a new row.
         resumed = self.note(self.engine().resume())
@@ -1541,7 +1541,7 @@ class WakeUpRecoveryTest(Runs):
     def test_a_recorded_reset_time_is_when_a_wake_up_tries_again(self) -> None:
         result = self.to_implement()
         limited = self.limit(T5)
-        self.assertIn("a wake-up of the scheduled task you created once the recorded time has passed", limited.text)
+        self.assertIn("a wake-up of a scheduled task, if you created one (none was seen in this run yet) once the recorded time has passed", limited.text)
         self.clock.advance(4 * HOUR)
         self.refused_wake("it is tried again from 2030-01-01T05:00:00Z, as recorded",
                           "a recorded time is when Gvidanto tries again, not proof that the limit is over")

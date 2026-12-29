@@ -1435,6 +1435,24 @@ agreement does not have to be granted or still in force: a run whose
 agreement has ended, or that was never asked, goes on this way. It counts
 as one automatic attempt, and no other session can use it.
 
+**A limit does not hide what you have to decide.** When a limit is recorded
+while the run waits for your answers or your decision, the status says
+`NEEDS_OWNER`, names that decision first and the limit beside it. The end of
+the limit does not help there, so no time of a next try is shown and a
+wake-up answers that the run waits for you. Answers to questions that were
+already shown are still taken once; otherwise type `/gvidanto:resume` first,
+then answer.
+
+**A session that ended without a word.** While an agent is at work its
+session holds the run for up to two hours. When that session dies (a crash, a
+closed terminal), nothing on disk shows it, so the module does not guess: the
+status and every refused command name the session and the time until which it
+holds the run. It can go on by itself; at that time the run is free for
+`/gvidanto:resume` or a wake-up. When it stopped at a usage limit that no hook
+recorded, your record of that limit (`limit`, above) gives the run free at
+once. What the old session still hands in after another one took the run is
+refused.
+
 **A pause survives everything.** `/gvidanto:pause` is your instruction. A
 paused run is not continued by a wake-up, by a hook or by a session going on
 by itself, before or after a reset; a limit and a pause recorded in either
@@ -1478,7 +1496,8 @@ than the session's is stored
 never starts a run, grants nothing and ends no pause, and the command always
 ends with exit code 0, so a hook can never break a session. With `--json`
 the command says what it did: `stop-failure` answers `limit_recorded`,
-`interruption_recorded` or `ignored`, `session-start` answers
+`limit_not_recorded` (others kept saving), `interruption_recorded` or
+`ignored`, `session-start` answers
 `manager_recorded`, `unchanged` or `ignored`.
 
 **A run kept on a service branch.** Whether the session holds the run is read
@@ -1487,9 +1506,10 @@ changing a file. A session that does not hold it, an event of an agent, an
 error that is no rate limit and every session start end there. Only a rate
 limit of the session that holds the run goes on: the branch is fetched, the
 lease is checked again on what it holds, and the limit is saved and pushed.
-When another session holds the run on the branch by then, the branch moves in
-between, or the remote does not answer in the 40 seconds a hook gives all its
-programs together, nothing is recorded. Then, and wherever the host fires no
+When the branch moves in between, that is done again a bounded number of
+times. When another session holds the run on the branch by then, or the remote
+does not answer in the 40 seconds a hook gives all its programs together,
+nothing is recorded. Then, and wherever the host fires no
 hook, the way back is the same as without hooks: the lease ends by itself (up
 to two hours after an agent action was issued), and an agreed wake-up or
 `/gvidanto:resume` issues the same action again; or record the limit
@@ -1506,7 +1526,9 @@ host ever delivers an event late or twice is not stated in its
 documentation either. What the module checks is the
 run, that the lease is in force, and that its owner is exactly the session
 of the event, on the very state it saves against (the revision is checked).
-An event of a session that lost the lease - it expired, or another session
+When somebody else saves in between, for example your pause, the run is read
+again and the limit recorded on what stands then, as long as the session
+still holds the same lease. An event of a session that lost the lease - it expired, or another session
 took the run over, which moves the generation of the lease - is ignored. A
 late `StopFailure` of the session that still holds the lease is therefore
 recorded as a limit of unknown reach, like a fresh one. That session ends

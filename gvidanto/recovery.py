@@ -22,6 +22,7 @@ from typing import Any, Mapping
 
 from gvidanto import actions, guide, models, render, routing
 from gvidanto import lease as leases
+from gvidanto.blocks import is_stop
 from gvidanto.branchstore import BranchStore
 from gvidanto.clock import parse_time, reached, read_time, seconds_between, shifted
 from gvidanto.errors import (
@@ -46,6 +47,10 @@ INTERRUPTION_KINDS = (
     "rate_limit", "authentication_failed", "oauth_org_not_allowed", "account_on_hold", "billing_error",
     "invalid_request", "model_not_found", "server_error", "max_output_tokens", "cloud_credential_error", "unknown",
 )
+
+
+#: How often a hook reads the run again when somebody saved between its read and its record.
+HOOK_TRIES = 8
 
 
 def held_from(state: dict[str, Any]) -> int | None:
@@ -271,14 +276,48 @@ def used_up_text(state: dict[str, Any]) -> str:
     )
 
 
+def owner_behind(state: dict[str, Any]) -> tuple[str, str] | None:
+    """What the run needs from its owner behind a recorded limit, as (what stopped it, what it needs), or ``None``.
+
+    The end of a limit answers no question and takes no decision, so
+    whatever is said about such a run names this first, and nothing says
+    that a wake-up goes on with it.
+    """
+    from gvidanto.engine import ORDER_REASON, _owner_need  # the engine is made of this module
+    from gvidanto.updating import Updating
+
+    probe = {**state, "limit": None, "pause_requested": False}
+    if not is_stop(state["wait"]):
+        probe["wait"] = None
+    if probe["prep"] == "ORDER" and probe["wait"] is None:
+        return ORDER_REASON, "the owner's order to execute the plan, given in a session"
+    found = _owner_need(probe)
+    if found is not None:
+        return found
+    spent = Updating._technical_spent(probe)
+    return (spent, "the owner, who looks again with /gvidanto:resume") if spent is not None else None
+
+
 def limit_state(state: dict[str, Any]) -> str:
-    """The wait state of a run at a recorded limit: the owner's, once nothing tries it again."""
+    """The wait state of a run at a recorded limit: the owner's, once nothing tries it again or a decision is open."""
+    if owner_behind(state) is not None:
+        return "NEEDS_OWNER"
+    return "NEEDS_OWNER" if _given_up(state) else "WAIT_LIMIT"
+
+
+def _given_up(state: dict[str, Any]) -> bool:
     policy = state["policy"]
-    owner = policy is not None and state["recovery"]["exhausted"] and not models.fixed_rule(policy["recovery"])
-    return "NEEDS_OWNER" if owner else "WAIT_LIMIT"
+    return policy is not None and state["recovery"]["exhausted"] and not models.fixed_rule(policy["recovery"])
 
 
 def limit_observation(state: dict[str, Any]) -> str:
+    behind = owner_behind(state)
+    if behind is not None:
+        return f"the run waits for the owner: {behind[0]}; beside that, {_limit_seen(state)}"
+    return _limit_seen(state)
+
+
+def _limit_seen(state: dict[str, Any]) -> str:
     limit = state["limit"]
     until = limit["until"]
     if limit["scope"] == "model" and state["policy"] is not None:
@@ -291,12 +330,12 @@ def limit_observation(state: dict[str, Any]) -> str:
             + {"reset": f"; the earliest recorded reset is {recorded_reset(state)}, as recorded",
                "cooldown": "; no reset time is known there",
                "paid": f"; {render.PAID_WAIT}"}.get(kind, "")
-            + (f"; {used_up_text(state)}: only the owner continues now" if limit_state(state) == "NEEDS_OWNER" else "")
+            + (f"; {used_up_text(state)}: only the owner continues now" if _given_up(state) else "")
         )
     if until is not None:
         return f"the Claude usage limit was reached; it resets at {until} as recorded"
     text = "the Claude usage limit was reached; the time it resets is unknown"
-    if limit_state(state) == "NEEDS_OWNER":
+    if _given_up(state):
         text += f"; {used_up_text(state)}: only the owner continues now"
     return text
 
@@ -651,14 +690,20 @@ class Recovery:
                 problems=[f"until: {until} is not after {now}; run resume instead"],
             )
 
-    def _record_limit(self, until: Any, *, scope: str, source: str, session: str | None) -> bool:
-        """Store a limit of the whole run; ``False`` when the same one is recorded already."""
+    def _record_limit(
+        self, until: Any, *, scope: str, source: str, session: str | None, generation: int | None = None
+    ) -> bool:
+        """Store a limit of the whole run; ``False`` when the same one is recorded already.
+
+        A hook names the ``generation`` of the lease its session held when the event came.
+        """
         until = self._read_until(until)
         state = self.store.load(self._active())
         now = self.clock()
         self._check_until(until, now)
         if source == "hook" and (
-            state["policy"] is None or session is None or leases.status(state, session, now) != leases.MINE
+            state["policy"] is None or session is None or generation is None
+            or not self._hook_may_record(state, generation)
         ):
             # Checked on the very state the record is saved on: a hook writes only while its own
             # session holds the lease, and never ends the lease of another one.
@@ -706,6 +751,12 @@ class Recovery:
         events = [{"event": "limit_recorded", "until": until, "scope": scope, "source": source}, *released]
         self.store.save(new, expected_revision=state["revision"], events=events)
         return True
+
+    def _hook_may_record(self, state: dict[str, Any], generation: int) -> bool:
+        """Whether the session of a hook still holds the very lease, of ``generation``, that it held before."""
+        return leases.generation(state) == generation and (
+            leases.status(state, str(self._session), self.clock()) == leases.MINE
+        )
 
     def _after_record(self) -> Any:
         """After a record about one model: the next step for the session that holds the run, else the status.
@@ -1026,11 +1077,26 @@ class Recovery:
             return "interruption_recorded"
         # On a service branch the copy only said that this session may hold the run. The record reads the
         # branch itself, checks the lease there, and is saved only while the branch stands where it was read.
-        try:
-            recorded = self._record_limit(None, scope="unknown", source="hook", session=self._session)
-        except StoreConflict:
-            return "ignored"  # somebody saved in between: what they wrote stands
-        return "limit_recorded" if recorded else "ignored"
+        # A save in between (the owner's pause, a command of this very session) does not make the limit untrue:
+        # the run is read again, and the limit recorded on what stands now, while this session still holds the
+        # same lease. Once it does not, the event is about work somebody else took over, and nothing is written.
+        seen: int | None = None
+        for _ in range(HOOK_TRIES):
+            state = self.store.load(self._active())
+            if seen is None:
+                seen = leases.generation(state)  # on a service branch the copy may have been behind
+            if not self._hook_may_record(state, seen):
+                return "ignored"
+            try:
+                recorded = self._record_limit(None, scope="unknown", source="hook", session=self._session,
+                                              generation=seen)
+            except StoreConflict:
+                continue
+            return "limit_recorded" if recorded else "ignored"
+        if not isinstance(self.store, BranchStore):
+            # Not recorded, and said so where the run is read: the kind is of the closed list like any other.
+            self.store.append_event(active, {"event": "interruption_recorded", "kind": kind, "source": "hook"})
+        return "limit_not_recorded"
 
     def hook_session_start(self, model: Any) -> str:
         """A session started or resumed (``SessionStart``): keep the family of its model; what was done."""

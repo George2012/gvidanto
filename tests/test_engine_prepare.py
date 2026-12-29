@@ -939,7 +939,8 @@ class PersistenceTest(Scenario):
                 self.assertEqual(sorted(views), ["DECISIONS.md", "PLAN.md", "STATUS.md"])
                 for name, text in views.items():
                     self.assertEqual((directory / name).read_bytes(), text.encode("utf-8"), name)
-                self.assertEqual(result.text, render.status_text(state))
+                self.assertEqual([line for line in result.text.splitlines() if not line.startswith("Held by session ")],
+                                 render.status_text(state).splitlines())  # who holds it is known only with the time
         self.assertEqual(result.action["action"], "REVIEW")
 
     def test_a_new_engine_and_store_continue_with_the_same_action(self) -> None:
@@ -1296,6 +1297,8 @@ class StartTest(Scenario):
                 "next_step": "the Planner reads the task and the repository and prepares the questions",
                 "next_actor": "agent", "acts_next": "agent: planner", "standing": None,
                 "wake_up": "the result of the issued action, submitted by the Manager", "issued": issued,
+                "held": {"by": state["lease"]["owner"], "until": state["lease"]["expires_at"]},
+                "limit_recorded": False, "owner_need": None,
                 "limit_until": None, "continue_with": "/gvidanto:resume",
                 "models": {"mode": "auto", "priority": ["fable", "opus", "sonnet"],
                            "roles": {role: list(order) for role, order in models.ROLE_DEFAULTS.items()},
@@ -1304,7 +1307,7 @@ class StartTest(Scenario):
                 # No agreement to wake-ups is recorded yet: nothing recovers by itself.
                 "recovery": {"mode": "manual", "reason": "no agreement to wake-ups is recorded", "attempts": 0,
                              "max_attempts": None, "exhausted": False, "next_try_at": None,
-                             "gives_up_at": None},
+                             "gives_up_at": None, "wakeups_seen": 0},
                 "limit_scope": None,
             },
         })

@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import os
 import subprocess
 import sys
 import unittest
@@ -28,11 +29,13 @@ from _engine_support import (  # noqa: F401  (setUpModule is called by unittest)
 )
 from _support import LAUNCHER, ROOT
 
-from gvidanto import cli, hooks, models, scripted
+from gvidanto import blocks, cli, hooks, models, report, scripted
+from gvidanto.clock import seconds_between
 from gvidanto.engine import Engine
 from gvidanto import lease as leases_module
 from gvidanto import recovery as recovery_module
-from gvidanto.errors import LeaseHeld, NotContinued, ProjectError, StaleRevision, ToolTimeout
+from gvidanto.errors import LeaseHeld, NotContinued, ProjectError, StaleRevision, StateError, ToolTimeout
+from gvidanto.store import LocalStore
 
 ONE = "session-one"
 TWO = "session-two"
@@ -238,7 +241,8 @@ class StopFailureTest(HookScenario):
         self.assertEqual((state["lease"]["owner"], state["limit"]), (TWO, None))
         self.assertEqual([(item["owner"], item["reason"]) for item in self.names("lease_released")], [(ONE, "limit")])
         self.assertEqual([item["source"] for item in self.names("limit_recorded")], ["owner"])
-        # A save that slips in after the hook's own read is a conflict, and the hook does nothing then either.
+        # A save that slips in after the hook's own read leaves the lease with this session: the limit is
+        # recorded on what stands then, and the owner's pause stays.
         self.setUp()
         self.to_implement_as(ONE)
         hooked = self.engine(session=ONE)
@@ -253,9 +257,9 @@ class StopFailureTest(HookScenario):
 
         hooked.store.save = save  # type: ignore[method-assign]
         done = hooks.handle("stop-failure", data, engine=lambda project, session: hooked)
-        self.assertEqual(done["done"], "ignored")
+        self.assertEqual(done["done"], "limit_recorded")
         state = self.state()
-        self.assertEqual((state["lease"]["owner"], state["limit"], state["pause_requested"]), (ONE, None, True))
+        self.assertEqual((state["lease"]["owner"], state["limit"]["session"], state["pause_requested"]), (None, ONE, True))
         # The note of another error is written only by the session that still holds the run when it is written.
         self.setUp()
         self.to_implement_as(ONE)
@@ -379,6 +383,238 @@ class StopFailureTest(HookScenario):
                          {"hook": "stop-failure", "done": "ignored", "reason": "error"})
 
 
+class InterleavedTest(HookScenario):
+    """Somebody saves between the read of a hook and its write, or the process ends in the middle."""
+
+    def interleaved(self, *acts: Any) -> str:
+        """The answer of the hook when each of ``acts`` happens right before one of its saves."""
+        self.setUp()
+        self.to_implement_as(ONE)
+        hooked, left = self.engine(session=ONE), list(acts)
+        real = hooked.store.save
+
+        def save(new: dict[str, Any], **options: Any) -> dict[str, Any]:
+            if left:
+                left.pop(0)()
+            return real(new, **options)
+
+        hooked.store.save = save  # type: ignore[method-assign]
+        return hooked.hook_stop_failure("rate_limit")
+
+    def saved_by_the_session(self) -> None:
+        store = self.store()
+        state = store.load("demo-1")
+        state["recovery"]["manager"] = {"model": "sonnet", "source": "reported", "session": ONE, "at": self.clock()}
+        store.save(state, expected_revision=state["revision"])
+
+    def taken_by(self, session: str) -> None:
+        self.clock.advance(leases_module.AGENT_SECONDS + 5)
+        self.note(self.engine(session=session).continue_run() if session == WAKE
+                  else self.engine(session=session).resume())
+
+    def test_a_limit_is_recorded_on_what_was_saved_in_between(self) -> None:
+        own, pause = self.saved_by_the_session, lambda: self.engine(session="a-terminal").pause()
+        for name, acts in {"own save": [own], "pause": [pause], "several": [own, pause, own, own]}.items():
+            with self.subTest(between=name):
+                self.assertEqual(self.interleaved(*acts), "limit_recorded")
+                state = self.state()
+                self.assertEqual((state["limit"]["source"], state["limit"]["session"]), ("hook", ONE))
+                self.assertIsNone(state["lease"]["owner"])  # no two hours for a session that stopped
+                self.assertEqual(state["pause_requested"], name != "own save")
+                self.assertEqual(len(self.names("limit_recorded")), 1)
+
+    def test_a_session_that_lost_the_run_in_between_writes_nothing(self) -> None:
+        for session in (WAKE, TWO):
+            with self.subTest(taken_by=session):
+                self.assertEqual(self.interleaved(lambda: self.taken_by(session)), "ignored")
+                state = self.state()
+                self.assertEqual((state["lease"]["owner"], state["limit"]), (session, None))
+                self.assertEqual(self.names("limit_recorded"), [])
+
+        def and_back() -> None:
+            self.taken_by(TWO)
+            self.taken_by(ONE)
+
+        # The same session under a later lease: the event was about the work of the earlier one.
+        self.assertEqual(self.interleaved(and_back), "ignored")
+        self.assertEqual((self.state()["lease"]["owner"], self.state()["limit"]), (ONE, None))
+
+    def test_a_limit_that_cannot_be_recorded_is_said(self) -> None:
+        busy = [self.saved_by_the_session] * 100
+        self.assertEqual(self.interleaved(*busy), "limit_not_recorded")
+        self.assertEqual(self.names("interruption_recorded"), [{"kind": "rate_limit", "source": "hook"}])
+        self.assertIsNone(self.state()["limit"])
+        self.assertIn(f"Held by session {ONE} until ", self.engine().status().text)
+
+    def ends_at(self, number: int, call: Any) -> bool:
+        """Run ``call`` in a process of its own that ends before its ``number``-th write; whether it got there."""
+        pid = os.fork()
+        if pid == 0:
+            count = [0]
+
+            def ending(real: Any) -> Any:
+                def write_(*args: Any, **options: Any) -> Any:
+                    count[0] += 1
+                    if count[0] == number:
+                        os._exit(7)
+                    return real(*args, **options)
+                return write_
+
+            for name in ("_put", "_put_new", "_add"):
+                setattr(LocalStore, name, ending(getattr(LocalStore, name)))
+            try:
+                call()
+            finally:
+                os._exit(0)
+        return os.waitpid(pid, 0)[1] >> 8 == 7
+
+    @unittest.skipUnless(hasattr(os, "fork"), "a process that ends in the middle of a save is made with fork")
+    def test_a_hook_that_ends_in_the_middle_leaves_the_limit_or_the_lease_and_never_half_of_it(self) -> None:
+        seen = set()
+        for number in range(1, 30):
+            self.setUp()
+            result = self.to_implement_as(ONE)
+            if not self.ends_at(number, lambda: self.engine(session=ONE).hook_stop_failure("rate_limit")):
+                break
+            state = self.state()
+            seen.add(state["limit"] is not None)
+            with self.subTest(before_write=number):
+                self.assertEqual(state["limit"] is None, state["lease"]["owner"] == ONE)
+                if state["limit"] is None:
+                    # Nothing on disk tells of the limit: the run is held as before, and the status says until when.
+                    self.assertIn(f"Held by session {ONE} until ", self.engine().status().text)
+                    with self.assertRaises(LeaseHeld):
+                        self.engine(session=TWO).resume()
+                    self.clock.advance(leases_module.AGENT_SECONDS)
+                again = self.note(self.engine(session=TWO).resume())
+                self.assertEqual(again.action["inputs"]["action_id"], result.action["inputs"]["action_id"])
+        self.assertEqual(seen, {True, False})
+
+    @unittest.skipUnless(hasattr(os, "fork"), "a process that ends in the middle of a save is made with fork")
+    def test_a_takeover_that_ends_in_the_middle_is_taken_over_once_its_lease_ended(self) -> None:
+        held = set()
+        for number in range(1, 30):
+            self.setUp()
+            result = self.to_implement_as(ONE)
+            self.clock.advance(leases_module.AGENT_SECONDS + 5)
+            if not self.ends_at(number, lambda: self.engine(session=WAKE).continue_run()):
+                break
+            lease = self.state()["lease"]
+            held.add(lease["owner"])
+            with self.subTest(before_write=number):
+                if lease["owner"] == WAKE:
+                    status = self.engine(session=TWO).status()
+                    self.assertEqual(status.state["waiting"]["held"], {"by": WAKE, "until": lease["expires_at"]})
+                    with self.assertRaises(LeaseHeld) as caught:
+                        self.engine(session=TWO).resume()
+                    self.assertIn(lease["expires_at"], str(caught.exception))
+                    self.clock.advance(seconds_between(self.clock(), lease["expires_at"]))
+                again = self.note(self.engine(session=TWO).resume())
+                self.assertEqual(again.action["inputs"]["action_id"], result.action["inputs"]["action_id"])
+                self.assertGreater(self.state()["lease"]["generation"], 1)
+                # The dead one, should it not be dead, is refused.
+                with self.assertRaises(LeaseHeld):
+                    self.engine(session=WAKE).submit("IMPLEMENT", self.state()["revision"], json.dumps({"summary": "x"}))
+        self.assertEqual(held, {ONE, WAKE})
+
+
+class OwnerFirstTest(HookScenario):
+    """A limit recorded while the run waits for its owner hides neither, and nothing promises that a try helps."""
+
+    def asked(self) -> Any:
+        result = self.started()
+        return self.note(self.engine(session=ONE).submit(
+            "SURVEY", result.action["expected_revision"], json.dumps(survey_payload())))
+
+    def answers(self, result: Any) -> str:
+        return json.dumps({"answers": [
+            {"id": item["id"], "choice": "grant" if item["kind"] == "permission" else "short", "quote": "yes"}
+            for item in result.action["inputs"]["questions"]
+        ]})
+
+    def test_open_questions_come_before_the_limit(self) -> None:
+        for resumed in (False, True):
+            with self.subTest(resumed=resumed):
+                self.setUp()
+                result = self.asked()
+                self.assertEqual(self.fire("stop-failure", error="rate_limit")["done"], "limit_recorded")
+                status = self.engine().status()
+                waiting = status.state["waiting"]
+                self.assertEqual((waiting["condition"], waiting["state"], waiting["limit_recorded"]),
+                                 ("NEEDS_OWNER", "NEEDS_OWNER", True))
+                self.assertIn("open questions", waiting["owner_need"])
+                self.assertIsNone(waiting["recovery"]["next_try_at"])
+                self.assertIn("the run waits for the owner: open questions; beside that, the Claude usage limit was "
+                              "reached", status.text)
+                self.assertIn("A usage limit is recorded as well (the time it resets is unknown)", status.text)
+                self.assertNotIn("goes on by itself", status.text)
+                run = report.build(self.engine().run_records(1), now=self.clock(), version="0")["runs"][0]
+                self.assertEqual(run["outcome"], "needs_owner")
+                if resumed:
+                    result = self.note(self.engine(session=TWO).resume())
+                    self.assertEqual(result.action["action"], "ASK_OWNER")
+                # The answers are taken, at once or after the resume.
+                done = self.note(self.engine(session=TWO).submit(
+                    "ASK_OWNER", result.action["expected_revision"], self.answers(result)))
+                self.assertEqual(self.state()["prep"], "PLAN")
+                self.assertEqual(done.state["wait"], None if resumed else "WAIT_LIMIT")
+
+    def test_a_stop_for_the_owner_comes_before_the_limit(self) -> None:
+        self.to_implement_as(ONE)
+        store = self.store()
+        state = store.load("demo-1")
+        state["execution"]["phases"]["P1"].update(stage="FIX", pending_fix={"source": "review", "findings": []}, pr=1,
+                                                   round=1)
+        blocks._block(state, "loop", now=self.clock(), detail="the same check fails")
+        store.save(state, expected_revision=state["revision"])
+        self.assertEqual(self.fire("stop-failure", error="rate_limit")["done"], "limit_recorded")
+        status = self.engine().status()
+        recovery = status.state["waiting"]["recovery"]
+        self.assertEqual((recovery["next_try_at"], recovery["gives_up_at"], recovery["mode"], recovery["reason"]),
+                         (None, None, "manual", "the run waits for a decision of the owner"))
+        for part in ("loop protection", "A usage limit is recorded as well", "the owner decides first",
+                     "Run /gvidanto:resume, then answer"):
+            self.assertIn(part, status.text)
+        self.clock.advance(3 * HOUR)
+        with self.assertRaises(NotContinued) as caught:
+            self.engine(session=WAKE).continue_run()
+        self.assertIn("waits for the owner (loop protection)", str(caught.exception))
+        with self.assertRaises(StateError) as refused:
+            self.engine(session=TWO).answer("fix", self.state()["revision"], {"quote": "Fix it."})
+        self.assertIn("resume it first, then answer", str(refused.exception))
+        stop = self.note(self.engine(session=TWO).resume())
+        self.assertEqual(stop.action["action"], "ESCALATE")
+        done = self.note(self.engine(session=TWO).answer("fix", stop.action["expected_revision"], {"quote": "Fix it."}))
+        self.assertEqual(done.action["action"], "IMPLEMENT")
+
+    def test_a_wake_up_names_the_owner_before_a_limit_it_could_not_end(self) -> None:
+        """Also where recovery is manual: what the owner has to decide is said, not only that the limit waits."""
+        self.settings = FakeSettings({**FIXED_RULE, "recovery.auto": False})
+        self.to_implement_as(ONE)
+        store = self.store()
+        state = store.load("demo-1")
+        blocks._block(state, "outside_plan", now=self.clock(), detail="x", recheck=True)
+        store.save(state, expected_revision=state["revision"])
+        self.engine(session="a-terminal").limit()
+        with self.assertRaises(NotContinued) as caught:
+            self.engine(session=WAKE).continue_run()
+        self.assertIn("waits for the owner", str(caught.exception))
+        self.assertNotIn("recovery is manual", str(caught.exception))
+
+    def test_a_time_is_no_promise_while_no_wake_up_was_seen(self) -> None:
+        self.to_implement_as(ONE)
+        self.fire("stop-failure", error="rate_limit")
+        status = self.engine().status()
+        self.assertEqual(status.state["waiting"]["recovery"]["wakeups_seen"], 0)
+        self.assertIn("a scheduled task, if you created one (none was seen in this run yet)", status.text)
+        self.clock.advance(HOUR + 60)
+        self.note(self.engine(session=WAKE).continue_run())
+        self.fire("stop-failure", session=WAKE, error="rate_limit")
+        status = self.engine().status()
+        self.assertEqual(status.state["waiting"]["recovery"]["wakeups_seen"], 1)
+        self.assertIn("a wake-up of the scheduled task you created", status.text)
+
+
 class ServiceBranchTest(StorageScenario):
     """A run kept on a service branch is read with a fetch and saved with a push.
 
@@ -442,6 +678,72 @@ class ServiceBranchTest(StorageScenario):
         self.assertFalse([call for call in self.remote_calls(calls) if " push " in call])
         seen = self.manager(other, TWO).step()
         self.assertEqual((seen.action["action"], seen.state["wait"]), ("SURVEY", None))
+
+    def test_a_push_that_loses_against_a_save_in_between_is_made_again(self) -> None:
+        """Another checkout pauses the run between the read of the hook and its push: the branch holds both."""
+        self.manager(self.project, ONE).start(self.REQUEST, local_remote_push=True)
+        other = self.clone("other")
+        hooked, raced = self.manager(self.project, ONE), []
+        real = hooked.store._push
+
+        def push(commit: str) -> None:
+            if not raced:
+                raced.append(True)
+                self.manager(other, "a-terminal").pause()
+            real(commit)
+
+        hooked.store._push = push
+        self.assertEqual(hooked.hook_stop_failure("rate_limit"), "limit_recorded")
+        state = self.manager(other, "a-terminal").store.load("demo-1")
+        self.assertEqual((state["pause_requested"], state["limit"]["session"], state["lease"]["owner"]), (True, ONE, None))
+        # When another session took the run in between, the branch stays as that session left it.
+        self.setUp()
+        self.manager(self.project, ONE).start(self.REQUEST, local_remote_push=True)
+        other = self.clone("other")
+        hooked, raced = self.manager(self.project, ONE), []
+        real = hooked.store._push
+
+        def overtaken(commit: str) -> None:
+            if not raced:
+                raced.append(True)
+                self.clock.advance(leases_module.AGENT_SECONDS + 5)
+                self.manager(other, TWO).resume(None)
+            real(commit)
+
+        hooked.store._push = overtaken
+        self.assertEqual(hooked.hook_stop_failure("rate_limit"), "ignored")
+        state = self.manager(other, TWO).store.load("demo-1")
+        self.assertEqual((state["lease"]["owner"], state["limit"]), (TWO, None))
+
+    @unittest.skipUnless(hasattr(os, "fork"), "a process that ends in the middle of a save is made with fork")
+    def test_a_hook_that_ends_around_its_push_leaves_one_truth_on_the_branch(self) -> None:
+        for arrives in (False, True):
+            with self.subTest(arrives=arrives):
+                self.setUp()
+                self.manager(self.project, ONE).start(self.REQUEST, local_remote_push=True)
+                hooked = self.manager(self.project, ONE)
+                pid = os.fork()
+                if pid == 0:
+                    real = hooked.store._push
+
+                    def push(commit: str) -> None:
+                        if arrives:
+                            real(commit)
+                        os._exit(7)
+
+                    hooked.store._push = push
+                    try:
+                        hooked.hook_stop_failure("rate_limit")
+                    finally:
+                        os._exit(0)
+                self.assertEqual(os.waitpid(pid, 0)[1] >> 8, 7)
+                fresh = self.manager(self.clone("fresh"), TWO)
+                status = fresh.status()
+                self.assertEqual(status.state["waiting"]["limit_recorded"], arrives)
+                if not arrives:
+                    self.assertIn(f"Held by session {ONE} until ", status.text)
+                    self.clock.advance(leases_module.AGENT_SECONDS)
+                self.assertEqual(fresh.resume(None).action["action"], "SURVEY")
 
     def test_a_remote_that_does_not_answer_leaves_the_run_as_it_is_and_no_lock_behind(self) -> None:
         self.manager(self.project, ONE).start(self.REQUEST, local_remote_push=True)

@@ -665,7 +665,7 @@ class LeaseTest(Scenario):
         # The result of the action issued before the limit is still taken, once, and the run is given back.
         taken = self.note(self.engine(session="session-one").submit(
             "SURVEY", result.action["expected_revision"], survey_payload()))
-        self.assertEqual((taken.action["action"], taken.state["wait"]), ("NONE", "WAIT_LIMIT"))
+        self.assertEqual((taken.action["action"], taken.state["wait"]), ("NONE", "NEEDS_OWNER"))  # the questions first
         self.assertIsNone(self.state()["lease"]["owner"])
         self.assertEqual(self.note(self.engine(session="session-two").resume()).action["action"], "ASK_OWNER")
 

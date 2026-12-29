@@ -1926,9 +1926,10 @@ class ModelStatusTest(unittest.TestCase):
         text = render.status_text(value)
         for word in ("Models", "Recovery after", "Manager's model", "limit covers"):
             self.assertNotIn(word, text)
-        self.assertEqual(sorted(render.waiting(value)), ["acts_next", "condition", "continue_with", "issued", "limit_until",
-                                                         "next_actor", "next_step", "observation", "since", "standing", "state",
-                                                         "wake_up"])
+        self.assertEqual(sorted(render.waiting(value)), ["acts_next", "condition", "continue_with", "held", "issued",
+                                                         "limit_recorded", "limit_until",
+                                                         "next_actor", "next_step", "observation", "owner_need", "since", "standing",
+                                                         "state", "wake_up"])
         self.assertEqual(self.lines(self.limited(at_stage("IMPLEMENT")))[-1], render.NO_WAKEUP)
 
     def test_the_policy_is_named_as_the_owner_set_it(self):
@@ -2007,26 +2008,28 @@ class ModelStatusTest(unittest.TestCase):
         self.assertEqual(render.waiting(used)["recovery"],
                          {"mode": "manual", "reason": "automatic recovery was tried 5 times without a result",
                           "attempts": 5, "max_attempts": 5, "exhausted": True,
-                          "next_try_at": None, "gives_up_at": None})
+                          "next_try_at": None, "gives_up_at": None, "wakeups_seen": 0})
 
     def test_a_limit_names_what_it_covers_and_only_ways_out_that_exist(self):
         resume = "/gvidanto:resume at any time"
         unknown = self.lines(self.limited(self.a_run()))
         self.assertIn(f"The limit covers: not known which models; the whole run waits. It can end by: {resume}; or a "
-                      "wake-up of the scheduled task you created, tried at most 3 times, 60 minutes apart.", unknown)
+                      "wake-up of a scheduled task, if you created one (none was seen in this run yet), tried at most 3 times, 60 minutes apart.", unknown)
         self.assertEqual(unknown[-1], render.LIMIT_WAKEUP)
         self.assertNotIn(render.NO_WAKEUP, unknown)
         dated = self.lines(self.limited(self.a_run(), until=T5, scope="shared"))
         self.assertIn("The usage limit resets: 2030-01-01 09:30 UTC (as recorded).", dated)
-        self.assertIn(f"The limit covers: every model of the account. It can end by: {resume}; or a wake-up of the "
-                      "scheduled task you created once the recorded time has passed.", dated)
+        self.assertIn(f"The limit covers: every model of the account. It can end by: {resume}; or a wake-up of a "
+                      "scheduled task, if you created one (none was seen in this run yet) once the recorded time has "
+                      "passed.", dated)
         # The time of a wait for models is read from the models that were passed over, not from the limit alone.
         passed = {name: {"reason": "limit", "at": T0, "until": T5, "tries": 0, "resets": 0, "began": None, "regular": None, "waited": 0} for name in ("fable", "opus", "sonnet")}
         models_limited = self.limited(self.a_run(), scope="model", until=T5)
         models_limited["recovery"]["skipped"] = passed
         models_only = self.lines(models_limited)
         self.assertIn(f"The limit covers: the models of this run's policy. It can end by: {resume}; or a wake-up of "
-                      "the scheduled task you created once the recorded time has passed.", models_only)
+                      "a scheduled task, if you created one (none was seen in this run yet) once the recorded time has "
+                      "passed.", models_only)
         # A wait for models with no time on record cannot end by itself: nothing is promised.
         stuck = self.limited(self.a_run(), scope="model")
         stuck["recovery"]["skipped"] = {name: {**skip, "reason": "unavailable", "until": None}
@@ -2057,11 +2060,11 @@ class ModelStatusTest(unittest.TestCase):
         waiting_data = render.waiting(value)
         self.assertEqual((waiting_data["condition"], waiting_data["limit_scope"], waiting_data["limit_until"]),
                          ("WAIT_LIMIT", "shared", T5))
-        self.assertIn("while the agreement to wake-ups lasts, a wake-up of the owner's scheduled task tries again "
+        self.assertIn("while the agreement to wake-ups lasts, a wake-up of the owner's scheduled task, if there is one, tries again "
                       "once the limit is over as recorded", waiting_data["wake_up"])
         # The file of the run has no clock: its line holds while the agreement lasts, and names its end.
         self.assertIn("- Wake-up: none by Gvidanto: while the agreement to wake-ups lasts (it ends 2030-01-08 00:00 "
-                      "UTC), a wake-up of the scheduled task you created tries again once the limit is over as "
+                      "UTC), a wake-up of a scheduled task, if you created one (none was seen in this run yet) tries again once the limit is over as "
                       "recorded", render.status_md(value))
         self.assertIn("while the agreement to wake-ups lasts", render.LIMIT_WAKEUP)
         self.assertEqual(self.lines(value)[-1], render.LIMIT_WAKEUP)

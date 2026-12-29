@@ -1012,15 +1012,16 @@ class Updating:
             return None
         return next((code for code in TECHNICAL_CAUSES if wait["observation"].startswith(BLOCKS[code].reason)), None)
 
-    def _technical_spent(self, state: dict[str, Any]) -> str | None:
+    @classmethod
+    def _technical_spent(cls, state: dict[str, Any]) -> str | None:
         """Why a wake-up may not try a technical fault again, or ``None``."""
-        cause, chosen = self._technical_cause(state), state["workflow"]
+        cause, chosen = cls._technical_cause(state), state["workflow"]
         if cause is None or (chosen is None and cause != "merge_unknown"):
             return None  # a run of an earlier version is looked at as before, but no merge is sent without end
         if chosen is not None and not chosen["auto_recover"]:
             return "automatic recovery from a technical fault is switched off for this run (workflow.auto_recover)"
         count = state["technical"].get(cause, 0)
-        if count >= self._most(state):
+        if count >= cls._most(state):
             return f"{count} automatic attempts in a row failed ({BLOCKS[cause].reason})"
         return None
 

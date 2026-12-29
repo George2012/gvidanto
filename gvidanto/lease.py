@@ -74,7 +74,9 @@ def acquire(state: dict[str, Any], owner: str, now: str, *, seconds: int = DEFAU
     if current == OTHER:
         raise LeaseHeld(
             f"another manager ({lease['owner']}) is working on this run until {lease['expires_at']}; "
-            "nothing was changed. Continue in that session, or wait until its lease ends",
+            "nothing was changed. Continue in that session, or wait until its lease ends. Nothing shows whether that "
+            "session is still there; when it stopped at a usage limit, a record of that limit gives the run free at "
+            "once (`limit` in the guide)",
             detail={"owner": lease["owner"], "generation": lease["generation"], "expires_at": lease["expires_at"]},
         )
     if current == MINE:

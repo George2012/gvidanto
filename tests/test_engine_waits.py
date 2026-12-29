@@ -7,6 +7,7 @@ own: no usage limit was reached, and no schedule started a session.
 from __future__ import annotations
 
 import json
+import os
 import sys
 import time
 import unittest
@@ -37,6 +38,7 @@ from gvidanto.errors import (
     GitError,
     LeaseHeld,
     NotContinued,
+    StaleRevision,
     StoreConflict,
     ToolMissing,
     ToolTimeout,
@@ -44,6 +46,7 @@ from gvidanto.errors import (
     WorkStopped,
 )
 from gvidanto.state import is_granted
+from gvidanto.store import LocalStore
 
 MINUTE, HOUR, DAY = 60, 3600, 86400
 WAKE = "wake-up-session"
@@ -112,8 +115,8 @@ class UnknownResetTest(Waits):
         self.agreed_for(30)
         began = self.clock()
         limited = self.note(self.engine().limit())
-        self.assertIn("created from 2030-01-01 00:30 UTC (a waiting time and no reset time; a wake-up before it does "
-                      "nothing), and after further waiting times until 2030-01-31 00:00 UTC; from then on only "
+        self.assertIn("(none was seen in this run yet) from 2030-01-01 00:30 UTC (a waiting time and no reset time; "
+                      "a wake-up before it does nothing), and after further waiting times until 2030-01-31 00:00 UTC; from then on only "
                       "/gvidanto:resume continues", limited.text)
         self.assertEqual(limited.state["waiting"]["recovery"]["gives_up_at"], "2030-01-31T00:00:00Z")
         waited, tries = [], 0
@@ -319,7 +322,7 @@ class UnknownResetTest(Waits):
             status = self.note(self.engine().limit(until))
             self.assertEqual(shown(), times, until)
         self.assertIn("the agreement to wake-ups ends before the next try", status.text)
-        self.assertNotIn("a wake-up of the scheduled task", status.text)
+        self.assertNotIn("a wake-up of a scheduled task", status.text)
         self.setUp()
         self.settings = FakeSettings({"recovery.auto": False})
         self.to_implement()
@@ -555,6 +558,66 @@ class PendingPassTest(Waits):
         with self.assertRaises(Exception):
             self.engine(session="wake-up-two").submit("REVIEW", again.action["expected_revision"], text)
         self.assertEqual(len(self.record()["reviews"]), 2)
+
+    @unittest.skipUnless(hasattr(os, "fork"), "a process that ends in the middle of a save is made with fork")
+    def test_a_limit_a_save_in_between_and_a_dead_takeover_leave_one_second_review(self) -> None:
+        """The first PASS stays. The session that dies in its takeover holds the run until its lease ends, not longer."""
+        one, dead, two = "session-one", "wake-up-dead", "session-two"
+        result = self.answer(self.submit(self.start(), survey_payload(permissions=self.rights)))
+        result = self.submit(self.submit(result, plan_payload(permissions=self.rights)), {})
+        result = self.submit(self.implement(result, LOGIN), report(self.pass_inputs(1), "PASS"))
+        self.clock.advance(leases_module.AGENT_SECONDS)
+        out = self.note(self.engine(session=one).step()).action
+        self.assertEqual((out["action"], out["inputs"]["pass"]), ("REVIEW", 2))
+        # The hook reads, the owner's pause is saved, the hook writes.
+        hook = self.engine(session=one)
+        real, raced = hook.store.save, []
+
+        def save(*args: Any, **options: Any) -> Any:
+            if not raced:
+                raced.append(True)
+                self.engine(session="a-terminal").pause()
+            return real(*args, **options)
+
+        hook.store.save = save  # type: ignore[method-assign]
+        self.assertEqual(hook.hook_stop_failure("rate_limit"), "limit_recorded")
+        self.assertEqual([item["verdict"] for item in self.record()["reviews"]], ["PASS"])
+        again = self.note(self.engine(session=one).resume()).action
+        self.assertEqual(again["inputs"]["action_id"], out["inputs"]["action_id"])
+        self.assertEqual(self.engine(session=one).hook_stop_failure("rate_limit"), "limit_recorded")
+        self.clock.at(self.next_try())
+        # A wake-up takes the run over and its process ends right after the state was written.
+        pid = os.fork()
+        if pid == 0:
+            LocalStore._add = lambda *args: os._exit(7)  # type: ignore[method-assign]
+            try:
+                self.engine(session=dead).continue_run()
+            finally:
+                os._exit(0)
+        self.assertEqual(os.waitpid(pid, 0)[1] >> 8, 7)
+        lease = self.state()["lease"]
+        self.assertEqual(lease["owner"], dead)
+        self.not_yet("another session holds the run", session=two)
+        text = self.engine(session=two).status().text
+        self.assertIn(f"Held by session {dead} until ", text)
+        self.assertIn("Nothing here shows whether that session is still there", text)
+        self.clock.at(lease["expires_at"], -1)
+        self.not_yet("another session holds the run", session=two)
+        self.clock.advance(1)
+        last = self.wake(two).action
+        # The same review of the same round; its result never came, so another Reviewer is asked for it (F08).
+        self.assertEqual((last["action"], last["inputs"]["pass"], last["inputs"]["round"], last["inputs"]["head_sha"]),
+                         ("REVIEW", 2, 1, out["inputs"]["head_sha"]))
+        # Neither the first holder nor the dead one is heard any more, whatever revision it names.
+        text = json.dumps(report(last["inputs"], "PASS"))
+        for session in (one, dead):
+            for revision in {out["expected_revision"], again["expected_revision"], last["expected_revision"]}:
+                with self.assertRaises((LeaseHeld, StaleRevision)):
+                    self.engine(session=session).submit("REVIEW", revision, text)
+        self.assertEqual(self.engine(session=one).hook_stop_failure("rate_limit"), "ignored")
+        self.note(self.engine(session=two).submit("REVIEW", last["expected_revision"], text))
+        self.assertEqual([(item["pass"], item["verdict"]) for item in self.record()["reviews"]], [(1, "PASS"), (2, "PASS")])
+        self.assertEqual(self.record()["round"], 1)
 
     def pass_inputs(self, number: int) -> dict[str, Any]:
         inputs = self.step().action["inputs"]
