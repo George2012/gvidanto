@@ -335,7 +335,11 @@ def applied(tree: Path, operations: Sequence[Mapping[str, Any]], directory: Path
     journal = directory / JOURNAL_NAME
     area = Path(tempfile.mkdtemp(prefix="deleted-", dir=directory))
     planned = [{**item, "kept": str(index)} for index, item in enumerate(operations)]
-    write_text_atomic(journal, dump_json({"area": str(area), "operations": planned}))
+    try:
+        write_text_atomic(journal, dump_json({"area": str(area), "operations": planned}))
+    except BaseException:
+        area.rmdir()  # nothing was moved into it
+        raise
     try:
         try:
             for item in planned:

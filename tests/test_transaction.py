@@ -161,6 +161,55 @@ class WholeTest(TransactionCase):
                 self.assert_whole(project)
 
 
+class FullDiskTest(TransactionCase):
+    """The system takes a part of a write and then no byte more, whatever is written next (D-185)."""
+
+    def filled(self, room: int, call: Any) -> BaseException | None:
+        real, left = os.write, [room]
+
+        def write(handle: int, data: Any) -> int:
+            part = bytes(data)[:min(16, left[0])]
+            if not part:
+                raise OSError(28, "No space left on device")
+            left[0] -= len(part)
+            return real(handle, part)
+
+        with mock.patch.object(os, "write", write):
+            try:
+                call()
+            except (OSError, TransactionError) as error:
+                return error
+        return None
+
+    def test_a_disk_that_stays_full_from_any_byte_on_never_mixes_two_versions(self) -> None:
+        failed = 0
+        for room in range(0, 20000, 97):
+            project = self.project()
+            error = self.filled(room, lambda: self.change(project))
+            if error is None:
+                break
+            failed += 1
+            self.assertIn("free some space", str(error)) if isinstance(error, TransactionError) else None
+            # The process ended; the next one has room again. Nothing is to be done when all was rolled back at once.
+            with mock.patch.object(locks, "holder", return_value=locks.DEAD):
+                self.recover(project)
+            self.assertEqual(self.assert_whole(project), "before", f"room {room}: {error}")
+        self.assertGreater(failed, 10)
+
+    def test_half_of_a_claim_never_keeps_the_next_command_out(self) -> None:
+        project = self.interrupted_project()
+        error = self.filled(30, lambda: self.recover(project))
+        self.assertIsNotNone(error)
+        self.recover(project)
+        self.assert_whole(project)
+
+    def interrupted_project(self) -> Path:
+        project = self.project()
+        with mock.patch.object(transaction, "_undo"), self.assertRaises(Crash):
+            self.stop_at(14, Crash(), lambda: self.change(project))
+        return project
+
+
 class RefusalTest(TransactionCase):
     def interrupted(self, step: int = 14) -> Path:
         project = self.project()

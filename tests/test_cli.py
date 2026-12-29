@@ -75,7 +75,10 @@ class LauncherTest(unittest.TestCase):
                  if name != "hook" and "--json" in made._option_string_actions]  # a hook never fails a session
         self.assertGreater(len(asked), 20)
         for name in asked:
-            for number, words in ((28, "No space left on device"), (30, "Read-only file system")):
+            for number, words, advice in (
+                (28, "No space left on device", "free some space there"),
+                (30, "Read-only file system", "make the place writable"),
+            ):
                 with self.subTest(command=name, error=number):
                     out, said = io.StringIO(), io.StringIO()
                     given = argparse.Namespace(command=name, json=True)
@@ -85,7 +88,8 @@ class LauncherTest(unittest.TestCase):
                             contextlib.redirect_stdout(out), contextlib.redirect_stderr(said):
                         self.assertEqual(cli.main([name, "--json"]), 1)
                     self.assertEqual(json.loads(out.getvalue()), {"ok": False, "error": {
-                        "code": "FILE_SYSTEM", "message": f"{words}; nothing more was done", "problems": []}})
+                        "code": "FILE_SYSTEM", "message": f"{words}; nothing more was done; {advice} and run the command again",
+                        "problems": []}})
                     self.assertEqual(said.getvalue(), "")
 
     @unittest.skipIf(os.name == "nt", "a limit on the size of a file is a POSIX matter")

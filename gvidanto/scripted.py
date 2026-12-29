@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 from gvidanto.errors import UsageError
+from gvidanto.textutil import write_text_atomic
 
 #: Marks every output that comes from these stand-ins.
 LABEL = "scripted"
@@ -591,9 +592,7 @@ def download_test_source(chosen: Mapping[str, str]) -> str:
 
 
 def _write(path: Path, text: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with open(path, "w", encoding="utf-8", newline="\n") as handle:
-        handle.write(text)
+    write_text_atomic(path, text)
 
 
 def implement(inputs: Mapping[str, Any], criteria: Sequence[Mapping[str, Any]]) -> dict[str, Any]:

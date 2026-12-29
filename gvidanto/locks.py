@@ -24,7 +24,7 @@ import platform
 import secrets
 import sys
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Callable, Mapping
 
 from gvidanto import proc
 from gvidanto.errors import GvidantoError
@@ -176,6 +176,15 @@ def holder(fields: Mapping[str, Any]) -> str:
     return LIVE if found == started else DEAD
 
 
+def ended(pid: int, same_start: Callable[[str], bool]) -> bool:
+    """Whether the process ``pid`` of this machine is proven gone, given how its start time is recognised."""
+    try:
+        found = _started(pid)
+    except (OSError, OverflowError):
+        return False
+    return found is not None and (found == _GONE or not same_start(found))
+
+
 def left_behind(fields: Mapping[str, Any], age: float, stale_seconds: float) -> bool:
     """Whether a lock with these fields that is ``age`` seconds old was left behind by its writer.
 
@@ -258,6 +267,6 @@ def describe(fields: Mapping[str, Any]) -> str:
 
 
 __all__ = [
-    "DEAD", "KEYS", "LIVE", "REMOTE", "REMOTE_STALE_SECONDS", "UNKNOWN", "boot", "describe", "fields_of", "holder",
+    "DEAD", "KEYS", "LIVE", "REMOTE", "REMOTE_STALE_SECONDS", "UNKNOWN", "boot", "describe", "ended", "fields_of", "holder",
     "host", "left_behind", "put_back", "remove_if", "stamp",
 ]

@@ -36,12 +36,12 @@ import re
 from pathlib import Path
 from typing import Any, Iterable, Protocol
 
-from gvidanto import __version__, report, review, zones
+from gvidanto import __version__, report, review, writing, zones
 from gvidanto.clock import compact, is_time, parse_time, seconds_between
 from gvidanto.errors import StoreConflict
 from gvidanto.experiments import RAN
 from gvidanto.state import upgrade, validate_state
-from gvidanto.textutil import dump_json, markdown, redact, replace_file, sha256_bytes, squeeze, table_cell, visible
+from gvidanto.textutil import dump_json, markdown, redact, sha256_bytes, squeeze, table_cell, visible
 
 FOLDER = "history"
 INDEX = "HISTORY.md"
@@ -61,8 +61,9 @@ _UNSAFE = re.compile(r"[^A-Za-z0-9-]+")
 _UPDATES = re.compile(r"(?:^|_)(?:rebased|rebase|branch_updated|base_updated)(?:_|\Z)")
 _CONFLICTS = re.compile(r"(?:^|_)conflicts?(?:_|\Z)")
 _MARK = "<!-- gvidanto index sha256="
-#: The name a file has until it is complete, after its own.
-_UNFINISHED = re.compile(r"\.[0-9]+\.tmp\Z")
+#: The name a file has until it is complete, after its own (``gvidanto.writing``; without the hexadecimal part
+#: in earlier versions).
+_UNFINISHED = re.compile(r"(?:\.[0-9a-f]{22})?\.[0-9]+\.tmp\Z")
 
 
 class Area(Protocol):
@@ -122,13 +123,7 @@ class LocalArea:
 
     def write(self, name: str, data: bytes) -> None:
         path = self._path(name)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        temporary = path.with_name(f"{path.name}.{os.getpid()}.tmp")
-        with open(temporary, "wb") as handle:
-            handle.write(data)
-            handle.flush()
-            os.fsync(handle.fileno())
-        replace_file(temporary, path)
+        writing.replace(path, data)
 
     def remove(self, name: str) -> None:
         path = self._path(name)

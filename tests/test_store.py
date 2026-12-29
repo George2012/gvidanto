@@ -328,6 +328,54 @@ class CreateTest(StoreCase):
         self.assertEqual(value, before)
 
 
+class FailedCreateTest(StoreCase):
+    """A run that could not be stored whole leaves its name free (D-185)."""
+
+    def fails_at(self, number: int, error: BaseException) -> bool:
+        """Create the run and raise ``error`` in place of rename ``number``, or of the journal for 0."""
+        real, seen = os.replace, []
+
+        def renamed(source, target):
+            seen.append(target)
+            if len(seen) == number:
+                raise error
+            real(source, target)
+
+        broken = {"side_effect": error} if number == 0 else {"wraps": self.store._add}
+        with mock.patch.object(os, "replace", renamed), mock.patch.object(self.store, "_add", **broken):
+            try:
+                self.store.create(new_state(), events=[{"event": "a"}], plan_text="1. do it\n")
+            except type(error):
+                return True
+        return False
+
+    def test_a_failure_at_any_file_leaves_no_run_and_the_same_name_works(self):
+        for error in (OSError(28, "No space left on device"), KeyboardInterrupt()):
+            number = 0
+            while self.fails_at(number, error):
+                with self.subTest(number=number, error=error):
+                    self.assertFalse(self.project.exists())
+                    self.assertFalse(self.store.exists(PROJECT))
+                    self.assertIsNone(self.store.active_project())
+                    self.assertEqual([name for name in snapshot(self.base) if name.endswith(".tmp")], [])
+                number += 1
+                self.assertLess(number, 40)
+            self.assertGreater(number, 5)
+            self.assertEqual(self.store.active_project(), PROJECT)
+            self.assertFalse((self.project / "starting.json").exists())
+            self.setUp()
+
+    def test_a_directory_that_may_be_a_run_keeps_its_name(self):
+        """The list of the runs is lost, and the run was at work: it is neither replaced nor moved."""
+        value = self.created()
+        self.store.save(value, expected_revision=0, events=[{"event": "a"}])
+        (self.project / "starting.json").write_text(json.dumps({"project": PROJECT}), encoding="utf-8")
+        (self.root / "gvidanto.json").unlink()
+        before = snapshot(self.base)
+        self.assertTrue(self.store.exists(PROJECT))
+        self.assert_unchanged(before, StoreConflict, self.store.create, new_state())
+
+
 class SaveTest(StoreCase):
     def test_save_writes_the_next_revision(self):
         value = self.created()

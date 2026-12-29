@@ -1811,7 +1811,7 @@ class Engine(recovering.Recovery, Holding, PlanFlow, Evidence, Merging, Updating
         the area is that run's and stays. Looked at under the lock, so no run
         appears in between; a busy lock keeps the area.
         """
-        with contextlib.suppress(StoreConflict), LocalStore.guard(self.root, self.clock):
+        with contextlib.suppress(StoreConflict, OSError), LocalStore.guard(self.root, self.clock):
             if not os.path.lexists(self.store.project_dir(project_id)):
                 workspace.remove_tree(self.store.run_dir(project_id))
 

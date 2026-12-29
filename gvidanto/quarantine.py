@@ -14,6 +14,7 @@ directory is ever read to decide anything about a run.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import secrets
@@ -23,7 +24,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterator
 
-from gvidanto import locks
+from gvidanto import locks, writing
 from gvidanto.clock import Clock, utc_now
 from gvidanto.errors import GvidantoError
 from gvidanto.textutil import dump_json, replace_file, write_text_atomic
@@ -133,11 +134,8 @@ def leftovers(root: Path) -> Iterator[Leftover]:
 def log(root: Path, entry: dict[str, Any], clock: Clock = utc_now) -> None:
     """Add one line about a repair to ``repairs.jsonl`` in ``root``."""
     line = json.dumps({"at": clock(), **entry}, ensure_ascii=False, sort_keys=True) + "\n"
-    handle = os.open(root / LOG_NAME, os.O_CREAT | os.O_APPEND | os.O_WRONLY | getattr(os, "O_BINARY", 0), 0o600)
-    try:
-        os.write(handle, line.encode("utf-8"))
-    finally:
-        os.close(handle)
+    # Not cut back after an error: another command may add its own line meanwhile. The next line closes a torn one.
+    writing.append(root / LOG_NAME, line.encode("utf-8"), mode=0o600, undo=False)
 
 
 def _last(root: Path) -> dict[str, Any]:
@@ -175,14 +173,16 @@ def put_aside(
         folder.rmdir()
         failed = {"code": code, "not_moved": was, "done": False, "why": error.strerror or type(error).__name__}
         if {key: value for key, value in _last(root).items() if key != "at"} != failed:
-            log(root, failed, clock)
+            with contextlib.suppress(OSError):  # the disk may be full: the move that failed is what is reported
+                log(root, failed, clock)
         raise
     if seen is not None and target.read_bytes() != seen:
         locks.put_back(target, path)
         about.unlink(missing_ok=True)
         folder.rmdir()
         raise GvidantoError("it changed hands")
-    log(root, entry, clock)
+    with contextlib.suppress(OSError):  # it is moved, and ``about.json`` beside it says the same
+        log(root, entry, clock)
     return target
 
 

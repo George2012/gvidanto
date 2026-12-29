@@ -338,8 +338,9 @@ module keeps out of Git through a line in `.git/info/exclude`:
 | `.gvidanto/work/<run>/<phase>` | The Git work tree in which the Implementer changes files |
 | `.gvidanto/sim/` | Simulated pull requests of a run started with `--simulate` |
 | `.gvidanto/store.lock` with its guard `.gvidanto/store.lock.break`, and with `--store-branch` `.gvidanto/branch-store.json` and `.gvidanto/branch-copy-claim` | Bookkeeping of the store: which session writes at the moment, which commit of the service branch the folder holds, and which command made that copy. The lock names its process by number and start time and the machine by a short hash. No text of yours |
+| `<file>.<hash>.<number>.tmp` beside any of these files, for the moment it is written | The new content of that file. The name holds a short hash of the machine and of the start of the process, and the process number. It goes when the file is whole; what a killed command left is cleared later (see the guide, "What an interrupted command leaves") |
 | `.gvidanto/making/`, and `.making-<phase>.json` beside a phase work tree | Which directory a command is filling right now, by which process. No text of yours |
-| `.gvidanto/quarantine/` and `.gvidanto/repairs.jsonl` | What was moved aside because the command that made it was cut off (unfinished copies of your source, old locks), and one line for each repair with the way back. Nothing removes them by itself |
+| `.gvidanto/quarantine/` and `.gvidanto/repairs.jsonl` | What was moved aside because the command that made it was cut off (unfinished copies of your source, the records of a start that did not store its run, with your request in them, files that were only written in part, old locks), and one line for each repair with the way back. Nothing removes them by itself |
 | Your repository's `.git` | Local branches `gvidanto/...` (also `gvidanto/<run>/kept-...`, which hold work of yours that nothing else names and are never pushed), the records of the work trees, the fetched commits, and the exclude line |
 
 Your own checkout, its index and the branch you are on are never changed.
@@ -374,7 +375,7 @@ reading and showing them creates no file and no directory.
 | `config.json` there | Your preferences for every project: keys and values of a closed vocabulary (model aliases, `on` or `off`, a word of a short list, a whole number), a revision and a time. No command, path, address, credential or free text can be stored |
 | `projects/<digest>.json` there | Your override for one project: the same kind of keys and values, the identity of the project (the host, owner and name of its `origin` on GitHub as Git reports it, or else the path of its top level) and the path of the checkout the file was last saved from |
 | `config.lock` there, with its guard `config.lock.break`, while a setting is written | Bookkeeping: the process and a short hash of the machine; no text of yours |
-| `repairs.jsonl` and `quarantine/` there, after a repair | The lock of a process that ended, and a line about it |
+| `repairs.jsonl` and `quarantine/` there, after a repair | The lock of a process that ended, or settings that were only written in part, and a line about it |
 
 The settings are never sent anywhere, never committed (they are not in the
 project), never packaged and not touched by an update of the plugin. The
