@@ -822,7 +822,7 @@ class Updating:
         """
         record = state["execution"]["phases"][phase_id]
         updates = record["updates"]
-        updates.update(unchanged=None, held=None)
+        updates["unchanged"] = None
         if updates["active"] is None:
             return
         worktree = self._worktree(record)
@@ -845,6 +845,7 @@ class Updating:
         local branch of its own first (:meth:`_keep`), so that nothing is lost.
         """
         record = state["execution"]["phases"][phase_id]
+        routing.carry_on(record, [item["id"] for item in phase_plan(state, phase_id)["criteria"]])
         worktree, before = self._worktree(record), record["head_sha"]
         try:
             kept = self._keep(state, phase_id, worktree, sha)

@@ -230,7 +230,7 @@ _PHASE_EXEC_KEYS = {
 #: blocking findings nobody had fixed or decided, which the next round has to answer (``findings``, each with the
 #: commit it was found on and the criteria it is about), and how many extra review rounds the phase got for a
 #: change nobody approved (``free``).
-_VOIDED_KEYS = {"round", "findings", "free"}
+_VOIDED_KEYS = {"round", "findings", "free", "found"}
 _VOIDED_FINDING_KEYS = {"sha", "about", "finding"}
 #: What a phase keeps of changes from outside (``gvidanto.updating``): ``count`` of updates in a row, the update
 #: under way (``active``), the published commit a rebased branch has to replace (``published``), the last pair of
@@ -879,7 +879,7 @@ def _check_phase_exec(problems: list[str], where: str, item: Any) -> None:
     if voided is not None and not isinstance(voided, dict):
         problems.append(f"{where}.voided: expected an object or null")
     elif voided is not None and _keys(problems, f"{where}.voided", voided, _VOIDED_KEYS):
-        for key in ("round", "free"):
+        for key in ("round", "free", "found"):
             if not _is(voided[key], int) or voided[key] < 0:
                 problems.append(f"{where}.voided.{key}: expected a number from 0")
         if not isinstance(voided["findings"], list) or not all(
