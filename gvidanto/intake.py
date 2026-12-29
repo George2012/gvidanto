@@ -49,6 +49,7 @@ from gvidanto.stagewords import (
     DEFECT,
     EXPECTED,
     LAST,
+    NEGATIVE,
     NEUTRAL,
     NO_NAMES,
     ORDINALS,
@@ -77,6 +78,11 @@ LABEL_WORD_LIMIT = 6
 MAX_UNREAD = 200
 #: The characters of the text of a stage without a criterion, and of a section read as text, that are kept.
 STAGE_TEXT = 500
+#: The text of one stage that is kept word for word; a longer one says which lines are left out.
+STAGE_BODY = 20_000
+#: What the row about the text of a stage quotes in full; of a longer text every part gives its first line.
+SAYS_FULL = 2000
+SAYS_PARTS = 60
 #: The words of a short line that may be a title, and the gaps in the numbers that are asked about.
 TITLE_WORDS = 8
 MAX_HOLES = 50
@@ -195,7 +201,7 @@ _CELL_SPLIT = re.compile(r"(?<!\\)\|")
 _SHA = re.compile(r"^[0-9a-f]{40}(?:[0-9a-f]{24})?$")
 
 #: The kinds of ``unread`` that the check of the plan answers and the Planner need not.
-SOFT = frozenset({"section", "cell", "unplaced"})
+SOFT = frozenset({"section", "cell", "unplaced", "besides"})
 _KIND_NAMES = {"heading": "heading", "line": "line", "list": "list item", "table": "table row"}
 
 
@@ -209,14 +215,17 @@ class Stage:
     body: str
     criteria: list[str] = field(default_factory=list)
     line: int = 0  # where it begins in the source
+    text: str = ""  # what it says besides its title and its criteria, word for word and in its place among them
+    says: dict[str, Any] | None = None  # the entry the check of the plan answers about that text
+    held: tuple[int, ...] = ()  # the lines this entry quotes
 
     def to_dict(self) -> dict[str, Any]:
-        """What the state keeps. A stage without a criterion keeps the beginning of its text as well."""
+        """What the state keeps: the text as well, where it says more than the title and the criteria."""
         found = {"id": self.id, "label": self.label, "title": self.title, "criteria": list(self.criteria), "line": self.line}
-        said = squeeze(self.body)[:STAGE_TEXT] if not self.criteria else ""
+        said = self.text
         if self.title and said.partition(": ")[2] == self.title:
             said = ""  # the cell of a table that gave the title
-        return {**found, "text": said} if said else found
+        return {**found, "text": said} if said.strip() else found
 
 
 @dataclass(frozen=True)
@@ -230,8 +239,10 @@ class Peer:
     recommended: str = "phase"
 
     def to_dict(self) -> dict[str, Any]:
+        """``inside`` is what the plan has to answer when it is a stage."""
         return {"line": self.line, "why": self.why, "stage": self.stage.to_dict(),
-                "unread": [dict(item) for item in self.unread], "recommended": self.recommended}
+                "unread": [dict(item) for item in self.unread], "recommended": self.recommended,
+                **({"inside": [dict(self.stage.says)]} if self.stage.says is not None else {})}
 
 
 @dataclass(frozen=True)
@@ -343,13 +354,122 @@ class _Draft:
         """The stage, and what stands among its criteria and could not be read as one."""
         criteria: dict[str, None] = {}
         unread: list[dict[str, Any]] = []
+        used: set[int] = set()
         for section, implied in self.sections:
-            found, left = _read_criteria(section, implied, passed)
+            found, left = _read_criteria(section, implied, passed, used)
             criteria.update(dict.fromkeys(found))
             unread += [{"line": number, "kind": "criteria", "stage": self.id, "text": text} for number, text in left]
         blocks = ["\n".join(line.body_text for line in section).strip("\n") for section, _ in self.sections]
         body = "\n\n".join(block for block in blocks if block.strip())
-        return Stage(self.id, self.label, self.title, body, list(criteria), self.line), unread
+        parts = [part for section, _ in self.sections for part in _parts_of(section, used)]
+        kept = body
+        if criteria and not parts and not unread and not any(_says_more(line, self) for section, _ in self.sections for line in section):
+            kept = ""
+        says, held = _says(self.id, parts, bool(criteria))
+        return Stage(self.id, self.label, self.title, body, list(criteria), self.line, self._whole(kept), says, held), unread
+
+    def _whole(self, body: str) -> str:
+        """The text as the state keeps it; a very long one names the lines that are left out."""
+        if len(body) <= STAGE_BODY:
+            return body
+        kept = body[:STAGE_BODY].rpartition("\n")[0] or body[:STAGE_BODY]
+        gone = body.count("\n") - kept.count("\n") or 1
+        lines = [line for section, _ in self.sections for line in section]
+        while lines[0].kind == "blank":
+            lines.pop(0)
+        while lines[-1].kind == "blank":
+            lines.pop()
+        size, first = 0, lines[-1].number
+        for line in lines:
+            size += len(line.body_text) + 1
+            if size > len(kept) + 1:
+                first = line.number
+                break
+        return f"{kept}\n[{gone} more lines of this phase, from line {first} to line {lines[-1].number} of the supplied document, are not shown here]"
+
+
+@dataclass
+class _Part:
+    """A paragraph, a list, a block of code, a quotation or a table in the text of a stage that is no criterion."""
+
+    kind: str
+    lines: list[_Line]
+    lead: bool = False  # it stands directly below the title of the stage
+
+    @property
+    def texts(self) -> list[str]:
+        return [text for line in self.lines if (text := squeeze(line.raw)) and not (
+            line.kind == "code" and _FENCE_OPEN.match(line.raw)) and any(sign.isalnum() for sign in text)]
+
+
+def _says_more(line: _Line, draft: _Draft) -> bool:
+    """Whether the row of a table says more about its stage than the title and the criteria."""
+    said = {squeeze(cell) for cell in line.cells} | {draft.title, draft.label}
+    return line.kind == "table" and line.table_row and any(
+        _plain_cell(cell) not in said and cell not in said and not _no_cell(cell) for _, cell in line.fields)
+
+
+def _parts_of(section: list[_Line], used: set[int]) -> list[_Part]:
+    """What a stage says besides its criteria; a heading or a label goes with what it introduces."""
+    parts: list[_Part] = []
+    blank, first = True, True
+    for line in section:
+        said = line.kind != "blank" or line.passed is not None and any(sign.isalnum() for sign in line.raw)
+        if not said:
+            blank = True
+            continue
+        if line.number in used or line.shown is not None:  # a criterion, or the row that marks the stage
+            blank, first = True, first and line.shown is not None
+            continue
+        kind = "text" if line.kind == "blank" else line.kind
+        last = parts[-1] if parts and parts[-1].lines[-1].number == line.number - 1 or parts and blank else None
+        title = kind == "heading" or kind == "text" and _BOLD.match(_bare_start(line.content)) is not None
+        together = last is not None and (
+            last.kind == kind and (not blank or kind == "list") and not title and not (
+                kind == "text" and line.content.startswith(">") != last.lines[-1].content.startswith(">"))
+            or last.kind == "heading" and len(last.lines) == 1 and kind != "heading"
+            or kind == "list" and len(last.lines) == 1 and last.kind == "text" and _short_label(last.lines[0]) is not None
+            or not blank and last.kind == "list" and kind == "text")
+        if together and last is not None and all(number not in used for number in range(last.lines[-1].number, line.number)):
+            last.lines.append(line)
+            last.kind = kind if last.kind in ("heading", "text") else last.kind
+        else:
+            parts.append(_Part(kind, [line], lead=first))
+        blank = first = False
+    return [part for part in parts if part.texts]
+
+
+def _says(stage: str, parts: list[_Part], judged: bool) -> tuple[dict[str, Any] | None, tuple[int, ...]]:
+    """The entry about the text of a stage, and the lines it quotes; ``None`` where the title and the criteria are all.
+
+    No entry is made for one plain paragraph directly below the title. A
+    stage without a criterion has its text in its own row: a paragraph, a
+    list or both need no second one.
+    """
+    if not parts:
+        return None, ()
+    lead = parts[0]
+    plain = lead.lead and lead.kind == "text" and (
+        (bold := _BOLD.match(_bare_start(lead.lines[0].content))) is None or _is_neutral(bold.group(2).rstrip(":： ")))
+    size = sum(len(text) + 3 for part in parts for text in part.texts)
+    if size <= SAYS_FULL and (
+        plain and len(parts) == 1
+        or not judged and (len(parts) == 1 or plain and len(parts) == 2 and parts[1].kind == "list"
+                           and parts[1].lines[0].kind == "list")
+    ):
+        return None, ()
+    quoted = []
+    for number, part in enumerate(parts[:SAYS_PARTS], start=1):
+        texts = part.texts
+        if size > SAYS_FULL and len(texts) > 1:
+            texts = [texts[0][:200], f"and {len(texts) - 1} more lines, up to line {part.lines[-1].number}"]
+        quoted.append(f"({number}) " + " | ".join(texts if size <= SAYS_FULL else [text[:200] for text in texts]))
+    if len(parts) > SAYS_PARTS:
+        quoted.append(f"and {len(parts) - SAYS_PARTS} more parts, lines {parts[SAYS_PARTS].lines[0].number} to "
+                      f"{parts[-1].lines[-1].number}")
+    held = tuple(line.number for part in parts[:SAYS_PARTS] for line in part.lines)
+    return {"line": held[0], "kind": "besides", "stage": stage, "parts": min(len(parts), SAYS_PARTS), "last": held[-1],
+            "text": f"besides its title and criteria, phase {stage} says: " + "; ".join(quoted)}, held
 
 
 # -- reading one line ---------------------------------------------------------
@@ -948,6 +1068,7 @@ class _Criteria:
         self.quiet = ""  # the label that is certainly about something else and stands above the line
         self.group_of: list[str] | None = None  # the one entry of a group that is most likely about something else
         self.passed: list[tuple[int, str]] = []
+        self.used: set[int] = set()  # the lines that are criteria, introduce them, or stand in an entry
         self.context = ""
         self.last: list[str] | None = None  # what a wrapped line goes on with
         self.items = 0
@@ -957,6 +1078,8 @@ class _Criteria:
         if self.label is not None and _holds(self.label, line) and (line.kind == "list" or self.label.kind != line.kind):
             self.outer.append((self.label, self.sure, self.context, self.quiet))
         self.label, self.sure, self.context, self.last, self.items = line, sure, context, None, 0
+        if line.kind != "heading" or not _beyond_criteria(line.content):
+            self.used.add(line.number)
         self.quiet, self.group_of, self.rows = "", None, False
 
     def close(self, line: _Line) -> None:
@@ -972,6 +1095,7 @@ class _Criteria:
         if self.sure and not self.quiet:
             self.last = [text]
             self._found.append(self.last)
+            self.used.add(line.number)
         else:
             self.leave(line, f"{self.context}: {text}" if self.context else text)
         self.items += 1
@@ -984,7 +1108,9 @@ class _Criteria:
             return
         if self.quiet:
             self.pass_over(line, f"stands under {self.quiet!r} among the criteria")
-        elif self.group_of and sum(map(len, self.group_of)) < GROUP_SIZE:
+            return
+        self.used.add(line.number)
+        if self.group_of and sum(map(len, self.group_of)) < GROUP_SIZE:
             self.group_of.append("| " + text.removeprefix(f"{self.context}: "))
             self.last = self.group_of
         else:
@@ -1018,7 +1144,7 @@ class _Criteria:
 
 
 def _read_criteria(
-    section: list[_Line], implied: bool = False, passed: list[tuple[int, str]] | None = None
+    section: list[_Line], implied: bool = False, passed: list[tuple[int, str]] | None = None, used: set[int] | None = None
 ) -> tuple[list[str], list[tuple[int, str]]]:
     """Criteria of one block of stage text, verbatim apart from white space, and what was not understood.
 
@@ -1035,6 +1161,8 @@ def _read_criteria(
     state = _Criteria(implied)
     if passed is not None:
         state.passed = passed
+    if used is not None:
+        state.used = used
     blank = code = False
     table: list[str] | None = None  # the entry of the table that is being read
     for index, line in enumerate(section):
@@ -1054,6 +1182,7 @@ def _read_criteria(
                         state.leave(item, "code")
                 else:
                     state.leave(line, "code: " + " ".join(body))
+                    state.used.update(item.number for item in section[index:end])
                 state.last = before  # an item may go on after its code
             code = True
             continue
@@ -1091,17 +1220,22 @@ def _read_criteria(
                 said = _unbold(line.content)[0]
                 if _NAMED_CRITERION.match(said):
                     state.found([said])
+                    state.used.add(line.number)
                 elif _CRITERIA.match(plain):  # "Done when the page loads": a sentence, and perhaps a criterion
                     state.leave(line, line.content)
                     state.last = None
             continue
         if line.kind == "heading":
             state.group(plain.rstrip(":： "), firm=True)
+            if _is_neutral(plain.rstrip(":： ")) and not state.quiet:
+                state.used.add(line.number)
         elif line.kind == "list":
             state.add(line, line.content)
         elif line.kind == "table":
             if not line.table_row:
                 state.rows = False  # another table begins
+            if not line.table_row and not state.quiet:
+                state.used.add(line.number)
             if not line.fields or not line.table_row:
                 continue
             text = line.fields[0][1] if len(line.fields) == 1 else "; ".join(
@@ -1111,6 +1245,7 @@ def _read_criteria(
                 state.rows, state.last = True, None
             elif table is not None:
                 table.append("| " + text)
+                state.used.add(line.number)
             else:
                 before = state.last
                 state.leave(line, f"table: {text}")
@@ -1118,11 +1253,14 @@ def _read_criteria(
                 state.last = None
         elif _short_label(line) is not None and line.indent == 0:
             state.group(str(_short_label(line)), firm=False)
+            if listed and not state.quiet:
+                state.used.add(line.number)  # the entries below it name it
         elif line.content.startswith(">"):
             state.leave(line, line.content.lstrip("> "))
             state.last = None
         elif state.last is not None and (not was_blank or line.indent > 0):
             state.last.append(line.content)
+            state.used.add(line.number)
         elif state.items and label.kind != "heading":
             state.sure, state.context, state.group_of = False, "", None  # an ordinary paragraph after the list
             state.pass_over(line, "is a paragraph after the list of criteria")
@@ -1194,6 +1332,51 @@ def _skip_reproduction(lines: list[_Line], text: str) -> tuple[list[str], list[_
                         "stages")
         return evidence, []
     return evidence, marked if DEFECT.search(text) else []
+
+
+def _parents_of_steps(lines: list[_Line]) -> list[_Line]:
+    """The headings of a text whose only marks are steps that count anew under each: "Task 1" with Step 1 to 5, "Task 2".
+
+    The steps are parts of them and lose their marks. Nothing is done where
+    another line marks a stage, or where the steps reproduce a defect.
+    """
+    marked = [line for line in lines if line.marker is not None]
+    if not marked or any(
+        line.marker is None or line.marker.family not in STEP_WORDS - {"stage", "part"} or line.kind == "table" for line in marked
+    ):
+        return []
+    form = marked[0].kind, marked[0].level
+    if any((line.kind, line.level) != form for line in marked):
+        return []
+    above: list[_Line] = []
+    steps: dict[int, list[str]] = {}
+    for line in lines:
+        if line.marker is None and line.kind == "heading":
+            above = [*(item for item in above if item.level < line.level), line]
+        if line.marker is None:
+            if REPRODUCE.search(line.content) and line.kind != "code":
+                return []
+            continue
+        parent = next((item for item in reversed(above) if line.kind != "heading" or item.level < line.level), None)
+        if parent is None:
+            return []
+        steps.setdefault(parent.number, []).append(line.marker.id)
+    parents = [line for line in lines if line.number in steps]
+    level = parents[0].level
+    if len(parents) < 2 or any(line.level != level for line in parents) or len({found[0] for found in steps.values()}) > 1:
+        return []
+    for line in marked:
+        line.marker, line.step = None, True
+    chosen = [line for line in lines[parents[0].number - 1:parents[-1].number]
+              if line.kind == "heading" and line.level == level and not _is_neutral(_name_of(line))]
+    used: set[str] = set()
+    for line in chosen:
+        _mark_as_candidate(line, "heading")
+        assert line.candidate is not None
+        if line.candidate.id in used:
+            line.candidate = replace(line.candidate, id=f"L{line.number}")
+        used.add(line.candidate.id)
+    return chosen
 
 
 @dataclass
@@ -1459,6 +1642,7 @@ def _collect(lines: list[_Line], form: _Form | None, promoted: frozenset[int] = 
     family: str | None = None
     current: list[_Line] | None = None
     current_level = 0
+    outer: tuple[list[_Line], int] | None = None  # the stage of a heading in which an item names another one
     row: _Draft | None = None
     repeated: list[_Line] = []
     common: list[_Line] = []
@@ -1493,6 +1677,7 @@ def _collect(lines: list[_Line], form: _Form | None, promoted: frozenset[int] = 
                 if marker.kind == "table":
                     section.append(line)
                 else:
+                    outer = outer if current_level == 0 else (current, current_level) if current is not None else None
                     current, current_level = section, marker.level
                 continue
             if accepted or (marker.id in drafts and compatible):
@@ -1529,6 +1714,10 @@ def _collect(lines: list[_Line], form: _Form | None, promoted: frozenset[int] = 
                     if chosen:
                         current = None
                 else:
+                    if marker.kind == "heading":
+                        outer = None
+                    elif current_level:
+                        outer = (current, current_level) if current is not None else None
                     current = draft.open_section(shared is not None)
                     current_level = marker.level
                 continue
@@ -1544,7 +1733,9 @@ def _collect(lines: list[_Line], form: _Form | None, promoted: frozenset[int] = 
             row.sections[-1][0].append(line)
             continue
         if line.kind == "heading" and current is not None and (current_level == 0 or line.level <= current_level):
-            current = None
+            back = outer if current_level == 0 and outer is not None and line.level > outer[1] else None
+            current, current_level = back if back is not None else (None, current_level)
+            outer = None
         if line.shown is not None and marker is None and not line.continues:
             line = replace(line, shown=None)  # a row that marks nothing keeps its first cell
         if current is not None:
@@ -2106,15 +2297,19 @@ def _said(section: _Section, told: set[int] | None = None) -> str:
     parts, size = [behind] if behind else [], len(section.title) + len(behind)
     told = told if told is not None else set()
     told.add(section.line.number)
-    for line in section.lines:
-        text = squeeze(line.raw.strip()) if line.kind != "blank" else ""
-        if text and not (line.kind == "table" and not line.table_row):
-            parts.append(text)
-            size += len(text) + 3
-            if size > STAGE_TEXT:
-                break
-            told.add(line.number)
-    return f"{section.title}: {' | '.join(parts)}"[:STAGE_TEXT] if parts else section.title
+    shown = [(line, text) for line in section.lines if line.kind != "blank" and (text := squeeze(line.raw.strip()))
+             and not (line.kind == "table" and not line.table_row)]
+    more = ""
+    for place, (line, text) in enumerate(shown):
+        size += len(text) + 3
+        if size > STAGE_TEXT:
+            if len(parts) < 2 and size - len(text) < STAGE_TEXT:
+                parts.append(text[:STAGE_TEXT - size + len(text)])
+            more = f" | and {len(shown) - place} more lines, up to line {shown[-1][0].number}"
+            break
+        parts.append(text)
+        told.add(line.number)
+    return f"{section.title}: {' | '.join(parts)}{more}" if parts or more else section.title
 
 
 def _tidy(text: str) -> str:
@@ -2210,7 +2405,8 @@ def _in_the_source(
     for stage in stages:
         at = place(stage.title.split(" ")[0] or stage.label, at)
         moved.append(replace(stage, line=at + 1))
-    return moved, [{**item, "line": place(item["text"].partition(":")[0], 0) + 1, "last": len(lines)} for item in unread]
+    return moved, [{**item, "line": place(item["text"].partition(":")[0], 0) + 1, "last": len(lines), **{
+        key: [[place(name, 0) + 1, name] for _, name in item[key]] for key in ("names", "barred") if key in item}} for item in unread]
 
 
 def _unheard(units: list[_Unit], stages: list[Stage], entries: list[dict[str, Any]]) -> list[_Unit]:
@@ -2361,46 +2557,23 @@ def _plan_headings(lines: list[_Line], found: _Found) -> list[_Line]:
     return _plan_rows(lines) if not found.drafts else []
 
 
-def _all_criteria(section: _Section, criteria: set[str]) -> bool:
-    """Whether everything below a title is a criterion of the stage already, by a heading of criteria above the title.
-
-    A title with criteria of its own ("Done when") may be a stage: it is named.
-    """
-    if any(_is_label(line) or _inline_criterion(line) is not None for line in section.lines if line.kind != "code"):
-        return False
-    said = [line for line in section.lines if line.kind != "blank" and not (
-        line.kind == "heading" or line.kind == "text" and _short_label(line) is not None)]
-    return bool(said) and all(line.kind == "list" and _title_key(line.content) in criteria for line in said)
-
-
 def _read_as_text(sections: list[_Section], evidence: list[str], told: set[int]) -> list[tuple[int, str, str, int]]:
-    """The entries of the sections nobody is asked about: line, kind, text and last line. The usual ones below stages share one.
+    """The entries of the sections beside the stages nobody is asked about: line, kind, text and last line.
 
-    The lines that stand in them as they are are added to ``told``.
+    The lines that stand in them as they are are added to ``told``. What
+    stands below a stage is in the text of the stage, which has an entry of
+    its own.
     """
     soft: list[tuple[int, str, str, int]] = []
-    usual: list[_Section] = []
-
-    def close() -> None:
-        if len(usual) == 1:
-            soft.append((usual[0].line.number, "section", _said(usual[0], told), usual[0].line.number))
-        elif usual:
-            told.update(section.line.number for section in usual)
-            soft.append((usual[0].line.number, "section", "parts of a stage read as text: " + "; ".join(
-                dict.fromkeys(section.title for section in usual)), usual[-1].line.number))
-        usual.clear()
-
     for section in sections:
         if section.asked is not None:
             continue
         evidence.append(f"line {section.line.number}: the section {section.title!r} "
                         + ("beside the stages" if section.apart else "below a stage")
                         + " is read as text; the check of the plan has to name it")
-        if section.neutral and not section.apart:
-            usual.append(section)
-            continue
-        soft.append((section.line.number, "section", _said(section, told), section.line.number))
-    close()
+        if section.apart:
+            last = max((line.number for line in section.lines if line.kind != "blank"), default=section.line.number)
+            soft.append((section.line.number, "section", _said(section, told), last))
     return soft
 
 
@@ -2444,14 +2617,17 @@ def _peers(
         unread = [{"line": number, "kind": "criteria", "stage": None, "text": f"{section.title}: {text}"}
                   for text in stage.criteria]
         told: set[int] = set()
-        entry = {"line": number, "kind": "section", "stage": None, "text": _said(section, told)}
+        entry = {"line": number, "kind": "section", "stage": None, "text": _said(section, told),
+                 "last": max((line.number for line in section.lines if line.kind != "blank"), default=number)}
         mine = {line.number for part, _ in whole.drafts[marker.id].sections for line in part} | {number}
         rest = _not_placed([unit for unit in units[bisect_left(spots, number):bisect_left(spots, max(mine) + 1)]
                             if unit.line in mine], {}, told, [
             *unread, *({"line": number, "text": text} for text in stage.criteria)])
         loose += [{**item, "stage": None, "text": f"{section.title}: {item['text']}"} for item in left]
         unread += [entry, *_net(rest, set())]
-        found.append(Peer(number, section.asked, stage, tuple(unread),
+        if stage.says is not None:
+            stage = replace(stage, says=_named_entries([stage.says], units, lines, spots)[0])
+        found.append(Peer(number, section.asked, stage, tuple(_named_entries(unread, units, lines, spots)),
                           "phase" if section.middle or one and not section.neutral else "text"))
     return found, loose
 
@@ -2465,7 +2641,8 @@ def _hole_peers(holes: list[_Hole], names: set[str]) -> list[Peer]:
             "and between them stands only what belongs to the first")
         title = _clean_title(re.split(r"[:：](?:\s|$)", re.sub(r"^(?:[-*+•]|[0-9]{1,3}[.)])\s+", "", hole.seen[0]), maxsplit=1)[0]) if hole.likely and hole.seen else ""
         stage = Stage(hole.id, f"number {hole.numbers}, which is missing", title, " | ".join(hole.seen), [], hole.line - 1)
-        entry = {"line": hole.line, "kind": "section", "stage": None, "text": why}
+        entry = {"line": hole.line, "kind": "section", "stage": None, "text": why,
+                 **({"names": [[hole.line, title]]} if title else {})}
         found.append(Peer(hole.line, why, stage, (entry,), "phase" if hole.likely else "text"))
         names.add(hole.id)
     return found
@@ -2497,17 +2674,24 @@ def _numbered(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
         size = -(-len(soft) // MAX_SOFT)
         groups = [soft[place:place + size] for place in range(0, len(soft), size)]
         soft = [group[0] if len(group) == 1 else {
-            **group[0], "kind": "section", "last": group[-1].get("last", group[-1]["line"]), "text": f"{len(group)} places read as text: " + "; ".join(
+            "line": group[0]["line"], "stage": None, **_joined(group), "kind": "section", "last": group[-1].get("last", group[-1]["line"]), "text": f"{len(group)} places read as text: " + "; ".join(
                 f"line {item['line']} {_title_part(item['text'])}" for item in group)} for group in groups]
     hard = [item for item in ordered if item["kind"] not in SOFT]
     if len(hard) > MAX_UNREAD:
         rest = hard[MAX_UNREAD - 1:]
-        hard = [*hard[:MAX_UNREAD - 1], {**rest[0], "stage": None, "last": rest[-1]["line"], "text": (
+        hard = [*hard[:MAX_UNREAD - 1], {
+            "line": rest[0]["line"], "kind": rest[0]["kind"], "stage": None, **_joined(rest), "last": rest[-1]["line"], "text": (
             f"{len(rest)} more places from line {rest[0]['line']} to line {rest[-1]['line']} are not understood; read "
             "them in the text"
         )}]
     ordered = sorted([*hard, *soft], key=lambda item: item["line"])
     return [{"id": f"U{number}", **entry} for number, entry in enumerate(ordered, start=1)]
+
+
+def _joined(group: list[dict[str, Any]]) -> dict[str, Any]:
+    """The names of several entries that share one."""
+    named = {key: [name for item in group for name in item.get(key, [])] for key in ("names", "barred")}
+    return {key: found for key, found in named.items() if found}
 
 
 def _title_part(text: str) -> str:
@@ -2522,6 +2706,20 @@ class _Unit:
     text: str
     block: int  # the line of the heading or of the table it stands under
     head: bool = False  # the head of a table: named with the rows below it that are in no stage
+    barred: bool = False  # it stands under a heading that leaves it out of the work ("Non-goals")
+
+    @property
+    def names(self) -> list[str]:
+        """What a phase made of it may be called: the whole text, the words in bold, what stands before a colon or a
+        dash, a cell. Never a part of these."""
+        if self.head:
+            return []
+        said = [self.text, *(self.text.split(" | ") if " | " in self.text else [])]
+        bold = _BOLD.match(_bare_start(self.text))
+        said += [bold.group(2)] if bold is not None else []
+        said += [re.split(r"[:：]|\s[-–—]\s", _unbold(text)[0], maxsplit=1)[0] for text in list(said)]
+        plain = [_clean_title(_NUMBERING.sub("", _bare_start(_CHECKBOX.sub("", text)))).rstrip(":： ") for text in said]
+        return [name for name in dict.fromkeys(plain) if len(name) <= 120 and any(sign.isalpha() for sign in name)]
 
 
 def _units(lines: list[_Line]) -> list[_Unit]:
@@ -2587,7 +2785,38 @@ def _units(lines: list[_Line]) -> list[_Unit]:
                 continue
         if not _is_label(line) or _beyond_criteria(line.content):
             found.append(_Unit(line.number, squeeze(line.content), heading))
-    return [unit for unit in found if any(sign.isalnum() for sign in unit.text)]
+    barred = _left_out(lines)
+    return [replace(unit, barred=True) if unit.line in barred else unit
+            for unit in found if any(sign.isalnum() for sign in unit.text)]
+
+
+def _left_out(lines: list[_Line]) -> set[int]:
+    """The lines under a heading or a label that says that something is no part of the work."""
+    found: set[int] = set()
+    level: int | None = None  # of the heading; 0 for a label, which holds the list below it
+    for line in lines:
+        if line.kind in ("blank", "code"):
+            continue
+        if line.kind == "heading":
+            if level is None or not level or line.level <= level:
+                level = line.level if _name_of(line).casefold() in NEGATIVE else None
+        elif level in (None, 0) and line.kind == "text":
+            name, _, rest = _unbold(line.content)[0].replace("：", ":").partition(":")
+            if _clean_title(name).casefold() in NEGATIVE:
+                level = 0 if not rest.strip(" *_") else None
+                found.add(line.number)
+                continue
+            level = None
+        if level is not None:
+            found.add(line.number)
+    return found
+
+
+def _with_names(entry: dict[str, Any], units: Iterable[_Unit]) -> dict[str, Any]:
+    """The entry with the names a phase may take from it, each with its line; ``barred``: only when the owner says so."""
+    named = {key: [[unit.line, name] for unit in units if unit.barred == barred for name in unit.names]
+             for key, barred in (("names", False), ("barred", True))}
+    return {**entry, **{key: found for key, found in named.items() if found}}
 
 
 def _spoken(text: str) -> set[str]:
@@ -2662,8 +2891,35 @@ def _net(units: list[_Unit], above: set[int]) -> list[dict[str, Any]]:
         if count < len(group):
             text += f"; and {len(group) - count} more from line {group[count].line} to line {group[-1].line}"
         entry = {"line": group[0].line, "kind": "unplaced", "stage": None, "text": text}
-        entries.append({**entry, "last": group[-1].line} if group[-1].line > group[0].line else entry)
+        entry = {**entry, "last": group[-1].line} if group[-1].line > group[0].line else entry
+        entries.append(_with_names(entry, group[:count]) if where != "above the phases" else entry)
     return entries
+
+
+def _named_entries(
+    entries: Iterable[dict[str, Any]], units: list[_Unit], lines: list[_Line], spots: list[int] | None = None
+) -> list[dict[str, Any]]:
+    """The entries that quote lines, with the names a phase may take from them. ``spots``: the lines of the units."""
+    spots = spots if spots is not None else [unit.line for unit in units]
+    found = []
+    for entry in entries:
+        if "names" in entry or "barred" in entry or entry["kind"] in ("unplaced", "cell"):
+            found.append(entry)
+            continue
+        number = entry["line"]
+        mine = units[bisect_left(spots, number):bisect_left(spots, entry.get("last", number) + 1)]
+        if entry["kind"] == "criteria":
+            mark = lines[number - 1].candidate if entry["stage"] is None and lines[number - 1].loose else None
+            found.append({**entry, "names": [[number, mark.title]]} if mark is not None and mark.title else entry)
+            continue
+        named = _with_names(entry, mine)
+        if entry["kind"] in ("split", "stage"):  # "Phases 2 and 3: Notes, Launch"
+            name = _name_of(lines[number - 1])
+            parts = [name, *(part for text in (name, name.partition(":")[2]) for part in _TITLE_AND.split(text))]
+            named["names"] = [*named.get("names", []), *([number, _clean_title(part)] for part in dict.fromkeys(parts)
+                                                         if any(sign.isalpha() for sign in part))]
+        found.append(named)
+    return found
 
 
 def _above(lines: list[_Line], marks: set[int]) -> set[int]:
@@ -2687,7 +2943,7 @@ def _built(
     """The stages, and what among their criteria and among the shared ones is not read."""
     passed = passed if passed is not None else []
     built = [draft.build(passed) for draft in found.drafts.values()]
-    unread = [entry for _, left in built for entry in left]
+    unread = [entry for stage, left in built for entry in [*left, *([stage.says] if stage.says is not None else [])]]
     if built and found.common:
         shared, left = _read_criteria(found.common, passed=passed)
         known = {item for stage, _ in built for item in stage.criteria}
@@ -2737,7 +2993,8 @@ def _defect(lines: list[_Line], found: _Found, doubtful: list[_Line], noted: lis
     units = _units(lines)
     unread += _net(_not_placed(units, _given_back(found), told, unread), _above(lines, found.marks))
     return Detection("GOAL", [], evidence, False, places if len(stages) > 1 else [], stages if len(stages) > 1 else [],
-                     unread=_numbered(_net(units, set())) if named else [], alternative_unread=_numbered(unread),
+                     unread=_numbered(_net(units, set())) if named else [],
+                     alternative_unread=_numbered(_named_entries(unread, units, lines)),
                      recommended="text")
 
 
@@ -2754,6 +3011,7 @@ def detect(text: str, *, from_plan_flag: bool = False, once_more: bool = True) -
     source = _normalise(text)
     text = _tidy(source)
     lines = _classify(text)
+    tasks = _parents_of_steps(lines)
     noted, doubtful = _skip_reproduction(lines, text)
     _set_unrelated_aside(lines)
     form = _main_form(lines)
@@ -2762,7 +3020,7 @@ def detect(text: str, *, from_plan_flag: bool = False, once_more: bool = True) -
     if doubtful:
         return _defect(lines, found, doubtful, noted, named=from_plan_flag)
     drafts, evidence = found.drafts, [*noted, *found.evidence]
-    unsure = _candidates(lines, found)
+    unsure = tasks or _candidates(lines, found)
     single = next(iter(drafts.values())) if len(drafts) == 1 else None
     plan = len(drafts) > 1 or single is not None and single.explicit and any(sign.isdigit() for sign in single.id)
     if not plan and from_plan_flag and not unsure:
@@ -2793,10 +3051,8 @@ def detect(text: str, *, from_plan_flag: bool = False, once_more: bool = True) -
     passed = [(line.number, line.passed) for line in lines if line.passed is not None]
     stages, unread = _built(found, passed)
     evidence += _told(passed)
-    judged = {_title_key(text) for stage in stages for text in stage.criteria}
     told: set[int] = set()
-    soft = _read_as_text(
-        [section for section in sections if section.apart or not _all_criteria(section, judged)], evidence, told)
+    soft = _read_as_text(sections, evidence, told)
     silent = {stage.id for stage in stages if not stage.criteria}
     for line in lines:
         if line.kind == "table" and line.marker is not None and line.missing and line.marker.id in silent:
@@ -2867,17 +3123,20 @@ def detect(text: str, *, from_plan_flag: bool = False, once_more: bool = True) -
             other += extra
             if not plan:
                 other += _named_beside(lines, whole, {item["line"] for item in other}, told)
-            other += _net(_not_placed([unit for unit in units if unit.line not in asked], _given_back(whole), told, other),
-                          _above(lines, whole.marks))
+            other += _net(_not_placed([unit for unit in units if unit.line not in asked], _given_back(whole),
+                                      told.union(*(stage.held for stage in alternative)), other), _above(lines, whole.marks))
     if plan:
         # A place the owner is asked about and calls text is named as well, wherever it stands: the answer may be wrong.
         given = {number: said for number, said in _given_back(found).items() if number not in group}
-        unread += _net(_not_placed([unit for unit in units if unit.line not in asked], given, told, unread), above)
+        unread += _net(_not_placed([unit for unit in units if unit.line not in asked], given,
+                                   told.union(*(stage.held for stage in stages)), unread), above)
     elif from_plan_flag:
         unread = _net(units, set())  # no stage gives anything back: the whole file is named
-    more = {"unread": _numbered(unread), "alternative_unread": _numbered(other)}
+    more = {"unread": _numbered(_named_entries(unread, units, lines)),
+            "alternative_unread": _numbered(_named_entries(other, units, lines))}
 
-    advice = "text" if ambiguous and all(line.overview for line in unsure) else "phases"
+    counted = [line for line in tasks if _ANY_COUNTED.match(said := _bare_start(line.content)) or _NUMBERING.match(said)]
+    advice = "text" if ambiguous and (all(line.overview for line in unsure) or tasks and len(counted) < 2) else "phases"
     if plan and len(stages) >= 2:
         return Detection("PLAN", stages, [f"{len(stages)} stages are marked explicitly", *evidence], False, ambiguous,
                          alternative, peers=peers, recommended=advice, **more)

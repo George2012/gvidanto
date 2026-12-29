@@ -134,6 +134,7 @@ from gvidanto.textutil import (
     looks_secret,
     read_json,
     redact,
+    redact_apart,
     squeeze,
     write_text_atomic,
 )
@@ -1015,7 +1016,7 @@ class Engine(recovering.Recovery, Holding, PlanFlow, Evidence, Merging, Updating
                 )
             if redact(plan_text) != plan_text:
                 masked.append("the copy of the plan file")
-                plan_text = redact(plan_text)
+                plan_text = redact_apart(plan_text)
         target = self._target(git, wanted["target"])
         host, slug, backend, push = self._backend(git, wanted["simulate"], local_remote_push)
         try:
@@ -1141,9 +1142,10 @@ class Engine(recovering.Recovery, Holding, PlanFlow, Evidence, Merging, Updating
         said = {}
         if masked:
             said["masked_notice"] = (
-                f"In {' and '.join(masked)} a value that looks like a password or a key was replaced by {MASK} before "
-                "anything was stored, and no agent is given it. If the task needs the value, give it to the project "
-                "another way; if it was only an example, say so in words."
+                f"In {' and '.join(masked)} a value that looks like a password or a key was replaced by {MASK} (numbered "
+                "where a plan has several): it is not stored in the run or put into a brief. A plan file in the repository "
+                "still holds it, and an agent that reads the repository can see it there. If the task needs the value, give "
+                "it to the project another way; if it was only an example, say so in words."
             )
         if not zones.is_known(state["timezone"]):
             said["timezone_notice"] = (
@@ -3327,7 +3329,7 @@ class Engine(recovering.Recovery, Holding, PlanFlow, Evidence, Merging, Updating
                     + (f" (commit {_short(source['commit'])} holds it)" if source["commit"] else "")
                     + ", or close the run and start one with the new plan"
                 )
-            self.store.write_source_plan(state["project_id"], redact(text))
+            self.store.write_source_plan(state["project_id"], redact_apart(text))
         return path
 
     def _ensure_records(self, state: dict[str, Any]) -> None:
@@ -3612,6 +3614,9 @@ class Engine(recovering.Recovery, Holding, PlanFlow, Evidence, Merging, Updating
             inputs["plan_file"] = str(self.store.project_dir(project_id) / "PLAN.md")
             inputs["compact"] = render.compact_plan(state)
             inputs["assumptions"] = list(state["plan"]["assumptions"])
+            taken = planning.from_source(state, state["plan"])
+            if taken:
+                inputs["added_from_source"] = [{"phase": phase, "line": place["line"]} for phase, place in taken.items()]
             inputs["next"] = (
                 "Only a plan was requested: nothing is implemented until the owner orders the execution."
                 if state["request"]["plan_only"]

@@ -124,7 +124,7 @@ def section_questions(state: dict[str, Any]) -> list[tuple[dict[str, Any], list[
 
 def _shown_section(peer: dict[str, Any]) -> str:
     stage = peer["stage"]
-    said = stage["criteria"] or ([stage["text"]] if stage.get("text") else [])
+    said = stage["criteria"] or ([squeeze(stage["text"])] if stage.get("text") else [])
     text = f"; it says {quoted_names(said, 3, PLACE_WIDTH)}" if said else ""
     return f"line {peer['line']}: {quoted_names([stage['title'] or stage['label']])}{text}"
 
@@ -161,6 +161,11 @@ def stage_question(state: dict[str, Any]) -> dict[str, Any] | None:
         "reason": "the text marks these places in another form than its phases, so the rules do not decide it",
     }
     return survey.new_questions([question], round=state["counters"]["survey_rounds"])[0]
+
+
+def _call_text(found: dict[str, Any], names: list[str]) -> None:
+    """Remember what the owner called text: the Planner makes no phase of it without asking them."""
+    found["called_text"] = list(dict.fromkeys([*found.get("called_text", []), *(squeeze(name) for name in names if name)]))
 
 
 def ask_stages(state: dict[str, Any]) -> None:
@@ -366,6 +371,8 @@ class PlanFlow:
                 )
             if about[question["id"]] == "stages":
                 found = state["detection"]
+                if choice != "phases" and not answer["delegated"]:
+                    _call_text(found, [name for item in found["ambiguous"] for name in (item["title"], item["label"])])
                 if choice == "phases":
                     found["stages"], found["mode"] = found["alternative"], "PLAN"
                     found["unread"] = found.get("alternative_unread") or []
@@ -377,6 +384,8 @@ class PlanFlow:
                 found = state["detection"]
                 mine = [item for item in found["peers"] if item.get("question") == question["id"]]
                 found["peers"] = [item for item in found["peers"] if item not in mine]
+                if choice != "phase" and not answer["delegated"]:
+                    _call_text(found, [name for item in mine for name in (item["stage"]["title"], item["stage"]["label"])])
                 for item in mine:
                     # Both readings of the other places take it: that question may still be open.
                     for stages, unread in (("stages", "unread"), ("alternative", "alternative_unread")):
@@ -384,6 +393,7 @@ class PlanFlow:
                             continue
                         if choice == "phase":
                             found[stages] = intake.with_stage(found[stages], copy.deepcopy(item["stage"]))
+                            found[unread] = intake.with_unread(found.get(unread) or [], item.get("inside") or [])
                         else:
                             found[unread] = intake.with_unread(found.get(unread) or [], item["unread"])
                 events.append({"event": "stages_decided", "choice": choice, "mode": state["mode"],

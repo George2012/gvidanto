@@ -222,6 +222,20 @@ def redact(text: str) -> str:
     return "".join([*parts, text[last:]]) if parts else text
 
 
+def redact_apart(text: str) -> str:
+    """The same for a whole document: two different values stay different, as ``[redacted 1]`` and ``[redacted 2]``.
+
+    Two criteria that differ only in such a value would otherwise be one.
+    """
+    places = _secret_places(text, _SECRETS + _ASSIGNED)
+    numbers = {value: number for number, value in enumerate(dict.fromkeys(text[start:end] for start, end in places), start=1)}
+    parts, last = [], 0
+    for start, end in places:
+        parts += [text[last:start], MASK if len(numbers) == 1 else f"{MASK[:-1]} {numbers[text[start:end]]}]"]
+        last = end
+    return "".join([*parts, text[last:]])
+
+
 def looks_secret(text: str) -> bool:
     """Whether ``text`` holds something with the shape of a credential.
 

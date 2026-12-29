@@ -351,25 +351,119 @@ class SectionsTest(Scenario):
         self.assertEqual([stage["line"] for stage in stages], [1, 3, 5])
         self.assertIn("Try it with growers. Done when none is lost.", stages[1]["title"])
 
-    def test_a_wrong_answer_costs_nothing_that_cannot_be_repaired(self) -> None:
-        # The owner says "text" about a row that is a phase: the check names it, and the Planner adds it at its place.
-        result = self.supplied("# Plan\n\n| Phase | Name | Done when |\n|---|---|---|\n| 1 | Discovery | five talks |\n"
-                               "| | Barn rehearsal | two dry runs |\n| 2 | Launch | it is live |\n")
-        result = self.answer(result, {"M-stages": "text"})
-        stages = result.action["inputs"]["stages"]
-        self.assertEqual([stage["title"] for stage in stages], ["Discovery", "Launch"])
-        self.assertIn("Barn rehearsal", self.brief(result))
-        plan = self.planned(stages)
-        entry = next(item for item in self.state()["detection"]["unread"] if "Barn rehearsal" in item["text"])
-        plan["assumptions"] = [f"{entry['id']}: the row is a phase of its own"]
-        extra = {"id": "Barn", "title": "Barn rehearsal", "result": "r", "boundaries": "b",
-                 "criteria": [{"id": "Barn-AC1", "text": "two dry runs"}]}
-        plan["phases"].insert(1, extra)
-        checked = self.submit(result, plan)
-        row, = [item for item in checked.action["inputs"]["requirements"] if item["id"] == entry["id"]]
-        self.assertIn("the plan makes the phase Barn of it", row["text"])
-        event = self.events("plan_recorded")[-1]
-        self.assertEqual(event["from_source"], {"Barn": entry["id"]})
+    LOOSE = ("# Plan\n\n## Non-goals\n\n- Billing module\n\n| Phase | Name | Done when |\n|---|---|---|\n| 1 | Discovery | five talks |\n"
+             "| | Barn rehearsal | two dry runs |\n| 2 | Launch | it is live |\n\n## Risks\n\n- Data loss\n- Late frost\n")
+
+    def with_phases(self, result: Any, *more: tuple[int, str]) -> dict[str, Any]:
+        """The plan of the stages with phases of these titles put in before the given places."""
+        plan = self.planned(result.action["inputs"]["stages"])
+        hard = [item for item in self.state()["detection"]["unread"] if item["kind"] == "criteria"]
+        plan["assumptions"] = [f"{item['id']}: it is looked at" for item in hard]
+        for number, (place, title) in enumerate(more):
+            plan["phases"].insert(place, {"id": f"X{number}", "title": title, "result": "r", "boundaries": "b",
+                                          "criteria": [{"id": f"X{number}-AC1", "text": "it works"}]})
+        return plan
+
+    def test_a_phase_of_the_source_is_added_whole_and_at_its_place(self) -> None:
+        result = self.answer(self.supplied(self.LOOSE), {"M-stages": "text"})
+        for bad, why in (
+            ((1, "Barn rehearsal"), "the owner called it text"), ((0, "Billing module"), "leaves it out of the work"),
+            ((2, "loss"), "no such stage"), ((0, "in no phase"), "no such stage"), ((0, "Plan"), "no such stage"),
+            ((0, "Data loss"), "stands at line 15 of"),
+        ):
+            with self.subTest(title=bad[1]):
+                self.assert_refused(ValidationError, lambda bad=bad: self.submit(result, self.with_phases(result, bad)), why)
+        checked = self.submit(result, self.with_phases(result, (2, "Data loss"), (3, "Late frost")))
+        row, = [item for item in checked.action["inputs"]["requirements"] if item["text"].startswith("Risks")]
+        self.assertIn("the plan makes the phases X0, X1 of it", row["text"])
+        self.assertEqual(self.events("plan_recorded")[-1]["from_source"]["X1"], {"entry": row["id"], "line": 16})
+        full = scripted.plan_review(checked.action["inputs"])
+        for item in full["coverage"]:
+            if item["status"] == "gap":
+                item.update(status="none", note="the owner said that it is text")
+        shown = self.submit(checked, {**full, "verdict": "PASS", "gaps": []})
+        self.assertEqual(shown.action["inputs"]["added_from_source"], [{"phase": "X0", "line": 15}, {"phase": "X1", "line": 16}])
+        self.assertIn("Added from the supplied text (line 15)", shown.action["inputs"]["compact"])
+        self.assertIn("Added from line 16 of the supplied text", Path(shown.action["inputs"]["plan_file"]).read_text("utf-8"))
+
+    def test_the_owner_may_change_an_answer_about_a_phase(self) -> None:
+        result = self.answer(self.supplied(self.LOOSE), {"M-stages": "text"})
+        asked = self.submit(result, {"questions": [{
+            "id": "Q1", "text": "Is Barn rehearsal a phase after all?", "reason": "the table names it with a criterion",
+            "options": [{"id": "yes", "text": "Yes", "consequence": "a phase"}, {"id": "no", "text": "No", "consequence": "none"}]}]})
+        result = self.answer(asked, {"Q1": "yes"})
+        plan = self.with_phases(result, (1, "Barn rehearsal"))
+        plan["coverage"] = [{"requirement": "Q1: a phase", "phase": "X0", "criteria": ["X0-AC1"]}]
+        self.assertEqual(self.submit(result, plan).action["action"], "PLAN_REVIEW")
+
+    QUIET = ("## Phase 1: Discovery\n\n**Barn rehearsal:** we try it with growers.\n\n```\nmake barn\n```\n\nAcceptance criteria:\n"
+             "- five interviews\n\n## Phase 2: Launch\n\nLook at it once.\n\nAcceptance criteria:\n- it is live\n")
+
+    def test_the_text_of_a_phase_reaches_everybody_and_each_part_is_answered(self) -> None:
+        self.push = False
+        result = self.supplied(self.QUIET, plan_only=False)
+        self.assertEqual(result.action["action"], "PLAN", result.action)  # no question about it
+        self.assertIn("**Barn rehearsal:** we try it with growers.", self.brief(result))
+        checked = self.submit(result, self.planned(result.action["inputs"]["stages"]))
+        rows = {item["id"]: item for item in checked.action["inputs"]["requirements"]}
+        row, = [item for item in rows.values() if item.get("kind") == "besides"]  # none for the paragraph of phase 2
+        self.assertEqual((row["parts"], row["text"]), (2, "besides its title and criteria, phase P1 says: (1) **Barn rehearsal:** "
+                                                          "we try it with growers.; (2) make barn"))
+        self.assertIn("Look at it once.", rows["P2"]["text"])
+        self.assertIn("make barn", self.brief(checked))
+        full = scripted.plan_review(checked.action["inputs"])
+        place = next(number for number, item in enumerate(full["coverage"]) if item["requirement"].startswith(f"{row['id']}:"))
+        without = {**full, "coverage": [item for number, item in enumerate(full["coverage"]) if number != place]}
+        self.assert_refused(ValidationError, lambda: self.submit(checked, without), f"the text of a phase {row['id']} is missing")
+        for note, left in ((None, "(1), (2)"), ("all of it is covered", "(1), (2)"), ("(2) none: how to run it; P1-AC1", "(1)")):
+            odd = copy.deepcopy(full)
+            odd["coverage"][place].update(status="covered", phase="P1", criteria=["P1-AC1"], note=note)
+            self.assert_refused(ValidationError, lambda: self.submit(checked, odd), f"not named: {left}")
+        full["coverage"][place]["note"] = "(1) P1-AC1; 2: none, it says how to run it"
+        result = self.submit(self.submit(checked, full), {})
+        while result.action["action"] == "ASK_OWNER":
+            result = self.answer(result)
+        self.assertEqual((result.action["action"], result.action["phase_id"]), ("IMPLEMENT", "P1"))
+        for part in ("**Barn rehearsal:** we try it with growers.", "make barn"):
+            self.assertIn(part, self.brief(result))
+
+    def test_a_very_long_phase_says_what_is_left_out(self) -> None:
+        lines = "".join(f"Line {number} of the text says a little about the barn.\n\n" for number in range(1200))
+        result = self.supplied(f"## Phase 1: A\n\n{lines}Done when:\n- a\n\n## Phase 2: B\n\nDone when:\n- b\n")
+        text = result.action["inputs"]["stages"][0]["text"]
+        self.assertLess(len(text), 21_000)
+        shown = text.count("\n") + 1  # the text begins at line 3, and its last line says what is left out
+        self.assertEqual(text.rpartition("\n")[2], f"[{2403 - shown} more lines of this phase, from line {shown + 2} to line "
+                                                   "2404 of the supplied document, are not shown here]")
+        entry = next(item for item in self.state()["detection"]["unread"] if item["kind"] == "besides")
+        self.assertIn("and 1140 more parts, lines 123 to 2401", entry["text"])
+
+    def test_steps_that_count_anew_under_each_task_are_parts_of_the_tasks(self) -> None:
+        steps = "".join(f"- [ ] **Step {n}: {what}**\n\n" for n, what in enumerate(("Write the failing test", "Run it", "Commit"), 1))
+        for word, advice in (("Task {}: ", "phases"), ("{}. ", "phases"), ("", "text")):
+            for body in (steps, steps.replace("- [ ] **Step", "#### Step").replace("**", "")):
+                with self.subTest(word=word, body=body[:12]):
+                    self.setUp()
+                    text = "# Plan\n\n**Goal:** a store\n\n" + "".join(
+                        f"### {word.format(number)}{name}\n\n{body}" for number, name in enumerate(("Store", "Barn rehearsal", "Page"), 1))
+                    result = self.submit(self.supplied(text), survey_payload())
+                    question, = [item for item in result.action["inputs"]["questions"] if item["id"].startswith("M-")]
+                    self.assertEqual(question["recommended"], advice)
+                    self.assertNotIn("Step 1", question["text"].partition("(")[0])
+                    stages = self.answer(result, {"M-stages": "phases"}).action["inputs"]["stages"]
+                    self.assertEqual(len(stages), 3)
+                    self.assertIn("Barn rehearsal", stages[1]["title"])
+                    self.assertIn("Write the failing test", stages[1]["text"])
+
+    def test_two_values_that_are_masked_stay_two_criteria(self) -> None:
+        text = ("## Phase 1: Login\n\nAcceptance criteria:\n- Entered with password: same12345\n- Entered with password: other12345\n\n"
+                "## Phase 2: Launch\n\nAcceptance criteria:\n- it is live\n")
+        result = self.supplied(text)
+        self.assertEqual(result.action["inputs"]["stages"][0]["criteria"],
+                         ["Entered with password: [redacted 1]", "Entered with password: [redacted 2]"])
+        self.assertIn("is not stored in the run or put into a brief", result.action["inputs"]["masked_notice"])
+        self.assertIn("[redacted 2]", self.brief(result))
+        self.assertNotIn("other12345", self.brief(result))
 
     def test_a_plan_file_that_marks_nothing_has_its_parts_named_by_the_check(self) -> None:
         text = "# Booking tool\n\n## Data model\n\nCreate it.\n\n## Barn rehearsal\n\nRun it with growers.\n\n## Launch\n\nPublish.\n"

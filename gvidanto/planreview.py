@@ -16,6 +16,7 @@ from typing import Any
 from gvidanto.errors import ValidationError
 from gvidanto import plan as planning
 from gvidanto.expert import OUTCOMES
+from gvidanto.textutil import squeeze
 
 VERDICTS = ("PASS", "GAPS")
 STATUSES = ("covered", "excluded", "gap", "none")
@@ -77,24 +78,43 @@ def wanted(state: dict[str, Any]) -> list[dict[str, str]]:
     found in no phase (``U2``, with ``kind``) and the owner's answers (``Q1``).
     """
     found: list[dict[str, str]] = []
+    besides = {item["stage"]: item["id"] for item in state["detection"].get("unread") or [] if item["kind"] == "besides"}
     for stage in state["detection"].get("stages") or []:
-        found.append({"id": stage["id"], "source": "plan", "text": _stage_text(stage)})
+        found.append({"id": stage["id"], "source": "plan", "text": _stage_text(stage, besides.get(stage["id"]))})
         found += [{"id": f"{stage['id']}-C{number}", "source": "plan", "text": text}
                   for number, text in enumerate(stage["criteria"], start=1)]
     found += [{"id": item["id"], "source": "plan", "text": item["text"]} for item in planning.unread(state)]
-    found += [{"id": item["id"], "source": "plan", "text": item["text"], "kind": item["kind"]}
-              for item in planning.read_as_text(state)]
+    found += [{"id": item["id"], "source": "plan", "text": item["text"], "kind": item["kind"],
+               **({"parts": item["parts"]} if "parts" in item else {})} for item in planning.read_as_text(state)]
     if state.get("plan"):
-        made = {entry: phase for phase, entry in planning.from_source(state, state["plan"]).items()}
-        found = [{**item, "text": f"{item['text']} (the plan makes the phase {made[item['id']]} of it)"}
-                 if item["id"] in made else item for item in found]
+        made: dict[str, list[str]] = {}
+        for phase, place in planning.from_source(state, state["plan"]).items():
+            made.setdefault(place["entry"], []).append(phase)
+        found = [{**item, "text": f"{item['text']} (the plan makes the phase{'s' if len(made[item['id']]) > 1 else ''} "
+                                  f"{', '.join(made[item['id']])} of it)"} if item["id"] in made else item for item in found]
     questions = {item["id"]: item["text"] for item in state["questions"]}
     return [*found, *({"id": name, "source": "answer", "text": questions[name]} for name in answered(state))]
 
 
-def _stage_text(stage: dict[str, Any]) -> str:
-    name = stage["title"] or stage["label"]
-    return name if not stage.get("text") else f"{name} (the source gives no criterion; its text: {stage['text']})"
+def _stage_text(stage: dict[str, Any], entry: str | None) -> str:
+    """The name of a stage with its text, where no entry of its own is about that text."""
+    name, text = stage["title"] or stage["label"], squeeze(stage.get("text") or "")
+    if entry is not None:
+        return name if stage["criteria"] else f"{name} (the source gives no criterion; its text is in {entry})"
+    if not text:
+        return name
+    if stage["criteria"]:
+        return f"{name} (one place of the source says more than the criteria: {text[:300]})"
+    return f"{name} (the source gives no criterion; its text: {text})"
+
+
+def _left_open(note: Any, parts: int) -> list[int]:
+    """The numbered parts of a text a note does not name. "(2) to (4)" and "2-4" name three."""
+    said = str(note or "")
+    named = {int(number) for number in re.findall(r"(?<![\w-])\(?([0-9]{1,3})\)?(?!\w)", said)}
+    for first, last in re.findall(r"(?<![\w-])\(?([0-9]{1,3})\)?\s*(?:-|–|to)\s*\(?([0-9]{1,3})\)?(?!\w)", said):
+        named.update(range(int(first), min(int(last), int(first) + 200) + 1))
+    return [number for number in range(1, parts + 1) if number not in named]
 
 
 def _begins(text: str, identifier: str) -> bool:
@@ -111,6 +131,7 @@ def validate_review(obj: Any, *, state: dict[str, Any]) -> dict[str, Any]:
         problems.append(f"report.verdict: expected {' or '.join(VERDICTS)}")
     phases = {phase["id"]: phase for phase in state["plan"]["phases"]}
     limit = MAX_ROWS + 3 * len(wanted(state))
+    parts = {item["id"]: item["parts"] for item in planning.read_as_text(state) if item["kind"] == "besides" and "parts" in item}
     decided, unclear = answered(state), [
         item["id"] for item in [*planning.unread(state), *planning.read_as_text(state)]]
     rows: list[dict[str, Any]] = []
@@ -147,12 +168,18 @@ def validate_review(obj: Any, *, state: dict[str, Any]) -> dict[str, Any]:
         if item["status"] == "none" and not (_is_text(item["note"]) and any(_begins(said, name) for name in unclear)):
             problems.append(f"{where}: the status none is for an entry of the supplied text (U and a number) that asks for "
                             "nothing, with a note that says why")
+        entry = next((name for name in parts if _begins(said, name)), None)
+        open_parts = _left_open(item["note"], parts[entry]) if entry is not None and item["status"] != "gap" else []
+        if open_parts:
+            problems.append(f"{where}.note: say for each part of the text of the phase where it goes (a phase, a criterion, or "
+                            f"none and why); not named: {', '.join(f'({number})' for number in open_parts)}")
         if len(problems) == before:
             rows.append({**item, "requirement": item["requirement"].strip(), "criteria": criteria, "checks": checks})
     for item in wanted(state):
         if not any(_begins(row["requirement"], item["id"]) for row in rows):
             what = "answer to" if item["source"] == "answer" else "requirement"
-            what = {"section": "section", "cell": "missing cell", "unplaced": "part of the text in no phase"}.get(str(item.get("kind")), what)
+            what = {"section": "section", "cell": "missing cell", "unplaced": "part of the text in no phase",
+                    "besides": "text of a phase"}.get(str(item.get("kind")), what)
             problems.append(f"report.coverage: the {what} {item['id']} is missing; start its row with {item['id']}")
     gaps = _gaps(problems, obj["gaps"], limit)
     marked = sum(1 for row in rows if row["status"] == "gap")

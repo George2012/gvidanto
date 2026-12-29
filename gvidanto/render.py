@@ -24,6 +24,7 @@ from gvidanto import models as model_rules
 from gvidanto import planchange, routing, zones
 from gvidanto.blocks import is_stop
 from gvidanto.clock import is_time, parse_time, shifted
+from gvidanto.plan import from_source
 from gvidanto.report import ACTOR_WORDS, final_text, summary_line
 from gvidanto.state import PERMISSION_KINDS, VIEW_NAMES
 from gvidanto.textutil import markdown, squeeze, table_cell, visible
@@ -1273,6 +1274,7 @@ def _plan_md(state: dict[str, Any]) -> str:
     lines += ["## Assumptions", ""] + _bullets(plan.get("assumptions"), "No assumption was made.") + [""]
     lines += ["## Phases", ""]
     phases = _phases(state)
+    taken = from_source(state, plan)
     if not phases:
         lines += ["The plan has no phase.", ""]
     for phase in phases:
@@ -1281,6 +1283,8 @@ def _plan_md(state: dict[str, Any]) -> str:
         lines += [
             f"### {_line(phase.get('id'))}: {_line(phase.get('title')) or 'untitled'}",
             "",
+            *([f"- Added from line {taken[phase['id']]['line']} of the supplied text, which does not mark it as a phase"]
+              if phase.get("id") in taken else []),
             f"- Result: {_line(phase.get('result')) or '-'}",
             f"- Boundaries: {_line(phase.get('boundaries')) or '-'}",
             f"- Depends on: {depends or 'no other phase'}",
@@ -1656,8 +1660,12 @@ def compact_plan(state: dict[str, Any]) -> str:
         f"Phases ({len(phases)}):",
     ]
     needed: list[str] = []
+    taken = from_source(state, plan)
     for number, phase in enumerate(phases, start=1):
+        place = taken.get(str(phase.get("id")))
         lines.append(f"{number}. {_line(phase.get('id'))} - {_line(phase.get('title')) or 'untitled'}")
+        if place is not None:
+            lines.append(f"   Added from the supplied text (line {place['line']}): it was not marked as a phase there")
         lines.append(f"   Result: {_line(phase.get('result')) or '-'}")
         depends = ", ".join(_line(item) for item in _list(phase.get("depends_on")) if _line(item))
         if depends:

@@ -236,6 +236,8 @@ def _show_plan(action: Mapping[str, Any], launcher_hint: str, session: str | Non
     return [
         "Show the user the plan in `inputs.compact`, the assumptions in `inputs.assumptions` when there are "
         "any, and the sentence in `inputs.next`. The full plan is the file `inputs.plan_file`.",
+        *(["Say of each phase in `inputs.added_from_source` that the supplied text did not mark it as a phase and that it was "
+           "added from the line named there."] if inputs.get("added_from_source") else []),
         "Showing the plan is not a question: do not wait for an approval and do not ask for one.",
         *_run(inputs.get("submit_args"), launcher_hint, session),
     ]

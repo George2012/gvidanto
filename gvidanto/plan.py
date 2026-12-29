@@ -10,7 +10,7 @@ phase, the last one included, are known before the first phase starts
 from __future__ import annotations
 
 import re
-from typing import Any, Sequence
+from typing import Any, Callable, Sequence
 
 from gvidanto import survey
 from gvidanto.errors import StateError, ValidationError
@@ -256,41 +256,60 @@ def read_as_text(state: dict[str, Any]) -> list[dict[str, Any]]:
     return [item for item in state["detection"].get("unread") or [] if item["kind"] in SOFT]
 
 
-def _names_phase(item: dict[str, Any], title: Any) -> bool:
-    """Whether a phase with this title is taken word for word from an entry that is no stage."""
-    free = item["kind"] in ("stage", "split", "section", "unplaced") or item["kind"] == "criteria" and item["stage"] is None
-    return free and _quotes(item["text"], title)
+def _places(item: dict[str, Any], title: Any) -> list[tuple[int, bool]]:
+    """Where an entry holds a heading, an item, a row or a title with exactly these words: the line, and whether the
+    owner has to agree because the source leaves it out of the work."""
+    said = squeeze(title) if isinstance(title, str) else ""
+    return [(line, key == "barred") for key in ("names", "barred") for line, name in item.get(key, []) if name == said]
 
 
-def from_source(state: dict[str, Any], plan: dict[str, Any]) -> dict[str, str]:
-    """The phases of a plan that are no stage of the supplied document but stand in it, with the entry that names each."""
+def _owner_asked(state: dict[str, Any], title: str) -> bool:
+    """Whether the owner answered a question of the Planner that names this phase."""
+    own = {item["id"] for item in state["planning"]["asked"]}
+    return any(
+        item["kind"] == "product" and item["id"] not in own and item["status"] == "resolved" and not item["answer"]["delegated"]
+        and _quotes(item["text"], title) for item in state["questions"])
+
+
+def from_source(state: dict[str, Any], plan: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """The phases of a plan that are no stage of the supplied document but stand in it: the entry and the line of each."""
     stages = {stage["id"] for stage in state["detection"].get("stages") or []}
     entries = state["detection"].get("unread") or []
     found = {}
     for phase in plan["phases"] if state["mode"] == "PLAN" else []:
-        item = next((item for item in entries if _names_phase(item, phase["title"])), None)
-        if phase["id"] not in stages and item is not None:
-            found[phase["id"]] = item["id"]
+        place = next(((item["id"], line) for item in entries for line, _ in _places(item, phase["title"])), None)
+        if phase["id"] not in stages and place is not None:
+            found[phase["id"]] = {"entry": place[0], "line": place[1]}
     return found
 
 
-def _out_of_place(item: dict[str, Any], before: list[dict[str, Any]], after: list[dict[str, Any]]) -> bool:
-    """Whether a phase taken from an entry stands on the wrong side of a stage of the source."""
-    if "place" in item or not item.get("line"):
-        return False  # it comes from another text, which has no order among these stages
-    last = item.get("last", item["line"])
-    return any(stage.get("line", 0) > last for stage in before) or any(0 < stage.get("line", 0) < item["line"] for stage in after)
+def source_text(state: dict[str, Any], phase: dict[str, Any]) -> str | None:
+    """What the supplied document says about a phase besides its title and its criteria, word for word."""
+    if state["mode"] != "PLAN":
+        return None
+    stage = next((stage for stage in state["detection"].get("stages") or [] if stage["id"] == phase["id"]), None)
+    if stage is not None:
+        return stage.get("text")
+    entry = from_source(state, {"phases": [phase]}).get(phase["id"])
+    return next((item["text"] for item in state["detection"]["unread"] if entry and item["id"] == entry["entry"]), None)
+
+
+def _out_of_place(line: int, before: list[dict[str, Any]], after: list[dict[str, Any]]) -> bool:
+    """Whether a phase taken from a line stands on the wrong side of a stage of the source."""
+    return any(stage.get("line", 0) > line for stage in before) or any(0 < stage.get("line", 0) < line for stage in after)
 
 
 def _check_preservation(
     problems: list[str], stages: list[dict[str, Any]], raw_phases: list[Any], *, titles: bool = False,
-    unread: Sequence[dict[str, Any]] = (),
+    unread: Sequence[dict[str, Any]] = (), called_text: Sequence[str] = (), agreed: Callable[[str], bool] = lambda title: False,
 ) -> None:
     """A supplied plan keeps its stages, their order and their criteria; with ``titles`` (plan mode fixed) their names.
 
     ``unread`` is what the module did not understand in the source. A phase
     or a criterion the Planner takes from there word for word belongs to the
-    source as well; everything else that was not supplied is refused.
+    source as well; everything else that was not supplied is refused. What
+    the source leaves out of the work, and what the owner called text
+    (``called_text``), becomes no phase unless the owner ``agreed``.
     """
     expected = [stage["id"] for stage in stages]
     by_id: dict[str, dict[str, Any]] = {}
@@ -309,13 +328,21 @@ def _check_preservation(
         if identifier in expected:
             continue
         title = by_id[identifier].get("title")
-        named = [item for item in unread if _names_phase(item, title)]
-        at = found.index(identifier)
-        if named and all(_out_of_place(item, [stage for stage in stages if stage["id"] in found[:at]],
-                                       [stage for stage in stages if stage["id"] in found[at:]]) for item in named):
+        named = [(line, barred, "place" in item) for item in unread for line, barred in _places(item, title)]
+        name, at = squeeze(str(title)), found.index(identifier)
+        if named and (all(barred for _, barred, _ in named) or name in called_text) and not agreed(name):
             problems.append(
-                f"stage {identifier}: out of order; {squeeze(str(title))!r} stands at line {named[0]['line']} of the supplied "
-                "text, so the phase has its place among the stages there"
+                f"stage {identifier}: {name!r} is no phase: "
+                + ("the owner called it text" if name in called_text else "the supplied plan leaves it out of the work")
+                + "; ask the owner about it by its name (questions) before you make a phase of it"
+            )
+        # The lines of another text have no order among these stages.
+        if named and all(not free and _out_of_place(line, [stage for stage in stages if stage["id"] in found[:at]],
+                                                    [stage for stage in stages if stage["id"] in found[at:]])
+                         for line, _, free in named):
+            problems.append(
+                f"stage {identifier}: out of order; {name!r} stands at line {named[0][0]} of the supplied text, so the phase "
+                "has its place among the stages there"
             )
         if not named:
             problems.append(
@@ -514,7 +541,9 @@ def validate_plan(
     if state["mode"] == "PLAN" and keep_stages:
         _check_preservation(problems, _source_stages(state), raw_phases if isinstance(raw_phases, list) else [],
                             titles=state["planning"]["mode"] == "fixed",
-                            unread=state["detection"].get("unread") or [])
+                            unread=state["detection"].get("unread") or [],
+                            called_text=state["detection"].get("called_text") or [],
+                            agreed=lambda title: _owner_asked(state, title))
 
     if problems:
         raise ValidationError("the plan is not valid", problems=problems)

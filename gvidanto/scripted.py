@@ -317,7 +317,8 @@ def plan_review(inputs: Mapping[str, Any]) -> dict[str, Any]:
         if phase is None and item.get("kind"):
             # A section read as text: this script wrote no plan with work in one.
             rows.append({"requirement": f"{item['id']}: {item['text']}", "source": item["source"], "status": "none",
-                         "phase": None, "criteria": [], "checks": [], "note": "it asks for nothing of its own"})
+                         "phase": None, "criteria": [], "checks": [],
+                         "note": "it asks for nothing of its own" + (f": (1) to ({item['parts']})" if "parts" in item else "")})
             continue
         row(f"{item['id']}: {item['text']}", item["source"], phase, criteria)
     for phase in phases:

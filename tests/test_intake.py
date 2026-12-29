@@ -21,7 +21,7 @@ from typing import Any
 import _support
 from _support import FakeRunner, Reply, git_args, real_git
 
-from gvidanto import intake, plan as planning, planflow, planreview, proc, stagewords, state
+from gvidanto import briefs, intake, plan as planning, planflow, planreview, proc, stagewords, state
 from gvidanto.errors import SourceMissing, ToolMissing, ValidationError
 
 EXAMPLE_TABLE = """The plan for the report export:
@@ -518,6 +518,7 @@ class StageTest(unittest.TestCase):
                         "title": "CSV generation",
                         "criteria": ["The header is kept for an empty result", "Foreign rows are excluded"],
                         "line": 5,
+                        "text": HEADINGS_EN.partition("## Phase 1: CSV generation\n")[2].partition("## Phase 2")[0].strip("\n"),
                     },
                     {"id": "P2", "label": "Phase 2", "title": "Download", "criteria": [], "line": 12, "text": "Add the button to the report screen."},
                 ],
@@ -1012,7 +1013,9 @@ class UnreadCriteriaTest(unittest.TestCase):
             "The rest is prose.\n<!-- hidden\nas well -->\n")
         self.assertEqual([stage.criteria for stage in found.stages], [["a"], ["b"]])
         self.assertEqual(([(item["kind"], item["text"]) for item in found.unread], found.ambiguous),
-                         ([("unplaced", "in no phase: Phase | Days; Total | 3"), ("section", "Notes: - only EUR | - later")], []))
+                         ([("unplaced", "in no phase: Phase | Days; Total | 3"), ("besides", "besides its title and criteria, "
+                            "phase P1 says: (1) #### Notes | - only EUR | - later"), ("besides", "besides its title and "
+                            "criteria, phase P2 says: (1) The rest is prose. | <!-- hidden | as well -->")], []))
         self.assertEqual([line for line in found.evidence if "passed over" in line], [
             "line 5: passed over: the row 'Total' adds up the others and is no stage",
             "lines 11 to 12: passed over: stands under 'Notes' among the criteria",
@@ -1326,7 +1329,8 @@ class CorpusTest(unittest.TestCase):
                 full = {"project_id": "p", "plan_version": 1, "verdict": "PASS", "gaps": [], "coverage": [
                     {"requirement": f"{item['id']}: {item['text']}", "source": "plan", "status": "covered",
                      "phase": run["plan"]["phases"][0]["id"],
-                     "criteria": [run["plan"]["phases"][0]["criteria"][0]["id"]], "checks": [], "note": None} for item in wanted]}
+                     "criteria": [run["plan"]["phases"][0]["criteria"][0]["id"]], "checks": [],
+                     "note": f"(1) to ({item['parts']}): covered" if "parts" in item else None} for item in wanted]}
                 planreview.validate_review(full, state=run)
                 rows = [item["id"] for item in wanted if self._in(part, item["text"])]
                 holders = [stage for stage in found.stages if self._in(part, f"{stage.label} {stage.title} {stage.body}")]
@@ -1345,9 +1349,9 @@ class CorpusTest(unittest.TestCase):
                     self.assertTrue(any(stage.id in problem for problem in problems))
                 # What is in no phase can be made one, at its place and nowhere else.
                 item = next((item for item in found.unread if item["kind"] == "unplaced"), None)
-                if found.mode == "PLAN" and item is not None and "above the phases" not in item["text"] and "last" not in item:
+                if found.mode == "PLAN" and item is not None and item.get("names") and "last" not in item:
                     repaired += 1
-                    title = item["text"].partition(": ")[2]
+                    title = item["names"][0][1]
                     lines = [stage.line for stage in found.stages]
                     for at in range(len(lines) + 1):
                         problems, new = [], {"id": "Extra", "title": title, "criteria": []}
@@ -1356,7 +1360,48 @@ class CorpusTest(unittest.TestCase):
                         fits = all(line <= item["line"] for line in lines[:at]) and all(line >= item["line"] for line in lines[at:])
                         self.assertEqual(not problems, fits, problems)
         self.assertGreater(tried, 400)
-        self.assertGreater(repaired, 20)
+        self.assertGreater(repaired, 10)
+
+    #: What no rule reads as a title, with "Barn rehearsal" in it: it is the text of the phase before.
+    QUIET_FORMS = {
+        "bold lead with text": "**Barn rehearsal:** we try it with growers for a week.",
+        "sentence": "After that there is the Barn rehearsal, done when no booking is lost.",
+        "more than eight words": "Barn rehearsal with twelve growers from the northern valley over two weekends\n\n- no lost booking",
+        "lower case": "then the Barn rehearsal\n\n- no lost booking",
+        "code": "```\nBarn rehearsal\n- no lost booking\n```",
+        "quotation": "> Barn rehearsal\n>\n> - no lost booking",
+        "definition": "Barn rehearsal\n: no lost booking",
+        "bold item": "- **Barn rehearsal**\n  - no lost booking",
+    }
+
+    def test_the_text_of_a_phase_is_never_silent(self) -> None:
+        """It is in a question or in a row the check of the plan has to give, and whole in the brief of the phase."""
+        with open(Path(__file__).with_name("plan_corpus.json"), encoding="utf-8") as handle:
+            corpus = json.load(handle)
+        tried = held = 0
+        for entry in corpus:
+            whole = intake.detect(entry["text"], from_plan_flag=True)
+            lines = entry["text"].replace("\r", "").split("\n")
+            if len(whole.stages) < 2 or whole.stages[1].line <= whole.stages[0].line or "|" in lines[whole.stages[1].line - 1]:
+                continue
+            place = whole.stages[1].line - 1
+            for form, part in self.QUIET_FORMS.items():
+                text = "\n".join([*lines[:place], "", part, "", *lines[place:]])
+                with self.subTest(document=entry["name"], form=form):
+                    tried += 1
+                    found = intake.detect(text, from_plan_flag=True)
+                    asked, rows = self._shown(found)
+                    self.assertTrue("Barn rehearsal" in asked or "Barn rehearsal" in rows, rows)
+                    run = self._run(found)
+                    for stage in found.stages if found.mode == "PLAN" else []:
+                        if "Barn rehearsal" not in stage.body:
+                            continue
+                        held += 1
+                        phase = next(phase for phase in run["plan"]["phases"] if phase["id"] == stage.id)
+                        said = " ".join([*briefs._source_says(run, phase), *(item["text"] for item in phase["criteria"])])
+                        self.assertIn("Barn rehearsal", said)
+        self.assertGreater(tried, 1500)
+        self.assertGreater(held, 1000)
 
     #: Documents 0.4.0 read as a plan that are read in another way now, and why.
     CHANGED = {
@@ -1413,6 +1458,10 @@ class CorpusTest(unittest.TestCase):
         questions = [question["text"] for question, _ in planflow.section_questions(run)]
         one = planflow.stage_question(run)
         rows = [item["text"] for item in planreview.wanted(run)]
+        for peer in run["detection"].get("peers", []):  # as a phase and as text it has the same name in a row
+            inside = {"stages": [peer["stage"]], "unread": [{"id": "U1", **item} for item in peer.get("inside", [])]}
+            as_phase = [item["text"] for item in planreview.wanted({**run, "detection": inside})]
+            rows += as_phase
         run["detection"]["unread"] = run["detection"].get("alternative_unread") or []
         return "\n".join([*questions, *([one["text"]] if one is not None else [])]), "\n".join(
             [*rows, *(item["text"] for item in planreview.wanted(run))])

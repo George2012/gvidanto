@@ -203,6 +203,7 @@ SECTIONS = NEUTRAL | _folded({
     "see also", "related work", "related documents", "history", "status", "current state", "current situation",
     "conclusion", "next steps", "later", "ideas", "nice to have", "order", "why this order", "priorities",
     "acknowledgements", "license", "agenda", "attachments", "in scope", "about", "description", "details",
+    "automated verification", "manual verification", "automated checks", "manual checks", "automated", "manual",
     "current state analysis", "desired end state", "what we're not doing", "what we’re not doing", "what we are not doing",
     "what we do not do", "what this does not cover", "principles", "guiding principles", "design principles", "ground rules",
     "decision log", "decisions log", "decision record", "change log", "changelog", "governance", "performance considerations",
@@ -320,6 +321,20 @@ SECTIONS = NEUTRAL | _folded({
     "成功指標", "テスト戦略", "次のステップ", "ステータス", "未解決の質問", "未決事項", "質問", "課題", "注意事項", "成果物", "現状分析", "現状", "望ましい状態",
     "あるべき姿", "やらないこと", "行わないこと", "原則", "決定ログ", "決定記録", "ガバナンス", "進め方", "働き方", "アプローチ",
 })
+#: Headings of what is no part of the work.
+NEGATIVE = _folded({
+    "non-goals", "non goals", "nongoals", "out of scope", "not in scope", "what we're not doing", "what we’re not doing",
+    "what we are not doing", "what we do not do", "what this does not cover", "not included", "excluded", "exclusions",
+    "not in this release", "won't do", "won’t do", "not doing", "later", "future work", "nice to have", "deferred", "parked",
+    "nicht-ziele", "nicht im umfang", "nicht enthalten", "was wir nicht tun", "was wir nicht machen", "ausgeschlossen",
+    "no objetivos", "fuera de alcance", "fuera del alcance", "qué no haremos", "lo que no haremos", "lo que no hacemos",
+    "excluido", "não objetivos", "fora do escopo", "fora do âmbito", "o que não faremos", "o que não vamos fazer", "excluído",
+    "non obiettivi", "fuori ambito", "cosa non facciamo", "cosa non faremo", "escluso", "non-objectifs", "hors périmètre",
+    "ce que nous ne faisons pas", "ce que nous ne ferons pas", "exclu", "poza zakresem", "czego nie robimy",
+    "czego nie zrobimy", "nie-cele", "wykluczone", "не цели", "нецели", "не входит", "вне рамок", "чего мы не делаем",
+    "что мы не делаем", "исключено", "не цілі", "поза межами", "чого ми не робимо", "що ми не робимо", "не входить",
+    "виключено", "非目标", "不在范围内", "我们不做什么", "不做的事", "排除", "対象外", "スコープ外", "やらないこと", "行わないこと", "除外",
+})
 #: What stands among criteria and is certainly none: it is passed over there, and the evidence names it.
 QUIET = _folded({
     "note", "notes", "owner", "owners", "estimate", "estimates", "duration", "references", "links", "примечание",
@@ -378,6 +393,6 @@ ACTUAL = re.compile(
 )
 
 __all__ = [
-    "ACTUAL", "ALL", "CJK_LAST", "CJK_NUMBERS", "CJK_WORDS", "CRITERIA_WORDS", "DEFECT", "EXPECTED", "LAST", "NEUTRAL", "NO_NAMES", "ORDINALS", "ORDINAL_WORDS",
+    "ACTUAL", "ALL", "CJK_LAST", "CJK_NUMBERS", "CJK_WORDS", "CRITERIA_WORDS", "DEFECT", "EXPECTED", "LAST", "NEGATIVE", "NEUTRAL", "NO_NAMES", "ORDINALS", "ORDINAL_WORDS",
     "QUIET", "SECTIONS", "REPRODUCE", "STAGE_WORDS", "STEP_WORDS", "STRONG_NAMES", "TASK_HEADERS", "TITLE_HEADERS", "TOTALS", "WEAK_FAMILIES", "WEAK_NAMES", "cjk_number",
 ]
