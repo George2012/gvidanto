@@ -752,8 +752,9 @@ class HeartbeatTest(unittest.TestCase):
 
     def test_many_short_programs_give_a_beat_between_them(self) -> None:
         beats: list[int] = []
+        until = time.monotonic() + 4 * proc.BEAT_SECONDS  # by the clock: how many programs that takes differs
         with proc.heartbeat(lambda: beats.append(1)):
-            for _ in range(6):
+            while time.monotonic() < until:
                 proc.run([sys.executable, "-c", "pass"], timeout=30.0)
         self.assertTrue(beats)
 
