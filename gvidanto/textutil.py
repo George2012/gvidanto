@@ -62,9 +62,14 @@ _NAMES = (
     r"(?i:passw(?:or)?d|passphrase|api[_-]?key|secret[_-]?(?:access[_-]?)?key|client[_-]?secret|(?:access|auth)[_-]?token)"
 )
 #: What stands where a value belongs and is none: a place to fill in, a variable, a call, the name of a method to
-#: store passwords, an address, a word that says so.
+#: store passwords, an address, a word that says so, a reference into a store of secrets; and, as the whole value, the
+#: name of an algorithm for keys and signatures or a length (``8-64characters``).
 _NO_VALUE = (
-    r"(?![<$%{\[(/*]|https?:|(?i:argon2|sha-?[0-9]|pbkdf2|bcrypt|scrypt|md5|base64|oauth2|os\.|process\.)"
+    r"(?![<$%{\[(/*]|https?:|(?i:(?:vault|ssm|arn):"
+    r"|(?:(?:jwt[-_]?)?(?:hs|rs|es|ps)-?(?:256|384|512)|aes-?(?:128|192|256)(?:[-_]?(?:gcm|cbc|ctr|siv))?|(?:ed|x)25519|ed448"
+    r"|[0-9]{1,4}(?:-[0-9]{1,4})?[-_]?(?:(?:hex|random|ascii|alphanumeric)[-_]?)?(?:char(?:acter)?s?|bytes?|bits?|digits?))"
+    r"(?:[-_](?:hex|key|token|base64|long))?(?![^\s\"'\\,;]))"
+    r"|(?i:argon2|sha-?[0-9]|pbkdf2|bcrypt|scrypt|md5|base64|oauth2|os\.|process\.)"
     r"|[^\s\"'\\]{0,200}(?:\$\{|\{\{|\(|\[|<|(?i:change[_-]?me|example|placeholder|redacted|your|x{4}|\*{4}|password|secret"
     r"|token|api_?key|environ|getenv)))"
 )

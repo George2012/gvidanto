@@ -528,6 +528,131 @@ class InterleavedTest(HookScenario):
                     self.engine(session=TWO).resume()
                 self.assertIsNone(self.state()["limit"])
 
+    def noted(self, **changed: Any) -> Path:
+        """A run held for an agent by ONE, and the note its hook left when it could not save."""
+        self.setUp()
+        self.to_implement_as(ONE)
+        generation = self.state()["lease"]["generation"]
+        limitnote.write(self.root, **{"project": "demo-1", "session": ONE, "generation": generation, "at": self.clock(),
+                                      **changed})
+        return next((self.root / "run").glob("limit-note-*.json"))
+
+    def test_the_wait_of_a_noted_limit_counts_from_the_note(self) -> None:
+        at = json.loads(self.noted().read_text(encoding="utf-8"))["at"]
+        self.clock.advance(1800)
+        self.engine(session=TWO).step()
+        self.assertEqual(self.state()["limit"]["at"], at)
+        self.clock.advance(1900)  # the hour of the fixed rule is over since the note, not since the take-up
+        self.assertEqual(self.engine(session=TWO).continue_run().action["action"], "IMPLEMENT")
+        # The hour passed before anybody came: the first wake-up goes on at once.
+        self.noted()
+        self.clock.advance(6000)
+        self.assertEqual(self.engine(session=TWO).continue_run().action["action"], "IMPLEMENT")
+
+    def test_a_noted_time_is_never_ahead_and_never_before_the_lease(self) -> None:
+        self.noted(at="2031-01-01T00:00:00Z")
+        self.assertNotIn("2031", self.engine().status().text)
+        self.engine(session=TWO).step()
+        self.assertLessEqual(self.state()["limit"]["at"], self.clock())
+        self.setUp()
+        self.to_implement_as(ONE)
+        lease = self.state()["lease"]
+        self.assertTrue(self.engine(session=TWO)._record_limit(
+            None, scope="unknown", source="hook", session=ONE, generation=lease["generation"], project="demo-1",
+            at="2029-01-01T00:00:00Z"))
+        self.assertEqual(self.state()["limit"]["at"], lease["acquired_at"])
+
+    def test_a_note_that_is_over_goes_with_the_next_command(self) -> None:
+        def killed_before_the_removal() -> None:
+            self.setUp()
+            self.to_implement_as(ONE)
+            with mock.patch.object(limitnote, "remove"):
+                self.assertEqual(self.fire("stop-failure", error="rate_limit")["done"], "limit_recorded")
+
+        def lease_ended() -> None:
+            self.noted()
+            self.clock.advance(leases_module.AGENT_SECONDS * 2)
+
+        for name, made in {
+            "the hook was killed after its save": killed_before_the_removal, "the lease ended": lease_ended,
+            "another session": lambda: self.noted(session="gone-session"),
+            "another run": lambda: self.noted(session="gone-session", project="demo-9"),
+        }.items():
+            with self.subTest(name):
+                made()
+                self.assertTrue(limitnote.any_left(self.root))
+                before = len(self.names("limit_recorded"))
+                self.engine(session=TWO if made in (lease_ended, killed_before_the_removal) else ONE).step()
+                self.assertFalse(limitnote.any_left(self.root))
+                self.assertEqual(len(self.names("limit_recorded")), before)
+
+    def test_closing_a_run_removes_its_notes_and_no_other(self) -> None:
+        self.noted()
+        limitnote.write(self.root, project="demo-1", session="gone-session", generation=1, at=self.clock())
+        limitnote.write(self.root, project="demo-9", session=TWO, generation=1, at=self.clock())
+        self.engine(session=TWO).archive({"quote": "Close it."})
+        self.assertEqual([json.loads(path.read_text(encoding="utf-8"))["project"]
+                          for path in (self.root / "run").glob("limit-note-*.json")], ["demo-9"])
+
+    def test_a_damaged_note_breaks_no_command_and_goes(self) -> None:
+        for name, raw in {
+            "nested": b"[" * 200_000, "huge": b" " * 3_000_000 + b"{}", "not UTF-8": b"\xff\xfe", "empty": b"",
+            "a long number": b"9" * 4000, "another shape": b'{"at": 1}',
+        }.items():
+            with self.subTest(name):
+                self.noted().write_bytes(raw)
+                self.assertEqual(self.engine(session=TWO).status().action["action"], "IMPLEMENT")
+                with self.assertRaises(LeaseHeld):
+                    self.engine(session=TWO).resume()
+                self.assertFalse(limitnote.any_left(self.root))
+                self.assertIsNone(self.state()["limit"])
+
+    def test_what_is_no_plain_file_of_the_module_stays_and_is_not_read(self) -> None:
+        def directory(path: Path) -> None:
+            path.mkdir()
+
+        def link(path: Path) -> None:
+            target = self.root / "elsewhere.json"
+            target.write_text(json.dumps({"project": "demo-1", "session": ONE, "at": self.clock(),
+                                          "generation": self.state()["lease"]["generation"]}), encoding="utf-8")
+            try:
+                path.symlink_to(target)
+            except OSError:
+                self.skipTest("no links here")
+
+        for make in (directory, link):
+            with self.subTest(make.__name__):
+                path = self.noted()
+                path.unlink()
+                make(path)
+                self.assertNotIn("reported a usage limit", self.engine(session=TWO).status().text)
+                with self.assertRaises(LeaseHeld):
+                    self.engine(session=TWO).resume()
+                self.assertEqual(self.engine(session=ONE).step().action["action"], "IMPLEMENT")
+                self.engine(session=ONE).archive({"quote": "Close it."})
+                self.assertTrue(path.exists())
+        path = self.noted()
+        other = path.with_name("limit-note-mine.json")
+        path.rename(other)
+        self.engine(session=ONE).step()
+        self.assertTrue(other.exists())
+
+    def test_the_record_itself_checks_the_run(self) -> None:
+        """The run is closed and the next one started after the hook read it and before the record reads it."""
+        self.setUp()
+        self.to_implement_as(ONE)
+        hooked = self.engine(session=ONE)
+        real = hooked._record_limit
+
+        def record(*given: Any, **options: Any) -> bool:
+            self.engine(session=ONE).archive({"quote": "Close it."})
+            self.note(self.engine(session=ONE).start({"text": "List the reports", "simulate": True, "project": "demo-2"}))
+            return real(*given, **options)
+
+        with mock.patch.object(hooked, "_record_limit", record):
+            self.assertEqual(hooked.hook_stop_failure("rate_limit"), "ignored")
+        self.assertEqual([self.store().load(name)["limit"] for name in ("demo-1", "demo-2")], [None, None])
+
     def test_the_event_is_about_one_run_and_not_the_next_one_of_the_session(self) -> None:
         """The session closes the run and starts another: the generation is 1 again, and nothing is limited."""
         def next_run() -> None:
@@ -847,6 +972,20 @@ class ServiceBranchTest(StorageScenario):
                         fresh.resume(None)
                     self.assertEqual(self.manager(self.project, TWO).step().action["action"], "NONE")
                 self.assertEqual(fresh.resume(None).action["action"], "SURVEY")
+
+    def test_an_orphan_note_costs_no_call_to_the_remote(self) -> None:
+        self.manager(self.project, ONE).start(self.REQUEST, local_remote_push=True)
+        root = self.project / ".gvidanto"
+
+        def calls() -> int:
+            since = len(self.runner.calls)
+            self.manager(self.project, ONE).step()
+            return len(self.remote_calls(since))
+
+        usual = calls()
+        limitnote.write(root, project="demo-1", session="gone-session", generation=1, at=self.clock())
+        self.assertEqual(calls(), usual)
+        self.assertFalse(limitnote.any_left(root))
 
     @unittest.skipUnless(hasattr(os, "fork"), "the second process is made with fork")
     def test_a_save_of_another_process_with_its_fetch_and_push_is_waited_for(self) -> None:

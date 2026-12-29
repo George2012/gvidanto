@@ -1543,7 +1543,8 @@ store, the hook waits and records the limit on what stands then, as long as
 the session still holds the same lease of the same run. When it cannot within
 30 seconds, or is ended in the middle, a note of it stays in
 `.gvidanto/run/`: the status says so, and the next command of another session
-(`/gvidanto:resume`, or a wake-up) records it, which gives the run free. A
+(`/gvidanto:resume`, or a wake-up) records it with the time of the note,
+which gives the run free. A
 command of the session itself drops the note, because it goes on. An event of a session that lost the lease - it expired, or another session
 took the run over, which moves the generation of the lease - is ignored. A
 late `StopFailure` of the session that still holds the lease is therefore
