@@ -788,6 +788,8 @@ class ExecutionTest(Base):
             ("voided", {"round": -1, "findings": [], "free": 0, "found": 0}, ".voided.round:"),
             ("voided", {"round": 0, "findings": [], "free": 0, "found": -1}, ".voided.found:"),
             ("voided", {"round": 1, "findings": [{"id": "R1"}], "free": 0, "found": 1}, ".voided.findings:"),
+            ("voided", {"round": 1, "findings": [{"sha": "a", "about": [], "given": 1, "finding": {"id": "V1-R1"}}],
+                        "free": 0, "found": 1}, ".voided.findings:"),
             ("accepted", True, ".accepted:"),
             ("accepted", {"stop": "loop", "n": 1, "head": "a" * 40}, ".accepted:"),
             ("accepted", {"stop": "checks_unreported", "n": 0, "head": "a" * 40}, ".accepted:"),

@@ -1395,11 +1395,12 @@ def review(state: dict[str, Any], phase_id: str, paths: Mapping[str, Any]) -> st
         lines += [
             "## Findings of the Reviewer before you",
             "",
-            "That Reviewer could not judge the whole commit, or the plan of the phase changed after the report, but "
-            "found these blocking faults. They stand until they are "
+            "That Reviewer could not judge the whole commit, or the plan or the commit of the phase changed after the "
+            "report, but found these blocking faults. They stand until they are "
             "fixed or an expert decides them. Check each one yourself and answer each in `carried`: whether it holds, "
-            "with your evidence. You cannot pass the commit with one that holds, and what you say against one goes to "
-            "the Implementer and the experts; it does not remove it.",
+            "with your evidence. You cannot pass the commit with one that holds. When work that was asked for it came "
+            "since, it falls if you show that it does not hold any more; otherwise what you say against one goes to "
+            "the Implementer and the experts, and does not remove it.",
             "",
         ]
         for finding in standing:

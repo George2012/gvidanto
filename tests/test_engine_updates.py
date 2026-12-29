@@ -1897,6 +1897,13 @@ class AtAStopTest(Stops):
                 result = self.again()
                 self.assertEqual((result.action["action"], result.action["inputs"].get("head_sha")), ("REVIEW", sha))
                 self.assertEqual((self.record()["updates"]["held"], self.record()["pending_fix"]), (None, None))
+                if code != "update_conflict":  # there the review had passed: nothing is open
+                    with self.assertRaises(ValidationError) as caught:
+                        self.submit(result, report(result.action["inputs"]))
+                    self.assertIn("V1-R1", " ".join(caught.exception.problems))
+                    denied = [{"id": "V1-R1", "holds": False, "evidence": "the push of the owner repairs it"}]
+                    self.submit(result, {**report(result.action["inputs"]), "carried": denied})
+                    self.assertEqual((self.record()["stage"], self.state()["answers"]), ("DONE", []))
 
     def test_a_push_that_needs_a_word_asks_for_it_and_the_first_stop_is_not_forgotten(self) -> None:
         for code in self.STOPS:
@@ -1957,6 +1964,105 @@ class AtAStopTest(Stops):
         engine.github.get_pull = mock.Mock(side_effect=ServerError("HTTP 503", status=503))
         result = self.note(engine.answer("stop-phase", result.action["expected_revision"], {"quote": "stop"}))
         self.assertIn("could not be read", result.action["reason"])
+
+
+class OpenFindingTest(Stops):
+    """A push from outside does not take a blocking finding out of the hands of the Implementer or an expert."""
+
+    def with_whom(self, stage: str) -> Any:
+        self.setUp()
+        self.settings = FakeSettings({"limits.fix_rounds": 1} if stage == "ANALYZE" else {})
+        result = self.to_gate(stop_before_report=True)
+        result = self.submit(result, report(result.action["inputs"], "CHANGES_REQUESTED", [FINDING]))
+        if stage == "DISPUTE":
+            result = self.submit(result, disputed())
+        elif stage == "ANALYZE":
+            for number in range(3):
+                if self.record()["stage"] == "ANALYZE":
+                    break
+                write(Path(result.action["inputs"]["worktree"]) / "app.py", APP + BYE + f"# {number}\n")
+                result = self.submit(result, {"summary": "x", "findings": [{"id": "R1", "resolution": "fixed"}]})
+                result = self.submit(result, report(result.action["inputs"], "CHANGES_REQUESTED", [FINDING]))
+        self.assertEqual(self.record()["stage"], stage)
+        return result
+
+    def test_a_comment_from_outside_settles_nothing_by_itself(self) -> None:
+        for stage in ("FIX", "DISPUTE", "ANALYZE"):
+            for holds in (True, False):
+                with self.subTest(stage, holds=holds):
+                    self.with_whom(stage)
+                    self.outside_commit({"app.py": APP + BYE + "# a comment\n"})
+                    result = self.note(self.engine().resume())
+                    self.assertEqual(result.action["action"], "REVIEW", result.action)
+                    self.assertIn("V1-R1", Path(result.action["inputs"]["brief_file"]).read_text(encoding="utf-8"))
+                    with self.assertRaises(ValidationError) as caught:
+                        self.submit(result, report(result.action["inputs"]))
+                    self.assertIn("V1-R1", " ".join(caught.exception.problems))
+                    said = {"carried": [{"id": "V1-R1", "holds": holds, "evidence": "app.py, line 9"}]}
+                    verdict = ("CHANGES_REQUESTED", [dict(FINDING, id="R2", line=9)]) if holds else ()
+                    result = self.submit(result, {**report(result.action["inputs"], *verdict), **said})
+                    if holds:
+                        self.assertIn("V1-R1", [item["id"] for item in self.record()["open_findings"]])
+                    else:
+                        self.assertEqual(self.record()["stage"], "DONE", result.action)
+
+    def test_two_pushes_carry_it_twice(self) -> None:
+        self.with_whom("FIX")
+        self.outside_commit({"app.py": APP + BYE + "# one\n"})
+        self.note(self.engine().resume())
+        self.push_commit(name="app.py", text=APP + BYE + "# two\n")
+        real_git(self.project, "fetch", "--quiet", "origin", "+refs/heads/*:refs/remotes/origin/*")
+        result = self.note(self.engine().resume())
+        self.assertEqual(result.action["inputs"]["round"], 3)
+        with self.assertRaises(ValidationError):
+            self.submit(result, report(result.action["inputs"]))
+
+    def test_what_an_expert_rejected_is_not_asked_again(self) -> None:
+        self.setUp()
+        self.settings = FakeSettings({})
+        result = self.to_gate(stop_before_report=True)
+        other = {**FINDING, "id": "R2", "line": 40, "expected": "a docstring for bye", "impact": "no words on bye"}
+        result = self.submit(result, report(result.action["inputs"], "CHANGES_REQUESTED", [FINDING, other]))
+        both = [*disputed()["findings"], {"id": "R2", "resolution": "fixed"}]
+        result = self.submit(result, {**disputed(), "findings": both})
+        self.assertEqual(result.action["action"], "DISPUTE", result.action)
+        while result.action["action"] == "DISPUTE":  # a grave finding needs two experts
+            result = self.submit(result, expert_report(result.action["inputs"], "rejected"))
+        self.assertEqual(self.record()["pending_fix"]["findings"], ["R2"])
+        self.outside_commit({"app.py": APP + BYE + "# words on bye\n"})
+        result = self.note(self.engine().resume())
+        self.assertEqual([item["finding"]["expected"] for item in self.record()["voided"]["findings"]],
+                         ["a docstring for bye"])
+
+    def test_a_finding_an_expert_upheld_wrongly_has_ways_out_that_are_named_and_work(self) -> None:
+        def stuck() -> Any:
+            result = self.stop_at("dispute_unsettled")
+            self.assertNotIn("push a commit of your own", result.action["inputs"]["recommendation"])
+            for _ in range(2):  # the owner says fix, and there is nothing to change
+                result = self.note(self.engine().answer("fix", result.action["expected_revision"], {"quote": "fix it"}))
+                result = self.submit(result, disputed("there is nothing to change"))
+                self.assert_stop(result, "dispute_unsettled")
+                said = result.action["inputs"]["recommendation"]
+                for words in ("push a commit of your own", "stop-phase", "accept", "change of the plan does not end"):
+                    self.assertIn(words, said)
+            return result
+
+        stuck()
+        self.outside_commit({"app.py": APP + BYE + "# bye is covered by tests/test_bye.py\n"})
+        result = self.note(self.engine().resume())
+        self.submit(result, {**report(result.action["inputs"]), "carried": [
+            {"id": "V1-R1", "holds": False, "evidence": "tests/test_bye.py calls bye"}]})
+        self.assertEqual(self.record()["stage"], "DONE")
+
+        stuck()
+        self.merge()
+        result = self.note(self.engine().resume())
+        self.note(self.engine().answer("accept", result.action["expected_revision"], {"quote": "I looked at it"}))
+        self.assertEqual(self.record()["stage"], "DONE")
+
+        result = stuck()
+        self.note(self.engine().answer("stop-phase", result.action["expected_revision"], {"quote": "stop"}))
+        self.assertEqual(self.record()["stage"], "STOPPED")
 
 
 class ChangedPlanAtAStopTest(Replan, Stops):

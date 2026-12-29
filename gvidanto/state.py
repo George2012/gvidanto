@@ -231,7 +231,7 @@ _PHASE_EXEC_KEYS = {
 #: commit it was found on and the criteria it is about), and how many extra review rounds the phase got for a
 #: change nobody approved (``free``).
 _VOIDED_KEYS = {"round", "findings", "free", "found"}
-_VOIDED_FINDING_KEYS = {"sha", "about", "finding"}
+_VOIDED_FINDING_KEYS = {"sha", "about", "finding", "given"}
 #: What a phase keeps of changes from outside (``gvidanto.updating``): ``count`` of updates in a row, the update
 #: under way (``active``), the published commit a rebased branch has to replace (``published``), the last pair of
 #: head and base that passed its review when only documents came in since (``unchanged``), what an expert was asked
@@ -884,7 +884,7 @@ def _check_phase_exec(problems: list[str], where: str, item: Any) -> None:
                 problems.append(f"{where}.voided.{key}: expected a number from 0")
         if not isinstance(voided["findings"], list) or not all(
             isinstance(one, dict) and set(one) == _VOIDED_FINDING_KEYS and isinstance(one["sha"], str)
-            and isinstance(one["about"], list) and all(isinstance(name, str) for name in one["about"])
+            and isinstance(one["given"], bool) and isinstance(one["about"], list) and all(isinstance(name, str) for name in one["about"])
             and isinstance(one["finding"], dict) and isinstance(one["finding"].get("id"), str)
             for one in voided["findings"]
         ):

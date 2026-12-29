@@ -113,15 +113,35 @@ def waiting(record: Mapping[str, Any]) -> list[dict[str, Any]]:
 def carry_on(record: dict[str, Any], criteria: list[str]) -> None:
     """A commit from outside ends the round under way: its blocking findings go into the next one.
 
-    Those in the hands of the Implementer do not: like a fix of theirs, the
-    commit is reviewed as a whole. No review becomes void by it.
+    So do those the Implementer has to fix or an expert looks at. They were
+    asked for, so such a commit may be their fix (``given``): the next
+    Reviewer has to answer each one, and may say with evidence that it does
+    not hold any more. What an expert rejected is not asked again. No review
+    becomes void by it.
     """
-    if record["stage"] != "REVIEW":
-        return
-    found = open_blocking(record, criteria)
+    found = open_blocking(record, criteria) + _given(record, criteria)
     if found:
+        _number(found)
         record["voided"] = {**(record.get("voided") or {"round": 0, "free": 0}), "found": record["round"],
                             "findings": found}
+
+
+def _given(record: Mapping[str, Any], criteria: list[str]) -> list[dict[str, Any]]:
+    """The blocking findings of the last review that wait for a fix or for an expert."""
+    fix = record["pending_fix"] or {}
+    if record["stage"] not in ("FIX", "DISPUTE", "ANALYZE") or fix.get("source") != "review" or record["routing"] is None:
+        return []  # a run of an earlier version asks its Reviewer about no finding by name
+    wanted, disputes = fix.get("findings"), record["disputes"]
+    decided = (disputes["pending"] or {}).get("decided", [])
+    rejected = {item["finding"] for item in decided if item["outcome"] == "rejected"}
+    rejected |= {item["finding"] for item in disputes["contested"] if item["sha"] == record["head_sha"]}
+    return [
+        {"sha": record["head_sha"], "about": _names(item, criteria) if _breaks_criterion(item) else [], "given": True,
+         "finding": {key: copy.deepcopy(value) for key, value in item.items() if key != "checked"}}
+        for item in record["open_findings"]
+        if item.get("blocking") is True and item["id"] not in rejected and (
+            wanted is None or item["id"] in wanted or record["stage"] == "DISPUTE")
+    ]
 
 
 def brought(record: Mapping[str, Any], number: int | None = None) -> list[dict[str, Any]]:
@@ -133,7 +153,9 @@ def brought(record: Mapping[str, Any], number: int | None = None) -> list[dict[s
     report. Work the Implementer did on it is judged as a fix is: it falls
     when the Implementer made a commit after a brief that named it and the
     Reviewer that was asked says, with evidence, that it does not hold. With
-    any other commit it goes to the Implementer, who can dispute it.
+    any other commit it goes to the Implementer, who can dispute it. One that
+    was already with the Implementer or an expert may be fixed by a commit
+    from outside as well.
     """
     voided = record.get("voided")
     number = record["round"] if number is None else number
@@ -149,15 +171,20 @@ def brought(record: Mapping[str, Any], number: int | None = None) -> list[dict[s
 
 
 def _worked_on(record: Mapping[str, Any], item: Mapping[str, Any], head: str | None) -> bool:
-    """Whether the Implementer committed something up to ``head`` after a brief that named the finding ``item``."""
+    """Whether a commit up to ``head`` can be the fix of the finding ``item``.
+
+    One of the Implementer after a brief that named it, or, when it had been
+    given out for a fix, one from outside.
+    """
     since = item["sha"]
     names = [commit["sha"] for commit in record["commits"]]
     if since not in names or head not in names:
         return False
     # The same commit may be recorded twice: the last place counts for the start.
     first, last = len(names) - names[::-1].index(since), len(names) - names[::-1].index(head)
-    return any(commit["kind"] in ("implement", "fix") and not commit["adopted"]
-               and item["finding"]["id"] in commit.get("told", ())
+    return any((commit["kind"] in ("implement", "fix") and not commit["adopted"]
+                and item["finding"]["id"] in commit.get("told", ()))
+               or (item["given"] and commit["kind"] == "owner")
                for commit in record["commits"][first:last])
 
 
@@ -188,15 +215,24 @@ def open_blocking(record: Mapping[str, Any], criteria: list[str]) -> list[dict[s
         for item in entry["findings"]:
             if item.get("blocking") is not True:
                 continue
-            said = " ".join(str(item.get(key) or "") for key in ("impact", "expected", "reproduce"))
-            about = [name for name in criteria if re.search(rf"(?<![\w-]){re.escape(name)}(?![\w-])", said)]
+            about = _names(item, criteria)
             if not about and _breaks_criterion(item) and len(failed) == len(broken) == 1:
                 about = failed
             found.append({"sha": entry["head_sha"], "about": about if _breaks_criterion(item) else [],
-                          "finding": copy.deepcopy(item)})
+                          "given": False, "finding": copy.deepcopy(item)})
+    _number(found)
+    return found
+
+
+def _number(found: list[dict[str, Any]]) -> None:
     for number, item in enumerate(found, start=1):
         item["finding"]["id"] = f"V{number}-{item['finding']['id'].split('-')[-1]}"
-    return found
+
+
+def _names(finding: Mapping[str, Any], criteria: list[str]) -> list[str]:
+    """The criteria the words of a finding name."""
+    said = " ".join(str(finding.get(key) or "") for key in ("impact", "expected", "reproduce"))
+    return [name for name in criteria if re.search(rf"(?<![\w-]){re.escape(name)}(?![\w-])", said)]
 
 
 def _breaks_criterion(finding: Mapping[str, Any]) -> bool:
