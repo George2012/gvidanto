@@ -274,7 +274,7 @@ evidence of every finding are in [COVERAGE-0.5.0.md](COVERAGE-0.5.0.md).
 | --- | --- | --- |
 | P12-AC1 | Done (simulated) | Coverage, section 1: F01, F02, F03, F14, F15, F25 and the closed run. D-128 to D-133 |
 | P12-AC2 | Done (simulated, with real local Git) | Coverage, section 2: F04, F05, F09, F24. D-134 to D-139 |
-| P12-AC3 | Done but for one limit of F07 (simulated) | Coverage, sections 2 (F06) and 3: a phase named by a word outside the lists of the module, beside phases it knows, is left to the independent check of the plan. D-140 to D-146 |
+| P12-AC3 | Done (simulated) | Coverage, sections 2 (F06) and 3: a section beside the phases that no rule reads is asked about before the plan, or has to be named by the check of the plan. The forms that stay open are named in the row of F07. D-140 to D-146 |
 | P12-AC4 | Done (simulated) | Coverage, section 4: F16, F23, F29, F43 and the waits. D-147 to D-152 |
 | P12-AC5 | Done (roles simulated; the sandbox ran for real on Linux) | Coverage, section 5: F08, F13, F41, F42 and the Expert. D-153 to D-158 |
 | P12-AC6 | Done (Linux) | Coverage, section 6: F17 to F21, F38 to F40 and the doctor. D-161 to D-167 |
