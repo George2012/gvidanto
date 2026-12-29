@@ -42,6 +42,18 @@ def state_file(project_id: str) -> str:
     return f".gvidanto/projects/{project_id}/state.json"
 
 
+def gone_text(project_id: str, branch: str | None = None) -> str:
+    """The list names an active run, and nothing of its records is there."""
+    place = f".gvidanto/projects/{project_id}"
+    said = f"the list of runs names {project_id!r} as the active run, but its records in {place} are gone; nothing was changed. "
+    if branch is not None:
+        return said + (f"Put that directory back on the service branch {branch} from an earlier commit of the branch, "
+                       "then resume")
+    return said + (f"Put that directory back from a backup, then resume. Without one the run can only be closed "
+                   f"({CLOSE_IT}), which makes this checkout free for another task; its branches and pull requests "
+                   "stay as they are")
+
+
 def state_advice(project_id: str) -> str:
     """What to do about a state that cannot be read."""
     return (f"nothing was changed. The file is {state_file(project_id)}. Keep a copy of it, and put back the newest "
