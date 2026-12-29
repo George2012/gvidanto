@@ -184,9 +184,9 @@ class ReadingTest(PlanScenario):
         result = self.start("Carry out the plan", plan_file="docs/plan.md")
         self.assertEqual(result.action["action"], "ASK_OWNER")
         question, = result.action["inputs"]["questions"]
-        self.assertEqual((question["id"], question["recommended"]), ("M-stages", "phases"))
-        self.assertIn('"Phase 3: Launch"', question["text"])
-        planned = self.answer(result, {"M-stages": "phases"})
+        self.assertEqual((question["id"], question["recommended"]), ("M-reading-1", "split"))
+        self.assertIn("Phase 3: Launch", question["text"])
+        planned = self.answer(self.answer(result, {"M-reading-1": "split"}), {"M-reading-2": "right"})
         self.assertEqual(planned.action["action"], "PLAN")
         self.assertEqual([stage["id"] for stage in planned.action["inputs"]["stages"]], ["P1", "P2", "P3"])
         self.assertEqual(planned.action["inputs"]["answers"], [])  # no requirement of the product
@@ -212,7 +212,7 @@ class ReadingTest(PlanScenario):
 
     def test_the_owner_may_say_that_it_is_text(self) -> None:
         self.commit_plan(UNSURE)
-        result = self.answer(self.start("Carry out the plan", plan_file="docs/plan.md"), {"M-stages": "text"})
+        result = self.answer(self.start("Carry out the plan", plan_file="docs/plan.md"), {"M-reading-1": "right"})
         self.assertEqual([stage["id"] for stage in result.action["inputs"]["stages"]], ["P1", "P2"])
         self.assertIn("the page is online", result.action["inputs"]["stages"][1]["criteria"])
 
@@ -243,25 +243,18 @@ class ReadingTest(PlanScenario):
         whole["coverage"][5].update(status="none", note="it asks for nothing", phase=None, criteria=[], checks=[])
         self.assertEqual(self.submit(checked, whole).action["action"], "SHOW_PLAN")
 
-    def test_a_stage_that_names_several_may_be_split_word_for_word(self) -> None:
+    def test_a_line_that_names_several_phases_is_one_until_the_plan_says_otherwise(self) -> None:
         self.commit_plan(PLAN_FILE.replace("## Phase 2: Publish the notes", "## Phases 2 and 3: Publish the notes, Launch"))
-        result = self.answer(self.start("Carry out the plan", plan_file="docs/plan.md"), {"M-stages": "phases"})
-        self.assertEqual([stage["id"] for stage in result.action["inputs"]["stages"]], ["P1", "Phases-2-and-3"])
-        plan = source_plan_payload()
-        plan["phases"][1].update(id="Phases-2-and-3", criteria=[
-            {"id": "Phases-2-and-3-AC1", "text": "the notes name the new function", "origin": "source"}])
-        plan["phases"].append({"id": "P3", "title": "Launch", "result": "it is online", "boundaries": "none",
-                               "criteria": [{"id": "P3-AC1", "text": "it is online"}]})
-        other = copy.deepcopy(plan)
-        other["phases"][2]["title"] = "Party"
-        self.assert_refused(ValidationError, lambda: self.submit(result, other), "stage P3: the supplied plan has no such")
-        self.assertEqual(self.submit(result, plan).action["action"], "PLAN_REVIEW")
+        result = self.start("Carry out the plan", plan_file="docs/plan.md")
+        self.assertIn("close this run and start again with the changed plan", result.action["inputs"]["questions"][0]["text"])
+        result = self.answer(self.answer(result, {"M-reading-1": "split"}), {"M-reading-2": "right"})
+        self.assertEqual([stage["title"] for stage in result.action["inputs"]["stages"]], ["Add the farewell", "Publish the notes, Launch"])
 
     def test_a_goal_asks_it_in_its_one_survey(self) -> None:
         text = "Build a site.\n\n| Activity | Output |\n|---|---|\n| Discovery | Notes |\n| Design | Mock |\n| Launch | Page |\n"
         asked = self.submit(self.start(text), survey_payload())
-        self.assertEqual([item["id"] for item in asked.action["inputs"]["questions"]][:2], ["Q1", "M-stages"])
-        self.answer(asked, {"M-stages": "phases"})
+        self.assertEqual([item["id"] for item in asked.action["inputs"]["questions"]][:2], ["Q1", "M-reading-1"])
+        self.answer(asked, {"M-reading-1": "right"})
         state = self.state()
         self.assertEqual((state["mode"], [stage["id"] for stage in state["detection"]["stages"]]),
                          ("PLAN", ["Discovery", "Design", "Launch"]))

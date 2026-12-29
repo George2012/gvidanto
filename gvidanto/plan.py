@@ -312,43 +312,27 @@ def source_text(state: dict[str, Any], phase: dict[str, Any]) -> str | None:
     return next((item["text"] for item in state["detection"]["unread"] if entry and item["id"] == entry["entry"]), None)
 
 
+def confirmed(state: dict[str, Any]) -> bool:
+    """Whether the reading of the supplied plan is certain: exact, or confirmed by the owner. A run started by an earlier
+    version has none."""
+    return (state["detection"].get("reading") or {}).get("confirmed") in ("exact", "owner")
+
+
+def _names_it(title: str, source: str) -> bool:
+    """Whether a title is the one of the source, or its first part: "Harvest" of "Harvest. We pick the crop"."""
+    given, known = title.casefold().strip("*_` "), source.casefold().strip("*_` ")
+    return given == known or bool(given) and known.startswith(given) and re.match(r"[*_`]*\s*(?:[.:;,(\[/|–—]|-\s)", known[len(given):]) is not None
+
+
 def _out_of_place(line: int, before: list[dict[str, Any]], after: list[dict[str, Any]]) -> bool:
     """Whether a phase taken from a line stands on the wrong side of a stage of the source."""
     return any(stage.get("line", 0) > line for stage in before) or any(0 < stage.get("line", 0) < line for stage in after)
 
 
-def _belongs_to(
-    stage: dict[str, Any], number: int, agreed: dict[str, tuple[str, int | None]], found: list[str], kept: set[str]
-) -> tuple[str | None, bool]:
-    """The phase of the owner's yes that a criterion of a stage belongs to, and whether it stands directly at its name.
-
-    ``agreed`` has the title of each such phase and its line in the source,
-    or ``None`` where nothing but the text of the stage names it. A criterion
-    belongs to the last one that begins below the title of the stage and not
-    below the criterion. Without a line only the phase right behind the stage
-    (``found``: the phases in order) takes criteria, and only the last ones:
-    none that stands before one that is ``kept``.
-    """
-    at = stage.get("at")
-    lines = at if isinstance(at, list) and len(at) == len(stage["criteria"]) else None
-    if lines is not None:
-        above = [(line, name) for name, (_, line) in agreed.items() if line is not None and stage.get("line", 0) < line <= lines[number]]
-        if above:
-            line, name = max(above)
-            return name, lines[number] - line <= 1
-    behind = found[found.index(stage["id"]) + 1:][:1] if stage["id"] in found else []
-    said = " ".join([str(stage.get("text") or ""), *stage["criteria"]])
-    if behind and behind[0] in agreed:
-        title, line = agreed[behind[0]]
-        if (line is None or lines is None) and _quotes(said, title) and not any(
-                squeeze(text) in kept for text in stage["criteria"][number:]):
-            return behind[0], False
-    return None, False
-
-
 def _check_preservation(
     problems: list[str], stages: list[dict[str, Any]], raw_phases: list[Any], *, titles: bool = False,
     unread: Sequence[dict[str, Any]] = (), called_text: Sequence[str] = (), agreed: Callable[[str], bool] = lambda title: False,
+    settled: bool = False,
 ) -> None:
     """A supplied plan keeps its stages, their order and their criteria; with ``titles`` (plan mode fixed) their names.
 
@@ -357,9 +341,12 @@ def _check_preservation(
     source as well; everything else that was not supplied is refused. What
     the source leaves out of the work, and what the owner called text
     (``called_text``), becomes no phase unless the owner ``agreed``.
+
+    ``settled``: the reading of the source is exact or the owner confirmed
+    it. Then its phases are the plan's, with their titles, and no other one
+    is added on any ground: only a new reading the owner confirms adds one.
     """
     expected = [stage["id"] for stage in stages]
-    split: dict[str, tuple[str, int | None]] = {}  # the phases the owner said yes to, which take their criteria along
     by_id: dict[str, dict[str, Any]] = {}
     found: list[str] = []
     for phase in raw_phases:
@@ -375,11 +362,15 @@ def _check_preservation(
     for identifier in found:
         if identifier in expected:
             continue
+        if settled:
+            problems.append(
+                f"stage {identifier}: the reading of the supplied plan has no such phase; when a line of it begins one, return a "
+                "question with phase_line and the number of that line, and the owner is shown the reading with it"
+            )
+            continue
         title = by_id[identifier].get("title")
         named = [(line, barred, "place" in item) for item in unread for line, barred in _places(item, title)]
         name, at = squeeze(str(title)), found.index(identifier)
-        if isinstance(title, str) and agreed(name):
-            split[identifier] = (name, next((line for line, _, free in named if not free), None))
         if named and (all(barred for _, barred, _ in named) or name in called_text) and not agreed(name):
             problems.append(
                 f"stage {identifier}: {name!r} is no phase: "
@@ -424,18 +415,11 @@ def _check_preservation(
         name = squeeze(stage.get("title") or "")
         if titles and name and squeeze(str(phase.get("title") or "")) != name:
             problems.append(f"stage {stage['id']}: its title is {name!r}; the plan mode fixed keeps it as it is")
+        elif settled and name and not _names_it(squeeze(str(phase.get("title") or "")), name):
+            problems.append(f"stage {stage['id']}: its title in the supplied plan is {name!r}; keep it, or its words up to a sign "
+                            "that ends a part of it")
         wanted = [squeeze(entry) for entry in stage["criteria"]]
-        mine = texts(phase, None)
-        for number, text in enumerate(wanted):
-            owner, directly = _belongs_to(stage, number, split, found, mine) if split else (None, False)
-            if owner is not None and text in texts(by_id[owner], "source") and text not in mine:
-                continue  # the owner said that this part of the stage is a phase: its criterion went with it
-            if owner is not None and directly:
-                problems.append(
-                    f"stage {stage['id']}: the criterion {text!r} stands at {split[owner][0]!r} in the supplied text, which the "
-                    f"owner called a phase; it belongs to the phase {owner} alone, with origin source"
-                )
-                continue
+        for text in wanted:
             if text in texts(phase, "source"):
                 continue
             if text in texts(phase, None):
@@ -470,26 +454,6 @@ def _check_preservation(
                 )
 
 
-def _check_taken(problems: list[str], stages: list[dict[str, Any]], phases: list[Any], unread: Sequence[dict[str, Any]],
-                 agreed: Callable[[str], bool]) -> None:
-    """A criterion of a phase taken from the text has origin source only when the source says it."""
-    known = {stage["id"] for stage in stages}
-    source = [text for stage in stages for text in (*stage["criteria"], str(stage.get("text") or ""))]
-    source += [item["text"] for item in unread]
-    for phase in phases:
-        if not isinstance(phase, dict) or phase.get("id") in known or not isinstance(phase.get("criteria"), list) or not (
-                isinstance(phase.get("title"), str) and (agreed(squeeze(phase["title"])) or any(
-                    _places(item, phase["title"]) for item in unread))):
-            continue
-        for entry in phase["criteria"]:
-            if isinstance(entry, dict) and entry.get("origin") == "source" and not any(
-                    _quotes(text, entry.get("text")) for text in source):
-                problems.append(
-                    f"stage {phase.get('id')}: criterion {entry.get('id')!r} has origin source, but the supplied plan does not "
-                    "say it; mark it added or copy the source text exactly"
-                )
-
-
 def validate_plan(
     obj: Any, *, state: dict[str, Any], keep_stages: bool = True
 ) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
@@ -516,6 +480,7 @@ def validate_plan(
             where="plan.questions",
             require_reason=True,
             existing_ids=[item["id"] for item in state["questions"]],
+            lines=True,
         )
         if problems:
             raise ValidationError("the questions of the Planner are not valid", problems=problems)
@@ -619,16 +584,11 @@ def validate_plan(
             )
 
     if state["mode"] == "PLAN" and keep_stages:
-        def agreed(title: str) -> bool:
-            return _owner_agreed(state, title)
-
         _check_preservation(problems, _source_stages(state), raw_phases if isinstance(raw_phases, list) else [],
                             titles=state["planning"]["mode"] == "fixed",
                             unread=state["detection"].get("unread") or [],
                             called_text=state["detection"].get("called_text") or [],
-                            agreed=agreed)
-        _check_taken(problems, _source_stages(state), raw_phases if isinstance(raw_phases, list) else [],
-                     state["detection"].get("unread") or [], agreed)
+                            agreed=lambda title: _owner_agreed(state, title), settled=confirmed(state))
 
     if problems:
         raise ValidationError("the plan is not valid", problems=problems)

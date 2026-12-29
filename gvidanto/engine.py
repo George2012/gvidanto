@@ -1063,8 +1063,8 @@ class Engine(recovering.Recovery, Holding, PlanFlow, Evidence, Merging, Updating
             self.store.refuse_unlisted(read_only=True)
         try:
             plan_mode = resolved.planning()
-            detection = planflow.choose(planflow.read_plan(wanted["text"], plan_text), plan_mode["mode"],
-                                        explicit=plan_mode["explicit"])
+            found, source_text = planflow.read_plan(wanted["text"], plan_text)
+            detection = planflow.choose(found, plan_mode["mode"], explicit=plan_mode["explicit"])
             now = self.clock()
             project_id = wanted["project"] or make_project_id(wanted["text"], now)
             if self.store.exists(project_id) or project_id in self.store.read_index()["archived"]:
@@ -1073,7 +1073,7 @@ class Engine(recovering.Recovery, Holding, PlanFlow, Evidence, Merging, Updating
                 project_id=project_id,
                 request_text=wanted["text"],
                 mode=detection.mode,
-                detection=detection.to_dict(),
+                detection=planflow.with_reading(detection, source_text, file=source_text is plan_text),
                 target=target,
                 now=now,
                 host=host,

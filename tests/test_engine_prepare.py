@@ -686,7 +686,7 @@ class PlanModeTest(Scenario):
         request.setdefault("grants", self.grants)
         return self.start("Carry out the plan in docs/plan.md", plan_file="docs/plan.md", **request)
 
-    def test_complete_stages_and_rights_need_no_survey_and_no_question(self) -> None:
+    def test_complete_stages_and_rights_need_no_survey_and_one_word_about_the_reading(self) -> None:
         self.remember()
         result = self.start_plan()
         self.assertEqual((result.action["action"], result.state["mode"]), ("PLAN", "PLAN"))
@@ -717,7 +717,7 @@ class PlanModeTest(Scenario):
                 [("the notes name the new function", "source")],
             ],
         )
-        self.assertEqual(self.state()["questions"], [])
+        self.assertEqual([(item["id"], item["answer"]["choice"]) for item in self.state()["questions"]], [("M-reading-1", "right")])
 
     def test_a_right_of_the_last_phase_is_asked_before_the_first_phase(self) -> None:
         self.remember()

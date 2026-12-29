@@ -224,6 +224,11 @@ def _ask_owner(action: Mapping[str, Any], launcher_hint: str, session: str | Non
         "A question of kind permission takes only the choice `grant` or `refuse`, and only when the user "
         "said so for that right. Leaving technical decisions to you grants no right: never set `delegated` "
         "for a permission question.",
+        *(["`M-reading-...` shows how the user's plan was read. Show its text whole, every line of it, with the words in "
+           "quotes exactly as they are, and do not say yourself that it is right. Only the user confirms it: it is never `delegated`. When they name lines that are "
+           "phases or only text, leave `choice` out and write exactly `phase: 7, 12; text: 9` with those numbers as `text`; "
+           "the module shows the new reading once more."] if any(
+               str(item.get("id", "")).startswith("M-reading-") for item in inputs.get("questions", [])) else []),
         "Write the answers as JSON to the file `inputs.result_file`.",
         *_run(inputs.get("submit_args"), launcher_hint, session),
         "If the module refuses the answers, show the reason and ask the user again; do not change an answer "
