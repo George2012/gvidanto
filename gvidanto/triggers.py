@@ -31,6 +31,14 @@ _SIDE_ACTIVITY = frozenset({
     "assigned", "unassigned", "labeled", "unlabeled", "closed", "converted_to_draft", "locked", "unlocked",
     "review_requested", "review_request_removed", "milestoned", "demilestoned",
 })
+#: Events only a person sets off by hand, or that run inside another workflow, which counts itself. Every other
+#: event may follow a merge without anybody deciding it: the push of the merge and of a tag or branch by a program
+#: after it, the closing of the pull request and of issues it names, later pull requests, a schedule, a release,
+#: a deployment, a package, a status, another workflow, a call from outside.
+_BY_HAND = frozenset({
+    "workflow_dispatch", "workflow_call", "issue_comment", "label", "milestone", "discussion", "discussion_comment",
+    "watch", "fork", "gollum", "public", "member", "branch_protection_rule",
+})
 _WORKFLOW_FILE = re.compile(r"^\.github/workflows/[A-Za-z0-9._-]+\.ya?ml\Z")
 _TOP_KEY = re.compile(r"^(?P<key>[A-Za-z_][A-Za-z0-9_-]*|\"[A-Za-z_-]+\"|'[A-Za-z_-]+')\s*:(?:\s+(?P<rest>.*))?$")
 _KEY = re.compile(r"^(?P<key>[a-z_-]+)\s*:(?:\s+(?P<rest>.*))?$")
@@ -230,21 +238,36 @@ def read(text: str) -> dict[str, dict[str, list[str]] | None] | None:
         return None
 
 
+def _fits(pattern: str, name: str) -> str:
+    """Whether one pattern, without its ``!``, fits a branch name."""
+    if re.search(r"[?+\[\]!\\]", pattern):
+        return MAYBE
+    parts = re.split(r"(\*\*|\*)", pattern)
+    if re.fullmatch("".join({"**": ".*", "*": "[^/]*"}.get(part, re.escape(part)) for part in parts), name):
+        return YES
+    # For GitHub "**/" may also stand for nothing: "**/main" is "main" too.
+    return MAYBE if "**/" in pattern else NO
+
+
 def _matches(patterns: Sequence[str], name: str) -> str:
-    """Whether a branch name fits one of the patterns of a filter."""
-    unclear = False
+    """Whether a list of patterns takes a branch name: the last pattern that fits decides, ``!`` takes it out."""
+    answer = NO
     for pattern in patterns:
-        if re.search(r"[?+\[\]!\\]", pattern):
-            unclear = True
-            continue
-        parts = re.split(r"(\*\*|\*)", pattern)
-        regex = "".join({"**": ".*", "*": "[^/]*"}.get(part, re.escape(part)) for part in parts)
-        if re.fullmatch(regex, name):
-            # A later pattern with "!" may take the name out again.
-            return MAYBE if unclear or any("!" in item for item in patterns) else YES
-        # For GitHub "**/" may also stand for nothing: "**/main" is "main" too.
-        unclear = unclear or "**/" in pattern
-    return MAYBE if unclear else NO
+        out = pattern.startswith("!")
+        fits = _fits(pattern[1:] if out else pattern, name)
+        if fits == YES:
+            answer = NO if out else YES
+        elif fits == MAYBE and answer != (NO if out else YES):
+            # It may change the answer so far; where it could only repeat it, nothing becomes unclear.
+            answer = MAYBE
+    return answer
+
+
+def _left_out(patterns: Sequence[str], name: str) -> str:
+    """Whether a list of patterns to ignore leaves a branch name in. What ``!`` means there is not documented."""
+    if any(pattern.startswith("!") for pattern in patterns):
+        return MAYBE
+    return {YES: NO, NO: YES, MAYBE: MAYBE}[_matches(patterns, name)]
 
 
 def verdict(event: str, filters: Mapping[str, Sequence[str]] | None, *, branch: str, target: str | None) -> str:
@@ -257,14 +280,14 @@ def verdict(event: str, filters: Mapping[str, Sequence[str]] | None, *, branch: 
     if filters is None or not (pull or event == "push"):
         return MAYBE
     known = {"branches", "branches-ignore", "paths", "paths-ignore", *(("types",) if pull else ("tags", "tags-ignore"))}
-    if set(filters) - known:
-        return MAYBE
+    if set(filters) - known or any(name in filters and f"{name}-ignore" in filters for name in ("branches", "tags", "paths")):
+        return MAYBE  # GitHub refuses a filter together with its opposite: what it does then is not guessed
     answer = YES
     name = str(target) if pull else branch
     if "branches" in filters:
         answer = _matches(filters["branches"], name)
     elif "branches-ignore" in filters:
-        answer = {YES: NO, NO: YES, MAYBE: MAYBE}[_matches(filters["branches-ignore"], name)]
+        answer = _left_out(filters["branches-ignore"], name)
     elif not pull and ("tags" in filters or "tags-ignore" in filters):
         return NO  # a push of a branch starts nothing when only tags are named
     if "types" in filters:
@@ -276,6 +299,19 @@ def verdict(event: str, filters: Mapping[str, Sequence[str]] | None, *, branch: 
     if answer == YES and ("paths" in filters or "paths-ignore" in filters):
         return MAYBE
     return answer
+
+
+def may_run_after_merge(text: str | None) -> bool:
+    """Whether a workflow with this file may run, now or later, once it is on the target branch.
+
+    This is the question about cost, not about results: a schedule never
+    reports on the commit and starts paid minutes every night. No filter is
+    looked at, and what is not understood may run.
+    """
+    if text == "":
+        return False
+    events = read(text) if text is not None else None
+    return events is None or any(event not in _BY_HAND for event in events)
 
 
 #: How a workflow file is read: its text, ``""`` when the commit has no such file, ``None`` when it could not be read.
@@ -335,4 +371,4 @@ def scope(
     return Scope(tuple(sorted(expected)), tuple(possible), tuple(excluded))
 
 
-__all__ = ["MAYBE", "NO", "Scope", "YES", "read", "scope", "verdict"]
+__all__ = ["MAYBE", "NO", "Scope", "YES", "may_run_after_merge", "read", "scope", "verdict"]

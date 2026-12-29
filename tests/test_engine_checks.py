@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import unittest
 import unittest.mock
 from typing import Any
@@ -15,7 +16,9 @@ from _support import real_git
 from gvidanto import engine as engine_module
 from gvidanto import report as run_report
 from gvidanto.blocks import BLOCKS
-from gvidanto.errors import NotContinued, StateError
+from gvidanto.engine import Engine
+from gvidanto.errors import NotContinued, ServerError, StateError
+from gvidanto.gitio import Git
 
 LINT = ".github/workflows/lint.yml"
 ON_PULLS = "name: Lint\non: pull_request\njobs:\n  lint:\n    runs-on: ubuntu-latest\n"
@@ -32,6 +35,7 @@ def run(number: int, event: str, path: str = CI, **changes: Any) -> dict[str, An
 class WorkflowScenario(MergeScenario):
     def workflows(self, files: dict[str, str]) -> None:
         self.push_to_target(files)
+        self.sim().set_repo(private=False)  # paid minutes are the subject of another test
         self.names = [text.split("\n", 1)[0].removeprefix("name: ") for text in files.values()]
         self.paths = list(files)
 
@@ -56,7 +60,7 @@ class ScopeAtTheGateTest(WorkflowScenario):
     def test_a_workflow_whose_triggers_are_not_understood_is_not_set_aside(self) -> None:
         self.workflows({RELEASE: "name: Release\non: {push: {tags: ['v*']}}\n"})
         result = self.to_gate(self.hold())
-        self.assertTrue(result.action["reason"].startswith(BLOCKS["gate_refused"].reason), result.action["reason"])
+        self.assertTrue(result.action["reason"].startswith(BLOCKS["checks_unreported"].reason), result.action["reason"])
         self.assertIn('ci_not_reported', result.action["reason"])
         self.assertEqual(self.merges(), [])
 
@@ -119,11 +123,10 @@ class ReviewedDefectsTest(WorkflowScenario):
             self.push_to_target(listed)
         result = self.answer(self.submit(self.start(), survey_payload(permissions=self.rights)))
         result = self.submit(self.submit(result, plan_payload(permissions=self.rights)), {})
+        self.sim().set_repo(private=False)
         result = self.implement(result, {"app.py": APP + BYE, "tests/test_bye.py": BYE_TEST, CI: ON_MAIN})
         self.head = result.action["inputs"]["head_sha"]
-        sim = self.sim()
-        sim.set_repo(private=False)
-        sim.set_automation(**automation)
+        self.sim().set_automation(**automation)
         return result
 
     def reviewed(self, result: Any) -> Any:
@@ -250,6 +253,40 @@ class ReviewedDefectsTest(WorkflowScenario):
         self.assertEqual(result.action["reason"], engine_module.DONE_REASON)
         self.assertEqual(self.events("post_merge_checked")[-1]["target_checks"]["outcome"], "success")
         self.assertNotIn("target_checks", self.events("phase_done")[0])
+        # The records follow what was seen, not that an answer exists.
+        project = self.store().project_dir(self.state()["project_id"])
+        self.assertNotIn("not confirmed", (project / "STATUS.md").read_text(encoding="utf-8"))
+        (view,) = run_report.build(self.engine().run_records(), now=self.clock(), version="0")["runs"]
+        self.assertTrue(view["phases"][0]["verified_merge"])
+
+    def test_the_answer_counts_for_one_look_and_dies_with_every_later_stop(self) -> None:
+        result = self.merged_without_a_run()
+        merge_sha = self.record()["merge"]["merge_sha"]
+        self.sim().set_workflow_runs(merge_sha, [run(80, "push", conclusion="failure")])
+        result = self.accept(result)
+        self.assertTrue(result.action["reason"].startswith(BLOCKS["target_checks_failed"].reason), result.action)
+        self.assertIsNone(self.record()["accepted"])
+        # The owner runs the check again; a plain resume while it runs must not find the old answer.
+        self.sim().set_workflow_runs(merge_sha, [run(80, "push", status="in_progress", conclusion=None)])
+        result = self.note(self.engine().resume())
+        self.assertEqual(self.record()["stage"], "POST_MERGE", result.action)
+        self.assertEqual(self.events("phase_done"), [])
+
+    def test_an_answer_about_other_facts_or_after_an_outage_is_asked_for_again(self) -> None:
+        stop = BLOCKS["target_unconfirmed"].reason
+        result = self.merged_without_a_run()
+        merge_sha = self.record()["merge"]["merge_sha"]
+        self.sim().set_workflow_runs(merge_sha, [run(80, "push", status="in_progress", conclusion=None)])
+        result = self.accept(result)  # it was given for a run that had not started
+        self.assertTrue(result.action["reason"].startswith(stop), result.action["reason"])
+        engine = self.engine()
+        engine.github.fail("get_pull", ServerError("bad gateway"))
+        args = result.action["inputs"]["answer_args"]["accept-unconfirmed"]
+        result = self.note(engine.answer("accept-unconfirmed", int(args[args.index("--revision") + 1]), {"quote": "yes"}))
+        self.assertIn("bad gateway", result.action["reason"])
+        result = self.note(self.engine().resume())
+        self.assertTrue(result.action["reason"].startswith(stop), result.action["reason"])
+        self.assertEqual(self.record()["stage"], "POST_MERGE")
 
     def test_a_run_that_requires_the_checks_of_the_target_is_told_what_to_do_and_offered_nothing(self) -> None:
         result = self.merged_without_a_run(target_checks="required")
@@ -258,6 +295,215 @@ class ReviewedDefectsTest(WorkflowScenario):
         self.assertNotIn("answer_args", result.action["inputs"])
         self.assert_refused(StateError, lambda: self.engine().answer(
             "accept-unconfirmed", self.state()["revision"], {"quote": "yes"}))
+
+
+class NoRunsAtAllTest(WorkflowScenario):
+    """Workflow files on the target, and GitHub runs none of them: a fork, or Actions switched off."""
+
+    def silent(self, hold: Any = None, listed: bool = False, **request: Any) -> Any:
+        self.workflows({CI: ON_MAIN})
+
+        def nothing(sim: Any, head: str) -> None:
+            sim.set_automation(**({"workflows": ["CI"], "workflow_paths": [CI]} if listed else {}))
+            if hold is not None:
+                hold(sim, head)
+
+        return self.to_gate(nothing, **request)
+
+    def assert_offered(self, result: Any) -> None:
+        self.assertTrue(result.action["reason"].startswith(BLOCKS["checks_unreported"].reason), result.action["reason"])
+        self.assertEqual(list(result.action["inputs"]["answer_args"]), ["accept-unreported"])
+        self.assertIn("merge the pull request yourself at the reviewed head", result.action["inputs"]["recommendation"])
+
+    def accept(self, result: Any, engine: Any = None) -> Any:
+        args = result.action["inputs"]["answer_args"]["accept-unreported"]
+        return self.note((engine or self.engine()).answer(
+            "accept-unreported", int(args[args.index("--revision") + 1]), {"quote": "There is no CI here, merge it."}))
+
+    def test_a_file_github_never_listed_is_not_waited_for_and_the_owner_decides_once(self) -> None:
+        result = self.silent()
+        self.assert_offered(result)
+        self.assert_offered(self.note(self.engine().resume()))
+        self.assertEqual(self.merges(), [])
+        self.assert_refused(NotContinued, lambda: self.engine(session="wake-up-session").continue_run())
+        result = self.accept(self.note(self.engine().step()))
+        self.assertTrue(self.pulls()[0]["merged"], result.action)
+        self.assertEqual(result.action["reason"], engine_module.DONE_REASON)
+        self.assertEqual((self.record()["merge"]["accepted"], self.record()["accepted"]), (1, None))
+        self.assertEqual(self.events("gate_checked")[-1]["accepted"], 1)
+        project = self.store().project_dir(self.state()["project_id"])
+        self.assertIn("Merged without a remote result", (project / "STATUS.md").read_text(encoding="utf-8"))
+
+    def test_the_answer_counts_for_one_look_only(self) -> None:
+        head = lambda: self.inputs["head_sha"]  # noqa: E731
+        result = self.silent()
+        self.sim().set_check_runs(head(), [{"name": "test", "conclusion": "failure"}])
+        result = self.accept(result)
+        self.assertIn("ci_failure", result.action["reason"])
+        self.sim().set_check_runs(head(), [])
+        result = self.note(self.engine().resume())
+        self.assert_offered(result)
+        self.assertEqual((self.merges(), self.pulls()[0]["merged"]), ([], False))
+        # What fails between the answered look and the request stops the request as well.
+        real = Engine._last_look
+
+        def fails(engine: Engine, *args: Any) -> Any:
+            self.sim().set_check_runs(head(), [{"name": "test", "conclusion": "failure"}])
+            return real(engine, *args)
+
+        with unittest.mock.patch.object(Engine, "_last_look", fails):
+            result = self.accept(result)
+        self.assertFalse(self.pulls()[0]["merged"])
+        self.sim().set_check_runs(head(), [])
+        self.assert_offered(self.note(self.engine().resume()))
+
+    def test_a_listed_workflow_that_never_starts_is_offered_after_the_wait_and_no_second_wait_begins(self) -> None:
+        self.silent(listed=True)
+        self.assertEqual(self.state()["wait"]["state"], "WAIT_CHECKS")
+        self.clock.advance(25 * 3600)
+        result = self.note(self.engine().resume())
+        self.assert_offered(result)
+        self.assert_offered(self.note(self.engine().resume()))
+        self.accept(self.note(self.engine().step()))
+        self.assertTrue(self.pulls()[0]["merged"])
+
+    def test_nothing_is_offered_where_a_result_is_asked_for_or_something_runs(self) -> None:
+        required = lambda sim, head: sim.set_rules("main", required_checks=[{"context": "test"}])  # noqa: E731
+        running = lambda sim, head: sim.set_check_runs(  # noqa: E731
+            head, [{"name": "other", "status": "in_progress", "conclusion": None}])
+        cases: list[Any] = [(required, {}), (running, {}), (None, {"target_checks": "required"})]
+        for hold, request in cases:
+            with self.subTest(hold=hold, request=request):
+                self.setUp()
+                result = self.silent(hold, **request)
+                self.assertNotIn("answer_args", result.action["inputs"])
+                self.clock.advance(25 * 3600)
+                result = self.note(self.engine().resume())
+                self.assertNotIn("answer_args", result.action["inputs"])
+                self.assertIn("merge the pull request yourself at the reviewed head",
+                              result.action["inputs"]["recommendation"])
+                self.assertEqual(self.merges(), [])
+                self.doCleanups()
+
+    def test_a_merge_by_hand_at_the_reviewed_head_is_taken_over(self) -> None:
+        self.silent()
+        self.sim().merge_pull(1, sha=self.inputs["head_sha"], method="squash")
+        result = self.note(self.engine().resume())
+        self.assertEqual(result.action["reason"], engine_module.DONE_REASON)
+        self.assertTrue(self.record()["merge"]["external"])
+
+    def test_actions_that_github_says_are_switched_off_run_nothing_and_cost_nothing(self) -> None:
+        self.push_to_target({CI: ON_MAIN})
+        self.sim().set_automation(workflows=["CI"], workflow_paths=[CI], actions_enabled=False)
+        result = self.to_gate()  # a private repository, without the right for paid resources
+        self.assertEqual(result.action["reason"], engine_module.DONE_REASON)
+
+
+class PaidWorkflowOfTheChangeTest(MergeScenario):
+    """F03: a workflow the change adds starts at the push, and on a private repository it may cost money."""
+
+    def to_code(self, permissions: Any = None, text: str | None = None) -> Any:
+        asked = permissions or self.rights
+        result = self.start(text) if text is not None else self.start()
+        result = self.answer(self.submit(result, survey_payload(permissions=asked)))
+        return self.submit(self.submit(result, plan_payload(permissions=asked)), {})
+
+    def publish(self, files: dict[str, str], **options: Any) -> Any:
+        return self.implement(self.to_code(**options), {"app.py": APP + BYE, "tests/test_bye.py": BYE_TEST, **files})
+
+    def assert_nothing_sent(self, result: Any, *parts: str) -> None:
+        self.assertTrue(result.action["reason"].startswith(BLOCKS["paid_push"].reason), result.action["reason"])
+        for part in parts:
+            self.assertIn(part, result.action["reason"])
+        self.assertEqual((self.state()["operations"], self.pulls()), ([], []))
+        self.assertEqual([name for name in self.branches(self.origin) if name.startswith("gvidanto/")], [])
+
+    def test_the_first_workflow_added_to_a_private_repository_needs_the_right_before_anything_is_sent(self) -> None:
+        result = self.publish({CI: ON_MAIN})
+        self.assert_nothing_sent(result, "the owner has not decided about it", f'"{CI}"')
+        for part in ("close this run and start a new run that is given the right", "leaves the workflow file out"):
+            self.assertIn(part, " ".join(result.action["inputs"]["recommendation"].split()))
+        self.assertNotIn("renew_args", result.action["inputs"])
+
+    def test_with_the_right_the_same_change_is_published(self) -> None:
+        self.assertEqual(self.publish({CI: ON_MAIN}, permissions=(*self.rights, "paid")).action["action"], "REVIEW")
+
+    def test_a_public_repository_and_a_workflow_that_starts_elsewhere_need_no_right(self) -> None:
+        self.sim().set_repo(private=False)
+        self.assertEqual(self.publish({CI: ON_MAIN}).action["action"], "REVIEW")
+        self.doCleanups()
+        self.setUp()
+        self.assertEqual(self.publish({RELEASE: ON_TAGS}).action["action"], "REVIEW")
+
+    def test_triggers_that_are_not_understood_and_a_tree_that_cannot_be_read_may_start_something(self) -> None:
+        self.assert_nothing_sent(self.publish({CI: "name: CI\non: {push: {tags: ['v*']}}\n"}), f'"{CI}"')
+        self.doCleanups()
+        self.setUp()
+        real = Git.read_raw
+
+        def unread(git: Git, args: Any, **options: Any) -> Any:
+            done = real(git, args, **options)
+            return dataclasses.replace(done, returncode=128, stdout="") if args[0] == "ls-tree" else done
+
+        started = self.to_code()
+        with unittest.mock.patch.object(Git, "read_raw", unread):
+            result = self.implement(started, {"app.py": APP + BYE, "tests/test_bye.py": BYE_TEST})
+        self.assert_nothing_sent(result, '".github/workflows"')
+
+    def test_a_workflow_that_only_the_merge_or_what_follows_starts_needs_the_right_at_the_gate(self) -> None:
+        cases = {
+            "push to the target": "on:\n  push:\n    branches: [main]\n",
+            "closing the pull request": "on:\n  pull_request:\n    types: [closed]\n",
+            "schedule": "on:\n  schedule:\n    - cron: '*/5 * * * *'\n",
+            "tags": ON_TAGS, "by hand": "on: workflow_dispatch\n",
+        }
+        for name, text in cases.items():
+            with self.subTest(name=name):
+                self.setUp()
+                result = self.publish({CI: text})
+                self.assertEqual(result.action["action"], "REVIEW", result.action["reason"])
+                while result.action["action"] == "REVIEW":
+                    result = self.submit(result, report(result.action["inputs"]))
+                self.assertEqual("paid_ci_unapproved" in result.action["reason"], name != "by hand", result.action)
+                self.assertEqual(self.pulls()[0]["merged"], name == "by hand")
+                self.doCleanups()
+
+    def test_workflow_files_that_are_on_the_target_already_are_asked_about_early(self) -> None:
+        for files, listing, asked in (
+            ({CI: ON_MAIN}, {}, True), ({CI: "on: workflow_dispatch\n"}, {}, False),
+            ({CI: ON_MAIN}, {"disabled_paths": [CI]}, False), ({CI: ON_MAIN}, {"actions_enabled": False}, False),
+        ):
+            with self.subTest(files=files, listing=listing):
+                self.setUp()
+                self.push_to_target(files)
+                self.sim().set_automation(**listing)
+                self.submit(self.start(), survey_payload(permissions=self.rights))
+                self.assertEqual("G-paid" in [item["id"] for item in self.state()["questions"]], asked)
+                self.doCleanups()
+
+    def test_the_right_is_asked_before_the_first_phase_when_the_task_speaks_of_workflow_files(self) -> None:
+        text = "Add a farewell and a workflow file .github/workflows/ci.yml that runs the tests"
+        for private, asked in ((True, True), (False, False)):
+            with self.subTest(private=private):
+                self.setUp()
+                self.sim().set_repo(private=private)
+                self.submit(self.start(text), survey_payload(permissions=self.rights))
+                self.assertEqual("G-paid" in [item["id"] for item in self.state()["questions"]], asked)
+                self.doCleanups()
+        for words in ("Run the tests in CI", "Set up continuous integration", "Add a CI/CD pipeline"):
+            with self.subTest(words=words):
+                self.setUp()
+                self.submit(self.start(words), survey_payload(permissions=self.rights))
+                self.assertIn("G-paid", [item["id"] for item in self.state()["questions"]])
+                self.doCleanups()
+        # Only the plan says it: the right is asked once the plan was shown, before anything is implemented.
+        self.setUp()
+        result = self.answer(self.submit(self.start(), survey_payload(permissions=self.rights)))
+        plan = plan_payload(permissions=self.rights)
+        plan["phases"][0]["title"] = "Say goodbye, checked by GitHub Actions"
+        result = self.submit(self.submit(result, plan), {})
+        self.assertEqual(result.action["action"], "ASK_OWNER", result.action)
+        self.assertEqual([item["permission"] for item in result.action["inputs"]["questions"]], ["paid"])
 
 
 if __name__ == "__main__":

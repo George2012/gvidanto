@@ -2023,7 +2023,8 @@ class TargetChecksTest(MergeScenario):
         self.assertTrue(reason.startswith(BLOCKS["wait_expired"].reason), reason)
         for part in (first["deadline"], "could not be read"):
             self.assertIn(part, reason)
-        self.assertIsNone(self.record()["waiting"])
+        # The wait keeps its end: the next look asks the owner and begins no new one (D-129).
+        self.assertEqual(self.record()["waiting"]["deadline"], first["deadline"])
         self.assertEqual(self.events("phase_done"), [])
 
     def test_the_wait_for_the_checks_of_the_target_ends_at_its_deadline_whichever_read_fails(self) -> None:
@@ -2067,7 +2068,8 @@ class TargetChecksTest(MergeScenario):
                 self.assertTrue(reason.startswith(BLOCKS["wait_expired"].reason), reason)
                 for part in (first["deadline"], seen):
                     self.assertIn(part, reason)
-                self.assertIsNone(self.record()["waiting"])
+                # The wait keeps its end: the next look asks the owner and begins no new one (D-129).
+                self.assertEqual(self.record()["waiting"]["deadline"], first["deadline"])
                 self.assertEqual(self.events("phase_done"), [])
 
     def test_green_checks_of_the_pull_request_do_not_count_for_the_merge_commit(self) -> None:

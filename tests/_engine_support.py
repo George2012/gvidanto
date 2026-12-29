@@ -294,6 +294,11 @@ def before_schema_9(stored: dict[str, Any]) -> dict[str, Any]:
     stored.pop("technical", None)
     for item in stored["execution"]["phases"].values():
         item.pop("updates", None)
+    execution = stored.get("execution")
+    for item in (execution.get("phases") or {}).values() if isinstance(execution, dict) else ():
+        item.pop("accepted", None)
+        (item.get("merge") or {}).pop("accepted", None)
+        (item.get("post_merge") or {}).pop("target_checks", None)
     return stored
 
 
@@ -531,6 +536,7 @@ def planned_state(stage: str | None = None) -> dict[str, Any]:
             record["merge"] = {
                 "head": "1" * 40, "base": "2" * 40, "method": None, "merge_sha": None, "merged_at": None,
                 "external": False,
+                "accepted": None,
             }
         state["execution"] = {"current": "P1", "phases": {"P1": record}}
     return validate_state(state)

@@ -10,7 +10,8 @@ outside the run has a deadline here (R-WAIT-2).
 from __future__ import annotations
 
 import contextlib
-from typing import TYPE_CHECKING, Any
+import dataclasses
+from typing import TYPE_CHECKING, Any, Callable
 
 from gvidanto import ciwait, gate, journal, routing, triggers, verify, workspace
 from gvidanto import grants as rights
@@ -20,10 +21,13 @@ from gvidanto.clock import seconds_between, shifted
 from gvidanto.errors import GitError, GitHubError
 from gvidanto.gitio import Git
 from gvidanto.state import MERGE_METHODS, phase_plan
-from gvidanto.textutil import quoted_names
+from gvidanto.textutil import quoted_names, redact, squeeze
 
 if TYPE_CHECKING:
     from gvidanto.engine import Pending
+
+#: Where GitHub looks for the workflows of a repository.
+WORKFLOW_DIRECTORY = ".github/workflows"
 
 #: The order in which a merge method is chosen when the plan and the request name none
 #: the repository allows (D-056).
@@ -63,6 +67,13 @@ BLOCKED_SETTLE_SECONDS = 10.0
 _RIGHT_ADVICE = (
     "The right to merge is never added to a run under way; one you gave and that ended you can give again. Once the "
     "other reasons are gone, merge the pull request yourself, or close this run and start a new run with the right."
+)
+
+#: Added to a stop for a remote result that did not come and that no answer sets aside.
+_HAND_ADVICE = (
+    "Where no result can come (GitHub Actions switched off, a fork without them), merge the pull request yourself at the "
+    "reviewed head {head} as far as the rules of the branch let you, then resume: the run takes the merge over and "
+    "checks the target."
 )
 
 #: Added to a wait for the checks of the target that ran out, when the run was started to require them.
@@ -217,6 +228,7 @@ class Merging:
             "merge_sha": pull.merge_commit_sha,
             "merged_at": now,
             "external": external,
+            "accepted": merge.get("accepted"),
         }
         record["stage"] = "POST_MERGE"
         return [{
@@ -264,12 +276,75 @@ class Merging:
 
         return scope
 
-    def _decide_now(self, state: dict[str, Any], phase_id: str, name: str, observed: gate.Observed) -> gate.Decision:
+    def _decide_now(
+        self, state: dict[str, Any], phase_id: str, name: str, observed: gate.Observed, hub: Any
+    ) -> gate.Decision:
         """The decision on facts read just now, with the rights and the lock as they are at this moment.
 
         Reading may have waited for checks: a right that ended meanwhile has ended.
         """
+        if observed.pull is not None and observed.automation is not None:
+            started = self._unlisted(state, hub, observed.automation, head=observed.pull.head_sha, merging=True)
+            observed = dataclasses.replace(observed, unlisted=started)
         return gate.decide(self._expected(state, phase_id, name, self.clock()), observed)
+
+    def _unlisted(
+        self, state: dict[str, Any], hub: Any, automation: Any, *, head: str, merging: bool = False,
+        phase_id: str | None = None,
+    ) -> tuple[str, ...]:
+        """Workflow files GitHub does not list and that publishing ``head`` may start (D-131).
+
+        A push of the phase branch and its pull request start what the files
+        of ``head`` say; after a merge everything may run that is not set off
+        by hand alone (:func:`gvidanto.triggers.may_run_after_merge`).
+        What is not understood or cannot be read may start. A run that pushes
+        nothing starts nothing.
+        """
+        if not state["repo"]["push"] or automation.actions_enabled is False:
+            return ()
+        if merging:
+            return self._costly_files(automation, head)
+        record = state["execution"]["phases"][phase_id]
+        found = self._workflow_scope(hub, automation, head=head, branch=record["branch"], base=record["base_sha"],
+                                     target=state["repo"]["target"])
+        listed = (*automation.workflows, *automation.workflow_paths)
+        names = dict.fromkeys([*(path for path, _ in found.expected), *found.possible])
+        return tuple(name for name in names if name not in listed)
+
+    def _costly_files(self, automation: Any, commit: str) -> tuple[str, ...]:
+        """Workflow files of ``commit`` GitHub does not list and that may run once they are on the target.
+
+        Asked before a merge, and early about the target itself. Which of
+        them report on the commit is another question (:meth:`_workflow_scope`).
+        """
+        names, read_file = self._workflow_files(commit)
+        if names is None:
+            return (WORKFLOW_DIRECTORY,)
+        known = {*automation.workflow_paths, *automation.disabled_paths}
+        return tuple(path for path in names if path not in known and triggers.may_run_after_merge(read_file(path)))
+
+    def _workflow_files(self, commit: str) -> tuple[tuple[str, ...] | None, Callable[[str], str | None]]:
+        """The workflow files in the tree of ``commit`` (``None`` when it cannot be read), and how to read one.
+
+        The reader answers ``""`` for a file the commit does not have and
+        ``None`` for one that cannot be read.
+        """
+        git = Git(str(self.project), runner=self.runner)
+        done = git.read_raw(["ls-tree", "-r", "-z", "--name-only", commit, "--", WORKFLOW_DIRECTORY])
+        names = tuple(sorted(
+            path for path in done.stdout.split("\0")
+            if path.endswith((".yml", ".yaml")) and path.rpartition("/")[0] == WORKFLOW_DIRECTORY
+        )) if done.ok else None
+
+        def read_file(path: str) -> str | None:
+            if names is None:
+                return None
+            if path not in names:
+                return ""
+            text = git.read_raw(["cat-file", "-p", f"{commit}:{path}"])
+            return text.stdout if text.ok and text.stdout else None
+
+        return names, read_file
 
     def _merge_check(self, state: dict[str, Any], pending: Pending, now: str) -> list[dict[str, Any]]:
         """Evaluate the merge gate on facts read now and record the decision.
@@ -281,6 +356,8 @@ class Merging:
         """
         phase_id = str(pending.phase_id)
         record = state["execution"]["phases"][phase_id]
+        # An answer about missing results counts for this look alone, whatever it finds.
+        answered, record["accepted"] = record["accepted"], None
         if record["updates"]["active"] is not None:
             found = self._interrupted_update(state, phase_id, now)
             if found is not None:
@@ -310,7 +387,7 @@ class Merging:
 
         scope = self._scope_of(state, phase_id, hub)
         observed = gate.observe(hub, expected, results=results, scope=scope)
-        decision = self._decide_now(state, phase_id, name, observed)
+        decision = self._decide_now(state, phase_id, name, observed, hub)
         earlier: list[dict[str, Any]] = []
         if self.wait_limit > 0 and {item.code for item in decision.refusals if item.right is None} == {
             gate.GITHUB_BLOCKED
@@ -325,7 +402,7 @@ class Merging:
             self._sleep(min(self.wait_limit, BLOCKED_SETTLE_SECONDS))
             read.clear()
             observed = gate.observe(hub, expected, results=results, scope=scope)
-            decision = self._decide_now(state, phase_id, name, observed)
+            decision = self._decide_now(state, phase_id, name, observed, hub)
         self._rules_read = observed.rules
         event = {"event": "gate_checked", "phase": phase_id, "pr": record["pr"], **decision.to_dict()}
         reasons = "; ".join(f"{item.code}: {item.text}" for item in decision.refusals)
@@ -352,13 +429,17 @@ class Merging:
             # stop, also in one that is itself a wait for checks or for a review.
             event["retry_after"] = round(retry_after)
             reasons += f"; GitHub asks to wait {round(retry_after)} s before the next read"
-        if decision.allowed:
+        silence = self._only_silence(state, record, decision, observed)
+        accepted = silence is not None and self._answer_fits(state, answered, "checks_unreported", silence)
+        if accepted:
+            event["accepted"] = answered["n"]
+        if decision.allowed or accepted:
             if not state["repo"]["push"]:
                 detail = f"pull request #{record['pr']} at {_short(decision.head)} on {_short(decision.base)}"
                 return [*earlier, event, _block(state, "merge_without_push", now=now, detail=detail)]
             record["merge"] = {
                 "head": str(decision.head), "base": str(decision.base), "method": None, "merge_sha": None,
-                "merged_at": None, "external": False,
+                "merged_at": None, "external": False, "accepted": answered["n"] if accepted else None,
             }
             record["stage"] = "MERGING"
             return [*earlier, event]
@@ -375,8 +456,16 @@ class Merging:
             record["waiting"] = waited
             return [*earlier, event, _block(state, "gate_wait", now=now, detail=reasons, recheck=True)]
         kind = _wait_kind(codes)
+        over = waited is not None and waited["kind"] == "checks" and seconds_between(waited["deadline"], now) >= 0
+        if silence is not None and (codes == {gate.CI_NOT_REPORTED} or over):
+            # Nothing reported, nothing failed, and waiting longer brings nothing: the owner decides. A wait
+            # keeps its deadline, so that a ``resume`` reads again and starts no new one.
+            record["waiting"] = waited
+            return [*earlier, event, _block(state, "checks_unreported", now=now, detail=reasons, recheck=True)]
+        by_hand = _HAND_ADVICE.format(head=_short(decision.head))
         if kind is not None:
-            return [*earlier, event, _outside_wait(state, record, kind, waited, now=now, detail=reasons)]
+            return [*earlier, event, _outside_wait(state, record, kind, waited, now=now, detail=reasons,
+                                                   advice=by_hand if kind == "checks" else "")]
         if decision.retry or unread:
             # GitHub did not answer something, but not what a running wait is about (that case is
             # the kept wait above): its fact was read and names nothing to wait for, so that wait
@@ -398,10 +487,48 @@ class Merging:
         advice = ""
         if about == {"merge"}:
             advice = _RIGHT_ADVICE if state["repo"]["push"] else _SIMULATION_ADVICE
+        elif codes == {gate.CI_NOT_REPORTED} and state["repo"]["push"]:
+            advice = by_hand
         return [*earlier, event, _block(state, "gate_refused", now=now, detail=reasons, recheck=True, advice=advice)]
 
+    @staticmethod
+    def _answer_fits(state: dict[str, Any], answered: dict[str, Any] | None, stop: str, seen: str) -> bool:
+        """Whether the owner's last answer is about exactly what is seen now: the same stop with the same facts."""
+        if answered is None or answered["stop"] != stop or not 0 < answered["n"] <= len(state["answers"]):
+            return False
+        return squeeze(redact(seen)) in state["answers"][answered["n"] - 1]["observation"]
+
+    def _only_silence(
+        self, state: dict[str, Any], record: dict[str, Any], decision: gate.Decision, observed: gate.Observed
+    ) -> str | None:
+        """What the remote results say when their silence is all that stands against a merge, else ``None``.
+
+        Silence is no result at all: nothing was reported, or every open item
+        is a workflow that has not started. It is never offered to the owner
+        beside a rule that requires a check, in a run started to require the
+        checks of the target, or without agreed local checks that passed on
+        this commit.
+        """
+        codes, results = {item.code for item in decision.refusals}, observed.results
+        if results is None or codes not in ({gate.CI_NOT_REPORTED}, {gate.CI_PENDING}):
+            return None
+        if codes == {gate.CI_PENDING} and not all(
+            item.kind == "workflow_run" and item.detail.endswith("not started")
+            for item in results.items if item.state == "pending"
+        ):
+            return None
+        checked = record["verifications"][-1] if record["verifications"] else None
+        if (
+            not state["repo"]["push"] or observed.rules is None or observed.rules.required_checks
+            or state["request"]["target_checks"] == "required" or not state["agreed_checks"]
+            or checked is None or checked["status"] != verify.STATUS_PASS or checked["sha"] != decision.head
+        ):
+            return None
+        return results.reason
+
     def _workflow_scope(
-        self, hub: Any, automation: Any, *, head: str, branch: str, base: str | None = None, target: str | None = None
+        self, hub: Any, automation: Any, *, head: str, branch: str, base: str | None = None, target: str | None = None,
+        settled: str | None = None,
     ) -> triggers.Scope:
         """Which workflows can report for ``head``, by their files at the commit (``gvidanto.triggers``).
 
@@ -410,25 +537,34 @@ class Merging:
         ``head`` counts, listed or not, unless GitHub lists it as switched
         off. The files are read from Git, never from the checkout. A file
         that cannot be read leaves its workflow possible.
+
+        ``settled`` is a commit the target already had before this change
+        (the base, unless another one is given). When the target is the
+        default branch, GitHub lists every workflow it runs from there: one
+        it does not list although the file was there already may be one it
+        never runs (Actions switched off, a fork), so it is possible and not
+        expected. When GitHub says that Actions are switched off, no workflow
+        runs at all.
         """
+        names, places = automation.workflows, automation.workflow_paths
+        known = places if len(places) == len(names) else ("",) * len(names)
+        found = list(zip(names, known))
+        trees: dict[str, tuple[tuple[str, ...] | None, Callable[[str], str | None]]] = {}
+
+        def tree(commit: str) -> tuple[tuple[str, ...] | None, Callable[[str], str | None]]:
+            if commit not in trees:
+                trees[commit] = self._workflow_files(commit)
+            return trees[commit]
+
+        added = tree(head)[0]
+        if added is None:
+            found.append((WORKFLOW_DIRECTORY, ""))  # what is there cannot be read, so something may run
+        unlisted = [path for path in added or () if path not in (*known, *automation.disabled_paths)]
+        found += [(path, path) for path in unlisted]
+        if automation.actions_enabled is False:
+            return triggers.Scope(excluded=tuple(name for name, _ in found))
+
         git = Git(str(self.project), runner=self.runner)
-        listed: dict[str, set[str] | None] = {}
-
-        def names_at(commit: str) -> set[str] | None:
-            if commit not in listed:
-                done = git.read_raw(["ls-tree", "-r", "-z", "--name-only", commit, "--", ".github/workflows"])
-                listed[commit] = {name for name in done.stdout.split("\0") if name} if done.ok else None
-            return listed[commit]
-
-        def read_file(commit: str, path: str) -> str | None:
-            names = names_at(commit)
-            if names is None:
-                return None
-            if path not in names:
-                return ""
-            done = git.read_raw(["cat-file", "-p", f"{commit}:{path}"])
-            return done.stdout if done.ok and done.stdout else None
-
         tips: list[str | None] = []
 
         def default() -> str | None:
@@ -437,17 +573,25 @@ class Merging:
                 tips.append(self._default_tip(hub, git, base if target is not None else head, target or branch))
             return tips[0]
 
-        names, places = automation.workflows, automation.workflow_paths
-        known = places if len(places) == len(names) else ("",) * len(names)
-        found = list(zip(names, known))
-        added = names_at(head)
-        if added is None:
-            found.append((".github/workflows", ""))  # what is there cannot be read, so something may run
-        for path in sorted(added or ()):
-            inside = path.removeprefix(".github/workflows/")
-            if "/" not in inside and inside.endswith((".yml", ".yaml")) and path not in (*known, *automation.disabled_paths):
-                found.append((path, path))
-        return triggers.scope(found, read_file, head=head, branch=branch, base=base, target=target, default=default)
+        made = triggers.scope(found, lambda commit, path: tree(commit)[1](path), head=head, branch=branch, base=base,
+                              target=target, default=default)
+        before = settled if settled is not None else base
+        if before is not None and unlisted and self._is_default(hub, target or branch):
+            there = tree(before)[0] or ()
+            old = {path for path in unlisted if path in there}
+            unsure = tuple(sorted({path for path, _ in made.expected if path in old}))
+            made = dataclasses.replace(
+                made, expected=tuple(item for item in made.expected if item[0] not in old),
+                possible=(*made.possible, *unsure),
+            )
+        return made
+
+    @staticmethod
+    def _is_default(hub: Any, branch: str) -> bool:
+        try:
+            return bool(hub.repo_facts().default_branch == branch)
+        except GitHubError:
+            return False
 
     def _default_tip(self, hub: Any, git: Git, known: str | None, known_branch: str) -> str | None:
         """The commit of the default branch, in this repository's object store; ``None`` when it cannot be had.
@@ -469,7 +613,7 @@ class Merging:
         except (GitHubError, GitError, ValueError):
             return None
 
-    def _target_results(self, hub: Any, merge_sha: str, target: str) -> ciwait.Results:
+    def _target_results(self, hub: Any, merge_sha: str, target: str, before: str | None) -> ciwait.Results:
         """The remote results of one commit of the target, read with the bounds of every wait for results.
 
         A workflow that a push to the target starts has to report; when the
@@ -478,7 +622,7 @@ class Merging:
         """
         workflows: Any
         try:
-            workflows = self._workflow_scope(hub, hub.automation(), head=merge_sha, branch=target)
+            workflows = self._workflow_scope(hub, hub.automation(), head=merge_sha, branch=target, settled=before)
         except GitHubError:
             workflows = True
         return ciwait.wait(hub, merge_sha, required=(), workflows=workflows, limit=self.wait_limit, sleep=self._sleep)
@@ -685,8 +829,14 @@ class Merging:
         """
         expected = self._expected(state, phase_id, name, self.clock())
         observed = gate.observe(hub, expected, scope=self._scope_of(state, phase_id, hub))
-        decision = self._decide_now(state, phase_id, name, observed)
-        if not decision.allowed:
+        decision = self._decide_now(state, phase_id, name, observed, hub)
+        record = state["execution"]["phases"][phase_id]
+        number = record["merge"]["accepted"]
+        accepted = number is not None and self._answer_fits(
+            state, {"stop": "checks_unreported", "n": number}, "checks_unreported",
+            self._only_silence(state, record, decision, observed) or "\0",
+        )
+        if not decision.allowed and not accepted:
             reasons = "; ".join(f"{item.code}: {item.text}" for item in decision.refusals)
             return (), f"a fact changed since the gate decided; {reasons}"
         if decision.head != state["execution"]["phases"][phase_id]["merge"]["head"]:
@@ -697,7 +847,11 @@ class Merging:
         kinds = ["merge"]
         if observed.automation.may_deploy or observed.repo.pages:
             kinds.append("deploy")
-        if observed.automation.workflows and observed.repo.private:
+        started = self._unlisted(state, hub, observed.automation, head=str(decision.head), merging=True)
+        if (
+            (observed.automation.workflows or started) and observed.automation.actions_enabled is not False
+            and observed.repo.private is not False
+        ):
             kinds.append("paid")
         return tuple(kinds), None
 
@@ -767,6 +921,8 @@ class Merging:
         phase_id = str(pending.phase_id)
         record = state["execution"]["phases"][phase_id]
         target, number = state["repo"]["target"], int(record["pr"])
+        # An answer about missing results counts for this look alone, whatever it finds.
+        answered, record["accepted"] = record["accepted"], None
         # A check after the merge that ran nothing, recorded while the phase stayed
         # here, was shown to the owner with the items of the plan (see below).
         shown = record["post_merge"] is not None and record["post_merge"]["status"] == verify.STATUS_ABSENT
@@ -776,7 +932,10 @@ class Merging:
             # What was not read is no result: a running wait is neither over nor started anew.
             # Past its deadline the wait is the owner's, also while GitHub does not answer.
             if waited is not None and seconds_between(waited["deadline"], now) >= 0:
-                return [_outside_wait(state, record, waited["kind"], waited, now=now, detail=detail)]
+                stopped = _outside_wait(state, record, waited["kind"], waited, now=now, detail=detail)
+                if state["request"]["target_checks"] != "required":
+                    record["waiting"] = waited  # the next look finds the wait over and asks the owner; none begins anew
+                return [stopped]
             record["waiting"] = waited
             return [_block(state, "post_merge_unknown", now=now, detail=detail, recheck=True)]
 
@@ -817,7 +976,7 @@ class Merging:
         # The remote checks of the target are those of the merge commit itself: results of the
         # pull request's head belong to another commit, and so do those of a later commit (P8-AC3).
         waited, record["waiting"] = record["waiting"], None
-        results = self._target_results(hub, merge_sha, target)
+        results = self._target_results(hub, merge_sha, target, record["base_sha"])
         required = state["request"]["target_checks"] == "required"
         where = f"merge commit {_short(merge_sha)} of pull request #{number}"
         if results.outcome in (ciwait.UNAVAILABLE, ciwait.ACCESS_DENIED):
@@ -841,9 +1000,7 @@ class Merging:
         elif results.outcome == ciwait.SUCCESS and known:
             basis = "rerun"
         unconfirmed = results.outcome in (ciwait.PENDING, ciwait.AMBIGUOUS)
-        accepted = unconfirmed and not required and any(
-            item["stop"] == "target_unconfirmed" and item["phase"] == phase_id for item in state["answers"]
-        )
+        accepted = unconfirmed and not required and self._answer_fits(state, answered, "target_unconfirmed", results.reason)
         over = waited is not None and seconds_between(waited["deadline"], now) >= 0
         if unconfirmed and not required and not accepted and (over or results.outcome == ciwait.AMBIGUOUS):
             # Waiting longer brings nothing: the owner sees the facts once and decides. The wait keeps its
@@ -889,6 +1046,7 @@ class Merging:
             "target_sha": target_sha,
             "file": path.relative_to(self.store.project_dir(state["project_id"])).as_posix(),
             "at": now,
+            "target_checks": remote["outcome"],
             "checks": [
                 {key: check[key] for key in ("id", "title", "argv", "exit_code", "timed_out", "counts")}
                 for check in verification.checks

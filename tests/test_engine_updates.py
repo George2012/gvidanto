@@ -1206,7 +1206,7 @@ class NoAbsorbingStopTest(unittest.TestCase):
     """Every stop has a way on: it is read again on resume, takes an answer, or says to close the run."""
 
     #: Stops the code records without a recheck, and how each one goes on.
-    ANSWERED = {"loop", "target_unconfirmed", "successor_unclear", "dispute_unsettled", "update_conflict", "head_unexpected", "merged_unreviewed"}
+    ANSWERED = {"loop", "checks_unreported", "target_unconfirmed", "successor_unclear", "dispute_unsettled", "update_conflict", "head_unexpected", "merged_unreviewed"}
     ENDS = {"merge_without_push", "simulation_end", "no_adapter", "right_refused", "right_undecided", "dependency",
             "not_converged", "phase_stopped", "inconsistent", "not_supported"}
     #: Recorded without a recheck: named, so that nothing new joins them unseen.

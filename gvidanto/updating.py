@@ -793,7 +793,7 @@ class Updating:
         if named.get("successor") and not (named.get("accepted") and named["sha"] == target_sha):
             record["updates"]["foreign"] = None  # asked again below when it still holds
         unsure = self._change_lost(record, target_sha)
-        later = self._target_results(hub, target_sha, target)
+        later = self._target_results(hub, target_sha, target, merge_sha)
         if later.outcome == ciwait.PENDING:
             return later, f"the later commit {_short(target_sha)} of {target}: {later.reason}"
         if later.outcome != ciwait.SUCCESS:

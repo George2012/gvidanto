@@ -71,7 +71,7 @@ class VerdictTest(unittest.TestCase):
             ("push", {}, YES), ("push", {"tags": ["v*"]}, NO), ("push", {"tags-ignore": ["v*"]}, NO),
             ("push", {"branches": ["main"]}, NO), ("push", {"branches": ["main"], "tags": ["v*"]}, NO),
             ("push", {"branches": ["**"]}, YES), ("push", {"branches": ["*"]}, NO),
-            ("push", {"branches": ["gvidanto/**"]}, YES), ("push", {"branches": ["**", "!gvidanto/**"]}, MAYBE),
+            ("push", {"branches": ["gvidanto/**"]}, YES), ("push", {"branches": ["**", "!gvidanto/**"]}, NO), ("push", {"branches": ["!gvidanto/**", "**"]}, YES),
             ("push", {"branches": ["release-[0-9]"]}, MAYBE),
             ("pull_request", {"branches": ["**/main"]}, MAYBE), ("pull_request", {"branches": ["**main"]}, YES),
             ("pull_request", {"branches-ignore": ["**/main"]}, MAYBE), ("pull_request", {"branches": ["a/**/main"]}, MAYBE), ("push", {"branches-ignore": ["gvidanto/**"]}, NO),
@@ -87,8 +87,72 @@ class VerdictTest(unittest.TestCase):
         for event, filters, answer in cases:
             with self.subTest(event=event, filters=filters):
                 self.assertEqual(triggers.verdict(event, filters, branch=BRANCH, target="main"), answer)
+        self.assertEqual(triggers.verdict("push", {"branches": ["a"], "branches-ignore": ["b"]}, branch=BRANCH,
+                                          target="main"), MAYBE)
         # After the merge there is no pull request: only the push to the target counts.
         self.assertEqual(triggers.verdict("pull_request", {}, branch="main", target=None), NO)
+
+
+class PatternTest(unittest.TestCase):
+    """The last pattern that fits decides; one that may fit makes unclear only what it could change."""
+
+    #: Patterns by what they say about "main": in, unclear, or nothing; with "!" they take it out.
+    IN, UNCLEAR, NOTHING = ("main", "**", "m*"), ("**/main", "mai[n]", "main?"), ("next", "x/**", "ma")
+
+    def test_every_combination_of_up_to_three_patterns(self) -> None:
+        import itertools
+
+        kinds = [(sign, says) for sign in ("", "!") for says in (YES, MAYBE, NO)]
+        samples = {YES: self.IN, MAYBE: self.UNCLEAR, NO: self.NOTHING}
+        for length in (1, 2, 3):
+            for combination in itertools.product(kinds, repeat=length):
+                # Every way the unclear patterns may turn out, decided by GitHub's rule for clear ones.
+                outcomes = set()
+                for world in itertools.product((True, False), repeat=length):
+                    taken = False
+                    for (sign, says), fits in zip(combination, world):
+                        if says == YES or (says == MAYBE and fits):
+                            taken = not sign
+                    outcomes.add(taken)
+                wanted = MAYBE if len(outcomes) == 2 else YES if outcomes == {True} else NO
+                patterns = [sign + samples[says][at] for at, (sign, says) in enumerate(combination)]
+                for event, branch, target in (("push", "main", None), ("pull_request", "x", "main")):
+                    with self.subTest(event=event, patterns=patterns):
+                        found = triggers.verdict(event, {"branches": patterns}, branch=branch, target=target)
+                        self.assertEqual(found, wanted)
+                with self.subTest(ignored=patterns):
+                    left = MAYBE if any(item[0] == "!" for item in patterns) else {YES: NO, NO: YES}.get(wanted, MAYBE)
+                    found = triggers.verdict("push", {"branches-ignore": patterns}, branch="main", target=None)
+                    self.assertEqual(found, left)
+                with self.subTest(with_paths=patterns):
+                    found = triggers.verdict("push", {"branches": patterns, "paths": ["src/**"], "tags": ["v*"]},
+                                             branch="main", target=None)
+                    self.assertEqual(found, NO if wanted == NO else MAYBE)
+
+    def test_the_reported_ones(self) -> None:
+        for patterns in (["**/release", "main"], ["main", "**/release"], ["v[0-9]", "main"]):
+            with self.subTest(patterns=patterns):
+                self.assertEqual(triggers.verdict("pull_request", {"branches": patterns}, branch="x", target="main"), YES)
+
+
+class CostTest(unittest.TestCase):
+    """What may run once the file is on the target is another question than what reports on a commit."""
+
+    def test_only_what_a_person_sets_off_by_hand_never_follows_a_merge(self) -> None:
+        by_hand = ("workflow_dispatch", "workflow_call", "issue_comment", "label", "milestone", "discussion",
+                   "discussion_comment", "watch", "fork", "gollum", "public", "member", "branch_protection_rule")
+        later = ("push", "pull_request", "pull_request_target", "pull_request_review", "pull_request_review_comment",
+                 "schedule", "workflow_run", "release", "deployment", "deployment_status", "create", "delete", "issues",
+                 "registry_package", "page_build", "status", "check_run", "check_suite", "merge_group",
+                 "repository_dispatch", "invented_later")
+        for event in by_hand:
+            self.assertFalse(triggers.may_run_after_merge(f"on: {event}\n"), event)
+        for event in later:
+            self.assertTrue(triggers.may_run_after_merge(f"on: {event}\n"), event)
+            self.assertTrue(triggers.may_run_after_merge(f"on: [workflow_dispatch, {event}]\n"), event)
+        for text in ("on:\n  push:\n    tags: ['v*']\n", "on:\n  pull_request:\n    types: [closed]\n", "on: *x\n", None):
+            self.assertTrue(triggers.may_run_after_merge(text), text)
+        self.assertFalse(triggers.may_run_after_merge(""))
 
 
 class ScopeTest(unittest.TestCase):

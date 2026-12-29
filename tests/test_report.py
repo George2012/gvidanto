@@ -61,6 +61,15 @@ def setUpModule() -> None:
     _SANDBOX.update(demo=base / "demo" / "project", handover=base / "handover" / "second" / "project")
 
 
+def before_schema_9(record: dict) -> None:
+    """Take from a phase record what schema 9 added."""
+    record.pop("accepted")
+    record.pop("updates")
+    for name, key in (("merge", "accepted"), ("post_merge", "target_checks")):
+        if record[name] is not None:
+            record[name].pop(key)
+
+
 class Scenarios(unittest.TestCase):
     """Tests on the records of the demo and of the handover scenario."""
 
@@ -989,12 +998,12 @@ class ReviewRoundFourTest(RecordsCase):
         for key in ("actor", "deadline"):
             (state["wait"] or {}).pop(key, None)
         for record in state["execution"]["phases"].values():
-            record.pop("updates")
             record.pop("loop")
             record.pop("disputes")
             record.pop("waiting")
             record.pop("routing")
             record.pop("review_limit")
+            before_schema_9(record)
         snapshot["files"]["state.json"] = json.dumps(state).encode()
         run = self.run_of(snapshot)
         self.assertTrue(run["readable"])
@@ -1131,7 +1140,8 @@ class RoutedReviewsTest(RecordsCase):
             state["schema"] = 7
             del state["policy"]["review"], state["workflow"], state["technical"]
             for record in state["execution"]["phases"].values():
-                del record["routing"], record["review_limit"], record["updates"]
+                del record["routing"], record["review_limit"]
+                before_schema_9(record)
                 record["reviews"] = [item for item in record["reviews"] if item["pass"] == 1]
                 for item in record["reviews"]:
                     for key in ("pass", "routing", "model"):
@@ -1185,12 +1195,12 @@ class ReviewRoundFiveTest(RecordsCase):
         for key in ("actor", "deadline"):
             (state["wait"] or {}).pop(key, None)
         for record in state["execution"]["phases"].values():
-            record.pop("updates")
             record.pop("loop")
             record.pop("disputes")
             record.pop("waiting")
             record.pop("routing")
             record.pop("review_limit")
+            before_schema_9(record)
         snapshot["files"]["state.json"] = json.dumps(state).encode()
         run = self.run_of(snapshot)
         self.assertIsNone(run["review"]["disputes"])

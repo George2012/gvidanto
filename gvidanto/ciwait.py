@@ -283,6 +283,10 @@ def classify(
         return result(REQUIRED_MISSING, "required and not reported for this commit: " + quoted_names(sorted(set(missing))))
     if any(item.detail == "success" for item in marked):
         return result(SUCCESS, f"{len(marked)} reported, all good")
+    seen = {name for run in workflow_runs for name in (run.name, run.path)}
+    silent = [name for name in getattr(workflows, "possible", ()) if name not in seen]
+    if marked and silent:
+        return result(NOT_REPORTED, f"everything reported was skipped or neutral, and these may still run: {quoted_names(silent)}")
     if marked:
         # Nothing failed, and nothing was checked either: a skipped job is no evidence for the change.
         return result(NOT_APPLICABLE, f"{len(marked)} reported, and every one was skipped or neutral: nothing was checked")

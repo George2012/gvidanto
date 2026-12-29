@@ -269,6 +269,8 @@ class Automation:
     workflow_paths: tuple[str, ...] = ()
     #: Where the workflows are defined that somebody or GitHub switched off: their files start nothing.
     disabled_paths: tuple[str, ...] = ()
+    #: Whether GitHub Actions is switched on for the repository; ``None`` when GitHub does not say.
+    actions_enabled: bool | None = None
 
     @property
     def may_deploy(self) -> bool:

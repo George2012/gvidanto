@@ -133,6 +133,8 @@ class Observed:
     #: The commit the target branch points at. A pull request names a base commit of its own, which
     #: GitHub does not always move with the branch.
     tip: str | None = None
+    #: Workflows GitHub does not list and that the merge may start: their files are in the tree of the head.
+    unlisted: tuple[str, ...] = ()
     #: The longest time, in seconds, GitHub named for staying away when it refused one of these reads.
     #: The results of the head commit carry their own.
     retry_after: float | None = None
@@ -393,7 +395,10 @@ def decide(expected: Expected, observed: Observed) -> Decision:
                    f"a merge may start a deployment ({'; '.join(signs)})")
             if unread and len(refusals) == before:
                 notes.append(f"{unread} could not be read; the owner allowed merges that may start a deployment")
-        if automation.workflows and repo is not None and repo.private:
+        if (
+            (automation.workflows or observed.unlisted) and automation.actions_enabled is not False
+            and repo is not None and repo.private is not False
+        ):
             _right(refusals, expected.permits, "paid", PAID_CI_UNAPPROVED, "a merge starts workflows of a private repository")
 
     return Decision(allowed=not refusals, refusals=tuple(refusals), head=head, base=base, notes=tuple(notes))

@@ -208,6 +208,17 @@ BLOCKS: Mapping[str, Block] = {
         "Do you want to run the checks on GitHub, or record the phase as done without them?",
         wait_state="NEEDS_OWNER",
     ),
+    "checks_unreported": Block(
+        "no remote check reported on the reviewed commit",
+        "The repository has workflow files, and GitHub shows no run of them for this commit and no failure. That is "
+        "so where GitHub Actions are switched off or not enabled for a fork, where a commit message holds [skip ci], "
+        "or where a workflow does not start for this change. No rule of the branch requires a check, and the agreed "
+        "local checks passed on this commit. Three ways on: start the checks on GitHub, then resume; merge the pull "
+        "request yourself at the reviewed head, then resume, and the run takes the merge over; or answer that it is "
+        "to be merged without a remote result. The answer counts once, and never over a failed or a running check.",
+        "Do you want to start the checks, merge the pull request yourself, or have it merged without a remote result?",
+        wait_state="NEEDS_OWNER",
+    ),
     "target_checks_unclear": Block(
         "the checks of the target branch disagree on the merge commit",
         "The merge is on the target branch. A check of the merge commit failed and passed, and GitHub does not show "
@@ -284,10 +295,13 @@ BLOCKS: Mapping[str, Block] = {
     ),
     "paid_push": Block(
         "publishing the phase may start paid workflows, and the right for paid resources is not granted",
-        "The repository is private and has active workflows, which a push or a pull request may start. "
-        "Nothing more is published. Disable the workflows and resume, or close this run and start a new run that is given the "
-        "right for paid resources. A right you gave and that ended you can give again.",
-        "Do you want to disable the workflows of the repository for this project?",
+        "The repository is private, or its visibility is not known, and it has active workflows, or the commit "
+        "holds workflow files, which a push or a pull request may start. Nothing more is published. Active workflows you can "
+        "disable, then resume. When the change itself adds the file, or you were never asked about this right: close "
+        "this run and start a new run that is given the right for paid resources, or a new run whose task leaves the "
+        "workflow file out; the work so far stays on the phase branch in this checkout. A right you gave and that "
+        "ended you can give again.",
+        "Do you want to disable the workflows of the repository, or start a new run with the right for paid resources?",
     ),
     "right_ended": Block(
         "a right that publishing the phase needs is not in force now",
