@@ -507,6 +507,7 @@ REFUSED = (
 
 #: Commands that only read. An explicit list, independent of the module.
 READ_PREFIXES = (
+    ("ls-files",),
     ("rev-parse",),
     ("status",),
     ("worktree", "list"),
