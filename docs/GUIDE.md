@@ -864,9 +864,11 @@ pushes nothing, so such a run stops at the merge gate of its first phase.
   arrived. What did not arrive is sent again only when the first command is
   over: a process of the same computer is asked for, also a suspended one;
   otherwise its time has to pass. The stop says "a request of another command
-  may still be on its way" and until when. When the other session ran on
-  another computer or in another container, nobody here can ask it: end it
-  there, then resume once more, which says that it is over (D-184).
+  may still be on its way" and until when. A command that fails or is paused
+  before its request left records that, and any session goes on by itself.
+  Only when a container was lost in the seconds of a merge does the run ask
+  you: nobody here can ask that container. End it, then resume once more,
+  which says that it is over (D-184).
 - **The answer of a session that lost the run** says what it recorded, what it
   sent and what GitHub answered, and which session holds the run now. Do not
   hand the same result in again.

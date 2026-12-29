@@ -887,7 +887,10 @@ class BranchStore(LocalStore):
             raise ValidationError(f"not a project identifier: {project_id!r}")
         with self.read_only_pinned():
             place = f"{PROJECTS}/{project_id}/"
-            return self._checked(project_id, self._blob_at_head(place + STATE_NAME), self._blob_at_head(place + EVENTS_NAME))
+            data, journal = self._blob_at_head(place + STATE_NAME), self._blob_at_head(place + EVENTS_NAME)
+            if data is None and journal is None:
+                self._refuse_gone(project_id, self._blob_at_head(INDEX_NAME))
+            return self._checked(project_id, data, journal)
 
     def read_only_journal(self, project_id: str) -> bytes:
         if not is_project_id(project_id):

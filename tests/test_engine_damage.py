@@ -28,8 +28,8 @@ from _engine_support import (  # noqa: F401  (setUpModule is called by unittest)
     write,
 )
 
-from gvidanto import cli, doctor, report
-from gvidanto.errors import GvidantoError
+from gvidanto import cli, doctor, report, workspace
+from gvidanto.errors import GvidantoError, StoreConflict
 from gvidanto.store import LocalStore
 
 STATE_BRANCH = "gvidanto/_state/main"
@@ -173,6 +173,25 @@ class DamagedJournalTest(Damage):
         self.journal().write_bytes(b"".join([*lines[:-2], b"#" * 20 + b"\n", lines[-1]]))  # the first refusal is lost
         self.assertEqual(self.refuse(result), "stopped")
 
+    def test_a_refusal_that_finds_the_store_busy_is_never_lost_without_a_word(self) -> None:
+        """Four invalid results, none of them counted, and no word of it: the run would ask for a result without end."""
+        result = self.to_review()
+
+        def hand_in(engine: Any) -> GvidantoError:
+            return self.refusal(lambda: engine.submit("REVIEW", result.action["expected_revision"], "{}"))
+
+        for _ in range(4):
+            engine = self.engine()
+            engine.store.append_event = mock.Mock(side_effect=StoreConflict("another writer holds the lock"))
+            error = hand_in(engine)
+            self.assertEqual(error.code, "STORE_CONFLICT")
+            self.assertIn("nothing was counted. Hand the same result in again", str(error))
+        self.assertEqual(self.events("result_refused"), [])
+        for count in (1, 2, 3):
+            self.assertEqual(hand_in(self.engine()).code, "INVALID")
+            self.assertEqual(len(self.events("result_refused")), count)
+        self.assertEqual(self.state()["wait"]["state"], "BLOCKED")
+
     def test_a_process_that_ended_in_an_entry(self) -> None:
         result = self.reviewing()
         self.killed("half-entry")
@@ -242,6 +261,33 @@ class LostListTest(Damage):
         self.assertIn("run_index", (self.root / "repairs.jsonl").read_text(encoding="utf-8"))
         again = self.submit(result, review_report(result.action["inputs"], "PASS"))
         self.assertNotEqual(again.action["action"], "REVIEW")
+
+    def test_a_list_that_is_lost_after_a_start_looked_at_it(self) -> None:
+        """The last look is under the lock that writes the new run."""
+        self.to_review()
+        fresh = json.loads((self.folder() / "state.json").read_text(encoding="utf-8").replace("demo-1", "second"))
+        fresh["revision"] = 0
+        (self.root / "gvidanto.json").unlink()
+        with self.assertRaises(GvidantoError) as caught:
+            LocalStore(self.root, self.clock).create(fresh)
+        self.assertEqual(caught.exception.code, "RUN_UNLISTED")
+        self.assertFalse((self.root / "projects" / "second").exists())
+        self.assertFalse((self.root / "gvidanto.json").exists())
+
+    def test_an_active_run_whose_directory_is_gone(self) -> None:
+        self.to_review()
+        workspace.remove_tree(self.folder())
+        listed = (self.root / "gvidanto.json").read_bytes()
+        for name in ("status", "resume", "step", "pause", "continue_run"):
+            with self.subTest(command=name):
+                error = self.refusal(getattr(self.engine(), name))
+                self.assertEqual(error.code, "NO_ACTIVE_RUN")
+                for part in (".gvidanto/projects/demo-1", "nothing was changed", "archive"):
+                    self.assertIn(part, str(error))
+        self.assertEqual((self.root / "gvidanto.json").read_bytes(), listed)
+        self.assertFalse(self.folder().exists())
+        self.engine().archive()
+        self.assertEqual(self.second().action["action"], "SURVEY")
 
     def test_an_older_list_that_knows_no_open_run(self) -> None:
         self.start(project="earlier")

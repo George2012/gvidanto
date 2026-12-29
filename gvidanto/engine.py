@@ -1336,7 +1336,14 @@ class Engine(recovering.Recovery, Holding, PlanFlow, Evidence, Merging, Updating
             "limit": REFUSED_RESULTS, "reason": reason,
         }
         if row < REFUSED_RESULTS or state["pause_requested"] or state["limit"] is not None:
-            self._journal(state, event)
+            try:
+                self._journal(state, event)
+            except StoreConflict as busy:
+                # Uncounted, the run would ask for the same result without end.
+                raise StoreConflict(
+                    f"{error.message}; and the store was busy, so this refusal could not be recorded: nothing was "
+                    "counted. Hand the same result in again", detail=busy.detail,
+                ) from None
             return
         new = copy.deepcopy(state)
         where = pending.name if pending.phase_id is None else f"{pending.name} of phase {pending.phase_id}"
@@ -2449,10 +2456,12 @@ class Engine(recovering.Recovery, Holding, PlanFlow, Evidence, Merging, Updating
         now = self.clock()
         events: list[dict[str, Any]] = []
         self._stored_lease = state["lease"]
+        cut_off: str | None = None  # why the action ended early, for an attempt it began and never sent
         try:
             events = self._take_lease(new, now)
             events += performer(new, pending, now)
             events += self._technical(new, pending.name, events)
+            self._settle_attempts(new)  # an intent that led to no request is none any more
             now = self.clock()  # it may have worked for long: the lease is counted from now
             settle(new, now)
             events += self._hold_for_agent(new, now)
@@ -2468,6 +2477,8 @@ class Engine(recovering.Recovery, Holding, PlanFlow, Evidence, Merging, Updating
             # Somebody changed the run since it was read, a pause for example, or saved first. Nothing that
             # was not sent is sent now, and the loop reads the run again. When the run was closed, what this
             # action did send is recorded first.
+            cut_off = str(error) if isinstance(error, _NotSent) else "the run changed since it was read"
+            self._settle_attempts(new, cut_off)
             if self._stopped_by_close(new, error=error, events=events) or isinstance(error, _NotSent):
                 return
             # A run that did not move could not be saved for another reason (a lock that stays busy):
@@ -2476,12 +2487,19 @@ class Engine(recovering.Recovery, Holding, PlanFlow, Evidence, Merging, Updating
                 raise
             return
         except GvidantoError as error:
+            cut_off = f"the command failed before the request ({error.code})"
+            self._settle_attempts(new, cut_off)
             if not self._stopped_by_close(new, error=error, events=events):
                 raise
             return
+        except OSError:
+            cut_off = "a file could not be written before the request"
+            raise
         finally:
+            if cut_off is not None:
+                self._record_attempts(new, cut_off)
             outbound.leave(self._attempts)
-            self._attempts = ()
+            self._attempts, self._ends, self._request_counted = (), {}, False
         if self._pause_before > 0:
             pause, self._pause_before = self._pause_before, 0.0
             self._sleep(pause)
@@ -3022,8 +3040,9 @@ class Engine(recovering.Recovery, Holding, PlanFlow, Evidence, Merging, Updating
                 out = self._still_out(state, key)
                 if out is not None and self._remote_tip(state, hub, branch) != head:
                     return [self._in_flight(state, key, f"the push of {_short(head)} to {branch}", out, now)]
-                self._intend(state, key, "push", phase_id, {"branch": branch, "sha": head}, self.clock())
                 replaced = record["updates"]["published"]
+                pushed = {"branch": branch, "sha": head, **({"replaces": replaced} if replaced is not None else {})}
+                self._intend(state, key, "push", phase_id, pushed, self.clock())
                 arrived = replaced is None and journal.find(state, key)["attempts"] > 1 and (
                     self._remote_tip(state, hub, branch) == head)
                 # A push that replaces the branch reads the remote first and is stopped right before it is sent.

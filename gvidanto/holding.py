@@ -26,7 +26,7 @@ from gvidanto import lease as leases
 from gvidanto.blocks import _block
 from gvidanto.clock import seconds_between
 from gvidanto.errors import GitHubError, GvidantoError, LeaseHeld, StoreConflict, WorkHalted, WorkStopped
-from gvidanto.recovery import record_hold
+from gvidanto.recovery import held_from, record_hold
 
 
 class Holding:
@@ -43,6 +43,10 @@ class Holding:
     #: What this command sent, by the key of the write, in words; the attempts it began; what it was handed.
     _outgoing: dict[str, str] = {}
     _attempts: tuple[str, ...] = ()
+    #: What became of the requests that left: the time their program ended, or ``None`` when GitHub refused them.
+    _ends: dict[str, str | None] = {}
+    #: Whether this command counted a merge request of its own (:meth:`_count_request`).
+    _request_counted = False
     _handed: str | None = None
     #: The save the caller was told about already.
     _told: tuple[str, int] | None = None
@@ -58,8 +62,9 @@ class Holding:
 
         A pause or another record in between leaves the lease where it is:
         the entry is then written on top of it. Another manager's run gets none.
+        A store that stays busy is a :class:`StoreConflict`: no entry is lost without a word.
         """
-        for _ in range(3):
+        for left in (2, 1, 0):
             try:
                 self.store.append_event(state["project_id"], event, held=self._fence(state))
                 return
@@ -67,8 +72,10 @@ class Holding:
                 return
             except StoreConflict:
                 fresh = self.store.load(state["project_id"])
-                if fresh["revision"] == state["revision"] or leases.generation(fresh) != leases.generation(state):
+                if leases.generation(fresh) != leases.generation(state):
                     return
+                if fresh["revision"] == state["revision"] or not left:
+                    raise
                 state = fresh
 
     def _on_record(self, state: dict[str, Any], now: str) -> bool:
@@ -143,6 +150,7 @@ class Holding:
             raise _NotSent("the lock of the run ends before the request would", key)
         place, token = self._sending_dir(state), entry["intent"]["sender"]
         outbound.sending(place, token)
+        self._ends = {**self._ends, token: ""}  # it leaves now, and has no end yet
         self._outgoing = {**self._outgoing, key: f"{what} was sent, and no answer to it was read"}
 
         def said(answer: str) -> None:
@@ -155,10 +163,68 @@ class Holding:
             definite = error.status is not None and 400 <= error.status < 500
             raise
         finally:
+            now = self.clock()
+            self._ends = {**self._ends, token: None if definite else now}
             if definite:
                 outbound.refused(place, token)
             else:
-                outbound.ended(place, token, self.clock())
+                outbound.ended(place, token, now)
+
+    def _settle_attempts(self, state: dict[str, Any], why: str = "the command ended before the request") -> list[str]:
+        """Say in ``state`` what this command knows about the attempts it began and gave no result; their keys.
+
+        An attempt whose request never left, or was refused for good, did not
+        happen. One whose program ended without an answer is unknown, and its
+        time is over soon. Only this command can know either: its notes stay
+        in this checkout, and the run may go on somewhere else.
+        """
+        settled = []
+        for entry in journal.open_operations(state):
+            token = entry["intent"].get("sender")
+            if token not in self._attempts or entry["status"] != journal.INTENDED or self._ends.get(token) == "":
+                continue
+            ended = self._ends.get(token)
+            if ended is not None:
+                journal.lose(state, entry["key"], error="it was sent, and its result was not stored", now=ended)
+            else:
+                journal.fail(state, entry["key"], now=self.clock(),
+                             error="GitHub refused it" if token in self._ends else f"not sent: {why}")
+                if entry["kind"] == "merge" and self._request_counted:
+                    self._uncount_request(state)
+            settled.append(entry["key"])
+        return settled
+
+    def _record_attempts(self, state: dict[str, Any], why: str) -> None:
+        """Store that, after an action that failed or was stopped, on the run as it is now.
+
+        A pause in between leaves the run to this session, and the record is
+        made on top of it. A run another manager took is left alone. What
+        cannot be saved stays an open intent, which is judged by its time.
+        """
+        if not self._attempts:
+            return
+        project_id = state["project_id"]
+        for _ in range(3):
+            try:
+                stored = self.store.load(project_id)
+                now = self.clock()
+                if leases.status(stored, self.owner, now) == leases.OTHER or self.store.active_project() != project_id or (
+                    leases.generation(stored) > leases.generation(state)
+                ):
+                    return
+                fresh = copy.deepcopy(stored)
+                settled = self._settle_attempts(fresh, why)
+                if not settled:
+                    return
+                if held_from(stored) is not None or stored["pause_requested"] or stored["limit"] is not None:
+                    record_hold(fresh, stored)
+                self.store.save(fresh, expected_revision=stored["revision"],
+                                events=[{"event": "write_settled", "operations": settled}])
+                return
+            except StoreConflict:
+                continue
+            except (GvidantoError, OSError):
+                return
 
     def _still_out(self, state: dict[str, Any], key: str) -> outbound.Out | None:
         """Why an earlier attempt of the write ``key`` may still take effect, after a short wait where time ends it."""

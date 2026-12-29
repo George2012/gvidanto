@@ -388,7 +388,15 @@ class LocalStore:
         # The journal first: a writer stores the state before the entry, so an entry seen here never names a
         # revision the state read after it does not have yet.
         journal = _read_bytes(self.project_dir(project_id) / EVENTS_NAME)
-        return self._checked(project_id, _read_bytes(self._state_path(project_id)), journal)
+        data = _read_bytes(self._state_path(project_id))
+        if data is None and journal is None:
+            self._refuse_gone(project_id, _read_bytes(self.root / INDEX_NAME))
+        return self._checked(project_id, data, journal)
+
+    def _refuse_gone(self, project_id: str, index: bytes | None) -> None:
+        """Say what is missing when the list names the run as the active one; an unknown name is only unknown."""
+        if index is not None and self._parse_index(index)["active"] == project_id:
+            raise NoActiveRun(runindex.gone_text(project_id, self.branch))
 
     @staticmethod
     def _checked(project_id: str, data: bytes | None, journal: bytes | None) -> dict[str, Any]:

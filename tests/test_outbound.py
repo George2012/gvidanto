@@ -98,6 +98,10 @@ class StillOutTest(unittest.TestCase):
                     self.note(**change)
                 self.assertEqual((self.ask(T1).until, self.ask(T1).ask), (QUIET, False))
                 self.assertTrue(self.ask(LATE).ask)
+                self.assertTrue(self.ask(LATE, kind="push", replaces="1" * 40).ask)
+                self.assertEqual(self.ask(T1, kind="push").until, QUIET)
+                self.assertIsNone(self.ask(QUIET, kind="push"))
+                self.assertIsNone(self.ask(QUIET, kind="pull_request"))
                 self.assertIsNone(self.ask(LATE, released=True))
                 self.assertIsNotNone(self.ask(T1, released=True))  # the word of the owner shortens no time
 
@@ -110,7 +114,13 @@ class StillOutTest(unittest.TestCase):
         with mock.patch.object(outbound, "write_json_atomic", side_effect=OSError(28, "full")):
             with self.assertRaises(OSError):
                 outbound.sending(self.place, self.token)
-            outbound.ended(self.place, self.token, T1)  # left as running, which is the stricter reading
+        outbound.sending(self.place, self.token)
+        with mock.patch.object(outbound, "write_json_atomic", side_effect=OSError(28, "full")):
+            outbound.ended(self.place, self.token, T1)
+        # Without the note of its end, this very process is judged by the time of the request like a dead one.
+        outbound.leave([self.token])
+        self.assertEqual(self.ask(T1).until, QUIET)
+        self.assertIsNone(self.ask(QUIET))
 
 
 class FenceTest(unittest.TestCase):
