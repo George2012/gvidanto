@@ -149,7 +149,7 @@ started with `--agent`.
 
 | Hook | When the host runs it | Used from the event | What is stored |
 | --- | --- | --- | --- |
-| `StopFailure` | A turn of a session ended with an API error | The session identifier (`session_id`), the working directory (`cwd`), the kind of the error (`error`); `agent_id` and `teammate_name` as marks | For the kind `rate_limit`: a usage limit of the run with the fixed scope `unknown`, the fixed source `hook`, the time, and the session identifier, which the run already holds as the owner of its lease; while it is not saved, a note with the run, the session identifier, the generation of the lease and the time in `.gvidanto/run/` of this checkout, removed once the limit is recorded or no longer true. For any other kind: one journal entry with the kind as a word of a fixed list (anything else becomes `unknown`), and nothing else changes; not for a run kept on a service branch |
+| `StopFailure` | A turn of a session ended with an API error | The session identifier (`session_id`), the working directory (`cwd`), the kind of the error (`error`); `agent_id` and `teammate_name` as marks | For the kind `rate_limit`: a usage limit of the run with the fixed scope `unknown`, the fixed source `hook`, the time, and the session identifier, which the run already holds as the owner of its lease; while it is not saved, a note with the run, the session identifier, the generation of the lease and the time in `.gvidanto/run/` of this checkout, removed once the limit is recorded, by the next command that moves the run when it is no longer true or cannot be read, and when the run is closed. For any other kind: one journal entry with the kind as a word of a fixed list (anything else becomes `unknown`), and nothing else changes; not for a run kept on a service branch |
 | `SessionStart` | A session starts or is resumed | The session identifier (`session_id`), the working directory (`cwd`), the model identifier (`model`); `agent_id` and `teammate_name` as marks | The family of the model as one word (`fable`, `opus`, `sonnet`, `haiku` or `other`), with the source `hook`, the session identifier and the time. Not for a run kept on a service branch: there this hook stores nothing and contacts nothing |
 
 Everything else in the event is discarded and never stored: the details of
@@ -317,8 +317,9 @@ issue, release or setting, and it deletes nothing there.
   and command output, and you are told when that happened at the start. It is
   recognised only when it has a digit (in quotes, a digit or a sign such as
   `!`), and without quotes after a colon only at the end of a line. A value made
-  of letters alone, a placeholder (`<...>`, `${...}`, `changeme`, `xxxx`) and a
-  call or a variable stay as they are. The plan the Planner writes and the
+  of letters alone, a placeholder (`<...>`, `${...}`, `changeme`, `xxxx`),
+  a length (`64-hex-chars`), the name of an algorithm (`aes256gcm`), a reference
+  (`vault:`, `ssm:`, `arn:`) and a call or a variable stay as they are. The plan the Planner writes and the
   commands of the checks are stored as written.
 - Other kinds of secret are not recognised: do not put secrets into a task.
 

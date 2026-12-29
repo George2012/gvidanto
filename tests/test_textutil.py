@@ -173,6 +173,9 @@ class RedactTest(unittest.TestCase):
             ('{\\"client_secret\\": \\"abc123def\\"}', f'{{\\"client_secret\\": \\"{mask}\\"}}'),
             ("aws_secret_access_key = " + "wJalrXUt/K7MDENG+bPx" * 2, f"aws_secret_access_key = {mask}"),
             ("curl -d password=hunter22x, then", f"curl -d password={mask}, then"),
+            # A name of an algorithm or a length counts only as the whole value.
+            ("password=aes256gcmhunter2", f"password={mask}"), ("password=64-hex-charsX9", f"password={mask}"),
+            ('password = "hs256!correct"', f'password = "{mask}"'), ("password=8642-1357a", f"password={mask}"),
         ):
             with self.subTest(text=text):
                 self.assertEqual(textutil.redact(text), shown)
@@ -185,6 +188,10 @@ class RedactTest(unittest.TestCase):
             'autocomplete password: "current-password"', "password: at least 12characters long", "password: str1ng",
             "password == hunter22x", 'api_key = "{{ key_number_1 }}"', "Password: 12 characters or more",
             "the access_token expires_in_3600_seconds", "password = new_password_2", '"password": "required"',
+            'password = "8-64characters"', "password: 64-hex-chars", "api_key: 32-byte-hex", "api_key: aes256gcm",
+            "auth_token=jwt-rs256", 'auth_token = "jwt_hs256"', "access_token: hs256", "client_secret: AES-256-GCM",
+            "api_key: ed25519", "api_key: ed25519-key", "password = vault:kv/app1/db", "api_key: ssm:/prod/key1",
+            'client_secret: "arn:aws:secretsmanager:eu-west-1:1:x"',
         ):
             with self.subTest(text=text):
                 self.assertEqual(textutil.redact(text), text)

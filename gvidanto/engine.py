@@ -2213,6 +2213,7 @@ class Engine(recovering.Recovery, Holding, PlanFlow, Evidence, Merging, Updating
                 event["open_operations"] = open_writes
             self.store.append_event(active, event)
             self.store.archive(active)
+            limitnote.close(self.root, active)
             if open_writes:
                 self._look_up_open(active)
         return active

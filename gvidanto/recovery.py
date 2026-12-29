@@ -700,11 +700,13 @@ class Recovery:
 
     def _record_limit(
         self, until: Any, *, scope: str, source: str, session: str | None, generation: int | None = None,
-        project: str | None = None,
+        project: str | None = None, at: str | None = None,
     ) -> bool:
         """Store a limit of the whole run; ``False`` when the same one is recorded already.
 
         A hook names the run (``project``) and the ``generation`` of the lease its session held when the event came.
+        ``at`` is the time a note gives for it: the wait counts from there, never from before the lease was taken
+        or from a time ahead.
         """
         until = self._read_until(until)
         state = self.store.load(self._active())
@@ -717,6 +719,10 @@ class Recovery:
             # Checked on the very state the record is saved on: a hook writes only while its own
             # session holds the lease, and never ends the lease of another one.
             return False
+        start = now
+        if at is not None and not reached(now, at):
+            taken = state["lease"]["acquired_at"]
+            start = at if reached(taken, at) else taken
         new = copy.deepcopy(state)
         earlier = state["limit"]
         again = limit_retry(state)[1] if earlier is not None and state["policy"] is not None else None
@@ -736,11 +742,11 @@ class Recovery:
                 if due and earlier is not None and earlier["scope"] != "model" and earlier["until"] is None:
                     recovery["step"] += 1
                 recovery["since"] = models.extended_since(
-                    state["policy"]["recovery"], step=recovery["step"], since=recovery["since"], now=now)
+                    state["policy"]["recovery"], step=recovery["step"], since=recovery["since"], now=start)
         issued = new["counters"].get("held_from")
-        begun = earlier["at"] if earlier is not None and (until is not None or state["policy"] is None) else now
-        if state["policy"] is not None and begun == now:
-            _wait_over(new, now)
+        begun = earlier["at"] if earlier is not None and (until is not None or state["policy"] is None) else start
+        if state["policy"] is not None and begun == start:
+            _wait_over(new, start)
         new["limit"] = {
             # Without a reset time the waiting time counts from this record, not from an older one.
             "at": begun,
@@ -1142,22 +1148,38 @@ class Recovery:
 
         A session that calls the module is at work again, so its own note is
         over. Another one records it only while the noted lease stands as it
-        was: exactly what the hook would have written then. What cannot be
-        saved now stays noted.
+        was: exactly what the hook would have written then, with the time of
+        the note. What cannot be saved now stays noted; what does not stand
+        any more is removed. That is told from the files of this checkout: a
+        run on a service branch is fetched only for a note that may stand.
         """
-        if not limitnote.any_left(self.root):
+        notes = limitnote.left(self.root)  # before the state: one that is written later is judged by the next command
+        if not notes:
             return
         if self._session is not None:
             limitnote.remove(self.root, self._session)
+        try:
+            note = self._standing_note(LocalStore(self.root, self.clock))
+        except (GvidantoError, OSError):
+            return  # the command itself says what is wrong with the store
+        limitnote.sweep(self.root, notes, note["session"] if note is not None else None)
+        if note is None:
+            return
         with contextlib.suppress(StoreConflict):
-            active = self.store.active_project()
-            state = self.store.load(active) if active is not None else None
-            note = limitnote.standing(self.root, state, self.clock()) if state is not None else None
-            if note is None or state is None or state["prep"] in ("ORDER", "DONE"):
-                return
-            self._record_limit(None, scope="unknown", source="hook", session=note["session"],
-                               generation=note["generation"], project=note["project"])
-            limitnote.remove(self.root, note["session"])
+            if isinstance(self.store, BranchStore):
+                note = self._standing_note(self.store)
+            if note is not None:
+                self._record_limit(None, scope="unknown", source="hook", session=note["session"],
+                                   generation=note["generation"], project=note["project"], at=note["at"])
+            limitnote.sweep(self.root, notes, None)
+
+    def _standing_note(self, store: LocalStore) -> dict[str, Any] | None:
+        """The note about the lease of the active run of ``store``, while a limit could still hold the run up."""
+        active = store.active_project()
+        state = store.load(active) if active is not None else None
+        if state is None or state["prep"] in ("ORDER", "DONE"):
+            return None
+        return limitnote.standing(self.root, state, self.clock())
 
     def hook_session_start(self, model: Any) -> str:
         """A session started or resumed (``SessionStart``): keep the family of its model; what was done."""
