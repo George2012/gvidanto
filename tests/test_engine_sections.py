@@ -163,7 +163,7 @@ class SectionsTest(Scenario):
         result = self.answer(result, {"M-section-1": "text"})
         checked = self.submit(result, self.planned(result.action["inputs"]["stages"]))
         full = scripted.plan_review(checked.action["inputs"])
-        self.assertIn("nothing stands there", str(full["coverage"]))
+        self.assertIn("only what belongs to the first", str(full["coverage"]))
 
     def test_a_plan_file_with_numbered_sections_or_one_marked_phase_is_asked_about(self) -> None:
         body = "\n\nDone when:\n- c{}\n\n"
@@ -179,6 +179,59 @@ class SectionsTest(Scenario):
                 result = self.answer(result, {"M-stages": "phases"})
                 self.assertEqual([stage["criteria"] for stage in result.action["inputs"]["stages"]], [["c0"], ["c1"], ["c2"]])
                 self.assertIn("Background: We sell.", self.brief(result))
+
+    def test_a_table_about_files_does_not_hide_the_phases(self) -> None:
+        body = "\n\nBuild it.\n\n**Acceptance criteria**\n\n- [ ] {} works\n\n"
+        result = self.supplied("# Export\n\n## Architecture\n\n| Part | Job |\n|---|---|\n| csv.py | writes |\n\n## Phases\n\n" + "".join(
+            f"### Phase {number}: {name}{body.format(name)}" for number, name in enumerate(("Model", "Writer", "Command"), 1)))
+        self.assertEqual(result.action["action"], "PLAN", result.action)
+        self.assertEqual([(stage["title"], stage["criteria"]) for stage in result.action["inputs"]["stages"]],
+                         [(name, [f"{name} works"]) for name in ("Model", "Writer", "Command")])
+
+    def test_a_row_without_its_number_is_asked_about_in_every_script(self) -> None:
+        for head, name in (("Phase | Name | Done when", "Barn rehearsal"), ("Этап | Название | Готово, когда", "Полевые испытания"),
+                           ("阶段 | 名称 | 验收标准", "田间试验")):
+            for cell in ("", "–", "?"):
+                with self.subTest(head=head, cell=cell):
+                    self.setUp()
+                    result = self.supplied(f"| {head} |\n|---|---|---|\n| 1 | A | five talks |\n| {cell} | {name} | two dry runs |\n"
+                                           "| 2 | C | live |\n")
+                    question, = result.action["inputs"]["questions"]
+                    self.assertIn(f'"{name}"', question["text"])  # as the owner reads it, and not as "?????"
+                    self.assertIn("two dry runs", question["text"])
+                    result = self.answer(result, {"M-stages": "phases"})
+                    self.assertEqual([stage["title"] for stage in result.action["inputs"]["stages"]], ["A", name, "C"])
+                    self.assertEqual([stage["criteria"] for stage in result.action["inputs"]["stages"]],
+                                     [["five talks"], ["two dry runs"], ["live"]])
+
+    def test_a_plan_file_in_a_form_no_rule_reads_is_asked_about_once(self) -> None:
+        for text, titles in (
+            ("h1. Plan\n\nh2. Phase 1: Discovery\n* talk\n\nh2. Barn rehearsal\n* dry runs\n\nh2. Phase 2: Launch\n* live\n",
+             ["Discovery", "Barn rehearsal", "Launch"]),
+            ("```\n## Phase 1: Discovery\n\nLook.\n\n## Phase 2: Launch\n\nGo.\n```\n", ["Discovery", "Launch"]),
+            ("## Week 1: Discovery\n\n- talk\n\n## Barn rehearsal\n\n- dry runs\n\n## Week 2: Launch\n\n- live\n",
+             ["Week 1: Discovery", "Barn rehearsal", "Week 2: Launch"]),
+        ):
+            with self.subTest(text=text):
+                self.setUp()
+                result = self.submit(self.supplied(text), survey_payload())
+                question, = [item for item in result.action["inputs"]["questions"] if item["id"] == "M-stages"]
+                for title in titles:
+                    self.assertIn(title, question["text"])
+                self.assertEqual(question["recommended"], "phases")
+                result = self.answer(result, {"M-stages": "phases"})
+                self.assertEqual([stage["title"] for stage in result.action["inputs"]["stages"]], titles)
+
+    def test_a_gap_shows_what_stands_in_it(self) -> None:
+        result = self.supplied("## Phase 1: Discovery\n\nLook.\n\nafter that comes the barn rehearsal, with its own sign-off:\n\n"
+                               "- two dry runs\n\n## Phase 3: Launch\n\nGo.\n")
+        question = self.asked(result)
+        for part in ("number 2", "after that comes the barn rehearsal"):
+            self.assertIn(part, question["text"])
+        self.assertEqual(question["recommended"], "phase")
+        result = self.answer(result, {"M-section-1": "phase"})
+        self.assertEqual([stage["id"] for stage in result.action["inputs"]["stages"]], ["P1", "P2", "P3"])
+        self.assertIn("barn rehearsal", self.brief(result))
 
     def test_as_text_its_criteria_have_to_be_answered(self) -> None:
         result = self.answer(self.supplied(plan_text(STRANGE, "Phase 2: Launch")), {"M-section-1": "text"})

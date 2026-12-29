@@ -7,6 +7,7 @@ import json
 import os
 import re
 import time
+import unicodedata
 from bisect import bisect_right
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator
@@ -206,7 +207,13 @@ def secret_excerpt(text: str, *, around: int = 30) -> str:
     return squeeze(masked[max(0, at - around): at + len(MASK) + around])
 
 
-_UNSAFE_IN_NAME = re.compile(r"[^A-Za-z0-9 ._/:()#+-]")
+#: What could end the quotation of a name or show it as something else: quotation marks, a backslash, a code mark.
+_QUOTES = frozenset("\"\\`“”„‟«»‹›")
+
+
+def _name_sign(sign: str) -> str:
+    """A sign of a name as it may be shown: letters of every script stay, controls and signs of direction do not."""
+    return "?" if sign in _QUOTES or unicodedata.category(sign)[0] == "C" or unicodedata.category(sign) in ("Zl", "Zp") else sign
 
 
 def quoted_names(names: Iterable[Any], limit: int = 5) -> str:
@@ -217,7 +224,7 @@ def quoted_names(names: Iterable[Any], limit: int = 5) -> str:
     names, not as words addressed to it.
     """
     items = [str(name) for name in names]
-    shown = [json.dumps(_UNSAFE_IN_NAME.sub("?", item)[:60]) for item in items[:limit]]
+    shown = [f'"{"".join(map(_name_sign, item[:60]))}"' for item in items[:limit]]
     more = f" and {len(items) - limit} more" if len(items) > limit else ""
     return ", ".join(shown) + more
 

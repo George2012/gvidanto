@@ -185,7 +185,7 @@ class ReadingTest(PlanScenario):
         self.assertEqual(result.action["action"], "ASK_OWNER")
         question, = result.action["inputs"]["questions"]
         self.assertEqual((question["id"], question["recommended"]), ("M-stages", "phases"))
-        self.assertIn('"Phase 3"', question["text"])
+        self.assertIn('"Phase 3: Launch"', question["text"])
         planned = self.answer(result, {"M-stages": "phases"})
         self.assertEqual(planned.action["action"], "PLAN")
         self.assertEqual([stage["id"] for stage in planned.action["inputs"]["stages"]], ["P1", "P2", "P3"])

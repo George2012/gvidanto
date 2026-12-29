@@ -92,11 +92,14 @@ def section_questions(state: dict[str, Any]) -> list[tuple[dict[str, Any], list[
     found = []
     for number, group in enumerate(groups, start=1):
         shown = "; ".join(_shown_section(peers[index]) for index in group[:20])
-        more = f"; and {len(group) - 20} more" if len(group) > 20 else ""
         one = len(group) == 1
+        names = quoted_names([peers[index]["stage"]["title"] or peers[index]["stage"]["label"] for index in group[20:]], 200)
+        more = f"; and {names}" if len(group) > 20 else ""
+        gap = one and not peers[group[0]]["stage"]["title"]
         found.append(({
             "id": f"M-section-{number}",
-            "text": (f"A section of the supplied text stands beside its phases and is not marked as one ({shown}). Is it a "
+            "text": (f"The numbers of the phases in the supplied text have a gap: line {peers[group[0]]['line']}, "
+                     f"{_quoted(peers[group[0]]['why'])}. Is there a phase?" if gap else f"A section of the supplied text stands beside its phases and is not marked as one ({shown}). Is it a "
                      "phase?" if one else f"{len(group)} sections of the supplied text stand beside its phases and are not "
                      f"marked as phases ({shown}{more}). Are they phases?"),
             "options": [
@@ -120,16 +123,24 @@ def _shown_section(peer: dict[str, Any]) -> str:
     return f"line {peer['line']}: {quoted_names([stage['title'] or stage['label']])}{text}"
 
 
+def _place_name(place: dict[str, Any]) -> str:
+    """The label of a place with its title, as far as the title says more ("Phase 3: Launch")."""
+    label, title = place["label"], place["title"]
+    if not title or title == label:
+        return label
+    return title if label in title else f"{label}: {title}"
+
+
 def stage_question(state: dict[str, Any]) -> dict[str, Any] | None:
     """The question about places that may be stages of their own; ``None`` when the text leaves no doubt."""
     places = state["detection"].get("ambiguous") or []
     if not places:
         return None
     shown = "; ".join(
-        f"line {item['line']}: {quoted_names([item['label']])}"
+        f"line {item['line']}: {quoted_names([_place_name(item)])}"
         + ("" if item["title"] else " without a name")
         + (f" with {quoted_names(item['criteria'], 3)}" if item.get("criteria") else "") for item in places[:8])
-    more = f" and {len(places) - 8} more" if len(places) > 8 else ""
+    more = f"; and {quoted_names([_place_name(item) for item in places[8:]], 200)}" if len(places) > 8 else ""
     names = quoted_names([stage["id"] for stage in state["detection"]["alternative"]], 40)
     question = {
         "id": STAGES_QUESTION,

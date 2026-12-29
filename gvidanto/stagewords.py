@@ -70,6 +70,9 @@ STEP_WORDS = frozenset({
     "step", "шаг", "крок", "paso", "passo", "étape", "schritt", "krok", "步骤", "ステップ", "part", "stage",
 })
 
+#: Stage words that a table may have in its head and be about something else: "| Part | Job |", "| Step | Command |".
+WEAK_FAMILIES = (STEP_WORDS | {"passo", "krok"}) - {"stage", "étape"}
+
 #: The stage words written without spaces around them.
 CJK_WORDS = ("阶段", "階段", "步骤", "里程碑", "フェーズ", "段階", "ステップ")
 
@@ -341,5 +344,5 @@ ACTUAL = re.compile(
 
 __all__ = [
     "ACTUAL", "ALL", "CJK_LAST", "CJK_NUMBERS", "CJK_WORDS", "CRITERIA_WORDS", "DEFECT", "EXPECTED", "LAST", "NEUTRAL", "NO_NAMES", "ORDINALS", "ORDINAL_WORDS",
-    "QUIET", "SECTIONS", "REPRODUCE", "STAGE_WORDS", "STEP_WORDS", "STRONG_NAMES", "TITLE_HEADERS", "TOTALS", "WEAK_NAMES", "cjk_number",
+    "QUIET", "SECTIONS", "REPRODUCE", "STAGE_WORDS", "STEP_WORDS", "STRONG_NAMES", "TITLE_HEADERS", "TOTALS", "WEAK_FAMILIES", "WEAK_NAMES", "cjk_number",
 ]

@@ -20,7 +20,7 @@ from pathlib import Path
 import _support
 from _support import FakeRunner, Reply, git_args, real_git
 
-from gvidanto import intake, proc, stagewords, state
+from gvidanto import intake, planflow, planreview, proc, stagewords, state
 from gvidanto.errors import SourceMissing, ToolMissing, ValidationError
 
 EXAMPLE_TABLE = """The plan for the report export:
@@ -1094,7 +1094,7 @@ class CorpusTest(unittest.TestCase):
     def test_every_document_is_read_as_recorded(self) -> None:
         with open(Path(__file__).with_name("plan_corpus.json"), encoding="utf-8") as handle:
             corpus = json.load(handle)
-        self.assertGreater(len(corpus), 350)
+        self.assertGreater(len(corpus), 420)
         for entry in corpus:
             with self.subTest(document=entry["name"]):
                 found = intake.detect(entry["text"], from_plan_flag=entry.get("plan_file", False))
@@ -1232,6 +1232,85 @@ class CorpusTest(unittest.TestCase):
     BELOW = ("Two farms try it for a week.", "- two farms try it\n- the notes are filed", "Done when:\n- two farms tried it")
 
     @staticmethod
+    def _shown(found: intake.Detection) -> tuple[str, str]:
+        """What the owner reads in the questions, and what the check of the plan has to give a row for."""
+        run = {"detection": found.to_dict(), "counters": {"survey_rounds": 1}, "questions": [], "planning": {"asked": []}}
+        questions = [question["text"] for question, _ in planflow.section_questions(run)]
+        one = planflow.stage_question(run)
+        rows = [item["text"] for item in planreview.wanted(run)]
+        run["detection"]["unread"] = run["detection"].get("alternative_unread") or []
+        return "\n".join([*questions, *([one["text"]] if one is not None else [])]), "\n".join(
+            [*rows, *(item["text"] for item in planreview.wanted(run))])
+
+    #: Tables of phases in which the middle row lost its number: the head, and the rows around it.
+    HEADS = (("Phase", "Name", "Done when"), ("Phase", "Title", "Acceptance criteria"), ("Stage", "Description", "Result"),
+             ("Phase", "Goal", "Done when"), ("#", "Phase", "Done when"), ("No.", "Stage", "Notes"), ("Phase", "Owner", "Done when"),
+             ("Этап", "Название", "Готово, когда"), ("Fase", "Nombre", "Criterios de aceptación"), ("Phase", "Titel", "Abnahme"),
+             ("Étape", "Titre", "Critères d'acceptation"), ("Etap", "Nazwa", "Kryteria odbioru"), ("阶段", "名称", "验收标准"))
+    NOTHING = ("", " ", "-", "–", "—", "?", "TBD", "…")
+
+    def test_a_row_without_its_number_is_never_silent(self) -> None:
+        for head in self.HEADS:
+            for cell in self.NOTHING:
+                for first, last in (("1", "2"), ("1", "3"), ("Phase 1", "Final phase"), ("P1", "P2")):
+                    for title in self.STRANGE[:3]:
+                        rows = [head, ("---",) * 3, (first, "Discovery", "five talks"), (cell, title, "two dry runs"),
+                                (cell, cell, "no error in the log"), (last, "Launch", "it is live")]
+                        text = "\n".join("| " + " | ".join(row) + " |" for row in rows) + "\n"
+                        with self.subTest(text=text):
+                            found = intake.detect(text)
+                            asked, demanded = self._shown(found)
+                            named = {stage.title: stage for stage in [*found.stages, *found.alternative]}
+                            self.assertIn(title, named)
+                            self.assertTrue(title in asked or title in demanded)
+                            self.assertNotIn("two dry runs", " ".join(found.stages[0].criteria) + found.stages[0].body)
+                            # What stands below it without a number and a name belongs to it.
+                            self.assertIn("no error in the log", " ".join(named[title].criteria) + named[title].body)
+                            self.assertEqual([stage.title for stage in found.stages if stage.title != title],
+                                             ["Discovery", "Launch"])
+
+    #: Tables and lists that only look like stages: a head with a stage word, and rows about something else.
+    UNRELATED = (
+        "| Part | Job |\n|---|---|\n| csv.py | writes |\n| cli.py | reads |", "| Step | Command |\n|---|---|\n| 1 | make |\n| 2 | make test |",
+        "| Part | Owner |\n|---|---|\n| Reader | Ann |\n| Writer | Bob |", "| File | Change |\n|---|---|\n| a/b.py | new |",
+        "| Version | Date |\n|---|---|\n| 1.2.0 | 2030-01-01 |\n| 1.3.0 | 2030-02-01 |", "| Section | Owner |\n|---|---|\n| Intro | Ann |",
+        "| Task | Hours |\n|---|---|\n| write | 3 |\n| test | 2 |", "| Schritt | Befehl |\n|---|---|\n| 1 | make |\n| 2 | make test |",
+        "| Paso | Orden |\n|---|---|\n| 1 | make |", "| Шаг | Команда |\n|---|---|\n| 1 | make |\n| 2 | make test |",
+        "| Krok | Polecenie |\n|---|---|\n| 1 | make |", "| 步骤 | 命令 |\n|---|---|\n| 1 | make |\n| 2 | make test |",
+        "| Datei | Änderung |\n|---|---|\n| a.py | neu |", "- csv.py: writes\n- cli.py: reads", "1. make\n2. make test",
+    )
+
+    def test_tables_about_something_else_change_no_stage(self) -> None:
+        with open(Path(__file__).with_name("plan_corpus.json"), encoding="utf-8") as handle:
+            corpus = json.load(handle)
+
+        def names(found: intake.Detection) -> list[tuple[str, str]]:
+            return [(stage.id, stage.title) for stage in found.stages]
+
+        tried = 0
+        for entry in corpus:
+            plan = entry.get("plan_file", False)
+            found = intake.detect(entry["text"], from_plan_flag=plan)
+            if len(found.stages) < 2 or entry["name"] in self.STEPS:
+                continue
+            lines = entry["text"].split("\n")
+            places = {0, len(lines)}
+            row = lines[found.stages[1].line - 1]
+            if not re.match(r"\s*(\||[-*+] |[0-9]+[.)] |>|<)", row) and "|" not in row:
+                places.add(found.stages[1].line - 1)
+            for table in self.UNRELATED:
+                for place in sorted(places):
+                    part = ["", table, ""] if place else [table, "", "Text.", ""]
+                    text = "\n".join([*lines[:place], *part, *lines[place:]])
+                    tried += 1
+                    with self.subTest(document=entry["name"], table=table, place=place):
+                        self.assertEqual(names(intake.detect(text, from_plan_flag=plan)), names(found))
+        self.assertGreater(tried, 5000)
+
+    #: Documents whose stages are the steps a table of steps speaks about, or that begin with something that has to be first.
+    STEPS: tuple[str, ...] = ()
+
+    @staticmethod
     def _middle(text: str, title: str, below: str) -> dict[str, str]:
         """``text`` with a part called ``title`` between its first two stages, or beside the table or list of them."""
         found = intake.detect(text, from_plan_flag=True)
@@ -1246,7 +1325,7 @@ class CorpusTest(unittest.TestCase):
         def put(at: int, *part: str) -> str:
             return "\n".join([*lines[:at], "", *part, "", below, "", *lines[at:]])
 
-        if re.match(r"\s*(\||[-*+] |[0-9]+[.)] )", lines[place]) or "|" in lines[place]:
+        if re.match(r"\s*(\||[-*+] |[0-9]+[.)] |<t|<li)", lines[place]) or "|" in lines[place]:
             return {"beside": put(len(lines), "#" * level + f" {title}"), "beside, underlined": put(len(lines), title, "---")}
         forms = {
             "same": put(place, "#" * level + f" {title}"), "down": put(place, "#" * min(level + 1, 6) + f" {title}"),
@@ -1267,11 +1346,9 @@ class CorpusTest(unittest.TestCase):
                 for form, text in self._middle(entry["text"], title, below).items():
                     tried += 1
                     found = intake.detect(text, from_plan_flag=True)
-                    asked = [value for peer in found.peers for value in (peer.stage.title, peer.stage.label)]
-                    asked += [value for place in found.ambiguous for value in (place["title"], place["label"])]
-                    rows = [item["text"] for item in [*found.unread, *found.alternative_unread]]
+                    asked, rows = self._shown(found)
                     with self.subTest(document=entry["name"], form=form, below=below, title=title):
-                        self.assertTrue(any(title in value for value in [*asked, *rows]))
+                        self.assertTrue(title in asked or title in rows, asked)
                         self.assertNotIn(title, [stage.title for stage in found.stages])  # never a phase by itself
         self.assertGreater(tried, 3000)
 

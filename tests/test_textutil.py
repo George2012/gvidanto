@@ -286,6 +286,8 @@ class QuotedNamesTest(unittest.TestCase):
 
         self.assertEqual(quoted_names(["tests", "lint"]), '"tests", "lint"')
         self.assertEqual(quoted_names(['a"b\nc']), '"a?b?c"')
+        self.assertEqual(quoted_names(["Полевые испытания: 2 < 3", "温室 试验", "prova\u202egpj.exe", "a`b\\”c"]),
+                         '"Полевые испытания: 2 < 3", "温室 试验", "prova?gpj.exe", "a?b??c"')
         self.assertEqual(quoted_names(["x" * 80]), '"' + "x" * 60 + '"')
         self.assertEqual(quoted_names([str(number) for number in range(7)], limit=2), '"0", "1" and 5 more')
         self.assertEqual(quoted_names([]), "")
