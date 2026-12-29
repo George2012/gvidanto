@@ -56,7 +56,7 @@ from gvidanto.blocks import (  # noqa: F401 - part of the engine's interface
 )
 from gvidanto.branchstore import MARKER_NAME, BranchStore
 from gvidanto.closing import Closing
-from gvidanto.clock import Clock, seconds_between, shifted, utc_now
+from gvidanto.clock import Clock, reached, seconds_between, shifted, utc_now
 from gvidanto.errors import (
     ActionMismatch,
     Conflict,
@@ -73,10 +73,13 @@ from gvidanto.errors import (
     StateError,
     StateTracked,
     StoreConflict,
+    WorkHalted,
+    WorkStopped,
     UsageError,
     ValidationError,
 )
 from gvidanto.gitio import Git, is_branch_name
+from gvidanto.holding import Holding
 from gvidanto.merging import CHECKS_WAIT_SECONDS, REVIEW_WAIT_SECONDS, Merging, _names  # noqa: F401 - part of the interface
 from gvidanto.renewing import Renewing, ended_rights
 from gvidanto.rounds import Rounds, _to_answer, contest
@@ -115,7 +118,7 @@ from gvidanto.state import (
     phase_plan,
     set_wait,
 )
-from gvidanto.recovery import MODEL_TEXT, held_from, limit_observation, model_wait, still_taken
+from gvidanto.recovery import MODEL_TEXT, held_from, limit_observation, limit_state, model_wait, still_taken
 from gvidanto.recovery import record_hold as _record_hold
 from gvidanto.store import INDEX_NAME, LocalStore
 from gvidanto.textutil import (
@@ -602,7 +605,7 @@ def settle(state: dict[str, Any], now: str) -> None:
     elif pending.name == "NONE" and pending.reason == LIMIT_REASON:
         set_wait(
             state,
-            "WAIT_LIMIT",
+            limit_state(state),
             now=now,
             observation=limit_observation(state),
             next_step=render.limit_next(state),
@@ -666,7 +669,7 @@ def _tracked_error(found: list[str], unknown: str | None = None) -> StateTracked
     )
 
 
-class Engine(recovering.Recovery, Merging, Closing, Renewing, Rounds):
+class Engine(recovering.Recovery, Holding, Merging, Closing, Renewing, Rounds):
     """One project directory and the run stored in it."""
 
     def __init__(
@@ -869,14 +872,14 @@ class Engine(recovering.Recovery, Merging, Closing, Renewing, Rounds):
                 "deadline": deadline, "count": 1,
             }
             return []
-        if seconds_between(issued["deadline"], now) < 0:
+        if not reached(issued["deadline"], now):
             return []
         issued.update(last_at=now, deadline=deadline, count=issued["count"] + 1)
         return [{"event": "action_reissued", "id": key, "action": waited.name, "count": issued["count"]}]
 
     def _overdue(self, state: dict[str, Any], now: str) -> bool:
         issued = state["issued"]
-        return issued is not None and seconds_between(issued["deadline"], now) >= 0
+        return issued is not None and reached(issued["deadline"], now)
 
     # -- public calls ---------------------------------------------------------
 
@@ -1016,6 +1019,8 @@ class Engine(recovering.Recovery, Merging, Closing, Renewing, Rounds):
             lease_events += self._apply_manager(state, now)
             settle(state, now)
             lease_events += self._hold_for_agent(state, now)
+            if state["recovery"]["issue"] is not None:
+                state["recovery"]["issue"]["revision"] = state["revision"]  # creating a run does not count it up
 
             workspace.ensure_excluded(self.project, runner=self.runner)
             self._repair()
@@ -1140,6 +1145,7 @@ class Engine(recovering.Recovery, Merging, Closing, Renewing, Rounds):
         new = copy.deepcopy(state)
         now = self.clock()
         self._reported_model = model
+        self._stored_lease = state["lease"]
         try:
             if isinstance(payload, str):
                 obj, notes = agentio.parse_result(payload)
@@ -1151,15 +1157,18 @@ class Engine(recovering.Recovery, Merging, Closing, Renewing, Rounds):
                 )
             lease_events = self._take_lease(new, now)
             events = lease_events + handler(new, pending, obj, now)
+        except WorkHalted as halted:
+            raise halted.error
         except ValidationError as error:
             if actions.spec_for(action_name).actor == actions.ACTOR_AGENT:
                 self._result_refused(state, pending, error, now)
             raise
+        now = self.clock()  # a result may have been checked for long
         if notes:
             events.append({"event": "result_repaired", "action": action_name, "notes": notes})
         if by_agent and new["policy"] is not None:
             # An agent answered: the run made progress, so a later limit starts a new row of attempts.
-            new["recovery"].update(attempts=0, exhausted=False)
+            events += self._note_success(new, model, expected_revision)
             if model is not None:
                 events.append({
                     "event": "model_used", "id": action_key(state, pending) or action_name, "action": action_name,
@@ -1173,7 +1182,8 @@ class Engine(recovering.Recovery, Merging, Closing, Renewing, Rounds):
         if new["limit"] is not None:
             # The last result of a limited run is in: no manager moves it until the owner resumes.
             events += self._give_back(new, now, "limit")
-        self.store.save(new, expected_revision=state["revision"], events=events)
+        # The lease may have been saved while the result was checked: ``new`` then carries that revision.
+        self.store.save(new, expected_revision=new["revision"], events=events)
         self._ensure_records(new)
         return self._step({})
 
@@ -1368,6 +1378,9 @@ class Engine(recovering.Recovery, Merging, Closing, Renewing, Rounds):
             new["pause_requested"] = False
             events.append({"event": "resumed"})
         if new["limit"] is not None:
+            if new["policy"] is not None:
+                new["recovery"]["waited"] = models.waited_seconds(new["recovery"], new["limit"], now)
+                new["recovery"]["issue"] = None  # what goes on is handed out anew
             new["limit"] = None
             events.append({"event": "limit_cleared"})
         if new["policy"] is not None:
@@ -1377,7 +1390,7 @@ class Engine(recovering.Recovery, Merging, Closing, Renewing, Rounds):
             cleared = sorted(name for name, skip in recovery["skipped"].items() if skip["reason"] != "paid")
             for name in cleared:
                 del recovery["skipped"][name]
-            recovery.update(attempts=0, last_attempt_at=None, exhausted=False)
+            recovery.update(attempts=0, last_attempt_at=None, exhausted=False, since=None, step=0)
             if cleared:
                 events.append({"event": "skips_cleared", "models": cleared})
             events += self._apply_manager(new, now)
@@ -2079,19 +2092,31 @@ class Engine(recovering.Recovery, Merging, Closing, Renewing, Rounds):
         new = copy.deepcopy(state)
         now = self.clock()
         events: list[dict[str, Any]] = []
+        self._stored_lease = state["lease"]
         try:
             events = self._take_lease(new, now)
             events += performer(new, pending, now)
+            now = self.clock()  # it may have worked for long: the lease is counted from now
             settle(new, now)
             events += self._hold_for_agent(new, now)
             # A performer may have stored the intent of an external write on the way:
             # ``new`` then carries the revision of that save.
             self.store.save(new, expected_revision=new["revision"], events=events)
+        except WorkHalted as halted:
+            if isinstance(halted.error, WorkStopped):
+                return  # the run moved: the loop reads it again
+            # Another manager holds the run, or it cannot be saved: nothing was sent, and that is the answer.
+            raise halted.error
         except (_NotSent, StoreConflict) as error:
-            # Somebody changed the run since it was read, a pause for example.
-            # Nothing that was not sent is sent now; the loop reads the run again.
-            # When the run was closed, what this action did send is recorded first.
-            self._stopped_by_close(new, error=error, events=events)
+            # Somebody changed the run since it was read, a pause for example, or saved first. Nothing that
+            # was not sent is sent now, and the loop reads the run again. When the run was closed, what this
+            # action did send is recorded first.
+            if self._stopped_by_close(new, error=error, events=events) or isinstance(error, _NotSent):
+                return
+            # A run that did not move could not be saved for another reason (a lock that stays busy):
+            # doing the same work again would end the same way.
+            if self._stands(new):
+                raise
             return
         except GvidantoError as error:
             if not self._stopped_by_close(new, error=error, events=events):
@@ -2104,6 +2129,13 @@ class Engine(recovering.Recovery, Merging, Closing, Renewing, Rounds):
                 # merge that follows at once in this step, on exactly this saved
                 # run, may be sent on it.
                 self._decided = (new["project_id"], str(pending.phase_id), record["merge"]["head"], new["revision"])
+
+    def _stands(self, state: dict[str, Any]) -> bool:
+        """Whether the stored run is still the active one at the revision of ``state``."""
+        project_id = state["project_id"]
+        return self.store.active_project() == project_id and (
+            self.store.load(project_id)["revision"] == state["revision"]
+        )
 
     def _intend(self, state: dict[str, Any], key: str, kind: str, phase_id: str, intent: dict[str, Any], now: str) -> None:
         """Store the intent of an external write before it is sent (R-STORE-4).
@@ -2554,15 +2586,16 @@ class Engine(recovering.Recovery, Merging, Closing, Renewing, Rounds):
         head = record["head_sha"]
         planned = phase_plan(state, phase_id)["checks"]
         agreed = [check for check in planned if check["argv"] in state["agreed_checks"]]
-        verification = verify.run_checks(
-            self.project,
-            head,
-            agreed,
-            agreed=state["agreed_checks"],
-            workdir=self.store.run_dir(state["project_id"]) / "verify",
-            runner=self.runner,
-            clock=self.clock,
-        )
+        with self._held(state):
+            verification = verify.run_checks(
+                self.project,
+                head,
+                agreed,
+                agreed=state["agreed_checks"],
+                workdir=self.store.run_dir(state["project_id"]) / "verify",
+                runner=self.runner,
+                clock=self.clock,
+            )
         full = verification.to_dict()
         full["phase_id"] = phase_id
         full["not_agreed"] = [check["id"] for check in planned if check not in agreed]
@@ -2950,15 +2983,16 @@ class Engine(recovering.Recovery, Merging, Closing, Renewing, Rounds):
         if failed:
             planned = phase_plan(state, phase_id)["checks"]
             again = [check for check in planned if check["id"] in failed and check["argv"] in state["agreed_checks"]]
-            verification = verify.run_checks(
-                self.project,
-                base,
-                again,
-                agreed=state["agreed_checks"],
-                workdir=self.store.run_dir(state["project_id"]) / "verify",
-                runner=self.runner,
-                clock=self.clock,
-            )
+            with self._held(state):
+                verification = verify.run_checks(
+                    self.project,
+                    base,
+                    again,
+                    agreed=state["agreed_checks"],
+                    workdir=self.store.run_dir(state["project_id"]) / "verify",
+                    runner=self.runner,
+                    clock=self.clock,
+                )
             for check in verification.checks:
                 base_checks.append({key: check[key] for key in ("id", "exit_code", "timed_out")})
                 if check["exit_code"] != 0:

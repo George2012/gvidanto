@@ -15,6 +15,8 @@ from unittest import mock
 from _engine_support import (  # noqa: F401  (setUpModule is called by unittest)
     APP,
     BYE,
+    FIXED_RULE,
+    FakeSettings,
     Scenario,
     StorageScenario,
     before_schema_7,
@@ -76,6 +78,8 @@ class EventTest(unittest.TestCase):
 
 
 class HookScenario(Scenario):
+    settings = FakeSettings(FIXED_RULE)
+
     def fire(self, name: str, session: str = ONE, cwd: Any = None, **event: Any) -> dict[str, Any]:
         """One event as the host sends it; the engine of the hook is the scenario's, with its clock."""
         made: list[tuple[Path, str]] = []

@@ -23,6 +23,7 @@ import unittest.mock
 from pathlib import Path
 
 import _support  # noqa: F401
+from _engine_support import before_schema_9
 from gvidanto import cli, demo, handover, models, report
 from gvidanto import state as state_module
 from gvidanto.clock import seconds_between, shifted
@@ -61,7 +62,7 @@ def setUpModule() -> None:
     _SANDBOX.update(demo=base / "demo" / "project", handover=base / "handover" / "second" / "project")
 
 
-def before_schema_9(record: dict) -> None:
+def record_before_schema_9(record: dict) -> None:
     """Take from a phase record what schema 9 added."""
     record.pop("accepted")
     for name, key in (("merge", "accepted"), ("post_merge", "target_checks")):
@@ -1001,7 +1002,7 @@ class ReviewRoundFourTest(RecordsCase):
             record.pop("waiting")
             record.pop("routing")
             record.pop("review_limit")
-            before_schema_9(record)
+            record_before_schema_9(record)
             record.pop("technical")
             record.pop("experiments")
         snapshot["files"]["state.json"] = json.dumps(state).encode()
@@ -1137,11 +1138,11 @@ class RoutedReviewsTest(RecordsCase):
     def test_a_run_of_an_earlier_version_is_reported_as_before(self) -> None:
         """Schema 7: one review a round, no routing, no model beside a review and nothing left open."""
         def change(state: dict) -> None:
+            before_schema_9(state)
             state["schema"] = 7
-            del state["policy"]["review"], state["policy"]["expert"]
+            del state["policy"]["review"]
             for record in state["execution"]["phases"].values():
-                del record["routing"], record["review_limit"], record["technical"], record["experiments"]
-                before_schema_9(record)
+                del record["routing"], record["review_limit"]
                 record["reviews"] = [item for item in record["reviews"] if item["pass"] == 1]
                 for item in record["reviews"]:
                     for key in ("pass", "routing", "model"):
@@ -1199,7 +1200,7 @@ class ReviewRoundFiveTest(RecordsCase):
             record.pop("waiting")
             record.pop("routing")
             record.pop("review_limit")
-            before_schema_9(record)
+            record_before_schema_9(record)
             record.pop("technical")
             record.pop("experiments")
         snapshot["files"]["state.json"] = json.dumps(state).encode()

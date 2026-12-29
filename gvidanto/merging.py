@@ -395,12 +395,13 @@ class Merging:
 
         def results(github: Any, sha: str, *, required: Any, workflows: Any) -> ciwait.Results:
             found = ciwait.wait(github, sha, required=required, workflows=workflows, limit=self.wait_limit,
-                                sleep=self._sleep)
+                                sleep=self._awake)
             read.append(found)
             return found
 
         scope = self._scope_of(state, phase_id, hub)
-        observed = gate.observe(hub, expected, results=results, scope=scope)
+        with self._held(state):
+            observed = gate.observe(hub, expected, results=results, scope=scope)
         decision = self._decide_now(state, phase_id, name, observed, hub)
         earlier: list[dict[str, Any]] = []
         if self.wait_limit > 0 and {item.code for item in decision.refusals if item.right is None} == {
@@ -415,7 +416,8 @@ class Merging:
             earlier.append({"event": "gate_checked", "phase": phase_id, "pr": record["pr"], **decision.to_dict()})
             self._sleep(min(self.wait_limit, BLOCKED_SETTLE_SECONDS))
             read.clear()
-            observed = gate.observe(hub, expected, results=results, scope=scope)
+            with self._held(state):
+                observed = gate.observe(hub, expected, results=results, scope=scope)
             decision = self._decide_now(state, phase_id, name, observed, hub)
         self._rules_read = observed.rules
         event = {"event": "gate_checked", "phase": phase_id, "pr": record["pr"], **decision.to_dict()}
@@ -640,7 +642,7 @@ class Merging:
             workflows = self._workflow_scope(hub, hub.automation(), head=merge_sha, branch=target, settled=before)
         except GitHubError:
             workflows = True
-        return ciwait.wait(hub, merge_sha, required=(), workflows=workflows, limit=self.wait_limit, sleep=self._sleep)
+        return ciwait.wait(hub, merge_sha, required=(), workflows=workflows, limit=self.wait_limit, sleep=self._awake)
 
     @staticmethod
     def _merge_method(state: dict[str, Any], phase_id: str, facts: Any, rules: Any) -> tuple[str | None, str]:
@@ -993,7 +995,8 @@ class Merging:
         # The remote checks of the target are those of the merge commit itself: results of the
         # pull request's head belong to another commit, and so do those of a later commit (P8-AC3).
         waited, record["waiting"] = record["waiting"], None
-        results = self._target_results(hub, merge_sha, target, record["base_sha"])
+        with self._held(state):
+            results = self._target_results(hub, merge_sha, target, record["base_sha"])
         required = state["request"]["target_checks"] == "required"
         where = f"merge commit {_short(merge_sha)} of pull request #{number}"
         if results.outcome in (ciwait.UNAVAILABLE, ciwait.ACCESS_DENIED):
@@ -1026,15 +1029,16 @@ class Merging:
                   "reason": results.reason, "required": required}
         planned = phase_plan(state, phase_id)["checks"]
         agreed = [check for check in planned if check["argv"] in state["agreed_checks"]]
-        verification = verify.run_checks(
-            self.project,
-            target_sha,
-            agreed,
-            agreed=state["agreed_checks"],
-            workdir=self.store.run_dir(state["project_id"]) / "verify",
-            runner=self.runner,
-            clock=self.clock,
-        )
+        with self._held(state):
+            verification = verify.run_checks(
+                self.project,
+                target_sha,
+                agreed,
+                agreed=state["agreed_checks"],
+                workdir=self.store.run_dir(state["project_id"]) / "verify",
+                runner=self.runner,
+                clock=self.clock,
+            )
         full = verification.to_dict()
         full["phase_id"] = phase_id
         full["after_merge"] = {"pr": number, "merge_sha": merge_sha, "target": target, "target_checks": remote}
