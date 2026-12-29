@@ -10,7 +10,7 @@ from __future__ import annotations
 import re
 from typing import Any
 
-from gvidanto import fileops, models, survey
+from gvidanto import fileops, models, survey, zones
 from gvidanto.errors import ValidationError
 from gvidanto.gitio import is_branch_name
 from gvidanto.state import (
@@ -27,6 +27,7 @@ from gvidanto.textutil import looks_secret, redact, secret_excerpt
 _REQUEST_KEYS = {
     "text", "plan_file", "target", "project", "language", "plan_only", "simulate", "grants", "store", "store_public",
     "store_deploy_unknown", "merge_method", "loop", "target_checks", "model_priority", "model_strict", "recovery",
+    "history_public", "timezone",
 }
 #: How a request names recovery after a usage limit: within the wake-up agreement, or only by the owner.
 RECOVERY_MODES = ("auto", "manual")
@@ -82,7 +83,7 @@ def validate_request(request: Any) -> dict[str, Any]:
         value = request.get(key)
         if value is not None and not _is_text(value):
             problems.append(f"request.{key}: expected a text or null")
-    for key in ("plan_only", "simulate", "store_public", "store_deploy_unknown"):
+    for key in ("plan_only", "simulate", "store_public", "store_deploy_unknown", "history_public"):
         if not isinstance(request.get(key, False), bool):
             problems.append(f"request.{key}: expected true or false")
     if request.get("store", "local") not in STORE_KINDS:
@@ -119,6 +120,10 @@ def validate_request(request: Any) -> dict[str, Any]:
         problems.append("request.project: expected lower-case letters, digits and dashes")
     if _is_text(language) and (len(language) > 35 or not _LANGUAGE.match(language)):
         problems.append("request.language: expected a language tag such as en or pt-BR")
+    if request.get("timezone") is not None and not zones.is_name(request["timezone"]):
+        problems.append("request.timezone: expected the name of a time zone such as Europe/Berlin or UTC")
+    if request.get("history_public") is True and request.get("store", "local") != "branch":
+        problems.append("request.history_public: it is about a service branch; a local task publishes no history")
     grants = request.get("grants", [])
     seen: set[str] = set()
     if not isinstance(grants, list):
@@ -173,6 +178,8 @@ def validate_request(request: Any) -> dict[str, Any]:
         "model_priority": priority,
         "model_strict": strict,
         "recovery": recovery,
+        "history_public": request.get("history_public", False),
+        "timezone": request.get("timezone"),
         "explicit": explicit,
     }
 

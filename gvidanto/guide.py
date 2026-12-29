@@ -241,11 +241,17 @@ def _show_plan(action: Mapping[str, Any], launcher_hint: str, session: str | Non
     ]
 
 
+#: Who a wait that is shown to the owner is really for (``state.WAIT_ACTORS``).
+_OUTSIDE = {"checks": "the checks of the repository", "reviewer": "a review on GitHub", "service": "an answer of GitHub"}
+
+
 def _escalate(action: Mapping[str, Any], launcher_hint: str, session: str | None = None) -> list[str]:
     inputs = action["inputs"]
+    waits_for = _OUTSIDE.get(str(inputs.get("next_actor")))
     lines = [
-        "The run stopped and needs the owner. Show the user the reason (`action.reason`), the recorded "
-        "facts in `inputs.evidence`, the recommendation in `inputs.recommendation` and the question in "
+        (f"The run waits for {waits_for}, not for the owner, who has nothing to decide now."
+         if waits_for is not None else "The run stopped and needs the owner.")
+        + " Show the user the reason (`action.reason`), the recorded facts in `inputs.evidence`, the recommendation in `inputs.recommendation` and the question in "
         "`inputs.question`.",
         "Stop. Do not try another way around the stop, do not edit the state files, and do not run Git or "
         "gh yourself.",
@@ -335,6 +341,8 @@ def for_action(
     if isinstance(notice, str) and notice:
         # Said once, by the call that recorded the model of this session.
         steps = ["Tell the user what `inputs.model_notice` says, once. Do not change the model yourself.", *steps]
+    if action["inputs"].get("timezone_notice"):
+        steps = ["Tell the user what `inputs.timezone_notice` says, once.", *steps]
     return steps
 
 

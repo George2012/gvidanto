@@ -2,6 +2,7 @@
 name: pause
 description: Pause the Gvidanto project of this repository before its next external action. Use when the user runs /gvidanto:pause, or asks to pause, hold or stop the Gvidanto project.
 disable-model-invocation: true
+argument-hint: "[--store-public]"
 allowed-tools:
   - Bash(python3 "${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py" pause *)
   - Bash(python "${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py" pause *)
@@ -24,6 +25,13 @@ python3 "${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py" pause --repo "${CLAUDE_PROJE
 When the answer says that several service branches hold a run and asks for
 `--target`, ask the user which one, then add `--target` with that name, taken
 from the list in the message, to the same command.
+
+When the module refuses because the repository is public now, show the
+message and stop. Add `--store-public` before `--json` only when the user gave
+that option, with this command (what they typed after it: `$ARGUMENTS`) or in
+a later real message: it accepts that the records of this run are public, and
+the run is then paused. Never add it yourself, and put nothing else they typed
+into the command.
 
 Show the user the content of `text` in the language they write in (in
 `state.language` when there is no message to go by), and

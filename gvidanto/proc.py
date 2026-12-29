@@ -12,6 +12,7 @@ import os
 import re
 import signal
 import subprocess
+import threading
 import time
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -25,6 +26,17 @@ DEFAULT_TIMEOUT = 60.0
 
 #: Seconds allowed for stopping a process tree after a timeout.
 KILL_GRACE = 5.0
+
+#: Seconds a cancelled process tree gets to end by itself before it is killed: a nested run of
+#: Gvidanto, or a test runner, then ends the processes it started.
+CANCEL_GRACE = 1.5
+
+#: Seconds the output is still read after a command ended while a process it left in the background
+#: keeps the pipe open. The command is finished then: this is no part of its time.
+DRAIN_SECONDS = 2.0
+
+#: How often a running command is looked at, in seconds. Its end is seen at once: the output ends with it.
+WAIT_STEP = 0.1
 
 #: Arguments that the Windows command interpreter reads literally.
 _BATCH_SAFE = re.compile(r"^[A-Za-z0-9_./:=@+,\\-]*$")
@@ -455,6 +467,8 @@ class Completed:
     returncode: int
     stdout: str
     stderr: str
+    #: The command ended, and a process it left in the background kept its output open.
+    output_open: bool = False
 
     @property
     def ok(self) -> bool:
@@ -469,6 +483,8 @@ class CompletedBytes:
     returncode: int
     stdout: bytes
     stderr: str
+    #: The command ended, and a process it left in the background kept its output open.
+    output_open: bool = False
 
     @property
     def ok(self) -> bool:
@@ -673,13 +689,276 @@ def _is_batch_file(path: str) -> bool:
     return os.name == "nt" and path.lower().endswith((".bat", ".cmd"))
 
 
-def _kill_tree(child: "subprocess.Popen[str]") -> None:
-    """Stop a child together with the processes it started.
+class Cancelled(KeyboardInterrupt):
+    """The module was asked to stop by a signal. Raised in the main thread by :func:`cancellable`."""
+
+    def __init__(self, number: int) -> None:
+        super().__init__(f"signal {number}")
+        self.number = number
+
+
+#: The signals that end a command of the module: Ctrl+C, a stopped session, a closed terminal, a shutdown.
+_CANCEL_SIGNALS = tuple(
+    getattr(signal, name) for name in ("SIGINT", "SIGTERM", "SIGHUP", "SIGBREAK") if hasattr(signal, name)
+)
+
+
+class _Signals:
+    """What the handlers of :func:`cancellable` know. Only the main thread, which runs them, changes it."""
+
+    #: How deep the main thread is inside :func:`_undisturbed`, and the signal that arrived there.
+    holding = 0
+    waiting: int | None = None
+    #: The command was cancelled: it is being cleaned up, and no further signal cuts that short.
+    cancelled = False
+
+
+def _on_signal(number: int, _frame: Any) -> None:
+    if _Signals.cancelled:
+        return
+    if _Signals.holding:
+        _Signals.waiting = number
+        return
+    _Signals.cancelled = True
+    raise Cancelled(number)
+
+
+def _ours(number: int) -> bool:
+    """Whether nobody else decided what this signal does: it ends the process, or raises ``KeyboardInterrupt``."""
+    return signal.getsignal(number) in (signal.SIG_DFL, signal.default_int_handler)
+
+
+@contextlib.contextmanager
+def _handling(numbers: Sequence[int]) -> Iterator[None]:
+    before: dict[int, Any] = {}
+    for number in numbers:
+        try:
+            if _ours(number):
+                before[number] = signal.signal(number, _on_signal)
+        except (OSError, ValueError):
+            continue
+    try:
+        yield
+    finally:
+        for number, handler in before.items():
+            signal.signal(number, handler)
+
+
+@contextlib.contextmanager
+def cancellable() -> Iterator[None]:
+    """Turn a signal that ends this process into :class:`Cancelled` while the body runs.
+
+    Without it the process would end at once and leave the program it
+    started, which runs in a session of its own, behind. The first signal
+    counts; the ones after it are taken and dropped until the body ended, so
+    that a second Ctrl+C does not cut off the clean-up of the first. A signal
+    the caller ignores (``nohup``) stays ignored. Only the main thread can
+    set a handler; anywhere else nothing changes.
+    """
+    if threading.current_thread() is not threading.main_thread() or signal.getsignal(signal.SIGTERM) is _on_signal:
+        yield
+        return
+    _Signals.cancelled, _Signals.waiting = False, None
+    with _handling(_CANCEL_SIGNALS):
+        try:
+            yield
+        finally:
+            _Signals.cancelled, _Signals.waiting = False, None
+
+
+@contextlib.contextmanager
+def _undisturbed() -> Iterator[None]:
+    """Let the body end before a signal is acted on: it is raised as :class:`Cancelled` right after it.
+
+    For what must not be cut in two: starting a program and knowing it, and
+    stopping one. Inside :func:`cancellable` its handlers do the holding; a
+    Ctrl+C of a caller without it is held the same way.
+    """
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+    if signal.getsignal(signal.SIGTERM) is not _on_signal and not _Signals.holding:
+        _Signals.cancelled, _Signals.waiting = False, None
+    with _handling((signal.SIGINT,)):
+        _Signals.holding += 1
+        try:
+            yield
+        except BaseException as error:
+            failed: BaseException | None = error
+        else:
+            failed = None
+        finally:
+            _Signals.holding -= 1
+    number = _Signals.waiting
+    if number is not None and not _Signals.holding:
+        # Raised also when the body failed: a program that could not be started is no reason to go on.
+        _Signals.waiting = None
+        _Signals.cancelled = signal.getsignal(signal.SIGTERM) is _on_signal
+        raise Cancelled(number) from failed
+    if failed is not None:
+        raise failed
+
+
+@dataclass(frozen=True)
+class _Seen:
+    """One process as the system lists it. Its number may be given away later; with its start time it is one process."""
+
+    parent: int
+    group: int
+    session: int
+    started: str
+
+
+def _stat(pid: int | str) -> _Seen:
+    """A process of ``/proc``; ``OSError`` or ``ValueError`` when it is gone or cannot be read."""
+    with open(f"/proc/{pid}/stat", "rb") as handle:
+        # The name of the program stands in parentheses and may hold spaces and parentheses.
+        fields = handle.read().rpartition(b")")[2].split()
+    if len(fields) < 20:
+        raise ValueError("a line of an unexpected form")
+    return _Seen(int(fields[1]), int(fields[2]), int(fields[3]), fields[19].decode("ascii"))
+
+
+def _listed(only: int | None = None) -> dict[int, _Seen]:
+    """Every process, or ``only`` one, on a POSIX system; empty when that cannot be read."""
+    found: dict[int, _Seen] = {}
+    if os.path.isdir("/proc/self"):
+        for name in os.listdir("/proc") if only is None else [str(only)]:
+            if name.isdigit():
+                try:
+                    found[int(name)] = _stat(name)
+                except (OSError, ValueError):
+                    continue
+        return found
+    if not os.path.isfile("/bin/ps"):
+        return found
+    try:
+        listing = subprocess.run(
+            ["/bin/ps", *(["-A"] if only is None else ["-p", str(only)]), "-o", "pid=,ppid=,pgid=,lstart="],
+            stdin=subprocess.DEVNULL, capture_output=True, timeout=KILL_GRACE, check=False,
+        ).stdout.decode("ascii", "replace")
+    except (OSError, subprocess.SubprocessError):
+        return found
+    for line in listing.splitlines():
+        parts = line.split(None, 3)
+        if len(parts) == 4 and all(part.isdigit() for part in parts[:3]):
+            found[int(parts[0])] = _Seen(int(parts[1]), int(parts[2]), 0, parts[3].strip())
+    return found
+
+
+class _Family:
+    """The processes proven to come from a command: seen below it while it ran, or in its group or session.
+
+    That a process holds the output of the command is no proof: a pipe can
+    be handed to a program that was there before, and a service of the user
+    must never be stopped for it.
+    """
+
+    def __init__(self, child: "subprocess.Popen[bytes]") -> None:
+        self.child = child
+        self.known: dict[int, _Seen] = {}
+        self._next = 0.0
+
+    def look(self, *, now: bool = False) -> None:
+        """Add what descends from the command at this moment.
+
+        Called while the command is waited for; the look is never more than a
+        twentieth of the time. Its own number is not taken for it once its
+        exit code was read.
+        """
+        if os.name == "nt" or not now and time.monotonic() < self._next:
+            return
+        begun = time.monotonic()
+        listed = _listed()
+        own = self.child.pid if self.child.returncode is None else None
+        level = {pid for pid, seen in self.known.items() if pid in listed and listed[pid].started == seen.started}
+        if own is not None:
+            level.add(own)
+            level |= {pid for pid, seen in listed.items() if own in (seen.group, seen.session)}
+            self.known.update({pid: listed[pid] for pid in level if pid != own and pid in listed})
+        while level:
+            level = {pid for pid, seen in listed.items() if seen.parent in level and pid not in self.known and pid != own}
+            self.known.update({pid: listed[pid] for pid in level})
+        ended = time.monotonic()
+        self._next = ended + max(WAIT_STEP, 20 * (ended - begun))
+
+    def alive(self) -> list[int]:
+        return [pid for pid, seen in self.known.items() if _is_still(pid, seen)]
+
+    def signal(self, number: int) -> None:
+        """Send ``number`` to the group of the command, while that is certainly its own, and to every known process."""
+        if self.child.returncode is None:
+            try:
+                os.killpg(self.child.pid, number)
+            except (OSError, AttributeError):
+                pass
+        for pid, seen in list(self.known.items()):
+            _signal_one(pid, seen, number)
+
+
+def _is_still(pid: int, seen: _Seen) -> bool:
+    found = _listed(pid).get(pid)
+    return found is not None and found.started == seen.started
+
+
+def _signal_one(pid: int, seen: _Seen, number: int) -> None:
+    """Send a signal to exactly the process that was seen, never to a later one with its number."""
+    handle = None
+    if hasattr(os, "pidfd_open"):  # Linux: what the handle names cannot change between the look and the signal
+        try:
+            handle = os.pidfd_open(pid)
+        except ProcessLookupError:
+            return  # it is gone
+        except OSError:
+            pass  # an older kernel, or a sandbox that does not offer it: the start time is compared alone
+    try:
+        if _is_still(pid, seen):
+            if handle is not None:
+                signal.pidfd_send_signal(handle, number)
+            else:
+                os.kill(pid, number)
+    except OSError:
+        pass
+    finally:
+        if handle is not None:
+            os.close(handle)
+
+
+def _has_ended(child: "subprocess.Popen[bytes]") -> bool:
+    """Whether a child ended, without taking its exit code where the system can say it that way.
+
+    Until the code is taken its process number, and with it the group it
+    leads, belongs to nobody else.
+    """
+    if child.returncode is None and hasattr(os, "waitid"):
+        try:
+            return os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOWAIT | os.WNOHANG) is not None
+        except OSError:
+            pass
+    return child.poll() is not None
+
+
+def _stop_leftover(family: _Family) -> None:
+    """Stop what a command that ended left behind, as far as it is proven to be its own. Nothing on Windows.
+
+    There a process whose parent ended is not found below it any more.
+    Anybody else who holds the output goes on.
+    """
+    if os.name != "nt":
+        family.look(now=True)
+        family.signal(signal.SIGKILL)
+
+
+def _kill_tree(family: _Family, *, grace: float = 0.0) -> None:
+    """Stop a child together with the processes it started, and nothing else.
 
     Killing only the child is not enough: a helper it started (a remote
     helper of Git, the runtime behind a launcher script) keeps the output
-    pipes open, and the wait would last as long as that helper lives.
+    pipes open, and would go on working after the module gave up. The child
+    leads a session of its own; its group, its session and every process
+    seen below it are stopped. ``grace`` lets them end by themselves first.
     """
+    child = family.child
     if os.name == "nt":
         taskkill = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "taskkill.exe")
         if os.path.isfile(taskkill):
@@ -695,10 +974,15 @@ def _kill_tree(child: "subprocess.Popen[str]") -> None:
             except (OSError, subprocess.SubprocessError):
                 pass
     else:
-        try:
-            os.killpg(child.pid, signal.SIGKILL)
-        except (OSError, AttributeError):
-            pass
+        # Read before anything is stopped: a process whose parent ended is no longer found below it.
+        family.look(now=True)
+        if grace > 0:
+            family.signal(signal.SIGTERM)
+            until = time.monotonic() + grace
+            while time.monotonic() < until and (not _has_ended(child) or family.alive()):
+                time.sleep(0.02)
+            family.look(now=True)
+        family.signal(signal.SIGKILL)
     try:
         child.kill()
     except OSError:
@@ -733,9 +1017,9 @@ def heartbeat(beat: Callable[[], None]) -> Iterator[None]:
         _HEARTBEAT.reset(token)
 
 
-def _give_beat(now: bool = False) -> None:
+def _give_beat() -> None:
     current = _HEARTBEAT.get()
-    if current is None or (not now and time.monotonic() - current.last < BEAT_SECONDS):
+    if current is None or time.monotonic() - current.last < BEAT_SECONDS:
         return
     token = _HEARTBEAT.set(None)
     try:
@@ -743,27 +1027,6 @@ def _give_beat(now: bool = False) -> None:
     finally:
         _HEARTBEAT.reset(token)
         current.last = time.monotonic()
-
-
-def _communicate(child: "subprocess.Popen[Any]", input: Any, timeout: float | None) -> tuple[Any, Any]:
-    """``child.communicate`` with a beat while it waits, when one is asked for."""
-    if _HEARTBEAT.get() is None:
-        return child.communicate(input=input, timeout=timeout)
-    ends = None if timeout is None else time.monotonic() + timeout
-    while True:
-        left = None if ends is None else max(0.0, ends - time.monotonic())
-        slice_ = BEAT_SECONDS if left is None else min(BEAT_SECONDS, left)
-        try:
-            return child.communicate(input=input, timeout=slice_)
-        except subprocess.TimeoutExpired:
-            if ends is not None and time.monotonic() >= ends:
-                raise
-        input = None  # it is on its way since the first call
-        began = time.monotonic()
-        _give_beat(now=True)
-        if ends is not None:
-            # A slow beat is not the program's: one that ended meanwhile must not count as out of time.
-            ends += time.monotonic() - began
 
 
 def run(
@@ -778,11 +1041,18 @@ def run(
 
     Raises :class:`ToolMissing` when the program cannot be started and
     :class:`ToolTimeout` when it does not finish in time; on a timeout the
-    whole process tree is stopped. A non-zero exit code is returned, not
-    raised: the caller decides what it means.
+    whole process tree is stopped, and so it is when the module itself is
+    cancelled (Ctrl+C, or a signal inside :func:`cancellable`). A non-zero
+    exit code is returned, not raised: the caller decides what it means.
+
+    A command that ended while a process it left in the background keeps its
+    output open did not run out of time: its exit code and what it printed
+    are returned with ``output_open``. The process is stopped when it is
+    proven to be the command's own (:class:`_Family`), and left alone when not.
     """
-    code, stdout, stderr = _run(argv, cwd, env, timeout, input, text=True)
-    return Completed(tuple(str(part) for part in argv), code, stdout or "", stderr or "")
+    data = input.replace("\n", os.linesep).encode("utf-8") if input is not None else None
+    code, stdout, stderr, left = _run(argv, cwd, env, timeout, data)
+    return Completed(tuple(str(part) for part in argv), code, _as_text(stdout), _as_text(stderr), left)
 
 
 def run_bytes(
@@ -798,10 +1068,40 @@ def run_bytes(
     Text mode rewrites line ends on the way in and out, which would change
     the content of a file that passes through. Error output is still text.
     """
-    code, stdout, stderr = _run(argv, cwd, env, timeout, input, text=False)
+    code, stdout, stderr, left = _run(argv, cwd, env, timeout, input)
     return CompletedBytes(
-        tuple(str(part) for part in argv), code, stdout or b"", (stderr or b"").decode("utf-8", errors="replace")
+        tuple(str(part) for part in argv), code, stdout, stderr.decode("utf-8", errors="replace"), left
     )
+
+
+def _as_text(data: bytes) -> str:
+    """Output as text: UTF-8, with every line end as a line feed."""
+    return data.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
+
+
+def _collect(stream: Any, chunks: list[bytes]) -> None:
+    """Read a pipe to its end, in a thread of its own."""
+    try:
+        while True:
+            data = os.read(stream.fileno(), 65536)
+            if not data:
+                return
+            chunks.append(data)
+    except (OSError, ValueError):
+        return
+
+
+def _feed(stream: Any, data: bytes) -> None:
+    """Write the input of a command and close it, in a thread of its own."""
+    try:
+        stream.write(data)
+    except (OSError, ValueError):
+        pass  # the command ended, or closed its input, before it read everything
+    finally:
+        try:
+            stream.close()
+        except (OSError, ValueError):
+            pass
 
 
 def _run(
@@ -809,10 +1109,8 @@ def _run(
     cwd: str | None,
     env: Mapping[str, str] | None,
     timeout: float | None,
-    input: Any,
-    *,
-    text: bool,
-) -> tuple[int, Any, Any]:
+    input: bytes | None,
+) -> tuple[int, bytes, bytes, bool]:
     args = [str(part) for part in argv]
     if not args:
         raise ToolMissing("empty command")
@@ -827,7 +1125,7 @@ def _run(
         # special characters in an argument as syntax.
         raise ToolMissing(f"refusing to pass these arguments to a batch file: {args[0]}")
     args[0] = resolved
-    options: dict[str, Any] = {"text": True, "encoding": "utf-8", "errors": "replace"} if text else {}
+    options: dict[str, Any] = {}
     if os.name == "nt":
         options["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
     else:
@@ -837,37 +1135,115 @@ def _run(
     # The output is read as UTF-8: a Python child is asked to write it, also in an environment its caller
     # built on a console without UTF-8 mode (review round 1 of P4, F3). A caller's own choice is kept.
     child_env.setdefault("PYTHONIOENCODING", "utf-8")
+    chunks: tuple[list[bytes], list[bytes]] = ([], [])
+    readers: list[threading.Thread] = []
+    child: "subprocess.Popen[bytes] | None" = None
+    family: _Family | None = None
     try:
-        child = subprocess.Popen(
+        with _undisturbed():  # a signal between the start and the assignment would leave the program unknown
+            child = _start(args, str(argv[0]), cwd, _guarded_env(child_env), input is not None, options)
+            family = _Family(child)
+        readers += [threading.Thread(target=_collect, args=(stream, kept), daemon=True)
+                    for stream, kept in zip((child.stdout, child.stderr), chunks)]
+        for reader in readers:
+            reader.start()
+        if input is not None:
+            threading.Thread(target=_feed, args=(child.stdin, input), daemon=True).start()
+        ended = _wait(family, readers, timeout)
+    except BaseException:
+        if child is not None and family is not None:
+            # Cancelled, or something failed here: nothing this call started goes on without it.
+            with _undisturbed():
+                _kill_tree(family, grace=CANCEL_GRACE)
+                _reap(child, readers)
+        raise
+    with _undisturbed():
+        if ended is None:
+            _kill_tree(family)
+        elif ended:
+            _stop_leftover(family)
+        _reap(child, readers)
+    if ended is None:
+        raise ToolTimeout(f"{argv[0]} did not finish within {timeout} seconds")
+    return child.returncode, _joined(chunks[0]), _joined(chunks[1]), ended
+
+
+def _joined(chunks: list[bytes]) -> bytes:
+    """The pieces as one; they are given up at once, as an output may be large."""
+    data = b"".join(chunks)
+    chunks.clear()
+    return data
+
+
+def _start(
+    args: list[str], name: str, cwd: str | None, env: dict[str, str], fed: bool, options: dict[str, Any]
+) -> "subprocess.Popen[bytes]":
+    try:
+        return subprocess.Popen(
             args,
             cwd=cwd,
-            env=_guarded_env(child_env),
-            stdin=subprocess.PIPE if input is not None else subprocess.DEVNULL,
+            env=env,
+            stdin=subprocess.PIPE if fed else subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             shell=False,
             **options,
         )
     except FileNotFoundError as exc:
-        raise ToolMissing(f"program not found: {argv[0]}") from exc
+        raise ToolMissing(f"program not found: {name}") from exc
     except NotADirectoryError as exc:
         raise ToolMissing(f"working directory does not exist: {cwd}") from exc
     except OSError as exc:
-        raise ToolMissing(f"{argv[0]} cannot be started: {exc.strerror or exc}") from exc
+        raise ToolMissing(f"{name} cannot be started: {exc.strerror or exc}") from exc
+
+
+def _wait(family: _Family, readers: Sequence[threading.Thread], timeout: float | None) -> bool | None:
+    """Wait for the end of a command: ``False``; ``True`` when its output stayed open; ``None`` when its time is up.
+
+    The one loop every command is waited for in. The time is that of the
+    command itself: once it ended, only its output is still read, for
+    :data:`DRAIN_SECONDS`. What the command started is noted meanwhile, from
+    the first step on: one that is over at once costs no look.
+    """
+    child = family.child
+    started = time.monotonic()
+    ended_at: float | None = None
+    while True:
+        now = time.monotonic()
+        if ended_at is None and _has_ended(child):
+            ended_at = now
+        reading = next((reader for reader in readers if reader.is_alive()), None)
+        if ended_at is not None:
+            if reading is None:
+                return False
+            if now - ended_at >= DRAIN_SECONDS:
+                return True
+        elif timeout is not None and now - started >= timeout:
+            return None
+        left = WAIT_STEP if timeout is None or ended_at is not None else min(WAIT_STEP, started + timeout - now)
+        if reading is not None:
+            reading.join(max(left, 0.001))
+        else:
+            # The output is closed, and the command is about to end or works on without it.
+            try:
+                child.wait(max(left, 0.001))
+            except subprocess.TimeoutExpired:
+                pass
+        if ended_at is None and time.monotonic() - now >= left:
+            family.look()
+            began = time.monotonic()
+            _give_beat()
+            # A slow beat is not the program's: one that ended meanwhile must not count as out of time.
+            started += time.monotonic() - began
+
+
+def _reap(child: "subprocess.Popen[bytes]", readers: Sequence[threading.Thread]) -> None:
+    """Take the exit code of a command that ended or was stopped, and close what was read."""
     try:
-        stdout, stderr = _communicate(child, input, timeout)
-    except subprocess.TimeoutExpired as exc:
-        _kill_tree(child)
-        try:
-            child.communicate(timeout=KILL_GRACE)
-        except (subprocess.TimeoutExpired, OSError, ValueError):
-            pass  # a survivor still holds the pipes; the readers are daemon threads
-        raise ToolTimeout(f"{argv[0]} did not finish within {timeout} seconds") from exc
-    except BaseException:
-        # The beat refused to go on or failed, or the wait was interrupted: what runs is stopped before the
-        # caller hears of it, whatever kind of error it is.
-        _kill_tree(child)
-        with contextlib.suppress(subprocess.TimeoutExpired, OSError, ValueError):
-            child.communicate(timeout=KILL_GRACE)
-        raise
-    return child.returncode, stdout, stderr
+        child.wait(KILL_GRACE)
+    except (subprocess.TimeoutExpired, OSError):
+        pass
+    for stream, reader in zip((child.stdout, child.stderr), readers):
+        reader.join(WAIT_STEP)
+        if stream is not None and not reader.is_alive():
+            stream.close()  # a thread that still reads keeps its pipe; both end with the process that holds it

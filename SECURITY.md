@@ -51,6 +51,17 @@ the run wait. What the Manager reports about a refused model goes through
 `model-report`: the module takes it only from the session that holds the run, at
 the revision, for the agent action and for the model that are out.
 
+Since version 0.5.0 text that agents, tools and other people wrote is shown
+without control characters, escape sequences and marks of the writing
+direction, and escaped as Markdown where it goes into a file. That keeps such
+text from acting on a terminal or a viewer; it does not make what it says
+true. A readable history of each run is kept beside its records; it is
+published on a service branch of a public repository only with a consent of
+its own (`--history-public`), and nothing more is written to the branch of a
+repository that was made public during a run until the owner accepts it.
+Credentials are looked for in a text as it will be read, without what a
+terminal hides; only the shapes named in the privacy page are recognised.
+
 Since version 0.4.0 the module reads from Git how risky a change is and asks
 for two reviews of a sensitive one. That is an aid and no safeguard to rely
 on: the rule looks at words of paths and lines and can miss a sensitive

@@ -34,7 +34,7 @@ from gvidanto.branchstore import BranchStore
 from gvidanto.errors import GvidantoError, StateError
 from gvidanto import engine as engine_module
 from gvidanto.engine import Engine
-from gvidanto.state import LOOP_DEFAULTS, new_phase_exec, new_state, validate_state
+from gvidanto.state import HISTORY_DEFAULTS, LOOP_DEFAULTS, new_phase_exec, new_state, validate_state
 from gvidanto.store import LocalStore
 
 #: Git settings that keep the user's and the machine's configuration out of a test.
@@ -162,17 +162,29 @@ def tree(directory: Path, skip: Sequence[str] = ()) -> dict[str, bytes]:
 
 
 class Guard:
-    """The real runner, refusing ``gh`` and every network address."""
+    """The real runner, refusing ``gh`` and every network address.
+
+    One read is answered: whether the repository of a run on a service
+    branch is private, which the store asks before it writes there (D-171).
+    """
 
     def __init__(self) -> None:
         self.calls: list[list[str]] = []
         #: The environment each call was given, in the order of ``calls``.
         self.envs: list[dict[str, str] | None] = []
         self.after: Callable[[list[str]], None] | None = None
+        #: The answer to that read, and how often it was asked.
+        self.private = True
+        self.visibility_reads = 0
 
     def __call__(self, argv: Sequence[str], **options: Any) -> proc.Completed:
         args = [str(part) for part in argv]
         program = os.path.basename(args[0]).lower().removesuffix(".exe")
+        if program == "gh" and "GET" in args and re.fullmatch(r"repos/[^/]+/[^/]+", args[-1]):
+            self.visibility_reads += 1
+            body = json.dumps({"full_name": args[-1][len("repos/"):], "default_branch": "main", "private": self.private,
+                               "archived": False, "permissions": {}, "has_pages": False})
+            return proc.Completed(tuple(args), 0, "HTTP/2.0 200 OK\r\nContent-Type: application/json\r\n\r\n" + body, "")
         if program == "gh":
             raise AssertionError(f"gh was called: {args}")
         for arg in args:
@@ -258,6 +270,12 @@ class FakeResolved:
     def target_checks(self) -> str:
         return self.values.get("workflow.target_checks", "auto")
 
+    def timezone(self) -> str | None:
+        return {"utc": "UTC", "local": "local"}.get(self.values.get("reports.timezone"))
+
+    def history(self) -> dict[str, Any]:
+        return {name: self.values.get(f"history.{name}", HISTORY_DEFAULTS[name]) for name in ("retention_days", "detail")}
+
     def loop(self) -> dict[str, int]:
         return {name: self.values.get(f"limits.{name}", default) for name, default in LOOP_DEFAULTS.items()}
 
@@ -295,6 +313,7 @@ class FakeSettings:
 
 def before_schema_9(stored: dict[str, Any]) -> dict[str, Any]:
     """A stored state without what schema 9 added, as schema 8 left it."""
+    stored.pop("history", None)
     if isinstance(stored.get("policy"), dict) and isinstance(stored["policy"].get("recovery"), dict):
         for key in ("intervals", "long_interval_minutes", "max_wait_days", "reset_margin_minutes"):
             stored["policy"]["recovery"].pop(key, None)

@@ -289,9 +289,27 @@ class ValidatorTest(unittest.TestCase):
                 "plan_only": False, "simulate": False, "grants": [], "store": "local", "store_public": False,
                 "store_deploy_unknown": False, "merge_method": None, "target_checks": "auto",
                 "loop": {"same_error": 2, "fix_rounds": 2, "after_analysis": 1},
-                "model_priority": None, "model_strict": None, "recovery": None, "explicit": {},
+                "model_priority": None, "model_strict": None, "recovery": None, "history_public": False,
+                "timezone": None, "explicit": {},
             },
         )
+
+    def test_the_first_answer_says_that_a_time_zone_is_not_known(self) -> None:
+        from gvidanto import guide, zones
+
+        self.assertFalse(zones.is_known("No/Such"))
+        for name in (None, "UTC", "utc", "local"):
+            self.assertTrue(zones.is_known(name), name)
+        action = {"action": "NONE", "reason": "x", "phase_id": None, "expected_revision": 0,
+                  "inputs": {"timezone_notice": "This computer has no data"}}
+        self.assertIn("`inputs.timezone_notice` says, once", guide.for_action(action)[0])
+
+    def test_a_time_zone_is_a_name(self) -> None:
+        self.assertEqual(validate_request({"text": "Do it", "timezone": "Europe/Berlin"})["timezone"], "Europe/Berlin")
+        for bad in ("../x", "Berlin; rm", 3, ""):
+            with self.subTest(value=bad), self.assertRaises(ValidationError) as caught:
+                validate_request({"text": "Do it", "timezone": bad})
+            self.assertIn("request.timezone", " ".join(caught.exception.problems))
 
     def test_a_request_names_only_what_the_owner_gave_for_this_run(self) -> None:
         """What a request leaves out comes from the saved settings or the defaults, not from the request."""
@@ -1259,6 +1277,11 @@ class BackendTest(Scenario):
 
 
 class StartTest(Scenario):
+    def test_an_unknown_time_zone_is_said_once_at_the_start(self) -> None:
+        inputs = self.start(timezone="No/Such").action["inputs"]
+        self.assertIn("has no data for the time zone No/Such", inputs["timezone_notice"])
+        self.assertNotIn("timezone_notice", self.engine().step().action["inputs"])
+
     def test_what_start_records(self) -> None:
         self.remember()
         result = self.start(project="farewell-1", language="en")
@@ -1269,6 +1292,7 @@ class StartTest(Scenario):
             "waiting": {
                 "condition": "WORKING", "state": None, "since": None, "observation": None,
                 "next_step": "the Planner reads the task and the repository and prepares the questions",
+                "next_actor": "agent", "acts_next": "agent: planner", "standing": None,
                 "wake_up": "the result of the issued action, submitted by the Manager", "issued": issued,
                 "limit_until": None, "continue_with": "/gvidanto:resume",
                 "models": {"mode": "auto", "priority": ["fable", "opus", "sonnet"],
@@ -1302,7 +1326,8 @@ class StartTest(Scenario):
         self.assertEqual(self.events("run_started")[0]["backend"], "sim")
         # Nothing outside .gvidanto/ changed, and Git does not see the directory.
         self.assert_untouched()
-        self.assertEqual(sorted(path.name for path in self.root.iterdir()), ["gvidanto.json", "making", "projects", "run"])
+        self.assertEqual(sorted(path.name for path in self.root.iterdir()),
+                         ["HISTORY.md", "gvidanto.json", "history", "making", "projects", "run"])
         self.assertEqual(list((self.root / "making").iterdir()), [])  # a note only while a directory is made
         inputs = result.action["inputs"]
         self.assertEqual(inputs["agent"], "gvidanto:planner")

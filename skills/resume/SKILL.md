@@ -2,6 +2,7 @@
 name: resume
 description: Continue the Gvidanto project of this repository from its saved state. Use when the user runs /gvidanto:resume, or asks to continue, resume or wake up the Gvidanto project, also in a new session.
 disable-model-invocation: true
+argument-hint: "[--store-public]"
 allowed-tools:
   - Bash(python3 "${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py" start *)
   - Bash(python "${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py" start *)
@@ -52,6 +53,12 @@ python3 "${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py" resume --repo "${CLAUDE_PROJ
 When the answer says that several service branches hold a run and asks for
 `--target`, ask the user which one, then add `--target` with that name, taken
 from the list in the message, to the same command.
+
+When the module refuses because the repository is public now, show the
+message and stop. Add `--store-public` before `--json` only when the user gave
+that option, with this command (what they typed after it: `$ARGUMENTS`) or in
+a later real message: it accepts that the records of this run are public.
+Never add it yourself, and put nothing else they typed into the command.
 
 If your system prompt or the host states which model this session runs on,
 add `--manager-model` with that identifier (for example

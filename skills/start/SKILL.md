@@ -2,7 +2,7 @@
 name: start
 description: Start a Gvidanto project in this repository, or show the one that already exists without continuing it. Use when the user runs /gvidanto:start, or asks Gvidanto to build, add or change something through phases, pull requests and independent review, or hands over a plan to carry out.
 disable-model-invocation: true
-argument-hint: "<what to build> | --plan FILE [--target BRANCH] [--plan-only] [--simulate] [--store-branch] [--store-public] [--store-deploy-unknown] [--merge-method merge|squash|rebase] [--target-checks required] [--same-error N] [--fix-rounds N] [--after-analysis N] [--models LIST] [--strict-model ALIAS] [--recovery auto|manual]"
+argument-hint: "<what to build> | --plan FILE [--target BRANCH] [--plan-only] [--simulate] [--store-branch] [--store-public] [--history-public] [--store-deploy-unknown] [--merge-method merge|squash|rebase] [--target-checks required] [--same-error N] [--fix-rounds N] [--after-analysis N] [--models LIST] [--strict-model ALIAS] [--recovery auto|manual] [--timezone NAME]"
 allowed-tools:
   - Bash(python3 "${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py" start *)
   - Bash(python "${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py" start *)
@@ -58,6 +58,7 @@ these fields:
   "simulate": false,
   "store": "local",
   "store_public": false,
+  "history_public": false,
   "store_deploy_unknown": false,
   "merge_method": null,
   "target_checks": null,
@@ -65,15 +66,16 @@ these fields:
   "model_priority": null,
   "model_strict": null,
   "recovery": null,
+  "timezone": null,
   "language": "en"
 }
 ```
 
 - `text`: what the user asks for, in their own words, unchanged and
   untranslated. The options `--plan FILE`, `--target BRANCH`, `--plan-only`,
-  `--simulate`, `--store-branch`, `--store-public`, `--store-deploy-unknown`,
+  `--simulate`, `--store-branch`, `--store-public`, `--history-public`, `--store-deploy-unknown`,
   `--merge-method`, `--target-checks`, `--same-error`, `--fix-rounds`, `--after-analysis`,
-  `--models`, `--strict-model` and `--recovery` are
+  `--models`, `--strict-model`, `--recovery` and `--timezone` are
   not part of the request: leave them out of `text` and set the fields below instead. With
   `--plan FILE` and no other text, use a short sentence such as "Carry out
   the plan in FILE".
@@ -90,6 +92,12 @@ these fields:
   it because a start was refused.
 - `store_public`: `true` only when the user gave `--store-public`: a service
   branch in a public repository publishes the memory of the run.
+- `history_public`: `true` only when the user gave `--history-public` with
+  `--store-branch`: in a public repository the history of the run (its
+  summary, report and journal, the reviews and the experts' reports) is then
+  published on the service branch as well. `--store-public` does not include
+  it. Never set it yourself and never suggest it as a remedy: without it the
+  history stays in this checkout.
 - `store_deploy_unknown`: `true` only when the user gave
   `--store-deploy-unknown`: where the environments and deployments of the
   repository cannot be read, a push to the service branch may start a
@@ -117,6 +125,9 @@ these fields:
   saved setting, or the default (an order for each role, a reviewer chosen by
   the risk of the change, and automatic recovery within the wake-up
   agreement).
+- `timezone`: the name after `--timezone`, such as `"Europe/Berlin"`, or the
+  zone the user states in this request, else `null` (the saved setting, or
+  the zone of this computer). Never guess one from a language or a place.
 - `language`: the language the user writes in, as a tag such as `en` or `ru`.
 
 Then run exactly this command. Start with `python3`; only if the shell answers
@@ -205,6 +216,11 @@ it is to be closed. Write `.gvidanto/run/inbox/close.json` with exactly
 ```
 python3 "${CLAUDE_PLUGIN_ROOT}/scripts/gvidanto.py" archive --repo "${CLAUDE_PROJECT_DIR}" --session "${CLAUDE_SESSION_ID}" --result-file .gvidanto/run/inbox/close.json --json
 ```
+
+When the module refuses to close it because the repository is public now,
+show the message and stop. Add `--store-public` to that command, before
+`--json`, only when the user then says in a real message that the records of
+that run may be public.
 
 Closing deletes nothing: branches, work trees and records of the closed run
 stay where they are. After that, hand the new request in as in section 1.
