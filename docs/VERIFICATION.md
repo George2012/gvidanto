@@ -795,6 +795,37 @@ does not say otherwise.
 
 <!-- final -->
 
+### Findings of the owner's preliminary QA
+
+The owner tested an earlier state of this branch, commit `07f6c05`. Each
+finding was tried first on the combined tree of that time, `99b513a`, with
+disposable local repositories, then fixed where it was confirmed. The findings
+F01 to F43 have their rows in the coverage document.
+
+| Finding | Disposition | Commit | Tests |
+| --- | --- | --- | --- |
+| A start in a clone of depth 1 whose target was fetched later: `reference is not a tree` | Confirmed on `07f6c05`, also for a full clone after a fetch of depth 1; already covered on `99b513a` (D-138). 40 combinations of clone and fetch finish two phases, a full clone gives the same result | before the triage; pinned by `6609113` | `test_engine_shallow.py` (`test_a_start_reads_a_target_that_was_fetched_after_the_clone`) |
+| A fetch with a depth makes the service branch look rewritten | Confirmed, fixed: the history is completed before it is judged | `6609113` | `test_a_fetch_with_a_depth_is_not_taken_for_a_rewritten_branch` |
+| A branch that was really rewritten or deleted | Held before and holds: refused, also from a shallow clone | - | `test_a_branch_that_was_rewritten_or_deleted_is_refused_from_every_clone` |
+| Two phases, each merge once, with an interruption and a resume | No defect found: the process ended after each merge request, in the local store and on a service branch; every merge was sent once | - | `test_two_phases_with_a_death_after_each_merge_request_send_each_merge_once` |
+| Found beside them: another session in a shallow clone after the target moved, an update and a phase branch after a fetch that cut the history, a copy of a commit older than the clone | Confirmed, fixed | `6609113` | `test_engine_shallow.py` |
+| A save between the read and the write of a rate limit in the hook | Confirmed, fixed: the limit was lost without a word; the hook reads again while its session holds the same lease, and says so when every try loses | `3b6cb7a` | `test_hooks.py` (`InterleavedTest`, `ServiceBranchTest`) |
+| The same with another manager in between | Held before and holds: nothing is written on an authority that ended | - | `InterleavedTest` |
+| A crash during the takeover of a lease: a run held for two hours | Confirmed. Named, not shortened: status, JSON and the refusal give the session and the time and say that nothing shows whether it lives. To end it sooner would weaken the fence | `3b6cb7a` | `test_hooks.py` (`OwnerFirstTest`), `test_engine_waits.py` |
+| The first PASS, and exactly one second review, after a limit, a pause and a crash | Holds on the corrected code; the combination was not run on the older code | `3b6cb7a` | `test_engine_waits.py` (`PendingPassTest`) |
+| `WAIT_LIMIT` hides a decision of the owner, or the other way round | Confirmed, fixed: both are named, the decision first | `3b6cb7a` | `OwnerFirstTest` |
+| A next try is promised that cannot happen | Confirmed, fixed | `3b6cb7a` | `OwnerFirstTest` |
+| A command killed between the state and the journal: the report says 0 gaps | Confirmed, fixed: the saves without an entry are counted and named, and nothing is made up or replayed. A result handed in twice was refused before, too | `68c20ed` | `test_engine_records.py` (`CutOffJournalTest`, `CutOffBranchTest`) |
+| The copy of a supplied plan is lost on a service branch | Confirmed, fixed: it is part of the first commit of the run | `68c20ed` | `SuppliedPlanOnABranchTest` |
+| `--json` on a full or read-only disk | Confirmed, fixed: one JSON object, exit code 1, no path | `68c20ed` | `test_cli.py` |
+| `test_many_short_programs_give_a_beat_between_them` on fast interpreters | Confirmed on Python 3.11, a fault of the test: it measures by the clock now | `0d13385` | the test itself, on 3.11, 3.12 and 3.13 |
+
+**NOT PROVEN: a real usage limit.** No shared five-hour limit was refused,
+waited for or recovered from by a run of this version; every limit, reset and
+wake-up in the tests is made by the test, and no load was made to reach one.
+What can still be lost: a limit whose hook ends before its first write, or
+whose service branch does not answer; the run then waits for its lease to end.
+
 ### What ran for real on Linux
 
 | Behaviour | What ran | What it does not show |
