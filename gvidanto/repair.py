@@ -25,13 +25,12 @@ calls :func:`scan` and changes nothing.
 
 from __future__ import annotations
 
-import os
 import secrets
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Callable
 
-from gvidanto import config, locks, proc, quarantine, transaction, workspace
+from gvidanto import config, locks, proc, quarantine, transaction, workspace, writing
 from gvidanto.clock import Clock, utc_now
 from gvidanto.errors import GvidantoError
 from gvidanto.gitio import Git
@@ -92,14 +91,8 @@ def _move_lock(root: Path, name: str, guard: str, seen: bytes, clock: Clock) -> 
     if name != guard:
         held = root / guard
         data = dump_json({**locks.stamp(), "token": secrets.token_hex(8), "created_at": clock()}).encode("utf-8")
-        try:
-            handle = os.open(held, os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_BINARY", 0), 0o600)
-        except FileExistsError:
-            raise GvidantoError("another process is replacing this lock") from None
-        try:
-            os.write(handle, data)
-        finally:
-            os.close(handle)
+        if not writing.create(held, data, mode=0o600):
+            raise GvidantoError("another process is replacing this lock")
     try:
         if _bytes(path) != seen or locks.holder(locks.fields_of(seen)) != locks.DEAD:
             raise GvidantoError("it changed hands")

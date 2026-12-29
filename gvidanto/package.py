@@ -26,7 +26,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from gvidanto import __version__, paths, proc
+from gvidanto import __version__, paths, proc, writing
 from gvidanto.errors import ProjectError, UsageError
 from gvidanto.gitio import Git
 
@@ -158,10 +158,7 @@ def build(out: os.PathLike[str] | str | None = None, *, root: Path | None = None
     target.mkdir(parents=True, exist_ok=True)
     data = archive_bytes(files)
     path = target / f"gvidanto-{version}.zip"
-    temporary = path.with_name(path.name + f".{os.getpid()}.tmp")
-    with open(temporary, "wb") as handle:
-        handle.write(data)
-    os.replace(temporary, path)
+    writing.replace(path, data)
     return Package(path=path, sha256=hashlib.sha256(data).hexdigest(), files=sorted(files), source=source,
                    commit=commit, uncommitted=changed)
 

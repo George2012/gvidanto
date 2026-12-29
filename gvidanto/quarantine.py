@@ -23,7 +23,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterator
 
-from gvidanto import locks
+from gvidanto import locks, writing
 from gvidanto.clock import Clock, utc_now
 from gvidanto.errors import GvidantoError
 from gvidanto.textutil import dump_json, replace_file, write_text_atomic
@@ -133,11 +133,8 @@ def leftovers(root: Path) -> Iterator[Leftover]:
 def log(root: Path, entry: dict[str, Any], clock: Clock = utc_now) -> None:
     """Add one line about a repair to ``repairs.jsonl`` in ``root``."""
     line = json.dumps({"at": clock(), **entry}, ensure_ascii=False, sort_keys=True) + "\n"
-    handle = os.open(root / LOG_NAME, os.O_CREAT | os.O_APPEND | os.O_WRONLY | getattr(os, "O_BINARY", 0), 0o600)
-    try:
-        os.write(handle, line.encode("utf-8"))
-    finally:
-        os.close(handle)
+    # Not cut back after an error: another command may add its own line meanwhile. The next line closes a torn one.
+    writing.append(root / LOG_NAME, line.encode("utf-8"), mode=0o600, undo=False)
 
 
 def _last(root: Path) -> dict[str, Any]:

@@ -65,6 +65,7 @@ A Claude Code plugin. The repository root is the plugin root.
 | `package.py`, `acceptance.py` | The reproducible zip of the plugin; the offline acceptance scenarios with the network guard of `proc.py` on. |
 | `locks.py` | Who holds a lock file: a running, an ended, a remote or an unknown process (D-161). |
 | `quarantine.py`, `partial.py`, `repair.py` | Leftovers of interrupted commands: directories noted while they are made and moved aside; a phase work tree whose creation was cut off; the scan and the repairs of `doctor --fix` and of a start or resume (D-162, D-166). |
+| `writing.py` | The one way a file reaches the disk: every byte counted, whole or not at all, and what a killed process left (D-185). A test refuses a write that goes past it. |
 | `transaction.py` | One change of the files of an installation as a whole, with a journal and a roll-back, and when two files count as the same (D-163, D-164). |
 | `report.py` | The read-only run report (`report`, `/gvidanto:report`) and its shareable summary, built from an allowlist (D-091). |
 | `history.py` | The history of the runs: the texts and files of the export under `.gvidanto/history/`, its index, its retention, the intent of an export under way, and the read-only `history` command (D-168 to D-171). The store decides when it is written and whether it may go to a service branch. |

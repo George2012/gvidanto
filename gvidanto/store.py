@@ -21,7 +21,7 @@ import time
 from pathlib import Path
 from typing import Any, Iterable, Iterator
 
-from gvidanto import history, locks, render
+from gvidanto import history, locks, render, writing
 from gvidanto.clock import Clock, compact, is_time, seconds_between, utc_now
 from gvidanto.errors import GvidantoError, NoActiveRun, RunClosed, StoreConflict, ValidationError
 from gvidanto.state import MAX_SEQ, VIEW_NAMES, is_phase_id, is_project_id, upgrade, validate_state
@@ -55,7 +55,6 @@ BRANCH_LOCK_STALE_SECONDS = 2 * REMOTE_TIMEOUT + 300
 
 _INDEX_KEYS = {"schema", "target", "active", "archived"}
 _SHA = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})\Z")
-_BINARY = getattr(os, "O_BINARY", 0)  # without it Windows rewrites every "\n"
 
 
 def _last_seq(journal: bytes | None) -> int:
@@ -97,13 +96,6 @@ def _has_entry(journal: bytes) -> bool:
     return False
 
 
-def _write_all(handle: int, data: bytes) -> None:
-    """Write every byte: a disk that is nearly full takes a part, and says so only at the next try."""
-    rest = memoryview(data)
-    while rest:
-        rest = rest[os.write(handle, rest):]
-
-
 def _read_bytes(path: Path) -> bytes | None:
     try:
         return path.read_bytes()
@@ -113,18 +105,7 @@ def _read_bytes(path: Path) -> bytes | None:
 
 def _create_exclusive(path: Path, data: bytes) -> bool:
     """Create ``path`` with ``data``; ``False`` when the name is taken."""
-    try:
-        handle = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | _BINARY)
-    except FileExistsError:
-        return False
-    try:
-        _write_all(handle, data)
-    except BaseException:
-        os.close(handle)
-        _remove(path)  # half of a file is not left under its name
-        raise
-    os.close(handle)
-    return True
+    return writing.create(path, data)
 
 
 def _remove(path: Path) -> None:
@@ -217,18 +198,8 @@ class LocalStore:
         return _create_exclusive(path, data)
 
     def _add(self, path: Path, data: bytes) -> None:
-        handle = os.open(path, os.O_CREAT | os.O_APPEND | os.O_WRONLY | _BINARY)
-        try:
-            size = os.fstat(handle).st_size
-            try:
-                _write_all(handle, data)
-            except OSError:
-                # All entries of a change or none: a change without any is found by its revision.
-                with contextlib.suppress(OSError):
-                    os.ftruncate(handle, size)
-                raise
-        finally:
-            os.close(handle)
+        # All entries of a change or none: a change without any is found by its revision.
+        writing.append(path, data, undo=True)
 
     # -- places ---------------------------------------------------------------
 

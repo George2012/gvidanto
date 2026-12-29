@@ -28,7 +28,7 @@ from gvidanto import config, proc, scripted, workspace
 from gvidanto.clock import Clock, utc_now
 from gvidanto.engine import DONE_REASON, Engine
 from gvidanto.errors import NotPermitted, StateError, UsageError
-from gvidanto.textutil import redact
+from gvidanto.textutil import redact, write_text_atomic
 
 #: Identifier of the demo run.
 PROJECT_ID = "demo"
@@ -196,9 +196,7 @@ def _submit(engine: Engine, result: Any, payload: Any) -> Any:
     target = action["inputs"].get("result_file")
     if isinstance(target, str) and target:
         path = Path(target)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with open(path, "w", encoding="utf-8", newline="\n") as handle:
-            handle.write(text + "\n")
+        write_text_atomic(path, text + "\n")
         text = path.read_text(encoding="utf-8")
     return engine.submit(action["action"], action["expected_revision"], text)
 

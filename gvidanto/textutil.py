@@ -9,7 +9,6 @@ import re
 import time
 import unicodedata
 from bisect import bisect_right
-from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator
 
 MASK = "[redacted]"
@@ -375,15 +374,10 @@ def ending(text: str, limit: int) -> str:
 
 
 def write_text_atomic(path: os.PathLike[str] | str, text: str) -> None:
-    """Write a UTF-8 file so that a reader never sees half of it."""
-    target = Path(path)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    temporary = target.with_name(f"{target.name}.{os.getpid()}.tmp")
-    with open(temporary, "w", encoding="utf-8", newline="\n") as handle:
-        handle.write(text)
-        handle.flush()
-        os.fsync(handle.fileno())
-    replace_file(temporary, target)
+    """Write a UTF-8 file so that a reader never sees half of it, and an error leaves the old one (D-185)."""
+    from gvidanto import writing  # it needs the start times of :mod:`gvidanto.proc`, which needs this module
+
+    writing.replace(path, text.encode("utf-8"))
 
 
 #: How long a replacement is retried while another program holds the target open (Windows only).
