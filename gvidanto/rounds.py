@@ -334,6 +334,10 @@ class Rounds:
         current = state["execution"]["current"]
         record = state["execution"]["phases"].get(current) if current is not None else None
         if record is None or record["stage"] != "REVIEW":
+            if record is not None and evidence is not None:
+                # The plan changed after that review: the next one is given what the owner wrote.
+                record["technical"] = {"round": record["round"] + 1, "pass": 1, "asked": 0, "failures": 0, "avoid": [],
+                                       "evidence": evidence}
             return []
         for code in REVIEW_STOPS:
             if observation.startswith(BLOCKS[code].reason):
@@ -442,7 +446,11 @@ class Rounds:
             f"by an expert; last failure on {record['head_sha']}" + (f": {named}" if named else "")
         )
         advice = ""
-        if loop["analyses"]:
+        if record["pending_fix"] is None:
+            detail = (f"{phase_id}: {rounds}and the plan changed after the last one: no review round is left for "
+                      f"{record['head_sha']}")
+            advice = "Nothing failed. The answer fix allows one more review of the plan as it is now."
+        elif loop["analyses"]:
             advice = f"The expert recommended {DATA_LABEL}: {_quoted(loop['analyses'][-1]['recommendation'])}"
         return _block(state, "loop", now=now, detail=detail, advice=advice)
 

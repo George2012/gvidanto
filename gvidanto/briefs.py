@@ -680,6 +680,18 @@ def implement(state: dict[str, Any], phase_id: str, paths: Mapping[str, Any]) ->
     else:
         lines.append("No check command is agreed for this phase: the verification will be recorded as absent.")
     lines.append("")
+    left = [] if fixing else [item["finding"] for item in (record.get("voided") or {}).get("findings", [])]
+    if left:
+        lines += [
+            "## Findings of a review before the plan changed",
+            "",
+            "Nobody fixed or decided these blocking faults. Fix each one along with the new work; the next review is "
+            "asked about every one of them.",
+            "",
+        ]
+        for finding in left:
+            lines.extend(_finding_lines(finding))
+        lines.append("")
     if fixing and fix.get("source") == "conflict":
         lines += _conflict_part(state, record, fix)
     elif fixing and fix.get("source") == "review":
@@ -1367,7 +1379,8 @@ def review(state: dict[str, Any], phase_id: str, paths: Mapping[str, Any]) -> st
         lines += [
             "## Findings of the Reviewer before you",
             "",
-            "That Reviewer could not judge the whole commit, but found these blocking faults. They stand until they are "
+            "That Reviewer could not judge the whole commit, or the plan of the phase changed after the report, but "
+            "found these blocking faults. They stand until they are "
             "fixed or an expert decides them. Check each one yourself and answer each in `carried`: whether it holds, "
             "with your evidence. You cannot pass the commit with one that holds, and what you say against one goes to "
             "the Implementer and the experts; it does not remove it.",
@@ -1409,6 +1422,8 @@ def review(state: dict[str, Any], phase_id: str, paths: Mapping[str, Any]) -> st
             of = (entry.get("routing") or {}).get("passes", 1)
             which = f", review {entry['pass']} of {of}," if of > 1 else ""
             lines.append(f"Round {entry['round']}{which} on commit {entry['head_sha']}:")
+            if routing.is_void(record, entry["round"]):
+                lines[-1] += " (the plan of the phase changed after it)"
             before = ""
             if entry.get("replaced"):
                 lines[-1] += " (this review could not judge the whole commit, and another one was made)"

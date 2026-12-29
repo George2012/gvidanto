@@ -12,6 +12,8 @@ named but not reported is used here as what it is: an assumption.
 
 from __future__ import annotations
 
+import copy
+import re
 from typing import Any, Mapping
 
 from gvidanto import models, review, risk
@@ -80,15 +82,94 @@ def carried(record: Mapping[str, Any], *, turn: int | None = None) -> list[dict[
     """The blocking findings of reports of this round that could not judge the change and were replaced.
 
     They stand until they are fixed or experts decide them: the round cannot
-    pass with one. ``turn`` keeps those of one review of the round, for the Reviewer
-    that makes it again; the other one judges blind (R-ROUTE-4).
+    pass with one. Beside them stand the blocking findings a change of the plan
+    took out of the round before (:func:`brought`). ``turn`` keeps those of one review of the round, for the Reviewer
+    that makes it again; the other one judges blind (R-ROUTE-4). The first one
+    is asked about what a change of the plan brought.
     """
     entries = [entry for entry in record["reviews"] if entry["round"] == record["round"] and entry.get("replaced")]
     found = review.carried_from(entries)
     if turn is None:
-        return found
-    mine = {f"E{number}" for number, entry in enumerate(entries, start=1) if entry.get("pass", 1) == turn}
+        return brought(record) + found
+    if turn == 1:
+        found = brought(record) + found
+    mine = {item["id"].split("-")[0] for item in brought(record)} if turn == 1 else set()
+    mine |= {f"E{number}" for number, entry in enumerate(entries, start=1) if entry.get("pass", 1) == turn}
     return [item for item in found if item["id"].split("-")[0] in mine]
+
+
+def is_void(record: Mapping[str, Any], number: int) -> bool:
+    """Whether a change of the plan came after review round ``number``: what it judged is not the plan of now."""
+    voided = record.get("voided")
+    return voided is not None and number <= voided["round"]
+
+
+def brought(record: Mapping[str, Any], number: int | None = None) -> list[dict[str, Any]]:
+    """The blocking findings a change of the plan brought into round ``number`` (now: the current one), ``V1-R1`` first.
+
+    One stands until it is fixed or experts decide it, like one of a replaced
+    report. Work the Implementer did on it after the change is judged as a fix
+    is: it falls when there is a new commit of the Implementer and the
+    Reviewer that was asked says, with evidence, that it does not hold.
+    """
+    voided = record.get("voided")
+    number = record["round"] if number is None else number
+    if voided is None or number != voided["round"] + 1:
+        return []
+    entries = [entry for entry in record["reviews"] if entry["round"] == number and not entry.get("replaced")]
+    gone = {item["id"] for entry in entries[:1] for item in entry.get("carried") or [] if not item["holds"]}
+    head = entries[0]["head_sha"] if entries else None
+    return [
+        copy.deepcopy(item["finding"]) for item in voided["findings"]
+        if not (item["finding"]["id"] in gone and _worked_on(record, item["sha"], head))
+    ]
+
+
+def _worked_on(record: Mapping[str, Any], since: str, head: str | None) -> bool:
+    """Whether the Implementer committed something between the two commits of the phase."""
+    names = [commit["sha"] for commit in record["commits"]]
+    if since not in names or head not in names:
+        return False
+    # The same commit may be recorded twice: the last place counts for the start.
+    first, last = len(names) - names[::-1].index(since), len(names) - names[::-1].index(head)
+    return any(commit["kind"] in ("implement", "fix") and not commit["adopted"]
+               for commit in record["commits"][first:last])
+
+
+def open_blocking(record: Mapping[str, Any], criteria: list[str]) -> list[dict[str, Any]]:
+    """The blocking findings that a change of the plan now would take out of the review, and nobody has settled.
+
+    In a review: those of every report of the round and those that stand
+    beside them. Before the round after an earlier change: the ones that
+    change left. In every other stage the findings are with the Implementer,
+    whose fix is reviewed, or there are none. ``about`` names the criteria
+    (of ``criteria``) a finding is about, as far as its report says.
+    """
+    voided = record.get("voided")
+    if record["stage"] != "REVIEW":
+        return copy.deepcopy(voided["findings"]) if voided is not None and voided["round"] == record["round"] else []
+    entries = [entry for entry in record["reviews"] if entry["round"] == record["round"]]
+    standing = {item["id"] for item in brought(record)}
+    found = [copy.deepcopy(item) for item in (voided or {}).get("findings", []) if item["finding"]["id"] in standing]
+    for entry in entries:
+        failed = [item["id"] for item in entry["criteria"] if item["result"] == "FAIL"]
+        broken = [item for item in entry["findings"] if item.get("blocking") is True and _breaks_criterion(item)]
+        for item in entry["findings"]:
+            if item.get("blocking") is not True:
+                continue
+            said = " ".join(str(item.get(key) or "") for key in ("impact", "expected", "reproduce"))
+            about = [name for name in criteria if re.search(rf"(?<![\w-]){re.escape(name)}(?![\w-])", said)]
+            if not about and _breaks_criterion(item) and len(failed) == len(broken) == 1:
+                about = failed
+            found.append({"sha": entry["head_sha"], "about": about if _breaks_criterion(item) else [],
+                          "finding": copy.deepcopy(item)})
+    for number, item in enumerate(found, start=1):
+        item["finding"]["id"] = f"V{number}-{item['finding']['id'].split('-')[-1]}"
+    return found
+
+
+def _breaks_criterion(finding: Mapping[str, Any]) -> bool:
+    return finding.get("category") == "criterion"
 
 
 #: How many replacements in a row may fail for one review before the owner is asked (F08).
@@ -152,7 +233,7 @@ def passing_review(record: Mapping[str, Any]) -> dict[str, Any] | None:
     covered by the other one.
     """
     entries = round_reviews(record)
-    if not entries or len(entries) != passes(record) or carried(record):
+    if not entries or len(entries) != passes(record) or carried(record) or is_void(record, record["round"]):
         return None
     first = entries[0]
     same = ("pr", "head_sha", "base_sha", "round")
@@ -373,7 +454,7 @@ def explain(state: Mapping[str, Any], record: Mapping[str, Any], *, name: Any = 
 
 
 __all__ = [
-    "STRONG", "TECHNICAL_RETRIES", "authors", "carried", "completed_rounds", "current_record", "expert_order", "expert_policy", "explain", "left_open", "next_pass", "order_for", "passes",
+    "STRONG", "TECHNICAL_RETRIES", "authors", "brought", "carried", "completed_rounds", "current_record", "expert_order", "expert_policy", "explain", "is_void", "left_open", "next_pass", "open_blocking", "order_for", "passes",
     "passing_review", "plan_round", "reason_text", "review_policy", "reviewer_order", "round_limit", "round_reviews",
     "rounds_used_up", "technical",
 ]

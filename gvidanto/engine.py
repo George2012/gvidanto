@@ -167,6 +167,12 @@ ANSWER_TEXT: Mapping[str, str] = {
     "any other reason stops the run again. The answer counts for that one look.",
 }
 
+#: The same answer where nothing failed and only the review that is due is past the limit of rounds.
+ANSWER_REVIEW: Mapping[str, str] = {
+    "fix": "The phase gets one more review round, for the plan as it is now. If that round requests changes, the run "
+    "stops again and waits for the owner's answer.",
+}
+
 AGENT_PREFIX = "gvidanto:"
 AGENT_FALLBACK_PREFIX = "gvidanto-"
 
@@ -334,7 +340,9 @@ def answerable(state: dict[str, Any]) -> tuple[str, str] | None:
         if wait["observation"].startswith(BLOCKS[code].reason):
             return (code, str(current)) if record["stage"] == stage else None
     if record["pending_fix"] is None:
-        return None
+        # The rounds were used up before a review nothing failed yet, as after a change of the plan.
+        ended = record["stage"] in ("IMPLEMENT", "VERIFY", "PR") and wait["observation"].startswith(BLOCKS["loop"].reason)
+        return ("loop", str(current)) if ended else None
     for code in ANSWER_STOPS:
         if wait["observation"].startswith(BLOCKS[code].reason):
             stages = ("FIX", "DISPUTE") if code == "dispute_unsettled" else ("FIX",)
@@ -2063,7 +2071,7 @@ class Engine(recovering.Recovery, Holding, PlanFlow, Evidence, Merging, Updating
             new["wait"] = None
             new["counters"].pop("recheck", None)
         elif choice == "fix":
-            fix = record["pending_fix"]
+            fix = record["pending_fix"] or {}  # without one the owner grants the review that is due
             if record["stage"] == "DISPUTE":
                 # The open dispute ends: what no expert decided stands as the Reviewer wrote it, and what an
                 # expert of this dispute already decided is kept (F4): a rejection stays open for the updated
@@ -2778,10 +2786,15 @@ class Engine(recovering.Recovery, Holding, PlanFlow, Evidence, Merging, Updating
             # A commit that was not verified is on the branch: nothing is published.
             detail = f"the branch of phase {phase_id} is at {_short(tip)}, verified {_short(head)}"
             return [_block(state, "pr_head", now=now, detail=detail, recheck=True)]
-        if routing.rounds_used_up(state, record):
-            # Every way here ends before with the owner; no round begins past the limit in any case.
-            return [self._loop_stop(state, phase_id, now)]
         hub = self._hub(state)
+        if record["pr"] is not None:
+            # Nothing is sent to the branch of a pull request somebody merged, closed or moved.
+            changed = self._outside(state, phase_id, hub.get_pull(int(record["pr"])), now)
+            if changed is not None:
+                return changed
+        if routing.rounds_used_up(state, record):
+            # Only a change of the plan gets here without a failure; no round begins past the limit in any case.
+            return [self._loop_stop(state, phase_id, now)]
         stop = self._publishing_stop(state, hub, now, phase_id)
         if stop is not None:
             return [stop]
@@ -3614,7 +3627,9 @@ class Engine(recovering.Recovery, Holding, PlanFlow, Evidence, Merging, Updating
                 relative = self._relative(result)
                 inputs["result_file"] = str(result)
                 inputs["answer_format"] = {"quote": "the owner's own words that give the answer"}
-                inputs["answer_choices"] = {choice: ANSWER_TEXT[choice] for choice in STOP_CHOICES[stopped[0]]}
+                texts = {**ANSWER_TEXT, **(ANSWER_REVIEW if stopped[0] == "loop" and routing.current_record(state)[
+                    "pending_fix"] is None else {})}
+                inputs["answer_choices"] = {choice: texts[choice] for choice in STOP_CHOICES[stopped[0]]}
                 inputs["answer_args"] = {
                     choice: self._safe(
                         ["answer", choice, "--revision", str(revision), "--result-file", relative, "--json"]

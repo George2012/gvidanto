@@ -17,11 +17,12 @@ from typing import TYPE_CHECKING, Any
 from gvidanto import agentio, intake, planchange, planreview, routing
 from gvidanto import plan as planning
 from gvidanto import survey
-from gvidanto.blocks import _block, _quoted, is_stop
+from gvidanto.blocks import BLOCKS, _block, _quoted, block_for, is_stop
 from gvidanto.errors import ActionMismatch, ApprovalNeeded, StaleRevision, StateError, ValidationError
-from gvidanto.state import PLAN_MODES, open_questions, phase_plan
+from gvidanto.state import PLAN_MODES, STOP_CHOICES, open_questions, phase_plan
 from gvidanto.submissions import _clean, _is_text, _secret_places
 from gvidanto.textutil import quoted_names, redact, squeeze
+from gvidanto.updating import passed_at
 
 if TYPE_CHECKING:
     from gvidanto.engine import Pending
@@ -30,6 +31,8 @@ if TYPE_CHECKING:
 STAGES_QUESTION = "M-stages"
 _CHANGE_KEYS = {"reason", "plan"}
 _APPROVAL_KEYS = {"quote", "approves"}
+#: How many review rounds past the limit a phase gets for changes of the plan nobody approved.
+FREE_ROUNDS = 1
 
 
 def read_plan(text: str, plan_text: str | None) -> intake.Detection:
@@ -108,6 +111,43 @@ def _version(state: dict[str, Any], *, now: str, reason: str, actor: str, approv
         "approval": approval, "digest": planchange.digest(state["plan"]),
         "impact": copy.deepcopy(impact or []), "rechecks": list(rechecks or []),
     })
+
+
+def _open_findings(
+    state: dict[str, Any], impact: list[dict[str, Any]]
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """The blocking findings a change of the plan carries into the next review, and those that fall with a criterion.
+
+    One falls only when every criterion it is about is removed by this
+    change, which needs the owner and shows the finding in its impact.
+    """
+    current = state["execution"]["current"]
+    record = state["execution"]["phases"].get(current) if current is not None else None
+    if record is None:
+        return [], []
+    removed = {item["what"] for item in impact if item["code"] == "criterion_removed" and item["phase"] == current}
+    found = routing.open_blocking(record, [item["id"] for item in phase_plan(state, str(current))["criteria"]])
+    fall = [item for item in found if item["about"] and set(item["about"]) <= removed]
+    return [item for item in found if item not in fall], fall
+
+
+def _ends_stop(state: dict[str, Any], record: dict[str, Any], approved: bool) -> bool:
+    """Whether a change of the plan of the phase that is under way ends the stop of the run.
+
+    A stop for the owner stays for their ``resume`` or their answer. A free
+    change ends one that waits for a fact, and the missing command it adds
+    itself. An approved change ends every one that ``resume`` would end, and
+    the one of used-up review rounds, because it got a round of its own.
+    """
+    wait = state["wait"]
+    if not is_stop(wait):
+        return False
+    block = block_for(wait["observation"])
+    if block is BLOCKS["loop"]:
+        return approved and record["pending_fix"] is None
+    if not state["counters"].get("recheck") or any(block is BLOCKS[code] for code in STOP_CHOICES):
+        return False
+    return approved or block.wake == "none" or block is BLOCKS["code_unchecked"]
 
 
 class PlanFlow:
@@ -328,6 +368,11 @@ class PlanFlow:
         if not impact:
             raise ValidationError("the plan is unchanged; nothing was recorded", problems=["change.plan: no difference"])
         self._refuse_closed(state, after, impact)
+        impact += [
+            {"code": "finding_dropped", "phase": state["execution"]["current"], "owner": True,
+             "what": f"{', '.join(item['about'])}: {_quoted(item['finding']['expected'])}"}
+            for item in _open_findings(state, impact)[1]
+        ]
         identity = planchange.identity(state["project_id"], revision, state["plan"], after, impact)
         quote = payload.get("quote")
         for_owner = [item for item in impact if item["owner"]]
@@ -372,7 +417,7 @@ class PlanFlow:
         self, state: dict[str, Any], after: dict[str, Any], impact: list[dict[str, Any]], reason: str,
         quote: str | None, now: str,
     ) -> list[dict[str, Any]]:
-        flow, records = state["planning"], state["execution"]["phases"]
+        flow, records, before = state["planning"], state["execution"]["phases"], copy.deepcopy(state)
         changed = {item["phase"] for item in impact if item["phase"] is not None}
         whole = any(item["code"] in ("goal", "assumptions") for item in impact)
         names = {phase["id"] for phase in after["phases"]}
@@ -386,23 +431,30 @@ class PlanFlow:
         current = state["execution"]["current"]
         back = None
         record = records.get(current) if current is not None else None
-        if record is not None and (whole or current in changed) and record["head_sha"] is not None and (
+        touched = record is not None and (whole or current in changed)
+        limit = routing.round_limit(state, record) if touched else None
+        used_up = limit is not None and routing.completed_rounds(record) >= limit
+        granted = False
+        if touched and record["reviews"]:
+            # What was reviewed was measured against the plan before: no review of it counts, at whatever commit.
+            free = record["voided"]["free"] if record["voided"] is not None else 0
+            if used_up and quote is None and free < FREE_ROUNDS and passed_at(record, str(record["head_sha"])):
+                granted, free = True, free + 1
+            record["voided"] = {"round": record["round"], "findings": _open_findings(before, impact)[0], "free": free}
+        if touched and record["head_sha"] is not None and (
             record["stage"] in ("VERIFY", "PR", "REVIEW", "MERGE_CHECK")
             or record["stage"] == "FIX" and (record["pending_fix"] or {}).get("source") == "conflict"
         ):
             self._void_update(state, str(current))
-            # What was checked and reviewed was measured against the plan before: it counts no more.
             back = "IMPLEMENT" if planchange.new_work(impact, str(current)) else "VERIFY"
             record["stage"], record["waiting"], record["merge"] = back, None, None
             record["technical"] = None  # attempts at a review of the plan before
-            limit = routing.round_limit(state, record)
-            if quote is not None and limit is not None and routing.completed_rounds(record) >= limit:
+            if used_up and (quote is not None or granted):
                 record["review_limit"] = routing.completed_rounds(record) + 1  # the round this change needs
         if current is not None and current not in names:
             records.pop(current)
             state["execution"]["current"] = None
-        wait = state["wait"]
-        if is_stop(wait) and state["counters"].get("recheck"):
+        if touched and _ends_stop(state, record, quote is not None):
             state["wait"] = None
             state["counters"].pop("recheck", None)
         for key in ("held_from", "held_at", "paused_from"):
@@ -416,6 +468,7 @@ class PlanFlow:
             "event": "plan_changed", "version": state["plan_version"], "by": flow["versions"][-1]["actor"],
             "codes": sorted({item["code"] for item in impact}), "rechecks": open_now, "phase": current,
             "stage": back, "approved": quote is not None,
+            "findings_carried": len(record["voided"]["findings"]) if touched and record["voided"] is not None else 0,
         }]
 
 
