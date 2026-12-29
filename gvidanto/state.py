@@ -233,6 +233,7 @@ _PHASE_EXEC_KEYS = {
 #: branches that keep work nothing else names (``kept``).
 _UPDATES_KEYS = {
     "count", "active", "published", "unchanged", "asked", "analyses", "foreign", "merged_by", "target_failed", "kept",
+    "held",
 }
 #: The attempts at one review that failed for a technical reason (F08): which review of which round, how often
 #: another reviewer was asked, the failures in a row, the models tried and what the owner gave as evidence.
@@ -361,7 +362,7 @@ def new_phase_exec() -> dict[str, Any]:
 def new_updates() -> dict[str, Any]:
     """The record of a phase nothing outside the run has changed yet."""
     return {"count": 0, "active": None, "published": None, "unchanged": None, "asked": None, "analyses": [],
-            "foreign": None, "merged_by": None, "target_failed": [], "kept": []}
+            "foreign": None, "merged_by": None, "target_failed": [], "kept": [], "held": None}
 
 
 def new_planning(mode: str = "auto", *, review: bool = True, evidence: bool = True) -> dict[str, Any]:
@@ -842,7 +843,7 @@ def _check_phase_exec(problems: list[str], where: str, item: Any) -> None:
     elif _keys(problems, f"{where}.updates", updates, _UPDATES_KEYS):
         if not _is(updates["count"], int) or updates["count"] < 0:
             problems.append(f"{where}.updates.count: expected a number from 0")
-        for key in ("active", "unchanged", "foreign"):
+        for key in ("active", "unchanged", "foreign", "held"):
             if updates[key] is not None and not isinstance(updates[key], dict):
                 problems.append(f"{where}.updates.{key}: expected an object or null")
         for key in ("published", "merged_by"):

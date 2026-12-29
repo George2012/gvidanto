@@ -123,7 +123,7 @@ OBSERVATIONS = {
 #: Every journal entry the module writes. A name outside this list is shown as ``other``: the
 #: journal is data, and a name somebody wrote into it is never repeated.
 EVENT_NAMES = frozenset({
-    "branch_rebased", "branch_updated", "head_taken_over", "technical_retry", "update_conflict", "update_laid_out", "update_started",
+    "branch_rebased", "branch_updated", "head_taken_over", "technical_retry", "update_conflict", "update_laid_out", "stop_restored", "update_started",
     "action_issued", "action_reissued", "action_resolved", "analysis_recorded", "analysis_requested",
     "answers_recorded", "archived", "block_rechecked", "blocked", "continued", "diagnostic_method_assigned",
     "dispute_decided", "dispute_opened", "dispute_retried", "execution_ordered", "experiment_recorded", "experiment_requested", "failure_recorded",
@@ -1524,7 +1524,7 @@ def final_view(state: dict[str, Any], phases: list[dict[str, Any]]) -> dict[str,
         if phase["stage"] == "STOPPED":
             limits.append(f"{name} was stopped by the owner without a merge")
             if phase["pr"] is not None:
-                todo.append(f"decide about pull request {_pr_text(phase, state['repo'])} of {name}, which stays open")
+                todo.append(f"decide about pull request {_pr_text(phase, state['repo'])} of {name}, which Gvidanto left as it was")
         elif phase["stage"] != "DONE":
             limits.append(f"{name} was not carried out" if phase["stage"] == "NOT_STARTED"
                           else f"{name} did not finish (stage {phase['stage']})")

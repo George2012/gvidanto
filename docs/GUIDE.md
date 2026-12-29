@@ -2073,13 +2073,20 @@ records your words and runs `answer`:
 | Choice | What happens |
 | --- | --- |
 | `fix` | Exactly one more fix round for the open findings or the failed checks, as the Reviewer described them; the Implementer may not dispute in it. The findings stay open until a review passes. If that round fails as well (a check fails, the review still requests changes, or the Implementer disputes), the run stops for you again, whatever the limits say, and you answer again. When the review rounds are used up, the answer adds exactly one. |
-| `stop-phase` | The phase stops; nothing of it is merged, and its pull request stays open. Archive the run and start a new one when you want to go on. |
+| `stop-phase` | The phase stops; the run merges nothing of it, and its pull request stays as it is. Archive the run and start a new one when you want to go on. |
 | `accept` | Only for a commit somebody else made (`head_unexpected`, `merged_unreviewed`, `successor_unclear`): the run goes on from exactly the commit the stop names. On the phase branch it is checked and reviewed like any other. A merge nobody reviewed is recorded as accepted by you without a review, and the target branch is checked. |
 
 By hand: `python "<plugin>/scripts/gvidanto.py" answer fix --repo "<project>"
 --revision N --note "your words"`, with the revision the stop shows. An answer
 that does not fit the stop is refused and changes nothing (P4-AC9, D-072,
 D-073).
+
+You can also act on GitHub at such a stop. Push your own fix to the phase
+branch, or merge or close the pull request, then `/gvidanto:resume`: the run
+reads the pull request and goes on from what it finds, as the next section
+says. An answer given after such a change is refused with what changed, because
+it was about the state before. When nothing is left of the change (the branch
+is put back, the pull request opened again), the stop comes back.
 
 ## When something changes outside the run
 
@@ -2328,7 +2335,7 @@ the plugin takes the same commands by hand; every command of a run takes
 | `scripts/gvidanto.py continue` | The continuation handler of a wake-up (`--manager-model`) |
 | `scripts/gvidanto.py config` | Show the settings, or change one: `show`, `diff`, `validate`, `set KEY VALUE`, `reset KEY`, `reset`, `menu N` (`--project`, `--user` or `--global`, `--confirm`). Needs no run and takes effect for the next one |
 | `scripts/gvidanto.py hook` | For the plugin's hooks: takes one event of the host from standard input (`stop-failure` or `session-start`), prints nothing without `--json` and always ends with exit code 0. A stale or unrelated event answers `ignored` and changes nothing |
-| `scripts/gvidanto.py answer` | Your answer to a stop that needs you: `fix` or `stop-phase`, `accept-unreported` for a reviewed commit no remote check reported on, or `accept-unconfirmed` for a merged phase whose checks of the target never came (`--revision`, `--result-file` or `--note`) |
+| `scripts/gvidanto.py answer` | Your answer to a stop that needs you: `fix` or `stop-phase` for loop protection, an unsettled dispute or an unresolved conflict; `accept` for a commit or a merge somebody else made (or `stop-phase`); `accept-unreported` for a reviewed commit no remote check reported on, or `accept-unconfirmed` for a merged phase whose checks of the target never came (`--revision`, `--result-file` or `--note`) |
 | `scripts/gvidanto.py renew` | You give a right again that ended: `push`, `pull_request`, `merge`, `deploy`, `paid` or another one this run had (`--revision`, `--result-file`, or `--note` with `--until TIME` or `--until none`). A right that was refused or never asked about is not added |
 | `scripts/gvidanto.py order` | Your order to carry out a plan that was made for a plan only (`--execute`, `--result-file`) |
 | `scripts/gvidanto.py replan` | Show the plan with its revision (`--show`), or hand in a changed one with its reason (`--revision`, `--result-file`). What needs you is refused with its impact until your own words approve exactly that change |

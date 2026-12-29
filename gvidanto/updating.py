@@ -21,6 +21,7 @@ service branch are never rewritten (D-134 to D-139).
 
 from __future__ import annotations
 
+import copy
 import os
 from typing import TYPE_CHECKING, Any
 
@@ -54,6 +55,12 @@ _CAUSE_OF = {
 
 def _names(paths: Any) -> str:
     return quoted_names(paths, 5)
+
+
+def answerable_again(wait: dict[str, Any]) -> bool:
+    """Whether a stop still waits for its answer when the change that hid it is gone."""
+    return any(wait["observation"].startswith(BLOCKS[code].reason)
+               for code in ("loop", "dispute_unsettled", "update_conflict"))
 
 
 def passed_at(record: dict[str, Any], head: str) -> bool:
@@ -201,6 +208,11 @@ class Updating:
         record = state["execution"]["phases"][phase_id]
         active, worktree = record["updates"]["active"], self._worktree(record)
         here = workspace.head_sha(worktree, runner=self.runner)
+        # Where Git was cut off while it wrote the files of a commit, what it wrote is taken back first.
+        writing = active["head"] if active["state"] == "moving" else (
+            active["base"] if active["method"] == "rebase" and here == active["from"] else active["automatic"])
+        if writing is not None and active["state"] in ("moving", "laying"):
+            gitupdate.undo_partial(worktree, writing, runner=self.runner)
         clean = not workspace.tree_reader(worktree, self.runner).dirty_paths()
         merging = gitupdate.merge_started(worktree, runner=self.runner)
         on_base = active["method"] == "rebase" and here == active["base"]
@@ -539,24 +551,107 @@ class Updating:
         record["updates"]["published"] = None
         return None
 
+    def _push_refused(
+        self, state: dict[str, Any], phase_id: str, key: str, hub: Any, now: str
+    ) -> list[dict[str, Any]] | None:
+        """An ordinary push failed: what the branch holds now decides (D-136).
+
+        ``None`` when the commit is there after all. When somebody pushed
+        meanwhile, nothing of them or of the run is lost, and their commit is
+        taken over or shown to the owner. Raises when the branch is as the
+        run left it: the push failed for another reason and can be repeated.
+        """
+        record = state["execution"]["phases"][phase_id]
+        branch, head = record["branch"], record["head_sha"]
+        if state["repo"]["backend"] == "rest":
+            there = hub.branch_sha(branch)
+        else:
+            there = Git(str(self.project), runner=self.runner).remote_branch_sha(branch)
+        if there == head:
+            return None
+        if there is None or there in {commit["sha"] for commit in record["commits"]}:
+            raise
+        journal.fail(state, key, error=f"refused: {branch} is at {_short(there)}", now=now)
+        if record["pr"] is not None:
+            found = self._outside(state, phase_id, hub.get_pull(int(record["pr"])), now)
+            if found is not None:
+                return found
+        detail = f"{branch} is at {_short(there)} on the remote, and the run did not make that commit"
+        return [_block(state, "pr_head", now=now, detail=detail, recheck=True)]
+
     # -- what somebody else did to the pull request (D-136, D-137) ------------------------------
 
-    def _outside_changes(self, state: dict[str, Any], now: str) -> list[dict[str, Any]]:
-        """Before a run goes on: whether its pull request was merged, closed or moved by somebody else."""
+    def _outside_changes(self, state: dict[str, Any], now: str, *, stopped: bool = False) -> list[dict[str, Any]]:
+        """Before a run goes on: whether its pull request was merged, closed or moved by somebody else.
+
+        ``stopped`` is said of a run that stands at a stop for the owner: it
+        goes on only from a change on GitHub, and stays where it is when
+        there is none or GitHub cannot be read. The same holds while such a
+        stop is kept behind another one (:meth:`_look_behind_stop`): it
+        comes back when nothing is left of the change.
+        """
         current = state["execution"]["current"]
         record = state["execution"]["phases"].get(current) if current is not None else None
         if record is None or record["pr"] is None or record["stage"] not in _WATCHED:
             return []
-        fix, active = record["pending_fix"] or {}, record["updates"]["active"]
-        if record["stage"] == "FIX" and fix.get("source") == "conflict" and self._put_back(record, active):
+        fix, active, held = record["pending_fix"] or {}, record["updates"]["active"], record["updates"]["held"]
+        waits = stopped or held is not None
+        if not waits and record["stage"] == "FIX" and fix.get("source") == "conflict" and self._put_back(record, active):
             return self._ask_layout(record, str(current))
         try:
             pull = self._hub(state).get_pull(int(record["pr"]))
+            found = self._outside(state, str(current), pull, now) or []
         except GitHubError:
-            if record["stage"] == "REVIEW":
+            if record["stage"] == "REVIEW" and not waits:
                 raise
-            return []  # read again before anything is sent
-        return self._outside(state, str(current), pull, now) or []
+            found = []  # read again before anything is sent
+        if held is not None and not found and not stopped:
+            state["wait"], record["updates"]["held"] = held, None
+            found = [{"event": "stop_restored", "phase": current, "observation": held["observation"]}]
+        return found
+
+    def _look_behind_stop(
+        self, state: dict[str, Any], now: str
+    ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        """What the owner did on GitHub while the run stands at a stop that is not read again by itself.
+
+        The state to go on from and what happened; the same state and nothing
+        when the pull request is as the run knows it. When the change ends in
+        a stop of its own, the one that stood is kept: a pull request that is
+        opened again, or a branch put back, answers no loop protection.
+        """
+        looked = copy.deepcopy(state)
+        wait, looked["wait"] = looked["wait"], None
+        found = self._outside_changes(looked, now, stopped=True)
+        if not found or (is_stop(looked["wait"]) and looked["wait"]["observation"] == wait["observation"]):
+            return state, []
+        updates = looked["execution"]["phases"][looked["execution"]["current"]]["updates"]
+        if is_stop(looked["wait"]) and updates["held"] is None and answerable_again(wait):
+            updates["held"] = wait
+        return looked, found
+
+    def _changed_behind(self, state: dict[str, Any], phase_id: str, code: str, choice: str) -> tuple[str, str]:
+        """What the owner did not see when they answered a stop, or nothing, and how the pull request is, in words."""
+        record = state["execution"]["phases"][phase_id]
+        if record["pr"] is None:
+            return "", "no pull request was opened"
+        number = int(record["pr"])
+        try:
+            pull = self._hub(state).get_pull(number)
+        except GitHubError:
+            return "", f"how pull request #{number} is now could not be read"
+        updates = record["updates"]
+        named = (updates["foreign"] or {}).get("sha")
+        known = {commit["sha"] for commit in record["commits"]} | {record["head_sha"], updates["published"], named}
+        words = "is merged" if pull.merged else "stays open" if pull.state == "open" else "is closed without a merge"
+        changed = ""
+        if pull.merged and code != "merged_unreviewed":
+            changed = f"was merged at {_short(pull.head_sha)}" + (f" by {_names([pull.merged_by])}" if pull.merged_by else "")
+        elif pull.head_sha not in known:
+            changed = f"is at {_short(pull.head_sha)}, a commit the run does not know"
+        elif pull.state != "open" and not pull.merged and choice != "stop-phase":
+            changed = "was closed without a merge"
+        return f"pull request #{number} {changed}" if changed else "", f"pull request #{number} {words}"
 
     def _put_back(self, record: dict[str, Any], active: dict[str, Any]) -> bool:
         """Whether the conflict is gone and nothing in the phase work tree would be lost by laying it out again."""
@@ -621,7 +716,8 @@ class Updating:
         record.update(pending_fix=None, merge=None, waiting=None, accepted=None)
         record["disputes"]["pending"] = None
         record["loop"]["analysis"] = None
-        record["updates"].update(active=None, asked=None, foreign=None, published=None, unchanged=None)
+        record["updates"].update(active=None, asked=None, foreign=None, published=None, unchanged=None,
+                                 held=None)
 
     def _head_from_outside(
         self, state: dict[str, Any], phase_id: str, pull: PullRequest, now: str
@@ -720,7 +816,7 @@ class Updating:
         """
         record = state["execution"]["phases"][phase_id]
         updates = record["updates"]
-        updates["unchanged"] = None
+        updates.update(unchanged=None, held=None)
         if updates["active"] is None:
             return
         worktree = self._worktree(record)
@@ -1010,4 +1106,4 @@ class Updating:
         return f"files no longer hold everything the phase added: {_names(gone)}" if gone else ""
 
 
-__all__ = ["RETRY_PAUSE", "Updating", "passed_at"]
+__all__ = ["RETRY_PAUSE", "Updating", "answerable_again", "passed_at"]

@@ -387,7 +387,8 @@ ALLOWED_FORMS: tuple[_Form, ...] = (
     # put together in the throw-away clone take the place of the unchanged ones.
     _Form(
         "merge (phase)", ("merge",),
-        flags=_flags("--quiet", "--no-ff", "--no-commit"), required=_flags("--no-ff", "--no-commit", "--strategy"),
+        flags=_flags("--quiet", "--no-ff", "--no-commit", "--no-verify-signatures"),
+        required=_flags("--no-ff", "--no-commit", "--no-verify-signatures", "--strategy"),
         assigned={"--strategy": _exactly("ours")}, positional=(_commit,), place=_PHASE_ONLY,
     ),
     _Form(
@@ -403,7 +404,8 @@ ALLOWED_FORMS: tuple[_Form, ...] = (
     # A clean update is made in a throw-away clone, and its result is read from there.
     _Form(
         "merge (update)", ("merge",),
-        flags=_flags("--quiet", "--no-ff", "--no-commit", "--squash"), required=_flags("--no-commit"),
+        flags=_flags("--quiet", "--no-ff", "--no-commit", "--no-verify-signatures", "--squash"),
+        required=_flags("--no-commit", "--no-verify-signatures"),
         positional=(_commit,), sandbox_only=True, update_only=True,
     ),
     _Form(

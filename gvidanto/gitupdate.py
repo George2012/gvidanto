@@ -116,7 +116,7 @@ def compute(
             """Merge at ``start`` and commit what came out; the commit, and the files that conflict."""
             write.run(["checkout", "--quiet", "--detach", start])
             try:
-                write.run(["merge", "--quiet", "--no-commit", *args])
+                write.run(["merge", "--quiet", "--no-commit", "--no-verify-signatures", *args])
             except GitError:
                 files = tuple(_unmerged(git))
                 if not files:
@@ -179,7 +179,8 @@ def keep_untracked(worktree: os.PathLike[str] | str, commit: str, *, runner: pro
     one that has the name of a directory on the way to it, and anything in a
     directory that has its name. Names are looked up on the disk, so that
     one that differs only in case is found where the disk does not tell them
-    apart; a tracked file that only changes its case is not in the way.
+    apart; a tracked file that only changes its case is not in the way, and
+    neither is one that has the content it would get.
     """
     git, root = workspace.tree_reader(worktree, runner), Path(worktree)
     tracked = {name for name in git.read(["ls-files", "-z", "--cached"]).split("\0") if name}
@@ -205,7 +206,7 @@ def keep_untracked(worktree: os.PathLike[str] | str, commit: str, *, runner: pro
             if not os.path.lexists(path):
                 break
             if path.is_symlink() or not path.is_dir():
-                if not known(place):
+                if not known(place) and not (place == name and _is_from(git, path, commit, name)):
                     found.add(place)
                 break
         else:  # a directory has the name of the new file
@@ -215,6 +216,46 @@ def keep_untracked(worktree: os.PathLike[str] | str, commit: str, *, runner: pro
                 found.update(item for item in names if not known(item))
     if found:
         raise GitError(f"files Git does not track are in the way: {', '.join(sorted(found)[:5])}")
+
+
+def _is_from(git: Git, path: Path, commit: str, name: str, *, cut_off: bool = False) -> bool:
+    """Whether the file on the disk is ``name`` of ``commit``; with ``cut_off`` also the first part of it.
+
+    Line ends may differ: Git writes them as the user's settings say.
+    """
+    try:
+        wanted = git.read_bytes(["cat-file", "-p", f"{commit}:{name}"])
+        there = os.fsencode(os.readlink(path)) if path.is_symlink() else path.read_bytes() if path.is_file() else None
+    except (GitError, OSError):
+        return False
+    if there is None:
+        return False
+    plain, whole = there.replace(b"\r\n", b"\n"), wanted.replace(b"\r\n", b"\n")
+    if cut_off:
+        return wanted.startswith(there) or whole.startswith(plain[:-1] if plain.endswith(b"\r") else plain)
+    return there == wanted or plain == whole
+
+
+def undo_partial(worktree: os.PathLike[str] | str, commit: str, *, runner: proc.Runner = proc.run) -> bool:
+    """Take back what Git had written of ``commit`` when it was cut off; whether the tree is as before again.
+
+    Git writes the files first and its index last. Every changed file has to
+    be one Git was writing or had removed: when one is anything else,
+    somebody worked here, and nothing is touched.
+    """
+    git, root = workspace.tree_reader(worktree, runner), Path(worktree)
+    start = workspace.head_sha(worktree, runner=runner)
+    dirty = sorted(changed_since(worktree, start, runner=runner))  # each file of a new directory by itself
+    if not dirty or staged(worktree, runner=runner):
+        return False
+    for name in dirty:
+        path = root / name
+        gone = not os.path.lexists(path) and not has_file(worktree, commit, name, runner=runner)
+        if not gone and not _is_from(git, path, commit, name, cut_off=True):
+            return False
+    for name in dirty:
+        put_side(worktree, start, name, runner=runner)
+    return not git.dirty_paths()
 
 
 def move_tree(worktree: os.PathLike[str] | str, commit: str, *, runner: proc.Runner = proc.run) -> None:
@@ -262,7 +303,7 @@ def lay_out_conflict(
     keep_untracked(worktree, automatic, runner=runner)
     write = workspace.GitWrite(worktree, runner, env=workspace.checkout_env())
     if method == "merge" and merge_started(worktree, runner=runner) != base:
-        write.run(["merge", "--quiet", "--no-ff", "--no-commit", "--strategy=ours", base])
+        write.run(["merge", "--quiet", "--no-ff", "--no-commit", "--no-verify-signatures", "--strategy=ours", base])
     write.run(["read-tree", "-m", "-u", start, automatic])
 
 
@@ -460,4 +501,5 @@ __all__ = [
     "METHODS", "Update", "changed_since", "complete_history", "compute", "conflict_markers", "fetch_branch", "has_file",
     "is_ancestor", "is_shallow", "keep_commit", "keep_untracked", "lay_out_conflict", "left_markers", "lines_kept",
     "merge_base", "merge_started", "move_tree", "outside_conflict", "put_side", "replace_branch", "same_files", "staged",
+    "undo_partial",
 ]

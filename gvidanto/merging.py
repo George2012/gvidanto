@@ -85,6 +85,11 @@ _REQUIRED_ADVICE = (
 )
 
 #: The same place in a run that pushes nothing: no pull request exists outside this checkout.
+#: What to do about a moved target in a run that updates no branch itself: started before 0.5.0, or switched off.
+_BEHIND_ADVICE = (
+    "This run does not bring its branch up to date by itself. Press Update branch on the pull request (or merge the "
+    "target into the branch yourself), then resume: the run takes the new commit over, checks it and has it reviewed."
+)
 _SIMULATION_ADVICE = (
     "This run was started with --simulate: it pushes nothing, so it holds no right to merge and there "
     "is no pull request on GitHub to merge. Once the other reasons are gone, the simulation ends at this gate with "
@@ -499,6 +504,9 @@ class Merging:
             advice = _RIGHT_ADVICE if state["repo"]["push"] else _SIMULATION_ADVICE
         elif codes == {gate.CI_NOT_REPORTED} and state["repo"]["push"]:
             advice = by_hand
+        behind = codes & {gate.BASE_MOVED, gate.BEHIND, gate.CONFLICT}
+        if behind and state["repo"]["push"] and not (state["workflow"] or {}).get("auto_update"):
+            advice = " ".join(item for item in (advice, _BEHIND_ADVICE) if item)
         return [*earlier, event, _block(state, "gate_refused", now=now, detail=reasons, recheck=True, advice=advice)]
 
     @staticmethod
