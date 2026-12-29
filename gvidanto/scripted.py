@@ -314,6 +314,11 @@ def plan_review(inputs: Mapping[str, Any]) -> dict[str, Any]:
                 if found["id"] == item["id"] or proofs:
                     phase, criteria = found, proofs or [entry["id"] for entry in found["criteria"]]
                     break
+        if phase is None and item.get("kind"):
+            # A section read as text: this script wrote no plan with work in one.
+            rows.append({"requirement": f"{item['id']}: {item['text']}", "source": item["source"], "status": "none",
+                         "phase": None, "criteria": [], "checks": [], "note": "it asks for nothing of its own"})
+            continue
         row(f"{item['id']}: {item['text']}", item["source"], phase, criteria)
     for phase in phases:
         row(phase["title"], "request", phase, [item["id"] for item in phase["criteria"]])

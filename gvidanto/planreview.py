@@ -73,16 +73,24 @@ def wanted(state: dict[str, Any]) -> list[dict[str, str]]:
     """What the module itself knows a plan has to cover: ``id``, ``source`` and ``text``, in the order of the text.
 
     The supplied stages (``P1``) and their criteria (``P1-C1``), what was not
-    understood in the supplied text (``U1``) and the owner's answers (``Q1``).
+    understood in the supplied text (``U1``), what the module read as text there
+    (``U2``, with ``kind``) and the owner's answers (``Q1``).
     """
     found: list[dict[str, str]] = []
     for stage in state["detection"].get("stages") or []:
-        found.append({"id": stage["id"], "source": "plan", "text": stage["title"] or stage["label"]})
+        found.append({"id": stage["id"], "source": "plan", "text": _stage_text(stage)})
         found += [{"id": f"{stage['id']}-C{number}", "source": "plan", "text": text}
                   for number, text in enumerate(stage["criteria"], start=1)]
     found += [{"id": item["id"], "source": "plan", "text": item["text"]} for item in planning.unread(state)]
+    found += [{"id": item["id"], "source": "plan", "text": item["text"], "kind": item["kind"]}
+              for item in planning.read_as_text(state)]
     questions = {item["id"]: item["text"] for item in state["questions"]}
     return [*found, *({"id": name, "source": "answer", "text": questions[name]} for name in answered(state))]
+
+
+def _stage_text(stage: dict[str, Any]) -> str:
+    name = stage["title"] or stage["label"]
+    return name if not stage.get("text") else f"{name} (the source gives no criterion; its text: {stage['text']})"
 
 
 def _begins(text: str, identifier: str) -> bool:
@@ -99,7 +107,8 @@ def validate_review(obj: Any, *, state: dict[str, Any]) -> dict[str, Any]:
         problems.append(f"report.verdict: expected {' or '.join(VERDICTS)}")
     phases = {phase["id"]: phase for phase in state["plan"]["phases"]}
     limit = MAX_ROWS + 3 * len(wanted(state))
-    decided, unclear = answered(state), [item["id"] for item in planning.unread(state)]
+    decided, unclear = answered(state), [
+        item["id"] for item in [*planning.unread(state), *planning.read_as_text(state)]]
     rows: list[dict[str, Any]] = []
     raw = obj["coverage"]
     if not isinstance(raw, list) or not raw or len(raw) > limit:
@@ -139,6 +148,7 @@ def validate_review(obj: Any, *, state: dict[str, Any]) -> dict[str, Any]:
     for item in wanted(state):
         if not any(_begins(row["requirement"], item["id"]) for row in rows):
             what = "answer to" if item["source"] == "answer" else "requirement"
+            what = {"section": "section", "cell": "missing cell"}.get(str(item.get("kind")), what)
             problems.append(f"report.coverage: the {what} {item['id']} is missing; start its row with {item['id']}")
     gaps = _gaps(problems, obj["gaps"], limit)
     marked = sum(1 for row in rows if row["status"] == "gap")

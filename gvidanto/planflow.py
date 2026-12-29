@@ -29,6 +29,8 @@ if TYPE_CHECKING:
 
 #: The identifiers of the questions the module asks itself. The Planner's are Q and a number.
 STAGES_QUESTION = "M-stages"
+#: The sections beside the phases that are asked about one by one.
+SECTIONS_ASKED = 10
 _CHANGE_KEYS = {"reason", "plan"}
 _APPROVAL_KEYS = {"quote", "approves"}
 #: How many review rounds past the limit a phase gets for changes of the plan nobody approved.
@@ -56,7 +58,7 @@ def choose(found: intake.Detection, mode: str, *, explicit: bool) -> intake.Dete
         return dataclasses.replace(found, ambiguous=[], alternative=[], alternative_unread=[])
     if mode == "generated" and found.mode == "PLAN":
         return dataclasses.replace(
-            found, mode="GOAL", stages=found.alternative or found.stages, ambiguous=[], alternative=[],
+            found, mode="GOAL", stages=_all_stages(found), ambiguous=[], alternative=[], peers=[],
             unread=found.alternative_unread if found.alternative else found.unread, alternative_unread=[],
             evidence=["plan mode generated: the supplied stages are the input of the plan, not its order",
                       *found.evidence],
@@ -72,12 +74,61 @@ def choose(found: intake.Detection, mode: str, *, explicit: bool) -> intake.Dete
     return found
 
 
+def _all_stages(found: intake.Detection) -> list[intake.Stage]:
+    """Every stage and every section that may be one, in the order of the source."""
+    stages = found.alternative or found.stages
+    for peer in found.peers:
+        stages = intake.with_stage(stages, peer.stage)
+    return stages
+
+
+def section_questions(state: dict[str, Any]) -> list[tuple[dict[str, Any], list[int]]]:
+    """A question for each section that may be a phase, with the places of its sections in ``detection["peers"]``.
+
+    Up to ``SECTIONS_ASKED`` sections are asked about one by one, more of them with one question.
+    """
+    peers = state["detection"].get("peers") or []
+    groups = [[index] for index in range(len(peers))] if len(peers) <= SECTIONS_ASKED else [list(range(len(peers)))]
+    found = []
+    for number, group in enumerate(groups, start=1):
+        shown = "; ".join(_shown_section(peers[index]) for index in group[:20])
+        more = f"; and {len(group) - 20} more" if len(group) > 20 else ""
+        one = len(group) == 1
+        found.append(({
+            "id": f"M-section-{number}",
+            "text": (f"A section of the supplied text stands beside its phases and is not marked as one ({shown}). Is it a "
+                     "phase?" if one else f"{len(group)} sections of the supplied text stand beside its phases and are not "
+                     f"marked as phases ({shown}{more}). Are they phases?"),
+            "options": [
+                {"id": "phase", "text": "Yes, a phase" if one else "Yes, each one is a phase",
+                 "consequence": "It becomes a phase at its place in the text, with its criteria word for word."},
+                {"id": "text", "text": "No, text",
+                 "consequence": "No phase is made of it. The plan has to say what becomes of the criteria in it."},
+            ],
+            "recommended": "phase" if any(peers[index]["recommended"] == "phase" for index in group) else "text",
+            "material": True,
+            "reason": "the section is on the level of the phases, and " + (
+                peers[group[0]]["why"] if one else "each has content of its own or stands where a number is missing"),
+        }, group))
+    return found
+
+
+def _shown_section(peer: dict[str, Any]) -> str:
+    stage = peer["stage"]
+    said = stage["criteria"] or ([stage["text"]] if stage.get("text") else [])
+    text = f"; it says {quoted_names(said, 3)}" if said else ""
+    return f"line {peer['line']}: {quoted_names([stage['title'] or stage['label']])}{text}"
+
+
 def stage_question(state: dict[str, Any]) -> dict[str, Any] | None:
     """The question about places that may be stages of their own; ``None`` when the text leaves no doubt."""
     places = state["detection"].get("ambiguous") or []
     if not places:
         return None
-    shown = "; ".join(f"line {item['line']}: {quoted_names([item['label']])}" for item in places[:8])
+    shown = "; ".join(
+        f"line {item['line']}: {quoted_names([item['label']])}"
+        + ("" if item["title"] else " without a name")
+        + (f" with {quoted_names(item['criteria'], 3)}" if item.get("criteria") else "") for item in places[:8])
     more = f" and {len(places) - 8} more" if len(places) > 8 else ""
     names = quoted_names([stage["id"] for stage in state["detection"]["alternative"]], 40)
     question = {
@@ -101,6 +152,14 @@ def ask_stages(state: dict[str, Any]) -> None:
     if question is not None and all(item["id"] != STAGES_QUESTION for item in state["questions"]):
         state["questions"].append(question)
         state["planning"]["asked"].append({"id": STAGES_QUESTION, "about": "stages"})
+    asked = {item["id"] for item in state["questions"]}
+    for question, group in section_questions(state):
+        if question["id"] in asked:
+            continue
+        state["questions"] += survey.new_questions([question], round=state["counters"]["survey_rounds"])
+        state["planning"]["asked"].append({"id": question["id"], "about": "section"})
+        for index in group:
+            state["detection"]["peers"][index]["question"] = question["id"]
 
 
 def _version(state: dict[str, Any], *, now: str, reason: str, actor: str, approval: str | None = None,
@@ -288,6 +347,21 @@ class PlanFlow:
                     found["unread"] = found.get("alternative_unread") or []
                     state["mode"] = "PLAN"
                 found["ambiguous"], found["alternative"], found["alternative_unread"] = [], [], []
+                events.append({"event": "stages_decided", "choice": choice, "mode": state["mode"],
+                               "stages": [stage["id"] for stage in found["stages"]]})
+            elif about[question["id"]] == "section":
+                found = state["detection"]
+                mine = [item for item in found["peers"] if item.get("question") == question["id"]]
+                found["peers"] = [item for item in found["peers"] if item not in mine]
+                for item in mine:
+                    # Both readings of the other places take it: that question may still be open.
+                    for stages, unread in (("stages", "unread"), ("alternative", "alternative_unread")):
+                        if stages == "alternative" and not found.get("alternative"):
+                            continue
+                        if choice == "phase":
+                            found[stages] = intake.with_stage(found[stages], copy.deepcopy(item["stage"]))
+                        else:
+                            found[unread] = intake.with_unread(found.get(unread) or [], item["unread"])
                 events.append({"event": "stages_decided", "choice": choice, "mode": state["mode"],
                                "stages": [stage["id"] for stage in found["stages"]]})
             elif choice == "accept":

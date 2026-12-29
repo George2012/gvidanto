@@ -15,6 +15,7 @@ from typing import Any, Sequence
 from gvidanto import survey
 from gvidanto.errors import StateError, ValidationError
 from gvidanto.gitio import is_branch_name
+from gvidanto.intake import SOFT
 from gvidanto.state import PERMISSION_KINDS, grant_for, is_phase_id, phase_branch
 from gvidanto.textutil import squeeze
 
@@ -244,7 +245,15 @@ def _quotes(source: str, text: Any) -> bool:
 
 def unread(state: dict[str, Any]) -> list[dict[str, Any]]:
     """The entries of the source nobody understood yet, which a plan has to answer by their names."""
-    return [item for item in state["detection"].get("unread") or [] if item["kind"] != "split"]
+    return [item for item in state["detection"].get("unread") or [] if item["kind"] not in ("split", *SOFT)]
+
+
+def read_as_text(state: dict[str, Any]) -> list[dict[str, Any]]:
+    """The sections beside the stages that were read as text, and the cells that are missing.
+
+    The Planner may take a phase from one; the check of the plan has to say what became of each.
+    """
+    return [item for item in state["detection"].get("unread") or [] if item["kind"] in SOFT]
 
 
 def _check_preservation(
@@ -258,7 +267,7 @@ def _check_preservation(
     source as well; everything else that was not supplied is refused.
     """
     expected = [stage["id"] for stage in stages]
-    loose = [item for item in unread if item["kind"] in ("stage", "split")]
+    loose = [item for item in unread if item["kind"] in ("stage", "split", "section")]
     by_id: dict[str, dict[str, Any]] = {}
     found: list[str] = []
     for phase in raw_phases:

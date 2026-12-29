@@ -170,7 +170,7 @@ _PLANNING_KEYS = {
     "mode", "review", "evidence", "ordered", "asked", "stage", "corrections", "gaps", "reviews", "versions",
 }
 PLANNING_STAGES = (None, "review", "dispute")
-_ASKED_ABOUT = ("stages", "gaps")
+_ASKED_ABOUT = ("stages", "section", "gaps")
 _VERSION_KEYS = {"version", "at", "reason", "actor", "approval", "digest", "impact", "rechecks"}
 _VERSION_ACTORS = ("planner", "manager", "owner")
 #: What the owner decided about the history of a run at its start: whether it may go to the service branch and
