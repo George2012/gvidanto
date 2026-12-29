@@ -8,8 +8,9 @@ phase P8 in section 8, for the supervised live run of version 0.1.3 in
 section 9, for Linux on the commit of version 0.1.4 in section 10 and for
 phase P9 (version 0.2.0, on the tree before its rebase onto version
 0.1.5) in section 11, for the models, usage limits and settings of
-version 0.3.0 in section 12 and for the reviews of version 0.4.0 in
-section 13. The P4
+version 0.3.0 in section 12, for the reviews of version 0.4.0 in
+section 13 and for version 0.5.0 in section 14, with a procedure for
+Windows. The P4
 tables are checks that
 ran for real, checks that ran against simulations, and scenarios that were not
 run, with the exact steps to run them. A simulation is never counted as a live
@@ -765,3 +766,170 @@ session, and a live run uses the plan of its owner.
 | A run of 0.3.0 continued by 0.4.0 in a session | Start a run with 0.3.0, update the plugin, `/gvidanto:resume` in a new session. Expected: one review a round, in the old format |
 | The usage of a second review | Compare the usage your account shows before and after such a round; the module cannot see it |
 | Windows, macOS, and other versions of Python | `python -m unittest discover -s tests` on each |
+
+## 14. Version 0.5.0: corrections and continuity
+
+**Everything about the behaviour of a run in this section is simulated.**
+Version 0.5.0 was developed on 2026-12-28 and 2026-12-29 (UTC) in a cloud
+session (Claude Code on the web) on Linux. The plugin under development was
+not installed in a session and drove no run: no real agent planned, wrote,
+reviewed or decided anything through it, nothing was merged, pushed or read
+on GitHub by it, and no usage limit was reached by a run. The answers of
+GitHub in the tests have the shape its documentation gives; they were written,
+not recorded. The four words mean what section 12 says.
+
+The findings, their tests and their evidence are in
+[COVERAGE-0.5.0.md](COVERAGE-0.5.0.md), one row each.
+
+### Independent reviews
+
+Every part was reviewed by separate agents in new contexts, each time until
+no critical or major finding was open; the reviewers reproduced what they
+reported with the real engine and local repositories. What they found was
+fixed with a test that fails without the fix, where the table of the coverage
+does not say otherwise.
+
+<!-- reviews -->
+
+### Checks of the final commit
+
+<!-- final -->
+
+### What ran for real on Linux
+
+| Behaviour | What ran | What it does not show |
+| --- | --- | --- |
+| Locks and leftovers (D-161, D-162) | Processes that were really ended, eight writers at one lock, a checkout cut off in the middle, a Git that went on after only the module was ended | Windows and macOS, whose way of reading the start of a process is written and not run |
+| The fallback installation as a whole change (D-163, D-164) | A stop at every step, real Git with `core.autocrlf` true and false | Windows |
+| Ending what a command started (D-172) | Children that ignore the signal, a helper in a session of its own, foreign programs that hold the output and stay | Windows, where a process that outlives its finished check is not ended |
+| The sandbox of experiments (D-158) | `bwrap` 0.9.0 with controls that show the probe notices a shared network, a visible file, a visible process and a visible variable | Another kernel or version; an experiment is refused where the probe fails |
+| Updates of a branch (D-134 to D-139) | Real Git against local origins, with a death before and after each writing command | The rules of a hosted repository about a replaced branch |
+
+### NOT RUN, and why
+
+None of these was run: the plugin of this version was not installed in a
+session, no Windows or macOS machine was available, and a live run uses the
+plan and the repositories of its owner.
+
+| Scenario | How to run it |
+| --- | --- |
+| Windows | The procedure below |
+| macOS, and Python 3.14 and later | `python3 -m unittest discover -s tests` on each |
+| A merge with hosted CI | A private throw-away repository with one short workflow on `pull_request` and `push`: `/gvidanto:start` with a small change. Expected: the merge waits until the workflow has finished on the head, and the phase is done after it finished on the merge commit. Then run the workflow again by hand on a failed commit, and `/gvidanto:resume` |
+| A target that moves | During the review push another commit to the target. With the right `rewrite` granted: the pull request is rebased, checked and reviewed again. Without it: a stop that says so |
+| Two reviewers, a second expert, a replaced reviewer | A sensitive change as in section 13; deny the Reviewer a file it needs, then `/gvidanto:resume` with the evidence |
+| An experiment in a session | Linux with `bwrap` installed, a disputed finding. Expected: `doctor` names the sandbox; the record of the experiment is in the history |
+| A real usage limit | Section 12; the times are now 30, 60, 90 and 130 minutes, then every five hours |
+| The history on a service branch | A private throw-away repository without workflows, `/gvidanto:start` with `--store-branch`; then a public one, first without and then with `--history-public` |
+
+### The Windows procedure
+
+For PowerShell, in a folder where nothing else lies. It changes no
+configuration of yours: every command gets temporary directories, and the
+last step removes them. Use a clone of the commit under test, not your
+working copy. Close other Claude Code sessions that use the clone.
+
+```powershell
+$Commit = "<sha of the candidate>"
+$Root = Join-Path $env:TEMP ("gvidanto test " + [guid]::NewGuid().ToString("N").Substring(0, 8))
+New-Item -ItemType Directory -Path $Root | Out-Null
+git clone https://github.com/George2012/gvidanto.git "$Root\src"
+git -C "$Root\src" checkout --detach $Commit
+$env:GVIDANTO_CONFIG_HOME = "$Root\settings"
+$env:CLAUDE_CONFIG_DIR = "$Root\claude"
+Remove-Item Env:PYTHONUTF8, Env:PYTHONIOENCODING -ErrorAction SilentlyContinue
+Set-Location "$Root\src"
+```
+
+```powershell
+git rev-parse HEAD; git --version; git config --show-origin core.autocrlf; py -0p
+```
+
+The suite, once for every installed Python from 3.11 up (half an hour and
+more each):
+
+```powershell
+foreach ($V in "3.11", "3.12", "3.13", "3.14") {
+  py "-$V" -c "import sys" 2>$null
+  if ($LASTEXITCODE -ne 0) { "Python ${V}: NOT_RUN, not installed"; continue }
+  py "-$V" -W ignore -m unittest discover -s tests 2> "$Root\suite-$V.txt"
+  "Python ${V}: exit $LASTEXITCODE"; Get-Content "$Root\suite-$V.txt" -Tail 4
+  Select-String -Path "$Root\suite-$V.txt" -Pattern "^(FAIL|ERROR):"
+}
+```
+
+```powershell
+claude plugin validate .
+claude plugin validate . --profile directory --strict
+py scripts\gvidanto.py doctor --allow-self --offline
+py scripts\gvidanto.py demo
+py scripts\gvidanto.py demo --handover
+py scripts\gvidanto.py acceptance
+```
+
+Two packages from the clone, into new folders, have to be the same bytes:
+
+```powershell
+py scripts\gvidanto.py package --out "$Root\one"
+py scripts\gvidanto.py package --out "$Root\two"
+Get-FileHash "$Root\one\*.zip", "$Root\two\*.zip" | Format-Table Hash, Path
+```
+
+The fallback with converted line ends (F19, F20). Expected: the second
+installation writes nothing, the removal is clean, and `git status` shows
+nothing but the removed files:
+
+```powershell
+foreach ($Crlf in "true", "false") {
+  $P = "$Root\project $Crlf"; git init -q "$P"
+  git -C $P config core.autocrlf $Crlf
+  git -C $P config user.name tester; git -C $P config user.email "none"
+  py scripts\gvidanto.py install-fallback --project "$P"
+  git -C $P add -A; git -C $P commit -q -m "fallback"
+  Remove-Item -Recurse -Force "$P\.claude"; git -C $P checkout -q -- .
+  py scripts\gvidanto.py install-fallback --project "$P"
+  py scripts\gvidanto.py uninstall-fallback --project "$P"
+  "autocrlf ${Crlf}: exit $LASTEXITCODE"
+}
+```
+
+The settings from the home directory (F39) and the Python commands (F40):
+
+```powershell
+Push-Location $HOME
+py "$Root\src\scripts\gvidanto.py" config set reports.detail brief --global
+py "$Root\src\scripts\gvidanto.py" config
+Pop-Location
+py scripts\gvidanto.py doctor --allow-self --offline --json | Select-String "python"
+```
+
+A check that is cancelled (F26): start the suite of one module, press Ctrl+C
+after a few seconds, then look for what stayed. Expected: no `python` process
+that was started after `$Began`:
+
+```powershell
+$Began = Get-Date
+py -m unittest discover -s tests -p "test_proc.py"
+Get-Process python*, py* -ErrorAction SilentlyContinue | Where-Object StartTime -gt $Began
+```
+
+A rename that changes only the case (F13): `git config core.ignorecase` is
+`true` in the clone. The module refuses such a rename with a reason of its own
+and leaves the file as it was; `tests\test_fileops.py` holds the case.
+
+```powershell
+git config core.ignorecase
+py -m unittest discover -s tests -p "test_fileops.py"
+```
+
+Tests that make symbolic links are skipped where the account may not create
+them (Developer Mode off), and those of the sandbox and of `/proc` are skipped
+on Windows. Report the number of skipped tests with their reasons
+(`-v` names them), the versions, the exit codes and the hashes, with every
+local path and name replaced. Clean up:
+
+```powershell
+Set-Location $HOME
+Remove-Item Env:GVIDANTO_CONFIG_HOME, Env:CLAUDE_CONFIG_DIR
+Remove-Item -Recurse -Force $Root
+```

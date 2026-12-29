@@ -121,11 +121,17 @@ saved. Version 0.3.0 has state schema 7: a run it starts or saves is refused
 by 0.2.0 and every earlier version, and a run of schema 6 is brought forward
 when 0.3.0 saves it and is then no longer readable by them either. Version
 0.4.0 has state schema 8, and the same holds one step further: a run it
-starts or saves is refused by 0.3.0 and every earlier version. Finish or
-close your runs before you roll back from 0.4.0 or 0.3.0, and update every
+starts or saves is refused by 0.3.0 and every earlier version. Version 0.5.0
+has state schema 9, which 0.4.0 and every earlier version refuse. Finish or
+close your runs before you roll back from 0.5.0, 0.4.0 or 0.3.0, and update every
 place that continues a run before you start one. The settings and the hooks
 of 0.3.0 mean nothing to 0.2.0 and earlier: they read no settings and have
 no hooks.
+
+**The settings on a roll-back to 0.4.0.** A settings file that holds a key
+new in 0.5.0 is written in its schema 3, which 0.4.0 does not read: it
+refuses a start rather than guess. Reset those keys with 0.5.0 before you
+roll back; `/gvidanto:config diff` lists what you set.
 
 **The settings on a roll-back to 0.3.0.** A settings file that holds a
 `review.*` key is written in its schema 2, which 0.3.0 does not read: it
@@ -133,6 +139,12 @@ refuses a start with `CONFIG_UNREADABLE` rather than guess. Reset those
 keys with 0.4.0 before you roll back (`/gvidanto:config diff` lists them,
 `/gvidanto:config reset KEY` removes one); without them the file is written
 in schema 1 again, which 0.3.0 reads.
+
+**Updating from 0.4.0.** Nothing has to be done. A run under way keeps the
+rules it was started with where they concern plans, the update of branches,
+experts and the tries after a usage limit; the stricter checks before a merge
+hold for it as well. A run kept on a service branch of a public repository
+asks once for `--store-public`, because 0.4.0 did not record that answer.
 
 **Updating from 0.3.0.** Nothing has to be done. Your saved settings keep
 their meaning, and a run under way keeps what it was started with: the order

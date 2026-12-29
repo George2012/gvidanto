@@ -315,6 +315,28 @@ files, hooks. Evidence is simulated and labelled so.
 | P11-AC8 | A run of an earlier schema is brought forward and keeps its report format, order and limits, in the local store and on a service branch; an earlier version refuses a run of the new schema. | R-STORE-3, R-STORE-5 |
 | P11-AC9 | The documents describe the defaults, the sequence, the cost of two reviews, the settings, the upgrade and the roll-back, and separate simulated evidence from live checks, which are listed as not run with their steps. | R-GOAL-2, R-MODEL-5 |
 
+### P12 Corrections and continuity (version 0.5.0)
+
+Scope: the approved findings F01 to F43 and the requirements ordered with
+them (version 0.5.0, D-128 to D-176): merging on proven facts only, going on
+after changes from outside, plans kept and checked, waits at a usage limit,
+reviews and disputes that end, leftovers of interrupted commands, and a
+history of runs. [COVERAGE-0.5.0.md](COVERAGE-0.5.0.md) has one row for
+every finding with its state, tests and evidence. Out of scope: a release, a
+submission, live runs and workflow files. Evidence is simulated and labelled
+so.
+
+| ID | Criterion | Spec |
+| --- | --- | --- |
+| P12-AC1 | Every result of a commit counts; only a proven re-run replaces one; the target, the head, the results, the rights and the rules are read again right before a write; a closed or paused run sends nothing new; a right that ended is given again by the owner only; no setting switches a protection off. | R-GATE-2, R-GATE-4, R-GATE-5, R-STORE-6 |
+| P12-AC2 | A run goes on from fresh facts after a moved target, an outside commit, a conflict, a re-run, a merge from outside and a shallow clone; only its own published branches are replaced, with their exact old commit and the owner's right; no work of the owner is lost; no stop is without a way on. | R-GATE-4, R-GATE-6 |
+| P12-AC3 | Every phase and criterion of a supplied plan is kept, asked about or named as passed over; plans have versions; a change that needs the owner is bound to exactly that change; a plan is checked independently before the work starts; code never merges without a check that ran. | R-ZERO-3, R-PLANMODE-1, R-PLANMODE-2 |
+| P12-AC4 | Tries after a usage limit follow the recorded rule and end with the owner; the count of one model never ends the count of another; the lease lasts as long as the work, and an old holder saves nothing. | R-WAIT-4, R-MODEL-6, R-STORE-5 |
+| P12-AC5 | A blocked or absent Reviewer is replaced without using up a round or losing a finding; one defect is one finding only when proven; a grave finding needs two experts to be rejected; an experiment runs in a proven isolation or not at all. | R-REVIEW-3, R-REVIEW-8 |
+| P12-AC6 | Locks, half-made work trees and a cut-off installation are told apart from live ones; nothing of the user is deleted; `doctor` reads only, `doctor --fix` and a start repair only what is proven, reversible and logged. | R-CMD-1, R-CONFIG-4 |
+| P12-AC7 | The report counts and names what happened; every run has a history that is written without a command, never on a read, kept 90 days after it finished, and published only with a consent of its own; credentials are masked before anything is stored. | R-STORE-2, R-STORE-8 |
+| P12-AC8 | The suite, the demo, the handover, the acceptance, the validation and two identical packages on the final commit; independent reviews of every part and of the whole; the documents say what was simulated and what was not run, with the steps for Windows. | R-GOAL-2 |
+
 ## Continuing in a new session
 
 1. Read `.claude/CLAUDE.md`, then `docs/STATUS.md` on the default branch.

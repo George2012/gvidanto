@@ -25,7 +25,7 @@ inside the agreement you gave and where the host offers one. The optional
 [Privacy](https://github.com/George2012/gvidanto/blob/main/docs/PRIVACY.md) ·
 [User guide](https://github.com/George2012/gvidanto/blob/main/docs/GUIDE.md)
 
-> **Version 0.4.0.** Install it straight from this repository; there is
+> **Version 0.5.0 (candidate).** Install it straight from this repository; there is
 > no tag and no GitHub release. A submission to the official Claude plugin
 > directory is prepared, but needs the owner's fresh approval (D-112, which
 > withdraws the authorisation of D-090); whether the plugin is listed is
@@ -34,13 +34,14 @@ inside the agreement you gave and where the host offers one. The optional
 > [docs/VERIFICATION.md](https://github.com/George2012/gvidanto/blob/main/docs/VERIFICATION.md);
 > the state of every criterion is in
 > [docs/STATUS.md](https://github.com/George2012/gvidanto/blob/main/docs/STATUS.md).
-> New in 0.4.0: a default model order for each role, a reviewer chosen by
-> the risk of the change, two independent reviews of a sensitive change, at
-> most four review rounds a phase, and small findings that no longer keep a
-> phase going. All of it, like the model fallback and the recovery of 0.3.0,
-> was checked against simulations only: no live run used it (verification
-> report, sections 12 and 13). A run saved by 0.4.0 is not read by 0.3.0 and
-> earlier ("Update, roll back, remove").
+> New in 0.5.0: a merge only on results that are proven to be complete, a
+> pull request that is brought up to date when the target moves, every phase
+> of your plan kept and the plan checked by a separate agent, longer patience
+> at a usage limit, a blocked reviewer replaced, `/gvidanto:history`, and
+> `doctor --fix`. All of it, like the reviews by risk of 0.4.0 and the model
+> fallback of 0.3.0, was checked against simulations only: no live run used
+> it (verification report, sections 12 to 14). A run saved by 0.5.0 is not
+> read by 0.4.0 and earlier ("Update, roll back, remove").
 
 ## The first five minutes
 
@@ -302,8 +303,8 @@ that.
 - Python 3.11 or newer, standard library only (the suite ran on 3.11 to 3.13
   on Linux with version 0.1.4, and on 3.12 to 3.14 and 3.15.0rc2 on Windows
   on a commit of version 0.2.0 made before the fixes of 0.1.5 were taken
-  in; for versions 0.3.0 and 0.4.0 on 3.13 on Linux; see the verification
-  report)
+  in; for versions 0.3.0 and 0.4.0 on 3.13 on Linux, for 0.5.0 on 3.11, 3.12 and
+  3.13 on Linux; see the verification report)
 - Git 2.32 or newer
 - GitHub CLI (`gh`), signed in for the host of your repository, for runs
   against GitHub (the demo, a simulated run and the fallback do not need it)
@@ -316,7 +317,7 @@ No API key, no third-party AI service, no server and no CI workflow is needed.
 | --- | --- |
 | Claude Code in local sessions on Windows 11 | Verified: installation from this repository on GitHub with version 0.1.0; and, on commits of version 0.2.0 made before the fixes of 0.1.5 were taken in, installation from a clone and from the package, runs with the real agents, and a merge by the module in a private sandbox repository (merges in several phases with earlier versions) |
 | Claude Code on the web (cloud sessions, Linux) | Verified with earlier versions (0.1.1 to 0.1.3), not repeated with this one: the plugin added to the account, runs started and finished there, and a stopped run continued by a session an hourly schedule started |
-| Linux outside a cloud session | Not tried separately. With earlier versions (up to 0.1.4; verification report, sections 4 and 10) the test suite, the demo and the offline diagnostics ran on Ubuntu inside cloud sessions; for version 0.2.0 no such run is recorded in the report. The test suites of versions 0.3.0 and 0.4.0 ran on Ubuntu inside a cloud session (sections 12 and 13) |
+| Linux outside a cloud session | Not tried separately. With earlier versions (up to 0.1.4; verification report, sections 4 and 10) the test suite, the demo and the offline diagnostics ran on Ubuntu inside cloud sessions; for version 0.2.0 no such run is recorded in the report. The test suites of versions 0.3.0 to 0.5.0 ran on Ubuntu inside a cloud session (sections 12 to 14) |
 | macOS | Not run |
 
 GitHub is the only host the module was tried with (github.com). The
@@ -328,7 +329,7 @@ simulation.
 Each of them was run live while version 0.2.0 was prepared; the verification
 report (section 11) records how, on which commit, and what was not repeated
 after the fixes of 0.1.5 were taken in. They were not run again with
-versions 0.3.0 and 0.4.0. Examples 2 and 3 start a run: when the
+versions 0.3.0 to 0.5.0. Examples 2 and 3 start a run: when the
 project still holds an earlier one, close it first, because `start` never
 continues a run and refuses a request of another kind (real or simulated,
 plan only or implementation).
@@ -558,12 +559,13 @@ its records.
 repository. Uninstall the plugin, remove its marketplace, and install from a
 clone that has that commit checked out; the guide has the commands. An older
 version cannot read a run
-that a newer one saved with a later state schema: version 0.4.0 saves runs
-with schema 8, which 0.3.0 (schema 7) and earlier refuse, and an earlier run
-that 0.4.0 has continued is brought forward and no longer readable by them.
+that a newer one saved with a later state schema: version 0.5.0 saves runs
+with schema 9, which 0.4.0 (schema 8) and earlier refuse, and an earlier run
+that 0.5.0 has continued is brought forward and no longer readable by them.
 Such a run keeps the reviews, the order of models and the limits it was
 started with. Finish or close your runs before you go back to an earlier
-version, and reset the `review.*` settings, which 0.3.0 does not know. The
+version, and reset the settings the older one does not know: those new in
+0.5.0 for 0.4.0, and the `review.*` settings as well for 0.3.0. The
 [guide](https://github.com/George2012/gvidanto/blob/main/docs/GUIDE.md#rolling-back)
 says which versions share a schema and what the refusal looks like.
 
@@ -967,6 +969,10 @@ of a public repository.
   review that asked for changes ended in a dispute that stopped for the
   owner. The scripted demo and the test suite exercise the loop, and the
   Expert and the loop limits ran with scripted roles only.
+- Everything new in 0.5.0 ran against simulations only, and none of it on
+  Windows or macOS: the rules for results, workflows and outside changes were
+  read from the documentation of GitHub, not tried on it, and no real usage
+  limit was reached.
 - Everything new in 0.4.0 ran against simulations only: the risk of a
   change, the choice of the reviewer, two reviews in a round, the limit of
   rounds and the weight of findings. Whether real agents fill in the new
