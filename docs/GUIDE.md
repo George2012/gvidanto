@@ -378,19 +378,23 @@ its place, with its criteria word for word. Your answer "text" makes none, and t
 plan has to answer its criteria. A section of plain prose, such as "Background" or
 "Why this order", raises no question; the independent check of the plan has to say
 what became of each one, and a report that leaves one out is refused. In a table, a
-row with a number and no name is asked about, and an empty cell of criteria is
-named.
+row with a number and no name, or a name and no number, is asked about, and an
+empty cell of criteria is named. A table about something else, such as files or
+commands, is no plan beside phases you marked.
 
 The same holds for a heading on another level or below another heading, for a
 bold line and for a short line of its own between your phases, and beside phases
 that stand in a table or a list. Below a phase such a title is usually a part of it,
 so it is asked about only where a number is missing. When the numbers of your phases
-have a gap and nothing stands in it, you are asked about the gap. A plan file with
-numbered sections, or with one marked phase among its sections, is asked about once.
+have a gap and no title stands in it, you are asked about the gap and see the first
+lines that stand there. A plan file with numbered sections, with one marked phase
+among its sections, or in a form that is not read (Jira, a plan inside a code fence)
+is asked about once.
 
 These rules know forms, not meaning. They see no title in a sentence, in a line in
 lower case or of more than eight words, in an item of another list, or in the
-headings of reStructuredText and AsciiDoc. With `plan.review off` nobody has to
+headings of reStructuredText. A plan that neither marks nor numbers its phases is
+read by the Planner like any other text. With `plan.review off` nobody has to
 answer for a section of prose. Look at the phases when the plan is shown.
 
 ### `GOAL`: a goal in your own words
