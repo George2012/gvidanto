@@ -696,13 +696,13 @@ def implement(state: dict[str, Any], phase_id: str, paths: Mapping[str, Any]) ->
     else:
         lines.append("No check command is agreed for this phase: the verification will be recorded as absent.")
     lines.append("")
-    left = [] if fixing else [item["finding"] for item in (record.get("voided") or {}).get("findings", [])]
+    left = [item["finding"] for item in routing.waiting(record)]
     if left:
         lines += [
-            "## Findings of a review before the plan changed",
+            "## Findings of a review that was cut short",
             "",
-            "Nobody fixed or decided these blocking faults. Fix each one along with the new work; the next review is "
-            "asked about every one of them.",
+            "The plan or the commit changed before anybody fixed or decided these blocking faults. Fix each one along "
+            "with the rest; the next review is asked about every one of them.",
             "",
         ]
         for finding in left:

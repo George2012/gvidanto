@@ -2086,6 +2086,7 @@ class Engine(recovering.Recovery, Holding, PlanFlow, Evidence, Merging, Updating
             new["wait"] = None
             new["counters"].pop("recheck", None)
         elif choice == "fix":
+            record["updates"]["held"] = None
             fix = record["pending_fix"] or {}  # without one the owner grants the review that is due
             if record["stage"] == "DISPUTE":
                 # The open dispute ends: what no expert decided stands as the Reviewer wrote it, and what an
@@ -3063,6 +3064,9 @@ class Engine(recovering.Recovery, Holding, PlanFlow, Evidence, Merging, Updating
         )
         if result["file_operations"]:
             record["commits"][-1]["file_operations"] = {"done": result["file_operations"], **moved}
+        told = [item["finding"]["id"] for item in routing.waiting(record)]
+        if told:
+            record["commits"][-1]["told"] = told  # the findings the brief of this work named (``routing.brought``)
         if state["policy"] is not None:
             record["commits"][-1]["model"] = self._used_model(state, "implementer")
             if fix.get("source") == "review":

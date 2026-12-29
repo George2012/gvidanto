@@ -490,8 +490,10 @@ A commit that was reviewed against the plan before is checked and reviewed
 again, and a merge of it that somebody makes meanwhile stops for you. A
 blocking finding that is still open goes along into the next review: no change
 of the plan drops one, except when you approve the removal of the criterion it
-is about, and then the impact names it. A stop that waits for you stays: a
-change you did not approve does not end it. When the review rounds are used up,
+is about, and then the impact names it. The same holds when somebody pushes to
+the phase branch during a review. A stop that waits for you stays: a change you
+did not approve does not end it, except one about a conflict with the target,
+which the change gives up and which is looked at again before the merge. When the review rounds are used up,
 a change you did not approve gets one more round once in a phase; after that
 you decide, with `fix` for one more review or `stop-phase`. `PLAN.md` lists every version with its reason, who made it, what changed
 and your approval.
