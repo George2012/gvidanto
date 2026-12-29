@@ -65,6 +65,7 @@ A Claude Code plugin. The repository root is the plugin root.
 | `package.py`, `acceptance.py` | The reproducible zip of the plugin; the offline acceptance scenarios with the network guard of `proc.py` on. |
 | `locks.py` | Who holds a lock file: a running, an ended, a remote or an unknown process (D-161). |
 | `quarantine.py`, `partial.py`, `repair.py` | Leftovers of interrupted commands: directories noted while they are made and moved aside; a phase work tree whose creation was cut off; the scan and the repairs of `doctor --fix` and of a start or resume (D-162, D-166). |
+| `beginning.py` | The directory of a run while its start stores it, and what a start left that was cut off (D-185). |
 | `writing.py` | The one way a file reaches the disk: every byte counted, whole or not at all, and what a killed process left (D-185). A test refuses a write that goes past it. |
 | `transaction.py` | One change of the files of an installation as a whole, with a journal and a roll-back, and when two files count as the same (D-163, D-164). |
 | `report.py` | The read-only run report (`report`, `/gvidanto:report`) and its shareable summary, built from an allowlist (D-091). |
@@ -133,7 +134,8 @@ rules of review rounds in `tests/test_routing.py`, disputes, replaced reviewers
 and file operations in `tests/test_engine_disputes.py`, `tests/test_defects.py`,
 `tests/test_experiments.py` and `tests/test_fileops.py`, the settings in
 `tests/test_config.py` and `tests/test_configcli.py`, the hooks in
-`tests/test_hooks.py`. A new engine
+`tests/test_hooks.py`, the writer in `tests/test_writing.py` and real processes on a full disk or killed in the
+middle in `tests/test_full_disk.py`. A new engine
 test goes into the module of its behaviour, and no source file reaches 256 KiB: the plugin directory flags
 such a file for review, and a test keeps the limit.
 

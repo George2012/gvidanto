@@ -196,6 +196,11 @@ class BranchStore(LocalStore):
         #: The head every read-only call uses inside :meth:`read_only_pinned`.
         self._pinned: str | None = None
 
+    @contextlib.contextmanager
+    def _beginning(self, directory: Path, project_id: str) -> Iterator[None]:
+        """A new run reaches the branch in one commit, so nothing here can be half of one."""
+        yield
+
     # -- the three ways a file is written: all of them wait for the push -------
 
     def _name(self, path: Path) -> str:

@@ -21,7 +21,7 @@ import time
 from pathlib import Path
 from typing import Any, Iterable, Iterator
 
-from gvidanto import history, locks, render, writing
+from gvidanto import beginning, history, locks, render, writing
 from gvidanto.clock import Clock, compact, is_time, seconds_between, utc_now
 from gvidanto.errors import GvidantoError, NoActiveRun, RunClosed, StoreConflict, ValidationError
 from gvidanto.state import MAX_SEQ, VIEW_NAMES, is_phase_id, is_project_id, upgrade, validate_state
@@ -267,7 +267,13 @@ class LocalStore:
         return self.read_index()["active"]
 
     def exists(self, project_id: str) -> bool:
-        return is_project_id(project_id) and self._state_path(project_id).is_file()
+        """Whether a run of this name is stored. What a start left that was cut off is none (D-185)."""
+        return (is_project_id(project_id) and self._state_path(project_id).is_file()
+                and not (beginning.unfinished(self.project_dir(project_id)) and not self._listed(project_id)))
+
+    def _listed(self, project_id: str) -> bool:
+        index = self._parse_index(_read_bytes(self.root / INDEX_NAME))
+        return project_id == index["active"] or project_id in index["archived"]
 
     def load(self, project_id: str) -> dict[str, Any]:
         """The validated state of a run.
@@ -390,22 +396,38 @@ class LocalStore:
             index = self.read_index()
             if index["active"] is not None:
                 raise StoreConflict(f"another run is active: {index['active']!r}")
-            if project_id in index["archived"] or os.path.lexists(directory):
-                raise StoreConflict(f"the project identifier {project_id!r} is already used")
-            self._commit(fresh, {}, now, records, previous=None)
-            if plan_text is not None:
-                self._put(directory / SOURCE_PLAN_NAME, plan_text)
+            taken = os.path.lexists(directory)
+            if project_id in index["archived"] or taken and not beginning.unfinished(directory):
+                raise StoreConflict(f"the project identifier {project_id!r} is already used; choose another one")
+            if taken:
+                beginning.clear(self.root, directory, self._clock)
             index = {
                 "schema": INDEX_SCHEMA,
                 "target": fresh["repo"]["target"],
                 "active": project_id,
                 "archived": index["archived"],
             }
-            self._put(self.root / INDEX_NAME, dump_json(index))
+            with self._beginning(directory, project_id):
+                self._commit(fresh, {}, now, records, previous=None)
+                if plan_text is not None:
+                    self._put(directory / SOURCE_PLAN_NAME, plan_text)
+                self._put(self.root / INDEX_NAME, dump_json(index))
             # The new run's own folder was written with its first change; the runs before it follow here.
             self._keep_history(now, index)
         state["views"] = fresh["views"]
         return state
+
+    @contextlib.contextmanager
+    def _beginning(self, directory: Path, project_id: str) -> Iterator[None]:
+        """The files of a new run are written inside: all of them, the index last, or the name stays free (D-185)."""
+        beginning.begin(directory, project_id)
+        try:
+            yield
+        except BaseException:
+            if self._parse_index(_read_bytes(self.root / INDEX_NAME))["active"] != project_id:
+                beginning.undo(directory)
+            raise
+        beginning.end(directory)
 
     def save(
         self,

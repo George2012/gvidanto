@@ -937,6 +937,16 @@ disk. What it leaves is judged by proof and not by age alone.
   there.
 - **Directories for a check, a review or a Planner** that were never
   finished only take room.
+- **Files that were being written.** A file gets its name only when all of it
+  is on the disk; until then it is a temporary file ending in `.tmp`, and the
+  old file stays as it is. When the disk is full the command says so, changes
+  nothing more and ends with an error: free some space and run it again. What
+  a killed command left is cleared by the next write of the same file, or
+  moved into the quarantine.
+- **A start that did not store its run.** Its name can be used again at once.
+  When the start was killed, the next one moves what it left into the
+  quarantine first. A directory of a run that is not proven to be such a
+  leftover is never touched.
 
 `/gvidanto:doctor` names all of this and changes nothing. A `start` and a
 `resume` repair by themselves what can be undone and was left by a process

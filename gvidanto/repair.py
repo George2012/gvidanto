@@ -7,6 +7,8 @@ logged in ``repairs.jsonl`` beside what was repaired, with the way back:
 
 * a lock of the run directory or of the settings whose process ended;
 * a directory for a check, a review or a Planner that was never finished;
+* a temporary file of a write that was cut off;
+* the directory of a run whose start ended before the run was stored;
 * the line that keeps the run directory out of Git;
 * an installation or removal of the fallback that was cut off.
 
@@ -25,21 +27,25 @@ calls :func:`scan` and changes nothing.
 
 from __future__ import annotations
 
+import os
 import secrets
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Callable
 
-from gvidanto import config, locks, proc, quarantine, transaction, workspace, writing
+from gvidanto import beginning, config, locks, proc, quarantine, transaction, workspace, writing
 from gvidanto.clock import Clock, utc_now
 from gvidanto.errors import GvidantoError
 from gvidanto.gitio import Git
-from gvidanto.store import LOCK_GUARD_NAME, LOCK_NAME
+from gvidanto.store import BRANCH_MARKER_NAME, LOCK_GUARD_NAME, LOCK_NAME, LocalStore
 from gvidanto.textutil import dump_json
 
-LOCK, LEFTOVER, EXCLUDE, INSTALLATION, WORKTREE = (
-    "dead_lock", "leftover", "exclude_line", "installation", "partial_worktree"
+LOCK, LEFTOVER, EXCLUDE, INSTALLATION, WORKTREE, TEMPORARY = (
+    "dead_lock", "leftover", "exclude_line", "installation", "partial_worktree", "cut_off_write"
 )
+#: Directories below the run directory in which no temporary file of the module is looked for: what was moved
+#: aside, the work trees of the phases and every copy of the project's own files.
+_NOT_OURS = (quarantine.QUARANTINE, workspace.WORK_DIRECTORY, "tree")
 RESUME_ADVICE = "/gvidanto:resume completes it, or names what stands in the way"
 
 
@@ -141,6 +147,58 @@ def _leftover(root: Path, item: quarantine.Leftover, clock: Clock) -> str:
     return text
 
 
+def _cut_off(root: Path, shown: str, clock: Clock, *, only: str | None = None) -> list[Finding]:
+    """Temporary files of writes whose process is gone (``gvidanto.writing``), in and below ``root``.
+
+    With ``only`` in ``root`` and in that one directory of it.
+    """
+    found = []
+
+    def aside(path: Path) -> str:
+        if path not in writing.left(path.parent):
+            return "it was gone already"
+        target = quarantine.put_aside(root, path, TEMPORARY, "the command that wrote it ended before it was whole", clock)
+        return f"moved to {target.relative_to(root).as_posix()}"
+
+    for place, folders, _ in os.walk(root):
+        folders[:] = sorted(name for name in folders if (name == only if only is not None else
+                            name not in _NOT_OURS and not name.startswith(quarantine.PREFIXES)))
+        for path in writing.left(Path(place)):
+            found.append(Finding(
+                TEMPORARY, shown + path.relative_to(root).as_posix(), "a file a command was writing when it ended",
+                "it is never read; it only takes room", lambda path=path: aside(path), proven=True))
+    return found
+
+
+def _unfinished_starts(root: Path, shown: str, clock: Clock) -> list[Finding]:
+    """What starts left that ended before their run was stored (``gvidanto.beginning``)."""
+    if os.path.lexists(root / BRANCH_MARKER_NAME) or locks.holder(locks.fields_of(_bytes(root / LOCK_NAME))) == locks.LIVE:
+        return []  # a copy of a service branch; or a start is at work right now
+
+    store = LocalStore(root, clock)
+
+    def named() -> set[str]:
+        index = store.read_index()
+        return {index["active"], *index["archived"]}
+
+    def aside(path: Path) -> str:
+        with LocalStore.guard(root, clock):
+            if path.name in named() or not beginning.unfinished(path):
+                return "it is a stored run by now"
+            beginning.clear(root, path, clock)
+        return f"moved into {quarantine.QUARANTINE}/"
+
+    try:
+        runs = named()
+        places = sorted(item for item in (root / "projects").iterdir() if item.name not in runs)
+    except (OSError, GvidantoError):
+        return []  # none was started; or the list of the runs cannot be read, and nothing is judged without it
+    return [Finding(
+        beginning.CODE, shown + path.relative_to(root).as_posix(), "a start ended before its run was stored",
+        "the name can be used again; the files are never read", lambda path=path: aside(path), proven=True)
+        for path in places if beginning.unfinished(path)]
+
+
 def _exclude(project: Path, root: Path, runner: proc.Runner, clock: Clock) -> str:
     quarantine.log(root, {
         "code": EXCLUDE, "added": workspace.EXCLUDE_LINE, "to": "info/exclude of the repository",
@@ -216,6 +274,7 @@ def scan(
                     LEFTOVER, shown + name, "a directory a command was filling when it ended" if item.path
                     else "the note of a directory that is gone", "it is never read; it only takes room",
                     lambda item=item: _leftover(root, item, clock), proven=item.proven))
+            found += _cut_off(root, shown, clock) + _unfinished_starts(root, shown, clock)
             for note in sorted((root / workspace.WORK_DIRECTORY).glob("*/.making-*.json")):
                 fields = locks.fields_of(_bytes(note))
                 if locks.holder(fields) != locks.LIVE:
@@ -230,6 +289,7 @@ def scan(
                     lambda: _exclude(project, root, runner, clock), proven=True))
     if settings is not None and settings.is_dir():
         found += _lock_findings(settings, "settings directory: ", (config.LOCK_NAME, config.LOCK_GUARD_NAME), clock)
+        found += _cut_off(settings, "settings directory: ", clock, only=config.PROJECTS_DIR)
     return found
 
 
@@ -258,5 +318,5 @@ def automatic(
 
 
 __all__ = [
-    "EXCLUDE", "Finding", "INSTALLATION", "LEFTOVER", "LOCK", "Repaired", "WORKTREE", "apply", "automatic", "scan",
+    "EXCLUDE", "Finding", "INSTALLATION", "LEFTOVER", "LOCK", "Repaired", "TEMPORARY", "WORKTREE", "apply", "automatic", "scan",
 ]
