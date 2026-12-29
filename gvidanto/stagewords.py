@@ -184,6 +184,24 @@ NEUTRAL = _folded({
     "tarefas", "riscos", "resumo", "attività", "rischi", "tâches", "risques", "remarque", "aufgaben", "hinweis",
     "risiken", "überblick", "zadania", "uwagi", "ryzyka",
 })
+#: What stands among criteria and is certainly none: it is passed over there, and the evidence names it.
+QUIET = _folded({
+    "note", "notes", "owner", "owners", "estimate", "estimates", "duration", "references", "links", "примечание",
+    "примечания", "примітка", "примітки", "оценка", "оцінка", "ответственный", "відповідальний", "nota", "notas",
+    "remarque", "remarques", "hinweis", "hinweise", "aufwand", "uwagi", "referencias", "referências", "riferimenti",
+    "références", "verweise",
+})
+#: The columns of a table that hold the title of a stage; another one may hold a state or a date.
+TITLE_HEADERS = _folded({
+    "title", "name", "theme", "topic", "what", "название", "имя", "тема", "назва", "título", "nombre", "nome", "titolo",
+    "tema", "titre", "nom", "thème", "titel", "bezeichnung", "thema", "nazwa", "tytuł", "temat", "名称", "标题", "名前",
+    "タイトル",
+})
+#: "All phases" in a column that refers to them.
+ALL = _folded({
+    "all", "every", "each", "все", "всі", "усі", "todas", "todos", "tutte", "tutti", "toutes", "tous", "alle",
+    "wszystkie", "全部", "所有", "すべて", "全て",
+})
 #: The last row of a table that adds up the others. It is no stage.
 TOTALS = _folded({
     "total", "totals", "sum", "subtotal", "grand total", "overall", "in total", "всего", "итого", "итог", "разом",
@@ -219,6 +237,6 @@ ACTUAL = re.compile(
 )
 
 __all__ = [
-    "ACTUAL", "CJK_LAST", "CJK_NUMBERS", "CJK_WORDS", "CRITERIA_WORDS", "DEFECT", "EXPECTED", "LAST", "NEUTRAL", "NO_NAMES", "ORDINALS", "ORDINAL_WORDS",
-    "REPRODUCE", "STAGE_WORDS", "STEP_WORDS", "STRONG_NAMES", "TOTALS", "WEAK_NAMES", "cjk_number",
+    "ACTUAL", "ALL", "CJK_LAST", "CJK_NUMBERS", "CJK_WORDS", "CRITERIA_WORDS", "DEFECT", "EXPECTED", "LAST", "NEUTRAL", "NO_NAMES", "ORDINALS", "ORDINAL_WORDS",
+    "QUIET", "REPRODUCE", "STAGE_WORDS", "STEP_WORDS", "STRONG_NAMES", "TITLE_HEADERS", "TOTALS", "WEAK_NAMES", "cjk_number",
 ]

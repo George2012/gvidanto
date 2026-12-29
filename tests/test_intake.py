@@ -11,6 +11,8 @@ import dataclasses
 import hashlib
 import json
 import os
+import random
+import re
 import tempfile
 import unittest
 from pathlib import Path
@@ -987,9 +989,28 @@ class UnreadCriteriaTest(unittest.TestCase):
             self.read("Done when:\n\nThe following must hold.\n\n- a\n  ```\n  curl x\n  ```\n- b\n\n> said\n\n- c\nwrapped"),
             (["a", "b", "c wrapped"], ["The following must hold.", "code: curl x", "said"]))
         self.assertEqual(self.read("Done when:\n- a\n\nPerformance:\n- fast"), (["a"], ["Performance: fast"]))
-        self.assertEqual(self.read("Done when:\n- a\n\nTasks:\n- code it"), (["a"], []))
+        self.assertEqual(self.read("Done when:\n- a\n\nTasks:\n- code it"), (["a"], ["Tasks: code it"]))
+        self.assertEqual(self.read("Done when:\n- a\n  - Acceptance: b\n- c"), (["a", "b", "c"], []))
         long = "Things the team wants as acceptance criteria for the whole release"
         self.assertEqual(self.read(f"{long}\n- a"), ([], [f"{long}: a"]))
+
+    def test_a_row_with_more_cells_than_the_head(self) -> None:
+        self.assertEqual(self.read("Criteria:\n\n| Page | Limit |\n|---|---|\n| home | 2 s | on a phone |\n"),
+                         (["Page: home; Limit: 2 s; on a phone"], []))
+
+    def test_what_counts_for_nothing_is_named(self) -> None:
+        found = intake.detect(
+            "| Phase | Days |\n|---|---|\n| Setup | 1 |\n| API | 2 |\n| Total | 3 |\n\n## Phase 1: Setup\n"
+            "### Acceptance criteria\n- a\n#### Notes\n- only EUR\n- later\n## Phase 2: API\nDone when:\n- b\n\n"
+            "The rest is prose.\n<!-- hidden\nas well -->\n")
+        self.assertEqual([stage.criteria for stage in found.stages], [["a"], ["b"]])
+        self.assertEqual((found.unread, found.ambiguous), ([], []))
+        self.assertEqual([line for line in found.evidence if "passed over" in line], [
+            "line 5: passed over: the row 'Total' adds up the others and is no stage",
+            "lines 11 to 12: passed over: stands under 'Notes' among the criteria",
+            "line 17: passed over: is a paragraph after the list of criteria",
+            "lines 18 to 19: passed over: it is a comment",
+        ])
 
     def test_criteria_that_several_stages_share(self) -> None:
         found = intake.detect("## Phase 1: A\n## Phase 2: B\n## Acceptance criteria\n- all of it works\n### Phase 1\n- a1\n"
@@ -1062,7 +1083,7 @@ class CorpusTest(unittest.TestCase):
     def test_every_document_is_read_as_recorded(self) -> None:
         with open(Path(__file__).with_name("plan_corpus.json"), encoding="utf-8") as handle:
             corpus = json.load(handle)
-        self.assertGreater(len(corpus), 180)
+        self.assertGreater(len(corpus), 240)
         for entry in corpus:
             with self.subTest(document=entry["name"]):
                 found = intake.detect(entry["text"])
@@ -1075,6 +1096,86 @@ class CorpusTest(unittest.TestCase):
                 self.assertEqual([item["label"] for item in found.ambiguous], entry.get("asked", []))
                 self.assertEqual(listed(found.alternative), entry.get("alternative", []))
                 self.assertEqual(found.recommended if found.ambiguous else "phases", entry.get("recommended", "phases"))
+
+    @staticmethod
+    def _lost(text: str) -> list[str]:
+        """The lines of a plan that neither its stages nor its unread entries nor the evidence give back.
+
+        A line of a stage has to be in the text or the title of a stage. An
+        item, a paragraph, a row or code below a label of criteria has to be
+        more than that: a criterion, an entry that was not read, or a line
+        the evidence names. The rule is written here a second time and simpler
+        than in the module: only plain labels, and only until the next heading.
+        """
+        found = intake.detect(text)
+        if found.mode != "PLAN":
+            return []
+
+        def bare(value: str) -> str:
+            return "".join(sign for sign in value.casefold() if sign.isalnum())
+
+        def named(pattern: str) -> set[int]:
+            return {number for line in found.evidence
+                    if (match := re.match(rf"lines? ([0-9]+)(?: to ([0-9]+))?: {pattern}", line))
+                    for number in range(int(match[1]), int(match[2] or match[1]) + 1)}
+
+        passed, marks = named("passed over"), named(".* (?:(?:marks|names) stage|may be a stage) ")
+        read = [bare(item) for stage in found.stages for item in stage.criteria]
+        read += [bare(item["text"]) for item in found.unread]
+        kept = [*read, *(bare(value) for stage in found.stages for value in (stage.title, stage.body))]
+        lost = []
+        stage = criteria = fence = False
+        lines = text.split("\n")
+        for number, line in enumerate(lines, start=1):
+            if re.match(r"\s*(```|~~~)", line):
+                fence = not fence
+                continue
+            heading = not fence and re.match(r"#{1,6} ", line) is not None
+            if heading:
+                stage = re.match(r"## Phase [0-9]+: ", line) is not None
+                criteria = False
+            line = line.rstrip()
+            if not fence and re.fullmatch(r"(#+ )?(\*\*)?(Acceptance criteria|Criteria|Done when)(:\*\*|\*\*:?|:)?", line) and (
+                heading or line[-1] in ":*"
+            ):
+                criteria = stage
+                continue
+            criteria = criteria and number not in marks
+            if number in passed or number in marks or not stage or not bare(line):
+                continue
+            if "|" in line and number < len(lines) and re.match(r"[-:| ]*-[-:| ]*$", lines[number]):
+                continue  # the head of a table
+            if heading or not criteria:
+                parts, places = [re.sub(r"^#+ Phase [0-9]+", "", line)], kept
+            elif "|" in line:
+                parts, places = [cell for cell in line.split("|") if not bare(cell).isdigit()], read
+            elif re.fullmatch(r"\s*([-*+] )?(\*\*.+\*\*:?|[^:]+[:：])", line):
+                parts, places = [line], kept  # another label
+            else:
+                item = re.sub(r"^\s*([-*+]|[0-9]+[.)])\s+(\[.\]\s+)?", "", line)
+                parts, places = [item if bare(item) in "".join(read) else re.split("[:：]", item)[-1]], read
+            if any(bare(part) and not any(bare(part) in place for place in places) for part in parts):
+                lost.append(f"{number}: {line}")
+        return lost
+
+    def test_no_line_of_a_stage_is_lost(self) -> None:
+        with open(Path(__file__).with_name("plan_corpus.json"), encoding="utf-8") as handle:
+            texts = [entry["text"] for entry in json.load(handle)]
+        for text in texts:
+            with self.subTest(text=text):
+                self.assertEqual(self._lost(text), [])
+        lines = [line for text in texts for line in text.replace("\r", "").split("\n")]
+        lines = [line for line in lines if not re.search(r"```|~~~|<!--|-->", line)]  # one alone changes all below it
+        lines += ["```\nmake all\n```", "<!-- not yet -->"] * 5
+        chance = random.Random(20)
+        for _ in range(1500):
+            body = [chance.choice(lines) for _ in range(chance.randint(3, 25))]
+            text = "\n".join(["## Phase 1: Alpha", chance.choice(["Criteria:", "### Acceptance criteria"]), *body])
+            with self.subTest(text=text):
+                self.assertEqual(self._lost(text), [])
+                found = intake.detect(text)
+                for stages in (found.stages, found.alternative):
+                    self.assertEqual(len({stage.id for stage in stages}), len(stages))
 
     def test_every_listed_word_is_found_again(self) -> None:
         for word in stagewords.ORDINAL_WORDS:
