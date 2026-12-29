@@ -203,6 +203,15 @@ SECTIONS = NEUTRAL | _folded({
     "see also", "related work", "related documents", "history", "status", "current state", "current situation",
     "conclusion", "next steps", "later", "ideas", "nice to have", "order", "why this order", "priorities",
     "acknowledgements", "license", "agenda", "attachments", "in scope", "about", "description", "details",
+    "current state analysis", "desired end state", "what we're not doing", "what we’re not doing", "what we are not doing",
+    "what we do not do", "what this does not cover", "principles", "guiding principles", "design principles", "ground rules",
+    "decision log", "decisions log", "decision record", "change log", "changelog", "governance", "performance considerations",
+    "rollout checklist", "release checklist", "launch checklist", "how we work", "how we work together",
+    "working agreement", "ways of working", "implementation approach", "approach", "key discoveries", "key findings",
+    "findings", "migration notes", "implementation notes", "testing notes", "rollback plan", "rollback", "backout plan",
+    "escalation", "file structure",
+    "project structure", "directory structure", "repository structure", "files", "commands", "key files", "global constraints",
+    "changes required", "key activities", "activities", "summary of changes", "stakeholder map", "raci", "raci matrix",
     "general", "remarks", "comments", "costs", "cost", "effort", "staffing", "tools", "tooling", "environment",
     "environments", "infrastructure", "data model", "dependencies and risks",
     # de
@@ -214,7 +223,10 @@ SECTIONS = NEUTRAL | _folded({
     "entscheidungen", "kommunikation", "checkliste", "glossar", "quellen", "referenzen", "links", "inhalt",
     "inhaltsverzeichnis", "ausgangslage", "motivation", "kennzahlen", "erfolgskriterien", "teststrategie",
     "nächste schritte", "status", "lieferobjekte", "ergebnisse", "kontext", "problemstellung", "zweck",
-    "zielgruppe", "warum diese reihenfolge",
+    "zielgruppe", "warum diese reihenfolge", "ist-zustand", "ist-analyse", "soll-zustand", "zielzustand", "zielbild",
+    "was wir nicht tun", "was wir nicht machen", "nicht enthalten", "prinzipien", "grundsätze", "leitlinien",
+    "entscheidungsprotokoll", "entscheidungslog", "governance", "arbeitsweise",
+    "zusammenarbeit", "so arbeiten wir", "vorgehen", "vorgehensweise", "änderungsprotokoll",
     # es
     "objetivos", "objetivo", "no objetivos", "anexo", "anexos", "apéndice", "apéndices", "preguntas abiertas",
     "preguntas", "antecedentes", "contexto", "introducción", "visión general", "resumen ejecutivo", "alcance",
@@ -224,6 +236,9 @@ SECTIONS = NEUTRAL | _folded({
     "pila tecnológica", "hitos", "recursos", "decisiones", "comunicación", "lista de verificación", "glosario",
     "referencias", "fuentes", "enlaces", "índice", "contenido", "métricas", "métricas de éxito", "indicadores",
     "estrategia de pruebas", "próximos pasos", "estado", "entregables", "observaciones", "motivación", "problema",
+    "análisis del estado actual", "estado actual", "situación actual", "estado deseado", "estado final deseado",
+    "qué no haremos", "lo que no haremos", "lo que no hacemos", "principios", "registro de decisiones", "gobernanza",
+    "cómo trabajamos", "forma de trabajo", "enfoque", "registro de cambios",
     # pt
     "objetivos", "objetivo", "anexo", "anexos", "apêndice", "apêndices", "perguntas em aberto",
     "questões em aberto", "perguntas", "contexto", "introdução", "visão geral", "escopo", "âmbito",
@@ -232,7 +247,9 @@ SECTIONS = NEUTRAL | _folded({
     "pressupostos", "dependências", "arquitetura", "tecnologia", "tecnologias", "marcos", "recursos", "decisões",
     "comunicação", "lista de verificação", "glossário", "referências", "fontes", "links", "índice", "conteúdo",
     "métricas", "métricas de sucesso", "indicadores", "estratégia de testes", "próximos passos", "estado",
-    "entregáveis", "observações", "motivação", "problema",
+    "entregáveis", "observações", "motivação", "problema", "análise do estado atual", "estado atual", "situação atual",
+    "estado final desejado", "estado desejado", "o que não faremos", "o que não vamos fazer", "princípios",
+    "registro de decisões", "registo de decisões", "governança", "como trabalhamos", "abordagem",
     # it
     "obiettivi", "obiettivo", "allegato", "allegati", "appendice", "appendici", "domande aperte", "domande",
     "contesto", "premessa", "introduzione", "panoramica", "riepilogo", "sommario", "ambito", "fuori ambito",
@@ -241,7 +258,9 @@ SECTIONS = NEUTRAL | _folded({
     "tecnologia", "tecnologie", "traguardi", "risorse", "decisioni", "comunicazione", "lista di controllo",
     "glossario", "riferimenti", "fonti", "collegamenti", "indice", "contenuti", "metriche", "metriche di successo",
     "indicatori", "strategia di test", "prossimi passi", "stato", "note", "osservazioni", "motivazione",
-    "problema",
+    "problema", "analisi dello stato attuale", "stato attuale", "situazione attuale", "stato finale desiderato",
+    "stato desiderato", "cosa non facciamo", "cosa non faremo", "principi", "registro delle decisioni", "governance",
+    "come lavoriamo", "approccio",
     # fr
     "objectifs", "objectif", "non-objectifs", "annexe", "annexes", "appendice", "questions ouvertes", "questions",
     "contexte", "introduction", "vue d'ensemble", "vue d’ensemble", "aperçu", "résumé", "synthèse", "périmètre",
@@ -251,7 +270,10 @@ SECTIONS = NEUTRAL | _folded({
     "ressources", "décisions", "communication", "liste de contrôle", "glossaire", "références", "sources", "liens",
     "sommaire", "table des matières", "métriques", "indicateurs", "indicateurs de succès", "stratégie de test",
     "prochaines étapes", "statut", "état", "livrables", "notes", "remarques", "observations", "motivation",
-    "problème",
+    "problème", "analyse de l'état actuel", "analyse de l’état actuel", "état actuel", "situation actuelle",
+    "état final souhaité", "état cible", "ce que nous ne faisons pas", "ce que nous ne ferons pas", "principes",
+    "journal des décisions", "registre des décisions", "gouvernance",
+    "comment nous travaillons", "méthode de travail", "approche",
     # pl
     "cele", "cel", "załącznik", "załączniki", "dodatek", "dodatki", "otwarte pytania", "pytania", "tło",
     "kontekst", "wstęp", "wprowadzenie", "przegląd", "podsumowanie", "streszczenie", "zakres", "poza zakresem",
@@ -259,7 +281,9 @@ SECTIONS = NEUTRAL | _folded({
     "ograniczenia", "założenia", "zależności", "architektura", "technologia", "technologie", "stos technologiczny",
     "kamienie milowe", "zasoby", "decyzje", "komunikacja", "lista kontrolna", "słownik", "słowniczek", "źródła",
     "odnośniki", "linki", "spis treści", "metryki", "wskaźniki", "miary sukcesu", "strategia testów",
-    "następne kroki", "status", "notatki", "motywacja", "problem",
+    "następne kroki", "status", "notatki", "motywacja", "problem", "analiza stanu obecnego", "stan obecny",
+    "stan docelowy", "czego nie robimy", "czego nie zrobimy", "zasady", "dziennik decyzji", "rejestr decyzji",
+    "nadzór", "ład projektowy", "jak pracujemy", "podejście",
     # ru
     "цели", "цель", "не цели", "приложение", "приложения", "открытые вопросы", "вопросы", "предыстория",
     "контекст", "краткое содержание", "резюме", "итоги", "границы", "рамки", "объём", "объем", "вне рамок",
@@ -269,7 +293,9 @@ SECTIONS = NEUTRAL | _folded({
     "решения", "коммуникация", "чек-лист", "глоссарий", "термины", "ссылки", "источники", "литература",
     "содержание", "оглавление", "метрики", "показатели", "метрики успеха", "показатели успеха",
     "стратегия тестирования", "следующие шаги", "статус", "заметки", "замечания", "мотивация", "проблема",
-    "описание", "условия",
+    "описание", "условия", "анализ текущего состояния", "текущее состояние", "текущая ситуация", "желаемое состояние",
+    "целевое состояние", "желаемый результат", "чего мы не делаем", "что мы не делаем", "принципы", "журнал решений",
+    "реестр решений", "как мы работаем", "подход", "журнал изменений",
     # uk
     "цілі", "ціль", "мета", "додаток", "додатки", "відкриті питання", "питання", "передумови", "контекст", "вступ",
     "огляд", "підсумок", "межі", "обсяг", "поза межами", "графік", "розклад", "терміни", "строки", "бюджет",
@@ -277,18 +303,22 @@ SECTIONS = NEUTRAL | _folded({
     "припущення", "залежності", "архітектура", "технології", "стек", "стек технологій", "віхи", "ресурси",
     "рішення", "комунікація", "контрольний список", "глосарій", "посилання", "джерела", "зміст", "метрики",
     "показники", "метрики успіху", "стратегія тестування", "наступні кроки", "статус", "нотатки", "зауваження",
-    "мотивація", "проблема", "опис",
+    "мотивація", "проблема", "опис", "аналіз поточного стану", "поточний стан", "бажаний стан", "цільовий стан",
+    "чого ми не робимо", "що ми не робимо", "принципи", "журнал рішень", "реєстр рішень",
+    "як ми працюємо", "підхід", "журнал змін",
     # zh
     "目标", "目標", "非目标", "风险", "風險", "附录", "附錄", "备注", "備註", "说明", "說明", "背景", "概述", "概览", "简介", "引言", "摘要", "总结",
     "范围", "範圍", "不在范围内", "时间表", "时间线", "日程", "进度表", "预算", "預算", "成本", "团队", "團隊", "利益相关者", "干系人", "负责人", "需求",
     "要求", "约束", "限制", "假设", "依赖", "架构", "架構", "技术栈", "技术", "里程碑", "资源", "資源", "决策", "决定", "沟通", "检查清单", "术语表",
     "术语", "参考", "参考资料", "参考文献", "链接", "目录", "目錄", "指标", "成功指标", "测试策略", "后续步骤", "下一步", "状态", "待解决问题", "开放问题",
-    "未决问题", "问题", "注意事项", "交付物",
+    "未决问题", "问题", "注意事项", "交付物", "现状分析", "现状", "当前状态", "期望状态", "目标状态", "我们不做什么", "不做的事", "原则", "决策日志", "决策记录",
+    "治理", "工作方式", "方法",
     # ja
     "目的", "目標", "ゴール", "リスク", "付録", "備考", "注記", "メモ", "背景", "概要", "はじめに", "要約", "まとめ", "範囲", "スコープ", "対象外",
     "スコープ外", "スケジュール", "日程", "予算", "コスト", "チーム", "関係者", "担当者", "要件", "制約", "制約条件", "前提", "前提条件", "依存関係", "アーキテクチャ",
     "技術スタック", "技術", "マイルストーン", "リソース", "決定事項", "コミュニケーション", "チェックリスト", "用語集", "参考", "参考資料", "リンク", "目次", "指標",
-    "成功指標", "テスト戦略", "次のステップ", "ステータス", "未解決の質問", "未決事項", "質問", "課題", "注意事項", "成果物",
+    "成功指標", "テスト戦略", "次のステップ", "ステータス", "未解決の質問", "未決事項", "質問", "課題", "注意事項", "成果物", "現状分析", "現状", "望ましい状態",
+    "あるべき姿", "やらないこと", "行わないこと", "原則", "決定ログ", "決定記録", "ガバナンス", "進め方", "働き方", "アプローチ",
 })
 #: What stands among criteria and is certainly none: it is passed over there, and the evidence names it.
 QUIET = _folded({
@@ -302,6 +332,11 @@ TITLE_HEADERS = _folded({
     "title", "name", "theme", "topic", "what", "название", "имя", "тема", "назва", "título", "nombre", "nome", "titolo",
     "tema", "titre", "nom", "thème", "titel", "bezeichnung", "thema", "nazwa", "tytuł", "temat", "名称", "标题", "名前",
     "タイトル",
+})
+#: The columns that hold the work itself, where a column behind them counts the stages.
+TASK_HEADERS = _folded({
+    "task", "tasks", "item", "work", "activity", "deliverable", "feature", "задача", "работа", "завдання", "робота", "tarea",
+    "tarefa", "attività", "compito", "tâche", "tache", "activité", "aufgabe", "arbeit", "zadanie", "praca", "任务", "任務", "タスク",
 })
 #: "All phases" in a column that refers to them.
 ALL = _folded({
@@ -344,5 +379,5 @@ ACTUAL = re.compile(
 
 __all__ = [
     "ACTUAL", "ALL", "CJK_LAST", "CJK_NUMBERS", "CJK_WORDS", "CRITERIA_WORDS", "DEFECT", "EXPECTED", "LAST", "NEUTRAL", "NO_NAMES", "ORDINALS", "ORDINAL_WORDS",
-    "QUIET", "SECTIONS", "REPRODUCE", "STAGE_WORDS", "STEP_WORDS", "STRONG_NAMES", "TITLE_HEADERS", "TOTALS", "WEAK_FAMILIES", "WEAK_NAMES", "cjk_number",
+    "QUIET", "SECTIONS", "REPRODUCE", "STAGE_WORDS", "STEP_WORDS", "STRONG_NAMES", "TASK_HEADERS", "TITLE_HEADERS", "TOTALS", "WEAK_FAMILIES", "WEAK_NAMES", "cjk_number",
 ]

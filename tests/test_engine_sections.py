@@ -238,21 +238,21 @@ class SectionsTest(Scenario):
         stages = result.action["inputs"]["stages"]
         self.assertEqual([stage["title"] for stage in stages], ["Discovery", "Launch"])
         entries = {item["id"]: item for item in self.state()["detection"]["unread"]}
-        self.assertEqual([(item["kind"], item["text"]) for item in entries.values()][1:3], [
-            ("criteria", f"{STRANGE}: two farms tried it"), ("criteria", f"{STRANGE}: the notes are filed")])
+        self.assertEqual([(name, item["text"]) for name, item in entries.items() if item["kind"] == "criteria"], [
+            ("U3", f"{STRANGE}: two farms tried it"), ("U4", f"{STRANGE}: the notes are filed")])
         self.assertIn("two farms tried it", self.brief(result))
         plan = self.planned(stages)
         self.assert_refused(ValidationError, lambda: self.submit(result, plan), "is not answered")
         plan["phases"][1]["criteria"].append({"id": "P2-AC2", "text": "two farms tried it", "origin": "source"})
-        plan["coverage"] = [{"requirement": "U2: the farms", "phase": "P2", "criteria": ["P2-AC2"]}]
-        plan["assumptions"] = ["U3: filing the notes is no work of its own"]
+        plan["coverage"] = [{"requirement": "U3: the farms", "phase": "P2", "criteria": ["P2-AC2"]}]
+        plan["assumptions"] = ["U4: filing the notes is no work of its own"]
         checked = self.submit(result, plan)
         self.assertEqual(checked.action["action"], "PLAN_REVIEW")
         full = scripted.plan_review(checked.action["inputs"])
-        self.assertIn("U3", str(full["gaps"]))  # nothing proves it: the check says so, and the Planner corrects it
+        self.assertIn("U4", str(full["gaps"]))  # nothing proves it: the check says so, and the Planner corrects it
         generic = {**full, "verdict": "PASS", "gaps": [], "coverage": [
             row for row in full["coverage"] if row["status"] == "covered"]}
-        self.assert_refused(ValidationError, lambda: self.submit(checked, generic), "the requirement U3 is missing")
+        self.assert_refused(ValidationError, lambda: self.submit(checked, generic), "the requirement U4 is missing")
 
     def test_prose_raises_no_question_and_has_to_be_named_by_the_check(self) -> None:
         text = ("# Plan\n\n## Background\n\nWe sell plants.\n\n## Phase 1: Discovery\n\nDone when:\n- a\n\n## Harvest week\n\n"
@@ -265,15 +265,15 @@ class SectionsTest(Scenario):
         self.assertIn("section the module read as text", self.brief(checked))
         full = scripted.plan_review(checked.action["inputs"])
         self.assertEqual([row["requirement"].split(":")[1].strip() for row in full["coverage"] if row["status"] == "none"],
-                         ["Background", "Harvest week", "Risks"])
+                         ["above the phases", "Background", "Harvest week", "Risks"])
         generic = {**full, "coverage": [row for row in full["coverage"] if row["status"] != "none"]}
-        self.assert_refused(ValidationError, lambda: self.submit(checked, generic), "the section U2 is missing")
+        self.assert_refused(ValidationError, lambda: self.submit(checked, generic), "the part of the text in no phase U1 is missing")
         silent = copy.deepcopy(full)
         next(row for row in silent["coverage"] if row["status"] == "none")["note"] = " "
         self.assert_refused(ValidationError, lambda: self.submit(checked, silent), "with a note that says why")
         # The check may say that it is a phase, and the Planner then adds it under its own name only.
-        gap = {"id": "G1", "requirement": "U2: Harvest week", "problem": "it is work", "correction": "a phase of its own"}
-        rows = [{**row, "status": "gap", "note": None} if row["requirement"].startswith("U2:") else row
+        gap = {"id": "G1", "requirement": "U3: Harvest week", "problem": "it is work", "correction": "a phase of its own"}
+        rows = [{**row, "status": "gap", "note": None} if row["requirement"].startswith("U3:") else row
                 for row in full["coverage"]]
         result = self.submit(checked, {**full, "verdict": "GAPS", "gaps": [gap], "coverage": rows})
         self.assertEqual(result.action["action"], "PLAN")
@@ -283,7 +283,109 @@ class SectionsTest(Scenario):
         other = copy.deepcopy(more)
         other["phases"][1]["title"] = "Party"
         self.assert_refused(ValidationError, lambda: self.submit(result, other), "the supplied plan has no such stage")
+        late = copy.deepcopy(more)
+        late["phases"].append(late["phases"].pop(1))
+        self.assert_refused(ValidationError, lambda: self.submit(result, late), "stands at line 12 of the supplied text")
         self.assertEqual(self.submit(result, more).action["action"], "PLAN_REVIEW")
+
+    #: Tables and lists of phases that a number, a state or bold words stand beside, with every name in its own place.
+    NAMED = {
+        "name before phase": "| Name | Phase | Acceptance |\n|---|---|---|\n| Discovery | 1 | c0 |\n| Barn rehearsal | {} | c1 |\n"
+                             "| Launch | 3 | c2 |\n",
+        "state between": "| Name | Status | Phase | Acceptance |\n|---|---|---|---|\n| Discovery | open | 1 | c0 |\n"
+                         "| Barn rehearsal | open | {} | c1 |\n| Launch | open | 3 | c2 |\n",
+        "task before phase": "| Task | Phase | Done when |\n|---|---|---|\n| Discovery | Phase 1 | c0 |\n| Barn rehearsal | {} | c1 |\n"
+                             "| Launch | Phase 3 | c2 |\n",
+        "number and task": "| # | Task | Done when |\n|---|---|---|\n| 1 | Discovery | c0 |\n| {} | Barn rehearsal | c1 |\n"
+                           "| 3 | Launch | c2 |\n",
+        "order and name": "| Order | Name | Done when |\n|---|---|---|\n| 1 | Discovery | c0 |\n| {} | Barn rehearsal | c1 |\n"
+                          "| 3 | Launch | c2 |\n",
+        "bold numbers": "**1. Discovery**\n\nDone when:\n- c0\n\n**2. Barn rehearsal**\n\nDone when:\n- c1\n\n**3. Launch**\n\n"
+                        "Done when:\n- c2\n",
+        "numbered bold items": "1. **Discovery**\n   - Done when: c0\n2. **Barn rehearsal**\n   - Done when: c1\n3. **Launch**\n"
+                               "   - Done when: c2\n",
+        "below Phases": "## Phases\n\n### Discovery\n\nDone when:\n- c0\n\n### Barn rehearsal\n\nDone when:\n- c1\n\n### Launch\n\n"
+                        "Done when:\n- c2\n",
+    }
+
+    def test_every_name_of_a_plan_file_is_asked_about_once(self) -> None:
+        for form, text in self.NAMED.items():
+            for cell in ("", "2") if "{}" in text else ("",):
+                with self.subTest(form=form, cell=cell):
+                    self.setUp()
+                    result = self.submit(self.supplied("# Plan\n\n" + text.format(cell)), survey_payload())
+                    question, = [item for item in result.action["inputs"]["questions"] if item["id"].startswith("M-")]
+                    self.assertIn("Barn rehearsal", question["text"])
+                    self.assertEqual(question["recommended"], "phases")
+                    stages = self.answer(result, {"M-stages": "phases"}).action["inputs"]["stages"]
+                    self.assertEqual([stage["title"] for stage in stages], ["Discovery", "Barn rehearsal", "Launch"])
+                    self.assertEqual([stage["criteria"] for stage in stages], [["c0"], ["c1"], ["c2"]])
+
+    def test_a_table_of_times_doubles_no_phase(self) -> None:
+        for names in (("Discovery (Week 1)", "Barn rehearsal (Week 2)", "Launch (Week 3)"),
+                      ("Discovery - Week 1", "Barn rehearsal - Week 2", "Launch - Week 3"),
+                      ("Discovery and interviews", "Barn rehearsal with growers", "Launch to the public")):
+            heads = "".join(f"## Phase {n}: {name}\n\nDone when:\n- c{n}\n\n" for n, name in enumerate(names, 1))
+            short = "| Phase | Duration |\n|---|---|\n| Discovery | 1 |\n| Barn rehearsal | 2 |\n| Launch | 1 |\n\n"
+            weeks = "| Week | Phase |\n|---|---|\n| 1 | Discovery |\n| 2 | Barn rehearsal |\n| 3 | Launch |\n\n"
+            for table in (short, weeks):
+                for text in (f"# Plan\n\n{heads}## Timeline\n\n{table}", f"# Plan\n\n## Overview\n\n{table}{heads}"):
+                    with self.subTest(text=text):
+                        self.setUp()
+                        result = self.supplied(text)
+                        self.assertEqual(result.action["action"], "PLAN", result.action)
+                        self.assertEqual([(stage["title"], stage["criteria"]) for stage in result.action["inputs"]["stages"]],
+                                         [(name, [f"c{n}"]) for n, name in enumerate(names, 1)])
+        self.setUp()
+        result = self.supplied(f"# Plan\n\n{heads}## Timeline\n\n{short.replace('| Launch', '| Buffer | 1 |{0}| Launch'.format(chr(10)))}")
+        question, = result.action["inputs"]["questions"]
+        self.assertIn("Buffer", question["text"])
+        self.assertEqual(question["recommended"], "text")
+
+    def test_the_paragraph_in_a_gap_becomes_the_phase_it_names(self) -> None:
+        result = self.supplied("Phase 1: Model. Store `bookings`.\n\nBarn `rehearsal`: Try it with growers. Done when none is lost.\n\n"
+                               "Phase 3: Launch. Publish it.\n")
+        question, = result.action["inputs"]["questions"]
+        self.assertIn("Barn `rehearsal`: Try it with growers. Done when none is lost.", question["text"])
+        stages = self.answer(result, {question["id"]: question["recommended"]}).action["inputs"]["stages"]
+        self.assertEqual([stage["line"] for stage in stages], [1, 3, 5])
+        self.assertIn("Try it with growers. Done when none is lost.", stages[1]["title"])
+
+    def test_a_wrong_answer_costs_nothing_that_cannot_be_repaired(self) -> None:
+        # The owner says "text" about a row that is a phase: the check names it, and the Planner adds it at its place.
+        result = self.supplied("# Plan\n\n| Phase | Name | Done when |\n|---|---|---|\n| 1 | Discovery | five talks |\n"
+                               "| | Barn rehearsal | two dry runs |\n| 2 | Launch | it is live |\n")
+        result = self.answer(result, {"M-stages": "text"})
+        stages = result.action["inputs"]["stages"]
+        self.assertEqual([stage["title"] for stage in stages], ["Discovery", "Launch"])
+        self.assertIn("Barn rehearsal", self.brief(result))
+        plan = self.planned(stages)
+        entry = next(item for item in self.state()["detection"]["unread"] if "Barn rehearsal" in item["text"])
+        plan["assumptions"] = [f"{entry['id']}: the row is a phase of its own"]
+        extra = {"id": "Barn", "title": "Barn rehearsal", "result": "r", "boundaries": "b",
+                 "criteria": [{"id": "Barn-AC1", "text": "two dry runs"}]}
+        plan["phases"].insert(1, extra)
+        checked = self.submit(result, plan)
+        row, = [item for item in checked.action["inputs"]["requirements"] if item["id"] == entry["id"]]
+        self.assertIn("the plan makes the phase Barn of it", row["text"])
+        event = self.events("plan_recorded")[-1]
+        self.assertEqual(event["from_source"], {"Barn": entry["id"]})
+
+    def test_a_plan_file_that_marks_nothing_has_its_parts_named_by_the_check(self) -> None:
+        text = "# Booking tool\n\n## Data model\n\nCreate it.\n\n## Barn rehearsal\n\nRun it with growers.\n\n## Launch\n\nPublish.\n"
+        result = self.answer(self.submit(self.supplied(text), survey_payload()))
+        self.assertEqual((result.action["action"], self.state()["mode"]), ("PLAN", "GOAL"))
+        self.assertIn("in no phase: Barn rehearsal", self.brief(result))
+        plan = self.planned([{"id": "P1", "title": "The tool", "criteria": []}])
+        plan["phases"][0]["criteria"][0]["origin"] = "added"
+        answered = [item for item in self.state()["questions"] if item["status"] == "resolved" and item["kind"] == "product"]
+        plan["coverage"] = [{"requirement": f"{item['id']}: yes", "phase": "P1", "criteria": ["P1-AC1"]} for item in answered]
+        checked = self.submit(result, plan)
+        self.assertEqual(checked.action["action"], "PLAN_REVIEW")
+        full = scripted.plan_review(checked.action["inputs"])
+        generic = {**full, "verdict": "PASS", "gaps": [], "coverage": [
+            row for row in full["coverage"] if "Barn rehearsal" not in row["requirement"]]}
+        self.assert_refused(ValidationError, lambda: self.submit(checked, generic), "the part of the text in no phase U")
 
     def test_a_generated_plan_gets_it_as_input_without_a_question(self) -> None:
         result = self.supplied(plan_text(FIELD), plan_mode="generated")

@@ -29,6 +29,8 @@ if TYPE_CHECKING:
 
 #: The identifiers of the questions the module asks itself. The Planner's are Q and a number.
 STAGES_QUESTION = "M-stages"
+#: The characters of a place or of its text that a question quotes.
+PLACE_WIDTH = 160
 #: The sections beside the phases that are asked about one by one.
 SECTIONS_ASKED = 10
 _CHANGE_KEYS = {"reason", "plan"}
@@ -48,7 +50,11 @@ def read_plan(text: str, plan_text: str | None) -> intake.Detection:
     if not said.stages:
         return found
     note = "the plan file marks no stage and the request does: the file is the specification of its stages"
-    return dataclasses.replace(said, evidence=[note, *said.evidence])
+    # What the file names keeps its rows; its lines have no order among the stages of the request.
+    file = [{**item, "place": "file"} for item in found.unread]
+    return dataclasses.replace(
+        said, evidence=[note, *said.evidence], unread=intake.with_unread(said.unread, file),
+        alternative_unread=intake.with_unread(said.alternative_unread, file) if said.alternative else [])
 
 
 def choose(found: intake.Detection, mode: str, *, explicit: bool) -> intake.Detection:
@@ -95,7 +101,7 @@ def section_questions(state: dict[str, Any]) -> list[tuple[dict[str, Any], list[
         one = len(group) == 1
         names = quoted_names([peers[index]["stage"]["title"] or peers[index]["stage"]["label"] for index in group[20:]], 200)
         more = f"; and {names}" if len(group) > 20 else ""
-        gap = one and not peers[group[0]]["stage"]["title"]
+        gap = one and peers[group[0]]["stage"]["label"].endswith("which is missing")
         found.append(({
             "id": f"M-section-{number}",
             "text": (f"The numbers of the phases in the supplied text have a gap: line {peers[group[0]]['line']}, "
@@ -119,7 +125,7 @@ def section_questions(state: dict[str, Any]) -> list[tuple[dict[str, Any], list[
 def _shown_section(peer: dict[str, Any]) -> str:
     stage = peer["stage"]
     said = stage["criteria"] or ([stage["text"]] if stage.get("text") else [])
-    text = f"; it says {quoted_names(said, 3)}" if said else ""
+    text = f"; it says {quoted_names(said, 3, PLACE_WIDTH)}" if said else ""
     return f"line {peer['line']}: {quoted_names([stage['title'] or stage['label']])}{text}"
 
 
@@ -137,7 +143,7 @@ def stage_question(state: dict[str, Any]) -> dict[str, Any] | None:
     if not places:
         return None
     shown = "; ".join(
-        f"line {item['line']}: {quoted_names([_place_name(item)])}"
+        f"line {item['line']}: {quoted_names([_place_name(item)], width=PLACE_WIDTH)}"
         + ("" if item["title"] else " without a name")
         + (f" with {quoted_names(item['criteria'], 3)}" if item.get("criteria") else "") for item in places[:8])
     more = f"; and {quoted_names([_place_name(item) for item in places[8:]], 200)}" if len(places) > 8 else ""
@@ -260,6 +266,7 @@ class PlanFlow:
             reason = "correction of the gaps the plan check found: " + ", ".join(item["id"] for item in flow["gaps"])
             impact = planchange.compare(before, result, fixed=state["mode"] == "PLAN")
         _version(state, now=now, reason=reason, actor="planner", impact=impact)
+        taken = planning.from_source(state, result)
         flow["gaps"] = []
         flow["stage"] = "review" if flow["review"] else None
         state["prep"] = "COVERAGE" if flow["review"] else "SHOW"
@@ -268,6 +275,7 @@ class PlanFlow:
                 "event": "plan_recorded",
                 "version": state["plan_version"],
                 "phases": [phase["id"] for phase in result["phases"]],
+                **({"from_source": taken} if taken else {}),
             }
         ]
 

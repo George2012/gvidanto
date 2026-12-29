@@ -249,11 +249,37 @@ def unread(state: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 def read_as_text(state: dict[str, Any]) -> list[dict[str, Any]]:
-    """The sections beside the stages that were read as text, and the cells that are missing.
+    """The sections beside the stages that were read as text, what is in no stage, and the cells that are missing.
 
     The Planner may take a phase from one; the check of the plan has to say what became of each.
     """
     return [item for item in state["detection"].get("unread") or [] if item["kind"] in SOFT]
+
+
+def _names_phase(item: dict[str, Any], title: Any) -> bool:
+    """Whether a phase with this title is taken word for word from an entry that is no stage."""
+    free = item["kind"] in ("stage", "split", "section", "unplaced") or item["kind"] == "criteria" and item["stage"] is None
+    return free and _quotes(item["text"], title)
+
+
+def from_source(state: dict[str, Any], plan: dict[str, Any]) -> dict[str, str]:
+    """The phases of a plan that are no stage of the supplied document but stand in it, with the entry that names each."""
+    stages = {stage["id"] for stage in state["detection"].get("stages") or []}
+    entries = state["detection"].get("unread") or []
+    found = {}
+    for phase in plan["phases"] if state["mode"] == "PLAN" else []:
+        item = next((item for item in entries if _names_phase(item, phase["title"])), None)
+        if phase["id"] not in stages and item is not None:
+            found[phase["id"]] = item["id"]
+    return found
+
+
+def _out_of_place(item: dict[str, Any], before: list[dict[str, Any]], after: list[dict[str, Any]]) -> bool:
+    """Whether a phase taken from an entry stands on the wrong side of a stage of the source."""
+    if "place" in item or not item.get("line"):
+        return False  # it comes from another text, which has no order among these stages
+    last = item.get("last", item["line"])
+    return any(stage.get("line", 0) > last for stage in before) or any(0 < stage.get("line", 0) < item["line"] for stage in after)
 
 
 def _check_preservation(
@@ -267,7 +293,6 @@ def _check_preservation(
     source as well; everything else that was not supplied is refused.
     """
     expected = [stage["id"] for stage in stages]
-    loose = [item for item in unread if item["kind"] in ("stage", "split", "section")]
     by_id: dict[str, dict[str, Any]] = {}
     found: list[str] = []
     for phase in raw_phases:
@@ -281,9 +306,18 @@ def _check_preservation(
                 "stages are not dropped, merged or renamed without the owner"
             )
     for identifier in found:
-        if identifier not in expected and not any(
-            _quotes(item["text"], by_id[identifier].get("title")) for item in loose
-        ):
+        if identifier in expected:
+            continue
+        title = by_id[identifier].get("title")
+        named = [item for item in unread if _names_phase(item, title)]
+        at = found.index(identifier)
+        if named and all(_out_of_place(item, [stage for stage in stages if stage["id"] in found[:at]],
+                                       [stage for stage in stages if stage["id"] in found[at:]]) for item in named):
+            problems.append(
+                f"stage {identifier}: out of order; {squeeze(str(title))!r} stands at line {named[0]['line']} of the supplied "
+                "text, so the phase has its place among the stages there"
+            )
+        if not named:
             problems.append(
                 f"stage {identifier}: the supplied plan has no such stage; "
                 "stages are not added, split or renamed without the owner"

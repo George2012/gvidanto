@@ -207,8 +207,8 @@ def secret_excerpt(text: str, *, around: int = 30) -> str:
     return squeeze(masked[max(0, at - around): at + len(MASK) + around])
 
 
-#: What could end the quotation of a name or show it as something else: quotation marks, a backslash, a code mark.
-_QUOTES = frozenset("\"\\`“”„‟«»‹›")
+#: What could end the quotation of a name or show it as something else: quotation marks, a backslash.
+_QUOTES = frozenset("\"\\“”„‟«»‹›")
 
 
 def _name_sign(sign: str) -> str:
@@ -216,15 +216,15 @@ def _name_sign(sign: str) -> str:
     return "?" if sign in _QUOTES or unicodedata.category(sign)[0] == "C" or unicodedata.category(sign) in ("Zl", "Zp") else sign
 
 
-def quoted_names(names: Iterable[Any], limit: int = 5) -> str:
-    """Names that GitHub reported, as data: quoted, shortened, at most ``limit`` of them.
+def quoted_names(names: Iterable[Any], limit: int = 5, width: int = 60) -> str:
+    """Names that GitHub or a supplied text gave, as data: quoted, cut to ``width`` signs, at most ``limit`` of them.
 
     Check, workflow and reviewer names are written by whoever can push to
     the repository; in a reason shown to the manager they must read as
     names, not as words addressed to it.
     """
     items = [str(name) for name in names]
-    shown = [f'"{"".join(map(_name_sign, item[:60]))}"' for item in items[:limit]]
+    shown = [f'"{"".join(map(_name_sign, item[:width]))}"' for item in items[:limit]]
     more = f" and {len(items) - limit} more" if len(items) > limit else ""
     return ", ".join(shown) + more
 

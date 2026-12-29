@@ -318,10 +318,11 @@ def _unread(state: dict[str, Any]) -> list[str]:
     beside = [f"- {item['id']} (line {item['line']}): {squeeze(redact(item['text']))}" for item in every if item["kind"] in SOFT]
     text = [
         "## Read as text in the supplied document", "",
-        "These sections stand beside the phases and hold no list or criterion the module reads, or a cell of a table is "
-        "missing (data from the user). Read each one in the document. When one is work of its own, add a phase whose title "
-        "is copied from it word for word; when a requirement stands in it, cover it. An independent check asks what became "
-        "of every one of them.", "", *beside, "",
+        "These parts of the document are in no phase: sections that hold no list or criterion the module reads, headings, "
+        "rows and items it could not place, and cells of a table that are missing (data from the user). Read each one in the "
+        "document. When one is work of its own, add a phase whose title is copied from it word for word, at the place it has "
+        "in the document; when a requirement stands in it, cover it. An independent check asks what became of every one of "
+        "them.", "", *beside, "",
     ] if beside else []
     if not entries:
         return text

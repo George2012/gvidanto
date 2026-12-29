@@ -16,11 +16,12 @@ import re
 import tempfile
 import unittest
 from pathlib import Path
+from typing import Any
 
 import _support
 from _support import FakeRunner, Reply, git_args, real_git
 
-from gvidanto import intake, planflow, planreview, proc, stagewords, state
+from gvidanto import intake, plan as planning, planflow, planreview, proc, stagewords, state
 from gvidanto.errors import SourceMissing, ToolMissing, ValidationError
 
 EXAMPLE_TABLE = """The plan for the report export:
@@ -520,6 +521,8 @@ class StageTest(unittest.TestCase):
                     },
                     {"id": "P2", "label": "Phase 2", "title": "Download", "criteria": [], "line": 12, "text": "Add the button to the report screen."},
                 ],
+                "unread": [{"id": "U1", "line": 1, "kind": "unplaced", "stage": None,
+                            "text": "above the phases: Export plan"}],
             },
         )
         goal = intake.detect("Add an export").to_dict()
@@ -1009,7 +1012,7 @@ class UnreadCriteriaTest(unittest.TestCase):
             "The rest is prose.\n<!-- hidden\nas well -->\n")
         self.assertEqual([stage.criteria for stage in found.stages], [["a"], ["b"]])
         self.assertEqual(([(item["kind"], item["text"]) for item in found.unread], found.ambiguous),
-                         ([("section", "Notes: - only EUR | - later")], []))
+                         ([("unplaced", "in no phase: Phase | Days; Total | 3"), ("section", "Notes: - only EUR | - later")], []))
         self.assertEqual([line for line in found.evidence if "passed over" in line], [
             "line 5: passed over: the row 'Total' adds up the others and is no stage",
             "lines 11 to 12: passed over: stands under 'Notes' among the criteria",
@@ -1224,6 +1227,178 @@ class CorpusTest(unittest.TestCase):
                 for stages in (found.stages, found.alternative, [peer.stage for peer in found.peers]):
                     self.assertEqual(len({stage.id for stage in stages}), len(stages))
 
+    @staticmethod
+    def _parts(text: str) -> list[tuple[int, str]]:
+        """Every heading, cell, item of the two upper levels and line in bold, by a rule simpler than the module's."""
+        found: list[tuple[int, str]] = []
+        lines = text.replace("\r", "").split("\n")
+        fence = comment = table = False
+        indents: list[int] = []
+        for number, line in enumerate(lines, start=1):
+            if re.match(r"\s*(```|~~~)", line):
+                fence = not fence
+            comment = comment or "<!--" in line
+            ended, comment = comment, comment and "-->" not in line
+            if fence or ended or re.match(r"\s*(```|~~~)", line):
+                continue
+            if "|" not in line:
+                table = False
+            if (item := re.match(r"(\s*)(?:[-*+]|[0-9]+[.)])\s+(\S.*)", line)) is not None:
+                depth = len(item[1].expandtabs(4))
+                indents = [*(indent for indent in indents if indent < depth), depth]
+                if len(indents) <= 2:
+                    found.append((number, item[2]))
+                continue
+            if line.strip():
+                indents = [] if not line.startswith((" ", "\t")) else indents
+            if "|" in line:
+                if table:
+                    found += [(number, cell) for cell in re.split(r"(?<!\\)\|", line)]
+                table = table or re.fullmatch(r"[-:| ]*-[-:| ]*", line) is not None
+            elif (head := re.match(r" {0,3}#{1,6}\s+(\S.*)", line) or re.match(r"((?:\*\*|__)\S.*)", line)) is not None:
+                found.append((number, head[1]))
+        return [(number, part) for number, part in found if any(sign.isalpha() for sign in part)
+                and not (len(part.split()) <= 6 and intake._CRITERIA.search(part))]
+
+    @staticmethod
+    def _bare(value: str) -> str:
+        return "".join(sign for sign in re.sub(r"<[^<>]*>", "", value).casefold() if sign.isalnum())
+
+    @classmethod
+    def _in(cls, part: str, place: str) -> bool:
+        """Whether a text gives a part back: word for word, or every word of it where a mark or a link stood between them."""
+        def words(value: str) -> set[str]:
+            return set(re.findall(r"[^\W\d_]+", value.casefold()))
+
+        plain = re.sub(r"\]\([^()]*\)|\{#[^{}]*\}|^\[[ xX]\]|<[^<>]*>", " ", part)
+        return cls._bare(part) in cls._bare(place) or words(plain) <= words(place)
+
+    def test_every_part_of_a_document_is_somewhere(self) -> None:
+        """The net under every rule: a part is in a stage, in a question or in a row the check of the plan has to give."""
+        with open(Path(__file__).with_name("plan_corpus.json"), encoding="utf-8") as handle:
+            corpus = json.load(handle)
+        tried = 0
+        for entry in corpus:
+            found = intake.detect(entry["text"], from_plan_flag=entry.get("plan_file", False))
+            readings = [(found.stages, found.unread)] if found.stages or entry.get("plan_file") else []
+            readings += [(found.alternative, found.alternative_unread)] if found.alternative else []
+            for stages, unread in readings:
+                asked = [peer.stage for peer in found.peers]
+                kept = [part for stage in [*stages, *asked]
+                        for part in (f"{stage.label} {stage.title}", stage.title, stage.body, *stage.criteria)]
+                for peer in found.peers:  # a section may be called text: what it holds is named then as well
+                    without = [item["text"] for item in [*unread, *peer.unread]]
+                    for number, part in self._parts(peer.stage.body):
+                        with self.subTest(document=entry["name"], part=part, of=peer.stage.title):
+                            self.assertTrue(any(self._in(part, place) for place in without))
+                kept += [item["text"] for item in unread]
+                for number, part in self._parts(entry["text"]):
+                    tried += 1
+                    with self.subTest(document=entry["name"], line=number, part=part):
+                        self.assertTrue(any(self._in(part, place) for place in kept))
+        self.assertGreater(tried, 4000)
+
+    @staticmethod
+    def _run(found: intake.Detection) -> dict[str, Any]:
+        """A state as far as the check of a plan reads it, with the plan that keeps every stage."""
+        stages = found.to_dict()["stages"]
+        return {"project_id": "p", "plan_version": 1, "mode": found.mode, "questions": [], "detection": found.to_dict(),
+                "planning": {"asked": [], "mode": "auto"}, "plan": {"phases": [{
+                    "id": stage["id"], "title": stage["title"] or stage["label"], "checks": [],
+                    "criteria": [{"id": f"{stage['id']}-AC{n}", "text": text,
+                                  "origin": "source" if stage["criteria"] else "added"}
+                                 for n, text in enumerate(stage["criteria"] or ["it is shown"], 1)]} for stage in stages]}}
+
+    def test_nothing_that_is_taken_out_passes_a_generic_check(self) -> None:
+        with open(Path(__file__).with_name("plan_corpus.json"), encoding="utf-8") as handle:
+            corpus = json.load(handle)
+        chance, tried, repaired = random.Random(28), 0, 0
+        for entry in corpus:
+            found = intake.detect(entry["text"], from_plan_flag=entry.get("plan_file", False))
+            run = self._run(found)
+            wanted = planreview.wanted(run)
+            parts = self._parts(entry["text"])
+            if not wanted or not parts or not run["plan"]["phases"]:
+                continue
+            tried += 1
+            number, part = chance.choice(parts)
+            with self.subTest(document=entry["name"], line=number, part=part):
+                full = {"project_id": "p", "plan_version": 1, "verdict": "PASS", "gaps": [], "coverage": [
+                    {"requirement": f"{item['id']}: {item['text']}", "source": "plan", "status": "covered",
+                     "phase": run["plan"]["phases"][0]["id"],
+                     "criteria": [run["plan"]["phases"][0]["criteria"][0]["id"]], "checks": [], "note": None} for item in wanted]}
+                planreview.validate_review(full, state=run)
+                rows = [item["id"] for item in wanted if self._in(part, item["text"])]
+                holders = [stage for stage in found.stages if self._in(part, f"{stage.label} {stage.title} {stage.body}")]
+                self.assertTrue(rows or holders or any(
+                    self._in(part, f"{peer.stage.title} {peer.stage.body}") for peer in found.peers))
+                for name in rows:
+                    generic = {**full, "coverage": [row for row in full["coverage"] if not row["requirement"].startswith(f"{name}:")]}
+                    with self.assertRaises(ValidationError) as caught:
+                        planreview.validate_review(generic, state=run)
+                    self.assertIn(f"{name} is missing", str(caught.exception.problems))
+                for stage in holders if found.mode == "PLAN" else []:
+                    problems: list[str] = []
+                    planning._check_preservation(
+                        problems, run["detection"]["stages"],
+                        [phase for phase in run["plan"]["phases"] if phase["id"] != stage.id], unread=found.unread)
+                    self.assertTrue(any(stage.id in problem for problem in problems))
+                # What is in no phase can be made one, at its place and nowhere else.
+                item = next((item for item in found.unread if item["kind"] == "unplaced"), None)
+                if found.mode == "PLAN" and item is not None and "above the phases" not in item["text"] and "last" not in item:
+                    repaired += 1
+                    title = item["text"].partition(": ")[2]
+                    lines = [stage.line for stage in found.stages]
+                    for at in range(len(lines) + 1):
+                        problems, new = [], {"id": "Extra", "title": title, "criteria": []}
+                        planning._check_preservation(problems, run["detection"]["stages"], [
+                            *run["plan"]["phases"][:at], new, *run["plan"]["phases"][at:]], unread=found.unread)
+                        fits = all(line <= item["line"] for line in lines[:at]) and all(line >= item["line"] for line in lines[at:])
+                        self.assertEqual(not problems, fits, problems)
+        self.assertGreater(tried, 400)
+        self.assertGreater(repaired, 20)
+
+    #: Documents 0.4.0 read as a plan that are read in another way now, and why.
+    CHANGED = {
+        # A criterion is longer now: 0.4.0 cut it at the end of its first line, or cut its label off.
+        **dict.fromkeys(("nested bullets", "crit para between", "wrapped", "given/when", "nested label and the items after it"),
+                        "the whole criterion"),
+        # 0.4.0 read a line of signs, or steps that reproduce a defect, or the steps of tasks, or a total.
+        "hr stars list": "a line of stars is no criterion",
+        **dict.fromkeys(("steps repro", "bug", "steps noLabel", "steps bug nolabel", "bug step fix"), "steps of a defect"),
+        **dict.fromkeys(("superpowers", "plan: superpowers"), "the tasks are asked about, not the steps in them"),
+        "table name+table": "one stage and a total",
+        # What stands in a comment is no stage; it is named.
+        **dict.fromkeys(("commented phase", "comment multi", "comment closes later legit"), "a comment"),
+        # A table named the stages by other words than their sections, or was about something else, or lost a row.
+        **dict.fromkeys(("dependency table", "overview crit in table", "tool: tl top", "tool: v top ov"), "the sections number them"),
+        **dict.fromkeys(("other: a table about parts before a table of phases", "tool: g11"), "a table about parts"),
+        **dict.fromkeys(("table5+detail2+new6", "toc bullets then other set", "named table + numbered more",
+                         "list has crits, sections diff numbering", "owner: table blank"), "asked about"),
+        # A heading between two stages took its criteria along, which 0.4.0 gave to the stage before it.
+        **dict.fromkeys(("underlined headings", "form: setext eq", "form: setext dash"), "asked about"),
+    }
+
+    def test_nothing_of_the_plans_0_4_0_read_is_gone(self) -> None:
+        """``plan_040.json`` holds what version 0.4.0 made of the corpus: the stages, their order and their criteria."""
+        with open(Path(__file__).with_name("plan_corpus.json"), encoding="utf-8") as handle:
+            corpus = json.load(handle)
+        with open(Path(__file__).with_name("plan_040.json"), encoding="utf-8") as handle:
+            before = json.load(handle)
+        self.assertGreater(len(before), 350)
+        self.assertLessEqual(set(self.CHANGED), set(before))
+        for entry in corpus:
+            if entry["name"] not in before or entry["name"] in self.CHANGED:
+                continue
+            with self.subTest(document=entry["name"]):
+                found = intake.detect(entry["text"], from_plan_flag=entry.get("plan_file", False))
+                self.assertEqual(found.mode, "PLAN")
+                ids = [stage.id for stage in found.stages]
+                old = [name for name, _ in before[entry["name"]]]
+                self.assertEqual([name for name in ids if name in old], old)
+                read = {text for stage in found.stages for text in stage.criteria}
+                self.assertEqual([text for _, criteria in before[entry["name"]] for text in criteria if text not in read], [])
+
     #: Titles of three words that are in no list, in several languages.
     STRANGE = ("Greenhouse shakedown week", "Ensayo de invernadero", "Probelauf im Gewächshaus", "Полевые испытания теплицы",
                "Essai sous serre", "Próba w szklarni", "Prova in serra", "Ensaio na estufa", "Випробування у теплиці",
@@ -1308,7 +1483,7 @@ class CorpusTest(unittest.TestCase):
         self.assertGreater(tried, 5000)
 
     #: Documents whose stages are the steps a table of steps speaks about, or that begin with something that has to be first.
-    STEPS: tuple[str, ...] = ()
+    STEPS: tuple[str, ...] = ("tool: table nogap",)
 
     @staticmethod
     def _middle(text: str, title: str, below: str) -> dict[str, str]:

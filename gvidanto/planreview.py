@@ -73,8 +73,8 @@ def wanted(state: dict[str, Any]) -> list[dict[str, str]]:
     """What the module itself knows a plan has to cover: ``id``, ``source`` and ``text``, in the order of the text.
 
     The supplied stages (``P1``) and their criteria (``P1-C1``), what was not
-    understood in the supplied text (``U1``), what the module read as text there
-    (``U2``, with ``kind``) and the owner's answers (``Q1``).
+    understood in the supplied text (``U1``), what the module read as text there or
+    found in no phase (``U2``, with ``kind``) and the owner's answers (``Q1``).
     """
     found: list[dict[str, str]] = []
     for stage in state["detection"].get("stages") or []:
@@ -84,6 +84,10 @@ def wanted(state: dict[str, Any]) -> list[dict[str, str]]:
     found += [{"id": item["id"], "source": "plan", "text": item["text"]} for item in planning.unread(state)]
     found += [{"id": item["id"], "source": "plan", "text": item["text"], "kind": item["kind"]}
               for item in planning.read_as_text(state)]
+    if state.get("plan"):
+        made = {entry: phase for phase, entry in planning.from_source(state, state["plan"]).items()}
+        found = [{**item, "text": f"{item['text']} (the plan makes the phase {made[item['id']]} of it)"}
+                 if item["id"] in made else item for item in found]
     questions = {item["id"]: item["text"] for item in state["questions"]}
     return [*found, *({"id": name, "source": "answer", "text": questions[name]} for name in answered(state))]
 
@@ -148,7 +152,7 @@ def validate_review(obj: Any, *, state: dict[str, Any]) -> dict[str, Any]:
     for item in wanted(state):
         if not any(_begins(row["requirement"], item["id"]) for row in rows):
             what = "answer to" if item["source"] == "answer" else "requirement"
-            what = {"section": "section", "cell": "missing cell"}.get(str(item.get("kind")), what)
+            what = {"section": "section", "cell": "missing cell", "unplaced": "part of the text in no phase"}.get(str(item.get("kind")), what)
             problems.append(f"report.coverage: the {what} {item['id']} is missing; start its row with {item['id']}")
     gaps = _gaps(problems, obj["gaps"], limit)
     marked = sum(1 for row in rows if row["status"] == "gap")
