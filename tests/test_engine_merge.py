@@ -1841,7 +1841,8 @@ class OutsideWaitTest(MergeScenario):
         self.assertTrue(reason.startswith(BLOCKS["wait_expired"].reason), reason)
         for part in (first["since"], first["deadline"], "endpoint_unavailable"):
             self.assertIn(part, reason)
-        self.assertIsNone(self.record()["waiting"])
+        # The end stays with it, so that the next look begins no second wait (D-129).
+        self.assertEqual(self.record()["waiting"]["deadline"], first["deadline"])
 
     def test_the_time_github_names_is_kept_when_a_rate_limit_comes_beside_blocked(self) -> None:
         """Review round 3 of P8, T2: the stop for an unread service names the time to stay away, here too."""

@@ -444,7 +444,9 @@ class Merging:
             event["retry_after"] = round(retry_after)
             reasons += f"; GitHub asks to wait {round(retry_after)} s before the next read"
         silence = self._only_silence(state, record, decision, observed)
-        accepted = silence is not None and self._answer_fits(state, answered, "checks_unreported", silence)
+        accepted = silence is not None and self._answer_fits(
+            state, answered, "checks_unreported", decision.head, silence
+        )
         if accepted:
             event["accepted"] = answered["n"]
         if decision.allowed or accepted:
@@ -463,7 +465,10 @@ class Merging:
             # rules would turn into a wait: the running wait is not replaced on half the facts. It
             # keeps its start and its deadline, and past the deadline it is the owner's, as ever.
             if seconds_between(waited["deadline"], now) >= 0:
-                return [*earlier, event, _outside_wait(state, record, waited["kind"], waited, now=now, detail=reasons)]
+                stopped = _outside_wait(state, record, waited["kind"], waited, now=now, detail=reasons)
+                if waited["kind"] == "checks":
+                    record["waiting"] = waited  # an outage begins no second wait: the next look finds this one over
+                return [*earlier, event, stopped]
             record["waiting"] = waited
             return [*earlier, event, _block(state, "gate_wait", now=now, detail=reasons, recheck=True)]
         kind = _wait_kind(codes)
@@ -503,9 +508,11 @@ class Merging:
         return [*earlier, event, _block(state, "gate_refused", now=now, detail=reasons, recheck=True, advice=advice)]
 
     @staticmethod
-    def _answer_fits(state: dict[str, Any], answered: dict[str, Any] | None, stop: str, seen: str) -> bool:
-        """Whether the owner's last answer is about exactly what is seen now: the same stop with the same facts."""
-        if answered is None or answered["stop"] != stop or not 0 < answered["n"] <= len(state["answers"]):
+    def _answer_fits(
+        state: dict[str, Any], answered: dict[str, Any] | None, stop: str, head: str | None, seen: str
+    ) -> bool:
+        """Whether the owner's last answer is about exactly what is seen now: the stop, the reviewed head, the facts."""
+        if answered is None or (answered["stop"], answered["head"]) != (stop, head) or not 0 < answered["n"] <= len(state["answers"]):
             return False
         return squeeze(redact(seen)) in state["answers"][answered["n"] - 1]["observation"]
 
@@ -514,8 +521,8 @@ class Merging:
     ) -> str | None:
         """What the remote results say when their silence is all that stands against a merge, else ``None``.
 
-        Silence is no result at all: nothing was reported, or every open item
-        is a workflow that has not started. It is never offered to the owner
+        Silence is no result at all: what was reported is good or skipped, and
+        every open item is a workflow that has not started. It is never offered to the owner
         beside a rule that requires a check, in a run started to require the
         checks of the target, or without agreed local checks that passed on
         this commit.
@@ -523,11 +530,8 @@ class Merging:
         codes, results = {item.code for item in decision.refusals}, observed.results
         if results is None or codes not in ({gate.CI_NOT_REPORTED}, {gate.CI_PENDING}):
             return None
-        if codes == {gate.CI_PENDING} and not all(
-            item.kind == "workflow_run" and item.detail.endswith("not started")
-            for item in results.items if item.state == "pending"
-        ):
-            return None
+        if not all(ciwait.not_started(item) or item.state == "success" for item in results.items):
+            return None  # something runs, failed, is missing or contradicts itself: that is no silence
         checked = record["verifications"][-1] if record["verifications"] else None
         if (
             not state["repo"]["push"] or observed.rules is None or observed.rules.required_checks
@@ -844,9 +848,12 @@ class Merging:
         record = state["execution"]["phases"][phase_id]
         number = record["merge"]["accepted"]
         accepted = number is not None and self._answer_fits(
-            state, {"stop": "checks_unreported", "n": number}, "checks_unreported",
+            state, {"stop": "checks_unreported", "n": number, "head": record["merge"]["head"]}, "checks_unreported",
+            decision.head,
             self._only_silence(state, record, decision, observed) or "\0",
         )
+        if decision.allowed:
+            record["merge"]["accepted"] = None  # a result came meanwhile: the merge no longer rests on the answer
         if not decision.allowed and not accepted:
             reasons = "; ".join(f"{item.code}: {item.text}" for item in decision.refusals)
             return (), f"a fact changed since the gate decided; {reasons}"
@@ -997,7 +1004,9 @@ class Merging:
         if results.outcome == ciwait.FAILURE:
             return [_block(state, "target_checks_failed", now=now, detail=f"{where}: {results.reason}", recheck=True)]
         unconfirmed = results.outcome in (ciwait.PENDING, ciwait.AMBIGUOUS)
-        accepted = unconfirmed and not required and self._answer_fits(state, answered, "target_unconfirmed", results.reason)
+        accepted = unconfirmed and not required and self._answer_fits(
+            state, answered, "target_unconfirmed", record["merge"]["head"], results.reason
+        )
         over = waited is not None and seconds_between(waited["deadline"], now) >= 0
         if unconfirmed and not required and not accepted and (over or results.outcome == ciwait.AMBIGUOUS):
             # Waiting longer brings nothing: the owner sees the facts once and decides. The wait keeps its

@@ -282,6 +282,12 @@ class OwnerActionTest(unittest.TestCase):
         self.assertTrue(found[0].endswith(
             f'gvidanto.py" answer --repo "${{CLAUDE_PROJECT_DIR}}" --session session-1 fix --revision 3 '
             f"--result-file {result} --json"))
+        # One answer does allow a merge, and the Manager says so instead of the opposite.
+        merging = {**inputs, "answer_choices": {"accept-unreported": "merged"}, "answer_args": {
+            "accept-unreported": ["answer", "accept-unreported", "--revision", "3", "--result-file", result, "--json"]}}
+        text = "\n".join(guide.for_action(make("ESCALATE", merging, phase_id="P1")))
+        self.assertNotIn("allows no merge", text)
+        self.assertIn("lets the pull request be merged without a remote result, once", text)
         # A command that cannot be trusted is not shown: the Manager builds none itself.
         inputs["answer_args"] = {"fix": ["answer", "fix; rm -rf .", "--json"]}
         lines = guide.for_action(make("ESCALATE", inputs, phase_id="P1"))

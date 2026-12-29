@@ -140,7 +140,7 @@ ANSWER_RESULT_NAME = "answer"
 RENEWAL_RESULT_NAME = "renew"
 
 #: What each answer of the owner does (P4-AC9). No answer approves a change,
-#: allows a merge, drops a finding or changes a right.
+#: drops a finding or changes a right; ``accept-unreported`` alone allows a merge.
 ANSWER_TEXT: Mapping[str, str] = {
     "fix": "The Implementer gets one more fix round for the open findings or the failed checks, which stay open. "
     "It may not dispute a finding in that round. If that round fails as well (a check fails, the review still "
@@ -169,9 +169,10 @@ NO_RUN_REASON = "there is no Gvidanto run in this project"
 
 #: How a request, a survey or a plan names workflow files of GitHub Actions.
 _WORKFLOW_WORDS = re.compile(
-    r"\.github/workflows|github[\s_-]+actions?\b|\bworkflow[\s_-]+(?:files?|ya?ml)\b|\bci(?:/cd)?\b"
-    r"|\bcontinuous[\s_-]+integration\b|\bpipelines?\b",
-    re.I,
+    # "CI" only in capitals: in lower case it is a word of several languages. A pipeline alone may carry data.
+    r"\bCI\b|(?i:\.github/workflows|github[\s_-]+actions?\b|\bworkflow[\s_-]+(?:files?|ya?ml)\b"
+    r"|\bcontinuous[\s_-]+integration\b|\b(?:ci|cd|build|deploy(?:ment)?)[\s/_-]+pipelines?\b"
+    r"|\bpipelines?[\s_-]+(?:(?:for|to)[\s_-]+(?:the[\s_-]+)?)?(?:ci|build|deploy(?:ment)?)\b)"
 )
 _TRANSPORT_HELPER = re.compile(r"^[A-Za-z0-9+.-]+::")
 # What an argument handed to the Manager may consist of. A value that does
@@ -1851,8 +1852,9 @@ class Engine(recovering.Recovery, Merging, Closing, Renewing, Rounds):
         recorded and applied in one save; anything that does not fit (no
         such stop, another stop, a stale revision, an unknown choice, a
         paused run, another manager's lease) is refused before a byte
-        changes. No answer approves a change, allows a merge, drops a finding
-        or changes a right.
+        changes. No answer approves a change, drops a finding or changes
+        a right, and one allows a merge: ``accept-unreported`` lets a reviewed
+        head be merged without a remote result.
         """
         if not isinstance(choice, str) or choice not in ANSWER_CHOICES:
             raise ValidationError(
@@ -1914,7 +1916,8 @@ class Engine(recovering.Recovery, Merging, Closing, Renewing, Rounds):
         if choice in ("accept-unconfirmed", "accept-unreported"):
             # It counts for the look that follows and for no other: that look takes it out of the record, whatever
             # it finds. The wait keeps its deadline, so that no new one begins when the look cannot use it.
-            record["accepted"] = {"stop": code, "n": number}
+            merged = record["merge"]["head"] if record["merge"] is not None else record["head_sha"]
+            record["accepted"] = {"stop": code, "n": number, "head": merged}
             new["wait"] = None
             new["counters"].pop("recheck", None)
         elif choice == "fix":

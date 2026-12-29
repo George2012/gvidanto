@@ -236,7 +236,8 @@ _MERGE_KEYS = {"head", "base", "method", "merge_sha", "merged_at", "external", "
 #: phase recorded without them.
 _POST_MERGE_KEYS = {"status", "target_sha", "file", "at", "checks", "reason", "target_checks"}
 #: An answer that sets aside a missing result: it counts for the look right after it and for no other.
-_ACCEPTED_KEYS = {"stop", "n"}
+#: ``head`` is the reviewed head it was given for.
+_ACCEPTED_KEYS = {"stop", "n", "head"}
 _WAIT_KEYS = {"state", "since", "observation", "next_step", "wake", "actor", "deadline"}
 _OPERATION_KEYS = {
     "key", "kind", "phase_id", "intent", "status", "result", "error", "attempts", "intended_at", "finished_at",
@@ -737,8 +738,9 @@ def _check_phase_exec(problems: list[str], where: str, item: Any) -> None:
         problems.append(f"{where}.accepted: expected null or an object with {', '.join(sorted(_ACCEPTED_KEYS))}")
     elif accepted is not None and (
         accepted["stop"] not in ("target_unconfirmed", "checks_unreported") or not _is(accepted["n"], int) or accepted["n"] < 1
+        or not isinstance(accepted["head"], str)
     ):
-        problems.append(f"{where}.accepted: expected the stop and the number of an answer")
+        problems.append(f"{where}.accepted: expected the stop, the number of an answer and the head it is about")
     if item["review_limit"] is not None and (not _is(item["review_limit"], int) or item["review_limit"] < 1):
         problems.append(f"{where}.review_limit: expected null or a number from 1")
     technical = item["technical"]

@@ -741,8 +741,8 @@ class ExecutionTest(Base):
             ("routing", "simple", ".routing:"),
             ("review_limit", 0, ".review_limit:"),
             ("accepted", True, ".accepted:"),
-            ("accepted", {"stop": "loop", "n": 1}, ".accepted:"),
-            ("accepted", {"stop": "checks_unreported", "n": 0}, ".accepted:"),
+            ("accepted", {"stop": "loop", "n": 1, "head": "a" * 40}, ".accepted:"),
+            ("accepted", {"stop": "checks_unreported", "n": 0, "head": "a" * 40}, ".accepted:"),
         )
         for key, bad, fragment in cases:
             with self.subTest(key=key, bad=bad):

@@ -59,6 +59,12 @@ class ReadTest(unittest.TestCase):
             with self.subTest(odd=odd):
                 self.assertIsNone(triggers.read(f"on:\n  push:\n    tags: ['v*'] # c{odd}  pull_request:\n"))
 
+    def test_a_filter_without_a_value_is_unclear(self) -> None:
+        for nothing in ("null", "Null", "NULL", "~", "[null]", "\n      - null", "[main, ~]"):
+            with self.subTest(nothing=nothing):
+                self.assertEqual(triggers.read(f"on:\n  push:\n    branches: {nothing}\n"), {"push": None})
+        self.assertEqual(triggers.read("on:\n  push:\n    branches: 'null'\n"), {"push": {"branches": ["null"]}})
+
     def test_one_unclear_event_leaves_the_others_known(self) -> None:
         found = triggers.read("on:\n  push:\n    tags: *all\n  pull_request:\n" + JOBS)
         self.assertEqual(found, {"push": None, "pull_request": {}})
@@ -114,7 +120,7 @@ class PatternTest(unittest.TestCase):
                         if says == YES or (says == MAYBE and fits):
                             taken = not sign
                     outcomes.add(taken)
-                wanted = MAYBE if len(outcomes) == 2 else YES if outcomes == {True} else NO
+                wanted = MAYBE if len(outcomes) == 2 or all(sign for sign, _ in combination) else YES if outcomes == {True} else NO
                 patterns = [sign + samples[says][at] for at, (sign, says) in enumerate(combination)]
                 for event, branch, target in (("push", "main", None), ("pull_request", "x", "main")):
                     with self.subTest(event=event, patterns=patterns):
