@@ -99,6 +99,20 @@ class SectionsTest(Scenario):
         path.write_text(json.dumps(stored), encoding="utf-8")
         return self.step()
 
+    def test_a_heading_beside_the_phases_nobody_knows_is_named_first_and_nothing_is_recommended(self) -> None:
+        """"## Harvest" says nothing about being done, so only the owner can tell whether it is a phase."""
+        soil, planting = "## Phase 1: Soil\n\nDig.\n\n", "## Phase 2: Planting\n\nSow.\n\n"
+        for text, line in ((f"{soil}## Harvest\n\nCut.\n\n{planting}", 5), (f"{soil}{planting}## Harvest\n\nCut.\n", 9)):
+            with self.subTest(line=line):
+                self.setUp()
+                question = self.asked(self.supplied(text))
+                self.assertIsNone(question["recommended"])
+                self.assertIn(f"Maybe phases of their own, read as text now:\n  line {line}: \"## Harvest\"", question["text"])
+                self.assertIn("split", [option["id"] for option in question["options"]])
+        self.setUp()  # the usual sections of a plan are no doubt
+        question = self.asked(self.supplied(f"{soil}{planting}## Risks\n\nRain.\n\n## Notes\n\nWater is dear.\n"))
+        self.assertEqual(question["recommended"], "right")
+
     def test_the_middle_phase_is_asked_about_and_keeps_its_place_and_criteria(self) -> None:
         cases = ((FIELD, "Final phase: Launch", "P2"), (STRANGE, "Phase 3: Launch", "P3"), (STRANGE, "Phase 2: Launch", "P2"))
         for mode in ("auto", "fixed"):

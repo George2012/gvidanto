@@ -142,6 +142,8 @@ def _choices(state: dict[str, Any], made: reading.Reading, kept: dict[str, Any])
         return options, "text"
     if lines and any(map(made.judged, lines)):
         return options, "split"
+    if made.marked and set(made.marked) <= made.sections:
+        return options, None  # a heading beside the phases with a name nobody knows: only the owner can say what it is
     if made.marked:
         return options, "split" if lines else None
     return options, None if made.doubtful() else "right"

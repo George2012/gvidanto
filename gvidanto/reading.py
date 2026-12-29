@@ -283,6 +283,7 @@ class Reading:
     kept: list[dict[str, Any]]  # what the plan itself has to answer: lines among the criteria that are none, open cells
     source: str = ""
     group: list[int] = field(default_factory=list)  # where nothing was recognised: the lines of one form
+    sections: set[int] = field(default_factory=set)  # marked only as headings beside the ones of the phases
 
     def units(self, given: Given | None = None) -> tuple[list[tuple[Part, list[Unit]]], list[Unit]]:
         """The lines of every phase that are neither title nor criterion, and the ones outside."""
@@ -651,6 +652,13 @@ def read(text: str, *, file: bool, found: intake.Detection | None = None, propos
                 marked.setdefault(number, None)
     for number in _say_when(made, given):
         marked.setdefault(number, None)
+    levels = {lines[number - 1].level for number in starts if lines[number - 1].kind == "heading"}
+    for row in lines[min(starts):]:  # "## Harvest" beside "## Phase 2: Planting": a sibling, or a section nobody knows
+        if row.kind == "heading" and row.level in levels and row.number not in starts | set(marked) and row.number in given.left:
+            name = row.words.strip("#*_: ")
+            if name and not intake.is_usual_section(name) and CRITERIA.match(name) is None:
+                marked[row.number] = None
+                made.sections.add(row.number)
     return made
 
 

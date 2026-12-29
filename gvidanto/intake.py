@@ -470,7 +470,7 @@ def _says(stage: str, parts: list[_Part], judged: bool) -> tuple[dict[str, Any] 
         return None, ()
     lead = parts[0]
     plain = lead.lead and lead.kind == "text" and (
-        (bold := _BOLD.match(_bare_start(lead.lines[0].content))) is None or _is_neutral(bold.group(2).rstrip(":： ")))
+        (bold := _BOLD.match(_bare_start(lead.lines[0].content))) is None or is_usual_section(bold.group(2).rstrip(":： ")))
     size = sum(len(text) + 3 for part in parts for text in part.texts)
     if size <= SAYS_FULL and (
         plain and len(parts) == 1
@@ -1460,7 +1460,7 @@ def _read_criteria(
             continue
         if line.kind == "heading":
             state.group(plain.rstrip(":： "), firm=True)
-            if _is_neutral(plain.rstrip(":： ")) and not state.quiet:
+            if is_usual_section(plain.rstrip(":： ")) and not state.quiet:
                 state.used.add(line.number)
         elif line.kind == "list":
             state.add(line, line.content)
@@ -1604,7 +1604,7 @@ def _parents_of_steps(lines: list[_Line]) -> list[_Line]:
     for line in marked:
         line.marker, line.step = None, True
     chosen = [line for line in lines[parents[0].number - 1:parents[-1].number]
-              if line.kind == "heading" and line.level == level and not _is_neutral(_name_of(line))]
+              if line.kind == "heading" and line.level == level and not is_usual_section(_name_of(line))]
     used: set[str] = set()
     for line in chosen:
         _mark_as_candidate(line, "heading")
@@ -1872,7 +1872,7 @@ def _resolve_overviews(lines: list[_Line], form: _Form) -> None:
                 found[row.number], after = stages[place][0], place + 1
         if 2 * len(found) < len(rows) or len(found) < 2:
             continue
-        times = _is_neutral(under[head]) or _HEADER_WORD.search(under[head]) is not None or len(rows) == len(stages)
+        times = is_usual_section(under[head]) or _HEADER_WORD.search(under[head]) is not None or len(rows) == len(stages)
         for row in rows:
             mark = row.marker or row.candidate
             assert mark is not None
@@ -2052,7 +2052,7 @@ def _between(lines: list[_Line], found: _Found, chosen: list[_Line], key: tuple[
     more = []
     for line in row[marks[0]:marks[-1] + 1] if marks else []:
         name = _clean_title(_NUMBERING.sub("", _bare_start(_unbold(line.content)[0])))
-        if line.number in picked or line.marker is not None or line.step or not name or _is_neutral(name) or (
+        if line.number in picked or line.marker is not None or line.step or not name or is_usual_section(name) or (
             _CRITERIA.search(name) or REPRODUCE.search(name)
         ):
             continue
@@ -2070,7 +2070,7 @@ def _beside(lines: list[_Line], unsure: list[_Line]) -> list[_Line]:
         line for line in lines
         if line.kind == "heading" and line.level in levels and line.level > 1 and line.marker is None
         and line.number not in picked and not _is_label(line) and not REPRODUCE.search(line.content)
-        and not _is_neutral(_clean_title(_NUMBERING.sub("", _bare_start(line.content))))
+        and not is_usual_section(_clean_title(_NUMBERING.sub("", _bare_start(line.content))))
     ]
 
 
@@ -2162,7 +2162,7 @@ def _candidates(lines: list[_Line], found: _Found) -> list[_Line]:
         if line.kind == "text" and not bold:
             continue
         name = _name_of(line)
-        if _is_neutral(name) and not _is_name(name, STRONG_NAMES | WEAK_NAMES):
+        if is_usual_section(name) and not _is_name(name, STRONG_NAMES | WEAK_NAMES):
             continue  # "Next steps" names no step
         kind = "line" if line.kind == "text" else line.kind
         phrase = named(line, content, kind)
@@ -2233,7 +2233,7 @@ def _unnamed(lines: list[_Line], found: _Found) -> list[_Line]:
         ):
             name = _name_of(line)
             if name and not _is_label(line) and _inline_criterion(line) is None and not REPRODUCE.search(name):
-                if not _is_neutral(name) or line.tail is not None:
+                if not is_usual_section(name) or line.tail is not None:
                     held.append(line)
                     behind += [line] if joined else []
     chosen = sorted({line.number: line for line in chosen}.values(), key=lambda line: line.number)
@@ -2298,7 +2298,7 @@ def _mark_as_candidate(line: _Line, kind: str) -> None:
     line.candidate = _Marker(kind, line.level, None, _name_id(head) or f"L{line.number}", head, "" if is_open(name) else name, False)
 
 
-def _is_neutral(name: str) -> bool:
+def is_usual_section(name: str) -> bool:
     """Whether a title is the usual name of a section of text: "Risks", "Goals and non-goals"."""
     folded = name.casefold().strip()
     return folded in SECTIONS or all(part in SECTIONS for part in _TITLE_AND.split(folded))
@@ -2456,7 +2456,7 @@ def _sections(
         apart = heading and not inside and not within
         section = _Section(line, name, _direct(lines, place, own, floor=level if kind == "heading" else line.level) if heading else (
                                _direct(lines, place, stops)), apart, middle,
-                           neutral=_is_neutral(name) or REPRODUCE.search(name) is not None, inner=inside)
+                           neutral=is_usual_section(name) or REPRODUCE.search(name) is not None, inner=inside)
         if _pure_label(section) or _inline_criterion(line) is not None:
             continue
         sections.append(section)
@@ -2597,7 +2597,7 @@ def _named_line(lines: list[_Line], before: _Line, after: _Line) -> _Line | None
     found = [line for line in lines[before.number:after.number - 1]
              if line.kind == "text" and not line.indent and lines[line.number - 2].kind == "blank" and not line.content.startswith(">")
              and (said := re.match(r"([^:：.!?|]{2,80})[:：]\s*\S", line.content)) is not None and _inline_criterion(line) is None
-             and len(said.group(1).split()) <= TITLE_WORDS and not _is_neutral(_clean_title(said.group(1)))]
+             and len(said.group(1).split()) <= TITLE_WORDS and not is_usual_section(_clean_title(said.group(1)))]
     return found[0] if len(found) == 1 else None
 
 
@@ -2650,7 +2650,7 @@ def _holds_work(section: _Section, *, bare: bool) -> str | None:
     usual = False  # below a usual name of a part that is text
     for line in section.lines:
         if line.kind == "heading" or line.kind == "text" and (_short_label(line) is not None or len(line.content) < 40):
-            usual = _is_neutral(_name_of(line)) or usual and line.kind == "text"
+            usual = is_usual_section(_name_of(line)) or usual and line.kind == "text"
         if usual:
             continue
         if line.kind == "list":
@@ -2859,14 +2859,14 @@ def _plan_rows(lines: list[_Line]) -> list[_Line]:
     for index, place in enumerate(heads):
         head = lines[place]
         last = _name_of(head).split()[-1:]
-        if not last or last[0].casefold() not in _HEADER_FAMILY or " " in _name_of(head) and _is_neutral(_name_of(head)):
+        if not last or last[0].casefold() not in _HEADER_FAMILY or " " in _name_of(head) and is_usual_section(_name_of(head)):
             continue  # "Next steps" is a section of text
         end = next((later for later in heads[index + 1:] if lines[later].level <= head.level), len(lines))
         if all(line.kind == "blank" for line in lines[place + 1:end]):  # nothing below it: the sections after it
             end = next((later for later in heads[index + 1:] if lines[later].level < head.level), len(lines))
         below = [line for line in lines[place + 1:end] if line.kind == "heading"]
         level = min((line.level for line in below), default=0)
-        parts.append([line for line in below if line.level == level and not _is_label(line) and not _is_neutral(_name_of(line))])
+        parts.append([line for line in below if line.level == level and not _is_label(line) and not is_usual_section(_name_of(line))])
         titles = [spot for spot in range(place + 1, end) if lines[spot].kind == "text" and not lines[spot].indent and (
             _title_kind(lines, spot, plain=True, bold_too=True))]
         items = [line for line in lines[place + 1:end] if line.kind == "list"]
@@ -2891,7 +2891,7 @@ def _plan_rows(lines: list[_Line]) -> list[_Line]:
     parts += [rows for rows in tables.values() if all(row.counted for row in rows)]
     for row in parts:
         chosen = [line for line in row if line.marker is None and not line.step and (
-            line.fallback or _name_of(line) and not _is_neutral(_name_of(line)))]
+            line.fallback or _name_of(line) and not is_usual_section(_name_of(line)))]
         if len(chosen) >= 2 and len({(line.fallback or _name_of(line)).casefold() for line in chosen}) == len(chosen):
             for line in chosen:
                 if line.fallback:
@@ -2917,7 +2917,7 @@ def _plan_headings(lines: list[_Line], found: _Found) -> list[_Line]:
     stops = {line.number for line in headings}
     for level, row in sorted(rows.items()):
         fit = [line for line in row if line.number in found.marks or line.marker is None and not line.step
-               and _name_of(line) and not _is_neutral(_name_of(line)) and not _is_label(line)
+               and _name_of(line) and not is_usual_section(_name_of(line)) and not _is_label(line)
                and not REPRODUCE.search(line.content)]
         if len(fit) < 2:
             continue
@@ -3534,7 +3534,7 @@ def detect(text: str, *, from_plan_flag: bool = False, once_more: bool = True) -
                           for section, _ in draft.sections for line in section}
         for unit in _not_placed([unit for unit in units if min(own) < unit.line < max(own) and unit.line not in passed_by],
                                 _given_back(found), told, unread):
-            if unit.head or lines[unit.line - 1].passed is not None or _is_neutral(_name_of(lines[unit.line - 1])):
+            if unit.head or lines[unit.line - 1].passed is not None or is_usual_section(_name_of(lines[unit.line - 1])):
                 continue
             # No rule knows this form, and it stands among the stages.
             made = f"L{unit.line}" if f"L{unit.line}" not in names else f"L{unit.line}-x"
