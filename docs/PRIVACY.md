@@ -215,7 +215,8 @@ limit is recorded by the Manager or by you.
   run is kept there, and of a phase branch when a run is continued in
   another checkout or when somebody else pushed to it; in a shallow clone,
   a single commit of the run, or more of the history of those three branches,
-  when the run cannot go on without it; `push` of the branches of a run.
+  when the run cannot go on without it (the clone may then no longer be
+  shallow, for all of its branches); `push` of the branches of a run.
 - `gh api` sends REST requests to the GitHub host named by the URL of your
   remote `origin`: github.com, or your GitHub Enterprise host. It reads the
   repository, its branches and their rules, pull requests, reviews, checks,
@@ -306,9 +307,20 @@ issue, release or setting, and it deletes nothing there.
   a program by an absolute path, or do not use one in a repository you run
   Gvidanto in.
 - A request, plan, answer or report that looks like it holds a GitHub token,
-  an authorization value or a password inside a URL is refused, and such text
-  in command output is masked before it is stored. Other kinds of secret are
-  not recognised: do not put secrets into a task.
+  an access key id of AWS, an authorization value (also a long value after
+  the word `Bearer`) or a password inside a URL is refused, and such text in
+  command output is masked before it is stored.
+- A literal value of 8 to 500 characters behind a name like `password`,
+  `api_key`, `client_secret` or `access_token` (`password = "..."`,
+  `api_key: ...`) may be an example, so it refuses nothing. It is masked in the
+  stored request, in the stored copy of your plan file, in answers, findings
+  and command output, and you are told when that happened at the start. It is
+  recognised only when it has a digit (in quotes, a digit or a sign such as
+  `!`), and without quotes after a colon only at the end of a line. A value made
+  of letters alone, a placeholder (`<...>`, `${...}`, `changeme`, `xxxx`) and a
+  call or a variable stay as they are. The plan the Planner writes and the
+  commands of the checks are stored as written.
+- Other kinds of secret are not recognised: do not put secrets into a task.
 
 ## What is stored on your machine
 

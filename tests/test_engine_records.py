@@ -146,6 +146,19 @@ class CutOffJournalTest(Scenario):
         self.assertEqual([item["saves"] for item in self.events("journal_gap")], [1])
 
 
+    def test_a_journal_without_numbers_and_revisions_is_not_judged(self) -> None:
+        self.start()
+        path = self.store().project_dir(self.state()["project_id"]) / "events.jsonl"
+        lines = [json.loads(line) for line in path.read_bytes().splitlines()]
+        path.write_bytes(b"".join(json.dumps(
+            {key: value for key, value in line.items() if key not in ("seq", "revision", "v")}).encode() + b"\n"
+            for line in lines))
+        state = self.state()
+        state = self.store().save(state, expected_revision=state["revision"], events=[{"event": "observed"}])
+        self.store().save(state, expected_revision=state["revision"], events=[{"event": "observed"}])
+        self.assertEqual(self.events("journal_gap"), [])
+
+
 class CutOffBranchTest(Scenario):
     """On a service branch the state and its entries are one commit; the copy in the checkout is made after it."""
 
@@ -212,6 +225,25 @@ class SuppliedPlanOnABranchTest(Scenario):
         result = self.begin()
         write(self.project / "docs" / "plan.md", PLAN_FILE + "\n## Phase 3: More\n")
         self.assertEqual(self.submit(result, source_plan_payload()).action["action"], "SHOW_PLAN")
+
+    def test_the_value_of_a_password_is_masked_in_the_copy_and_said_once(self) -> None:
+        value = "hunter" + "22x"
+        plan = self.project / "docs" / "plan.md"
+        text = PLAN_FILE.replace("## Phase", f'The test account has password = "{value}".\n\n## Phase', 1)
+        write(plan, text)
+        result = self.start(f"Carry out the plan in docs/plan.md, api_key: {value}", plan_file="docs/plan.md",
+                            store="branch", grants=self.grants)
+        self.assertIn("In the request and the copy of the plan file a value", result.action["inputs"]["masked_notice"])
+        name = f"projects/{result.state['project_id']}/source-plan.md"
+        self.assertIn('password = "[redacted]"', self.git(self.origin, "show", f"gvidanto/_state/main:{name}"))
+        for path in sorted(item for item in self.root.rglob("*") if item.is_file() and "run/tree" not in item.as_posix()):
+            if path.name != "plan.md":  # the clean copy of the project is the project's own file
+                self.assertNotIn(value.encode(), path.read_bytes(), path)
+        self.assertNotIn("masked_notice", self.step().action["inputs"])
+        copy = self.root / name
+        copy.unlink()
+        self.engine()._ensure_source_plan(self.state())
+        self.assertNotIn(value, copy.read_text(encoding="utf-8"))
 
     def test_a_run_of_an_earlier_version_gets_its_copy_from_the_identical_file_or_says_what_is_missing(self) -> None:
         create = LocalStore.create
