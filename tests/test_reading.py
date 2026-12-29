@@ -132,7 +132,7 @@ class RecommendedTest(unittest.TestCase):
                 self.assertEqual(asked["recommended"], "right")
 
     def test_a_request_is_split_only_with_a_criterion(self) -> None:
-        self.assertEqual(question("- P1: login fails\n- P2: typo in the footer\n", file=False)["recommended"], "text")
+        self.assertEqual(question("- P1: login fails\n- P2: typo in the footer\n", file=False)["recommended"], None)
         self.assertIn(question("- P1: login. Done when: it works\n- P2: typo. Done when: it is gone\n", file=False)["recommended"], ("split", "right"))
 
     def test_of_a_plan_file_and_its_request_every_word_is_shown(self) -> None:

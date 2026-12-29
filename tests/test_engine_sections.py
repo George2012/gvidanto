@@ -11,11 +11,12 @@ import json
 import unittest
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 import _support  # noqa: F401
-from _engine_support import Scenario, real_git, setUpModule, survey_payload, write  # noqa: F401
+from _engine_support import Scenario, plan_payload, real_git, setUpModule, survey_payload, write  # noqa: F401
 
-from gvidanto import briefs, intake, planreview, scripted, survey
+from gvidanto import briefs, intake, planreview, reading, scripted, survey
 from gvidanto.errors import ValidationError
 from gvidanto.state import phase_exec, validate_state
 
@@ -440,15 +441,19 @@ class SectionsTest(Scenario):
                      "Fix the bug.\n\nSteps to reproduce:\nStep 1: open the page\nStep 2: click save\nStep 3: nothing happens\n",
                      "Fix it.\n1. Open the page\n2. Click save\nExpected: saved\n", "In phase 2 of the rollout we saw errors. Fix the login.",
                      "# Feature\n\n## Goal\nx\n\n## Requirements\n- a\n- b\n\n## Acceptance criteria\n- c\n",
-                     # the numbered stage stands at the beginning of the line, or the request is no plan
-                     "- Soil (phase 1). Done when: a\n- Planting (phase 2). Done when: b\n",
-                     "The build has 3 stages: lint, test, deploy. Make lint faster.", "1. Dark mode. Done when: contrast passes\n2. Export. Done when: file opens\n"):
+                     "The build has 3 stages: lint, test, deploy. Make lint faster."):
             with self.subTest(text=text):
                 self.setUp()
                 result = self.submit(self.start(text), survey_payload())
                 self.assertFalse([item for item in result.action["inputs"]["questions"] if item["id"].startswith("M-")])
+        # Parts that each have a criterion of their own may be phases, wherever their number stands and also without one.
+        for text in ("- Soil (phase 1). Done when: a\n- Planting (phase 2). Done when: b\n",
+                     "1. Dark mode. Done when: contrast passes\n2. Export. Done when: file opens\n", "- Soil. Hotovo: a\n- Planting. Hotovo: b\n"):
+            with self.subTest(text=text):
+                self.setUp()
+                self.asked(self.submit(self.start(text), survey_payload()))
 
-    #: Requests that are no plans. The last two number a line like a stage, so the module asks and recommends "no phases".
+    #: Requests that are no plans. Three number their lines like stages ("Chapter 1", "P1", "Sprint 12"), so the module asks.
     ORDINARY = (
         "Add a dark mode", "Fix the login bug: it fails on Safari.\n\nSteps to reproduce:\n1. open\n2. click\n3. see error",
         "Wish list:\n- dark mode\n- export to CSV\n- faster search",
@@ -473,7 +478,80 @@ class SectionsTest(Scenario):
                 self.setUp()
                 result = self.submit(self.start(text), survey_payload())
                 found = [item["recommended"] for item in result.action["inputs"]["questions"] if item["id"].startswith("M-")]
-                self.assertEqual(found, ["text"] if place >= len(self.ORDINARY) - 2 else [])
+                self.assertEqual(found, [None] if any(name in text for name in ("- P1:", "Sprint 13", "Chapter 2")) else [])
+
+    #: A plan of three stages pasted as the request: label, small labels, and whether the module knows the word for "done".
+    PASTED = (("Phase {}", "Tasks", "Done when", True), ("Release {}", "Tasks", "Done when", True), ("Sürüm {}", "Görevler", "Bitti sayılır", False),
+              ("Toleo {}", "Kazi", "Imekamilika", False), ("გამოშვება {}", "ამოცანები", "მზადაა", False), ("வெளியீடு {}", "பணிகள்", "முடிந்தது", False),
+              ("第{}弾", "作業", "完了", False), ("إطلاقة {}", "مهام", "انتهى", False))
+    STAGES = (("Soil", "Dig the beds", "beds are dug"), ("Planting", "Sow the seeds", "seeds are in"), ("Harvest", "Cut the crop", "crop is counted"))
+
+    def pasted(self, label: str, tasks: str, done: str) -> Any:
+        """The question about the pasted plan, asked before anything is planned."""
+        text = "\n".join(f"## {label.format(number)}: {name}\n\n{tasks}:\n- {task}\n\n{done}:\n- {criterion}\n"
+                         for number, (name, task, criterion) in enumerate(self.STAGES, start=1))
+        result = self.start(text)
+        result = self.submit(result, survey_payload()) if result.action["action"] == "SURVEY" else result
+        question = self.asked(result)
+        for word in (word for stage in self.STAGES for word in stage):
+            self.assertIn(word, question["text"])
+        self.assertNotEqual(question["recommended"], "text")
+        return result
+
+    def test_a_pasted_plan_is_asked_about_whatever_its_stages_are_called(self) -> None:
+        """"Release 1" to "Release 3" with a plan of the first stage alone went to the check of the plan; "Phase" was asked about."""
+        for label, tasks, done, known in self.PASTED:
+            with self.subTest(label):
+                self.setUp()
+                result = self.pasted(label, tasks, done)
+                options = [option["id"] for option in self.asked(result)["options"]]
+                result = self.say(result, *(["right"] if "right" in options else ["split", "right"]))
+                stages = result.action["inputs"]["stages"]
+                self.assertEqual([stage["title"].split(": ")[-1] for stage in stages], ["Soil", "Planting", "Harvest"])
+                self.assertEqual([stage["criteria"] for stage in stages], [[criterion] if known else [] for _, _, criterion in self.STAGES])
+                answers = [item["id"] for item in self.state()["questions"] if not item["id"].startswith("M-")]
+                right = {**self.planned(stages), "coverage": [
+                    {"requirement": f"{name}: as answered", "phase": stages[0]["id"], "criteria": [f"{stages[0]['id']}-AC1"]} for name in answers]}
+                for keep in ([0], [0, 1], [0, 2], [1, 2], [1, 0, 2]):
+                    wrong = {**right, "phases": [right["phases"][place] for place in keep]}
+                    self.assert_refused(ValidationError, lambda: self.submit(result, wrong), "stage")
+                if known:
+                    moved = json.loads(json.dumps(right))
+                    moved["phases"][0]["criteria"], moved["phases"][1]["criteria"] = (
+                        [{**item, "id": f"{phase['id']}-AC1"} for item in other["criteria"]]
+                        for phase, other in ((moved["phases"][0], moved["phases"][1]), (moved["phases"][1], moved["phases"][0])))
+                    self.assert_refused(ValidationError, lambda: self.submit(result, moved), "criterion")
+                self.assertEqual(self.submit(result, right).action["action"], "PLAN_REVIEW")
+
+    def test_a_goal_with_several_parts_is_answered_part_by_part(self) -> None:
+        """No rule can say that a text holds no plan: the check of the plan has to say where each line of it went."""
+        result = self.answer(self.submit(self.start("First we dig the beds.\nThen we sow.\nAt last we cut the crop.\n"), survey_payload()))
+        self.assertEqual(result.action["action"], "PLAN")
+        entry, = self.state()["detection"]["unread"]
+        self.assertEqual((entry["parts"], entry["place"]), (3, "request"))
+        self.assertIn("At last we cut the crop", self.brief(result))
+        result = self.submit(result, plan_payload())
+        report = scripted.plan_review(result.action["inputs"])
+        self.assertIn(entry["id"], json.dumps(report))
+        for row in report["coverage"]:
+            row["note"] = "all good"
+        self.assert_refused(ValidationError, lambda: self.submit(result, report), "not named: (1), (2), (3)")
+
+    def test_an_unlisted_label_in_the_other_plan_modes(self) -> None:
+        """``generated`` asks nothing, so the check of the plan answers every line; ``fixed`` takes the plan and asks."""
+        text = "".join(f"## Release {number}\n\n- {task}\n\n" for number, (_, task, _) in enumerate(self.STAGES, start=1))
+        result = self.submit(self.start(text, plan_mode="generated"), survey_payload())
+        self.assertFalse([item for item in result.action["inputs"]["questions"] if item["id"].startswith("M-")])
+        self.assertEqual([item["parts"] for item in self.state()["detection"]["unread"]], [6])
+        self.setUp()
+        self.asked(self.submit(self.start(text, plan_mode="fixed"), survey_payload()))
+
+    def test_a_run_that_was_not_asked_by_an_earlier_version_is_asked_before_its_plan(self) -> None:
+        text = "".join(f"## Release {number}\n\n- {task}\n\n" for number, (_, task, _) in enumerate(self.STAGES, start=1))
+        with mock.patch.object(reading, "speaks_of_stages", return_value=False):
+            self.answer(self.submit(self.start(text), survey_payload()))
+        self.assertIsNone(self.state()["detection"]["reading"])
+        self.assertIn("## Release 3", self.asked(self.step())["text"])
 
     def beside(self, request: str, text: str, advice: Any = None) -> Any:
         """The question about a plan file whose request says more than to carry it out: every line of both stands in it."""

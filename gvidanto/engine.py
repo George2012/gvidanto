@@ -1064,7 +1064,7 @@ class Engine(recovering.Recovery, Holding, PlanFlow, Evidence, Merging, Updating
         try:
             plan_mode = resolved.planning()
             found, source_text = planflow.read_plan(wanted["text"], plan_text)
-            detection = planflow.choose(found, plan_mode["mode"], explicit=plan_mode["explicit"])
+            detection = planflow.choose(found, plan_mode["mode"], explicit=plan_mode["explicit"], text=source_text)
             now = self.clock()
             project_id = wanted["project"] or make_project_id(wanted["text"], now)
             if self.store.exists(project_id) or project_id in self.store.read_index()["archived"]:

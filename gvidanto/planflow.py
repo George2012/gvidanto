@@ -42,7 +42,7 @@ def read_plan(text: str, plan_text: str | None) -> tuple[intake.Detection, str]:
     return intake.detect(source, from_plan_flag=plan_text is not None), source
 
 
-def choose(found: intake.Detection, mode: str, *, explicit: bool) -> intake.Detection:
+def choose(found: intake.Detection, mode: str, *, explicit: bool, text: str = "") -> intake.Detection:
     """The input mode of a run under the plan mode of its settings (``auto``, ``fixed``, ``generated``)."""
     if mode == "generated" and found.recommended == "text":
         # Steps that most likely reproduce a defect are no input of a plan as stages; they stay in the request.
@@ -57,7 +57,7 @@ def choose(found: intake.Detection, mode: str, *, explicit: bool) -> intake.Dete
     if mode == "generated":
         return dataclasses.replace(found, stages=found.alternative, ambiguous=[], alternative=[],
                                    unread=found.alternative_unread, alternative_unread=[])
-    if mode == "fixed" and explicit and not found.stages and not found.alternative:
+    if mode == "fixed" and explicit and not found.stages and not found.alternative and not reading.speaks_of_stages(text):
         raise ValidationError(
             "the plan mode fixed keeps the stages of a supplied plan, and this request marks none; nothing was started",
             problems=["request.plan_mode: give a plan with stages, or leave the option out"],
@@ -80,12 +80,16 @@ def with_reading(found: intake.Detection, text: str, *, file: bool, mode: str = 
     the owner said that its reading is right; until then the reading is a
     proposal. A plan ``file`` is always shown, also when nothing in it was
     recognised as a phase, and so is a request that names numbered stages in
-    two lines or more. Any other request is a goal, and ``reading`` is ``None``.
+    two lines or more, or that repeats a form whatever its parts are called.
+    Any other request is a goal, and ``reading`` is ``None``: the check of
+    the plan then has to say where every line of it went.
     """
     stored = found.to_dict()
     supplied = found.mode == "PLAN"
     if mode == "generated" or not (supplied or found.ambiguous or file or reading.speaks_of_stages(text)):
-        return {**stored, "reading": None}  # a goal; or the plan mode is generated, and the phases are only its input
+        if not stored.get("unread") and not stored.get("stages"):  # every line of it is answered in the check of the plan
+            stored["unread"] = intake.with_unread([], reading.goal_entries(text))
+        return {**stored, "reading": None}  # or the plan mode is generated, and the phases are only its input
     for key in ("ambiguous", "alternative", "alternative_unread", "recommended", "peers"):
         stored.pop(key, None)
     return {**stored, "stages": [], "unread": [], "reading": {
@@ -137,7 +141,7 @@ def _choices(state: dict[str, Any], made: reading.Reading, kept: dict[str, Any])
     if not made.parts:
         if lines and reading.likely(made) and (judged or kept["file"]):
             return options, "split"
-        return options, None if kept["file"] and lines or said is not None and said.beside else "text"
+        return options, None if lines or not kept["file"] or said is not None and said.beside else "text"  # only the owner knows
     if kept["advice"] == "text" and not kept["supplied"] and not kept["phase"]:
         return options, "text"
     if judged:
@@ -169,7 +173,9 @@ def ask_stages(state: dict[str, Any], note: str = "", *, instead: dict[str, Any]
         kept["instead"] = instead
     options, recommended = _choices(state, made, kept)
     more = (f" A line marked with {reading.MORE!r} stays one: when it holds several, give each a line of its own in the plan, close this "
-            "run and start again.") if made.doubtful() else ""
+            "run and start again.") if made.doubtful() else (
+        " A line stays one: when one of them holds several phases, give each a line of its own, close this run and start again."
+        if not made.parts and reading.crowded(made.lines) else "")
     question = {
         "id": f"M-reading-{len(about) + 1}",
         "text": f"{made.show(note, said)}\nWhen a line above begins a phase, or a phase above is only text, {reading.HELP}.{more} When the plan "
@@ -183,8 +189,10 @@ def ask_stages(state: dict[str, Any], note: str = "", *, instead: dict[str, Any]
 
 def lacks_reading(state: dict[str, Any]) -> bool:
     """Whether a run that an earlier version started has no plan yet and was never shown how its text was read."""
-    return "reading" not in state["detection"] and state["plan"] is None and state["prep"] in ("SURVEY", "ASK", "PLAN") and (
-        state["planning"]["mode"] != "generated")
+    if state["plan"] is not None or state["prep"] not in ("SURVEY", "ASK", "PLAN") or state["planning"]["mode"] == "generated":
+        return False
+    found = state["detection"]
+    return "reading" not in found or found["reading"] is None and reading.speaks_of_stages(one_break(state["request"]["text"]))
 
 
 def take_reading(state: dict[str, Any], plan_text: str | None) -> dict[str, Any]:
@@ -440,7 +448,8 @@ class PlanFlow:
         said = _request(state)
         found["reading"] = {"confirmed": "text", "source": "", "file": kept["file"], "phase": [], "text": []}
         found["stages"], found["mode"] = [], "GOAL"
-        found["unread"] = intake.with_unread(made.entries(), said.entries()) if said is not None else []
+        found["unread"] = intake.with_unread(made.entries(), said.entries()) if said is not None else (
+            intake.with_unread([], reading.goal_entries(state["request"]["text"])))
         state["mode"] = "GOAL"
 
     def _reading_answered(self, state: dict[str, Any], question: dict[str, Any]) -> dict[str, Any]:

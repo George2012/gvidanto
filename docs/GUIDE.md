@@ -424,9 +424,17 @@ Phases that stand only there are not part of the plan: put them into the plan fi
 start again, or confirm that they are not meant as phases. The check of the plan has to
 say what became of these lines too.
 
-Without a plan file, a request is shown in this way when two lines or more begin with a
-numbered stage ("Phase 1", "P1", "M1"). Any other request is a goal and raises no such
-question.
+Without a plan file, a request is shown in this way when it may be a plan. That does not
+depend on what you call its parts, or in which language: "Release 1" and "Release 2",
+"Sürüm 1" and "Sürüm 2", headings side by side that each hold something, one small label
+("Tasks:") that comes back, items that each hold items, and the rows of a table are enough. So
+an ordinary request with such a form ("Chapter 1 needs an intro", "Chapter 2 has typos")
+brings the question too: answer that these are no phases. A plain list, numbered or not, and
+the steps that reproduce a defect bring none.
+
+Every other request of more than one line is a goal. The check of its plan then has to say
+for every line where it went, so a part that the plan leaves out is noticed there. With
+`plan.review` off, nobody has to say so.
 
 The plan is then held to that reading: its phases in this order, with these titles
 and criteria. A plan that leaves one out, adds one, puts a criterion into another phase

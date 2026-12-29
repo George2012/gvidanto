@@ -23,7 +23,7 @@ import unicodedata
 from dataclasses import dataclass, field
 from typing import Any, Iterable
 
-from gvidanto import intake
+from gvidanto import intake, structure
 from gvidanto.criterion import CRITERIA, DIGITS, DIRECTION, split_tail
 from gvidanto.stagewords import CRITERIA_WORDS, SECTIONS, STEP_WORDS, WHEN_WORDS
 from gvidanto.textutil import one_break, redact, squeeze
@@ -663,6 +663,23 @@ class Request:
         return [{**item, "line": 0, "last": 0, "place": "request"} for item in found]
 
 
+def goal_entries(text: str) -> list[dict[str, Any]]:
+    """What the check of the plan has to answer of a request that is a goal: every line, when there are two or more.
+
+    No rule can say that a request holds no plan. A plan that leaves a part
+    of it out is found this way whatever the parts are called.
+    """
+    lines = rows(text)
+    left = {row.number: _bare(row.raw) for row in lines if _bare(row.raw)}
+    if len(left) == 1:  # all of it on one line: its sentences
+        lines = rows("\n".join(structure.sentences(text)))
+        left = {row.number: _bare(row.raw) for row in lines if _bare(row.raw)}
+    if len(left) < 2:
+        return []
+    found = _entries("the request says", "outside", None, _units(lines, left, set(left), ()))
+    return [{**item, "line": 0, "last": 0, "place": "request"} for item in found]
+
+
 def request(text: str) -> Request:
     """The lines of a request that came with a plan file. They are never phases of the plan."""
     lines = rows(text)
@@ -756,7 +773,7 @@ def read(text: str, *, file: bool, found: intake.Detection | None = None, propos
             marked[peer.line] = peer.stage if peer.stage.title and not re.fullmatch(r"L\d+(-x)?", peer.stage.id) else None
     made = Reading(lines, parts, marked, notes, kept, text)
     if not parts:
-        made.group = _group(made)
+        made.group = _group(made) if file else _repeated(lines) or _group(made)
         return made
     given = _given(lines, parts)
     if found.recommended == "phases" and not proposed:
@@ -857,6 +874,8 @@ def _say_when(made: Reading, given: Given) -> list[int]:
             found.append(number)
             continue
         below = next((later for later in lines[number:] if later.kind != "blank"), None)
+        if below is not None and below.number in given.labels:
+            continue  # "- Dig the beds" above the label of the phase is its task; a second label is :func:`_named_above`'s
         when = _WHEN.search(below.words) if below is not None and below.kind == "text" and name == words.rstrip(":*_ ") else None
         if when is not None and below is not None and len(below.words[:when.start()].split()) <= 2:
             found.append(number)
@@ -902,15 +921,31 @@ def _begins_numbered(raw: str) -> bool:
 
 
 def speaks_of_stages(text: str) -> bool:
-    """Whether two lines or more of a request begin with a numbered stage.
+    """Whether a request may be a plan: two lines or more begin with a numbered stage, or parts of one form repeat.
 
-    The steps that reproduce a defect are none, and a sentence about one phase is no plan.
+    The form needs no word this module knows, so a stage may be called anything in any language. The steps that reproduce a defect are none, and a sentence about one phase is no plan.
     """
-    named = [row.raw for row in rows(text) if row.kind != "blank" and _begins_numbered(row.raw)]
+    lines = rows(text)
+    named = [row.raw for row in lines if row.kind != "blank" and _begins_numbered(row.raw)]
     steps = intake.REPRODUCE.search(text) is not None or intake.EXPECTED.search(text) is not None and intake.ACTUAL.search(text) is not None
     if steps:
         named = [raw for raw in named if not any(word in unformatted(raw).casefold() for word in STEP_WORDS)]
-    return len(named) >= 2
+    return len(named) >= 2 or bool(_repeated(lines, steps)) or not steps and crowded(lines)
+
+
+def crowded(lines: list[Row]) -> bool:
+    """Whether one line of a text holds several parts of a series, which no answer can take apart."""
+    return any(structure.on_one_line(unformatted(row.raw)) for row in lines if row.kind in ("text", "item", "heading"))
+
+
+def _repeated(lines: list[Row], steps: bool = False) -> list[int]:
+    """The lines at which parts of one form begin, whatever they are called (:mod:`gvidanto.structure`)."""
+    found = structure.repeated(
+        lines, unformatted, lambda name: intake.is_usual_section(name) or CRITERIA.match(name) is not None,
+        lambda raw: intake.REPRODUCE.search(raw) is not None)
+    if steps and all(any(word in unformatted(lines[number - 1].raw).casefold() for word in STEP_WORDS) for number in found):
+        return []
+    return found
 
 
 # -- the answer in words ----------------------------------------------------------------
@@ -935,4 +970,4 @@ def parse(text: str) -> tuple[list[int], list[int]]:
     return list(dict.fromkeys(found["phase"])), list(dict.fromkeys(found["text"]))
 
 
-__all__ = ["Correction", "HELP", "Reading", "likely", "parse", "read", "request", "rows", "speaks_of_stages"]
+__all__ = ["Correction", "HELP", "Reading", "crowded", "goal_entries", "likely", "parse", "read", "request", "rows", "speaks_of_stages"]
