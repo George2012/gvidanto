@@ -381,11 +381,17 @@ what became of each one, and a report that leaves one out is refused. In a table
 row with a number and no name is asked about, and an empty cell of criteria is
 named.
 
-These rules know forms, not meaning. They do not ask about a bold line inside a
-phase that has no criteria of its own, about plain lines between phases that are
-plain lines themselves, or about a section on another level than the phases, and
-with `plan.review off` nobody has to answer for a section of prose. Look at the
-phases when the plan is shown.
+The same holds for a heading on another level or below another heading, for a
+bold line and for a short line of its own between your phases, and beside phases
+that stand in a table or a list. Below a phase such a title is usually a part of it,
+so it is asked about only where a number is missing. When the numbers of your phases
+have a gap and nothing stands in it, you are asked about the gap. A plan file with
+numbered sections, or with one marked phase among its sections, is asked about once.
+
+These rules know forms, not meaning. They see no title in a sentence, in a line in
+lower case or of more than eight words, in an item of another list, or in the
+headings of reStructuredText and AsciiDoc. With `plan.review off` nobody has to
+answer for a section of prose. Look at the phases when the plan is shown.
 
 ### `GOAL`: a goal in your own words
 
