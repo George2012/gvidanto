@@ -9,9 +9,9 @@ with its own criterion. Nothing here asks the module what is right.
 from __future__ import annotations
 
 import re
-from typing import Any, Iterator, NamedTuple
+from typing import Iterator, NamedTuple
 
-from gvidanto import intake, planflow
+from gvidanto import intake
 
 #: The stage word, the label of a criterion, whether it needs a colon, and four titles.
 LANGUAGES: dict[str, tuple[str, str, bool, tuple[str, ...]]] = {
@@ -161,10 +161,10 @@ def agreed(found: intake.Detection) -> list[intake.Stage]:
 
 
 def questions(found: intake.Detection) -> str:
-    """The questions the owner gets about the stages, word for word."""
-    run: dict[str, Any] = {"detection": found.to_dict(), "counters": {"survey_rounds": 1}}
-    one = planflow.stage_question(run)
-    return "\n".join([*(question["text"] for question, _ in planflow.section_questions(run)), *([one["text"]] if one else [])])
+    """The places the recognition is unsure about, with their titles and criteria: what the question marks or shows apart."""
+    places = [*((item["title"] or item["label"], item.get("criteria", [])) for item in found.ambiguous),
+              *((peer.stage.title or peer.stage.label, [*peer.stage.criteria, peer.stage.text]) for peer in found.peers)]
+    return "\n".join(f"{title}: {criteria}" for title, criteria in places)
 
 
 def fault(text: str, case: Case) -> str | None:

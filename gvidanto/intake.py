@@ -73,7 +73,7 @@ from gvidanto.stagewords import (
     cjk_number,
 )
 from gvidanto.state import is_phase_id
-from gvidanto.textutil import sha256_bytes, squeeze
+from gvidanto.textutil import one_break, sha256_bytes, squeeze
 
 #: A label such as "Acceptance criteria for this phase:" is short. A longer
 #: line that happens to contain one of the words is a sentence.
@@ -1511,7 +1511,7 @@ def _read_criteria(
 
 
 def _normalise(text: str) -> str:
-    text = DIRECTION.sub("", text.replace("\r\n", "\n").replace("\r", "\n").lstrip("\ufeff"))
+    text = DIRECTION.sub("", one_break(text).lstrip("\ufeff"))
     return unicodedata.normalize("NFC", text)
 
 

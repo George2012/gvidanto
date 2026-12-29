@@ -366,8 +366,7 @@ def _stages(state: dict[str, Any]) -> list[str]:
         "every criterion with its exact text and origin source. You do not add, drop, merge, split, rename "
         "or reorder a stage. A criterion you add yourself has origin added. What the text of a stage asks for beyond "
         "its criteria becomes a criterion of that phase, or an assumption that says why it does not.",
-        *([f"The {'module read every line of it for certain' if state['detection']['reading']['confirmed'] == 'exact' else 'owner confirmed this reading of it'}. "
-           + _LINE_QUESTION] if confirmed(state) else []),
+        *(["The owner confirmed this reading of it. " + _LINE_QUESTION] if confirmed(state) else []),
         "",
     ]
     for stage in stages:

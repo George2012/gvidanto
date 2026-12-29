@@ -1073,7 +1073,8 @@ class Engine(recovering.Recovery, Holding, PlanFlow, Evidence, Merging, Updating
                 project_id=project_id,
                 request_text=wanted["text"],
                 mode=detection.mode,
-                detection=planflow.with_reading(detection, source_text, file=source_text is plan_text),
+                detection=planflow.with_reading(detection, source_text, file=planflow.from_file(found, plan_text),
+                                                mode=plan_mode["mode"]),
                 target=target,
                 now=now,
                 host=host,
@@ -2367,6 +2368,9 @@ class Engine(recovering.Recovery, Holding, PlanFlow, Evidence, Merging, Updating
             except StoreConflict:
                 continue  # somebody saved first, a wake-up for example: the run is read again
             pending = next_action(state)
+            if pending.name in ("SURVEY", "PLAN", "ASK_OWNER") and planflow.lacks_reading(state):
+                self._take_reading(state)  # a run of an earlier version, before its plan
+                continue
             agent = actions.spec_for(pending.name).actor == actions.ACTOR_AGENT
             found = self._choice(state, pending, seen)
             if found is not None and found[1]["model"] is None:
@@ -2416,6 +2420,17 @@ class Engine(recovering.Recovery, Holding, PlanFlow, Evidence, Merging, Updating
                 continue
             return self._issue(state, pending, extra, found[1] if found is not None else None)
         raise StateError("the run does not reach an action for anybody; the stored state needs a look")
+
+    def _take_reading(self, state: dict[str, Any]) -> None:
+        """Have the owner confirm how the supplied text of a run is read that an earlier version started (D-182)."""
+        source = self._ensure_source_plan(state)
+        new = copy.deepcopy(state)
+        now = self.clock()
+        self._stored_lease = state["lease"]
+        events = self._take_lease(new, now)
+        events.append(planflow.take_reading(new, source.read_text(encoding="utf-8") if source is not None else None))
+        settle(new, now)
+        self.store.save(new, expected_revision=state["revision"], events=events)
 
     def _perform(self, state: dict[str, Any], pending: Pending) -> None:
         performers = {
@@ -2838,7 +2853,8 @@ class Engine(recovering.Recovery, Holding, PlanFlow, Evidence, Merging, Updating
         if still:
             state["prep"] = "ASK"
         elif state["prep"] == "ASK" and (state["plan"] is None or state["planning"]["gaps"]):
-            state["prep"] = "PLAN"
+            # A text the owner called a goal gets the survey of one.
+            state["prep"] = "SURVEY" if state["mode"] == "GOAL" and state["survey"] is None else "PLAN"
         elif state["prep"] == "ASK":
             self._to_execution(state)
         return [

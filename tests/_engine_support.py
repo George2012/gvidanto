@@ -738,6 +738,8 @@ class Scenario(unittest.TestCase):
                 answers.append({"id": question["id"], "choice": choice, "quote": f"I {choice} {question['permission']}"})
             else:
                 choice = (product or {}).get(question["id"], "short")
+                if question["id"].startswith("M-reading-") and choice == "short":  # the owner reads the text of their plan
+                    choice = question["recommended"] or question["options"][0]["id"]
                 answer: dict[str, Any] = {"id": question["id"], "quote": f"Take {choice}"}
                 answer.update({"choice": choice} if question["options"] else {"text": choice})
                 answers.append(answer)
