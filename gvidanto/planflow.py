@@ -493,11 +493,12 @@ class PlanFlow:
                 detail={"approves": identity, "revision": state["revision"], "impact": impact},
             )
         new = copy.deepcopy(state)
+        self._stored_lease = state["lease"]
         events = self._take_lease(new, now)
         events += self._apply_change(new, after, impact, payload["reason"], quote if for_owner else None, now)
         self._settle(new, now)
         events += self._hold_for_agent(new, now)
-        self.store.save(new, expected_revision=state["revision"], events=events)
+        self.store.save(new, expected_revision=new["revision"], events=events)
         return self._step({"replanned": new["plan_version"]})
 
     @staticmethod

@@ -1,4 +1,4 @@
-"""Keeping the lease of a run while the module itself works for long. A part of the engine.
+"""The lease of a run while the module works and sends: keeping it, and doing nothing without it. A part of the engine.
 
 :class:`Holding` is mixed into :class:`gvidanto.engine.Engine`. A module
 action holds a changed copy of the state and saves it once, at its end. The
@@ -7,18 +7,25 @@ the lease lasts, so the lease alone is saved in between: on top of the
 revision the work began at, by the one thread that works. When the stored run
 is not that revision any more (a pause, a usage limit, another manager, a
 closed run), the work stops there and nothing of it is saved.
+
+A session that lost the run writes nothing beside the state either
+(:meth:`Holding._fence`), changes no work tree without a lease on record
+(:meth:`Holding._claimed`), sends nothing the lease does not outlast, and
+nothing while an earlier attempt may still take effect (D-184).
 """
 
 from __future__ import annotations
 
 import contextlib
 import copy
+from pathlib import Path
 from typing import Any, Callable, Iterator
 
-from gvidanto import actions, proc
+from gvidanto import actions, guide, journal, outbound, proc
 from gvidanto import lease as leases
+from gvidanto.blocks import _block
 from gvidanto.clock import seconds_between
-from gvidanto.errors import GvidantoError, LeaseHeld, WorkHalted, WorkStopped
+from gvidanto.errors import GvidantoError, LeaseHeld, StoreConflict, WorkHalted, WorkStopped
 from gvidanto.recovery import record_hold
 
 
@@ -33,6 +40,202 @@ class Holding:
     _stored_lease: dict[str, Any] | None = None
     #: The beat of the work under way, for the pauses between two programs.
     _beat: Callable[[], None] | None = None
+    #: What this command sent, by the key of the write, in words; the attempts it began; what it was handed.
+    _outgoing: dict[str, str] = {}
+    _attempts: tuple[str, ...] = ()
+    _handed: str | None = None
+    #: The save the caller was told about already.
+    _told: tuple[str, int] | None = None
+
+    # -- writes beside the state ------------------------------------------------------
+
+    def _fence(self, state: dict[str, Any]) -> leases.Fence:
+        """What every write beside the state is compared with, inside the lock of the store."""
+        return leases.fence(state, self.owner)
+
+    def _journal(self, state: dict[str, Any], event: dict[str, Any]) -> None:
+        """Add an entry about what this session did, unless the run went on without it.
+
+        A pause or another record in between leaves the lease where it is:
+        the entry is then written on top of it. Another manager's run gets none.
+        """
+        for _ in range(3):
+            try:
+                self.store.append_event(state["project_id"], event, held=self._fence(state))
+                return
+            except LeaseHeld:
+                return
+            except StoreConflict:
+                fresh = self.store.load(state["project_id"])
+                if fresh["revision"] == state["revision"] or leases.generation(fresh) != leases.generation(state):
+                    return
+                state = fresh
+
+    def _on_record(self, state: dict[str, Any], now: str) -> bool:
+        """Whether this manager holds the lease of the stored ``state`` for at least half of its time."""
+        return leases.status(state, self.owner, now) == leases.MINE and (
+            seconds_between(now, state["lease"]["expires_at"]) >= self.lease_seconds / 2)
+
+    def _claimed(self, state: dict[str, Any], now: str) -> dict[str, Any]:
+        """The run with the lease of this manager on record, before its checkout is changed for it.
+
+        Two sessions that go on at once both see a free lease. One of them
+        saves, and the other one is refused here, with nothing done.
+        """
+        if self._on_record(state, now):
+            return state
+        taken = copy.deepcopy(state)
+        events = self._take_lease(taken, now)
+        if actions.spec_for(self.next_action(taken, ignore_pause=True).name).actor == actions.ACTOR_AGENT:
+            record_hold(taken, state)  # the result of the agent that is out is still taken once
+        self.store.save(taken, expected_revision=state["revision"], events=events)
+        return taken
+
+    def _claim(self, state: dict[str, Any]) -> None:
+        """The same in the middle of a handler: ``state`` is its changed copy and follows the save of the lease."""
+        now = self.clock()
+        if self._on_record({"lease": self._stored_lease}, now):
+            return
+        fresh = self.store.load(state["project_id"])
+        leases.pass_fence(fresh, self._fence(state), now)
+        self._follow(state, {}, self._claimed(fresh, now))
+
+    # -- external writes ---------------------------------------------------------------
+
+    def _sending_dir(self, state: dict[str, Any]) -> Path:
+        return Path(self.store.run_dir(state["project_id"]) / "sending")
+
+    def _begin_attempt(self, state: dict[str, Any], intent: dict[str, Any], kind: str, now: str) -> dict[str, Any]:
+        """The intent of a write with the name of this attempt and the time by which its request has ended.
+
+        The lease is renewed with it, so that it lasts for the request.
+        """
+        leases.acquire(state, self.owner, now, seconds=max(self.lease_seconds, outbound.SEND_SECONDS[kind] * 2))
+        known = [str(item["intent"].get("sender")) for item in state["operations"]]
+        token = outbound.begin(self._sending_dir(state), known)
+        self._attempts = (*self._attempts, token)
+        return {**intent, "sender": token, "until": state["lease"]["expires_at"]}
+
+    def _outlasts(self, state: dict[str, Any], kind: str) -> bool:
+        """Whether the lease, as it is on record, lasts for a request of this kind from now on."""
+        return seconds_between(self.clock(), state["lease"]["expires_at"]) >= outbound.SEND_SECONDS[kind]
+
+    def _lengthen(self, state: dict[str, Any], key: str) -> None:
+        """Save the lease once more, for the request that follows: the reads before it took their time."""
+        entry = journal.find(state, key)
+        now = self.clock()
+        leases.acquire(state, self.owner, now, seconds=max(self.lease_seconds, outbound.SEND_SECONDS[entry["kind"]] * 2))
+        entry["intent"] = {**entry["intent"], "until": state["lease"]["expires_at"]}
+        self.store.save(state, expected_revision=state["revision"])
+
+    @contextlib.contextmanager
+    def _request(self, state: dict[str, Any], key: str, what: str) -> Iterator[Callable[[str], None]]:
+        """Around the one request of the write ``key``: noted before it leaves and after its program ended.
+
+        The block says with the function it gets what was answered. The
+        clock is asked once more: nothing leaves that the lease does not
+        outlast.
+        """
+        from gvidanto.engine import _NotSent
+
+        entry = journal.find(state, key)
+        if not self._outlasts(state, entry["kind"]):
+            raise _NotSent("the lock of the run ends before the request would", key)
+        place, token = self._sending_dir(state), entry["intent"]["sender"]
+        outbound.sending(place, token)
+        self._outgoing = {**self._outgoing, key: f"{what} was sent, and no answer to it was read"}
+
+        def said(answer: str) -> None:
+            self._outgoing = {**self._outgoing, key: f"{what} was sent, and {answer}"}
+
+        try:
+            yield said
+        finally:
+            outbound.ended(place, token, self.clock())
+
+    def _still_out(self, state: dict[str, Any], key: str) -> outbound.Out | None:
+        """Why an earlier attempt of the write ``key`` may still take effect, after a short wait where time ends it."""
+        entry = journal.find(state, key)
+        for _ in range(2):
+            now = self.clock()
+            found = outbound.still_out(self._sending_dir(state), entry, now)
+            if found is None or found.until is None:
+                return found
+            left = seconds_between(now, found.until)
+            if not 0 < left <= min(self.wait_limit, outbound.SETTLE_SECONDS):
+                return found
+            self._sleep(left)
+        return found
+
+    def _in_flight(self, state: dict[str, Any], key: str, what: str, out: outbound.Out, now: str) -> dict[str, Any]:
+        """The stop for a write that may still be on its way: nothing of the kind is sent beside it."""
+        detail = f"{what}: {out.why}"
+        if out.until is not None:
+            detail += f"; it may be on its way until {out.until}"
+        advice = ""
+        if out.ask:
+            entry = journal.find(state, key)
+            entry["intent"] = {**entry["intent"], "asked": True}
+            advice = ("Look whether the session that ran it (another computer or container) still runs, and end it. "
+                      "Then resume once more: that says it is over, and the run goes on from what GitHub shows then.")
+        return _block(state, "write_in_flight", now=now, detail=detail, recheck=True, advice=advice)
+
+    @staticmethod
+    def _owner_judged(state: dict[str, Any]) -> None:
+        """The owner resumes after a stop that asked about an attempt nobody here can ask: it counts as over."""
+        for entry in journal.open_operations(state):
+            if entry["intent"].get("asked"):
+                entry["intent"] = {**entry["intent"], "released": True}
+
+    # -- the answer of a command whose run went on without it ----------------------------
+
+    def _what_stands(self, error: BaseException) -> Any:
+        """The answer when this command did something and was then refused; ``None`` when it did nothing.
+
+        What was saved counts and what was sent was sent, whoever holds the
+        run now. "Nothing was changed" would be false, and the Manager would
+        hand the same result in again.
+        """
+        from gvidanto.engine import Result, _EMPTY_SUMMARY, _summary
+
+        recorded = getattr(self.store, "recorded", None)
+        if recorded == self._told and not self._outgoing:
+            return None
+        lines, inputs = [], {}
+        if recorded is not None and recorded != self._told:
+            what = f"{self._handed} and what followed from it" if self._handed else "what this command did"
+            lines.append(f"Recorded: {what}, up to revision {recorded[1]} of the run {recorded[0]!r}. It counts; do not "
+                         "hand it in again.")
+            inputs["recorded_revision"] = recorded[1]
+        if self._outgoing:
+            lines += [f"Sent by this session: {line}." for line in self._outgoing.values()]
+            inputs["sent"] = list(self._outgoing.values())
+        detail = getattr(error, "detail", None) or {}
+        held = isinstance(error, LeaseHeld)
+        if held:
+            lines.append(
+                f"Another session ({detail.get('owner')}) holds the run now, until {detail.get('expires_at')}. This one "
+                "does nothing more. What was sent and is not recorded yet is read on GitHub by the session that holds "
+                "the run, and recorded there."
+            )
+        else:
+            lines.append("Another writer was at the records of the run then, so this command ended here. Ask for the "
+                         "next step again; it goes on from what is recorded.")
+        try:
+            state = self.store.load(self._active())
+            summary = _summary(state, self.clock())
+        except (GvidantoError, OSError):
+            state, summary = None, dict(_EMPTY_SUMMARY)
+        self._told, self._outgoing = recorded, {}
+        action = actions.make_action(
+            "NONE", "what this command did stands, and " + ("another session holds the run" if held else
+                                                            "another writer came in between"),
+            phase_id=state["execution"]["current"] if state is not None else None,
+            expected_revision=state["revision"] if state is not None else None, inputs=inputs,
+        )
+        return Result(action, actions.ACTOR_NONE, None, guide.for_recorded(held), "\n".join(lines) + "\n", summary)
+
+    # -- the lease during long work -------------------------------------------------------
 
     @contextlib.contextmanager
     def _held(self, state: dict[str, Any]) -> Iterator[None]:

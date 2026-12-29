@@ -690,6 +690,7 @@ class LockTest(StoreCase):
         self.clock.now = "2030-01-01T00:10:00Z"
         self.hold_lock("2030-01-01T00:00:00Z")
         self.hold_lock("2030-01-01T00:00:01Z", name="store.lock.break")
+        self.store.lock_patience = 0.0  # with the usual patience the second try follows by itself
         with self.assertRaises(StoreConflict):
             self.store.save(value, expected_revision=0)
         self.assertEqual(self.store.load(PROJECT)["revision"], 0)

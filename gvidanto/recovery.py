@@ -1077,6 +1077,7 @@ class Recovery:
         found = self._hook_state()
         if found is None:
             return "ignored"
+        self.store.lock_patience = 0.0  # the hook has a time of its own for all its tries
         active, state = found
         if state["prep"] in ("ORDER", "DONE"):
             return "ignored"  # nothing of the run is going on: there is nothing a limit could hold up
@@ -1088,7 +1089,7 @@ class Recovery:
             state = self.store.load(active)
             if state["policy"] is None or leases.status(state, self._session, self.clock()) != leases.MINE:
                 return "ignored"
-            self.store.append_event(active, {"event": "interruption_recorded", "kind": kind, "source": "hook"})
+            self._journal(state, {"event": "interruption_recorded", "kind": kind, "source": "hook"})
             return "interruption_recorded"
         # From here on the report is never lost without a word: a note beside the store holds it until the run
         # does, also when this process ends or is ended by the host.

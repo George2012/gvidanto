@@ -701,6 +701,10 @@ class Merging:
         right before it, and an answer that did not come is looked up, never
         answered by a second request.
 
+        While an attempt of another command may still take effect, the run
+        waits (:mod:`gvidanto.outbound`): not merged now does not say that it
+        will not be.
+
         After the intent is stored, every condition is read once more
         (:meth:`_last_look`); a change found there is not sent and goes back
         to the gate.
@@ -725,6 +729,10 @@ class Merging:
         try:
             name = self._repo_name(state, hub)
             pull = hub.get_pull(number)
+            out = None
+            if unconfirmed and not pull.merged and pull.head_sha == head:
+                out = self._still_out(state, key)
+                pull = hub.get_pull(number)  # it may have arrived since the first look
         except GitHubError as error:
             if not unconfirmed:
                 # No request of this run is on its way: nothing was sent, and the
@@ -751,6 +759,13 @@ class Merging:
                 method = earlier[-1] if earlier else None
             return self._merged_found(state, phase_id, pull, now, external=not (sent_before or earlier),
                                       method=method)
+        if out is not None and pull.head_sha == head:
+            if pull.state == "open":
+                return [self._in_flight(state, key, f"the merge of pull request #{number} at {_short(head)}", out, now)]
+            # Closed, and somebody may open it again: the attempt stays open, and is asked about again then.
+            self._back_to_gate(state, phase_id)
+            return [{"event": "merge_not_sent", "phase": phase_id, "pr": number, "reason": (
+                f"pull request #{number} is {pull.state}; an earlier request to merge it was not confirmed")}]
         if unconfirmed:
             # An earlier attempt was intended (and perhaps sent) but never confirmed:
             # a pause between the intent and the request, a lost answer, a process
@@ -816,14 +831,21 @@ class Merging:
             self._back_to_gate(state, phase_id)
             return [_block(state, "merge_right", now=now, detail=ended, recheck=True)]
         try:
-            self._merge_sent = True
-            result = hub.merge_pull(number, sha=head, method=method)
+            with self._request(state, key, f"the merge of pull request #{number} at {_short(head)}") as said:
+                self._merge_sent = True
+                try:
+                    result = hub.merge_pull(number, sha=head, method=method)
+                except GitHubError as error:
+                    said(f"GitHub did not confirm it: {error.message}")
+                    raise
+                said(f"GitHub answered that it merged it as {_short(result.sha)}" if result.merged else
+                     "GitHub answered that it did not merge it")
         except GitHubError as error:
             definite = error.status is not None and 400 <= error.status < 500
             if definite:
                 journal.fail(state, key, error=f"{error.code}: {error.message}", now=now)
             else:
-                journal.lose(state, key, error=f"{error.code}: {error.message}")
+                journal.lose(state, key, error=f"{error.code}: {error.message}", now=self.clock())
             return self._after_merge_error(state, phase_id, key, error, now, definite=definite,
                                            advice=self._by_hand(facts, method, head))
         if not result.merged:
@@ -1065,7 +1087,7 @@ class Merging:
         full = verification.to_dict()
         full["phase_id"] = phase_id
         full["after_merge"] = {"pr": number, "merge_sha": merge_sha, "target": target, "target_checks": remote}
-        path = self.store.write_verification(state["project_id"], phase_id, target_sha, full)
+        path = self.store.write_verification(state["project_id"], phase_id, target_sha, full, held=self._fence(state))
         record["post_merge"] = {
             "status": verification.status,
             "target_sha": target_sha,

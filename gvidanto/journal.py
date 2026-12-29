@@ -103,12 +103,16 @@ def fail(state: dict[str, Any], key: str, *, error: str, now: str) -> dict[str, 
     return entry
 
 
-def lose(state: dict[str, Any], key: str, *, error: str) -> dict[str, Any]:
+def lose(state: dict[str, Any], key: str, *, error: str, now: str | None = None) -> dict[str, Any]:
     """Record that the write was sent and no answer came.
 
     Whether it happened is not known. Such an entry is looked up on the
     other side before anything is sent again; it is never retried blindly.
+    ``now`` is when its program ended: only what GitHub still does with it
+    can follow (:mod:`gvidanto.outbound`).
     """
     entry = _open(state, key)
+    if now is not None:
+        entry["intent"] = {**entry["intent"], "until": now}
     entry.update(status=UNKNOWN, result=None, error=error, finished_at=None)
     return entry

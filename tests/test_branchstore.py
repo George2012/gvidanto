@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import shutil
 import tempfile
 import unittest
 from pathlib import Path
+from typing import Any
 from unittest import mock
 
 import _support  # noqa: F401
@@ -313,16 +315,88 @@ class TwoCheckoutsTest(Remote):
             push(commit)
 
         second._push = late  # type: ignore[method-assign]
-        before = snapshot(self.two / ".gvidanto")
         with self.assertRaises(StoreConflict) as caught:
             second.save(theirs, expected_revision=0)
-        self.assertEqual(caught.exception.detail["remote"], self.head())
-        after = snapshot(self.two / ".gvidanto")
-        self.assertEqual(after, before)  # nothing was written here for the push that lost
-        self.assertEqual(theirs["revision"], 0)
+        # The change is made again on the branch as it is now, and there its revision is another one.
+        self.assertEqual(caught.exception.detail, {"stored": 1, "expected": 0})
+        name = f"projects/{PROJECT}/state.json"
+        self.assertEqual((self.two / ".gvidanto" / name).read_bytes(), self.blob(name))  # nothing of the push that lost
+        self.assertEqual((theirs["revision"], second.recorded), (0, None))
         second._push = push  # type: ignore[method-assign]
         self.assertEqual(second.load(PROJECT)["prep"], "PLAN")
         self.assertEqual(len(self.commits()), 2)
+
+    def test_an_entry_of_somebody_else_in_between_does_not_break_a_save(self) -> None:
+        """D-184: a commit that leaves the revision alone costs a second push and no conflict."""
+        first, second = self.started()
+        current = second.load(PROJECT)
+        current["prep"] = "PLAN"
+        push, pushes = second._push, []
+
+        def late(commit: str) -> None:
+            if not pushes:
+                first.append_event(PROJECT, {"event": "noted"})
+            pushes.append(commit)
+            push(commit)
+
+        second._push = late  # type: ignore[method-assign]
+        second.save(current, expected_revision=0, events=[{"event": "planned"}])
+        self.assertEqual((len(pushes), current["revision"], second.recorded), (2, 1, (PROJECT, 1)))
+        self.assertEqual([item["event"] for item in first.events(PROJECT)][-2:], ["noted", "planned"])
+
+    def test_a_push_without_an_answer_that_somebody_wrote_on_already_is_found(self) -> None:
+        first, second = self.started()
+        current = first.load(PROJECT)
+        current["prep"] = "PLAN"
+        second.load(PROJECT)
+        push = first._push
+
+        def silent(commit: str) -> None:
+            push(commit)
+            second.append_event(PROJECT, {"event": "noted"})
+            raise GitError("the connection was closed before the answer")
+
+        first._push = silent  # type: ignore[method-assign]
+        first.save(current, expected_revision=0)
+        first._push = push  # type: ignore[method-assign]
+        self.assertEqual((current["revision"], first.load(PROJECT)["revision"], len(self.commits())), (1, 1, 3))
+
+    def test_a_push_of_which_nothing_can_be_read_says_that_it_is_not_known(self) -> None:
+        first, _ = self.started()
+        current = first.load(PROJECT)
+        push, look, down = first._push, first._remote_head, []
+
+        def silent(commit: str) -> None:
+            push(commit)
+            down.append(True)
+            raise GitError("the connection was closed before the answer")
+
+        def head() -> Any:
+            if down:
+                raise GitError("the remote does not answer")
+            return look()
+
+        first._push, first._remote_head = silent, head  # type: ignore[method-assign]
+        with self.assertRaises(GitError) as caught:
+            first.save(current, expected_revision=0)
+        self.assertIn("not known whether this change was recorded", str(caught.exception))
+
+    def test_two_writers_that_say_the_same_make_two_commits(self) -> None:
+        """Else the second push would be "up to date", and both would take the one commit for theirs."""
+        first, second = self.started()
+        one, two = first.load(PROJECT), second.load(PROJECT)
+        push = second._push
+
+        def late(commit: str) -> None:
+            first._clock = second._clock = lambda: "2030-01-01T01:00:00Z"
+            first.save(one, expected_revision=0)
+            push(commit)
+
+        second._clock = lambda: "2030-01-01T01:00:00Z"
+        second._push = late  # type: ignore[method-assign]
+        with mock.patch.dict(os.environ, {"GIT_AUTHOR_DATE": "1893456000 +0000", "GIT_COMMITTER_DATE": "1893456000 +0000"}):
+            with self.assertRaises(StoreConflict):
+                second.save(two, expected_revision=0)
 
     def test_two_managers_start_at_once_and_exactly_one_proceeds(self) -> None:
         first, second = self.started()

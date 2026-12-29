@@ -38,7 +38,7 @@ from gvidanto import lease as leases_module
 from gvidanto.errors import LeaseHeld, NotContinued, ValidationError
 from gvidanto import errors as errors_module
 from gvidanto import engine as engine_module
-from gvidanto import merging
+from gvidanto import merging, outbound
 from gvidanto.engine import BLOCKS, Engine
 from gvidanto.errors import ActionMismatch, StaleRevision
 from gvidanto.store import LocalStore
@@ -552,7 +552,12 @@ class MergeTest(MergeScenario):
         (entry,) = self.merges()
         self.assertEqual((entry["status"], entry["attempts"]), ("unknown", 1))
         self.assertEqual((self.pulls()[0]["merged"], self.first_parents()), (False, []))
-        # Resuming reads the pull request first: it is not merged, so the one request is sent again.
+        # Resuming reads the pull request first: it is not merged, and GitHub may still be at work on the request.
+        early = self.note(self.engine(github=sim).resume())
+        self.assertTrue(early.action["reason"].startswith(BLOCKS["write_in_flight"].reason), early.action["reason"])
+        self.assertEqual([call[0] for call in sim.calls].count("merge_pull"), 1)
+        # Once it can take no effect any more, the gate decides again and the request is sent once more.
+        self.clock.advance(outbound.SETTLE_SECONDS)
         result = self.note(self.engine(github=sim).resume())
         self.assertEqual(result.action["action"], "NONE")
         (entry,) = self.merges()
@@ -644,6 +649,7 @@ class UnconfirmedMergeTest(MergeScenario):
         (entry,) = self.merges()
         self.assertEqual((entry["status"], self.record()["stage"], len(self.events("gate_checked"))),
                          ("unknown", "MERGING", 1))
+        self.clock.advance(outbound.SETTLE_SECONDS)  # from here on GitHub does nothing with it that it did not begin
         return sim
 
     def assert_not_merged(self, result: engine_module.Result, sim: Any, code: str, *, sent: int) -> None:
@@ -1306,9 +1312,13 @@ class PauseMergeTest(MergeScenario):
             return real(state, owner, generation, now)
 
         with mock.patch.object(engine_module.leases, "confirm", side_effect=confirm):
-            with self.assertRaises(LeaseHeld):
-                self.engine(github=sim).submit("REVIEW", result.action["expected_revision"],
-                                               json.dumps(report(self.inputs, "PASS")))
+            # The review was recorded before that, and the answer says so instead of "nothing was changed" (D-184).
+            told = self.engine(github=sim).submit("REVIEW", result.action["expected_revision"],
+                                                  json.dumps(report(self.inputs, "PASS")))
+        self.assertEqual(told.action["action"], "NONE")
+        self.assertIn("Recorded: the result of REVIEW", told.text)
+        self.assertNotIn("Sent by this session: the merge", told.text)
+        self.assertEqual([item["verdict"] for item in self.record()["reviews"]], ["PASS"])
         self.assertNotIn("merge_pull", [call[0] for call in sim.calls])
         self.assertEqual((self.pulls()[0]["merged"], self.first_parents()), (False, []))
 

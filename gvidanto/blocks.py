@@ -99,6 +99,16 @@ BLOCKS: Mapping[str, Block] = {
         "Do you want to check again later?",
         wake="none",
     ),
+    "write_in_flight": Block(
+        "a request of another command may still be on its way",
+        "Another command of this run was about to send it, and its result was never recorded. What it did is not on "
+        "GitHub as far as GitHub shows now, and it cannot be ruled out that it still arrives. So nothing is sent "
+        "beside it. The run reads GitHub again on resume and on a wake-up: when the request arrived, that is "
+        "recorded and nothing is sent; when it can no longer arrive, the run goes on, and a merge is decided anew by "
+        "the merge gate. You may also merge the pull request yourself at the reviewed head; the run takes that over.",
+        "Do you want to check again later?",
+        wake="none",
+    ),
     "merged_unreviewed": Block(
         "the pull request was merged at a commit that was not reviewed",
         "Somebody merged the pull request without a passing review of exactly that commit. The phase is not counted "
