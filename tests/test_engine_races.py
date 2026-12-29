@@ -9,6 +9,7 @@ it does: "one merge" and "one request to merge" are two statements.
 from __future__ import annotations
 
 import contextlib
+import copy
 import json
 import os
 import shutil
@@ -592,6 +593,23 @@ class AbandonedAttemptTest(Races):
         self.let_the_lease_end()
         self.assertEqual(self.there().continue_run().action["action"], "NONE")  # a wake-up, no owner
         self.assert_merged_once()
+
+    def test_a_session_that_lost_the_run_leaves_the_attempt_to_the_other_one(self) -> None:
+        self.prepare(reviewed=True)
+        engine, seen = self.engine(), {}
+
+        def look(*args: Any) -> Any:
+            self.let_the_lease_end()
+            with contextlib.suppress(GvidantoError):
+                self.there().resume()
+            seen.update(copy.deepcopy(self.state()))
+            raise TransportError("GitHub did not answer")
+
+        engine._last_look = look
+        with contextlib.suppress(GvidantoError):
+            self.hand_in(engine)
+        self.assertEqual(seen["lease"]["owner"], TWO)
+        self.assertEqual(self.state(), seen)
 
     def test_a_pause_between_the_intent_of_a_merge_and_its_request(self) -> None:
         self.prepare(reviewed=True)
