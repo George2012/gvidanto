@@ -25,7 +25,7 @@ from gvidanto import actions, guide, journal, outbound, proc
 from gvidanto import lease as leases
 from gvidanto.blocks import _block
 from gvidanto.clock import seconds_between
-from gvidanto.errors import GvidantoError, LeaseHeld, StoreConflict, WorkHalted, WorkStopped
+from gvidanto.errors import GitHubError, GvidantoError, LeaseHeld, StoreConflict, WorkHalted, WorkStopped
 from gvidanto.recovery import record_hold
 
 
@@ -148,10 +148,17 @@ class Holding:
         def said(answer: str) -> None:
             self._outgoing = {**self._outgoing, key: f"{what} was sent, and {answer}"}
 
+        definite = False
         try:
             yield said
+        except GitHubError as error:
+            definite = error.status is not None and 400 <= error.status < 500
+            raise
         finally:
-            outbound.ended(place, token, self.clock())
+            if definite:
+                outbound.refused(place, token)
+            else:
+                outbound.ended(place, token, self.clock())
 
     def _still_out(self, state: dict[str, Any], key: str) -> outbound.Out | None:
         """Why an earlier attempt of the write ``key`` may still take effect, after a short wait where time ends it."""

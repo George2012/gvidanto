@@ -33,7 +33,7 @@ from _engine_support import (  # noqa: F401  (setUpModule is called by unittest)
     write,
 )
 
-from gvidanto import workspace
+from gvidanto import outbound, workspace
 from gvidanto.branchstore import BranchStore
 from gvidanto.engine import Engine
 from gvidanto.errors import GvidantoError, ProjectError, StateError
@@ -80,6 +80,7 @@ class RealRunTest(ModeScenario):
 
     def test_pending_pull_request_intended(self) -> None:
         self.interrupt_at(self.drive(real=True), self.sim_double, "create_pull")
+        self.clock.advance(outbound.SETTLE_SECONDS)  # GitHub is through with a request that left (D-184)
         self.check()
 
     def test_pending_merge(self) -> None:
@@ -91,6 +92,7 @@ class RealRunTest(ModeScenario):
                                      report_text(result.action["inputs"]))
         self.check(complete=False)
         self.assertEqual(self.pulls()[0]["state"], "open")
+        self.clock.advance(outbound.SETTLE_SECONDS)
         self.note(self.run_engine().resume())
         self.assertTrue(self.pulls()[0]["merged"])
 

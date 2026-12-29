@@ -57,6 +57,14 @@ class StillOutTest(unittest.TestCase):
         outbound.leave([self.token])
         self.assertIsNone(self.ask(T0))
 
+    def test_a_request_github_refused_is_over_at_once(self) -> None:
+        outbound.sending(self.place, self.token)
+        outbound.ended(self.place, self.token, T0)
+        outbound.leave([self.token])
+        self.assertIsNotNone(self.ask(T0))
+        outbound.refused(self.place, self.token)
+        self.assertIsNone(self.ask(T0))
+
     def test_an_unknown_answer_is_out_for_a_minute_after_its_program(self) -> None:
         self.assertEqual(self.ask("2030-01-01T00:15:59Z", status=journal.UNKNOWN).until, QUIET)
         self.assertIsNone(self.ask(QUIET, status=journal.UNKNOWN))

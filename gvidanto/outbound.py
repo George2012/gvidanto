@@ -78,6 +78,12 @@ def ended(directory: Path, token: str, now: str) -> None:
         write_json_atomic(_file(directory, token), {**locks.stamp(), "sent": True, "ended": now})
 
 
+def refused(directory: Path, token: str) -> None:
+    """Note that GitHub refused the request for good: it took no effect and takes none."""
+    with contextlib.suppress(OSError):
+        write_json_atomic(_file(directory, token), {**locks.stamp(), "sent": False, "ended": None})
+
+
 def leave(tokens: Iterable[str]) -> None:
     """This process is through with these attempts."""
     _UNDER_WAY.difference_update(tokens)
@@ -139,4 +145,4 @@ def still_out(directory: Path, entry: dict[str, Any] | None, now: str) -> Out | 
                ask=True)
 
 
-__all__ = ["Out", "SEND_SECONDS", "SETTLE_SECONDS", "begin", "ended", "leave", "sending", "still_out"]
+__all__ = ["Out", "SEND_SECONDS", "SETTLE_SECONDS", "begin", "ended", "leave", "refused", "sending", "still_out"]
