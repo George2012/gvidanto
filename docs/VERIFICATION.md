@@ -839,7 +839,43 @@ input (exit code 0, no output, no file in the project), the removal and an
 empty listing. No session ran the plugin. Claude Code left its cached copies
 of the two versions on the disk.
 
-### Checks of the corrected candidate
+### The independent review of `c3fbbda` and the checks after it
+
+An independent review of `c3fbbda` failed as well. A pasted plan whose stages
+are called "Release 1" to "Release 3" was a goal, because the word stands in
+no list, and a plan of the first stage alone was taken without a question. A
+pause that was stored was reported as failed when its lock could not be
+removed. Two messages named an option the launcher refuses, and a help text
+contradicted an answer. All of it was reproduced on `c3fbbda`; the rows RT-7
+to RT-11 of the coverage have the tests and what stays open. The tests of
+RT-7, RT-8, RT-9 and RT-10 fail on `c3fbbda` and pass now. These corrections
+were not reviewed by a further agent: the owner's reviews are the next ones.
+
+The suites, the acceptance suite, the validation and the package ran for real
+at commit `a264b9b`, the last change of the tests, and the other rows at
+`967d5cb`, the last change of the module; the two differ in one test file, and
+what follows them changes documents only. They ran in a clean clone unless a
+row says otherwise, on Linux with Python 3.13.18 and Git 2.43.0 unless a row
+says otherwise. A first run at `967d5cb` had one failure: that test replaced a
+helper of the module that had moved. The output is sanitized.
+
+| Check | Result |
+| --- | --- |
+| The suite on Python 3.13.18, 3.12.3 and 3.11.18, test classes in parallel processes, `bwrap` 0.9.0 on `PATH` | 3305 tests on each, 0 failed; 7, 7 and 8 skipped: the ones named below for the earlier version and the two of `WindowsTest` |
+| `python scripts/gvidanto.py acceptance` (network off) | OK, 4 of 4 scenarios; its `unit` is the whole suite from the root in one process: 3305 tests, OK, 7 skipped |
+| `claude plugin validate .`, also with `--profile directory --strict`, with `CLAUDE_CONFIG_DIR` in a temporary directory, Claude Code 2.1.358 | Passed, both, without a warning |
+| `python scripts/gvidanto.py doctor --allow-self`, in the checkout of the session | 37 PASS, 0 FAIL, 6 NOT_RUN, 2 UNSUPPORTED; exit code 0 (without `bwrap`) |
+| `python scripts/gvidanto.py demo`, also with `--handover` | OK, both (scripted roles) |
+| `python scripts/gvidanto.py package --out <dir>`, twice, compared byte for byte | 107 files, the same bytes: SHA-256 `8d01a7d4f5658fb84c131ed9582adf65f4a4d0ec6e1db5a9e31f4fe065fe5bc3` |
+| Install of 0.4.0, update to 0.5.0, both hooks from the directory of a project, removal, in a temporary configuration | As described above |
+| 84 runs made by the code of 0.4.0 and of `253707f`, continued | 78 finished, four had been closed, two of 0.4.0 stop at a target that moved |
+
+**Windows: NOT RUN.** The refused removal of a lock was simulated on Linux,
+which is no proof for Windows. `tests/test_lock_release.py` has the test with
+a file another process really holds open; the procedure below runs it. **A
+real shared usage limit and the recovery from it: NOT PROVEN.**
+
+### Checks of `c3fbbda`, before that review
 
 These ran for real at commit `931cf7a`, the last change of the module and its
 tests, in a clean clone unless a row says otherwise; what follows it changes
