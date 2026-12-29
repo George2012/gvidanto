@@ -273,13 +273,13 @@ evidence of every finding are in [COVERAGE-0.5.0.md](COVERAGE-0.5.0.md).
 | ID | State | Evidence |
 | --- | --- | --- |
 | P12-AC1 | Done (simulated) | Coverage, section 1: F01, F02, F03, F14, F15, F25 and the closed run. D-128 to D-133 |
-| P12-AC2 | Done (simulated, with real local Git) | Coverage, section 2: F04, F05, F09, F24. D-134 to D-139 |
-| P12-AC3 | Done (simulated) | Coverage, sections 2 (F06) and 3: no title between the phases of a supplied plan is left without a question or a row the check of the plan has to give, and every heading, table row, item and short line is in a phase, a question or a row. What a phase says besides its criteria reaches the Planner, the check and the Implementer whole, and the check answers it part by part. The row of F07 names what stays open. D-140 to D-146 |
-| P12-AC4 | Done (simulated) | Coverage, section 4: F16, F23, F29, F43 and the waits. D-147 to D-152 |
+| P12-AC2 | Done (simulated, with real local Git) | Coverage, section 2: F04, F05, F09, F24. D-134 to D-139; corrected after the owner's retest: D-183 |
+| P12-AC3 | Done (simulated), corrected after the owner's retest of `253707f` failed it | Coverage, sections 2 (F06), 3 and 8 (RT-1): every supplied plan is shown to the owner in one question before the plan, with every line that is neither title nor criterion, and the plan has to equal the reading the owner confirmed. What a phase says besides its criteria reaches the Planner, the check and the Implementer, and the check answers it part by part. The row of F07 names what is assumed. D-140 to D-146, D-182 |
+| P12-AC4 | Done (simulated) | Coverage, section 4: F16, F23, F29, F43 and the waits. D-147 to D-152; corrected after the owner's retest: D-184 |
 | P12-AC5 | Done (roles simulated; the sandbox ran for real on Linux) | Coverage, section 5: F08, F13, F41, F42 and the Expert. D-153 to D-158 |
-| P12-AC6 | Done (Linux) | Coverage, section 6: F17 to F21, F38 to F40 and the doctor. D-161 to D-167 |
+| P12-AC6 | Done (Linux) | Coverage, section 6: F17 to F21, F38 to F40 and the doctor. D-161 to D-167; corrected after the owner's retest: D-185, D-186 |
 | P12-AC7 | Done (simulated) | Coverage, section 7: F22, F26, F27, F30 to F37 and the history. D-168 to D-176 |
-| P12-AC8 | Done on Linux; the owner's independent retest, Windows and every live check are open | `docs/VERIFICATION.md`, section 14 |
+| P12-AC8 | Done on Linux for the corrected candidate; the owner's retest of `253707f` failed, a new one, Windows and every live check are open | `docs/VERIFICATION.md`, section 14; coverage, section 8 |
 
 ## Known gaps
 

@@ -806,13 +806,47 @@ of its reviewer; they were not reviewed by a further agent unless the table
 says so. The reviewers are agents of the same kind as the ones that wrote the
 code: their reports are no replacement for the owner's own retest.
 
-### Checks of the final commit
+### The owner's clean retest of `253707f` failed
+
+The commit `253707f` was handed over as a candidate with the reviews above,
+F01 to F43 `DONE` and the checks of the next heading passed. The owner's
+retest in a clean checkout found a supplied phase lost without a word, a
+reverted line brought back from a shallow clone, commits called missing or
+rewritten that were not, two merge requests where a lease ended, settings
+replaced by half a file, and records whose damage switched a limit off or hid
+a run. All of it was reproduced on `253707f`, except that blank and wrapped
+table rows were read right and that no decision used the stale review file.
+The rows RT-1 to RT-6 of the coverage name each finding with its state, its
+tests and what stays open.
+
+Why the reviews had missed it: the test of F07 asked whether every line of a
+plan was *somewhere*, and a phase swallowed by the one before it was; the
+tests of the histories started from clones in which Git showed no common
+commit, not a wrong one; the races were tried up to the answer of the module
+and not counted as requests; and a write was believed without counting bytes.
+
+| Correction | Independent checks, each by an agent that did not write it |
+| --- | --- |
+| F07 (D-182) | <!-- f07 --> |
+| Shallow histories (D-183) | Pass, three minor points, two corrected in `5b393b0` and the third was this document. A criss-cross history that lost a file was found while the correction was merged and is part of it |
+| Races and requests (D-184) | One major (an attempt known not to have left stopped a new container for the owner), corrected in `ae28990`; then pass, and the one guard without a test has one |
+| Writes, failed starts, damaged records (D-185, D-186) | Checked together with the races: no major; an uncounted refusal at a busy store and a missing advice corrected |
+
+Installed from a local marketplace into a temporary configuration with Claude
+Code 2.1.358: version 0.4.0, the update to 0.5.0, the listing, both hooks run
+by their command from the directory of a project with an event on standard
+input (exit code 0, no output, no file in the project), the removal and an
+empty listing. No session ran the plugin. Claude Code left its cached copies
+of the two versions on the disk.
+
+<!-- final2 -->
+
+### Checks of `253707f`, before it failed the retest
 
 These ran for real, on Linux with Python 3.13.18 and Git 2.43.0 unless a row
 says otherwise, in a clean clone at commit `cbfa49b`. The last change of the
-module and its tests is `af61412`; what follows it changes documents only.
-They say something about the module and its files, not about a host or an
-agent. The output is sanitized.
+module and its tests was `af61412`; what followed up to `253707f` changed
+documents only. They are kept as they were reported.
 
 | Check | Result |
 | --- | --- |
@@ -821,7 +855,7 @@ agent. The output is sanitized.
 | `claude plugin validate .`, also with `--profile directory --strict`, with `CLAUDE_CONFIG_DIR` in a temporary directory, Claude Code 2.1.358 | Passed, both, without a warning |
 | `python scripts/gvidanto.py doctor --allow-self` | 36 PASS, 0 FAIL, 6 NOT_RUN, 2 UNSUPPORTED; exit code 0 (without `bwrap`) |
 | `python scripts/gvidanto.py demo`, also with `--handover` | OK, both (scripted roles) |
-| `python scripts/gvidanto.py package --out <dir>`, twice, compared byte for byte | 100 files, the same bytes: SHA-256 `ccdc72c972fd60f735a4bb6245ff6e80437b4ac44b141b2e3297a3f3e653b696` for `cbfa49b`; a later commit of documents has another one |
+| `python scripts/gvidanto.py package --out <dir>`, twice, compared byte for byte | 100 files, the same bytes: SHA-256 `ccdc72c972fd60f735a4bb6245ff6e80437b4ac44b141b2e3297a3f3e653b696` for `cbfa49b`, and the same for `253707f`: the documents changed in between are not part of the package. An earlier version of this table said that a commit of documents changes it, which was wrong |
 | Runs of 0.4.0 continued by the new version at 21 stages, in the local store and on a service branch, at commit `98a87ef` | No crash and no loss; every open run finished but the one whose target had moved, which names what to do |
 
 The skipped tests: three need Windows (batch files, drive letters); two compare
