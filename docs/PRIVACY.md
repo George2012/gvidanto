@@ -314,7 +314,9 @@ issue, release or setting, and it deletes nothing there.
   `api_key`, `client_secret` or `access_token` (`password = "..."`,
   `api_key: ...`) may be an example, so it refuses nothing. It is masked in the
   stored request, in the stored copy of your plan file, in answers, findings
-  and command output, and you are told when that happened at the start. It is
+  and command output, and you are told when that happened at the start (several
+  values in one plan are numbered). The plan file in your repository still holds
+  it, and an agent that reads the repository can see it there. It is
   recognised only when it has a digit (in quotes, a digit or a sign such as
   `!`), and without quotes after a colon only at the end of a line. A value made
   of letters alone, a placeholder (`<...>`, `${...}`, `changeme`, `xxxx`) and a

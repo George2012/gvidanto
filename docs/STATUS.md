@@ -274,7 +274,7 @@ evidence of every finding are in [COVERAGE-0.5.0.md](COVERAGE-0.5.0.md).
 | --- | --- | --- |
 | P12-AC1 | Done (simulated) | Coverage, section 1: F01, F02, F03, F14, F15, F25 and the closed run. D-128 to D-133 |
 | P12-AC2 | Done (simulated, with real local Git) | Coverage, section 2: F04, F05, F09, F24. D-134 to D-139 |
-| P12-AC3 | Partial (simulated) | Coverage, sections 2 (F06) and 3: no title between the phases of a supplied plan is left without a question or a row the check of the plan has to give, and every heading, table row, item and short line is in a phase, a question or a row. Open: a line between phases that does not read like a title, and an item of another list there, are only in the text of the phase before them (row F07). D-140 to D-146 |
+| P12-AC3 | Done (simulated) | Coverage, sections 2 (F06) and 3: no title between the phases of a supplied plan is left without a question or a row the check of the plan has to give, and every heading, table row, item and short line is in a phase, a question or a row. What a phase says besides its criteria reaches the Planner, the check and the Implementer whole, and the check answers it part by part. The row of F07 names what stays open. D-140 to D-146 |
 | P12-AC4 | Done (simulated) | Coverage, section 4: F16, F23, F29, F43 and the waits. D-147 to D-152 |
 | P12-AC5 | Done (roles simulated; the sandbox ran for real on Linux) | Coverage, section 5: F08, F13, F41, F42 and the Expert. D-153 to D-158 |
 | P12-AC6 | Done (Linux) | Coverage, section 6: F17 to F21, F38 to F40 and the doctor. D-161 to D-167 |

@@ -395,15 +395,17 @@ in shorter words ("Discovery" for "Discovery (Week 1)") adds none.
 
 Whatever is in no phase and in no question is not dropped: the check of the plan gets
 every such heading, table row, list item and short line word for word and has to say
-what became of it, also when your plan file marks no phase at all. When you answered
-"text" and it was a phase, the Planner can still add it, in the words and at the place
-your text gives it.
+what became of it, also when your plan file marks no phase at all. The Planner can make
+a phase of such a part, in the words and at the place your text gives it; the plan you
+are shown marks it as added. For something you called text, or that stands under a
+heading like "Non-goals", it has to ask you first.
 
 These rules know forms, not meaning. Between two phases they see no title in a
 sentence, in a line in lower case or of more than eight words, or in an item of
-another list: such a line belongs to the text of the phase before it, and no question
-and no row names it. With `plan.review off` nobody has to
-answer for a section of prose. Look at the phases when the plan is shown.
+another list: such a line belongs to the text of the phase before it. You are not asked
+about it. The Planner and the Implementer get that text word for word, and the check of
+the plan has to say for each part of it where it goes. With `plan.review off` nobody has
+to answer for a section of prose. Look at the phases when the plan is shown.
 
 ### `GOAL`: a goal in your own words
 
