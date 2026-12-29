@@ -125,10 +125,22 @@ class NoActiveRun(StateError):
     code = "NO_ACTIVE_RUN"
 
 
+class StateBehind(ValidationError):
+    """The stored state is older than the journal of its run: an earlier copy was put back."""
+
+    code = "STATE_BEHIND"
+
+
 class StoreConflict(StateError):
     """Another writer changed the stored state first."""
 
     code = "STORE_CONFLICT"
+
+
+class RunUnlisted(StoreConflict):
+    """The list of runs names no active run, but the records of one that is not closed are there."""
+
+    code = "RUN_UNLISTED"
 
 
 class RunClosed(StoreConflict):

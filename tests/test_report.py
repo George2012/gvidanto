@@ -894,7 +894,8 @@ class ReviewRoundTwoTest(RecordsCase):
         def moving(store: LocalStore) -> dict:
             index = real(store)
             calls.append(1)
-            return index if len(calls) == 1 else {**index, "active": None, "archived": [*index["archived"], "x"]}
+            # The run is closed after the list was read for the report and before it is compared at the end.
+            return index if len(calls) <= 2 else {**index, "active": None, "archived": [*index["archived"], index["active"]]}
 
         self.assertTrue(all(item["consistent"] for item in self.records(self.demo_project)))
         with unittest.mock.patch.object(LocalStore, "read_only_index", moving):
@@ -994,7 +995,7 @@ class ReviewRoundFourTest(RecordsCase):
         state["schema"] = 3
         state.pop("history")
         for key in ("loop_limits", "issued", "limit", "answers", "wakeups", "policy", "recovery",
-                    "planning", "workflow", "technical"):
+                    "planning", "workflow", "technical", "views_before"):
             state.pop(key, None)
         state["request"].pop("target_checks", None)
         for key in ("actor", "deadline"):
@@ -1195,7 +1196,7 @@ class ReviewRoundFiveTest(RecordsCase):
         state["schema"] = 3
         state.pop("history")
         for key in ("loop_limits", "issued", "limit", "answers", "wakeups", "policy", "recovery",
-                    "planning", "workflow", "technical"):
+                    "planning", "workflow", "technical", "views_before"):
             state.pop(key, None)
         state["request"].pop("target_checks", None)
         for key in ("actor", "deadline"):

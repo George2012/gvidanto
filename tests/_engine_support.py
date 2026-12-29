@@ -323,6 +323,7 @@ def before_schema_9(stored: dict[str, Any]) -> dict[str, Any]:
     """A stored state without what schema 9 added, as schema 8 left it."""
     stored.pop("workflow", None)
     stored.pop("technical", None)
+    stored.pop("views_before", None)
     for item in stored["execution"]["phases"].values():
         item.pop("updates", None)
     stored.pop("planning", None)

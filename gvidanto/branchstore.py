@@ -45,7 +45,7 @@ from gvidanto.errors import (
     ValidationError,
 )
 from gvidanto.gitio import Git
-from gvidanto.state import is_project_id, upgrade, validate_state
+from gvidanto.state import is_project_id, upgrade
 from gvidanto.store import (
     BRANCH_LOCK_STALE_SECONDS,
     BRANCH_MARKER_NAME,
@@ -272,7 +272,7 @@ class BranchStore(LocalStore):
     def _state_in(self, staged: dict[str, bytes | None]) -> dict[str, Any] | None:
         """The state of the run a change set is about: the one whose files it holds, else the one it closes."""
         names = sorted({name.split("/")[1] for name in staged if name.startswith(PROJECTS + "/") and name.count("/") > 1})
-        for project_id in names or [self._parse_index(_read_bytes(self.root / INDEX_NAME))["active"]]:
+        for project_id in names or [self._parse_index(_read_bytes(self.root / INDEX_NAME), self.branch)["active"]]:
             if project_id is None:
                 continue
             name = f"{PROJECTS}/{project_id}/{STATE_NAME}"
@@ -723,6 +723,10 @@ class BranchStore(LocalStore):
         self._refresh()
         return super().events(project_id)
 
+    def entries(self, project_id: str) -> list[dict[str, Any] | None]:
+        self._refresh()
+        return super().entries(project_id)
+
     def _blob_at_head(self, name: str) -> bytes | None:
         """A file as the head of the remote branch holds it, or ``None``.
 
@@ -738,7 +742,7 @@ class BranchStore(LocalStore):
 
     def read_only_index(self) -> dict[str, Any]:
         """The list of runs as the branch holds it now. No file of the store is created or changed."""
-        return self._parse_index(self._blob_at_head(INDEX_NAME))
+        return self._parse_index(self._blob_at_head(INDEX_NAME), self.branch)
 
     @contextlib.contextmanager
     def read_only_pinned(self) -> Iterator[None]:
@@ -793,17 +797,29 @@ class BranchStore(LocalStore):
         """The state as the branch holds it now. No file of the store is created or changed."""
         if not is_project_id(project_id):
             raise ValidationError(f"not a project identifier: {project_id!r}")
-        data = self._blob_at_head(f"{PROJECTS}/{project_id}/{STATE_NAME}")
-        if data is None:
-            raise NoActiveRun(f"there is no stored run {project_id!r}")
-        try:
-            value = json.loads(data.decode("utf-8"))
-        except (ValueError, RecursionError) as error:
-            raise ValidationError(f"{STATE_NAME} of {project_id!r} is damaged", problems=[str(error)]) from None
-        state = validate_state(upgrade(value))
-        if state["project_id"] != project_id:
-            raise ValidationError(
-                f"{STATE_NAME} of {project_id!r} belongs to another run",
-                problems=[f"project_id: found {state['project_id']!r}"],
-            )
-        return state
+        with self.read_only_pinned():
+            place = f"{PROJECTS}/{project_id}/"
+            return self._checked(project_id, self._blob_at_head(place + STATE_NAME), self._blob_at_head(place + EVENTS_NAME))
+
+    def read_only_journal(self, project_id: str) -> bytes:
+        if not is_project_id(project_id):
+            raise ValidationError(f"not a project identifier: {project_id!r}")
+        return self._blob_at_head(f"{PROJECTS}/{project_id}/{EVENTS_NAME}") or b""
+
+    def _run_files(self, read_only: bool, skip: set[str]) -> dict[str, tuple[bytes, bytes]]:
+        """The state and the journal of every run: of the head of the branch, or of the copy just brought to it."""
+        if not read_only:
+            return super()._run_files(read_only, skip)
+        head = self._remote_head()
+        if head is None:
+            return {}
+        found: dict[str, dict[str, bytes]] = {}
+        for raw in self._git.read_bytes(["ls-tree", "-r", "-z", "--name-only", head, "--", PROJECTS + "/"]).split(b"\0"):
+            parts = raw.decode("utf-8", "replace").split("/")
+            if len(parts) == 3 and is_project_id(parts[1]) and parts[1] not in skip and parts[2] in (STATE_NAME, EVENTS_NAME):
+                name = "/".join(parts)
+                found.setdefault(parts[1], {})[parts[2]] = self._git.read_bytes(["cat-file", "blob", f"{head}:{name}"])
+        return {name: (files.get(STATE_NAME, b""), files.get(EVENTS_NAME, b"")) for name, files in found.items()}
+
+    def rebuild_index(self) -> dict[str, Any]:
+        raise StateError(f"the list of runs lies on the service branch {self.branch}; it is put back there with a commit")

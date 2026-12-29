@@ -78,7 +78,9 @@ interrupted commands of the plugin left behind. They touch only what the
 module noted as its own, move it aside or roll it back instead of deleting
 it, and log it. A `start` and a `resume` do so only when the process is
 proven to have ended and Git does not track what is judged; what only its
-age speaks for waits for `doctor --fix`. Rolling a cut-off installation of
+age speaks for waits for `doctor --fix`, and so does a list of runs that was
+lost or is older than the runs: it is made again only from records that prove
+which run is open, and a run you closed is never made active again. Rolling a cut-off installation of
 the fallback back restores its files under `.claude/` of your project. The skill of the doctor does not
 pre-approve `--fix`. That proof is as good as what the system says about a
 process: a program with your account's rights can write such a note itself.

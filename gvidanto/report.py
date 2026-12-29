@@ -117,6 +117,8 @@ OBSERVATIONS = {
     "journal_unrecorded": "{n} save(s) of the run left no entry in the journal: {between}. A command ended after it "
     "had stored the state, or the entries were lost. The state holds what was saved; what the entries said is not "
     "known and was not made up.",
+    "state_behind": "The journal records revision {n}, later than the stored state: an older copy of the state was put "
+    "back. What was accepted in between is missing from this report.",
     "journal_unnumbered": "The journal predates numbered entries: gaps and duplicates cannot be detected.",
     "journal_partly_numbered": "Part of the journal has no numbered entries: duplicates are detected only "
     "among numbered ones, and the agent actions issued are not counted.",
@@ -132,7 +134,7 @@ EVENT_NAMES = frozenset({
     "action_issued", "action_reissued", "action_resolved", "analysis_recorded", "analysis_requested",
     "answers_recorded", "archived", "block_rechecked", "blocked", "continued", "diagnostic_method_assigned",
     "dispute_decided", "dispute_opened", "dispute_retried", "execution_ordered", "experiment_recorded", "experiment_requested", "failure_recorded",
-    "files_moved", "journal_gap", "state_saved",
+    "files_moved", "journal_gap", "state_saved", "review_file_replaced", "view_preserved",
     "fix_round_granted", "gate_checked", "implemented", "implementer_blocked", "language_changed",
     "interruption_recorded", "lease_released", "lease_taken", "limit_cleared", "limit_recorded",
     "limit_recovered", "manager_model", "manual_edit_preserved",
@@ -1154,6 +1156,8 @@ def _observations(report: dict[str, Any]) -> list[dict[str, Any]]:
         found.append(("journal_partial", 0))
     if journal_view["unrecorded"]["saves"]:
         found.append(("journal_unrecorded", journal_view["unrecorded"]["saves"]))
+    if (journal_view["last_revision"] or 0) > report["revision"]:
+        found.append(("state_behind", journal_view["last_revision"]))
     if journal_view["entries"] and journal_view["fields"] == "none":
         found.append(("journal_unnumbered", 0))
     elif journal_view["fields"] == "partial":

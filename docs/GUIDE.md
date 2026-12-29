@@ -977,11 +977,37 @@ with `/gvidanto:doctor --fix`. A repair moves a leftover into the
 quarantine, adds the line that keeps `.gvidanto/` out of Git, or rolls a
 cut-off installation of the fallback back. The last one restores the files
 of that installation under `.claude/`, also when you committed them; a file
-you changed since stops it. A repair deletes nothing, changes no other
+you changed since stops it. With `--fix` it can also make the list of runs
+again (below). A repair deletes nothing, changes no other
 file of your project, no setting, no branch and no run, and writes a line
 with the way back into `.gvidanto/repairs.jsonl` (for the lock of the
 settings: `repairs.jsonl` in the settings directory). You may delete
 `.gvidanto/quarantine/` when you do not need it.
+
+**Records that were damaged, lost or put back** (D-186). Every command names
+the file, says that nothing was changed, and says what to do:
+
+- `gvidanto.json`, the list of the runs of this checkout, is missing,
+  damaged or older than the runs. When it names no active run but there is
+  one you did not close, no command goes on and no other run is started
+  (`RUN_UNLISTED`). `/gvidanto:doctor --fix` moves the old list aside and
+  makes it again when the records prove which run is open. It does not guess:
+  with two open runs, a damaged state or a journal that may have lost your
+  order to close the run, it only says so. Put a good copy of the file back
+  then, or move the directory of a run you closed out of
+  `.gvidanto/projects/`. On a service branch, put the file back with a commit.
+- `state.json` cannot be read, or is older than the journal beside it
+  (`STATE_BEHIND`): somebody put a backup back, and what was accepted since
+  would be done twice. Put the newest state back. Without one, a run in this
+  checkout can only be closed; its branches and pull requests stay, so look at
+  them before you start the task again.
+- `events.jsonl` has lines that cannot be read. The run goes on from its
+  state, `status` and the doctor name the damage, and it is kept as it is. The
+  stop after three refused results in a row holds all the same.
+- A copy `PLAN.manual-<time>.md` beside a view is what somebody wrote into it.
+  When the save before was cut off and the records do not say what it left,
+  the journal calls it `view_preserved`: it may be an older view of the
+  module instead.
 
 ## Isolation between tasks
 

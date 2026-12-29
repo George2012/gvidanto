@@ -78,6 +78,7 @@ def minimal() -> dict:
                      "last_models": {}, "since": None, "step": 0, "issue": None, "waited": 0},
         "workflow": None,
         "technical": {},
+        "views_before": {},
     }
 
 
@@ -336,6 +337,7 @@ class TopLevelTest(Base):
             "pause_requested": 0,
             "counters": [],
             "views": [],
+            "views_before": [],
             "loop_limits": [],
             "issued": "IMPLEMENT",
             "limit": True,
@@ -1307,6 +1309,7 @@ def before_schema_9(value: dict) -> dict:
     history."""
     value.pop("workflow", None)
     value.pop("technical", None)
+    value.pop("views_before", None)
     phases = value.get("execution", {}).get("phases", {}) if isinstance(value.get("execution"), dict) else {}
     for item in phases.values():
         item.pop("updates", None)

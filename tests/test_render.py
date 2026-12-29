@@ -53,6 +53,7 @@ def base():
                      "last_models": {}, "since": None, "step": 0, "issue": None, "waited": 0},
         "workflow": None,
         "technical": {},
+        "views_before": {},
     }
 
 

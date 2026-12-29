@@ -64,6 +64,7 @@ A Claude Code plugin. The repository root is the plugin root.
 | `gitio.py`, `proc.py`, `paths.py` | Read-only Git, starting programs, locating the plugin and the project. |
 | `scripted.py`, `demo.py`, `handover.py` | Scripted stand-ins for the roles, the offline demo of two merged phases, and the handover of a run to a fresh clone and a new session. |
 | `package.py`, `acceptance.py` | The reproducible zip of the plugin; the offline acceptance scenarios with the network guard of `proc.py` on. |
+| `runindex.py` | Pure rules: whether the list of runs, the states and the journals agree, which run is provably open or closed, damaged journal lines, a state older than its journal, and the texts that say what to do (D-186). |
 | `locks.py` | Who holds a lock file: a running, an ended, a remote or an unknown process (D-161). |
 | `quarantine.py`, `partial.py`, `repair.py` | Leftovers of interrupted commands: directories noted while they are made and moved aside; a phase work tree whose creation was cut off; the scan and the repairs of `doctor --fix` and of a start or resume (D-162, D-166). |
 | `beginning.py` | The directory of a run while its start stores it, and what a start left that was cut off (D-185). |
@@ -127,7 +128,8 @@ plan and for what a phase has to show, `test_engine_replan.py` for a change of t
 plan during a review, `test_engine_sections.py` for a phase of a supplied plan no rule reads, `test_engine_updates.py` for a moved target,
 conflicts and what somebody else does to a pull request, `test_engine_shallow.py`
 for a clone that lacks part of the history, `test_engine_records.py` for a journal
-that was cut off and the copy of a supplied plan (`-p "test_engine_*.py"`
+that was cut off and the copy of a supplied plan, `test_engine_damage.py` for a
+damaged journal, a lost list of runs, a state that was put back, a stale review file and records that cannot be read (`-p "test_engine_*.py"`
 runs all of them);
 their scenarios and doubles are in `tests/_engine_support.py`. The model
 rules are tested in `tests/test_models.py`, the risk of a change in `tests/test_risk.py`, the
