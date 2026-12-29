@@ -37,8 +37,9 @@ SOURCE_STAGES = [
         "label": "Phase 1",
         "title": "CSV generation",
         "criteria": ["The header is kept for an empty result", "Foreign rows are excluded"],
+        "line": 1,
     },
-    {"id": "P2", "label": "Phase 2", "title": "Download", "criteria": []},
+    {"id": "P2", "label": "Phase 2", "title": "Download", "criteria": [], "line": 8, "text": "Add the button."},
 ]
 
 

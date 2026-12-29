@@ -369,9 +369,23 @@ they reproduce the defect. A line among your acceptance criteria that is not
 understood, for example a paragraph or a quote, is handed on by name: the plan
 has to answer it and the check of the plan has to find the answer.
 
-These rules know words and forms, not meaning. A phase you name in a way they do
-not know, beside phases they do, is found by the check of the plan or not at
-all: look at the phases when the plan is shown.
+A section between or beside your phases that is not marked as one, for example
+"## Ensayo de campo" between "## Phase 1: Discovery" and "## Final phase:
+Launch", is judged by what it holds, whatever its name is. With criteria, a list
+or a table of its own, or where a number is missing, you are asked about it by
+line and name before anything is planned. Your answer "phase" makes it a phase at
+its place, with its criteria word for word. Your answer "text" makes none, and the
+plan has to answer its criteria. A section of plain prose, such as "Background" or
+"Why this order", raises no question; the independent check of the plan has to say
+what became of each one, and a report that leaves one out is refused. In a table, a
+row with a number and no name is asked about, and an empty cell of criteria is
+named.
+
+These rules know forms, not meaning. They do not ask about a bold line inside a
+phase that has no criteria of its own, about plain lines between phases that are
+plain lines themselves, or about a section on another level than the phases, and
+with `plan.review off` nobody has to answer for a section of prose. Look at the
+phases when the plan is shown.
 
 ### `GOAL`: a goal in your own words
 
@@ -473,7 +487,13 @@ Tell the Manager what shall change. It hands the changed plan to the module
   work.
 
 A commit that was reviewed against the plan before is checked and reviewed
-again. `PLAN.md` lists every version with its reason, who made it, what changed
+again, and a merge of it that somebody makes meanwhile stops for you. A
+blocking finding that is still open goes along into the next review: no change
+of the plan drops one, except when you approve the removal of the criterion it
+is about, and then the impact names it. A stop that waits for you stays: a
+change you did not approve does not end it. When the review rounds are used up,
+a change you did not approve gets one more round once in a phase; after that
+you decide, with `fix` for one more review or `stop-phase`. `PLAN.md` lists every version with its reason, who made it, what changed
 and your approval.
 
 ## The first survey

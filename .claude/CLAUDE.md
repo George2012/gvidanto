@@ -119,7 +119,8 @@ is kept and what two sessions of one checkout leave to each other,
 during long work, and
 `test_engine_review.py` for the choice of the reviewer, two reviews in a
 round and the ceiling of rounds, `test_engine_plan.py` for the check and the change of a
-plan and for what a phase has to show, `test_engine_updates.py` for a moved target,
+plan and for what a phase has to show, `test_engine_replan.py` for a change of the
+plan during a review, `test_engine_sections.py` for a phase of a supplied plan no rule reads, `test_engine_updates.py` for a moved target,
 conflicts and what somebody else does to a pull request (`-p "test_engine_*.py"`
 runs all of them);
 their scenarios and doubles are in `tests/_engine_support.py`. The model

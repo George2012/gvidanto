@@ -37,7 +37,7 @@ if TYPE_CHECKING:
     from gvidanto.github import PullRequest
 
 #: The stages in which a pull request exists and the run itself does not read it again before it goes on.
-_WATCHED = ("VERIFY", "PR", "REVIEW", "FIX", "DISPUTE", "ANALYZE")
+_WATCHED = ("IMPLEMENT", "VERIFY", "PR", "REVIEW", "FIX", "DISPUTE", "ANALYZE")
 #: The stages in which the pull request has to be at the recorded head.
 _AT_HEAD = ("REVIEW", "DISPUTE", "MERGE_CHECK")
 #: Files that run with rights of the repository or instruct an agent: a change of them from outside is never
@@ -63,15 +63,17 @@ def answerable_again(wait: dict[str, Any]) -> bool:
                for code in ("loop", "dispute_unsettled", "update_conflict"))
 
 
-def passed_at(record: dict[str, Any], head: str) -> bool:
+def passed_at(record: dict[str, Any], head: str, *, any_plan: bool = False) -> bool:
     """Whether the latest complete review round of exactly ``head`` passed, with every review it needed.
 
     A report that was replaced because it could not judge does not count, and
-    a round with a blocking finding of such a report has not passed.
+    a round with a blocking finding of such a report has not passed. A round
+    before the last change of the plan judged another plan: it counts only
+    with ``any_plan``.
     """
     rounds: dict[int, list[dict[str, Any]]] = {}
     for entry in record["reviews"]:
-        if entry["head_sha"] == head:
+        if entry["head_sha"] == head and (any_plan or not routing.is_void(record, entry["round"])):
             rounds.setdefault(entry["round"], []).append(entry)
     for number in sorted(rounds, reverse=True):
         if any(item.get("blocking") for entry in rounds[number] if entry.get("replaced")
@@ -82,6 +84,8 @@ def passed_at(record: dict[str, Any], head: str) -> bool:
             continue
         needed = (entries[0].get("routing") or {}).get("passes", 1)
         if any(entry["verdict"] != "PASS" for entry in entries):
+            return False
+        if routing.brought(record, number):
             return False
         if len(entries) >= needed and len({entry["review_run"] for entry in entries}) == len(entries):
             return True
@@ -694,6 +698,8 @@ class Updating:
             updates["foreign"] = {"sha": pull.head_sha, "merged": True, "why": "no passing review of this commit"}
             reviewed = [entry["head_sha"] for entry in record["reviews"] if passed_at(record, entry["head_sha"])]
             seen = f"reviewed {_short(reviewed[-1])}" if reviewed else "no commit of it passed a review"
+            if passed_at(record, pull.head_sha, any_plan=True):
+                seen = "which was reviewed before the plan of the phase changed"
             detail = f"pull request #{pull.number} was merged{by} at {_short(pull.head_sha)}, {seen}"
             return [_block(state, "merged_unreviewed", now=now, detail=detail)]
         # A request of this run that was never confirmed may have arrived after the attempt was
@@ -849,7 +855,8 @@ class Updating:
         self._drop_open_work(record)
         record["updates"]["count"] = 0
         record["open_findings"] = []
-        record.update(head_sha=sha, base_sha=base, stage="VERIFY")
+        # What the plan asks for since it changed is still to be made.
+        record.update(head_sha=sha, base_sha=base, stage="IMPLEMENT" if record["stage"] == "IMPLEMENT" else "VERIFY")
         record["commits"].append({
             "sha": sha, "kind": "owner", "at": now, "summary": "a commit made outside the run", "criteria": [],
             "fixes": [], "proposed_checks": [], "adopted": True,

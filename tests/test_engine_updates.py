@@ -26,13 +26,14 @@ from _engine_support import (
     setUpModule, survey_payload, write,
 )
 
-from gvidanto import gitupdate, history, proc, updating, verify, workspace
+from gvidanto import blocks, gitupdate, history, proc, updating, verify, workspace
+from gvidanto import engine as engine_module
 from gvidanto import lease as leases
 from gvidanto.blocks import BLOCKS
 from gvidanto.clock import shifted
 from gvidanto.engine import Engine
 from gvidanto.errors import GitError, NotContinued, ServerError, StaleRevision, StateError, ValidationError
-from gvidanto.state import STOP_CHOICES
+from gvidanto.state import STOP_CHOICES, new_phase_exec
 from gvidanto.submissions import validate_implementation
 
 OWNER = ("-c", "user.name=O", "-c", "user.email=o@example.invalid")
@@ -2033,6 +2034,13 @@ class NoAbsorbingStopTest(unittest.TestCase):
                     self.assertIn(code, self.ANSWERED)
                 elif code not in self.ENDS | self.KNOWN and code in calls:
                     self.assertTrue(all(calls[code]), f"{code} is recorded somewhere without a second look")
+        # Loop protection also stops where nothing failed: the rounds are used up and the plan changed since.
+        for stage, fix in (("FIX", {"source": "review"}), ("IMPLEMENT", None), ("VERIFY", None), ("PR", None)):
+            with self.subTest(stage=stage):
+                record = {**new_phase_exec(), "stage": stage, "pending_fix": fix}
+                state = {"wait": None, "counters": {}, "execution": {"current": "P1", "phases": {"P1": record}}}
+                blocks._block(state, "loop", now="2030-01-01T00:00:00Z")
+                self.assertEqual(engine_module.answerable(state), ("loop", "P1"))
         for code in ("phase_stopped", "right_refused", "right_undecided", "not_converged", "no_adapter"):
             self.assertRegex(BLOCKS[code].recommendation, r"(?i)clos|archive")
 

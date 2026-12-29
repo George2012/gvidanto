@@ -41,6 +41,7 @@ CODES: Mapping[str, str] = {
     "merge_method": "the merge method of a phase changes",
     "coverage_removed": "a requirement is no longer mapped",
     "coverage_changed": "a requirement is proven by other criteria or in another phase",
+    "finding_dropped": "an open blocking finding of a review is about a removed criterion and falls with it",
     "origin_changed": "a criterion is marked as coming from the source, or no longer",
 }
 #: Changes of how the work is done: no decision of the owner.

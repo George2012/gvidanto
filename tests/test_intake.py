@@ -315,12 +315,14 @@ class StageTest(unittest.TestCase):
                     "label": "P1",
                     "title": "CSV generation honouring current rights and filters",
                     "criteria": ["Tests exclude foreign rows and cover the header of an empty file"],
+                    "line": 5,
                 },
                 {
                     "id": "P2",
                     "label": "P2",
                     "title": "Download from the report screen",
                     "criteria": ["An end-to-end test compares the downloaded CSV with the expected data"],
+                    "line": 6,
                 },
             ],
         )
@@ -336,8 +338,9 @@ class StageTest(unittest.TestCase):
         self.assertEqual(
             [stage.to_dict() for stage in found.stages],
             [
-                {"id": "P1", "label": "1", "title": "Экспорт", "criteria": ["Тесты проходят"]},
-                {"id": "P2", "label": "2", "title": "Кнопка", "criteria": []},
+                {"id": "P1", "label": "1", "title": "Экспорт", "criteria": ["Тесты проходят"],
+                 "line": 3},
+                {"id": "P2", "label": "2", "title": "Кнопка", "criteria": [], "line": 4},
             ],
         )
 
@@ -368,8 +371,8 @@ class StageTest(unittest.TestCase):
                     ("P2", "2", "Button", "Done when: File equal\nResult: Button"),
                 ],
             ),
-            # A row that has only its number.
-            ("| # | Stage |\n|---|---|\n| 1 |\n| 2 | Button |\n", [("P1", "1", "", ""), ("P2", "2", "Button", "Stage: Button")]),
+            # A row that has only its number is asked about.
+            ("| # | Stage |\n|---|---|\n| 1 |\n| 2 | Button |\n", [("P2", "2", "Button", "Stage: Button")]),
             # A marker in the first cell needs no delimiter and no stage header.
             (
                 "| Work | Result |\n|---|---|\n| Phase 1 Export | CSV |\n| Phase 2: Button | UI |\n",
@@ -384,7 +387,7 @@ class StageTest(unittest.TestCase):
             (
                 "| Stage | Result |\n|---|---|\n| Not started | x |\n| Design | A sketch |\n| Build | The code |\n",
                 [("Not-started", "Not started", "Not started", "Result: x"),
-                 ("Design", "Design", "A sketch", "Result: A sketch"), ("Build", "Build", "The code", "Result: The code")],
+                 ("Design", "Design", "Design", "Result: A sketch"), ("Build", "Build", "Build", "Result: The code")],
             ),
             # In a numbered table a row without a number is a stage as well.
             (
@@ -513,8 +516,9 @@ class StageTest(unittest.TestCase):
                         "label": "Phase 1",
                         "title": "CSV generation",
                         "criteria": ["The header is kept for an empty result", "Foreign rows are excluded"],
+                        "line": 5,
                     },
-                    {"id": "P2", "label": "Phase 2", "title": "Download", "criteria": []},
+                    {"id": "P2", "label": "Phase 2", "title": "Download", "criteria": [], "line": 12, "text": "Add the button to the report screen."},
                 ],
             },
         )
@@ -1032,7 +1036,7 @@ class AmbiguousStagesTest(unittest.TestCase):
         text = "## Phase 1: Build\nCode.\n## Phase 2: Test\nTests.\n\n**Phase 3: Launch**\n\nDone when:\n- It is online\n"
         found = intake.detect(text)
         self.assertEqual((found.mode, [stage.id for stage in found.stages]), ("PLAN", ["P1", "P2"]))
-        self.assertEqual(found.ambiguous, [{"line": 6, "label": "Phase 3", "title": "Launch"}])
+        self.assertEqual(found.ambiguous, [{"line": 6, "label": "Phase 3", "title": "Launch", "criteria": ["It is online"]}])
         self.assertEqual([stage.id for stage in found.alternative], ["P1", "P2", "P3"])
         # Read as a stage, its criterion belongs to it and no longer to the stage before.
         self.assertEqual([found.stages[1].criteria, found.alternative[1].criteria, found.alternative[2].criteria],
@@ -1049,7 +1053,6 @@ class AmbiguousStagesTest(unittest.TestCase):
             "# Site\n## Discovery\na\n## Design\nb\n## Launch\nc\n": ("GOAL", ["Discovery", "Design", "Launch"]),
             "## Discovery phase\na\n## Build phase\nb\n": ("GOAL", ["Discovery", "Build"]),
             "1. Discovery: talk\n2. Design: draw\n3. Launch: publish\n": ("GOAL", ["Discovery", "Design", "Launch"]),
-            "## Phase 1: Build\n## Phase 2: Test\n## Launch\nPublish it.\n": ("PLAN", ["P1", "P2", "Launch"]),
         }
         for text, (mode, expected) in cases.items():
             with self.subTest(text=text):
@@ -1057,6 +1060,12 @@ class AmbiguousStagesTest(unittest.TestCase):
                 self.assertEqual((found.mode, [stage.id for stage in found.alternative]), (mode, expected))
                 self.assertTrue(found.ambiguous)
                 self.assertTrue(any("the owner is asked" in line for line in found.evidence))
+
+    def test_a_section_beside_marked_stages_has_its_own_question(self) -> None:
+        found = intake.detect("## Phase 1: Build\n## Phase 2: Test\n## Launch\nPublish it.\n")
+        self.assertEqual(([stage.id for stage in found.stages], found.ambiguous), (["P1", "P2"], []))
+        peer, = found.to_dict()["peers"]
+        self.assertEqual((peer["line"], peer["stage"]["id"], peer["stage"]["text"]), (3, "Launch", "Publish it."))
 
     def test_ordinary_text_is_not_asked_about(self) -> None:
         for text in (
@@ -1070,6 +1079,7 @@ class AmbiguousStagesTest(unittest.TestCase):
                 found = intake.detect(text)
                 self.assertEqual((found.ambiguous, found.alternative), ([], []))
                 self.assertNotIn("ambiguous", found.to_dict())
+                self.assertEqual(found.peers, [])
 
 
 
@@ -1083,7 +1093,7 @@ class CorpusTest(unittest.TestCase):
     def test_every_document_is_read_as_recorded(self) -> None:
         with open(Path(__file__).with_name("plan_corpus.json"), encoding="utf-8") as handle:
             corpus = json.load(handle)
-        self.assertGreater(len(corpus), 240)
+        self.assertGreater(len(corpus), 270)
         for entry in corpus:
             with self.subTest(document=entry["name"]):
                 found = intake.detect(entry["text"])
@@ -1092,7 +1102,11 @@ class CorpusTest(unittest.TestCase):
                     return [[stage.id, stage.title, stage.criteria] for stage in stages]
 
                 self.assertEqual((found.mode, listed(found.stages)), (entry["mode"], entry["stages"]))
-                self.assertEqual([item["text"] for item in found.unread], entry.get("unread", []))
+                for soft, key in ((False, "unread"), (True, "read_as_text")):
+                    texts = [item["text"] for item in found.unread if (item["kind"] in intake.SOFT) == soft]
+                    self.assertEqual(texts, entry.get(key, []))
+                self.assertEqual([[*listed([peer.stage])[0], peer.recommended] for peer in found.peers],
+                                 entry.get("sections", []))
                 self.assertEqual([item["label"] for item in found.ambiguous], entry.get("asked", []))
                 self.assertEqual(listed(found.alternative), entry.get("alternative", []))
                 self.assertEqual(found.recommended if found.ambiguous else "phases", entry.get("recommended", "phases"))
@@ -1122,8 +1136,10 @@ class CorpusTest(unittest.TestCase):
         passed, marks = named("passed over"), named(".* (?:(?:marks|names) stage|may be a stage) ")
         read = [bare(item) for stage in found.stages for item in stage.criteria]
         read += [bare(item["text"]) for item in found.unread]
-        kept = [*read, *(bare(value) for stage in found.stages for value in (stage.title, stage.body))]
+        asked = [peer.stage for peer in found.peers]
+        kept = [*read, *(bare(value) for stage in [*found.stages, *asked] for value in (stage.title, stage.body))]
         lost = []
+        lost += CorpusTest._unnamed_sections(text, found, kept)
         stage = criteria = fence = False
         lines = text.split("\n")
         for number, line in enumerate(lines, start=1):
@@ -1158,6 +1174,36 @@ class CorpusTest(unittest.TestCase):
                 lost.append(f"{number}: {line}")
         return lost
 
+    @staticmethod
+    def _unnamed_sections(text: str, found: intake.Detection, kept: list[str]) -> list[str]:
+        """The headings beside a stage, on its level below the same parent, that nothing in the result names.
+
+        Each is a stage, a question, an entry the check of the plan answers,
+        or a line of the evidence that says what it was taken for.
+        """
+        if "```" in text or "~~~" in text or "<!--" in text:
+            return []
+        said = {int(match[1]) for line in found.evidence if (
+            match := re.match(r"line ([0-9]+): .*(?:marks stage|names stage|may be a stage|reproduces|the section)", line))}
+        rows: dict[tuple[int, str], list[tuple[int, str]]] = {}
+        path: dict[int, int] = {}
+        for number, line in enumerate(text.split("\n"), start=1):
+            if (match := re.match(r"(#{1,6}) (\S.*)", line)) is not None:
+                level = len(match[1])
+                parent = max((place for depth, place in path.items() if depth < level), default=0)
+                path = {**{depth: place for depth, place in path.items() if depth < level}, level: number}
+                rows.setdefault((level, str(parent)), []).append((number, match[2]))
+        primary = next((level for (level, _), row in rows.items() if any(re.match("Phase 1: ", name) for _, name in row)), 0)
+        missed = []
+        for (level, _), row in rows.items():
+            if level == primary and any(re.match(r"Phase [0-9]+: ", name) for _, name in row):
+                for number, name in row:
+                    plain = "".join(sign for sign in re.sub(r"^[0-9]+[.)] ", "", name).casefold() if sign.isalnum())
+                    label = re.search(r"criteria|when|criter|definition|abnahme|приём|приемки|kriterien|критери|готов|标准|基準", name, re.IGNORECASE)
+                    if number not in said and plain and not label and not any(plain in place for place in kept):
+                        missed.append(f"{number}: ## {name}")
+        return missed
+
     def test_no_line_of_a_stage_is_lost(self) -> None:
         with open(Path(__file__).with_name("plan_corpus.json"), encoding="utf-8") as handle:
             texts = [entry["text"] for entry in json.load(handle)]
@@ -1165,7 +1211,7 @@ class CorpusTest(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertEqual(self._lost(text), [])
         lines = [line for text in texts for line in text.replace("\r", "").split("\n")]
-        lines = [line for line in lines if not re.search(r"```|~~~|<!--|-->", line)]  # one alone changes all below it
+        lines = [line for line in lines if not re.search(r"```|~~~|<!--|-->|<h[1-6]|^ *(=+|--+) *$", line)]  # one alone changes all below it
         lines += ["```\nmake all\n```", "<!-- not yet -->"] * 5
         chance = random.Random(20)
         for _ in range(1500):
@@ -1174,7 +1220,7 @@ class CorpusTest(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertEqual(self._lost(text), [])
                 found = intake.detect(text)
-                for stages in (found.stages, found.alternative):
+                for stages in (found.stages, found.alternative, [peer.stage for peer in found.peers]):
                     self.assertEqual(len({stage.id for stage in stages}), len(stages))
 
     def test_every_listed_word_is_found_again(self) -> None:

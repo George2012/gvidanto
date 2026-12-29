@@ -85,7 +85,7 @@ def record(stage="READY", **changes):
             "updates": {"count": 0, "active": None, "published": None, "unchanged": None, "asked": None, "analyses": [],
                         "foreign": None, "merged_by": None, "target_failed": [], "kept": [], "held": None},
             "routing": None, "review_limit": None, "accepted": None,
-            "technical": None, "experiments": []}
+            "technical": None, "experiments": [], "voided": None}
     if stage == "DISPUTE" and "disputes" not in changes:
         # A phase in DISPUTE always holds the open dispute.
         item["disputes"] = {

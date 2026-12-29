@@ -347,6 +347,7 @@ def before_schema_9(stored: dict[str, Any]) -> dict[str, Any]:
     for item in stored["execution"]["phases"].values():
         item.pop("technical", None)
         item.pop("experiments", None)
+        item.pop("voided", None)
     return stored
 
 

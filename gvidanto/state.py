@@ -170,7 +170,7 @@ _PLANNING_KEYS = {
     "mode", "review", "evidence", "ordered", "asked", "stage", "corrections", "gaps", "reviews", "versions",
 }
 PLANNING_STAGES = (None, "review", "dispute")
-_ASKED_ABOUT = ("stages", "gaps")
+_ASKED_ABOUT = ("stages", "section", "gaps")
 _VERSION_KEYS = {"version", "at", "reason", "actor", "approval", "digest", "impact", "rechecks"}
 _VERSION_ACTORS = ("planner", "manager", "owner")
 #: What the owner decided about the history of a run at its start: whether it may go to the service branch and
@@ -224,7 +224,14 @@ _PHASE_EXEC_KEYS = {
     "technical",
     "experiments",
     "updates",
+    "voided",
 }
+#: What a change of the plan left of the reviews before it: up to which round they count no more (``round``), the
+#: blocking findings nobody had fixed or decided, which the next round has to answer (``findings``, each with the
+#: commit it was found on and the criteria it is about), and how many extra review rounds the phase got for a
+#: change nobody approved (``free``).
+_VOIDED_KEYS = {"round", "findings", "free"}
+_VOIDED_FINDING_KEYS = {"sha", "about", "finding"}
 #: What a phase keeps of changes from outside (``gvidanto.updating``): ``count`` of updates in a row, the update
 #: under way (``active``), the published commit a rebased branch has to replace (``published``), the last pair of
 #: head and base that passed its review when only documents came in since (``unchanged``), what an expert was asked
@@ -356,6 +363,7 @@ def new_phase_exec() -> dict[str, Any]:
         "technical": None,
         # What the experiments of experts showed (``gvidanto.experiments``).
         "experiments": [],
+        "voided": None,
     }
 
 
@@ -867,6 +875,21 @@ def _check_phase_exec(problems: list[str], where: str, item: Any) -> None:
         _optional_text(problems, f"{where}.technical.evidence", technical["evidence"])
     if not isinstance(item["experiments"], list) or not all(isinstance(entry, dict) for entry in item["experiments"]):
         problems.append(f"{where}.experiments: expected a list of objects")
+    voided = item["voided"]
+    if voided is not None and not isinstance(voided, dict):
+        problems.append(f"{where}.voided: expected an object or null")
+    elif voided is not None and _keys(problems, f"{where}.voided", voided, _VOIDED_KEYS):
+        for key in ("round", "free"):
+            if not _is(voided[key], int) or voided[key] < 0:
+                problems.append(f"{where}.voided.{key}: expected a number from 0")
+        if not isinstance(voided["findings"], list) or not all(
+            isinstance(one, dict) and set(one) == _VOIDED_FINDING_KEYS and isinstance(one["sha"], str)
+            and isinstance(one["about"], list) and all(isinstance(name, str) for name in one["about"])
+            and isinstance(one["finding"], dict) and isinstance(one["finding"].get("id"), str)
+            for one in voided["findings"]
+        ):
+            problems.append(f"{where}.voided.findings: expected a list of objects with "
+                            f"{', '.join(sorted(_VOIDED_FINDING_KEYS))}")
     if item["stage"] == "DISPUTE" and not (isinstance(item["disputes"], dict) and item["disputes"].get("pending")):
         problems.append(f"{where}: a phase in DISPUTE records the open dispute")
     if item["stage"] == "ANALYZE" and not (isinstance(item["loop"], dict) and item["loop"].get("analysis")):
@@ -1322,7 +1345,7 @@ def _to_schema_9(value: dict[str, Any]) -> dict[str, Any]:
     added = {"intervals", "long_interval_minutes", "max_wait_days", "reset_margin_minutes"}
     if {"planning", "history"} & set(value) or isinstance(rules, dict) and added & set(rules) or isinstance(recovery, dict) and (
         {"since", "step", "issue", "waited"} & set(recovery)
-    ) or any({"accepted", "technical", "experiments"} & set(item) for item in phases.values()) or (
+    ) or any({"accepted", "technical", "experiments", "voided"} & set(item) for item in phases.values()) or (
         isinstance(policy, dict) and "expert" in policy
     ):
         return value
@@ -1353,6 +1376,7 @@ def _to_schema_9(value: dict[str, Any]) -> dict[str, Any]:
             "updates": new_updates(),
             "technical": None,
             "experiments": [],
+            "voided": None,
             **({"merge": {**merge, "accepted": None}} if isinstance(merge, dict) else {}),
             # What an earlier version saw on the merge commit is in the journal; nothing is guessed here.
             **({"post_merge": {**after, "target_checks": None}} if isinstance(after, dict) else {}),

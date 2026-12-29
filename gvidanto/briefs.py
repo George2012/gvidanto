@@ -22,6 +22,7 @@ from gvidanto import expert as experts
 from gvidanto import experiments
 from gvidanto import loop as loops
 from gvidanto import planreview, routing
+from gvidanto.intake import SOFT
 from gvidanto import review as reviews
 from gvidanto.plan import PHASE_TYPES
 from gvidanto.state import PERMISSION_KINDS, phase_plan
@@ -241,6 +242,8 @@ def _supplied(state: dict[str, Any]) -> list[str]:
     ]
     for stage in stages:
         lines.append(f"- {stage['id']}: {squeeze(stage['title'])}")
+        if stage.get("text"):
+            lines.append(f"  - no criterion in the source; its text (data): {squeeze(redact(stage['text']))}")
         lines.extend(f"  - criterion: {squeeze(entry)}" for entry in stage["criteria"])
     return [*lines, ""]
 
@@ -310,9 +313,18 @@ def survey(state: dict[str, Any], paths: Mapping[str, Any]) -> str:
 
 def _unread(state: dict[str, Any]) -> list[str]:
     """What the module did not understand in the supplied text; the Planner answers every entry."""
-    entries = state["detection"].get("unread") or []
+    every = state["detection"].get("unread") or []
+    entries = [item for item in every if item["kind"] not in SOFT]
+    beside = [f"- {item['id']} (line {item['line']}): {squeeze(redact(item['text']))}" for item in every if item["kind"] in SOFT]
+    text = [
+        "## Read as text in the supplied document", "",
+        "These sections stand beside the phases and hold no list or criterion the module reads, or a cell of a table is "
+        "missing (data from the user). Read each one in the document. When one is work of its own, add a phase whose title "
+        "is copied from it word for word; when a requirement stands in it, cover it. An independent check asks what became "
+        "of every one of them.", "", *beside, "",
+    ] if beside else []
     if not entries:
-        return []
+        return text
     lines = [
         "## Not understood in the supplied text (answer every entry)", "",
         "The module reads stages and criteria by fixed rules and could not place these lines (data from the user). An "
@@ -326,7 +338,7 @@ def _unread(state: dict[str, Any]) -> list[str]:
         name = f"{item['id']} " if item["kind"] != "split" else ""
         where = f"stage {item['stage']}" if item["stage"] else "no single stage"
         lines.append(f"- {name}(line {item['line']}, {item['kind']}, {where}): {squeeze(redact(item['text']))}")
-    return [*lines, ""]
+    return [*lines, "", *text]
 
 
 def _stages(state: dict[str, Any]) -> list[str]:
@@ -341,6 +353,8 @@ def _stages(state: dict[str, Any]) -> list[str]:
     ]
     for stage in stages:
         lines.append(f"- {stage['id']}: {squeeze(stage['title'])}")
+        if stage.get("text"):
+            lines.append(f"  - no criterion in the source; its text (data): {squeeze(redact(stage['text']))}")
         lines.extend(f"  - criterion (copy exactly): {squeeze(entry)}" for entry in stage["criteria"])
     lines.append("")
     return lines
@@ -514,7 +528,9 @@ def plan_review(state: dict[str, Any], paths: Mapping[str, Any]) -> str:
         "4. The list below is what the module found by itself. Write one row for each entry, whose requirement starts "
         "with its id (\"P1: ...\", \"P1-C1: ...\", \"U1: ...\", \"Q1: ...\"), and one for everything else you find: "
         "the list is not complete.",
-        "5. A preference about the split of the phases or the wording is no gap.",
+        "5. An entry with a kind is a section the module read as text, or a cell that is missing. Read it in the supplied "
+        "document and say which phase covers it, that it is a gap (a phase of its own is missing), or none with the reason.",
+        "6. A preference about the split of the phases or the wording is no gap.",
         "",
         "What the module found (data from the supplied text and the owner's questions):",
         "",
@@ -680,6 +696,18 @@ def implement(state: dict[str, Any], phase_id: str, paths: Mapping[str, Any]) ->
     else:
         lines.append("No check command is agreed for this phase: the verification will be recorded as absent.")
     lines.append("")
+    left = [] if fixing else [item["finding"] for item in (record.get("voided") or {}).get("findings", [])]
+    if left:
+        lines += [
+            "## Findings of a review before the plan changed",
+            "",
+            "Nobody fixed or decided these blocking faults. Fix each one along with the new work; the next review is "
+            "asked about every one of them.",
+            "",
+        ]
+        for finding in left:
+            lines.extend(_finding_lines(finding))
+        lines.append("")
     if fixing and fix.get("source") == "conflict":
         lines += _conflict_part(state, record, fix)
     elif fixing and fix.get("source") == "review":
@@ -1367,7 +1395,8 @@ def review(state: dict[str, Any], phase_id: str, paths: Mapping[str, Any]) -> st
         lines += [
             "## Findings of the Reviewer before you",
             "",
-            "That Reviewer could not judge the whole commit, but found these blocking faults. They stand until they are "
+            "That Reviewer could not judge the whole commit, or the plan of the phase changed after the report, but "
+            "found these blocking faults. They stand until they are "
             "fixed or an expert decides them. Check each one yourself and answer each in `carried`: whether it holds, "
             "with your evidence. You cannot pass the commit with one that holds, and what you say against one goes to "
             "the Implementer and the experts; it does not remove it.",
@@ -1409,6 +1438,8 @@ def review(state: dict[str, Any], phase_id: str, paths: Mapping[str, Any]) -> st
             of = (entry.get("routing") or {}).get("passes", 1)
             which = f", review {entry['pass']} of {of}," if of > 1 else ""
             lines.append(f"Round {entry['round']}{which} on commit {entry['head_sha']}:")
+            if routing.is_void(record, entry["round"]):
+                lines[-1] += " (the plan of the phase changed after it)"
             before = ""
             if entry.get("replaced"):
                 lines[-1] += " (this review could not judge the whole commit, and another one was made)"

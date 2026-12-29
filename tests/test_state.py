@@ -167,6 +167,7 @@ def phase_record(stage: str = "READY") -> dict:
         "accepted": None,
         "technical": None,
         "experiments": [],
+        "voided": None,
     }
 
 
@@ -782,6 +783,10 @@ class ExecutionTest(Base):
             ("pending_fix", [], ".pending_fix:"),
             ("routing", "simple", ".routing:"),
             ("review_limit", 0, ".review_limit:"),
+            ("voided", 1, ".voided:"),
+            ("voided", {"round": 1, "findings": []}, ".voided:"),
+            ("voided", {"round": -1, "findings": [], "free": 0}, ".voided.round:"),
+            ("voided", {"round": 1, "findings": [{"id": "R1"}], "free": 0}, ".voided.findings:"),
             ("accepted", True, ".accepted:"),
             ("accepted", {"stop": "loop", "n": 1, "head": "a" * 40}, ".accepted:"),
             ("accepted", {"stop": "checks_unreported", "n": 0, "head": "a" * 40}, ".accepted:"),
@@ -1326,6 +1331,7 @@ def before_schema_9(value: dict) -> dict:
     for item in phases.values():
         item.pop("technical", None)
         item.pop("experiments", None)
+        item.pop("voided", None)
     return value
 
 

@@ -17,19 +17,24 @@ from typing import TYPE_CHECKING, Any
 from gvidanto import agentio, intake, planchange, planreview, routing
 from gvidanto import plan as planning
 from gvidanto import survey
-from gvidanto.blocks import _block, _quoted, is_stop
+from gvidanto.blocks import BLOCKS, _block, _quoted, block_for, is_stop
 from gvidanto.errors import ActionMismatch, ApprovalNeeded, StaleRevision, StateError, ValidationError
-from gvidanto.state import PLAN_MODES, open_questions, phase_plan
+from gvidanto.state import PLAN_MODES, STOP_CHOICES, open_questions, phase_plan
 from gvidanto.submissions import _clean, _is_text, _secret_places
 from gvidanto.textutil import quoted_names, redact, squeeze
+from gvidanto.updating import passed_at
 
 if TYPE_CHECKING:
     from gvidanto.engine import Pending
 
 #: The identifiers of the questions the module asks itself. The Planner's are Q and a number.
 STAGES_QUESTION = "M-stages"
+#: The sections beside the phases that are asked about one by one.
+SECTIONS_ASKED = 10
 _CHANGE_KEYS = {"reason", "plan"}
 _APPROVAL_KEYS = {"quote", "approves"}
+#: How many review rounds past the limit a phase gets for changes of the plan nobody approved.
+FREE_ROUNDS = 1
 
 
 def read_plan(text: str, plan_text: str | None) -> intake.Detection:
@@ -53,7 +58,7 @@ def choose(found: intake.Detection, mode: str, *, explicit: bool) -> intake.Dete
         return dataclasses.replace(found, ambiguous=[], alternative=[], alternative_unread=[])
     if mode == "generated" and found.mode == "PLAN":
         return dataclasses.replace(
-            found, mode="GOAL", stages=found.alternative or found.stages, ambiguous=[], alternative=[],
+            found, mode="GOAL", stages=_all_stages(found), ambiguous=[], alternative=[], peers=[],
             unread=found.alternative_unread if found.alternative else found.unread, alternative_unread=[],
             evidence=["plan mode generated: the supplied stages are the input of the plan, not its order",
                       *found.evidence],
@@ -69,12 +74,61 @@ def choose(found: intake.Detection, mode: str, *, explicit: bool) -> intake.Dete
     return found
 
 
+def _all_stages(found: intake.Detection) -> list[intake.Stage]:
+    """Every stage and every section that may be one, in the order of the source."""
+    stages = found.alternative or found.stages
+    for peer in found.peers:
+        stages = intake.with_stage(stages, peer.stage)
+    return stages
+
+
+def section_questions(state: dict[str, Any]) -> list[tuple[dict[str, Any], list[int]]]:
+    """A question for each section that may be a phase, with the places of its sections in ``detection["peers"]``.
+
+    Up to ``SECTIONS_ASKED`` sections are asked about one by one, more of them with one question.
+    """
+    peers = state["detection"].get("peers") or []
+    groups = [[index] for index in range(len(peers))] if len(peers) <= SECTIONS_ASKED else [list(range(len(peers)))]
+    found = []
+    for number, group in enumerate(groups, start=1):
+        shown = "; ".join(_shown_section(peers[index]) for index in group[:20])
+        more = f"; and {len(group) - 20} more" if len(group) > 20 else ""
+        one = len(group) == 1
+        found.append(({
+            "id": f"M-section-{number}",
+            "text": (f"A section of the supplied text stands beside its phases and is not marked as one ({shown}). Is it a "
+                     "phase?" if one else f"{len(group)} sections of the supplied text stand beside its phases and are not "
+                     f"marked as phases ({shown}{more}). Are they phases?"),
+            "options": [
+                {"id": "phase", "text": "Yes, a phase" if one else "Yes, each one is a phase",
+                 "consequence": "It becomes a phase at its place in the text, with its criteria word for word."},
+                {"id": "text", "text": "No, text",
+                 "consequence": "No phase is made of it. The plan has to say what becomes of the criteria in it."},
+            ],
+            "recommended": "phase" if any(peers[index]["recommended"] == "phase" for index in group) else "text",
+            "material": True,
+            "reason": "the section is on the level of the phases, and " + (
+                peers[group[0]]["why"] if one else "each has content of its own or stands where a number is missing"),
+        }, group))
+    return found
+
+
+def _shown_section(peer: dict[str, Any]) -> str:
+    stage = peer["stage"]
+    said = stage["criteria"] or ([stage["text"]] if stage.get("text") else [])
+    text = f"; it says {quoted_names(said, 3)}" if said else ""
+    return f"line {peer['line']}: {quoted_names([stage['title'] or stage['label']])}{text}"
+
+
 def stage_question(state: dict[str, Any]) -> dict[str, Any] | None:
     """The question about places that may be stages of their own; ``None`` when the text leaves no doubt."""
     places = state["detection"].get("ambiguous") or []
     if not places:
         return None
-    shown = "; ".join(f"line {item['line']}: {quoted_names([item['label']])}" for item in places[:8])
+    shown = "; ".join(
+        f"line {item['line']}: {quoted_names([item['label']])}"
+        + ("" if item["title"] else " without a name")
+        + (f" with {quoted_names(item['criteria'], 3)}" if item.get("criteria") else "") for item in places[:8])
     more = f" and {len(places) - 8} more" if len(places) > 8 else ""
     names = quoted_names([stage["id"] for stage in state["detection"]["alternative"]], 40)
     question = {
@@ -98,6 +152,14 @@ def ask_stages(state: dict[str, Any]) -> None:
     if question is not None and all(item["id"] != STAGES_QUESTION for item in state["questions"]):
         state["questions"].append(question)
         state["planning"]["asked"].append({"id": STAGES_QUESTION, "about": "stages"})
+    asked = {item["id"] for item in state["questions"]}
+    for question, group in section_questions(state):
+        if question["id"] in asked:
+            continue
+        state["questions"] += survey.new_questions([question], round=state["counters"]["survey_rounds"])
+        state["planning"]["asked"].append({"id": question["id"], "about": "section"})
+        for index in group:
+            state["detection"]["peers"][index]["question"] = question["id"]
 
 
 def _version(state: dict[str, Any], *, now: str, reason: str, actor: str, approval: str | None = None,
@@ -108,6 +170,43 @@ def _version(state: dict[str, Any], *, now: str, reason: str, actor: str, approv
         "approval": approval, "digest": planchange.digest(state["plan"]),
         "impact": copy.deepcopy(impact or []), "rechecks": list(rechecks or []),
     })
+
+
+def _open_findings(
+    state: dict[str, Any], impact: list[dict[str, Any]]
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """The blocking findings a change of the plan carries into the next review, and those that fall with a criterion.
+
+    One falls only when every criterion it is about is removed by this
+    change, which needs the owner and shows the finding in its impact.
+    """
+    current = state["execution"]["current"]
+    record = state["execution"]["phases"].get(current) if current is not None else None
+    if record is None:
+        return [], []
+    removed = {item["what"] for item in impact if item["code"] == "criterion_removed" and item["phase"] == current}
+    found = routing.open_blocking(record, [item["id"] for item in phase_plan(state, str(current))["criteria"]])
+    fall = [item for item in found if item["about"] and set(item["about"]) <= removed]
+    return [item for item in found if item not in fall], fall
+
+
+def _ends_stop(state: dict[str, Any], record: dict[str, Any], approved: bool) -> bool:
+    """Whether a change of the plan of the phase that is under way ends the stop of the run.
+
+    A stop for the owner stays for their ``resume`` or their answer. A free
+    change ends one that waits for a fact, and the missing command it adds
+    itself. An approved change ends every one that ``resume`` would end, and
+    the one of used-up review rounds, because it got a round of its own.
+    """
+    wait = state["wait"]
+    if not is_stop(wait):
+        return False
+    block = block_for(wait["observation"])
+    if block is BLOCKS["loop"]:
+        return approved and record["pending_fix"] is None
+    if not state["counters"].get("recheck") or any(block is BLOCKS[code] for code in STOP_CHOICES):
+        return False
+    return approved or block.wake == "none" or block is BLOCKS["code_unchecked"]
 
 
 class PlanFlow:
@@ -250,6 +349,21 @@ class PlanFlow:
                 found["ambiguous"], found["alternative"], found["alternative_unread"] = [], [], []
                 events.append({"event": "stages_decided", "choice": choice, "mode": state["mode"],
                                "stages": [stage["id"] for stage in found["stages"]]})
+            elif about[question["id"]] == "section":
+                found = state["detection"]
+                mine = [item for item in found["peers"] if item.get("question") == question["id"]]
+                found["peers"] = [item for item in found["peers"] if item not in mine]
+                for item in mine:
+                    # Both readings of the other places take it: that question may still be open.
+                    for stages, unread in (("stages", "unread"), ("alternative", "alternative_unread")):
+                        if stages == "alternative" and not found.get("alternative"):
+                            continue
+                        if choice == "phase":
+                            found[stages] = intake.with_stage(found[stages], copy.deepcopy(item["stage"]))
+                        else:
+                            found[unread] = intake.with_unread(found.get(unread) or [], item["unread"])
+                events.append({"event": "stages_decided", "choice": choice, "mode": state["mode"],
+                               "stages": [stage["id"] for stage in found["stages"]]})
             elif choice == "accept":
                 left = [f"{item['id']} (accepted by the owner as not covered): {item['requirement']}"
                         for item in flow["gaps"]]
@@ -328,6 +442,11 @@ class PlanFlow:
         if not impact:
             raise ValidationError("the plan is unchanged; nothing was recorded", problems=["change.plan: no difference"])
         self._refuse_closed(state, after, impact)
+        impact += [
+            {"code": "finding_dropped", "phase": state["execution"]["current"], "owner": True,
+             "what": f"{', '.join(item['about'])}: {_quoted(item['finding']['expected'])}"}
+            for item in _open_findings(state, impact)[1]
+        ]
         identity = planchange.identity(state["project_id"], revision, state["plan"], after, impact)
         quote = payload.get("quote")
         for_owner = [item for item in impact if item["owner"]]
@@ -372,7 +491,7 @@ class PlanFlow:
         self, state: dict[str, Any], after: dict[str, Any], impact: list[dict[str, Any]], reason: str,
         quote: str | None, now: str,
     ) -> list[dict[str, Any]]:
-        flow, records = state["planning"], state["execution"]["phases"]
+        flow, records, before = state["planning"], state["execution"]["phases"], copy.deepcopy(state)
         changed = {item["phase"] for item in impact if item["phase"] is not None}
         whole = any(item["code"] in ("goal", "assumptions") for item in impact)
         names = {phase["id"] for phase in after["phases"]}
@@ -386,23 +505,30 @@ class PlanFlow:
         current = state["execution"]["current"]
         back = None
         record = records.get(current) if current is not None else None
-        if record is not None and (whole or current in changed) and record["head_sha"] is not None and (
+        touched = record is not None and (whole or current in changed)
+        limit = routing.round_limit(state, record) if touched else None
+        used_up = limit is not None and routing.completed_rounds(record) >= limit
+        granted = False
+        if touched and record["reviews"]:
+            # What was reviewed was measured against the plan before: no review of it counts, at whatever commit.
+            free = record["voided"]["free"] if record["voided"] is not None else 0
+            if used_up and quote is None and free < FREE_ROUNDS and passed_at(record, str(record["head_sha"])):
+                granted, free = True, free + 1
+            record["voided"] = {"round": record["round"], "findings": _open_findings(before, impact)[0], "free": free}
+        if touched and record["head_sha"] is not None and (
             record["stage"] in ("VERIFY", "PR", "REVIEW", "MERGE_CHECK")
             or record["stage"] == "FIX" and (record["pending_fix"] or {}).get("source") == "conflict"
         ):
             self._void_update(state, str(current))
-            # What was checked and reviewed was measured against the plan before: it counts no more.
             back = "IMPLEMENT" if planchange.new_work(impact, str(current)) else "VERIFY"
             record["stage"], record["waiting"], record["merge"] = back, None, None
             record["technical"] = None  # attempts at a review of the plan before
-            limit = routing.round_limit(state, record)
-            if quote is not None and limit is not None and routing.completed_rounds(record) >= limit:
+            if used_up and (quote is not None or granted):
                 record["review_limit"] = routing.completed_rounds(record) + 1  # the round this change needs
         if current is not None and current not in names:
             records.pop(current)
             state["execution"]["current"] = None
-        wait = state["wait"]
-        if is_stop(wait) and state["counters"].get("recheck"):
+        if touched and _ends_stop(state, record, quote is not None):
             state["wait"] = None
             state["counters"].pop("recheck", None)
         for key in ("held_from", "held_at", "paused_from"):
@@ -416,6 +542,7 @@ class PlanFlow:
             "event": "plan_changed", "version": state["plan_version"], "by": flow["versions"][-1]["actor"],
             "codes": sorted({item["code"] for item in impact}), "rechecks": open_now, "phase": current,
             "stage": back, "approved": quote is not None,
+            "findings_carried": len(record["voided"]["findings"]) if touched and record["voided"] is not None else 0,
         }]
 
 
