@@ -33,7 +33,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator, Mapping
 
-from gvidanto import actions, agentio, briefs, ghapi, ghrest, guide, intake, journal, models, partial, paths, proc
+from gvidanto import actions, agentio, briefs, ghapi, ghrest, guide, intake, journal, limitnote, models, partial, paths, proc
 from gvidanto import fileops, gitupdate, quarantine, render, zones
 from gvidanto import grants as rights
 from gvidanto import lease as leases
@@ -1361,6 +1361,7 @@ class Engine(recovering.Recovery, Holding, PlanFlow, Evidence, Merging, Updating
             return Result(action, actions.ACTOR_NONE, None, guide.for_status(), text, dict(_EMPTY_SUMMARY))
         state = self.store.read_only_load(active)
         now = self.clock()
+        noted = limitnote.standing(self.root, state, now)
         pending = next_action(state)
         inputs: dict[str, Any] = {"read_only": True}
         if pending.name == "ASK_OWNER":
@@ -1373,8 +1374,9 @@ class Engine(recovering.Recovery, Holding, PlanFlow, Evidence, Merging, Updating
             actions.actor_of(action),
             actions.role_of(action),
             guide.for_status(),
-            render.status_text(state, now=now, zone=zones.resolve(state["timezone"])),
-            _summary(state, now),
+            render.status_text(state, now=now, zone=zones.resolve(state["timezone"]))
+            + (render.limit_note_line(noted) if noted is not None else ""),
+            {**_summary(state, now), **({"limit_noted_at": noted["at"]} if noted is not None else {})},
         )
 
     def pause(self, target: str | None = None, *, store_public: bool = False) -> Result:
@@ -1475,6 +1477,7 @@ class Engine(recovering.Recovery, Holding, PlanFlow, Evidence, Merging, Updating
 
     def _resume(self, language: str | None, evidence: str | None = None) -> Result:
         self._refuse_two_copies()
+        self._take_up_note()
         active = self._active()
         state = self.store.load(active)
         now = self.clock()
@@ -1616,6 +1619,7 @@ class Engine(recovering.Recovery, Holding, PlanFlow, Evidence, Merging, Updating
             raise NotContinued(f"nothing was continued: {error.message}") from None
 
     def _continue(self, git: Git) -> Result:
+        self._take_up_note()
         on_branch = isinstance(self.store, BranchStore)
         # On a service branch every decision is made on the branch as the remote holds it now.
         index = self.store.read_only_index() if on_branch else self.store.read_index()
@@ -2211,6 +2215,7 @@ class Engine(recovering.Recovery, Holding, PlanFlow, Evidence, Merging, Updating
         return active
 
     def _step(self, extra: dict[str, Any]) -> Result:
+        self._take_up_note()
         active = self._active()
         for _ in range(64):
             state = self.store.load(active)

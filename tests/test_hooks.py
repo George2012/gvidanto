@@ -8,6 +8,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 import unittest
 from pathlib import Path
 from typing import Any
@@ -29,12 +30,12 @@ from _engine_support import (  # noqa: F401  (setUpModule is called by unittest)
 )
 from _support import LAUNCHER, ROOT
 
-from gvidanto import blocks, cli, hooks, models, report, scripted
+from gvidanto import blocks, cli, hooks, limitnote, models, report, scripted
 from gvidanto.clock import seconds_between
 from gvidanto.engine import Engine
 from gvidanto import lease as leases_module
 from gvidanto import recovery as recovery_module
-from gvidanto.errors import LeaseHeld, NotContinued, ProjectError, StaleRevision, StateError, ToolTimeout
+from gvidanto.errors import LeaseHeld, NotContinued, ProjectError, StaleRevision, StateError, StoreConflict, ToolTimeout
 from gvidanto.store import LocalStore
 
 ONE = "session-one"
@@ -430,6 +431,7 @@ class InterleavedTest(HookScenario):
                 state = self.state()
                 self.assertEqual((state["lease"]["owner"], state["limit"]), (session, None))
                 self.assertEqual(self.names("limit_recorded"), [])
+                self.assertFalse(limitnote.any_left(self.root))
 
         def and_back() -> None:
             self.taken_by(TWO)
@@ -439,12 +441,111 @@ class InterleavedTest(HookScenario):
         self.assertEqual(self.interleaved(and_back), "ignored")
         self.assertEqual((self.state()["lease"]["owner"], self.state()["limit"]), (ONE, None))
 
-    def test_a_limit_that_cannot_be_recorded_is_said(self) -> None:
-        busy = [self.saved_by_the_session] * 100
-        self.assertEqual(self.interleaved(*busy), "limit_not_recorded")
-        self.assertEqual(self.names("interruption_recorded"), [{"kind": "rate_limit", "source": "hook"}])
+    def holding(self, seconds: float) -> subprocess.Popen:
+        """Another process that holds the lock of the store for ``seconds``, as a long save or a push does."""
+        code = ("import sys, time\nfrom pathlib import Path\nfrom gvidanto.store import LocalStore\n"
+                "from gvidanto.clock import utc_now\nstore = LocalStore(Path(sys.argv[1]))\n"
+                "token = store._acquire(utc_now())\nprint('held', flush=True)\ntime.sleep(float(sys.argv[2]))\n"
+                "store._release(token)\n")
+        child = subprocess.Popen([sys.executable, "-c", code, str(self.root), str(seconds)], cwd=ROOT,
+                                 stdout=subprocess.PIPE, text=True)
+        self.addCleanup(child.stdout.close)
+        self.addCleanup(child.wait)
+        self.assertEqual(child.stdout.readline().strip(), "held")
+        return child
+
+    def test_the_lock_another_process_holds_is_waited_for(self) -> None:
+        for seconds in (0.1, 1.5):
+            with self.subTest(held=seconds):
+                self.setUp()
+                self.to_implement_as(ONE)
+                child = self.holding(seconds)
+                self.assertEqual(self.fire("stop-failure", error="rate_limit")["done"], "limit_recorded")
+                child.wait()
+                state = self.state()
+                self.assertEqual((state["limit"]["session"], state["lease"]["owner"]), (ONE, None))
+                self.assertFalse(limitnote.any_left(self.root))
+
+    def test_a_lock_held_for_too_long_leaves_a_note_the_next_command_records(self) -> None:
+        for name, act in {
+            "resume": lambda: self.engine(session=TWO).resume(),
+            "step": lambda: self.engine(session=TWO).step(),
+        }.items():
+            with self.subTest(next=name), mock.patch.object(recovery_module, "HOOK_SECONDS", 0.4):
+                self.setUp()
+                result = self.to_implement_as(ONE)
+                child = self.holding(3)
+                began = time.monotonic()
+                self.assertEqual(self.fire("stop-failure", error="rate_limit")["done"], "limit_noted")
+                self.assertLess(time.monotonic() - began, 2.5)
+                before = tree(self.root / "projects")
+                status = self.engine().status()
+                self.assertIn("reported a usage limit at", status.text)
+                self.assertIn("limit_noted_at", status.state)
+                self.assertEqual(tree(self.root / "projects"), before)
+                child.wait()
+                done = self.note(act())
+                self.assertEqual([item["source"] for item in self.names("limit_recorded")], ["hook"])
+                self.assertFalse(limitnote.any_left(self.root))
+                if name == "resume":
+                    self.assertEqual(done.action["inputs"]["action_id"], result.action["inputs"]["action_id"])
+                else:
+                    self.assertEqual((done.action["action"], self.state()["limit"]["session"]), ("NONE", ONE))
+
+    def test_a_note_has_no_authority_of_its_own(self) -> None:
+        def noted() -> None:
+            self.setUp()
+            self.to_implement_as(ONE)
+            state = self.state()
+            limitnote.write(self.root, project="demo-1", session=ONE, generation=state["lease"]["generation"],
+                            at=self.clock())
+            self.assertIsNotNone(limitnote.standing(self.root, self.state(), self.clock()))
+
+        # The session itself goes on: its report is over.
+        noted()
+        self.note(self.engine(session=ONE).step())
+        self.assertEqual((limitnote.any_left(self.root), self.state()["limit"]), (False, None))
+        # It saved since, and only then somebody else looks.
+        noted()
+        path = next((self.root / "run").glob("limit-note-*.json"))
+        text = path.read_text(encoding="utf-8")
+        self.clock.advance(leases_module.DEFAULT_SECONDS)
+        store = self.store()
+        state = store.load("demo-1")
+        leases_module.acquire(state, ONE, self.clock(), seconds=leases_module.AGENT_SECONDS)
+        store.save(state, expected_revision=state["revision"])
+        path.write_text(text, encoding="utf-8")
+        with self.assertRaises(LeaseHeld):
+            self.engine(session=TWO).resume()
         self.assertIsNone(self.state()["limit"])
-        self.assertIn(f"Held by session {ONE} until ", self.engine().status().text)
+        # Another generation, another run, another session or a damaged file.
+        for change in ({"generation": 7}, {"project": "demo-2"}, {"session": TWO}, {"extra": 1}, {"at": "soon"}):
+            with self.subTest(change=change):
+                noted()
+                path = next((self.root / "run").glob("limit-note-*.json"))
+                path.write_text(json.dumps({**json.loads(path.read_text(encoding="utf-8")), **change}), encoding="utf-8")
+                with self.assertRaises(LeaseHeld):
+                    self.engine(session=TWO).resume()
+                self.assertIsNone(self.state()["limit"])
+
+    def test_the_event_is_about_one_run_and_not_the_next_one_of_the_session(self) -> None:
+        """The session closes the run and starts another: the generation is 1 again, and nothing is limited."""
+        def next_run() -> None:
+            self.engine(session=ONE).archive({"quote": "Close it."})
+            self.note(self.engine(session=ONE).start({"text": "List the reports", "simulate": True, "project": "demo-2"}))
+
+        self.assertEqual(self.interleaved(next_run), "ignored")
+        self.assertEqual({name: self.store().load(name)["limit"] for name in ("demo-1", "demo-2")},
+                         {"demo-1": None, "demo-2": None})
+        self.assertEqual(self.store().load("demo-2")["lease"]["generation"], 1)
+
+    def test_when_nothing_can_be_written_the_answer_says_so_and_the_command_ends_well(self) -> None:
+        self.to_implement_as(ONE)
+        engine = self.engine(session=ONE)
+        with mock.patch.object(recovery_module, "HOOK_SECONDS", 0.2), \
+                mock.patch.object(limitnote, "write_text_atomic", side_effect=PermissionError("full")), \
+                mock.patch.object(engine.store, "save", side_effect=PermissionError("full")):
+            self.assertEqual(engine.hook_stop_failure("rate_limit"), "limit_not_recorded")
 
     def ends_at(self, number: int, call: Any) -> bool:
         """Run ``call`` in a process of its own that ends before its ``number``-th write; whether it got there."""
@@ -481,11 +582,9 @@ class InterleavedTest(HookScenario):
             with self.subTest(before_write=number):
                 self.assertEqual(state["limit"] is None, state["lease"]["owner"] == ONE)
                 if state["limit"] is None:
-                    # Nothing on disk tells of the limit: the run is held as before, and the status says until when.
+                    # The note was written first: the run is held as before, and the next command knows why.
                     self.assertIn(f"Held by session {ONE} until ", self.engine().status().text)
-                    with self.assertRaises(LeaseHeld):
-                        self.engine(session=TWO).resume()
-                    self.clock.advance(leases_module.AGENT_SECONDS)
+                    self.assertIn("reported a usage limit at", self.engine().status().text)
                 again = self.note(self.engine(session=TWO).resume())
                 self.assertEqual(again.action["inputs"]["action_id"], result.action["inputs"]["action_id"])
         self.assertEqual(seen, {True, False})
@@ -741,9 +840,38 @@ class ServiceBranchTest(StorageScenario):
                 status = fresh.status()
                 self.assertEqual(status.state["waiting"]["limit_recorded"], arrives)
                 if not arrives:
+                    # Another checkout cannot see the note; the one of the dead hook records it.
                     self.assertIn(f"Held by session {ONE} until ", status.text)
-                    self.clock.advance(leases_module.AGENT_SECONDS)
+                    self.assertNotIn("reported a usage limit", status.text)
+                    with self.assertRaises(LeaseHeld):
+                        fresh.resume(None)
+                    self.assertEqual(self.manager(self.project, TWO).step().action["action"], "NONE")
                 self.assertEqual(fresh.resume(None).action["action"], "SURVEY")
+
+    @unittest.skipUnless(hasattr(os, "fork"), "the second process is made with fork")
+    def test_a_save_of_another_process_with_its_fetch_and_push_is_waited_for(self) -> None:
+        for _ in range(3):
+            self.setUp()
+            self.manager(self.project, ONE).start(self.REQUEST, local_remote_push=True)
+            other = self.manager(self.project, "a-terminal")
+            pid = os.fork()
+            if pid == 0:
+                try:
+                    while True:
+                        with contextlib.suppress(StoreConflict):  # the hook saved first: the owner says it again
+                            other.pause()
+                            break
+                finally:
+                    os._exit(0)
+            lock = self.project / ".gvidanto" / "store.lock"
+            ends = time.monotonic() + 30
+            while not lock.exists() and time.monotonic() < ends:
+                pass
+            self.assertEqual(self.fire("stop-failure", ONE, error="rate_limit")["done"], "limit_recorded")
+            os.waitpid(pid, 0)
+            state = self.manager(self.project, "a-terminal").store.load("demo-1")
+            self.assertEqual((state["pause_requested"], state["limit"]["session"], state["lease"]["owner"]),
+                             (True, ONE, None))
 
     def test_a_remote_that_does_not_answer_leaves_the_run_as_it_is_and_no_lock_behind(self) -> None:
         self.manager(self.project, ONE).start(self.REQUEST, local_remote_push=True)
@@ -762,7 +890,7 @@ class ServiceBranchTest(StorageScenario):
 
         payload = {"session_id": ONE, "cwd": str(self.project), "hook_event_name": "StopFailure", "error": "rate_limit"}
         done = hooks.handle("stop-failure", json.dumps(payload).encode("utf-8"), engine=limited)
-        self.assertEqual(done["done"], "ignored")
+        self.assertEqual(done["done"], "limit_noted")
         self.assertEqual(tree(self.project / ".gvidanto" / "projects"), before)
         self.assertFalse((self.project / ".gvidanto" / "store.lock").exists())
         self.assertEqual(self.manager(self.project, ONE).step().action["action"], "SURVEY")

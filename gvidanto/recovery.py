@@ -15,18 +15,21 @@ that the limit is over. Nothing here enables, spends or looks at paid usage.
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import re
+import time
 from dataclasses import replace
 from typing import Any, Mapping
 
-from gvidanto import actions, guide, models, render, routing
+from gvidanto import actions, guide, limitnote, models, render, routing
 from gvidanto import lease as leases
 from gvidanto.blocks import is_stop
 from gvidanto.branchstore import BranchStore
 from gvidanto.clock import parse_time, reached, read_time, seconds_between, shifted
 from gvidanto.errors import (
     ActionMismatch,
+    GvidantoError,
     LeaseHeld,
     NotContinued,
     StaleRevision,
@@ -49,8 +52,13 @@ INTERRUPTION_KINDS = (
 )
 
 
-#: How often a hook reads the run again when somebody saved between its read and its record.
-HOOK_TRIES = 8
+#: The seconds a hook has for its tries to record a limit, pauses included: less than what its programs share
+#: (``hooks.TIME_BUDGET``), which is less than what the host allows it.
+HOOK_SECONDS = 30.0
+#: The first and the longest pause between two tries.
+HOOK_PAUSES = (0.05, 1.0)
+#: How often a store that does not answer is asked again; a lock that is held is waited for as long as time lasts.
+HOOK_FAILURES = 3
 
 
 def held_from(state: dict[str, Any]) -> int | None:
@@ -691,11 +699,12 @@ class Recovery:
             )
 
     def _record_limit(
-        self, until: Any, *, scope: str, source: str, session: str | None, generation: int | None = None
+        self, until: Any, *, scope: str, source: str, session: str | None, generation: int | None = None,
+        project: str | None = None,
     ) -> bool:
         """Store a limit of the whole run; ``False`` when the same one is recorded already.
 
-        A hook names the ``generation`` of the lease its session held when the event came.
+        A hook names the run (``project``) and the ``generation`` of the lease its session held when the event came.
         """
         until = self._read_until(until)
         state = self.store.load(self._active())
@@ -703,7 +712,7 @@ class Recovery:
         self._check_until(until, now)
         if source == "hook" and (
             state["policy"] is None or session is None or generation is None
-            or not self._hook_may_record(state, generation)
+            or state["project_id"] != project or not self._hook_may_record(state, session, generation)
         ):
             # Checked on the very state the record is saved on: a hook writes only while its own
             # session holds the lease, and never ends the lease of another one.
@@ -752,10 +761,10 @@ class Recovery:
         self.store.save(new, expected_revision=state["revision"], events=events)
         return True
 
-    def _hook_may_record(self, state: dict[str, Any], generation: int) -> bool:
+    def _hook_may_record(self, state: dict[str, Any], session: str, generation: int) -> bool:
         """Whether the session of a hook still holds the very lease, of ``generation``, that it held before."""
         return leases.generation(state) == generation and (
-            leases.status(state, str(self._session), self.clock()) == leases.MINE
+            leases.status(state, session, self.clock()) == leases.MINE
         )
 
     def _after_record(self) -> Any:
@@ -1075,28 +1084,80 @@ class Recovery:
                 return "ignored"
             self.store.append_event(active, {"event": "interruption_recorded", "kind": kind, "source": "hook"})
             return "interruption_recorded"
-        # On a service branch the copy only said that this session may hold the run. The record reads the
-        # branch itself, checks the lease there, and is saved only while the branch stands where it was read.
-        # A save in between (the owner's pause, a command of this very session) does not make the limit untrue:
-        # the run is read again, and the limit recorded on what stands now, while this session still holds the
-        # same lease. Once it does not, the event is about work somebody else took over, and nothing is written.
+        # From here on the report is never lost without a word: a note beside the store holds it until the run
+        # does, also when this process ends or is ended by the host.
+        session = str(self._session)
+        noted = limitnote.write(self.root, project=active, session=session, generation=leases.generation(state),
+                                at=self.clock())
+        done = self._hook_limit(active, session)
+        if done != "limit_not_recorded":
+            limitnote.remove(self.root, session)
+            return done
+        return "limit_noted" if noted else done
+
+    def _hook_limit(self, project_id: str, session: str) -> str:
+        """Record the limit of a hook on what stands now, patiently: ``limit_recorded``, ``ignored`` or
+        ``limit_not_recorded``.
+
+        A save in between (the owner's pause, a command of this very session)
+        does not make the limit untrue, and a writer that holds the lock of
+        the store is waited for, on a service branch also through its push.
+        All tries and pauses share ``HOOK_SECONDS``. What the event is about
+        is the run, the session and the generation of its lease together:
+        once one of them is another, nothing is written.
+        """
+        ends, pause, failed = time.monotonic() + HOOK_SECONDS, HOOK_PAUSES[0], 0
         seen: int | None = None
-        for _ in range(HOOK_TRIES):
-            state = self.store.load(self._active())
-            if seen is None:
-                seen = leases.generation(state)  # on a service branch the copy may have been behind
-            if not self._hook_may_record(state, seen):
-                return "ignored"
+        while True:
             try:
-                recorded = self._record_limit(None, scope="unknown", source="hook", session=self._session,
-                                              generation=seen)
+                if self.store.active_project() != project_id:
+                    return "ignored"
+                state = self.store.load(project_id)
+                if state["prep"] in ("ORDER", "DONE"):
+                    return "ignored"
+                if seen is None:
+                    # On a service branch the copy only said that this session may hold the run.
+                    seen = leases.generation(state)
+                limit = state["limit"]
+                if limit is not None and (limit["source"], limit["session"]) == ("hook", session):
+                    return "limit_recorded"  # by a command that found the note first, or by an answer that was lost
+                if not self._hook_may_record(state, session, seen):
+                    return "ignored"
+                recorded = self._record_limit(None, scope="unknown", source="hook", session=session, generation=seen,
+                                              project=project_id)
+                return "limit_recorded" if recorded else "ignored"
             except StoreConflict:
-                continue
-            return "limit_recorded" if recorded else "ignored"
-        if not isinstance(self.store, BranchStore):
-            # Not recorded, and said so where the run is read: the kind is of the closed list like any other.
-            self.store.append_event(active, {"event": "interruption_recorded", "kind": kind, "source": "hook"})
-        return "limit_not_recorded"
+                pass  # somebody saved first, or holds the lock
+            except (GvidantoError, OSError):
+                failed += 1  # the store or its remote does not answer
+                if failed >= HOOK_FAILURES:
+                    return "limit_not_recorded"
+            if time.monotonic() + pause >= ends:
+                return "limit_not_recorded"
+            time.sleep(pause)
+            pause = min(pause * 1.5, HOOK_PAUSES[1])
+
+    def _take_up_note(self) -> None:
+        """Turn the note of a hook that could not save into the record it was about, or drop it.
+
+        A session that calls the module is at work again, so its own note is
+        over. Another one records it only while the noted lease stands as it
+        was: exactly what the hook would have written then. What cannot be
+        saved now stays noted.
+        """
+        if not limitnote.any_left(self.root):
+            return
+        if self._session is not None:
+            limitnote.remove(self.root, self._session)
+        with contextlib.suppress(StoreConflict):
+            active = self.store.active_project()
+            state = self.store.load(active) if active is not None else None
+            note = limitnote.standing(self.root, state, self.clock()) if state is not None else None
+            if note is None or state is None or state["prep"] in ("ORDER", "DONE"):
+                return
+            self._record_limit(None, scope="unknown", source="hook", session=note["session"],
+                               generation=note["generation"], project=note["project"])
+            limitnote.remove(self.root, note["session"])
 
     def hook_session_start(self, model: Any) -> str:
         """A session started or resumed (``SessionStart``): keep the family of its model; what was done."""

@@ -149,7 +149,7 @@ started with `--agent`.
 
 | Hook | When the host runs it | Used from the event | What is stored |
 | --- | --- | --- | --- |
-| `StopFailure` | A turn of a session ended with an API error | The session identifier (`session_id`), the working directory (`cwd`), the kind of the error (`error`); `agent_id` and `teammate_name` as marks | For the kind `rate_limit`: a usage limit of the run with the fixed scope `unknown`, the fixed source `hook`, the time, and the session identifier, which the run already holds as the owner of its lease; when it cannot be saved because others keep saving, one journal entry with the kind instead. For any other kind: one journal entry with the kind as a word of a fixed list (anything else becomes `unknown`), and nothing else changes; not for a run kept on a service branch |
+| `StopFailure` | A turn of a session ended with an API error | The session identifier (`session_id`), the working directory (`cwd`), the kind of the error (`error`); `agent_id` and `teammate_name` as marks | For the kind `rate_limit`: a usage limit of the run with the fixed scope `unknown`, the fixed source `hook`, the time, and the session identifier, which the run already holds as the owner of its lease; while it is not saved, a note with the run, the session identifier, the generation of the lease and the time in `.gvidanto/run/` of this checkout, removed once the limit is recorded or no longer true. For any other kind: one journal entry with the kind as a word of a fixed list (anything else becomes `unknown`), and nothing else changes; not for a run kept on a service branch |
 | `SessionStart` | A session starts or is resumed | The session identifier (`session_id`), the working directory (`cwd`), the model identifier (`model`); `agent_id` and `teammate_name` as marks | The family of the model as one word (`fable`, `opus`, `sonnet`, `haiku` or `other`), with the source `hook`, the session identifier and the time. Not for a run kept on a service branch: there this hook stores nothing and contacts nothing |
 
 Everything else in the event is discarded and never stored: the details of
@@ -176,9 +176,9 @@ that holds the run goes on: Git fetches the service branch with your
 sign-in, the lease is checked again on what the branch holds, and only then
 the limit is saved and pushed, as every save of such a run. When the branch
 moved in between, it is fetched and checked again and the push repeated, a
-bounded number of times, while the session still holds the same lease. When it
-does not, or when the remote does not answer within the 40 seconds a hook
-gives all its programs together, nothing is recorded. "Personal data in the records"
+for up to 30 seconds, while the session still holds the same lease. When it
+does not, nothing is recorded. When the remote does not answer, only the note
+described above stays, in this checkout. "Personal data in the records"
 says what then lies on the branch.
 
 A limit of the host's hook input: the event carries no time and no

@@ -1012,6 +1012,15 @@ def _holder(state: dict[str, Any], now: str | None) -> tuple[str, str] | None:
     return str(found["owner"]), found["expires_at"]
 
 
+def limit_note_line(note: dict[str, Any]) -> str:
+    """The report of a hook that could not be saved: what it says and what becomes of it."""
+    return (
+        f"The session that holds the run reported a usage limit at {_when(note['at'])}, and it could not be saved "
+        f"into the run. The next command of another session records it ({RESUME_COMMAND}, or a wake-up), which gives "
+        "the run free; a command of that session itself shows that it goes on, and drops the report.\n"
+    )
+
+
 def _beside_line(state: dict[str, Any], now: str | None) -> str:
     """The recorded limit of a run that waits for something else as well: named, and never as what comes first."""
     if _behind(state) is None:
