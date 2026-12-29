@@ -698,7 +698,8 @@ class Scenario(unittest.TestCase):
         if not self.confirm_readings or result.action["action"] != "ASK_OWNER":
             return result
         questions = result.action["inputs"]["questions"]
-        if [(question["id"], question["recommended"]) for question in questions] != [("M-reading-1", "right")]:
+        if [question["id"] for question in questions] != ["M-reading-1"] or questions[0]["recommended"] == "split" or (
+                "right" not in [option["id"] for option in questions[0]["options"]]):
             return result
         self.seen.pop()
         return self.answer(result, {"M-reading-1": "right"})

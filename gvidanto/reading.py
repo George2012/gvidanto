@@ -7,7 +7,9 @@ its criteria, the label in front of one. Every other line stands in the
 question in its own words, with its number. Nothing is folded or left out,
 so nothing :mod:`gvidanto.intake` failed to recognise is silent; a long list
 of plain items shares one entry, with every item in it. What was recognised
-only says which lines are marked "maybe a phase", and so what is recommended.
+only says which lines are marked "maybe a phase". That the reading is right is
+recommended only where nothing else stands in the text. What the request says
+beside a plan file is shown as well: the file alone is the source of phases.
 
 A correction names lines. A line that becomes a phase takes its block along,
 up to the next line of the same or a higher level, with the criteria that
@@ -35,6 +37,10 @@ PARTS = 60
 TEXT_LIMIT = 20_000
 #: Words of a plain line that may be a name.
 NAME_WORDS = 8
+#: Words of a request that only orders a plan file to be carried out.
+ORDER_WORDS = 12
+#: The headings of one series, whose last one is the name of a usual section elsewhere.
+_SERIES = ("now", "next", "later")
 
 _HEADING = re.compile(r"\s{0,3}(#{1,6})(?=\s|$)|\s*<h([1-6])\b", re.IGNORECASE)
 _ITEM = re.compile(r"(?P<indent>\s*)(?:[-*+•–—]|(?:\d{1,3}|[^\W\d_])[.)])\s+\S")
@@ -47,6 +53,8 @@ _BOLD_LEAD = re.compile(r"(?:\*\*|__)\S")
 _WHEN = re.compile("(?<!\\w)(?i:" + "|".join(sorted(map(re.escape, WHEN_WORDS))) + ")(?!\\w)")
 #: A sign that ends a sentence, with more behind it, or a break inside a line.
 _FURTHER = re.compile(r"[.!?;。！？；]\s*[*_)\]]*\s+\S|(?<=[。！？；])\S|(?i:<br\s*/?>)|\s\|\s")
+#: A stage by a letter and a number.
+_LETTER = re.compile(r"(?<!\w)[PM][0-9]{1,2}(?!\w)")
 _TAIL = re.compile(rf"(?:{CRITERIA.pattern})(?:\s+(?i:criteria))?")
 _SIGN = re.compile(r"\s*(?:>\s?)*(?P<sign>\d{1,3}[.)]|[^\W\d_][.)](?=\s)|#{1,6}|[-*+•–—])?\s*(?P<box>\[[ xX]?\])?\s*")
 
@@ -165,17 +173,27 @@ def _given(lines: list[Row], parts: list[Part]) -> Given:
     signs: dict[int, str] = {}
     judged = {line for part in parts for _, line in part.criteria}
     own = {part.line for part in parts} | judged
-    for number in own:
+    for part in parts:  # "## 1. Discovery", "## 🚀 Phase 1: Soil", "## Discovery phase": every sign, the label and the title once
+        rest, found = lines[part.line - 1].raw, []
+        whole, title, label = f"{_bare(part.label)}{_bare(part.title)}", _bare(part.title), _bare(part.label)
+        ways = []
+        while True:
+            said = _bare(rest)
+            known = max((name for name in (whole, f"{title}{label}", title, label, "") if said.startswith(name)), key=len)
+            ways.append((len(said) - len(known), " ".join(found), said.removeprefix(known)))
+            sign = _SIGN.match(rest)
+            picture = re.match(r"\s*[^\w\s]+(?=\s)", rest) if sign is None or not sign.group(0).strip() else None
+            head = picture if picture is not None else sign
+            if head is None or not head.group(0).strip():
+                break
+            found += [head.group(0).strip()] if _bare(head.group(0)) else []
+            rest = rest[head.end():]
+        _, signs[part.line], left[part.line] = min(ways, key=lambda way: way[0])
+    for number in own - {part.line for part in parts}:
         found = _SIGN.match(lines[number - 1].raw)
         sign = " ".join(filter(None, (found["sign"], found["box"]))) if found is not None else ""
         signs[number] = sign if _bare(sign) else ""
         left[number] = left.get(number, "").removeprefix(_bare(sign))
-    for part in parts:
-        said = left.get(part.line, "")
-        whole, title, label = f"{_bare(part.label)}{_bare(part.title)}", _bare(part.title), _bare(part.label)
-        for known in [whole] if said.startswith(whole) else [title] if said.startswith(title) else [label]:
-            said = said.removeprefix(known) if known else said
-        left[part.line] = said
     for part in parts:
         for text, line in part.criteria:
             rest = _bare(text)
@@ -255,8 +273,13 @@ def _units(lines: list[Row], left: dict[int, str], holds: Iterable[int], marked:
 
 def numbered(text: str) -> bool:
     """Whether a line names a stage by a word and a number, or by a letter and a number ("P1", "M2")."""
+    return bool(_numbers(text))
+
+
+def _numbers(text: str) -> list[str]:
+    """Every numbered stage a text names, in its words."""
     text = unformatted(text).translate(DIGITS)
-    return intake._WORD_AND_NUMBER.search(text) is not None or re.search(r"(?<!\w)[PM][0-9]{1,2}(?!\w)", text) is not None
+    return [found.group(0) for sign in (intake._WORD_AND_NUMBER, _LETTER) for found in sign.finditer(text)]
 
 
 def unformatted(text: str) -> str:
@@ -303,12 +326,56 @@ class Reading:
                 _WHEN.search(row.raw) for row in self.lines[number:self._end(self.lines[number - 1])])
 
     def offered(self) -> list[int]:
-        """The lines ``split`` makes phases: the marked ones with a criterion of their own; without any such line all
-        marked ones, as long as they are no more than the phases that were read. More of them are most likely tasks."""
+        """The lines ``split`` makes phases: the marked ones with a criterion of their own and the ones of the same form;
+        without any such line all marked ones, as long as they are no more than the phases that were read. More of them are
+        most likely tasks."""
         if not self.parts:
             return self.group
-        strong = [number for number in sorted(self.marked) if self.judged(number)]
+        shapes = {self.lines[number - 1].shape for number in self.marked if self.judged(number)}
+        strong = [number for number in sorted(self.marked) if self.lines[number - 1].shape in shapes]
         return strong or (sorted(self.marked) if len(self.marked) <= len(self.parts) else [])
+
+    def labels(self, given: Given) -> list[int]:
+        """The lines with a label of criteria, alone or in front of one, but for the line of a title."""
+        titles = {part.line for part in self.parts}
+        return [row.number for row in self.lines if row.kind != "table" and row.number not in titles and (
+            row.number in given.labels | set(given.names) or given.left.get(row.number) in _LABELS)]
+
+    def twice(self) -> bool:
+        """Whether one phase has two labels of criteria: "Done when:", and further down another one."""
+        given = _given(self.lines, self.parts)
+        return any(len(part.lines.intersection(self.labels(given))) > 1 for part in self.parts)
+
+    def others(self, given: Given | None = None) -> list[int]:
+        """The lines only the owner can call text: all that is left, but the title of the document and the usual sections."""
+        starts = {part.line for part in self.parts}
+        judged = {line for part in self.parts for _, line in part.criteria}
+        level = min((self.lines[number - 1].level for number in starts if self.lines[number - 1].kind == "heading"), default=0)
+        plain: set[int] = set()
+
+        def says(row: Row) -> bool:
+            return numbered(row.raw) or _WHEN.search(row.raw) is not None or CRITERIA.search(row.raw) is not None
+
+        first = next((row for row in self.lines if row.kind != "blank"), None)
+        if first is not None and first.kind == "heading" and first.number not in starts and first.level < (level or 2) and not says(first):
+            plain.add(first.number)
+        for row in self.lines:
+            if row.kind != "heading" or row.number in starts or level and row.level > level or not (
+                    intake.is_usual_section(row.words.strip("#*_: "))):
+                continue
+            block = [row]
+            for later in self.lines[row.number:]:
+                if later.number in starts or later.kind == "heading" and later.level <= row.level:
+                    break
+                block.append(later)
+            if not any(item.number in judged or says(item) or item.kind == "heading" and item is not row for item in block):
+                plain |= {item.number for item in block}
+        return sorted(set((given or _given(self.lines, self.parts)).left) - plain)
+
+    def shortened(self) -> bool:
+        """Whether the question leaves out a part of a line."""
+        inside, outside = self.units()
+        return any(_long(text) for units in (*(units for _, units in inside), outside) for unit in units for text in unit.texts)
 
     def doubtful(self) -> bool:
         """Whether a title or a criterion may hold more than one phase or criterion."""
@@ -466,8 +533,9 @@ class Reading:
 
     # -- the question -----------------------------------------------------------------
 
-    def show(self, note: str = "") -> str:
-        """The whole reading for the owner: what may be a phase first, then every phase, then what is outside of them."""
+    def show(self, note: str = "", request: "Request | None" = None) -> str:
+        """The whole reading for the owner: what the request says beside a plan file, what may be a phase, then every phase,
+        then what is outside of them."""
         given = _given(self.lines, self.parts)
         inside, outside = self.units(given)
         names = self.above(given)
@@ -476,6 +544,16 @@ class Reading:
                 if self.parts else "No phase was recognised in your text. Is it a plan with phases? Its lines are below."]
         if note:
             said.append(note)
+        if self.parts and (count := len(self.others(given))):
+            said.append(f"{count} other lines are read as text; only you know whether one of them is a phase." if count > 1 else
+                        "1 other line is read as text; only you know whether it is a phase.")
+        if request is not None and not request.beside:
+            said += [_listed("Your request says: ", unit, (), place=False) for unit in request.units]
+        elif request is not None:
+            said += ["Your request also says:", *(_listed("  ", unit, (), place=False) for unit in request.units),
+                     "Phases that stand only in the request are not part of the plan: put them into the plan file and start again, or "
+                     "confirm that they are not meant as phases."]
+            said += [] if self.parts else ["The plan file:"]
         if self.marked and self.parts:
             said.append("Maybe phases of their own, read as text now:")
             strong = {number: self.judged(number) for number in self.marked}
@@ -528,15 +606,65 @@ def quoted(text: str) -> str:
                          for sign in DIRECTION.sub("", text)) + '"'
 
 
-def _listed(head: str, unit: Unit, marked: Iterable[int]) -> str:
-    """One line of the question for a line of the source, or for a long list of plain items with all of them in it."""
+def _long(text: str) -> bool:
+    """Whether the middle of a line is left out: a very long one without bold, a number of a stage, "when" or a criterion."""
+    return len(text) > LINE_LIMIT and not numbered(text) and not _WHEN.search(text) and not CRITERIA.search(text) and not (
+        re.search(r"\*\*|__|<(?i:b|strong|h[1-6])\b", text))
+
+
+def _listed(head: str, unit: Unit, marked: Iterable[int], *, place: bool = True) -> str:
+    """One line of the question for a line of the source, or for a long list of plain items with all of them in it.
+
+    ``place`` is false for a line of the request: an answer names lines of the plan file only."""
     if unit.line != unit.last:
-        return f"{head}lines {unit.line} to {unit.last}, {len(unit.texts)} items: " + " ".join(map(quoted, unit.texts))
+        where = f"lines {unit.line} to {unit.last}, " if place else ""
+        return f"{head}{where}{len(unit.texts)} items: " + " ".join(map(quoted, unit.texts))
     text = unit.texts[0]
-    if len(text) > LINE_LIMIT and not numbered(text) and not _WHEN.search(text) and not CRITERIA.search(text):
+    where = f"line {unit.line}{' (maybe a phase)' if unit.line in marked else ''}: " if place else ""
+    if _long(text):
         gone = len(text) - 1200
-        return f"{head}line {unit.line}: {quoted(text[:900])} ... {gone} characters are left out here ... {quoted(text[-300:])}"
-    return f"{head}line {unit.line}{' (maybe a phase)' if unit.line in marked else ''}: {quoted(text)}"
+        return f"{head}{where}{quoted(text[:900])} ... {gone} characters are left out here ... {quoted(text[-300:])}"
+    return f"{head}{where}{quoted(text)}"
+
+
+# -- the request beside a plan file ----------------------------------------------------
+
+
+@dataclass
+class Request:
+    """What a request says beside a plan file."""
+
+    units: list[Unit]
+    beside: bool  # it says more than the order to carry the file out
+    named: set[str]  # the numbered stages of a short order, as "phase1"; empty when it says anything else
+
+    def shortened(self) -> bool:
+        """Whether the question leaves out a part of one of its lines."""
+        return any(_long(text) for unit in self.units for text in unit.texts)
+
+    def known(self, parts: list[Part]) -> bool:
+        """Whether every stage it names is one of the plan file, and it says nothing else: "start with phase 1"."""
+        return bool(self.named) and self.named <= {_bare(part.label) for part in parts}
+
+    def entries(self) -> list[dict[str, Any]]:
+        """What the check of the plan has to answer of it."""
+        if not self.beside:
+            return []
+        found = _entries("beside the plan file the request says", "outside", None, self.units)
+        return [{**item, "line": 0, "last": 0, "place": "request"} for item in found]
+
+
+def request(text: str) -> Request:
+    """The lines of a request that came with a plan file. They are never phases of the plan."""
+    lines = rows(text)
+    left = {row.number: _bare(row.raw) for row in lines if _bare(row.raw)}
+    units = _units(lines, left, set(left), ())
+    short = len(left) == 1 and all(
+        len(row.words.split()) <= ORDER_WORDS and row.kind == "text" and not _FURTHER.search(row.words) and not re.search(
+            r"[:;：；]\s*\S|\*\*|__", row.words) and not _WHEN.search(row.raw) and not CRITERIA.search(row.raw)
+        for row in lines if row.number in left)
+    names = set(_bare(name) for name in _numbers(text)) if short else set()
+    return Request(units, not short or numbered(text), names)
 
 
 def _entries(head: str, kind: str, stage: str | None, units: list[Unit]) -> list[dict[str, Any]]:
@@ -652,6 +780,8 @@ def read(text: str, *, file: bool, found: intake.Detection | None = None, propos
                 marked.setdefault(number, None)
     for number in _say_when(made, given):
         marked.setdefault(number, None)
+    for number in _named_above(made, given):
+        marked.setdefault(number, None)
     levels = {lines[number - 1].level for number in starts if lines[number - 1].kind == "heading"}
     for row in lines[min(starts):]:  # "## Harvest" beside "## Phase 2: Planting": a sibling, or a section nobody knows
         if row.kind == "heading" and row.level in levels and row.number not in starts | set(marked) and row.number in given.left:
@@ -660,6 +790,36 @@ def read(text: str, *, file: bool, found: intake.Detection | None = None, propos
                 marked[row.number] = None
                 made.sections.add(row.number)
     return made
+
+
+def _named_above(made: Reading, given: Given) -> list[int]:
+    """The names above a second label of criteria within one phase, and above a label outside the phases."""
+    lines, found = made.lines, []
+    judged = {line for part in made.parts for _, line in part.criteria}
+    owner = {number: part.line for part in made.parts for number in part.lines}
+    labels = made.labels(given)
+    seen: set[int] = set()
+    for number in labels:
+        start = owner.get(number)
+        if start is not None and start not in seen:
+            seen.add(start)
+            continue
+        above = next((row for row in reversed(lines[:number - 1]) if row.kind != "blank"), None)
+        if start is not None and above is not None and above.number in judged and above.number != start and above.number > 2 and (
+                lines[number - 2].kind == lines[above.number - 2].kind == "blank" and lines[above.number - 3].number in judged):
+            found.append(above.number)  # "- Harvest" on its own between the criteria of one phase and the next label
+            continue
+        for row in reversed(lines[:number - 1]):
+            if row.number in judged or row.number in labels or row.number == start or owner.get(row.number) != start:
+                break
+            name = unformatted(row.raw).strip("#*_: ")
+            if row.kind not in ("heading", "text") or row.number not in given.left or not name:
+                continue
+            if row.kind == "heading" or len(name.split()) <= NAME_WORDS and row.words[-1:] not in ".!?,;":
+                if not intake.is_usual_section(name) and CRITERIA.match(name) is None:
+                    found.append(row.number)
+                break
+    return found
 
 
 def _say_when(made: Reading, given: Given) -> list[int]:
@@ -695,16 +855,28 @@ def _say_when(made: Reading, given: Given) -> list[int]:
 
 
 def _group(made: Reading) -> list[int]:
-    """In a text without a phase the lines of one form that may be the phases, if there are two or more of them."""
+    """In a text without a phase the lines of one form that may be the phases, if there are two or more of them.
+
+    A series is named whole or not at all: one with the name of a usual section among its lines is no group.
+    """
     lines = [row for row in made.lines if row.kind not in ("blank", "code") and _bare(row.raw)]
     count = [row.number for row in lines if numbered(row.raw) and (
         intake._marks(unformatted(row.raw), strong=True, named=True) or intake._bare_marker(unformatted(row.raw)))]
-    named = [row for row in lines if row.words.strip("#*_: ").casefold() not in SECTIONS and CRITERIA.match(row.words.strip("#*_- ")) is None]
-    shapes: dict[tuple[str, int], list[int]] = {}
-    for row in named:
+    shapes: dict[tuple[str, int], list[Row]] = {}
+    for row in lines:
         if row.kind == "heading" or row.kind == "item" and not row.level or row.shape[0] == "text whole":
-            shapes.setdefault(row.shape, []).append(row.number)
-    groups = [group for group in (count, *shapes.values()) if len(group) >= 2]
+            shapes.setdefault(row.shape, []).append(row)
+    series = []
+    for same in shapes.values():
+        names = [unformatted(row.raw).strip("#*_: ").casefold() for row in same]
+        usual = [(name in SECTIONS or CRITERIA.match(name) is not None) and not (name == _SERIES[2] and set(_SERIES[:2]) <= set(names))
+                 for name in names]
+        inner = usual if same[0].kind == "item" else usual[usual.index(False):len(usual) - usual[::-1].index(False)] if False in usual else [True]
+        if not any(inner):
+            series.append([row.number for row, other in zip(same, usual) if not other])
+    if any(set(count) < {row.number for row in same} for same in shapes.values()):
+        count = next((group for group in series if set(count) < set(group)), [])
+    groups = [group for group in (count, *series) if len(group) >= 2]
     strong = [group for group in groups if sum(map(made.judged, group)) >= 2]
     return (strong or groups or [[]])[0]
 
@@ -714,12 +886,18 @@ def likely(made: Reading) -> bool:
     return bool(made.group) and (sum(map(made.judged, made.group)) >= 2 or all(numbered(made.lines[number - 1].raw) for number in made.group))
 
 
+def _begins_numbered(raw: str) -> bool:
+    """Whether a line begins with a numbered stage, behind the signs of a list, a heading, a quotation, a cell or a picture."""
+    text = re.sub(r"^(?:[\W_]+|(?:\d{1,3}[.)])+\s+)+", "", unformatted(raw).translate(DIGITS))
+    return intake._WORD_AND_NUMBER.match(text) is not None or _LETTER.match(text) is not None
+
+
 def speaks_of_stages(text: str) -> bool:
-    """Whether a request names numbered stages in two lines or more, wherever they stand in the line.
+    """Whether two lines or more of a request begin with a numbered stage.
 
     The steps that reproduce a defect are none, and a sentence about one phase is no plan.
     """
-    named = [row.raw for row in rows(text) if row.kind != "blank" and numbered(row.raw)]
+    named = [row.raw for row in rows(text) if row.kind != "blank" and _begins_numbered(row.raw)]
     steps = intake.REPRODUCE.search(text) is not None or intake.EXPECTED.search(text) is not None and intake.ACTUAL.search(text) is not None
     if steps:
         named = [raw for raw in named if not any(word in unformatted(raw).casefold() for word in STEP_WORDS)]
@@ -748,4 +926,4 @@ def parse(text: str) -> tuple[list[int], list[int]]:
     return list(dict.fromkeys(found["phase"])), list(dict.fromkeys(found["text"]))
 
 
-__all__ = ["Correction", "HELP", "Reading", "likely", "parse", "read", "rows", "speaks_of_stages"]
+__all__ = ["Correction", "HELP", "Reading", "likely", "parse", "read", "request", "rows", "speaks_of_stages"]

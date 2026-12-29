@@ -438,6 +438,13 @@ def _check_preservation(
                     f"stage {stage['id']}: its criterion {text!r} is missing or reworded; copy it exactly"
                 )
         raw = phase.get("criteria")
+        for entry in raw if settled and isinstance(raw, list) else []:
+            if isinstance(entry, dict) and entry.get("mandatory") is False and (
+                    entry.get("origin") == "source" or squeeze(str(entry.get("text") or "")) in wanted):
+                problems.append(
+                    f"stage {stage['id']}: criterion {entry.get('id')!r} comes from the supplied plan and is mandatory; only the "
+                    "owner makes it optional, by a change of the plan"
+                )
         for entry in raw if isinstance(raw, list) else []:
             if (
                 isinstance(entry, dict)
