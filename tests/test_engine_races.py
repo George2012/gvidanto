@@ -171,6 +171,7 @@ class Races(MergeScenario):
         super().setUp()
         self.clock = FileClock(self.base / "clock", "2030-01-01T00:00:00Z")
         self.log = self.base / "requests"
+        getattr(SimGitHub(self.base / "github" / "pulls.json", self.project), "count_requests", lambda: None)()
         self._races = 0
         self._children: list[Child] = []
         self.addCleanup(lambda: [child.kill() for child in self._children])

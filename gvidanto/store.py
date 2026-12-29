@@ -506,24 +506,26 @@ class LocalStore:
             self._keep_history(now, index, project_id)
 
     @contextlib.contextmanager
-    def _beside(self, project_id: str, held: leases.Fence | None) -> Iterator[str]:
+    def _beside(self, project_id: str, held: leases.Fence | None) -> Iterator[tuple[str, dict[str, Any] | None]]:
         """The one entrance of a write that is no save of the state: the lock, and ``held`` compared inside it.
 
         A session whose lease another one took, or that read an earlier
         revision, writes nothing (D-184). Without ``held`` the caller speaks
-        for the owner, whom no lease stops.
+        for the owner, whom no lease stops. Yields the time and the state that
+        was compared, if one was.
         """
         with self._locked() as now:
-            if held is not None:
-                leases.pass_fence(self.load(project_id), held, now)
-            yield now
+            stored = self.load(project_id) if held is not None else None
+            if stored is not None and held is not None:
+                leases.pass_fence(stored, held, now)
+            yield now, stored
 
     def append_event(self, project_id: str, event: dict[str, Any], *, held: leases.Fence | None = None) -> None:
         """Add one entry to the journal. Token-like text never reaches the file."""
         self._require(project_id)
         records = self._event_records([event])
-        with self._beside(project_id, held) as now:
-            revision = self.load(project_id)["revision"]
+        with self._beside(project_id, held) as (now, stored):
+            revision = (stored if stored is not None else self.load(project_id))["revision"]
             self._append(project_id, self._gap(project_id, revision) + records, now, revision)
 
     def write_source_plan(self, project_id: str, text: str, *, held: leases.Fence | None = None) -> Path:

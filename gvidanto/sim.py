@@ -142,7 +142,7 @@ class SimGitHub:
         self._runner = runner
         self._git = Git(str(repo), runner=runner)
         self.facts_file = self.data_file.with_name(FACTS_NAME)
-        #: One line for every request of any process that writes.
+        #: One line for every request of any process that writes, once :meth:`count_requests` made the file.
         self.requests_file = self.data_file.with_name("requests.log")
         #: Every call in order, with its arguments, for assertions.
         self.calls: list[tuple[str, dict[str, Any]]] = []
@@ -564,6 +564,11 @@ class SimGitHub:
             statuses[status.context] = status
         return [statuses[context] for context in sorted(statuses)]
 
+    def count_requests(self) -> None:
+        """From now on count the requests of every process that uses these files."""
+        self.requests_file.parent.mkdir(parents=True, exist_ok=True)
+        writing.create(self.requests_file, b"")
+
     def requests(self, operation: str) -> int:
         """How many requests of one kind reached the simulator, from every process, refused ones included."""
         try:
@@ -592,9 +597,8 @@ class SimGitHub:
 
     def _enter(self, operation: str, arguments: dict[str, Any]) -> None:
         self.calls.append((operation, arguments))
-        if operation in WRITES:
+        if operation in WRITES and self.requests_file.exists():
             # Counted when it arrives, whatever becomes of it: a request and its effect are two things.
-            self.requests_file.parent.mkdir(parents=True, exist_ok=True)
             writing.append(self.requests_file, f"{operation}\n".encode("ascii"), undo=False)
         self._fault(operation, after=False)
 
