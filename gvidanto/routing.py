@@ -104,40 +104,67 @@ def is_void(record: Mapping[str, Any], number: int) -> bool:
     return voided is not None and number <= voided["round"]
 
 
+def waiting(record: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """The findings the next round will be asked about, before it begins: every brief until then names them."""
+    voided = record.get("voided")
+    return copy.deepcopy(voided["findings"]) if voided is not None and voided["found"] == record["round"] else []
+
+
+def carry_on(record: dict[str, Any], criteria: list[str]) -> None:
+    """A commit from outside ends the round under way: its blocking findings go into the next one.
+
+    Those in the hands of the Implementer do not: like a fix of theirs, the
+    commit is reviewed as a whole. No review becomes void by it.
+    """
+    if record["stage"] != "REVIEW":
+        return
+    found = open_blocking(record, criteria)
+    if found:
+        record["voided"] = {**(record.get("voided") or {"round": 0, "free": 0}), "found": record["round"],
+                            "findings": found}
+
+
 def brought(record: Mapping[str, Any], number: int | None = None) -> list[dict[str, Any]]:
-    """The blocking findings a change of the plan brought into round ``number`` (now: the current one), ``V1-R1`` first.
+    """The blocking findings that were brought into round ``number`` (now: the current one), ``V1-R1`` first.
+
+    A change of the plan brings them, and a commit from outside does.
 
     One stands until it is fixed or experts decide it, like one of a replaced
-    report. Work the Implementer did on it after the change is judged as a fix
-    is: it falls when there is a new commit of the Implementer and the
-    Reviewer that was asked says, with evidence, that it does not hold.
+    report. Work the Implementer did on it is judged as a fix is: it falls
+    when the Implementer made a commit after a brief that named it and the
+    Reviewer that was asked says, with evidence, that it does not hold. With
+    any other commit it goes to the Implementer, who can dispute it.
     """
     voided = record.get("voided")
     number = record["round"] if number is None else number
-    if voided is None or number != voided["round"] + 1:
+    if voided is None or number != voided["found"] + 1:
         return []
     entries = [entry for entry in record["reviews"] if entry["round"] == number and not entry.get("replaced")]
     gone = {item["id"] for entry in entries[:1] for item in entry.get("carried") or [] if not item["holds"]}
     head = entries[0]["head_sha"] if entries else None
     return [
         copy.deepcopy(item["finding"]) for item in voided["findings"]
-        if not (item["finding"]["id"] in gone and _worked_on(record, item["sha"], head))
+        if not (item["finding"]["id"] in gone and _worked_on(record, item, head))
     ]
 
 
-def _worked_on(record: Mapping[str, Any], since: str, head: str | None) -> bool:
-    """Whether the Implementer committed something between the two commits of the phase."""
+def _worked_on(record: Mapping[str, Any], item: Mapping[str, Any], head: str | None) -> bool:
+    """Whether the Implementer committed something up to ``head`` after a brief that named the finding ``item``."""
+    since = item["sha"]
     names = [commit["sha"] for commit in record["commits"]]
     if since not in names or head not in names:
         return False
     # The same commit may be recorded twice: the last place counts for the start.
     first, last = len(names) - names[::-1].index(since), len(names) - names[::-1].index(head)
     return any(commit["kind"] in ("implement", "fix") and not commit["adopted"]
+               and item["finding"]["id"] in commit.get("told", ())
                for commit in record["commits"][first:last])
 
 
 def open_blocking(record: Mapping[str, Any], criteria: list[str]) -> list[dict[str, Any]]:
-    """The blocking findings that a change of the plan now would take out of the review, and nobody has settled.
+    """The blocking findings that a change of the plan or of the commit would take out of the review now.
+
+    Nobody has settled them.
 
     In a review: those of every report of the round and those that stand
     beside them. Before the round after an earlier change: the ones that
@@ -147,10 +174,14 @@ def open_blocking(record: Mapping[str, Any], criteria: list[str]) -> list[dict[s
     """
     voided = record.get("voided")
     if record["stage"] != "REVIEW":
-        return copy.deepcopy(voided["findings"]) if voided is not None and voided["round"] == record["round"] else []
+        return waiting(record)
     entries = [entry for entry in record["reviews"] if entry["round"] == record["round"]]
     standing = {item["id"] for item in brought(record)}
     found = [copy.deepcopy(item) for item in (voided or {}).get("findings", []) if item["finding"]["id"] in standing]
+    answered = {item["id"]: entry["head_sha"] for entry in entries for item in entry.get("carried") or []}
+    for item in found:
+        # A Reviewer judged it at that commit: only work after it can settle it.
+        item["sha"] = answered.get(item["finding"]["id"], item["sha"])
     for entry in entries:
         failed = [item["id"] for item in entry["criteria"] if item["result"] == "FAIL"]
         broken = [item for item in entry["findings"] if item.get("blocking") is True and _breaks_criterion(item)]
@@ -454,7 +485,7 @@ def explain(state: Mapping[str, Any], record: Mapping[str, Any], *, name: Any = 
 
 
 __all__ = [
-    "STRONG", "TECHNICAL_RETRIES", "authors", "brought", "carried", "completed_rounds", "current_record", "expert_order", "expert_policy", "explain", "is_void", "left_open", "next_pass", "open_blocking", "order_for", "passes",
+    "STRONG", "TECHNICAL_RETRIES", "authors", "brought", "carried", "carry_on", "completed_rounds", "current_record", "expert_order", "expert_policy", "explain", "is_void", "left_open", "next_pass", "open_blocking", "order_for", "passes",
     "passing_review", "plan_round", "reason_text", "review_policy", "reviewer_order", "round_limit", "round_reviews",
-    "rounds_used_up", "technical",
+    "rounds_used_up", "technical", "waiting",
 ]

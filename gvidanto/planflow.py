@@ -190,21 +190,26 @@ def _open_findings(
     return [item for item in found if item not in fall], fall
 
 
-def _ends_stop(state: dict[str, Any], record: dict[str, Any], approved: bool) -> bool:
-    """Whether a change of the plan of the phase that is under way ends the stop of the run.
+def _ends_stop(state: dict[str, Any], record: dict[str, Any], approved: bool, wait: dict[str, Any] | None) -> bool:
+    """Whether a change of the plan of the phase that is under way ends ``wait``, the stop of the run or one behind it.
 
-    A stop for the owner stays for their ``resume`` or their answer. A free
+    A stop for the owner stays for their ``resume`` or their answer, while
+    the phase still takes that answer: a conflict the change gave up, or a
+    commit that is checked and reviewed again, leaves nothing to answer. A free
     change ends one that waits for a fact, and the missing command it adds
     itself. An approved change ends every one that ``resume`` would end, and
     the one of used-up review rounds, because it got a round of its own.
     """
-    wait = state["wait"]
+    from gvidanto.engine import answerable  # the engine is built from this module
+
     if not is_stop(wait):
         return False
     block = block_for(wait["observation"])
-    if block is BLOCKS["loop"]:
-        return approved and record["pending_fix"] is None
-    if not state["counters"].get("recheck") or any(block is BLOCKS[code] for code in STOP_CHOICES):
+    if any(block is BLOCKS[code] for code in STOP_CHOICES):
+        if block is BLOCKS["loop"] and approved and record["pending_fix"] is None:
+            return True
+        return answerable({**state, "wait": wait}) is None
+    if not state["counters"].get("recheck"):
         return False
     return approved or block.wake == "none" or block is BLOCKS["code_unchecked"]
 
@@ -514,7 +519,8 @@ class PlanFlow:
             free = record["voided"]["free"] if record["voided"] is not None else 0
             if used_up and quote is None and free < FREE_ROUNDS and passed_at(record, str(record["head_sha"])):
                 granted, free = True, free + 1
-            record["voided"] = {"round": record["round"], "findings": _open_findings(before, impact)[0], "free": free}
+            record["voided"] = {"round": record["round"], "findings": _open_findings(before, impact)[0], "free": free,
+                                "found": record["round"]}
         if touched and record["head_sha"] is not None and (
             record["stage"] in ("VERIFY", "PR", "REVIEW", "MERGE_CHECK")
             or record["stage"] == "FIX" and (record["pending_fix"] or {}).get("source") == "conflict"
@@ -528,9 +534,14 @@ class PlanFlow:
         if current is not None and current not in names:
             records.pop(current)
             state["execution"]["current"] = None
-        if touched and _ends_stop(state, record, quote is not None):
-            state["wait"] = None
-            state["counters"].pop("recheck", None)
+        if touched:
+            updates = record["updates"]
+            if _ends_stop(state, record, quote is not None, updates["held"]):
+                updates["held"] = None
+            if _ends_stop(state, record, quote is not None, state["wait"]):
+                # What stood behind it was not answered by the change: it is the stop of the run again.
+                state["wait"], updates["held"] = updates["held"], None
+                state["counters"].pop("recheck", None)
         for key in ("held_from", "held_at", "paused_from"):
             state["counters"].pop(key, None)
         state["issued"] = None  # an agent at work read the plan before: its result is refused by the revision

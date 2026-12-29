@@ -911,11 +911,11 @@ class MergeScenario(Scenario):
         listing = self.git(self.origin, "rev-list", "--first-parent", f"{self.base_sha}..{ref}")
         return listing.split()
 
-    def push_commit(self, phase_id: str = "P1", name: str = "extra.txt") -> str:
+    def push_commit(self, phase_id: str = "P1", name: str = "extra.txt", text: str = "late\n") -> str:
         """Somebody pushes one more commit to the phase branch."""
         record = self.record(phase_id)
         worktree = self.project / record["worktree"]
-        write(worktree / name, "late\n")
+        write(worktree / name, text)
         real_git(worktree, "add", "-A")
         real_git(worktree, "commit", "--quiet", "-m", "late")
         real_git(worktree, "push", "--quiet", "origin", f"HEAD:refs/heads/{record['branch']}")

@@ -198,6 +198,51 @@ class CarriedFindingsTest(Replan):
             {"id": "V1-R1", "holds": False, "evidence": "app.py greets by name now"}]))
         self.assertEqual(self.record()["stage"], "DONE", result.action)
 
+    def test_work_that_was_not_told_of_it_does_not_settle_it(self) -> None:
+        """A commit from outside, or one for a failed check, may have nothing to do with the finding."""
+        self.blocked()
+        self.push_commit(name="app.py", text=APP + BYE + "# clearer\n")
+        result = self.note(self.engine().resume({"evidence": "the log is in docs"}))
+        self.assertEqual((result.action["action"], result.action["inputs"]["round"]), ("REVIEW", 2))
+        self.assertIn("V1-R1", Path(result.action["inputs"]["brief_file"]).read_text(encoding="utf-8"))
+        with self.assertRaises(ValidationError):
+            self.submit(result, report(result.action["inputs"]))
+        denied = [{"id": "V1-R1", "holds": False, "evidence": "it greets by name"}]
+        result = self.submit(result, report(result.action["inputs"], carried=denied))
+        self.assertEqual(result.action["action"], "IMPLEMENT", result.action)
+        self.assertIn("does not hold", Path(result.action["inputs"]["brief_file"]).read_text(encoding="utf-8"))
+        self.assertEqual(self.pulls()[0]["merged"], False)
+        # What the first review said about the plan is not void by it.
+        self.assertEqual((self.record()["voided"]["round"], self.record()["voided"]["found"]), (0, 1))
+
+    def test_a_finding_already_brought_goes_on_with_a_commit_from_outside(self) -> None:
+        self.blocked()
+        self.free()
+        self.assertEqual(self.note(self.engine().resume({"evidence": "in docs"})).action["inputs"]["round"], 2)
+        self.push_commit(name="app.py", text=APP + BYE + "# clearer\n")
+        result = self.note(self.engine().resume())
+        self.assertEqual((result.action["action"], result.action["inputs"]["round"]), ("REVIEW", 3))
+        with self.assertRaises(ValidationError) as caught:
+            self.submit(result, report(result.action["inputs"]))
+        self.assertIn("V1-R1", " ".join(caught.exception.problems))
+
+    def test_a_fix_of_a_failed_check_is_told_of_it_and_may_settle_it(self) -> None:
+        self.blocked()
+        plan = self.plan()
+        plan["phases"][0]["checks"].append({**plan["phases"][0]["checks"][0], "id": "P1-T9", "title": "language", "argv": [
+            "python3", "-c", "import sys; sys.exit('with a language' not in open('app.py').read())"]})
+        self.change(plan)
+        result = self.note(self.engine().resume({"evidence": "the log is in docs"}))
+        if result.action["action"] == "ASK_OWNER":
+            result = self.answer(result)
+        self.assertEqual(result.action["action"], "IMPLEMENT")
+        self.assertIn("V1-R1", Path(result.action["inputs"]["brief_file"]).read_text(encoding="utf-8"))
+        result = self.more_work(result)
+        self.assertEqual(self.record()["commits"][-1]["told"], ["V1-R1"])
+        self.submit(result, report(result.action["inputs"], carried=[
+            {"id": "V1-R1", "holds": False, "evidence": "it greets by name now"}]))
+        self.assertEqual(self.record()["stage"], "DONE")
+
     def test_it_falls_only_with_the_criterion_it_is_about_and_the_owner_sees_it(self) -> None:
         for about, falls in (("P1-AC2 fails", True), ("P1-AC1 and P1-AC2 fail", False), ("something fails", False)):
             with self.subTest(about):

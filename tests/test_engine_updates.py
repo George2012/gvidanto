@@ -19,11 +19,12 @@ from typing import Any
 from unittest import mock
 
 import _support  # noqa: F401
+import test_engine_replan as replans
 from _support import ROOT, real_git
 
 from _engine_support import (
     APP, BYE, BYE_TEST, FINDING, FakeSettings, FlakyStore, Interrupted, MergeScenario, analysis, disputed, expert_report, plan_payload, report,
-    setUpModule, survey_payload, write,
+    setUpModule, survey_payload, two_phase_plan, write,
 )
 
 from gvidanto import blocks, gitupdate, history, proc, updating, verify, workspace
@@ -1828,8 +1829,8 @@ class WithTheOtherPartsTest(Updates):
         self.assertEqual((record["stage"], record["head_sha"]), ("DONE", record["merge"]["merge_sha"]))
 
 
-class AtAStopTest(Updates):
-    """The owner acts on GitHub while the run stands at a stop that only an answer ends (D-137)."""
+class Stops(Updates):
+    """A run at each stop that only an answer ends."""
 
     #: How the run gets to each stop that is recorded without a second look.
     STOPS = ("loop", "dispute_unsettled", "update_conflict")
@@ -1873,6 +1874,10 @@ class AtAStopTest(Updates):
         second = self.note(self.engine().resume())
         self.assertEqual((second.action["reason"], second.action["action"]), (result.action["reason"], result.action["action"]))
         return second
+
+
+class AtAStopTest(Stops):
+    """The owner acts on GitHub while the run stands at a stop that only an answer ends (D-137)."""
 
     def not_answered(self, result: Any, choice: str, words: str) -> None:
         revision = result.action["expected_revision"]
@@ -1956,6 +1961,86 @@ class AtAStopTest(Updates):
         self.assertIn("could not be read", result.action["reason"])
 
 
+class ChangedPlanAtAStopTest(replans.Replan, Stops):
+    """A change of the plan at a stop leaves a way on that is named, and settles no question it did not answer."""
+
+    #: The stops the matrix goes through: those an answer ends, and others the owner stands before.
+    CODES = (*Stops.STOPS, "head_unexpected", "merged_unreviewed", "checks_unreported")
+    two = False
+
+    def to_gate(self, hold: Any = None, plan: Any = None, **options: Any) -> Any:
+        return super().to_gate(hold, two_phase_plan(self.rights) if self.two else plan, **options)
+
+    def condition(self, phase: int = 0) -> Any:
+        plan = self.plan()
+        plan["phases"][phase]["merge_conditions"].append("a second look")
+        return self.approved(plan)
+
+    def at(self, code: str) -> Any:
+        if code in self.STOPS:
+            return self.stop_at(code)
+        self.setUp()
+        self.settings = FakeSettings({})
+        if code == "checks_unreported":
+            self.to_gate(lambda sim, head: (sim.set_automation(workflows=["ci"]), sim.set_repo(private=False)))
+            self.clock.advance(2 * 86400)
+        else:
+            self.to_gate(stop_before_report=True)
+            if code == "merged_unreviewed":
+                self.merge()
+            else:
+                self.outside_commit({"extra.py": "x = 1\n"})
+        result = self.note(self.engine().resume())
+        self.assert_stop(result, code)
+        return result
+
+    def walk(self, result: Any) -> None:
+        """Take the way the stop names until the run asks an agent for work or is over."""
+        for _ in range(4):
+            if result.action["action"] != "ESCALATE":
+                return
+            inputs = result.action["inputs"]
+            choices = sorted(inputs.get("answer_choices") or {})
+            self.assertTrue(choices or inputs["resume_rechecks"], f"no way on is named: {result.action['reason']}")
+            result = self.note(
+                self.engine().answer(choices[0], result.action["expected_revision"], {"quote": "go"}) if choices
+                else self.engine().resume())
+        self.fail(f"the named ways lead nowhere: {result.action['reason']}")
+
+    def test_every_stop_has_a_way_on_after_every_kind_of_change(self) -> None:
+        changes = {
+            "free": self.free, "a criterion": self.with_criterion, "a condition": self.condition,
+            "another phase, free": lambda: self.free(phase=1), "another phase, approved": lambda: self.condition(1),
+        }
+        for code in self.CODES:
+            for name, change in changes.items():
+                with self.subTest(code, change=name):
+                    self.two = name.startswith("another")
+                    before = self.at(code)
+                    result = change()
+                    if self.two:  # not about this phase: the question stands as it was
+                        self.assertEqual(result.action["reason"], before.action["reason"])
+                    elif code == "update_conflict":
+                        self.assertEqual(result.action["action"], "IMPLEMENT" if name == "a criterion" else "REVIEW")
+                    self.walk(result)
+
+    def test_a_stop_behind_another_one_is_not_answered_by_a_change(self) -> None:
+        for code in ("loop", "dispute_unsettled"):
+            for change in (self.free, self.condition, self.with_criterion):
+                with self.subTest(code, change=change.__name__):
+                    self.stop_at(code)
+                    self.close()
+                    self.assert_stop(self.note(self.engine().resume()), "pr_closed")
+                    change()
+                    self.close("open")
+                    result = self.again()
+                    self.assert_stop(result, code)
+                    self.assertEqual((self.state()["answers"], self.record()["updates"]["held"]), ([], None))
+                    self.assertEqual(
+                        self.note(self.engine().answer("fix", result.action["expected_revision"], {"quote": "go"}))
+                        .action["action"], "IMPLEMENT")
+
+
 class RefusedPushTest(Updates):
     """The ordinary push of a fix, when somebody pushed meanwhile."""
 
@@ -2028,6 +2113,8 @@ class NoAbsorbingStopTest(unittest.TestCase):
         self.assertEqual(unread, {*AtAStopTest.STOPS, "merged_unreviewed", "head_unexpected", "successor_unclear"}
                          & unread)
         self.assertLessEqual(set(AtAStopTest.STOPS), unread)
+        # A change of the plan at one of them is played through as well.
+        self.assertLessEqual(unread - {"successor_unclear"}, set(ChangedPlanAtAStopTest.CODES))
         for code in BLOCKS:
             with self.subTest(code):
                 if code in STOP_CHOICES:
