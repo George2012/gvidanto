@@ -441,8 +441,7 @@ stops when the pull request is ready, and you merge it yourself.
   time limit; the commands `demo` and `acceptance` start further Python
   processes. The plugin also has two hooks, which Claude Code runs when a
   session starts and when a turn ends with an API error: each starts the
-  same Python program once, and it only records for the session that holds
-  a run.
+  same Python program once. Only the session holding a run can change it.
 - **Sends.** Nothing to the publisher: no telemetry, no analytics, no update
   check. `git` and `gh` talk to the remote of your repository and its GitHub
   host with your own sign-in. Claude, in your own session, reads your request,
@@ -457,7 +456,8 @@ stops when the pull request is ready, and you merge it yourself.
   Settings, only if you save any with `/gvidanto:config`, are kept in a
   private directory of your user account outside the project: a few fixed
   words, the identity of the project and the path of its checkout. They are
-  never committed and never sent.
+  never committed and never sent. The same location holds local recovery
+  diagnostics in `recovery/`, even if you have saved no settings.
 - **Keeps no credentials.** It asks for no key and stores no token.
 - **Deletes nothing for you.** Records, branches and pull requests stay until
   you remove them.
@@ -615,8 +615,11 @@ no list, the Reviewer included; a strict model replaces all of them.
 The module names a model for each agent it asks the Manager to launch; the
 host decides what really runs. What a run records about models is what the
 session reported or what a hook of the plugin saw, never a verified fact.
-The plugin's two hooks only record: a turn of the session that holds the run
-ended at a rate limit, and the model family that session runs on
+If a session stops at a limit, check the
+[recovery logs](https://github.com/George2012/gvidanto/blob/main/docs/GUIDE.md#recovery-logs)
+before discarding the machine. They distinguish an ignored hook, a recorded
+limit, a wake-up, a manual resume and a return of the same session. The
+plugin keeps these diagnostic snapshots locally
 ([privacy page](https://github.com/George2012/gvidanto/blob/main/docs/PRIVACY.md#the-hooks)).
 The
 [guide](https://github.com/George2012/gvidanto/blob/main/docs/GUIDE.md#models-usage-limits-and-recovery)

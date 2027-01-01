@@ -1389,5 +1389,93 @@ class HookCommandTest(HookScenario):
         self.assertEqual((code, out.getvalue(), err.getvalue()), (cli.EXIT_OK, "", ""))
 
 
+class RecoveryDiagnosticsTest(HookScenario):
+    """Diagnostic files are separate from state and never authorize a retry."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.home = self.base / "private settings"
+        self.logs = self.home / "recovery"
+        self.enterContext(mock.patch.dict(os.environ, {"GVIDANTO_CONFIG_HOME": str(self.home)}))
+
+    def read_log(self, suffix: str) -> dict[str, Any]:
+        path, = self.logs.glob(f"*-{suffix}.json")
+        raw = path.read_text(encoding="utf-8")
+        for forbidden in (ONE, TWO, str(self.project), "demo-1", "SECRET-DETAIL", "transcript", "Example Road"):
+            self.assertNotIn(forbidden, raw)
+        if os.name != "nt":
+            self.assertEqual(path.stat().st_mode & 0o077, 0)
+        return json.loads(raw)
+
+    def test_expired_lease_and_ignored_events(self) -> None:
+        self.started()
+        before = self.stored()
+        self.fire("stop-failure", session=TWO, error="rate_limit")
+        self.fire("stop-failure", agent_id="agent", error="rate_limit")
+        self.assertFalse(self.logs.exists())
+        self.clock.advance(leases_module.AGENT_SECONDS + 1)
+        self.fire("stop-failure", error="rate_limit", error_details=DETAILS)
+        self.fire("session-start", model="opus")
+        for name in ("session-start", "stop-failure"):
+            log = self.read_log(name + "-ignored")
+            self.assertEqual((log["outcome"], log["lease"], log["generation"]), ("ignored", "expired", 1))
+            self.assertLess(log["expires"], log["observed_at"])
+        self.assertEqual(self.read_log("stop-failure-ignored")["kind"], "rate_limit")
+        self.assertEqual(self.stored(), before)
+
+    def test_repeated_event_does_not_hide_the_first_limit_and_native_return(self) -> None:
+        from gvidanto import recoverylog
+
+        result = self.to_implement_as()
+        recoverylog.command(self.project, "step", result)
+        self.fire("stop-failure", error="rate_limit", error_details=DETAILS)
+        log = self.read_log("stop-failure-result")
+        self.assertEqual(log["run"], self.read_log("step-result")["run"])
+        self.assertEqual((log["outcome"], log["lease"]), ("limit_recorded", "held"))
+        self.fire("stop-failure", error="rate_limit")
+        self.fire("session-start", model="opus")
+        self.assertEqual(self.read_log("session-start-ignored")["lease"], "released")
+        self.assertEqual(self.read_log("stop-failure-result"), log)
+        self.engine(session=ONE).step()
+        native = self.read_log("native-result")
+        self.assertEqual((native["outcome"], native["limited"]), ("recovered", True))
+        self.assertEqual(len(self.names("limit_recovered")), 1)
+
+    def test_launcher_distinguishes_refused_wake_and_owner_resume(self) -> None:
+        self.started()
+        before = self.stored()
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            code = cli.main(["continue", "--repo", str(self.project), "--session", TWO])
+            self.assertEqual(code, cli.EXIT_BLOCKED)
+            self.assertEqual(self.stored(), before)
+            self.assertEqual(self.read_log("continue-refused")["outcome"], "NOT_CONTINUED")
+            code = cli.main(["resume", "--repo", str(self.project), "--session", ONE])
+            self.assertEqual(code, cli.EXIT_OK)
+            self.assertEqual(self.read_log("resume-result")["outcome"], "SURVEY")
+
+    def test_failed_diagnostic_cannot_change_the_hook_or_its_recovery(self) -> None:
+        self.started()
+        with mock.patch("gvidanto.recoverylog._save", side_effect=OSError(DETAILS)):
+            self.assertEqual(self.fire("stop-failure", error="rate_limit")["done"], "limit_recorded")
+            self.engine(session=ONE).step()
+        self.assertIsNone(self.state()["limit"])
+        self.assertFalse(self.logs.exists())
+
+    def test_no_output_inside_the_project_or_through_directory_links(self) -> None:
+        from gvidanto import recoverylog
+
+        result = self.started()
+        with mock.patch.dict(os.environ, {"GVIDANTO_CONFIG_HOME": str(self.project / "settings")}):
+            recoverylog.command(self.project, "start", result)
+        self.assertFalse((self.project / "settings").exists())
+        self.home.mkdir(exist_ok=True)
+        try:
+            self.logs.symlink_to(self.project, target_is_directory=True)
+        except OSError:
+            self.skipTest("no directory symlinks")
+        recoverylog.command(self.project, "resume", error="NOT_CONTINUED")
+        self.assertFalse(list(self.project.glob("*-resume-*.json")))
+
+
 if __name__ == "__main__":
     unittest.main()

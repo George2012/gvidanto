@@ -146,10 +146,22 @@ def _handle(name: str, data: bytes, engine: Callable[..., Any] | None) -> dict[s
         made = engine(project, session=session, runner=bounded(proc.run, TIME_BUDGET[name]))
     else:
         made = engine(project, session=session)
-    if name == "stop-failure":
-        done = made.hook_stop_failure(event.get("error"))
-    else:
-        done = made.hook_session_start(event.get("model"))
+    from gvidanto import recoverylog
+    from gvidanto.recovery import INTERRUPTION_KINDS
+
+    made._hook_observation = None
+    done = "error"
+    error = event.get("error") if name == "stop-failure" else None
+    try:
+        if name == "stop-failure":
+            done = made.hook_stop_failure(error)
+        else:
+            done = made.hook_session_start(event.get("model"))
+    finally:
+        if made._hook_observation is not None:
+            kind = error if error in INTERRUPTION_KINDS else "unknown"
+            recoverylog.observation(made, name, done, *made._hook_observation,
+                                    kind=kind if name == "stop-failure" else None)
     return {"hook": name, "done": done} if done != "ignored" else _ignored(name, "not_this_session")
 
 

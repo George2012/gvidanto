@@ -20,9 +20,9 @@ session runs.
 - Settings, when you save any with `/gvidanto:config`, are kept in a private
   directory of your user account, outside the project and the plugin. They
   are sent nowhere.
-- The plugin has two hooks. They only record, for the one session that
-  holds a run, that a turn ended at a rate limit and which model family the
-  session runs on. They store no text of the event.
+- The plugin has two hooks. Only the session holding a run can change it.
+  [Local recovery diagnostics](#local-recovery-diagnostics) also cover its
+  expired lease and its recorded limit. They store no event text.
 - No record of a run is deleted for you; only the readable history of a
   finished run expires, after 90 days unless you set another number. The last
   section says what to delete.
@@ -128,7 +128,7 @@ session runs.
 
 Claude Code runs the hooks of an installed plugin in every session of yours,
 whether the session has anything to do with Gvidanto or not. Gvidanto's two
-hooks therefore do nothing unless all of this holds: the event names a
+hooks therefore change no run unless all of this holds: the event names a
 session and a working directory; that directory lies in a project with a
 `.gvidanto/` folder that Git does not track; the project has an active run
 with a model policy (a run started with version 0.3.0 or later); and the
@@ -137,7 +137,7 @@ For
 a limit and a model family the lease is checked on the very state the record
 is saved against; for the note of another error the run is read again just
 before the line is added to its journal. In every other case the hook reads
-the event, writes nothing and ends.
+the event, writes nothing to the run and ends. Local diagnostics are described below.
 
 An event the host marks as coming from a subagent or an in-process teammate
 (a non-empty `agent_id` or `teammate_name`) is ignored first, before
@@ -150,7 +150,7 @@ started with `--agent`.
 | Hook | When the host runs it | Used from the event | What is stored |
 | --- | --- | --- | --- |
 | `StopFailure` | A turn of a session ended with an API error | The session identifier (`session_id`), the working directory (`cwd`), the kind of the error (`error`); `agent_id` and `teammate_name` as marks | For the kind `rate_limit`: a usage limit of the run with the fixed scope `unknown`, the fixed source `hook`, the time, and the session identifier, which the run already holds as the owner of its lease; while it is not saved, a note with the run, the session identifier, the generation of the lease and the time in `.gvidanto/run/` of this checkout, removed once the limit is recorded, by the next command that moves the run when it is no longer true or cannot be read, and when the run is closed. For any other kind: one journal entry with the kind as a word of a fixed list (anything else becomes `unknown`), and nothing else changes; not for a run kept on a service branch |
-| `SessionStart` | A session starts or is resumed | The session identifier (`session_id`), the working directory (`cwd`), the model identifier (`model`); `agent_id` and `teammate_name` as marks | The family of the model as one word (`fable`, `opus`, `sonnet`, `haiku` or `other`), with the source `hook`, the session identifier and the time. Not for a run kept on a service branch: there this hook stores nothing and contacts nothing |
+| `SessionStart` | A session starts or is resumed | The session identifier (`session_id`), the working directory (`cwd`), the model identifier (`model`); `agent_id` and `teammate_name` as marks | The family of the model as one word (`fable`, `opus`, `sonnet`, `haiku` or `other`), with the source `hook`, the session identifier and the time. Not for a run kept on a service branch: there this hook writes nothing to the run and contacts nothing |
 
 Everything else in the event is discarded and never stored: the details of
 the error (`error_details`), the last message of the assistant
@@ -177,7 +177,7 @@ sign-in, the lease is checked again on what the branch holds, and only then
 the limit is saved and pushed, as every save of such a run. When the branch
 moved in between, it is fetched and checked again and the push repeated, a
 for up to 30 seconds, while the session still holds the same lease. When it
-does not, nothing is recorded. When the remote does not answer, only the note
+does not, nothing is recorded on that branch. When the remote does not answer, only the note
 described above stays, in this checkout. "Personal data in the records"
 says what then lies on the branch.
 
@@ -203,6 +203,30 @@ documentation.
 To switch the hooks off, disable or uninstall the plugin: they are loaded
 with it and removed with it. Nothing depends on them; without them a usage
 limit is recorded by the Manager or by you.
+
+## Local recovery diagnostics
+
+Gvidanto automatically keeps a small set of JSON snapshots under `recovery/`
+in the private settings directory, outside the project and plugin. It uses
+the same location even when no preferences have been saved. These files
+never enter a service branch, a report or the history. Nothing in them
+authorizes a write or a retry. You can delete the snapshots at any time.
+
+Each checkout has a fixed set of filenames. A new observation replaces
+the previous one in its slot. Other slots stay until replaced or deleted.
+The checkout path and run name are represented by short hashes, which can
+be matched to known values. The files contain UTC times, plugin version,
+event and result codes. Successful run commands include the run digest,
+revision and next action. Refused wake-ups and resumes carry an error code.
+Hook and native recovery observations include the revision, lease status,
+generation and expiry, whether a limit was present, the attempt count and
+the error category for a failed turn. They contain no session ID, raw path,
+model identifier, error message, transcript, request or answer.
+
+A hook qualifies only when the local copy identifies its session as the
+lease owner (even after expiry) or as the limited session after release.
+A subagent, a teammate and an unrelated session have no hook log. A local
+snapshot can be behind a service branch. See the [guide](GUIDE.md#recovery-logs).
 
 ## What is sent over the network
 

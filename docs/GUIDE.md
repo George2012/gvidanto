@@ -1575,6 +1575,33 @@ yours, never uses a model outside the policy of the run, never spends paid
 usage, never changes a setting, and never takes the text of the event that
 woke it.
 
+### Recovery logs
+
+If Claude stops at a limit, look in `recovery/` under the Gvidanto settings
+directory on that machine. On Linux this is usually `~/.config/gvidanto/recovery/`,
+on macOS `~/Library/Application Support/gvidanto/recovery/` and on Windows
+`%APPDATA%\gvidanto\recovery\`. The same overrides as for settings apply.
+Save the files before the cloud machine disappears. No setting needs to be enabled.
+
+1. Group the JSON files by their checkout prefix. Compare the `run` digest,
+   version, UTC times and revisions with the latest `start`, `step` or
+   `submit` result. Each file holds the latest observation of its kind.
+   An older run may still have entries under the same prefix.
+2. Check `stop-failure` for `kind`, `outcome` and the lease at the time of
+   the check. For example, `rate_limit` with `expired` and `ignored` means
+   the event reached the plugin after the lease ended. A later ignored
+   event has a separate file so it cannot erase a recorded limit.
+3. Compare `session-start` with `native`, `continue` (wake-up) and
+   `resume` (owner command). A session start alone proves no progress.
+   A `native` result of `recovered` follows the save that ended the limit.
+   Its counters and lease describe the state **before** the save. Check
+   the run journal and the next action for actual progress.
+
+A missing entry is inconclusive. A different session, a hook that never
+ran or could not identify the run, a failed write or a new machine can
+all leave no trace. Gvidanto cannot wake a stopped host on its own.
+See [privacy](PRIVACY.md#local-recovery-diagnostics) for the fields and retention.
+
 ### The hooks
 
 The plugin ships two hooks ([hooks](https://code.claude.com/docs/en/hooks)
@@ -1586,7 +1613,7 @@ runs `python3 "<plugin>/scripts/gvidanto.py" hook <event>`:
 | `StopFailure` (a turn ended with an API error) | For the error kind `rate_limit`: records a usage limit of unknown scope for the run. For any other kind: writes only the kind into the journal; it is no usage limit and changes nothing else |
 | `SessionStart` | Keeps the family of the session's model (`fable`, `opus`, `sonnet`, `haiku` or "other") for the status; not for a run on a service branch |
 
-Claude Code runs a plugin's hooks for every session, so a hook does nothing
+Claude Code runs a plugin's hooks for every session, so a hook changes no run
 unless all of this fits: the event names a session and a directory inside a
 project with a run, that run is active and has a model policy, and its lease
 is in force and held by exactly the session of the event. A limit and a model
@@ -1594,7 +1621,7 @@ family are saved only against the state the lease was checked on, so a hook
 that is overtaken by another save writes nothing; for the note of another
 error the run is read again just before. A hook of another session, of a
 session whose lease ended or was taken over, or of another project changes
-nothing. An event the host marks as coming from a subagent or an in-process
+nothing in the run. See the recovery logs below for expired leases. An event the host marks as coming from a subagent or an in-process
 teammate (a non-empty `agent_id` or `teammate_name`) is ignored before
 anything of a run is read: such an agent shares the Manager's session
 identifier, and its failed turn or its start is not the Manager's.

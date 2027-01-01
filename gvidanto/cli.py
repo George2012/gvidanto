@@ -825,11 +825,17 @@ def _cmd_run(call: Callable[[argparse.Namespace, Path], Any]) -> Callable[[argpa
     """A command of a run: one answer on standard output, also for a refusal."""
 
     def command(args: argparse.Namespace) -> int:
+        from gvidanto import recoverylog
+
+        name = args.command
         try:
-            result = call(args, _project(args))
+            project = _project(args)
+            result = call(args, project)
+            recoverylog.command(project, name, result)
         except UsageError:
             raise
         except GvidantoError as exc:
+            recoverylog.command(Path(args.repo), name, error=exc.code)
             if args.json:
                 _write(_dump(_error(exc)))
             else:

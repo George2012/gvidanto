@@ -22,7 +22,7 @@ import time
 from dataclasses import replace
 from typing import Any, Mapping
 
-from gvidanto import actions, guide, limitnote, models, render, routing
+from gvidanto import actions, guide, limitnote, models, recoverylog, render, routing
 from gvidanto import lease as leases
 from gvidanto.blocks import is_stop
 from gvidanto.branchstore import BranchStore
@@ -602,20 +602,27 @@ class Recovery:
         the session goes on once one can be used again.
         """
         limit, policy = state["limit"], state["policy"]
-        if limit is None or policy is None or state["pause_requested"]:
+        if limit is None or policy is None:
             return False
         if limit["source"] != "hook" or self._session is None or limit["session"] != self._session:
             return False
+        if state["pause_requested"]:
+            recoverylog.observation(self, "native", "paused", state, now)
+            return False
         recovery = state["recovery"]
         if not policy["recovery"]["auto"] or recovery["exhausted"]:
+            recoverylog.observation(self, "native", "exhausted" if recovery["exhausted"] else "manual", state, now)
             return False
         decided = grant_for(state, "background")
         if decided is not None and decided["decision"] != "granted":
             # The owner chose manual operation and was told that nothing recovers by itself then.
+            recoverylog.observation(self, "native", "wakeups_refused", state, now)
             return False
         if models.fixed_rule(policy["recovery"]) and recovery["attempts"] >= policy["recovery"]["max_attempts"]:
+            recoverylog.observation(self, "native", "attempt_limit", state, now)
             return False
         if not self._models_ready(state, now)[0]:
+            recoverylog.observation(self, "native", "models_unavailable", state, now)
             return False
         new = copy.deepcopy(state)
         record_hold(new, state)
@@ -624,6 +631,7 @@ class Recovery:
         self._settle(new, now)
         events += self._hold_for_agent(new, now)
         self.store.save(new, expected_revision=state["revision"], events=events)
+        recoverylog.observation(self, "native", "recovered", state, now)
         return True
 
     @staticmethod
@@ -1044,6 +1052,8 @@ class Recovery:
 
     # -- what a hook of the host reports -------------------------------------------
 
+    _hook_observation: tuple[dict[str, Any], str] | None = None
+
     def _hook_state(self) -> tuple[str, dict[str, Any]] | None:
         """The active run a hook of this session may write to, or ``None``.
 
@@ -1062,7 +1072,9 @@ class Recovery:
         if active is None:
             return None
         state = local.load(active)
-        if state["policy"] is None or leases.status(state, self._session, self.clock()) != leases.MINE:
+        now = self.clock()
+        self._hook_observation = state, now
+        if state["policy"] is None or leases.status(state, self._session, now) != leases.MINE:
             return None
         return active, state
 
@@ -1185,10 +1197,8 @@ class Recovery:
     def hook_session_start(self, model: Any) -> str:
         """A session started or resumed (``SessionStart``): keep the family of its model; what was done."""
         family = models.family_of(model) if isinstance(model, str) and MODEL_TEXT.match(model) else None
-        if family is None or isinstance(self.store, BranchStore):
-            return "ignored"  # a session start neither fetches nor pushes
-        found = self._hook_state()
-        if found is None:
+        found = self._hook_state()  # local snapshot only, including when no model was supplied
+        if found is None or family is None or isinstance(self.store, BranchStore):
             return "ignored"
         _, state = found
         stored = state["recovery"]["manager"]
