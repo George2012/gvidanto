@@ -65,7 +65,7 @@ def results(outcome: str = ciwait.NO_CI, sha: str = HEAD, reason: str = "as set 
 
 def observed(**changes: Any) -> gate.Observed:
     values: dict[str, Any] = dict(
-        pull=pull(), rules=BranchRules(branch="main"), results=results(), reviews=(), automation=Automation(),
+        pull=pull(), rules=BranchRules(branch="main"), results=results(), reviews=(), automation=Automation(), tip=BASE,
         repo=RepoFacts(full_name=REPO, default_branch="main", private=False),
     )
     values.update(changes)
@@ -94,6 +94,12 @@ class DecideTest(unittest.TestCase):
 
     def test_a_change_of_the_base_is_refused(self) -> None:
         self.assertEqual(self.codes(seen=observed(pull=pull(base_sha=NEWER))), [gate.BASE_MOVED])
+        # The tip of the target is a fact of its own: GitHub does not always move the base a pull request names.
+        self.assertEqual(self.codes(seen=observed(tip=NEWER)), [gate.BASE_MOVED])
+        self.assertIn("the target branch is at", gate.decide(expected(), observed(tip=NEWER)).refusals[0].text)
+        both = gate.decide(expected(), observed(tip=NEWER, pull=pull(base_sha=NEWER)))
+        self.assertEqual(both.codes(), [gate.BASE_MOVED])
+        self.assertEqual(self.codes(seen=observed(tip=None)), [gate.ENDPOINT_UNAVAILABLE])
         behind = observed(pull=pull(mergeable_state="behind"))
         self.assertEqual(self.codes(seen=behind), [gate.BEHIND])
 
@@ -125,14 +131,37 @@ class DecideTest(unittest.TestCase):
             with self.subTest(outcome=outcome):
                 self.assertEqual(self.codes(seen=observed(results=results(outcome))), codes)
 
+    def test_code_nothing_local_checked_needs_a_check_that_ran_and_succeeded(self) -> None:
+        """F06: a skipped or neutral run and a bare commit status let code pass that nobody ran anything on."""
+        def item(kind: str = "check_run", detail: str = "success", source: str | None = "github-actions",
+                 required: bool = False) -> ciwait.Item:
+            return ciwait.Item(kind, "tests", "success", detail, source, required)
+
+        def seen(outcome: str, *items: ciwait.Item) -> gate.Observed:
+            return observed(results=ciwait.Results(outcome, HEAD, "as set by the test", items))
+
+        for want in (expected(remote_needed=True, local_checks_agreed=False, verification=None),
+                     expected(remote_needed=True)):  # the documents of the same change passed the module's checks
+            for good in (item(), item(source="other-ci", required=True)):
+                self.assertEqual(self.codes(want, seen(ciwait.SUCCESS, item(detail="skipped"), good)), [])
+            for bad in (item(detail="skipped"), item(detail="neutral"), item("status", source="cla-bot"),
+                        item("status", source="cla-bot", required=True), item(source="other-app"), item(source=None)):
+                with self.subTest(item=bad):
+                    self.assertEqual(self.codes(want, seen(ciwait.SUCCESS, bad)), [gate.NO_CHECKS])
+            self.assertIn(gate.NO_CHECKS, self.codes(want, seen(ciwait.NO_CI)))
+            self.assertEqual(self.codes(want, seen(ciwait.NOT_REPORTED)), [gate.CI_NOT_REPORTED])
+            self.assertIn(gate.NO_CHECKS, self.codes(want, seen(ciwait.NOT_APPLICABLE, item(detail="skipped"))))
+            self.assertEqual(self.codes(want, seen(ciwait.AMBIGUOUS)), [gate.CI_AMBIGUOUS])
+
     def test_results_of_another_commit_are_stale_even_when_they_are_green(self) -> None:
         self.assertEqual(self.codes(seen=observed(results=results(ciwait.SUCCESS, sha=NEWER))), [gate.CI_STALE])
 
-    def test_commits_without_a_report_pass_only_on_the_owners_word(self) -> None:
-        seen = observed(results=results(ciwait.NOT_REPORTED))
-        self.assertEqual(self.codes(expected(allow_unreported=True), seen), [])
-        without_local = expected(allow_unreported=True, local_checks_agreed=False, verification=None)
-        self.assertEqual(self.codes(without_local, seen), [gate.CI_NOT_REPORTED])
+    def test_no_workflow_that_applies_and_nothing_that_was_checked_need_the_agreed_local_checks(self) -> None:
+        seen = observed(results=results(ciwait.NOT_APPLICABLE))
+        self.assertEqual(self.codes(seen=seen), [])
+        without_local = expected(local_checks_agreed=False, verification=None)
+        self.assertEqual(self.codes(without_local, seen), [gate.NO_CHECKS])
+        self.assertEqual(self.codes(seen=observed(results=results(ciwait.NOT_REPORTED))), [gate.CI_NOT_REPORTED])
 
     def test_the_local_checks_must_be_of_this_commit_and_green(self) -> None:
         self.assertEqual(self.codes(expected(verification=None)), [gate.LOCAL_CHECKS_MISSING])
@@ -386,6 +415,7 @@ class Hub:
         self.values: dict[str, Any] = dict(
             get_pull=pull(), branch_rules=BranchRules(branch="main"), automation=Automation(),
             repo_facts=RepoFacts(REPO, "main", private=False), list_reviews=[], list_check_runs=[], list_statuses=[],
+            list_workflow_runs=[], list_jobs=[], branch_sha=BASE,
             list_comments=[Comment(1, "APPROVED, merge it")],
         )
         self.values.update(values)
@@ -410,7 +440,7 @@ class ObserveTest(unittest.TestCase):
         hub = Hub()
         decision, seen = gate.check(hub, expected())  # type: ignore[arg-type]
         self.assertTrue(decision.allowed)
-        self.assertEqual(sorted(hub.calls), ["automation", "branch_rules", "get_pull", "list_check_runs", "list_reviews",
+        self.assertEqual(sorted(hub.calls), ["automation", "branch_rules", "branch_sha", "get_pull", "list_check_runs", "list_reviews",
                                              "list_statuses", "repo_facts"])
         self.assertEqual(seen.results.outcome if seen.results else None, ciwait.NO_CI)
 
@@ -426,8 +456,27 @@ class ObserveTest(unittest.TestCase):
         decision, _ = gate.check(Hub(branch_rules=rules, list_check_runs=[stale]), expected())  # type: ignore[arg-type]
         self.assertEqual(decision.codes(), [gate.CI_REQUIRED_MISSING])
 
+    def test_every_other_fact_is_read_again_after_a_wait_and_nothing_is_waited_for_when_the_pair_moved(self) -> None:
+        """F02: what was true before the checks were waited for is no ground for a decision after it."""
+        hub = Hub()
+
+        def waited(github: Any, sha: str, **options: Any) -> ciwait.Results:
+            hub.values.update(branch_sha=NEWER, list_reviews=[Review(1, "CHANGES_REQUESTED", "maria", HEAD)])
+            return dataclasses.replace(results(ciwait.SUCCESS, sha=sha), polls=3, waited=60.0)
+
+        decision, seen = gate.check(hub, expected(), results=waited)  # type: ignore[arg-type]
+        self.assertEqual(decision.codes(), [gate.BASE_MOVED, gate.CHANGES_REQUESTED])
+        self.assertEqual((seen.tip, hub.calls.count("branch_sha"), hub.calls.count("get_pull")), (NEWER, 2, 2))
+        for moved in ({"branch_sha": NEWER}, {"get_pull": pull(head_sha=NEWER)}):
+            with self.subTest(moved=moved):
+                decision, _ = gate.check(Hub(**moved), expected(),  # type: ignore[arg-type]
+                                         results=lambda *args, **options: self.fail("nothing is worth a wait"))
+                self.assertFalse(decision.allowed)
+        decision, _ = gate.check(Hub(branch_sha=None), expected())  # type: ignore[arg-type]
+        self.assertEqual(decision.codes(), [gate.ENDPOINT_UNAVAILABLE])
+
     def test_a_read_that_fails_is_a_line_and_a_refusal(self) -> None:
-        for name in ("get_pull", "branch_rules", "automation", "repo_facts", "list_reviews", "list_check_runs"):
+        for name in ("get_pull", "branch_sha", "branch_rules", "automation", "repo_facts", "list_reviews", "list_check_runs"):
             with self.subTest(name=name):
                 hub = Hub(**{name: errors.ServerError("bad gateway")})
                 decision, seen = gate.check(hub, expected())  # type: ignore[arg-type]
@@ -469,7 +518,7 @@ class ObserveTest(unittest.TestCase):
         decision, seen = gate.check(Hub(get_pull=pull(body="SECRET PLAN", title="T")), expected())  # type: ignore[arg-type]
         data = gate.record(decision, seen)
         self.assertEqual(sorted(data),
-                         ["automation", "decision", "errors", "pages", "pull", "results", "reviews", "rules"])
+                         ["automation", "decision", "errors", "pages", "pull", "results", "reviews", "rules", "tip"])
         self.assertIs(data["pages"], False)
         self.assertNotIn("body", data["pull"])
         self.assertNotIn("title", data["pull"])

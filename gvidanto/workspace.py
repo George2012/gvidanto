@@ -24,14 +24,14 @@ import stat
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence, TypeVar
 
-from gvidanto import proc
+from gvidanto import partial, proc, writing
 from gvidanto.errors import GitError, ProjectError, ReadOnlyViolation, ToolMissing, ToolTimeout, UsageError
 from gvidanto.gitio import Git, is_branch_name
 from gvidanto.paths import same_path
 from gvidanto.state import is_phase_id, is_project_id, phase_branch
-from gvidanto.textutil import redact, replace_file, tail
+from gvidanto.textutil import redact, tail, write_text_atomic
 
 #: Directory of the run inside the user's project, and the work trees in it.
 RUN_DIRECTORY = ".gvidanto"
@@ -49,6 +49,19 @@ SANDBOX_MARKER = "gvidanto-sandbox"
 #: File inside ``.git`` that marks the simulator's clone of its origin, where it merges.
 SIMULATOR_MARKER = "gvidanto-simulated-github"
 
+#: File inside ``.git`` that marks the clone in which a phase branch is brought up to date (``gitupdate``).
+UPDATE_MARKER = "gvidanto-update"
+#: How many more commits of the target a shallow clone asks for before it asks for all of them.
+DEEPEN_BY = 200
+#: How often a shallow history is completed for one question before the run stops (:func:`settled`): more of the
+#: branches once, then all of it. Another process can cut the history off again at any time.
+HISTORY_ROUNDS = 4
+_INCOMPLETE = (
+    "the history in this clone is cut off (a shallow clone), and the missing part is needed and could not be had: "
+    "{reason}. Nothing was decided from a part of the history. Run git fetch --unshallow origin, or use a full clone, "
+    "and make sure that nothing runs git fetch --depth here meanwhile; then resume"
+)
+
 #: Seconds for a command that stays on this machine.
 LOCAL_TIMEOUT = 120.0
 #: Seconds for a command that talks to a remote or copies a repository.
@@ -63,16 +76,23 @@ _CONTROL = re.compile(r"[\x00-\x1f\x7f]")
 _MESSAGE_CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
 
 _Check = Callable[[str], "str | None"]
+_T = TypeVar("_T")
 
 # Where a form may run.
 _ANYWHERE = "anywhere"
 _PHASE_TREE = "phase work tree"
+#: Like the phase work tree, and not in a sandbox either.
+_PHASE_ONLY = "phase work tree, never a sandbox"
 _EMPTY = "empty directory"
 
 
 def is_commit_sha(value: object) -> bool:
-    """Whether ``value`` is a full commit name (40 or 64 hexadecimal digits)."""
-    return isinstance(value, str) and bool(_SHA.match(value))
+    """Whether ``value`` is a full commit name (40 or 64 hexadecimal digits).
+
+    The name of zeros is none: Git reads it as "no commit", and a push of it
+    deletes the branch.
+    """
+    return isinstance(value, str) and bool(_SHA.match(value)) and set(value) != {"0"}
 
 
 def _is_project_id(value: object) -> bool:
@@ -147,7 +167,7 @@ def _store_refspec(value: str) -> str | None:
     return None
 
 
-_STORE_MESSAGE = re.compile(r"gvidanto: [a-z0-9][a-z0-9 ._-]{0,99}\Z")
+_STORE_MESSAGE = re.compile(r"gvidanto: [a-z0-9][a-z0-9 ._-]{0,99}(?:\n\nwriter: [0-9a-f]{16})?\Z")
 
 
 def _store_message(value: str) -> str | None:
@@ -189,6 +209,39 @@ def _commit_refspec(value: str) -> str | None:
     if not colon or not is_commit_sha(source) or not is_branch_name(name) or name.startswith("+"):
         return "only <full sha>:refs/heads/<branch> can be pushed from a sandbox"
     return None
+
+
+def _phase_commit_refspec(value: str) -> str | None:
+    """One commit, given by its full SHA, to one phase branch."""
+    source, colon, destination = value.partition(":")
+    prefix = "refs/heads/"
+    name = destination[len(prefix):] if destination.startswith(prefix) else ""
+    if not colon or not is_commit_sha(source) or not is_phase_branch(name):
+        return "only <full sha>:refs/heads/<phase branch> can replace a phase branch"
+    return None
+
+
+def _phase_lease(value: str) -> str | None:
+    """The exact commit a phase branch must still be at: ``refs/heads/<b>:<full sha>``."""
+    name, colon, commit = value.partition(":")
+    prefix = "refs/heads/"
+    if not colon or not name.startswith(prefix) or not is_phase_branch(name[len(prefix):]) or not is_commit_sha(commit):
+        return "a lease names one phase branch and the full SHA it must still be at"
+    return None
+
+
+def _lease_fits_refspec(args: Sequence[str]) -> str | None:
+    """The branch that is replaced is the one the lease is about, and the commit is another one."""
+    lease = next((arg.partition("=")[2] for arg in args if arg.startswith("--force-with-lease=")), "")
+    leased, _, old = lease.partition(":")
+    new, _, destination = args[-1].partition(":")
+    if leased != destination or old == new:
+        return "the lease and the refspec must name the same branch and two different commits"
+    return None
+
+
+def _sandbox_directory(value: str) -> str | None:
+    return _local_path(value) or (None if is_sandbox(value) else "only a sandbox created by the module can be read this way")
 
 
 def _local_path(value: str) -> str | None:
@@ -241,6 +294,12 @@ def _tree_holds_its_branch(positional: Sequence[str]) -> str | None:
     return None
 
 
+def _tree_is_gone(positional: Sequence[str]) -> str | None:
+    if os.path.lexists(positional[0]):
+        return "a work tree that exists is never removed"
+    return None
+
+
 # -- the allowlist -----------------------------------------------------------
 
 
@@ -263,11 +322,15 @@ class _Form:
     positional: tuple[_Check, ...] = ()
     #: A rule that looks at all positional arguments together.
     relation: Callable[[Sequence[str]], "str | None"] | None = None
+    #: A rule that looks at everything after the words of the form, options included.
+    whole: Callable[[Sequence[str]], "str | None"] | None = None
     place: str = _ANYWHERE
     #: Accepted only inside a sandbox created by this module.
     sandbox_only: bool = False
     #: Accepted only inside the clone in which the simulator merges, the way GitHub would.
     simulator_only: bool = False
+    #: Accepted only inside the clone in which a phase branch is brought up to date.
+    update_only: bool = False
     #: The first positional argument names a remote.
     remote: bool = False
     timeout: float = LOCAL_TIMEOUT
@@ -295,6 +358,13 @@ ALLOWED_FORMS: tuple[_Form, ...] = (
         flags=_flags("--quiet"),
         positional=(_phase_tree_path, _phase_branch_name), relation=_tree_holds_its_branch,
     ),
+    # Ends the registration of a phase work tree that was moved away (``gvidanto.partial``): Git keeps one that
+    # was interrupted locked, which takes both options. It never deletes a file: the directory must be gone.
+    _Form(
+        "worktree remove", ("worktree", "remove"),
+        flags=_flags("--force", "-f"), required=_flags("--force", "-f"),
+        positional=(_phase_tree_path,), relation=_tree_is_gone,
+    ),
     _Form("add", ("add",), flags=_flags("-A"), required=_flags("-A"), place=_PHASE_TREE),
     _Form(
         "commit", ("commit",),
@@ -306,6 +376,83 @@ ALLOWED_FORMS: tuple[_Form, ...] = (
         "push", ("push",),
         flags=_flags("--quiet", "--no-follow-tags"), required=_flags("--no-follow-tags"),
         positional=(_remote_name, _phase_refspec), remote=True, timeout=REMOTE_TIMEOUT,
+    ),
+    # The one push that replaces a published branch (D-135): the phase branch of
+    # a run, from exactly the commit the module read there to exactly one other
+    # commit. Git refuses it when the branch is at any other commit by then.
+    _Form(
+        "push (updated phase branch)", ("push",),
+        flags=_flags("--quiet", "--no-follow-tags"), required=_flags("--no-follow-tags", "--force-with-lease"),
+        assigned={"--force-with-lease": _phase_lease}, positional=(_remote_name, _phase_commit_refspec),
+        whole=_lease_fits_refspec, remote=True, timeout=REMOTE_TIMEOUT,
+    ),
+    # Moves a phase work tree to another commit. Git refuses it when it would
+    # overwrite a change that is not committed.
+    _Form(
+        "reset --keep", ("reset", "--keep"),
+        flags=_flags("--quiet"), positional=(_commit,), place=_PHASE_ONLY,
+    ),
+    # Lay out a conflict in a phase work tree: the merge is begun without touching a file, and the files Git
+    # put together in the throw-away clone take the place of the unchanged ones.
+    _Form(
+        "merge (phase)", ("merge",),
+        flags=_flags("--quiet", "--no-ff", "--no-commit", "--no-verify-signatures"),
+        required=_flags("--no-ff", "--no-commit", "--no-verify-signatures", "--strategy"),
+        assigned={"--strategy": _exactly("ours")}, positional=(_commit,), place=_PHASE_ONLY,
+    ),
+    _Form(
+        "read-tree", ("read-tree",),
+        flags=_flags("-m", "-u"), required=_flags("-m", "-u"), positional=(_commit, _commit), place=_PHASE_ONLY,
+    ),
+    # Gives files of a conflict the state one side has; their names come on standard input.
+    _Form(
+        "checkout (one side)", ("checkout",),
+        flags=_flags("--quiet", "--pathspec-file-nul"), required=_flags("--pathspec-file-nul", "--pathspec-from-file"),
+        assigned={"--pathspec-from-file": _exactly("-")}, positional=(_commit,), place=_PHASE_ONLY,
+    ),
+    # A clean update is made in a throw-away clone, and its result is read from there.
+    _Form(
+        "merge (update)", ("merge",),
+        flags=_flags("--quiet", "--no-ff", "--no-commit", "--no-verify-signatures", "--squash"),
+        required=_flags("--no-commit", "--no-verify-signatures"),
+        positional=(_commit,), sandbox_only=True, update_only=True,
+    ),
+    _Form(
+        "rebase (update)", ("rebase",),
+        flags=_flags("--quiet"), required=_flags("--onto"), valued={"--onto": _commit}, positional=(_commit,),
+        sandbox_only=True, update_only=True,
+    ),
+    _Form(
+        "fetch (from a sandbox)", ("fetch",),
+        flags=_flags("--quiet", "--no-tags", "--no-recurse-submodules"),
+        required=_flags("--no-tags", "--no-recurse-submodules"), positional=(_sandbox_directory, _commit),
+    ),
+    # A clone of a shallow repository holds only what its branches reach.
+    _Form(
+        "fetch (into a sandbox)", ("fetch",),
+        flags=_flags("--quiet", "--no-tags", "--no-recurse-submodules", "--update-shallow"),
+        required=_flags("--no-tags", "--no-recurse-submodules", "--update-shallow"),
+        positional=(_remote_name, _commit), sandbox_only=True, remote=True, timeout=REMOTE_TIMEOUT,
+    ),
+    # The history a shallow clone left out: one commit, more of a branch, or all of it.
+    _Form(
+        "fetch (one commit)", ("fetch",),
+        flags=_flags("--quiet", "--no-tags", "--no-recurse-submodules"),
+        required=_flags("--no-tags", "--no-recurse-submodules"), positional=(_remote_name, _commit),
+        remote=True, timeout=REMOTE_TIMEOUT,
+    ),
+    _Form(
+        "fetch (deepen)", ("fetch",),
+        flags=_flags("--quiet", "--no-tags", "--no-recurse-submodules"),
+        required=_flags("--no-tags", "--no-recurse-submodules", "--deepen"),
+        assigned={"--deepen": _exactly(str(DEEPEN_BY))}, positional=(_remote_name, _branch),
+        remote=True, timeout=REMOTE_TIMEOUT,
+    ),
+    _Form(
+        "fetch (unshallow)", ("fetch",),
+        flags=_flags("--quiet", "--no-tags", "--no-recurse-submodules", "--unshallow"),
+        required=_flags("--no-tags", "--no-recurse-submodules", "--unshallow"), positional=(_remote_name, _branch),
+        remote=True, timeout=REMOTE_TIMEOUT,
     ),
     # The service-branch store. It builds its commits from objects: no work
     # tree, no index and no checked-out branch is touched.
@@ -422,12 +569,14 @@ def _parse(form: _Form, rest: Sequence[str]) -> tuple[list[str], str | None]:
         if problem is not None:
             return positional, problem
     if form.relation is not None:
-        return positional, form.relation(positional)
-    return positional, None
+        problem = form.relation(positional)
+        if problem is not None:
+            return positional, problem
+    return positional, form.whole(rest) if form.whole is not None else None
 
 
 def _resolve(
-    args: Sequence[str], *, sandbox: bool, simulator: bool = False
+    args: Sequence[str], *, sandbox: bool, simulator: bool = False, update: bool = False
 ) -> tuple[_Form | None, list[str], str | None]:
     """The form ``args`` matches with its positional arguments, or the reason."""
     if not args:
@@ -447,6 +596,12 @@ def _resolve(
         if form.simulator_only and not simulator:
             reasons.append(f"git {form.name} is allowed only in the clone where the simulator merges")
             continue
+        if form.update_only and not update:
+            reasons.append(f"git {form.name} is allowed only in the clone where a phase branch is updated")
+            continue
+        if form.place == _PHASE_ONLY and sandbox:
+            reasons.append(f"git {form.name} is not allowed inside a sandbox")
+            continue
         positional, problem = _parse(form, args[len(form.words):])
         if problem is None:
             return form, positional, None
@@ -454,19 +609,27 @@ def _resolve(
     return None, [], reasons[0]
 
 
-def check_write(args: Sequence[str], *, sandbox: bool = False, simulator: bool = False) -> str | None:
+def check_write(
+    args: Sequence[str], *, sandbox: bool = False, simulator: bool = False, update: bool = False
+) -> str | None:
     """Why ``git <args>`` is not an allowed write, or ``None`` when it is.
 
     The whole vector is checked. ``sandbox`` adds the forms that are allowed
     only inside a repository this module created; ``simulator`` those of the
-    clone in which the simulator merges.
+    clone in which the simulator merges, ``update`` those of the clone in
+    which a phase branch is brought up to date.
     """
-    return _resolve(args, sandbox=sandbox, simulator=simulator and sandbox)[2]
+    return _resolve(args, sandbox=sandbox, simulator=simulator and sandbox, update=update and sandbox)[2]
 
 
 def is_simulator_clone(directory: os.PathLike[str] | str) -> bool:
     """Whether ``directory`` is the simulator's sandbox clone of its origin."""
     return is_sandbox(directory) and os.path.isfile(os.path.join(str(directory), ".git", SIMULATOR_MARKER))
+
+
+def is_update_clone(directory: os.PathLike[str] | str) -> bool:
+    """Whether ``directory`` is the sandbox clone in which a phase branch is brought up to date."""
+    return is_sandbox(directory) and os.path.isfile(os.path.join(str(directory), ".git", UPDATE_MARKER))
 
 
 def is_sandbox(directory: os.PathLike[str] | str) -> bool:
@@ -485,7 +648,7 @@ def is_phase_tree(directory: os.PathLike[str] | str) -> bool:
 
 
 def _place_violation(form: _Form, directory: str, sandbox: bool) -> str | None:
-    if form.place == _PHASE_TREE and not sandbox and not is_phase_tree(directory):
+    if form.place in (_PHASE_TREE, _PHASE_ONLY) and not sandbox and not is_phase_tree(directory):
         return f"git {form.name} runs only inside a phase work tree (.gvidanto/work/<project-id>/<phase-id>)"
     if form.place == _EMPTY and not (os.path.isdir(directory) and not os.listdir(directory)):
         return f"git {form.name} runs only in an empty directory"
@@ -522,7 +685,10 @@ class GitWrite:
     def _allowed(self, args: Sequence[str]) -> _Form:
         """The form of an allowed write. Anything else raises and nothing is run."""
         sandbox = is_sandbox(self.directory)
-        form, positional, problem = _resolve(args, sandbox=sandbox, simulator=is_simulator_clone(self.directory))
+        form, positional, problem = _resolve(
+            args, sandbox=sandbox, simulator=is_simulator_clone(self.directory),
+            update=is_update_clone(self.directory),
+        )
         if form is not None:
             problem = _place_violation(form, self.directory, sandbox)
         if form is None or problem is not None:
@@ -655,16 +821,6 @@ def raw_changes(repo: os.PathLike[str] | str, base: str, head: str, *, runner: p
 # -- the run directory and the phase work tree --------------------------------
 
 
-def _write_bytes_atomic(path: Path, data: bytes) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(f"{path.name}.{os.getpid()}.tmp")
-    with open(temporary, "wb") as handle:
-        handle.write(data)
-        handle.flush()
-        os.fsync(handle.fileno())
-    replace_file(temporary, path)
-
-
 #: The run directory as a pathspec in any letter case: on a file system that
 #: ignores case, a tracked ``.GVIDANTO/`` is checked out into ``.gvidanto/``.
 TRACKED_PATHSPEC = ":(icase)" + RUN_DIRECTORY
@@ -746,7 +902,7 @@ def ensure_excluded(project: os.PathLike[str] | str, *, runner: proc.Runner = pr
     exclude = Path(str(project)) / common / "info" / "exclude"
     old = exclude.read_bytes() if exclude.is_file() else b""
     separator = b"" if not old or old.endswith(b"\n") else b"\n"
-    _write_bytes_atomic(exclude, old + separator + EXCLUDE_LINE.encode("utf-8") + b"\n")
+    writing.replace(exclude, old + separator + EXCLUDE_LINE.encode("utf-8") + b"\n")
     return True
 
 
@@ -842,17 +998,278 @@ def target_commit(
     return _fresh_target(root, _reader(root, runner), target, remote, fetch, runner)
 
 
-def _fork_point(git: Git, branch: str, target: str, remote: str) -> str:
-    """Where an existing phase branch left the target branch."""
-    for ref in (f"refs/remotes/{remote}/{target}", f"refs/heads/{target}"):
-        if _commit_of(git, ref) is None:
+# -- a history a shallow clone left out (D-138) ----------------------------------------------
+
+
+def _boundary(project: os.PathLike[str] | str, runner: proc.Runner) -> tuple[int, int, frozenset[str]] | None:
+    """The commits at which a shallow clone was cut off, with what shows that the list was written again; or ``None``."""
+    common = Git(str(project), runner=runner).read(["rev-parse", "--git-common-dir"]).strip()
+    try:
+        with open(Path(str(project)) / common / "shallow", encoding="ascii", errors="replace") as handle:
+            facts, cut = os.fstat(handle.fileno()), frozenset(handle.read().split())
+    except FileNotFoundError:
+        return None
+    return (facts.st_ino, facts.st_mtime_ns, cut) if cut else None
+
+
+def is_shallow(project: os.PathLike[str] | str, *, runner: proc.Runner = proc.run) -> bool:
+    return _boundary(project, runner) is not None
+
+
+def cut_off(
+    project: os.PathLike[str] | str, commits: Sequence[str], *, behind: str | None = None, runner: proc.Runner = proc.run
+) -> bool:
+    """Whether part of the history of ``commits`` is hidden by a boundary of a shallow clone.
+
+    Git shows a commit at such a boundary as one without parents, so every
+    answer about what lies behind it is a guess. With ``behind``, a commit
+    known to be in the history of all of them, only a boundary on a way that
+    does not lead through it counts: what is hidden behind a common commit
+    cannot give a newer one.
+    """
+    found = _boundary(project, runner)
+    if found is None:
+        return False
+    git = Git(str(project), runner=runner, timeout=LOCAL_TIMEOUT)
+    roots = git.read(["rev-list", "--max-parents=0", *commits, *([f"^{behind}"] if behind is not None else [])])
+    return not found[2].isdisjoint(roots.split())
+
+
+def settled(
+    project: os.PathLike[str] | str, ask: Callable[[], _T], proven: Callable[[_T], bool], *, branches: Sequence[str],
+    remote: str = "origin", runner: proc.Runner = proc.run, steps: list[str] | None = None,
+) -> _T:
+    """The answer of ``ask`` to a question about the history, once ``proven`` says that no boundary could change it.
+
+    This is the one place where an answer is taken from the history of a
+    clone that may be shallow (D-183). An answer that is not proven is
+    dropped, the history is completed from the remote (more of ``branches``
+    first, then all of it) and the question is asked again. An answer also
+    counts only when the boundary is the same after it as before it: another
+    process can cut the history off at any time. After a few rounds without a
+    proven answer this raises, before anything was done with one. Only
+    objects and tracking refs are added; ``steps`` collects what was fetched.
+    """
+    reason = "the remote gave no more of it (it may be shallow itself), or another process keeps cutting it off"
+    failed: GitError | None = None
+    write = GitWrite(project, runner, env=no_hook_env())
+    fetch = ("fetch", "--quiet", "--no-tags", "--no-recurse-submodules")
+    for number in range(HISTORY_ROUNDS + 1):
+        before = _boundary(project, runner)
+        try:
+            answer = ask()
+            if proven(answer) and _boundary(project, runner) == before:
+                return answer
+        except GitError as error:
+            if before is None and _boundary(project, runner) is None:
+                raise  # the history is whole: it is no boundary that stands in the way
+            reason = error.message
+        if number == HISTORY_ROUNDS or _boundary(project, runner) is None:
             continue
-        done = git.read_raw(["merge-base", f"refs/heads/{branch}", ref])
-        found = done.stdout.strip()
-        if done.ok and is_commit_sha(found):
-            return found
+        if not branches or Git(str(project), runner=runner).remote_url(remote) is None:
+            reason = f"there is no remote {remote} to fetch it from"
+            break
+        # More of the branches first: that is often enough, and all of a long history is much to fetch.
+        done, failed = False, None
+        for branch in dict.fromkeys(branches):
+            if done and number > 0:
+                break  # one branch brings the whole history of the repository
+            try:
+                write.run([*fetch, f"--deepen={DEEPEN_BY}" if number == 0 else "--unshallow", remote, branch])
+            except GitError as error:
+                failed = error  # the branch may be gone, or another process just writes the boundary
+                continue
+            except ToolTimeout as error:
+                raise GitError(_INCOMPLETE.format(reason=error.message)) from None
+            done = True
+            if steps is not None:
+                steps.append("deepen" if number == 0 else "unshallow")
+        if done:
+            failed = None
+    raise GitError(_INCOMPLETE.format(reason=failed.message if failed is not None else reason))
+
+
+def common_commit(
+    project: os.PathLike[str] | str, one: str, other: str, *, runner: proc.Runner = proc.run
+) -> str | None:
+    """The newest commit both have as far as the clone shows it: no answer yet, see :func:`merge_base`."""
+    git = _reader(project, runner)
+    done = git.read_raw(["merge-base", one, other])
+    found = done.stdout.strip()
+    if done.returncode == 0 and is_commit_sha(found):
+        return found
+    if done.returncode == 1:
+        return None
+    raise GitError(f"the commits {one[:12]} and {other[:12]} could not be compared: {_git_failure(done)}")
+
+
+def several_common(
+    project: os.PathLike[str] | str, one: str, other: str, *, runner: proc.Runner = proc.run
+) -> bool:
+    """Whether the clone shows more than one common commit none of which is older than another (a criss-cross)."""
+    return len(_reader(project, runner).read_raw(["merge-base", "--all", one, other]).stdout.split()) > 1
+
+
+def merge_base(
+    project: os.PathLike[str] | str, one: str, other: str, *, branches: Sequence[str] = (), remote: str = "origin",
+    runner: proc.Runner = proc.run,
+) -> str | None:
+    """The newest commit both have, ``None`` when they have none; raises when the history does not prove it."""
+    return settled(
+        project, lambda: common_commit(project, one, other, runner=runner),
+        lambda found: not cut_off(project, (one, other), behind=found, runner=runner),
+        branches=branches, remote=remote, runner=runner,
+    )
+
+
+def seen_ancestor(project: os.PathLike[str] | str, older: str, newer: str, *, runner: proc.Runner = proc.run) -> bool:
+    """Whether the clone shows ``older`` in the history of ``newer``. ``True`` is certain; ``False`` proves nothing."""
+    return _reader(project, runner).read_raw(["merge-base", "--is-ancestor", older, newer]).ok
+
+
+def ancestry(
+    project: os.PathLike[str] | str, older: str, newer: str, *, branches: Sequence[str] = (), remote: str = "origin",
+    runner: proc.Runner = proc.run,
+) -> tuple[bool, list[str]]:
+    """Whether ``older`` is in the history of ``newer``, and what was fetched to know it.
+
+    A way that is there is there. That there is none is said only once the
+    history proves it; when that cannot be had, this raises.
+    """
+    steps: list[str] = []
+    if seen_ancestor(project, older, newer, runner=runner):
+        return True, steps
+    git = _reader(project, runner)
+    if _commit_of(git, older) is None and is_shallow(project, runner=runner):
+        steps += recover_commit(project, older, branches=branches, remote=remote, runner=runner)
+
+    def common() -> str | None:
+        return common_commit(project, older, newer, runner=runner) if _commit_of(git, older) is not None else None
+
+    def proven(found: str | None) -> bool:
+        # Only the newer side has to be whole. A commit that is nowhere in this clone is in no history that is, and
+        # what the older one hides behind itself or behind ``found`` cannot lead to it.
+        return not cut_off(project, (newer,), behind=found, runner=runner)
+
+    return settled(project, common, proven, branches=branches, remote=remote, runner=runner, steps=steps) == older, steps
+
+
+def is_ancestor(
+    project: os.PathLike[str] | str, older: str, newer: str, *, branches: Sequence[str] = (), remote: str = "origin",
+    runner: proc.Runner = proc.run,
+) -> bool:
+    """Whether ``older`` is in the history of ``newer``, proven (:func:`ancestry`)."""
+    return ancestry(project, older, newer, branches=branches, remote=remote, runner=runner)[0]
+
+
+def recover_commit(
+    project: os.PathLike[str] | str, sha: str, *, branches: Sequence[str], pull: int | None = None, remote: str = "origin",
+    runner: proc.Runner = proc.run,
+) -> list[str]:
+    """Look for a recorded commit on the remote in every way there is, before anybody calls it lost; the steps made.
+
+    By its name, which some hosts refuse; by the branches it may be on; by
+    the pull request, whose ref outlives a deleted branch; and in a shallow
+    clone by completing the history of the branches, because the commit may
+    lie behind the boundary. Whether it is there now, the caller reads.
+    """
+    git, steps, late = _reader(project, runner), [], None
+    if _commit_of(git, sha) is not None or git.remote_url(remote) is None:
+        return []
+    fetch = ("fetch", "--quiet", "--no-tags", "--no-recurse-submodules")
+    write = GitWrite(project, runner, env=no_hook_env())
+    names = list(dict.fromkeys(branches))
+    plans = [("commit", [*fetch, remote, sha]), *(("branch", [*fetch, remote, name]) for name in names)]
+    if pull is not None:
+        plans.append(("pull", [*fetch, remote, f"refs/pull/{int(pull)}/head"]))
+    more = [("deepen", [*fetch, f"--deepen={DEEPEN_BY}", remote, name]) for name in names]
+    more += [("unshallow", [*fetch, "--unshallow", remote, name]) for name in names]
+    for number, (name, args) in enumerate([*plans, *more]):
+        if number >= len(plans) and not is_shallow(project, runner=runner):
+            break
+        try:
+            write.run(args)
+        except GitError:
+            continue  # refused, or gone: the next way is tried
+        except ToolTimeout as error:
+            late = error.message  # another way may bring less
+            continue
+        steps.append(name)
+        if _commit_of(git, sha) is not None:
+            return steps
+    if late is not None:
+        raise GitError(_INCOMPLETE.format(reason=late))  # nobody looked to the end: it is not lost
+    return steps
+
+
+def complete_history(
+    project: os.PathLike[str] | str, target: str | None, commit: str, enough: Callable[[], bool], *, remote: str = "origin",
+    runner: proc.Runner = proc.run,
+) -> list[str]:
+    """Bring in what a shallow clone lacks until ``enough`` says so; the steps that were made.
+
+    The commit itself first, then more of the branch ``target``, then all of
+    it. Only objects and tracking refs are added: no branch and no file of
+    the user changes. Nothing happens in a clone that is not shallow. Without
+    a branch only the commit is asked for, which some hosts refuse.
+    """
+    steps: list[str] = []
+    fetch = ("fetch", "--quiet", "--no-tags", "--no-recurse-submodules")
+    write = GitWrite(project, runner, env=no_hook_env())
+    plans = (
+        ("commit", [*fetch, remote, commit]),
+        ("deepen", [*fetch, f"--deepen={DEEPEN_BY}", remote, target]),
+        ("unshallow", [*fetch, "--unshallow", remote, target]),
+    )
+    failed: GitError | None = None
+    for name, args in plans if target is not None else plans[:1]:
+        if enough() or not is_shallow(project, runner=runner):
+            return steps
+        try:
+            write.run(args)
+        except GitError as error:
+            failed = error  # a host may refuse one of the ways: the next one is tried
+            continue
+        steps.append(name)
+    if failed is not None and not enough():
+        raise failed
+    return steps
+
+
+def _fork_point(git: Git, branch: str, target: str, remote: str, runner: proc.Runner) -> str:
+    """Where an existing phase branch left the target branch."""
+    head = _commit_of(git, f"refs/heads/{branch}")
+    for ref in (f"refs/remotes/{remote}/{target}", f"refs/heads/{target}"):
+        tip = _commit_of(git, ref)
+        if tip is None or head is None:
+            continue
+        fork = merge_base(git.directory, head, tip, branches=(target,), remote=remote, runner=runner)
+        if fork is not None:
+            return fork
         break
     raise GitError(f"branch {branch} has no common commit with the target branch {target!r}")
+
+
+#: The tree without files, by the length of a name (SHA-1 and SHA-256).
+_EMPTY_TREES = {
+    40: "4b825dc642cb6eb9a060e54bf8d69288fbee4904",
+    64: "6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b9b939dd74decc5321",
+}
+
+
+def fill_files(project: os.PathLike[str] | str, commits: Sequence[str], *, runner: proc.Runner = proc.run) -> None:
+    """Let a partial clone (``git clone --filter``) fetch the files of ``commits`` it left out; nothing in any other.
+
+    A copy of such a clone does not know where to fetch from, and Git checks
+    a commit out there without the files it lacks, and without an error. A
+    read that needs every file of the commit makes Git fetch them together.
+    """
+    git = Git(str(project), runner=runner, timeout=REMOTE_TIMEOUT, env=no_hook_env())
+    if not any(git.read_raw(["config", "--get", key]).ok for key in ("extensions.partialclone", "remote.origin.promisor")):
+        return
+    for commit in dict.fromkeys(commits):
+        if _commit_of(git, commit) is not None:
+            git.read(["diff", "--numstat", "--no-renames", _EMPTY_TREES[len(commit)], commit, "--"])
 
 
 def prepare_phase(
@@ -889,6 +1306,7 @@ def prepare_phase(
     if top is None or not same_path(top, root):
         raise ProjectError(f"not the top directory of a Git work tree: {root}")
 
+    partial.settle(root, path, branch, runner)
     registered = _registered_branch(git, path)
     exists = _commit_of(git, f"refs/heads/{branch}") is not None
     if registered is not _ABSENT:
@@ -896,20 +1314,32 @@ def prepare_phase(
             raise ProjectError(f"the work tree at {path} is not on the phase branch {branch}")
         if not path.is_dir():
             raise ProjectError(f"the work tree at {path} is registered but missing; run `git worktree prune`")
-        return PhaseWork(branch, path, _fork_point(git, branch, target, remote), False)
+        partial.refuse_partial(root, path, runner)
+        return PhaseWork(branch, path, _fork_point(git, branch, target, remote, runner), False)
     if os.path.lexists(path) and (not path.is_dir() or any(path.iterdir())):
         raise ProjectError(f"{path} exists and is not the work tree of this phase")
 
     write = GitWrite(root, runner, env=no_hook_env())
     if exists:
-        base = _fork_point(git, branch, target, remote)
+        base = _fork_point(git, branch, target, remote, runner)
         ensure_excluded(root, runner=runner)
     else:
         base = _fresh_target(root, git, target, remote, fetch, runner)
         ensure_excluded(root, runner=runner)
         write.run(["branch", "--no-track", branch, base])
-    write.run(["worktree", "add", "--quiet", str(path), branch])
+    _add_worktree(write, path, branch, str(_commit_of(git, f"refs/heads/{branch}")))
     return PhaseWork(branch, path, base, True)
+
+
+def _add_worktree(write: GitWrite, path: Path, branch: str, sha: str) -> None:
+    """Make the work tree, with a note beside it until it is whole (:mod:`gvidanto.partial`)."""
+    partial.begin(path, branch, sha)
+    try:
+        write.run(["worktree", "add", "--quiet", str(path), branch])
+    except BaseException:
+        partial.failed(path)
+        raise
+    partial.end(path)
 
 
 def restore_phase(
@@ -918,14 +1348,16 @@ def restore_phase(
     project_id: str,
     phase_id: str,
     sha: str,
+    target: str | None = None,
+    pull: int | None = None,
     remote: str = "origin",
     runner: proc.Runner = proc.run,
 ) -> PhaseWork:
     """Recreate the branch and the work tree of a phase at ``sha`` in a checkout that has neither.
 
     This is how a run goes on in another checkout (a handover, P4-AC3): the
-    recorded commit comes from the remote, where the phase branch was pushed,
-    and nothing is guessed. A branch or a work tree that exists is never
+    recorded commit comes from the remote, where the phase branch was pushed
+    (:func:`recover_commit` looks there in every way), and nothing is guessed. A branch or a work tree that exists is never
     replaced; a commit that is neither here nor on the remote is refused.
     The hooks folder is switched off, as in :func:`prepare_phase`.
     """
@@ -941,23 +1373,27 @@ def restore_phase(
     top = git.toplevel()
     if top is None or not same_path(top, root):
         raise ProjectError(f"not the top directory of a Git work tree: {root}")
-    if _commit_of(git, f"refs/heads/{branch}") is not None or _registered_branch(git, path) is not _ABSENT:
+    noted = partial.noted(path)
+    if noted is not None and partial.settle(root, path, branch, runner) is None:
+        return PhaseWork(branch, path, sha, False)  # it was whole after all
+    begun = noted is not None and noted.get("sha") == sha
+    if (
+        (_commit_of(git, f"refs/heads/{branch}") is not None and not begun)
+        or _registered_branch(git, path) is not _ABSENT
+    ):
         raise ProjectError(f"the branch {branch} or its work tree exists in this checkout; nothing is restored over it")
     if os.path.lexists(path) and (not path.is_dir() or any(path.iterdir())):
         raise ProjectError(f"{path} exists and is not the work tree of this phase")
-    if _commit_of(git, sha) is None and git.remote_url(remote) is not None:
-        try:
-            GitWrite(root, runner, env=no_hook_env()).run(
-                ["fetch", "--quiet", "--no-tags", "--no-recurse-submodules", remote, branch]
-            )
-        except GitError:
-            pass  # the branch was never pushed: the commit is looked for below all the same
+    recover_commit(root, sha, branches=[name for name in (branch, target) if name is not None], pull=pull, remote=remote,
+                   runner=runner)
     if _commit_of(git, sha) is None:
         raise GitError(f"the recorded commit {sha[:12]} of {branch} is neither in this checkout nor on {remote}")
     ensure_excluded(root, runner=runner)
     write = GitWrite(root, runner, env=no_hook_env())
-    write.run(["branch", "--no-track", branch, sha])
-    write.run(["worktree", "add", "--quiet", str(path), branch])
+    partial.begin(path, branch, sha)
+    if _commit_of(git, f"refs/heads/{branch}") is None:
+        write.run(["branch", "--no-track", branch, sha])
+    _add_worktree(write, path, branch, sha)
     return PhaseWork(branch, path, sha, True)
 
 
@@ -1038,9 +1474,15 @@ def checkout_env() -> dict[str, str]:
 
 
 def commit_all(
-    worktree: os.PathLike[str] | str, message: str, *, runner: proc.Runner = proc.run
+    worktree: os.PathLike[str] | str, message: str, *, merging: bool = False, runner: proc.Runner = proc.run,
+    accept: Callable[[set[str]], None] | None = None,
 ) -> str | None:
     """Commit every change of a phase work tree; ``None`` when there is none.
+
+    ``merging`` says that a merge is under way there: its commit is made also
+    when the files are those of one side, because it records both.
+    ``accept`` is given the files the commit would hold, right before it is
+    made, and raises when they are not the ones that were meant.
 
     The hooks and the signing settings of the repository apply as its owner
     configured them; a refusal surfaces as :class:`GitError`. A hook runs in
@@ -1053,7 +1495,7 @@ def commit_all(
     if problem is not None:
         raise UsageError(problem)
     git = tree_reader(worktree, runner)
-    if not git.dirty_paths():
+    if not merging and not git.dirty_paths():
         return None
     missing = []
     for key in ("user.name", "user.email"):
@@ -1067,10 +1509,15 @@ def commit_all(
         )
     write = GitWrite(worktree, runner, env=hook_env())
     write.run(["add", "-A"])
+    if accept is not None:
+        listed = git.read_raw(["ls-files", "-z", "--cached"])
+        if not listed.ok:
+            raise GitError("the files of the next commit could not be listed")
+        accept({name for name in listed.stdout.split("\0") if name})
     staged = git.read_raw(["diff", "--cached", "--quiet"])
-    if staged.returncode == 0:
+    if staged.returncode == 0 and not merging:
         return None
-    if staged.returncode != 1:
+    if staged.returncode not in (0, 1):
         raise GitError("git diff --cached failed: " + redact((staged.stderr or staged.stdout).strip()[:500]))
     write.run(["commit", "--quiet", "-F", "-"], input=message)
     return head_sha(worktree, runner=runner)
@@ -1179,15 +1626,14 @@ def remove_tree(path: os.PathLike[str] | str) -> None:
 
 
 def _mark_sandbox(top: Path) -> None:
-    with open(top / ".git" / SANDBOX_MARKER, "w", encoding="utf-8", newline="\n") as handle:
-        handle.write("This repository was created by Gvidanto and may be deleted.\n")
+    write_text_atomic(top / ".git" / SANDBOX_MARKER, "This repository was created by Gvidanto and may be deleted.\n")
 
 
 def mark_simulator_clone(top: Path) -> None:
     """Mark a fresh clone of the simulated origin as the place where the simulator merges."""
     _mark_sandbox(top)
-    with open(top / ".git" / SIMULATOR_MARKER, "w", encoding="utf-8", newline="\n") as handle:
-        handle.write("The simulator of GitHub merges pull requests here; it is deleted after each merge.\n")
+    write_text_atomic(top / ".git" / SIMULATOR_MARKER,
+                      "The simulator of GitHub merges pull requests here; it is deleted after each merge.\n")
 
 
 def clean_checkout(
@@ -1201,7 +1647,8 @@ def clean_checkout(
     """A fresh copy of exactly ``sha`` in the new directory ``dest``.
 
     Nothing of the source work tree is copied: uncommitted changes cannot
-    reach a check or a review. The source repository is only read.
+    reach a check or a review. The source repository is only read, except that
+    a shallow one fetches ``sha`` when it does not have it.
     """
     sha = _require_sha(sha, "sha")
     source = os.path.abspath(str(repo))
@@ -1209,15 +1656,33 @@ def clean_checkout(
     if os.path.lexists(target):
         raise ProjectError(f"the directory for a clean checkout already exists: {target}")
     target.parent.mkdir(parents=True, exist_ok=True)
+    mine = _reader(source, runner)
+    if _commit_of(mine, sha) is None and mine.remote_url("origin") is not None and is_shallow(source, runner=runner):
+        # A shallow clone gets the commit it never had: the only case in which the source gains an object.
+        done = mine.read_raw(["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"])
+        branch = done.stdout.strip().partition("/")[2] if done.ok else ""
+        complete_history(source, branch or None, sha, lambda: _commit_of(mine, sha) is not None, runner=runner)
+    fill_files(source, [sha], runner=runner)
     try:
         env = checkout_env()
         GitWrite(source, runner, env=env).run(
             ["clone", "--quiet", "--no-checkout", "--no-hardlinks", source, str(target)]
         )
         _mark_sandbox(target)
+        if _commit_of(_reader(target, runner), sha) is None and _commit_of(_reader(source, runner), sha) is not None:
+            # A shallow repository is cloned as its branches show it: a commit that only a tracking ref
+            # reaches (the target after a merge) is not in the copy, although the source has it (D-138).
+            GitWrite(target, runner, env=env).run([
+                "fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "--update-shallow", "origin", sha,
+            ])
         GitWrite(target, runner, env=env).run(["checkout", "--quiet", "--detach", sha])
         if head_sha(target, runner=runner) != sha:
             raise GitError(f"the clean checkout is not at {sha}")
+        # Git leaves out a file it cannot read and reports success: a check, a review or a merge would miss it.
+        absent = [name for name in _reader(target, runner).read(["ls-files", "-z", "--deleted"]).split("\0") if name]
+        if absent:
+            raise GitError(f"the copy of {sha[:12]} lacks files of the commit ({len(absent)}, such as {absent[0]!r}): this "
+                           "clone does not hold them (a partial clone). Use a clone made without --filter")
         if not keep_git:
             remove_tree(target / ".git")
     except BaseException:
@@ -1283,10 +1748,7 @@ def create_sandbox(
         write.run(["config", "--local", key, value])
     write.run(["remote", "add", "origin", str(origin)])
     for name, text in files.items():
-        path = project / name
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with open(path, "w", encoding="utf-8", newline="\n") as handle:
-            handle.write(text)
+        write_text_atomic(project / name, text)
     write.run(["add", "-A"])
     write.run(["commit", "--quiet", "-F", "-"], input=message)
     write.run(["push", "--quiet", "--no-follow-tags", "origin", f"refs/heads/{target}:refs/heads/{target}"])

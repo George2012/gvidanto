@@ -10,12 +10,13 @@ from __future__ import annotations
 import re
 from typing import Any
 
-from gvidanto import models, survey
+from gvidanto import fileops, models, survey, zones
 from gvidanto.errors import ValidationError
 from gvidanto.gitio import is_branch_name
 from gvidanto.state import (
     GRANT_DECISIONS,
     MERGE_METHODS,
+    PLAN_MODES,
     PERMISSION_KINDS,
     TARGET_CHECKS,
     is_project_id,
@@ -27,6 +28,8 @@ from gvidanto.textutil import looks_secret, redact, secret_excerpt
 _REQUEST_KEYS = {
     "text", "plan_file", "target", "project", "language", "plan_only", "simulate", "grants", "store", "store_public",
     "store_deploy_unknown", "merge_method", "loop", "target_checks", "model_priority", "model_strict", "recovery",
+    "plan_mode",
+    "history_public", "timezone",
 }
 #: How a request names recovery after a usage limit: within the wake-up agreement, or only by the owner.
 RECOVERY_MODES = ("auto", "manual")
@@ -34,7 +37,9 @@ RECOVERY_MODES = ("auto", "manual")
 STORE_KINDS = ("local", "branch")
 _GRANT_KEYS = {"kind", "decision", "quote"}
 _RESULT_REQUIRED = {"summary"}
-_RESULT_OPTIONAL = {"criteria", "findings", "proposed_checks", "blocked"}
+_RESULT_OPTIONAL = {"criteria", "findings", "proposed_checks", "blocked", "file_operations", "conflicts"}
+#: What is kept of a file of a conflict that has no markers: a side, or the file as Git put it at a new place.
+CONFLICT_SIDES = ("phase", "target", "merged")
 _BLOCKED_KEYS = {"reason", "needs"}
 _RESOLUTIONS = ("fixed", "disputed")
 
@@ -82,7 +87,7 @@ def validate_request(request: Any) -> dict[str, Any]:
         value = request.get(key)
         if value is not None and not _is_text(value):
             problems.append(f"request.{key}: expected a text or null")
-    for key in ("plan_only", "simulate", "store_public", "store_deploy_unknown"):
+    for key in ("plan_only", "simulate", "store_public", "store_deploy_unknown", "history_public"):
         if not isinstance(request.get(key, False), bool):
             problems.append(f"request.{key}: expected true or false")
     if request.get("store", "local") not in STORE_KINDS:
@@ -91,6 +96,8 @@ def validate_request(request: Any) -> dict[str, Any]:
         problems.append(f"request.merge_method: expected {', '.join(MERGE_METHODS)} or null")
     if request.get("target_checks") is not None and request.get("target_checks") not in TARGET_CHECKS:
         problems.append(f"request.target_checks: expected {' or '.join(TARGET_CHECKS)}")
+    if request.get("plan_mode") is not None and request.get("plan_mode") not in PLAN_MODES:
+        problems.append(f"request.plan_mode: expected {', '.join(PLAN_MODES)} or null")
     if request.get("loop") is not None:
         problems.extend(loop_limit_problems(request["loop"], "request.loop"))
     priority: list[str] | None = None
@@ -119,6 +126,10 @@ def validate_request(request: Any) -> dict[str, Any]:
         problems.append("request.project: expected lower-case letters, digits and dashes")
     if _is_text(language) and (len(language) > 35 or not _LANGUAGE.match(language)):
         problems.append("request.language: expected a language tag such as en or pt-BR")
+    if request.get("timezone") is not None and not zones.is_name(request["timezone"]):
+        problems.append("request.timezone: expected the name of a time zone such as Europe/Berlin or UTC")
+    if request.get("history_public") is True and request.get("store", "local") != "branch":
+        problems.append("request.history_public: it is about a service branch; a local task publishes no history")
     grants = request.get("grants", [])
     seen: set[str] = set()
     if not isinstance(grants, list):
@@ -151,6 +162,8 @@ def validate_request(request: Any) -> dict[str, Any]:
         explicit["recovery.auto"] = recovery == "auto"
     if request.get("merge_method") is not None:
         explicit["workflow.merge_method"] = request["merge_method"]
+    if request.get("plan_mode") is not None:
+        explicit["plan.mode"] = request["plan_mode"]
     if request.get("target_checks") is not None:
         explicit["workflow.target_checks"] = request["target_checks"]
     for name, number in (request.get("loop") or {}).items():
@@ -173,6 +186,9 @@ def validate_request(request: Any) -> dict[str, Any]:
         "model_priority": priority,
         "model_strict": strict,
         "recovery": recovery,
+        "plan_mode": request.get("plan_mode"),
+        "history_public": request.get("history_public", False),
+        "timezone": request.get("timezone"),
         "explicit": explicit,
     }
 
@@ -196,6 +212,7 @@ def validate_implementation(
     criteria_ids: list[str],
     findings: list[dict[str, Any]],
     dispute_minor: bool = True,
+    conflict: bool = False,
 ) -> dict[str, Any]:
     """A normalised copy of the Implementer's result, or every problem at once.
 
@@ -204,7 +221,9 @@ def validate_implementation(
     result may report a block instead of a change (``blocked``): what stops
     the work inside the phase, and what would have to change outside it.
     Without ``dispute_minor`` only a blocking finding can be disputed: one
-    that need not be fixed is no matter for an expert.
+    that need not be fixed is no matter for an expert. With ``conflict`` the
+    result resolves a conflict with the target branch and may say which side
+    is kept of a file without markers.
     """
     if not isinstance(obj, dict):
         raise ValidationError("the result is not a JSON object", problems=["result: expected an object"])
@@ -252,7 +271,7 @@ def validate_implementation(
         if not isinstance(item, dict) or not {"id", "resolution"} <= set(item):
             problems.append(f"{place}: expected id and resolution, optionally regression_test and note")
             continue
-        extra = sorted(str(key) for key in set(item) - {"id", "resolution", "regression_test", "note"})
+        extra = sorted(str(key) for key in set(item) - {"id", "resolution", "regression_test", "note", "new_evidence"})
         if extra:
             problems.append(f"{place}: unknown {', '.join(extra)}")
         identifier = item["id"]
@@ -277,12 +296,16 @@ def validate_implementation(
             problems.append(f"{place}.note: expected a text or null")
         elif resolution == "disputed" and not _is_text(note):
             problems.append(f"{place}.note: a disputed finding needs the evidence against it")
+        fresh = item.get("new_evidence")
+        if fresh is not None and (not _is_text(fresh) or resolution != "disputed"):
+            problems.append(f"{place}.new_evidence: expected a text, and only for a disputed finding")
         answers.append(
             {
                 "id": identifier,
                 "resolution": resolution,
                 "regression_test": _relative_file(test) if test is not None else None,
                 "note": note.strip() if isinstance(note, str) and note.strip() else None,
+                **({"new_evidence": fresh.strip()} if _is_text(fresh) else {}),
             }
         )
     blocked: dict[str, str | None] | None = None
@@ -308,6 +331,10 @@ def validate_implementation(
         # A report of a block answers no finding: the owner decides first.
         if finding.get("blocking") is True and identifier not in answered and raw_blocked is None:
             problems.append(f"result.findings: the blocking finding {identifier} is not answered")
+    operations = fileops.validate(obj.get("file_operations"), problems, criteria=criteria_ids, relative=_relative_file)
+    if operations and (raw_blocked is not None or any(item["resolution"] == "disputed" for item in answers)):
+        problems.append("result.file_operations: a result that disputes a finding or reports a block changes nothing")
+    conflicts = _validate_conflicts(obj.get("conflicts"), problems, wanted=conflict and raw_blocked is None)
     checks = survey.validate_checks(obj.get("proposed_checks", []), problems=problems, where="result.proposed_checks")
     if problems:
         raise ValidationError("the result of the Implementer is not valid", problems=problems)
@@ -317,7 +344,31 @@ def validate_implementation(
         "findings": answers,
         "proposed_checks": checks,
         "blocked": blocked,
+        "file_operations": operations,
+        "conflicts": conflicts,
     }
+
+
+def _validate_conflicts(value: Any, problems: list[str], *, wanted: bool) -> list[dict[str, str]]:
+    """Which side is kept of each file of a conflict that has no markers, in its normal form."""
+    if value is None or value == []:
+        return []
+    if not wanted:
+        problems.append("result.conflicts: only the resolution of a conflict with the target branch names files here")
+        return []
+    if not isinstance(value, list):
+        problems.append("result.conflicts: expected a list")
+        return []
+    found: list[dict[str, str]] = []
+    for index, item in enumerate(value):
+        name = item["path"] if isinstance(item, dict) and set(item) == {"path", "keep"} else None
+        if not _is_text(name) or item["keep"] not in CONFLICT_SIDES:
+            problems.append(f"result.conflicts[{index}]: expected exactly path and keep ({', '.join(CONFLICT_SIDES)})")
+        elif any(entry["path"] == name for entry in found):
+            problems.append(f"result.conflicts[{index}].path: {name} is named twice")
+        else:
+            found.append({"path": name, "keep": item["keep"]})
+    return found
 
 
 __all__ = [

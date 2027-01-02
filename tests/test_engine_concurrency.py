@@ -18,7 +18,7 @@ from _engine_support import (  # noqa: F401  (setUpModule is called by unittest)
     setUpModule,
 )
 
-from gvidanto import branchstore
+from gvidanto import branchstore, writing
 from gvidanto.branchstore import CLAIM_NAME, MARKER_NAME, BranchStore
 from gvidanto.engine import Engine
 from gvidanto.errors import GvidantoError, StateError, StoreConflict
@@ -349,7 +349,7 @@ class InterruptedCopyTest(ConcurrentScenario):
 
     def test_a_temporary_file_that_cannot_be_removed_does_not_keep_the_run_out(self) -> None:
         checkout = self.clone("held temporary")
-        real_replace, real_remove = branchstore.replace_file, branchstore._remove
+        real_replace, real_remove, held = branchstore.replace_file, writing._unlink, []
 
         def replace(source: Any, target: Any) -> None:
             if Path(target).name == "state.json":
@@ -357,14 +357,16 @@ class InterruptedCopyTest(ConcurrentScenario):
             real_replace(source, target)
 
         def remove(path: Path) -> None:
-            if path.name.endswith(".tmp"):
+            if path.name.startswith("state.json.") and path.name.endswith(".tmp"):
+                held.append(path)
                 raise PermissionError("still in use")
             real_remove(path)
 
         with mock.patch.object(branchstore, "replace_file", replace), \
-                mock.patch.object(branchstore, "_remove", remove), \
+                mock.patch.object(writing, "_unlink", remove), \
                 self.assertRaisesRegex(PermissionError, "^in use"):
             self.engine_in(checkout).resume()
+        self.assertTrue(held and held[0].exists())  # it was tried, and the file is still there
         self.clock.advance(3 * 3600)
         self.assertTrue(self.engine_in(checkout).resume().action)
 

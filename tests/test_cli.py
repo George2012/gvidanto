@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import ast
 import contextlib
 import io
 import json
 import os
 import shutil
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -16,7 +19,7 @@ from unittest import mock
 import _support  # noqa: F401
 from _support import ROOT, real_git, run_launcher
 
-from gvidanto import __version__, cli, workspace
+from gvidanto import __version__, cli, models, scripted, workspace
 
 PACKAGE_PARTS = (".claude-plugin", "agents", "gvidanto", "scripts", "skills")
 
@@ -55,6 +58,70 @@ class LauncherTest(unittest.TestCase):
         self.assertNotIn("latest", found["text"])
         self.assertEqual(sorted(found), ["ok", "state_schema", "text", "version"])
         self.assertEqual(list(self.tmp.iterdir()), [])  # nothing was written where it ran
+
+    def test_a_disk_that_cannot_be_written_is_no_internal_error(self) -> None:
+        said = io.StringIO()
+        full = mock.Mock(side_effect=OSError(28, "No space left on device", "/somewhere/private"))
+        with mock.patch.dict(cli._COMMANDS, {"version": full}), contextlib.redirect_stderr(said):
+            self.assertEqual(cli.main(["version"]), 1)
+        self.assertIn("FILE_SYSTEM: No space left on device", said.getvalue())
+        self.assertNotIn("private", said.getvalue())
+
+    def test_every_command_with_json_answers_a_disk_that_cannot_be_written_with_one_object(self) -> None:
+        import argparse
+
+        parser = cli.build_parser()
+        commands = next(item for item in parser._actions if isinstance(item, argparse._SubParsersAction)).choices
+        asked = [name for name, made in commands.items()
+                 if name != "hook" and "--json" in made._option_string_actions]  # a hook never fails a session
+        self.assertGreater(len(asked), 20)
+        for name in asked:
+            for number, words, advice in (
+                (28, "No space left on device", "free some space there"),
+                (30, "Read-only file system", "make the place writable"),
+            ):
+                with self.subTest(command=name, error=number):
+                    out, said = io.StringIO(), io.StringIO()
+                    given = argparse.Namespace(command=name, json=True)
+                    full = mock.Mock(side_effect=OSError(number, words, "/somewhere/private"))
+                    with mock.patch.object(argparse.ArgumentParser, "parse_args", return_value=given), \
+                            mock.patch.dict(cli._COMMANDS, {name: full}), \
+                            contextlib.redirect_stdout(out), contextlib.redirect_stderr(said):
+                        self.assertEqual(cli.main([name, "--json"]), 1)
+                    self.assertEqual(json.loads(out.getvalue()), {"ok": False, "error": {
+                        "code": "FILE_SYSTEM", "message": f"{words}; nothing more was done; {advice} and run the command again",
+                        "problems": []}})
+                    self.assertEqual(said.getvalue(), "")
+
+    @unittest.skipIf(os.name == "nt", "a limit on the size of a file is a POSIX matter")
+    def test_a_real_process_that_can_write_no_file_answers_with_json(self) -> None:
+        import resource
+
+        from _support import real_git
+
+        project = self.tmp / "project"
+        project.mkdir()
+        real_git(project, "init", "--quiet", "--initial-branch=main")
+        done = subprocess.run(
+            [sys.executable, str(ROOT / "scripts" / "gvidanto.py"), "config", "set", "reports.detail", "brief", "--json"],
+            cwd=project, capture_output=True, timeout=60,
+            env={**os.environ, "GVIDANTO_CONFIG_HOME": str(self.tmp / "settings"), "PYTHONDONTWRITEBYTECODE": "1"},
+            preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_FSIZE, (0, 0)),
+        )
+        self.assertEqual(done.returncode, 1, done.stderr)
+        found = json.loads(done.stdout)
+        self.assertFalse(found["ok"])
+        self.assertNotIn(str(self.tmp), done.stdout.decode() + done.stderr.decode())
+        self.assertNotIn("Traceback", done.stderr.decode())
+
+    @unittest.skipUnless(os.path.exists("/dev/full"), "a full device exists on Linux only")
+    def test_an_answer_that_goes_to_a_full_disk_ends_with_a_line_and_no_traceback(self) -> None:
+        with open("/dev/full", "wb") as full:
+            done = subprocess.run([sys.executable, str(ROOT / "scripts" / "gvidanto.py"), "version", "--json"],
+                                  stdout=full, stderr=subprocess.PIPE, timeout=60)
+        self.assertEqual(done.returncode, 1)
+        self.assertIn(b"FILE_SYSTEM: No space left on device", done.stderr)
+        self.assertNotIn(b"Traceback", done.stderr)
 
     def test_version_flag(self) -> None:
         done = run_launcher("--version", cwd=self.tmp)
@@ -218,6 +285,32 @@ class LauncherTest(unittest.TestCase):
 
 
 class InProcessTest(unittest.TestCase):
+    def test_a_message_names_only_options_the_launcher_takes(self) -> None:
+        """``--store-branch`` belongs to the skill, which hands it on as ``--store branch``; the launcher ends with 2 on it."""
+        with tempfile.TemporaryDirectory() as place:  # no repository: the launcher takes the option and stops later
+            for option in (["--store-branch"], ["--store", "branch"]):
+                with contextlib.redirect_stderr(io.StringIO()) as said, contextlib.redirect_stdout(io.StringIO()):
+                    self.assertNotEqual(cli.main(["start", "--repo", place, "--text", "x", "--session", "s", *option]), 0)
+                self.assertEqual("unrecognized arguments" in said.getvalue(), option == ["--store-branch"])
+        named = []
+        for path in sorted((ROOT / "gvidanto").glob("*.py")):
+            for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+                if isinstance(node, ast.Constant) and isinstance(node.value, str) and "--store-branch" in node.value:
+                    named.append((path.name, node.value.strip()))
+        self.assertEqual({name for name, _ in named}, {"doctor.py", "engine.py"})
+        for name, text in named:
+            with self.subTest(name):
+                self.assertIn("--store branch (typed as /gvidanto:start --store-branch)", text)
+                self.assertEqual(text.count("--store-branch"), 1)
+
+    def test_the_help_of_answer_says_which_answer_allows_a_merge(self) -> None:
+        with contextlib.redirect_stdout(io.StringIO()) as out, self.assertRaises(SystemExit):
+            cli.main(["answer", "--help"])
+        text = " ".join(out.getvalue().split()).replace("accept- ", "accept-")
+        self.assertIn("accept-unreported lets it be merged without a remote result, once", text)
+        self.assertIn("the only answer that allows a merge", text)
+        self.assertNotIn("allows a merge, drops", text)
+
     def test_main_returns_usage_code_without_raising(self) -> None:
         self.assertEqual(cli.main(["doctor", "--bogus"]), cli.EXIT_USAGE)
 
@@ -342,7 +435,15 @@ class RunCommandTest(unittest.TestCase):
         return self.call("start", "--text", REQUEST, "--simulate", "--project", "demo-1", *options)
 
     def test_a_plan_only_run_through_every_command(self) -> None:
+        def check_outcome(expected: str) -> None:
+            for command in ("history", "report"):
+                code, out, err = self.run_cli(command, "--repo", str(self.project), "--json")
+                self.assertEqual(code, cli.EXIT_OK, out + err)
+                result = json.loads(out)
+                self.assertEqual(result.get("report", result)["runs"][0]["outcome"], expected)
+
         answer = self.start("--plan-only", "--language", "en")
+        check_outcome("in_progress")
         self.assertEqual(answer["action"]["action"], "SURVEY")
         self.assertEqual((answer["actor"], answer["role"]), ("agent", "planner"))
         self.assertEqual(answer["state"]["project_id"], "demo-1")
@@ -362,6 +463,7 @@ class RunCommandTest(unittest.TestCase):
         self.assertEqual([item["id"] for item in answer["action"]["inputs"]["questions"]], ["Q1"])
 
         paused = self.call("pause")
+        check_outcome("paused")
         self.assertEqual(paused["action"]["action"], "NONE")
         self.assertEqual(self.call("status")["action"]["action"], "NONE")
         resumed = self.call("resume")
@@ -381,12 +483,30 @@ class RunCommandTest(unittest.TestCase):
         answer = self.hand_in(resumed, ANSWERS)
         self.assertEqual(answer["action"]["action"], "PLAN")
         answer = self.hand_in(answer, PLAN)
+        self.assertEqual(answer["action"]["action"], "PLAN_REVIEW")
+        answer = self.hand_in(answer, scripted.plan_review(answer["action"]["inputs"]))
         self.assertEqual(answer["action"]["action"], "SHOW_PLAN")
+        check_outcome("in_progress")
+        # The plan is read and changed by the command: a technical change is taken, another one needs the owner.
+        code, out, _ = self.run_cli("replan", "--repo", str(self.project), "--show")
+        found = json.loads(out)
+        self.assertEqual((code, found["version"]), (0, 1))
+        revision = str(found["revision"])
+        found["plan"]["phases"][0]["subtasks"] = ["split the helper"]
+        change = self.write("inbox/change.json", {"reason": "smaller steps", "plan": found["plan"]})
+        answer = self.call("replan", "--revision", revision, "--result-file", change)
+        self.assertEqual((answer["action"]["action"], answer["action"]["inputs"]["replanned"]), ("SHOW_PLAN", 2))
+        found["plan"]["phases"][0]["title"] = "Another scope"
+        change = self.write("inbox/change.json", {"reason": "another scope", "plan": found["plan"]})
+        refused = self.refused("APPROVAL_NEEDED", "replan", "--revision", str(answer["action"]["expected_revision"]),
+                               "--result-file", change)
+        self.assertIn("needs the owner", refused["problems"][0])
         self.assertIn("--empty", answer["action"]["inputs"]["submit_args"])
         answer = self.hand_in(answer, None)
         self.assertEqual(answer["action"]["action"], "NONE")
 
         # Only a plan was asked for: the run waits for the owner's order.
+        check_outcome("planned")
         order = answer["action"]["inputs"]["order_args"]
         self.assertEqual(order[:2], ["order", "--execute"])
         self.assertEqual(self.call("step")["action"]["action"], "NONE")
@@ -456,7 +576,7 @@ class RunCommandTest(unittest.TestCase):
     def test_observe_reads_only_a_repository_on_github(self) -> None:
         code, out, err = self.run_cli("observe", "--repo", str(self.project), "--pr", "1", "--json")
         self.assertEqual(code, cli.EXIT_BLOCKED, out + err)
-        self.assertIn("PROJECT", err)
+        self.assertEqual((json.loads(out)["ok"], json.loads(out)["error"]["code"], err), (False, "PROJECT", ""))
         code, out, err = self.run_cli("observe", "--repo", str(self.project), "--pr", "x")
         self.assertEqual(code, cli.EXIT_USAGE)
 
@@ -894,13 +1014,54 @@ class RunCommandTest(unittest.TestCase):
         text = cli.build_parser().format_help()
         for name in ("start", "step", "submit", "status", "pause", "limit", "resume", "order", "doctor", "actions",
                      "version", "demo", "archive", "answer", "continue", "package", "acceptance", "install-fallback",
-                     "uninstall-fallback", "report", "hook"):
+                     "uninstall-fallback", "report", "hook", "history", "replan"):
             self.assertIn(name, text)
         self.assertEqual(sorted(cli._COMMANDS), sorted(
-            ["acceptance", "actions", "answer", "archive", "config", "continue", "demo", "doctor", "hook", "limit", "model-report", "observe", "order",
-             "package", "pause", "report", "resume", "start", "status", "step", "submit", "version",
+            ["acceptance", "actions", "answer", "archive", "config", "continue", "demo", "doctor", "history", "hook",
+             "limit", "model-report", "observe", "order", "package", "pause", "renew", "replan", "report", "resume", "start",
+             "status", "step", "submit", "version",
              "install-fallback", "uninstall-fallback"]
         ))
+
+    def test_nothing_that_is_printed_reaches_the_terminal_as_a_command(self) -> None:
+        bad = "x\x1b[2J\x1b]0;title\x07 \u202eevil\x9b1m"
+        action = {"action": "ESCALATE", "reason": bad, "phase_id": "P1", "expected_revision": 3, "inputs": {}}
+        from gvidanto.engine import Result
+        from gvidanto.errors import ValidationError
+
+        result = Result(action, "owner", None, [], bad, {})
+        for call, code in ((lambda args, project: result, cli.EXIT_OK),
+                           (mock.Mock(side_effect=ValidationError(bad, problems=[bad])), cli.EXIT_BLOCKED)):
+            for as_json in (False, True):
+                out, err = io.StringIO(), io.StringIO()
+                args = mock.Mock(json=as_json, repo=str(self.project))
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    self.assertEqual(cli._cmd_run(call)(args), code)
+                said = out.getvalue() + err.getvalue()
+                self.assertFalse([char for char in said if char in "\x1b\x07\u202e\x9b"], said)
+                self.assertIn("evil", said)
+                if as_json:  # the data itself stays as it is
+                    found = json.loads(said)
+                    self.assertEqual(found["text"] if code == cli.EXIT_OK else found["error"]["message"], bad)
+
+    def test_the_help_of_models_names_the_default_of_every_role(self) -> None:
+        """F36: it named one order for every role, which was wrong for the Implementer since 0.4.0."""
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), self.assertRaises(SystemExit):
+            cli.build_parser().parse_args(["start", "--help"])
+        text = "".join(out.getvalue().split())
+        for role, order in models.ROLE_DEFAULTS.items():
+            self.assertIn(role + ",".join(order), text)
+
+    def test_a_wait_for_checks_does_not_name_the_owner_as_the_next(self) -> None:
+        from gvidanto.engine import Result
+
+        action = {"action": "ESCALATE", "reason": "checks run", "phase_id": "P1", "expected_revision": 3, "inputs": {}}
+        waiting = {"next_actor": "checks", "acts_next": "the checks of the repository"}
+        shown = cli._human(Result(action, "owner", None, [], "text", {"waiting": waiting}))
+        self.assertIn("Next: ESCALATE (the checks of the repository) - checks run", shown)
+        waiting.update(next_actor="owner", acts_next="owner")
+        self.assertIn("ESCALATE (owner)", cli._human(Result(action, "owner", None, [], "text", {"waiting": waiting})))
 
     def test_the_launcher_answers_in_utf8_from_another_directory(self) -> None:
         env = dict(os.environ)

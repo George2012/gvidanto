@@ -27,6 +27,7 @@ listed separately in the [verification report](VERIFICATION.md).
 | P9 Release and directory submission | Release part implemented (version 0.2.0, on top of the fixes of version 0.1.5). The submission to the directory has not been made: it needs the owner's fresh, explicit approval (D-112) | The source passes the local checks of the plugin directory in the strict profile; the listing data, the privacy and the security page; the README as the listing with three examples run live, and version 0.2.0 with the upgrade and the roll-back checked, both on commits of the phase made before its rebase onto version 0.1.5; the texts and the one stop that said something untrue corrected (D-109); the acceptance and the verdicts, on the tree before the rebase (`docs/VERIFICATION.md`, section 11) |
 | P10 Model recovery and configuration (version 0.3.0) | Implemented, simulated; live checks not run (`docs/VERIFICATION.md`, section 12) | A model policy per run with the default order `fable`, `opus`, `sonnet`, a model named for every agent action, limits recorded by their reach, a wait only when no permitted model is left, automatic recovery by a wake-up inside the owner's agreement and bounded, hooks that record a rate limit and the session's model, optional settings with `/gvidanto:config`, state schema 7 |
 | P11 Adaptive reviews and bounded rounds (version 0.4.0) | Implemented, simulated; live checks not run (`docs/VERIFICATION.md`, section 13) | A default model order per role, the risk of a change read from Git, a reviewer chosen by that risk and by who wrote the change, two independent reviews of a sensitive change, at most four completed review rounds with an expert after two unsuccessful fixes, findings weighed by the module, eleven `review.*` settings, state schema 8 |
+| P12 Corrections and continuity (version 0.5.0) | Candidate: implemented, simulated; live checks and Windows not run (`docs/VERIFICATION.md`, section 14) | The findings F01 to F43 and the requirements ordered with them, one row each in [COVERAGE-0.5.0.md](COVERAGE-0.5.0.md): merging on proven facts, going on after changes from outside, plans that are kept, checked and versioned, tries after a usage limit, replaced reviewers and second experts, repairs, reports and the history of runs, state schema 9 |
 
 ## P0 criteria
 
@@ -260,6 +261,25 @@ the final commit: 2358 tests, OK, 3 skipped (section 13).
 | P11-AC7 | Done (Linux; the skill was not invoked in a session) | D-127. `gvidanto/config.py` (`REVIEW_KEYS`, `coherence`), `gvidanto/configcli.py`, `skills/config/SKILL.md`; `tests/test_config.py`, `tests/test_configcli.py`, `tests/test_definitions.py`; the examples of the guide were run by hand with the launcher (section 13) |
 | P11-AC8 | Done (simulated) | D-127. `gvidanto/state.py` (schema 8, `upgrade`); `tests/test_state.py`, `tests/test_engine_review.py`, `tests/test_engine_store.py` |
 | P11-AC9 | Done (the documents) | `README.md`, `docs/GUIDE.md` ("Reviews: who reviews, how often, and what blocks", "Settings", "Rolling back"), `docs/SPEC.md` (section 7.3), `docs/PRIVACY.md`, `docs/VERIFICATION.md` (section 13); `tests/test_docs.py` |
+
+## P12 criteria
+
+**Every row about the behaviour of a run is simulated**: scripted roles, a
+fake clock, the simulator of GitHub, recorded shapes of its answers and local
+origins. Processes, locks, Git and the sandbox of experiments ran for real on
+Linux. Windows and macOS were not run for this version. The tests and the
+evidence of every finding are in [COVERAGE-0.5.0.md](COVERAGE-0.5.0.md).
+
+| ID | State | Evidence |
+| --- | --- | --- |
+| P12-AC1 | Done (simulated) | Coverage, section 1: F01, F02, F03, F14, F15, F25 and the closed run. D-128 to D-133 |
+| P12-AC2 | Done (simulated, with real local Git) | Coverage, section 2: F04, F05, F09, F24. D-134 to D-139; corrected after the owner's retest: D-183 |
+| P12-AC3 | Done (simulated), corrected after the owner's retest of `253707f` failed it | Coverage, sections 2 (F06), 3 and 8 (RT-1): every supplied plan is shown to the owner in one question before the plan, with every line that is neither title nor criterion, and the plan has to equal the reading the owner confirmed. What a phase says besides its criteria reaches the Planner, the check and the Implementer, and the check answers it part by part. The row of F07 names what is assumed. What makes a request a possible plan is its form and no word (RT-7). D-140 to D-146, D-182, D-187 |
+| P12-AC4 | Done (simulated) | Coverage, section 4: F16, F23, F29, F43 and the waits. D-147 to D-152; corrected after the owner's retest: D-184; after the review of `4ab6c26`: D-189 and D-190 (1), (2): the snapshots for the diagnosis of a recovery, and a hook's note only under a lease in force at its write; after the QA of `b193401`: D-191, an event of a hook counts for the lease it first read, and a lease has one entry |
+| P12-AC5 | Done (roles simulated; the sandbox ran for real on Linux) | Coverage, section 5: F08, F13, F41, F42 and the Expert. D-153 to D-158 |
+| P12-AC6 | Done (Linux) | Coverage, section 6: F17 to F21, F38 to F40 and the doctor. D-161 to D-167; corrected after the owner's retest: D-185, D-186 |
+| P12-AC7 | Done (simulated) | Coverage, section 7: F22, F26, F27, F30 to F37 and the history. D-168 to D-176; after the review of `4ab6c26`: D-190 (3): no link of others in a generated Markdown file |
+| P12-AC8 | Done on Linux for `6e753b7`; the owner's retest of `253707f`, independent reviews of `c3fbbda` and `4ab6c26` and a clean QA of `b193401` found faults that are answered; a new QA and review, Windows and every live check are open | `docs/VERIFICATION.md`, section 14; coverage, sections 8 to 11 |
 
 ## Known gaps
 
@@ -609,6 +629,11 @@ the final commit: 2358 tests, OK, 3 skipped (section 13).
   loading the rest. Not checked in a cloud session.
 
 ## Next step
+
+Version 0.5.0 (P12) is a candidate. Next are the owner's: an independent
+retest and review of the whole tree, then the Windows procedure of
+`docs/VERIFICATION.md`, section 14, then the live checks listed there.
+Nothing is submitted, released or tagged (D-112).
 
 Version 0.4.0 (P11) adds adaptive reviews and the ceiling of review rounds;
 its evidence is simulated, and its live checks are listed in

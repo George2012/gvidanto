@@ -15,7 +15,7 @@ import re
 import shlex
 from typing import Any, Iterable
 
-from gvidanto.clock import is_time, parse_time, shifted
+from gvidanto.clock import is_time, reached, read_time, shifted
 from gvidanto.errors import StateError, ValidationError
 from gvidanto.state import MODES, PERMISSION_KINDS, grant_for
 from gvidanto.textutil import looks_secret, redact, secret_excerpt, squeeze
@@ -114,6 +114,15 @@ _RIGHTS: dict[str, tuple[str, str, str]] = {
         "commit of {repo} (target branch {branch})?",
         "These commands are run and their results are recorded as the verification of a phase.",
         "No check is run; the verification of a phase is recorded as absent.",
+    ),
+    "rewrite": (
+        "When {branch} moves while a phase waits, may Gvidanto put the phase on top of it and replace its own "
+        "published branch ({prefix}...) in {repo}? The branch is replaced only from exactly the commit Gvidanto read "
+        "there, so a commit of somebody else is never overwritten.",
+        "The commits of a branch named {prefix}<phase> may be replaced by rebased ones; {branch} and every other "
+        "branch are never rewritten.",
+        "No published branch is rewritten: when {branch} moved, the run stops and you bring the phase branch up to "
+        "date yourself.",
     ),
 }
 
@@ -229,8 +238,12 @@ def validate_questions(
     where: str,
     require_reason: bool = False,
     existing_ids: Iterable[str] = (),
+    lines: bool = False,
 ) -> list[dict[str, Any]]:
     """Normalised product questions; every problem is added to ``problems``.
+
+    ``lines``: a question may name a line of the supplied plan that begins a
+    phase (``phase_line``); the module then shows the owner that reading.
 
     ``existing_ids`` are the identifiers already stored in the state: a new
     question must not reuse one, or an old answer would seem to answer it.
@@ -247,7 +260,9 @@ def validate_questions(
             problems.append(f"{place}: expected an object")
             continue
         before = len(problems)
-        _keys(problems, place, item, _QUESTION_REQUIRED, _QUESTION_OPTIONAL)
+        _keys(problems, place, item, _QUESTION_REQUIRED, _QUESTION_OPTIONAL | ({"phase_line"} if lines else set()))
+        if lines and "phase_line" in item and (not _is_int(item["phase_line"]) or item["phase_line"] < 1):
+            problems.append(f"{place}.phase_line: expected the number of a line of the supplied plan")
         identifier = item.get("id")
         if "id" in item:
             if not isinstance(identifier, str) or not _QUESTION_ID.match(identifier):
@@ -308,6 +323,7 @@ def validate_questions(
                     "recommended": recommended,
                     "material": material,
                     "reason": reason.strip() if isinstance(reason, str) else None,
+                    **({"phase_line": item["phase_line"]} if "phase_line" in item else {}),
                 }
             )
     return found
@@ -633,9 +649,12 @@ def apply_answers(
             problems.append(f"{place}.delegated: expected true or false")
         expires = answer.get("expires_at")
         if expires is not None:
-            if not is_time(expires):
-                problems.append(f"{place}.expires_at: expected a time such as 2030-01-01T00:00:00Z, or null")
-            elif parse_time(expires) <= parse_time(now):
+            try:
+                expires = read_time(expires)
+            except ValueError as error:
+                problems.append(f"{place}.expires_at: expected a time such as 2030-01-01T00:00:00Z, or null: {error}")
+                continue
+            if reached(expires, now):
                 problems.append(f"{place}.expires_at: the time has already passed")
             elif question is not None and (question["kind"] != "permission" or choice != GRANT):
                 problems.append(f"{place}.expires_at: only a granted right can expire")

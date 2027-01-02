@@ -224,6 +224,150 @@ class BranchStoreTest(Scenario):
         self.assertEqual(result.action["action"], "SURVEY")
         self.assertIn("gvidanto/_state/main", self.branches(self.origin))
 
+    def history_on_the_branch(self) -> list[str]:
+        listing = real_git(self.origin, "ls-tree", "-r", "--name-only", "gvidanto/_state/main").splitlines()
+        return [name for name in listing if name == "HISTORY.md" or name.startswith("history/")]
+
+    def test_a_public_history_needs_a_consent_of_its_own(self) -> None:
+        """The consent to a public memory of the run is not one to publish its history (D-171)."""
+        self.engine().github.set_repo(private=False)
+        self.start(store="branch", store_public=True)
+        self.assertEqual((self.state()["history"]["upload"], self.state()["history"]["records_public"]), ("no", True))
+        self.assertEqual(self.history_on_the_branch(), [])
+        self.assertTrue((self.root / "HISTORY.md").is_file())  # it is kept here
+        self.engine().archive({"quote": "close it"})
+        self.assertEqual(self.history_on_the_branch(), [])
+        self.start(store="branch", store_public=True, history_public=True)
+        self.assertEqual(self.state()["history"]["upload"], "consent")
+        published = self.history_on_the_branch()
+        self.assertIn("HISTORY.md", published)
+        self.assertEqual(len({name.split("/")[1] for name in published if "/" in name}), 1)  # the second run alone
+
+    def test_the_consent_to_a_public_history_alone_opens_no_branch(self) -> None:
+        self.engine().github.set_repo(private=False)
+        with self.assertRaises(ProjectError):
+            self.start(store="branch", history_public=True)
+        self.assertEqual(self.branches(self.origin), ["main"])
+        for options in ({"history_public": True}, {"store": "branch", "history_public": "yes"}):
+            with self.subTest(options=options), self.assertRaises(ValidationError) as caught:
+                self.start(**options)
+            self.assertIn("request.history_public", " ".join(caught.exception.problems))
+
+    def test_the_history_of_a_private_repository_goes_with_the_memory_of_the_run(self) -> None:
+        self.start(store="branch")
+        self.assertEqual(self.state()["history"]["upload"], "private")
+        self.assertIn("HISTORY.md", self.history_on_the_branch())
+
+    def head(self) -> str:
+        return real_git(self.origin, "rev-parse", "gvidanto/_state/main").strip()
+
+    def test_a_repository_that_became_public_gets_no_more_records_until_the_owner_accepts_it(self) -> None:
+        """The start asked while it was private. Nothing is lost: the run stands at its last saved step."""
+        self.start(store="branch")
+        before, revision = self.head(), self.state()["revision"]
+        published = self.history_on_the_branch()
+        self.engine().github.set_repo(private=False)
+        for call, way in ((lambda: self.engine().pause(), "pause the run with --store-public"),
+                          (lambda: self.engine().archive({"quote": "close it"}), "archive --store-public"),
+                          (lambda: self.engine().limit(), "resume the run with --store-public")):
+            with self.assertRaises(ProjectError) as caught:
+                call()
+            self.assertIn("the repository is public now", str(caught.exception))
+            self.assertIn(way, str(caught.exception))
+        self.assertEqual((self.head(), self.state()["revision"]), (before, revision))
+        self.assertEqual(self.engine().status().action["action"], "SURVEY")  # reading goes on
+        # The owner's word, with the resume: the records go on, and the history still does not.
+        result = self.engine().resume(store_public=True)
+        self.assertEqual(result.action["action"], "SURVEY")
+        self.assertNotEqual(self.head(), before)
+        self.engine().pause()
+        self.assertEqual(self.state()["history"], {**self.state()["history"], "upload": "private", "records_public": True})
+        data = real_git(self.origin, "show", "gvidanto/_state/main:" + next(
+            name for name in published if name.endswith("report.json")))
+        self.assertNotIn("PAUSED", data)
+        self.assertEqual(self.history_on_the_branch(), published)
+        # Private again: the history follows.
+        self.engine().github.set_repo(private=True)
+        self.engine().resume()
+        data = real_git(self.origin, "show", "gvidanto/_state/main:" + next(
+            name for name in published if name.endswith("report.json")))
+        self.assertGreater(json.loads(data)["journal"]["revision"], revision)
+
+    def test_an_agent_that_was_at_work_is_heard_after_the_owner_accepted(self) -> None:
+        issued = self.start(store="branch").action["expected_revision"]
+        self.engine().github.set_repo(private=False)
+        with self.assertRaises(ProjectError):
+            self.engine().submit("SURVEY", issued, survey_payload())
+        self.engine().resume(store_public=True)
+        self.engine().submit("SURVEY", issued, survey_payload())
+        self.assertIsNotNone(self.state()["survey"])
+
+    def test_a_visibility_that_cannot_be_read_is_refused_like_a_public_one(self) -> None:
+        """Nobody knows then who would read the records. The command is run again when GitHub answers."""
+        self.start(store="branch")
+        before, revision = self.head(), self.state()["revision"]
+        with mock.patch.object(type(self.engine().github), "repo_facts",
+                               side_effect=errors_module.ServerError("GitHub did not answer", status=502)):
+            with self.assertRaises(ProjectError) as caught:
+                self.engine().pause()
+        self.assertIn("could not be read", str(caught.exception))
+        self.assertIn("could not be read (GitHub did not answer)", str(caught.exception))
+        self.assertIn("Run the command again when GitHub answers", str(caught.exception))
+        self.assertIn("/gvidanto:pause --store-public", str(caught.exception))
+        limited = errors_module.RateLimited("API rate limit exceeded", status=403, retry_after=120)
+        with mock.patch.object(type(self.engine().github), "repo_facts", side_effect=limited):
+            for call, way in ((lambda: self.engine().archive({"quote": "x"}), "archive --store-public"),
+                              (lambda: self.engine().limit(), None)):
+                with self.assertRaises(ProjectError) as caught:
+                    call()
+                self.assertIn("(API rate limit exceeded)", str(caught.exception))
+                self.assertIn("Run the command again in 120 s, as GitHub asks", str(caught.exception))
+                self.assertEqual(caught.exception.detail["retry_after"], 120)
+                if way is not None:
+                    self.assertIn(way, str(caught.exception))
+                else:
+                    self.assertNotIn("--store-public", str(caught.exception))
+        self.assertEqual((self.head(), self.state()["revision"]), (before, revision))
+        self.engine().pause()
+        self.assertIs(self.state()["pause_requested"], True)
+
+    def test_the_owner_can_pause_or_close_a_run_of_a_public_repository_without_setting_it_going(self) -> None:
+        self.start(store="branch")
+        self.engine().github.set_repo(private=False)
+        result = self.engine().pause(store_public=True)
+        self.assertEqual(result.action["action"], "NONE")
+        state = self.state()
+        self.assertEqual((state["pause_requested"], state["history"]["records_public"]), (True, True))
+        self.engine().archive({"quote": "close it"})
+        # And at once, for a run nobody paused.
+        self.engine().github.set_repo(private=True)
+        self.start(store="branch")
+        project_id = self.state()["project_id"]
+        self.engine().github.set_repo(private=False)
+        self.engine().archive({"quote": "close it"}, store_public=True)
+        self.assertIsNone(self.engine().store.read_only_index()["active"])
+        closed = self.engine().store.load(project_id)
+        self.assertEqual((closed["history"]["records_public"], closed["execution"]["phases"]), (True, {}))
+        names = [entry["event"] for entry in self.engine().store.events(project_id)]
+        self.assertEqual([name for name in names if name in ("public_records_accepted", "archived", "resumed")],
+                         ["public_records_accepted", "archived"])
+
+    def test_a_consent_is_recorded_for_a_run_that_is_paused_already(self) -> None:
+        self.start(store="branch")
+        self.engine().pause()
+        self.engine().github.set_repo(private=False)
+        self.engine().pause(store_public=True)
+        state = self.state()
+        self.assertEqual((state["pause_requested"], state["history"]["records_public"]), (True, True))
+
+    def test_the_consent_of_a_resume_is_about_a_service_branch(self) -> None:
+        self.start()
+        for call in (lambda: self.engine().resume(store_public=True), lambda: self.engine().pause(store_public=True),
+                     lambda: self.engine().archive({"quote": "x"}, store_public=True)):
+            with self.assertRaises(StateError) as caught:
+                call()
+            self.assertIn("kept in this checkout", str(caught.exception))
+
     def test_a_visibility_that_cannot_be_read_is_refused(self) -> None:
         engine = self.engine()
         engine.github.fail("repo_facts", errors_module.ServerError("GitHub did not answer", status=502))
@@ -444,7 +588,7 @@ class EarlierSchemaTest(Scenario):
         result = self.implement(again, {"app.py": APP + BYE})
         self.assertEqual(result.action["action"], "REVIEW")
         state = self.state()
-        self.assertEqual(state["schema"], 8)
+        self.assertEqual(state["schema"], 9)
         # Nothing is guessed about the time before: no wake-up counted, and the count marked as partial.
         self.assertEqual(state["wakeups"], {"observed": 0, "last_at": None, "complete": False})
         self.assertIsNone(state["execution"]["phases"]["P1"]["waiting"])
@@ -460,7 +604,7 @@ class EarlierSchemaTest(Scenario):
         resumed = self.note(self.engine().resume())
         self.assertEqual((resumed.action["action"], resumed.action["expected_revision"] > result.action["expected_revision"]),
                          ("IMPLEMENT", True))
-        self.assertEqual(self.state()["schema"], 8)
+        self.assertEqual(self.state()["schema"], 9)
 
 
 class LeaseTest(Scenario):
@@ -486,6 +630,80 @@ class LeaseTest(Scenario):
         lease = self.state()["lease"]
         self.assertEqual((lease["owner"], lease["generation"]), ("session-two", 2))
         self.assertEqual([item["owner"] for item in self.events("lease_taken")], ["session-one", "session-two"])
+
+    def test_the_entry_of_a_taken_lease_ends_when_the_stored_lease_does(self) -> None:
+        """The lease is taken and, in the same save, fitted to the agent that answers next: the entry said 15 minutes."""
+        saved, real = [], LocalStore._commit
+
+        def commit(store: Any, fresh: dict[str, Any], views: Any, now: str, records: list[dict[str, Any]], **options: Any) -> None:
+            real(store, fresh, views, now, records, **options)
+            lease = fresh["lease"]
+            saved.extend((item["expires_at"], lease["expires_at"], seconds_between(lease["acquired_at"], lease["expires_at"]))
+                         for item in records if item.get("event") == "lease_taken")
+
+        with mock.patch.object(LocalStore, "_commit", commit):
+            self.note(self.engine(session="session-one").start(
+                {"text": REQUEST, "simulate": True, "project": "demo-lease"}))  # an agent surveys next
+            self.clock.advance(leases_module.AGENT_SECONDS + 1)
+            self.assertEqual(self.note(self.engine(session="session-two").resume()).action["action"], "SURVEY")
+            self.clock.advance(leases_module.AGENT_SECONDS + 1)
+            later = self.note(self.engine(session="session-one").submit("SURVEY", self.state()["revision"], survey_payload()))
+            self.assertEqual(later.action["action"], "ASK_OWNER")  # the owner answers next: no agent
+        self.assertEqual([item[2] >= leases_module.AGENT_SECONDS for item in saved], [True, True, False])
+        for said, stored, _ in saved:
+            self.assertEqual(said, stored)
+        self.assertEqual([item["expires_at"] for item in self.events("lease_taken")], [item[1] for item in saved])
+
+    def test_a_lease_is_entered_once_by_the_save_that_stores_it_first(self) -> None:
+        """An Implementer's result came after the lease had ended: ``submit`` took the lease, the handler put it on record
+        before it changed the work tree, and the journal got two entries of one generation. The second named an end
+        its save did not store, by as much as the commit took."""
+        for slow, generations in ((0, [1, 2]), (90, [1, 2]), (leases_module.DEFAULT_SECONDS + 100, [1, 2, 3])):
+            with self.subTest(the_commit_takes=slow):
+                self.setUp()
+                result = self.to_implement()
+                write(Path(result.action["inputs"]["worktree"]) / "app.py", APP + BYE)
+                self.clock.advance(leases_module.AGENT_SECONDS + 5)
+                engine, saved, real = self.engine(), [], LocalStore._commit
+                commit_result = engine._commit_result
+
+                def slowly(*args: Any, **options: Any) -> Any:
+                    self.clock.advance(slow)
+                    return commit_result(*args, **options)
+
+                def commit(store: Any, fresh: dict[str, Any], views: Any, now: str, records: list[dict[str, Any]],
+                           **options: Any) -> None:
+                    real(store, fresh, views, now, records, **options)
+                    saved.extend((item["generation"], item["expires_at"], fresh["lease"]["generation"],
+                                  fresh["lease"]["expires_at"]) for item in records if item.get("event") == "lease_taken")
+
+                engine._commit_result = slowly  # type: ignore[method-assign]
+                with mock.patch.object(LocalStore, "_commit", commit):
+                    later = self.note(engine.submit("IMPLEMENT", result.action["expected_revision"],
+                                                    json.dumps({"summary": "bye was added"})))
+                self.assertEqual(later.action["action"], "REVIEW")
+                # One entry for each lease that was taken, and none twice. A lease that ended while the commit
+                # was made is another one when it is taken again, with an entry of its own.
+                self.assertEqual([item["generation"] for item in self.events("lease_taken")], generations)
+                self.assertEqual([item[0] for item in saved], generations[1:])
+                for said_generation, said, stored_generation, stored in saved:
+                    self.assertEqual((said_generation, said), (stored_generation, stored))
+                self.assertEqual(self.state()["lease"]["generation"], generations[-1])
+
+    def test_a_lease_taken_again_by_the_next_command_has_an_entry_of_its_own(self) -> None:
+        result = self.to_implement()
+        write(Path(result.action["inputs"]["worktree"]) / "app.py", APP + BYE)
+        for number, (name, payload) in enumerate((("IMPLEMENT", {"summary": "bye was added"}), ("REVIEW", None))):
+            self.clock.advance(leases_module.AGENT_SECONDS + 5)
+            action = self.engine().step().action
+            self.assertEqual(action["action"], name)
+            taken = self.events("lease_taken")
+            # The session that comes back takes the lease with the step that shows the action: once.
+            self.assertEqual([item["generation"] for item in taken], list(range(1, number + 3)))
+            self.assertEqual(taken[-1]["expires_at"], self.state()["lease"]["expires_at"])
+            if payload is not None:
+                self.note(self.engine().submit(name, action["expected_revision"], json.dumps(payload)))
+                self.assertEqual(len(self.events("lease_taken")), number + 2)
 
     def test_a_limit_recorded_from_a_terminal_ends_the_lease_of_the_stopped_session(self) -> None:
         """P7 found it live: the session a usage limit stopped cannot give its lease back itself."""
@@ -521,7 +739,7 @@ class LeaseTest(Scenario):
         # The result of the action issued before the limit is still taken, once, and the run is given back.
         taken = self.note(self.engine(session="session-one").submit(
             "SURVEY", result.action["expected_revision"], survey_payload()))
-        self.assertEqual((taken.action["action"], taken.state["wait"]), ("NONE", "WAIT_LIMIT"))
+        self.assertEqual((taken.action["action"], taken.state["wait"]), ("NONE", "NEEDS_OWNER"))  # the questions first
         self.assertIsNone(self.state()["lease"]["owner"])
         self.assertEqual(self.note(self.engine(session="session-two").resume()).action["action"], "ASK_OWNER")
 

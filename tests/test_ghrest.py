@@ -49,6 +49,8 @@ class Server:
         self.runner = FakeRunner()
         self.routes: dict[tuple[str, str], Any] = {}
         self.runner.on(is_gh_api, self._reply)
+        # Most callers may not read whether Actions are switched on.
+        self.add("GET", "actions/permissions", gh_reply(403, {"message": "Resource not accessible by integration"}))
 
     def add(self, method: str, path: str, reply: Any) -> "Server":
         self.routes[(method, f"{BASE}/{path}" if path else BASE)] = reply
@@ -100,6 +102,12 @@ class PullTest(unittest.TestCase):
         self.assertIsNone(pull.mergeable)
         self.assertEqual((pull.mergeable_state, pull.head_repo, pull.base_repo, pull.author),
                          ("unknown", "octo/demo", "octo/demo", "octo-dev"))
+
+    def test_who_merged_a_pull_request_is_read_from_it(self) -> None:
+        for said, wanted in (({"login": "maria"}, "maria"), (None, None)):
+            merged = pull_json(state="closed", merged=True, merge_commit_sha=OTHER_SHA, merged_by=said)
+            server = Server().add("GET", "pulls/7", gh_reply(200, merged))
+            self.assertEqual(server.github.get_pull(7).merged_by, wanted)
 
     def test_a_merged_pull_request_and_a_deleted_head_repository(self) -> None:
         merged = pull_json(state="closed", merged=True, merge_commit_sha=OTHER_SHA, mergeable_state="unknown")
@@ -346,16 +354,51 @@ def run_json(run_id: int, name: str, status: str = "completed", conclusion: str 
             "app": {"id": app, "slug": "github-actions"}, "started_at": "2030-01-01T00:00:00Z", "completed_at": None}
 
 
+class MovingListTest(unittest.TestCase):
+    def test_a_list_that_changed_between_its_pages_is_not_read_as_whole(self) -> None:
+        """A failed run that comes up after the first page moves one entry to the second: it is read twice."""
+        before = [run_json(number, f"job {number}") for number in range(100, 0, -1)]
+        after = [run_json(101, "job 101", conclusion="failure"), *before]
+
+        def pages(argv: Sequence[str]) -> Any:
+            page = int(gh_query(argv)["page"])
+            listed = before if page == 1 else after
+            return gh_reply(200, {"total_count": len(listed), "check_runs": listed[(page - 1) * 100:page * 100]})
+
+        server = Server().add("GET", f"commits/{HEAD_SHA}/check-runs", pages)
+        with self.assertRaises(errors.MalformedResponse):
+            server.github.list_check_runs(HEAD_SHA)
+        self.assertEqual(len(server.runner.calls), 2)
+
+    def test_a_workflow_that_was_switched_off_is_known_by_its_path(self) -> None:
+        listed = [{"id": 1, "name": "CI", "path": ".github/workflows/ci.yml", "state": "active"},
+                  {"id": 2, "name": "Old", "path": ".github/workflows/old.yml", "state": "disabled_manually"},
+                  {"id": 3, "name": "Gone", "path": ".github/workflows/gone.yml", "state": "deleted"}]
+        server = Server().add("GET", "actions/workflows", gh_reply(200, {"total_count": 3, "workflows": listed}))
+        server.add("GET", "environments", gh_reply(200, {"total_count": 0, "environments": []}))
+        server.add("GET", "deployments", gh_reply(200, []))
+        for reply, enabled in ((gh_reply(200, {"enabled": False}), False), (gh_reply(200, {"enabled": True}), True),
+                               (gh_reply(403, {"message": "Resource not accessible"}), None),
+                               (gh_reply(404, {"message": "Not Found"}), None)):
+            server.add("GET", "actions/permissions", reply)
+            self.assertIs(server.github.automation().actions_enabled, enabled)
+        found = server.github.automation()
+        self.assertEqual((found.workflows, found.workflow_paths, found.disabled_paths),
+                         (("CI",), (".github/workflows/ci.yml",), (".github/workflows/old.yml",)))
+
+
 class ResultsTest(unittest.TestCase):
-    def test_the_latest_run_of_a_check_wins(self) -> None:
+    def test_every_run_of_a_check_is_a_result_of_its_own(self) -> None:
         runs = [run_json(10, "tests", conclusion="failure"), run_json(12, "tests"), run_json(11, "lint", status="in_progress", conclusion=None),
                 run_json(13, "tests", conclusion="failure", app=99)]
         server = Server().add("GET", f"commits/{HEAD_SHA}/check-runs", gh_reply(200, {"total_count": 4, "check_runs": runs}))
         found = server.github.list_check_runs(HEAD_SHA)
         self.assertEqual([(run.name, run.id, run.status, run.conclusion, run.app_id) for run in found], [
-            ("lint", 11, "in_progress", None, 15368), ("tests", 12, "completed", "success", 15368),
+            ("lint", 11, "in_progress", None, 15368), ("tests", 10, "completed", "failure", 15368), ("tests", 12, "completed", "success", 15368),
             ("tests", 13, "completed", "failure", 99),
         ])
+        # Without the filter GitHub leaves out runs it takes for replaced.
+        self.assertEqual(gh_query(server.runner.calls[0].argv)["filter"], "all")
 
     def test_a_run_of_another_commit_or_a_short_list_is_not_a_result(self) -> None:
         cases = {
@@ -414,6 +457,24 @@ class ResultsTest(unittest.TestCase):
 
 def branch_json(protected: Any) -> dict[str, Any]:
     return {"name": "main", "commit": {"sha": BASE_SHA}, "protected": protected}
+
+
+class MergeMethodRulesTest(unittest.TestCase):
+    def methods(self, *named: Any) -> Any:
+        rules = [{"type": "pull_request", "parameters": {"required_approving_review_count": 0, **(
+            {} if item is None else {"allowed_merge_methods": item})}} for item in named]
+        server = Server().add("GET", "rules/branches/main", gh_reply(200, rules))
+        server.add("GET", "branches/main", gh_reply(200, branch_json(False)))
+        return server.github.branch_rules("main").merge_methods
+
+    def test_every_rule_that_applies_has_to_allow_a_method(self) -> None:
+        """F25: ``allowed_merge_methods`` of the rulesets, as GitHub documents the parameter."""
+        self.assertIsNone(self.methods(None))
+        self.assertEqual(self.methods(["squash", "rebase"]), ("squash", "rebase"))
+        self.assertEqual(self.methods(["merge", "squash", "rebase"], None, ["merge", "squash"]), ("merge", "squash"))
+        self.assertEqual(self.methods(["squash"], ["rebase"]), ())
+        with self.assertRaises(errors.MalformedResponse):
+            self.methods("squash")
 
 
 class RulesTest(unittest.TestCase):

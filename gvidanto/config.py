@@ -29,16 +29,29 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterator, Mapping
 
-from gvidanto import models, paths, proc
+from gvidanto import locks, models, paths, proc, writing, zones
 from gvidanto.clock import Clock, is_time, parse_time, utc_now
 from gvidanto.risk import RISKS
 from gvidanto.errors import GvidantoError, ToolMissing, ToolTimeout, UsageError, ValidationError
-from gvidanto.state import LOOP_BOUNDS, LOOP_DEFAULTS, MERGE_METHODS, TARGET_CHECKS
-from gvidanto.textutil import dump_json, replace_file, sha256_bytes, sha256_text
+from gvidanto.state import (
+    HISTORY_DEFAULTS,
+    HISTORY_DETAILS,
+    LOOP_BOUNDS,
+    LOOP_DEFAULTS,
+    MERGE_METHODS,
+    PLAN_MODES,
+    RETENTION_BOUNDS,
+    TARGET_CHECKS,
+    UPDATE_METHODS,
+    WORKFLOW_BOUNDS,
+    WORKFLOW_DEFAULTS,
+    workflow_problems,
+)
+from gvidanto.textutil import dump_json, sha256_bytes, sha256_text
 
 #: The newest schema of a layer file this version reads. A file is written in the oldest schema that has all its
 #: keys, so settings an earlier version knows stay readable for it.
-SCHEMA = 2
+SCHEMA = 3
 USER_FILE = "config.json"
 PROJECTS_DIR = "projects"
 LOCK_NAME = "config.lock"
@@ -47,7 +60,7 @@ HOME_VARIABLE = "GVIDANTO_CONFIG_HOME"
 
 #: The largest layer file that is read. A real one is a few hundred bytes.
 MAX_FILE_BYTES = 64 * 1024
-#: A lock older than this was left behind by a writer that died.
+#: A lock whose writer cannot be asked (``gvidanto.locks``) and that is older than this was left behind.
 LOCK_STALE_SECONDS = 60.0
 #: How long a writer waits for another one before it gives up with ``CONFIG_CONFLICT``.
 LOCK_WAIT_SECONDS = 15.0
@@ -111,8 +124,19 @@ SPEC: dict[str, tuple[str, Any]] = {
     "recovery.auto": ("switch", None),
     "recovery.max_attempts": ("number", models.RECOVERY_BOUNDS["max_attempts"]),
     "recovery.cooldown_minutes": ("number", models.RECOVERY_BOUNDS["cooldown_minutes"]),
+    "recovery.intervals": ("minutes", (models.INTERVAL_BOUNDS, models.INTERVALS_MOST)),
+    "recovery.long_interval_minutes": ("number", models.RECOVERY_BOUNDS["long_interval_minutes"]),
+    "recovery.max_wait_days": ("number", models.RECOVERY_BOUNDS["max_wait_days"]),
+    "recovery.reset_margin_minutes": ("number", models.RECOVERY_BOUNDS["reset_margin_minutes"]),
+    "plan.mode": ("choice", PLAN_MODES),
+    "plan.review": ("switch", None),
     "workflow.merge_method": ("choice", _MERGE),
     "workflow.target_checks": ("choice", TARGET_CHECKS),
+    "workflow.auto_update": ("switch", None),
+    "workflow.update_method": ("choice", UPDATE_METHODS),
+    "workflow.max_updates": ("number", WORKFLOW_BOUNDS["max_updates"]),
+    "workflow.auto_recover": ("switch", None),
+    "workflow.max_recoveries": ("number", WORKFLOW_BOUNDS["max_recoveries"]),
     **{f"limits.{name}": ("number", bounds) for name, bounds in LOOP_BOUNDS.items()},
     "review.routing": ("choice", models.ROUTINGS),
     "review.prefer_different": ("switch", None),
@@ -122,12 +146,35 @@ SPEC: dict[str, tuple[str, Any]] = {
     "review.minor_rounds": ("number", models.REVIEW_BOUNDS["minor_rounds"]),
     "review.suggestions": ("choice", models.SUGGESTION_WORDS),
     "review.style": ("choice", models.STYLE_WORDS),
+    "expert.effort": ("choice", models.EFFORTS),
+    "expert.specialization": ("choice", models.SPECIALIZATIONS),
+    "expert.prefer_different": ("switch", None),
+    "expert.max_per_dispute": ("number", models.EXPERT_BOUNDS["max_per_dispute"]),
+    "expert.experiments": ("switch", None),
+    "expert.experiment_minutes": ("number", models.EXPERT_BOUNDS["experiment_minutes"]),
     "reports.detail": ("choice", models.REPORT_DETAILS),
     "reports.model_switches": ("switch", None),
     "reports.recovery_time": ("switch", None),
+    "reports.timezone": ("choice", zones.CHOICES),
+    "history.retention_days": ("number", RETENTION_BOUNDS),
+    "history.detail": ("choice", HISTORY_DETAILS),
 }
 KEYS = tuple(SPEC)
 REVIEW_KEYS = tuple(key for key in KEYS if key.startswith("review."))
+EXPERT_KEYS = tuple(key for key in KEYS if key.startswith("expert."))
+#: The keys version 0.5.0 added: a layer that sets one of them is written in schema 3.
+KEYS_SINCE_3: frozenset[str] = frozenset({
+    "plan.mode", "plan.review",
+    "recovery.intervals", "recovery.long_interval_minutes", "recovery.max_wait_days", "recovery.reset_margin_minutes",
+    *(f"workflow.{name}" for name in WORKFLOW_DEFAULTS),
+    *EXPERT_KEYS, "reports.timezone", "history.retention_days", "history.detail",
+})
+#: How a limit without a reset time is tried again: the intervals, or the one waiting time and count of the
+#: versions before 0.5.0. The higher layer that sets one of either group decides, and within one layer the
+#: intervals do, so that settings saved for an earlier version keep their meaning.
+INTERVAL_KEYS = ("recovery.intervals", "recovery.long_interval_minutes", "recovery.max_wait_days")
+FIXED_KEYS = ("recovery.max_attempts", "recovery.cooldown_minutes")
+_RANK = {"default": 0, "derived": 0, "user": 1, "project": 2, "run": 3}
 
 #: The value of every key when no layer sets it. ``None``: not set (no strict model). The role lists hold in
 #: the automatic mode only: with an order of the owner a role without a list of its own inherits that order.
@@ -140,14 +187,25 @@ DEFAULTS: dict[str, Any] = {
     "recovery.auto": models.RECOVERY_DEFAULTS["auto"],
     "recovery.max_attempts": models.RECOVERY_DEFAULTS["max_attempts"],
     "recovery.cooldown_minutes": models.RECOVERY_DEFAULTS["cooldown_minutes"],
+    "recovery.intervals": list(models.RECOVERY_DEFAULTS["intervals"]),
+    "recovery.long_interval_minutes": models.RECOVERY_DEFAULTS["long_interval_minutes"],
+    "recovery.max_wait_days": models.RECOVERY_DEFAULTS["max_wait_days"],
+    "recovery.reset_margin_minutes": models.RECOVERY_DEFAULTS["reset_margin_minutes"],
+    "plan.mode": PLAN_MODES[0],
+    "plan.review": True,
     "workflow.merge_method": AUTO,
     "workflow.target_checks": TARGET_CHECKS[0],
+    **{f"workflow.{name}": value for name, value in WORKFLOW_DEFAULTS.items()},
     **{f"limits.{name}": value for name, value in LOOP_DEFAULTS.items()},
     **{f"review.{name}": value for name, value in models.REVIEW_DEFAULTS.items()},
     **{key: list(models.TIER_DEFAULTS[name]) for name, key in TIER_KEYS.items()},
+    **{f"expert.{name}": value for name, value in models.EXPERT_DEFAULTS.items()},
     "reports.detail": models.REPORT_DEFAULTS["detail"],
     "reports.model_switches": models.REPORT_DEFAULTS["model_switches"],
     "reports.recovery_time": models.REPORT_DEFAULTS["recovery_time"],
+    "reports.timezone": zones.CHOICES[0],
+    "history.retention_days": HISTORY_DEFAULTS["retention_days"],
+    "history.detail": HISTORY_DEFAULTS["detail"],
 }
 
 #: The numbered menu of the first screen: number -> (title, key, fixed value or None, hint).
@@ -169,9 +227,12 @@ ADVANCED_KEYS = tuple(
 )
 
 ADVANCED_SUMMARY = (
-    "roles.<role> (" + ", ".join(models.ROLES) + "), models.return_preferred, recovery.max_attempts, "
-    "recovery.cooldown_minutes, workflow.target_checks, limits.same_error, limits.fix_rounds, "
-    "limits.after_analysis, " + ", ".join(REVIEW_KEYS) + ", reports.model_switches, reports.recovery_time"
+    "roles.<role> (" + ", ".join(models.ROLES) + "), models.return_preferred, recovery.intervals, "
+    "recovery.long_interval_minutes, recovery.max_wait_days, recovery.reset_margin_minutes, recovery.max_attempts, "
+    "recovery.cooldown_minutes, plan.mode, plan.review, workflow.target_checks, "
+    + ", ".join(f"workflow.{name}" for name in WORKFLOW_DEFAULTS) + ", limits.same_error, limits.fix_rounds, "
+    "limits.after_analysis, " + ", ".join((*REVIEW_KEYS, *EXPERT_KEYS)) + ", reports.model_switches, "
+    "reports.recovery_time, reports.timezone, history.retention_days, history.detail"
 )
 
 _RIGHTS_NOTE = (
@@ -196,6 +257,11 @@ _REVIEW_NOTE = (
     "reviews; every review reads the whole change. No setting lets a critical, major, security, rights, data-loss or "
     "required-criterion finding pass, and reaching a limit never approves anything."
 )
+_EXPERT_NOTE = (
+    "expert.effort is a request: the Manager passes it on where the host lets it choose the effort of a subagent, and "
+    "says so where it does not. An expert's experiment runs an agreed check only, in a copy that is proven to be cut "
+    "off from the network and from your files; where that cannot be proven, experts only read."
+)
 _MANAGER_NOTE = (
     "roles.manager: Gvidanto cannot switch the model of the Manager's session; the list is used to tell you when "
     "the session runs on another model"
@@ -214,6 +280,9 @@ def expected(key: str) -> str:
         return "one of " + ", ".join(models.ALIASES)
     if kind == "switch":
         return "on or off"
+    if kind == "minutes":
+        (low, high), most = detail
+        return f"1 to {most} whole numbers from {low} to {high}, separated by commas"
     return f"a whole number from {detail[0]} to {detail[1]}"
 
 
@@ -231,6 +300,8 @@ def _typed_problem(key: str, value: Any) -> str | None:
         good = isinstance(value, str) and value in models.ALIASES
     elif kind == "switch":
         good = isinstance(value, bool)
+    elif kind == "minutes":
+        good = models.is_intervals(value)
     else:
         good = isinstance(value, int) and not isinstance(value, bool) and detail[0] <= value <= detail[1]
     return None if good else f"{key}: expected {expected(key)}"
@@ -264,6 +335,12 @@ def parse_value(key: str, text: Any) -> Any:
         if word not in _SWITCH:
             raise problem
         return word == "on"
+    if kind == "minutes":
+        parts = word.split(",")
+        found = [int(part) for part in parts if part.isdigit() and len(part) <= 6]
+        if len(found) != len(parts) or not models.is_intervals(found):
+            raise problem
+        return found
     if not word.isdigit() or len(word) > 6 or not detail[0] <= int(word) <= detail[1]:
         raise problem
     return int(word)
@@ -282,7 +359,7 @@ def format_value(value: Any) -> str:
     if isinstance(value, bool):
         return "on" if value else "off"
     if isinstance(value, list):
-        return ",".join(value)
+        return ",".join(map(str, value))
     return str(value)
 
 
@@ -338,6 +415,9 @@ def home(env: Mapping[str, str] | None = None) -> Path:
     return user_home / ".config" / "gvidanto"
 
 
+_NO_REPOSITORY = "not a Git repository"
+
+
 def _git_facts(project: Path, runner: proc.Runner) -> tuple[str | None, dict[str, str] | None, str | None]:
     """The real path of the Git top level, the identity of the project, and why there is none."""
     from gvidanto.ghapi import RepoRef
@@ -352,7 +432,7 @@ def _git_facts(project: Path, runner: proc.Runner) -> tuple[str | None, dict[str
     except (ToolTimeout, GvidantoError, OSError):
         return None, None, "Git could not be asked"
     if not top:
-        return None, None, "not a Git repository"
+        return None, None, _NO_REPOSITORY
     top = os.path.realpath(top)
     if url:
         try:
@@ -401,6 +481,8 @@ class Layer:
     digest: str | None = None
     note: str | None = None
     remedy: str | None = None
+    #: For an orphaned override: whether other clones of the repository it was saved for may still use it.
+    shared: bool = False
 
     @property
     def applied(self) -> bool:
@@ -575,7 +657,7 @@ def _orphan(place: "_Place") -> Layer | None:
                 "origin was added, changed or renamed since); it no longer applies, and the defaults are not "
                 "taken in its place"
             ],
-            remedy=_reset_remedy("project", again=True),
+            remedy=_reset_remedy("project", again=True), shared=value["identity"]["kind"] == "remote",
         )
     return None
 
@@ -609,8 +691,14 @@ def _place(project: Path, config_home: Path | None, runner: proc.Runner, plugin_
         return _Place(None, identity, no_project, "the settings directory must be an absolute path", top, True)
     root = plugin_root if plugin_root is not None else paths.plugin_root()
     refused = None
-    if paths.is_inside(found, top or project) or paths.is_inside(found, project):
-        refused = "the settings directory lies inside the project; settings are kept outside it"
+    # A directory outside Git, such as the home directory, is no project: the owner's own preferences are
+    # looked at and changed from there although they lie below it (F39).
+    around = [item for item in (top, project if no_project != _NO_REPOSITORY else None) if item is not None]
+    if any(paths.is_inside(found, item) for item in around):
+        refused = (
+            "the settings directory lies inside the project; settings are kept outside it. Where the home directory "
+            "itself is a Git repository, run this command from another directory"
+        )
     elif paths.is_inside(found, root):
         refused = "the settings directory lies inside the plugin; settings are kept outside it"
     return _Place(found, identity, no_project, refused, top)
@@ -668,6 +756,7 @@ class Resolved:
         strict = values["models.mode"] == "strict"
         return {
             "review": self.review(),
+            "expert": {name: values[f"expert.{name}"] for name in models.EXPERT_DEFAULTS},
             "models": {
                 "mode": values["models.mode"],
                 "priority": list(values["models.priority"]),
@@ -677,9 +766,17 @@ class Resolved:
                 role: None if strict or values[f"roles.{role}"] is None else list(values[f"roles.{role}"])
                 for role in models.ROLES
             },
-            "recovery": {name: values[f"recovery.{name}"] for name in models.RECOVERY_DEFAULTS},
+            "recovery": {
+                **{name: values[f"recovery.{name}"] for name in models.RECOVERY_DEFAULTS},
+                "intervals": None if self.fixed_recovery() else list(values["recovery.intervals"]),
+            },
             "reports": {name: values[f"reports.{name}"] for name in models.REPORT_DEFAULTS},
         }
+
+    def fixed_recovery(self) -> bool:
+        """Whether an unknown reset is tried the way of the versions before 0.5.0, because the owner set that."""
+        ranks = [max(_RANK[self.origins[key]] for key in keys) for keys in (FIXED_KEYS, INTERVAL_KEYS)]
+        return ranks[0] > ranks[1]
 
     def tier_orders(self) -> dict[str, tuple[list[str], str]]:
         """The order of the Reviewer for each risk, with where it comes from (``models.TIER_BASES``).
@@ -721,8 +818,25 @@ class Resolved:
         found = self.values["workflow.merge_method"]
         return None if found == AUTO else found
 
+    def planning(self) -> dict[str, Any]:
+        """How a new run reads and checks its plan, and whether the run itself named the mode."""
+        return {"mode": self.values["plan.mode"], "review": self.values["plan.review"],
+                "explicit": self.origins["plan.mode"] == "run"}
+
     def target_checks(self) -> str:
         return self.values["workflow.target_checks"]
+
+    def workflow(self) -> dict[str, Any]:
+        """How a new run updates its phase branches and tries a technical fault again (``state["workflow"]``)."""
+        return {name: self.values[f"workflow.{name}"] for name in WORKFLOW_DEFAULTS}
+
+    def timezone(self) -> str | None:
+        """The zone the owner's settings name for a run (``state["timezone"]``); ``None`` leaves it open."""
+        return {"utc": "UTC", zones.LOCAL: zones.LOCAL}.get(self.values["reports.timezone"])
+
+    def history(self) -> dict[str, Any]:
+        """How the history of a run is kept (``state["history"]``). Where it goes is no setting: it is a consent."""
+        return {"retention_days": self.values["history.retention_days"], "detail": self.values["history.detail"]}
 
     def loop(self) -> dict[str, int]:
         return {name: self.values[f"limits.{name}"] for name in LOOP_DEFAULTS}
@@ -832,6 +946,20 @@ def resolve(
     return Resolved(values, origins, problems, layers)
 
 
+def builtin(project: Path, explicit: dict[str, Any] | None = None) -> Resolved:
+    """The built-in defaults and the options of one run, without looking for any settings of the owner.
+
+    For the offline demo, which behaves the same on every machine (F21).
+    """
+    values: dict[str, Any] = {key: (list(value) if isinstance(value, list) else value)
+                              for key, value in DEFAULTS.items()}
+    origins = {key: "default" for key in KEYS}
+    _apply(values, origins, _checked_explicit(dict(explicit) if explicit else None), "run")
+    _derive(values, origins)
+    return Resolved(values, origins, [], {name: Layer(name, None, "unavailable", note="not read here")
+                                          for name in LAYERS})
+
+
 def _derive(values: dict[str, Any], origins: dict[str, str]) -> None:
     """The values that follow from what the owner did set, where they set nothing."""
     if values["models.mode"] != AUTO:
@@ -843,6 +971,40 @@ def _derive(values: dict[str, Any], origins: dict[str, str]) -> None:
         # The first review, the fixes before the expert and the ones after: limits the owner chose for them,
         # also in an earlier version, stay reachable.
         values[MAX_ROUNDS], origins[MAX_ROUNDS] = needed, "derived"
+
+
+def without_effect(values: Mapping[str, Any], origins: Mapping[str, str]) -> list[str]:
+    """The settings somebody set that another setting leaves without any effect, each with the reason.
+
+    A value that is only never reached, or that shortens something nobody
+    set, is no conflict: :func:`coherence` notes it.
+    """
+    def chosen(key: str) -> bool:
+        return origins.get(key) in ("user", "project", "run")
+
+    found: list[str] = []
+
+    def add(keys: list[str], why: str) -> None:
+        if keys:
+            found.append(f"without effect: {', '.join(keys)} ({why})")
+
+    strict = values["models.mode"] == "strict"
+    if strict:
+        add([key for key in ROLE_KEYS if chosen(key)], "strict uses one model")
+    tiers = [key for key in TIER_KEYS.values() if chosen(key)]
+    if strict:
+        add(tiers, "strict uses one model")
+    elif chosen("roles.reviewer"):
+        add(tiers, "roles.reviewer is set and comes first")
+    elif values["review.routing"] == "fixed":
+        add(tiers, "review.routing is fixed")
+    most, fixes, after = values[MAX_ROUNDS], values["limits.fix_rounds"], values["limits.after_analysis"]
+    if most <= fixes:
+        add([key for key in ("limits.fix_rounds",) if chosen(key)], f"{MAX_ROUNDS} {most} ends a phase before it")
+    if after and most <= fixes + 1:
+        add([key for key in ("limits.after_analysis",) if chosen(key)],
+            f"{MAX_ROUNDS} {most} ends a phase before the expert's analysis")
+    return found
 
 
 def coherence(values: Mapping[str, Any], origins: Mapping[str, str]) -> list[str]:
@@ -878,20 +1040,7 @@ def coherence(values: Mapping[str, Any], origins: Mapping[str, str]) -> list[str
 
 
 def _create_exclusive(path: Path, data: bytes) -> bool:
-    try:
-        handle = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | _BINARY, 0o600)
-    except FileExistsError:
-        return False
-    try:
-        os.write(handle, data)
-    finally:
-        os.close(handle)
-    return True
-
-
-def _remove(path: Path) -> None:
-    with contextlib.suppress(FileNotFoundError):
-        os.unlink(path)
+    return writing.create(path, data, mode=0o600)
 
 
 def _bytes_of(path: Path) -> bytes | None:
@@ -903,8 +1052,10 @@ def _bytes_of(path: Path) -> bytes | None:
 
 
 def _stale(path: Path) -> bool:
+    """Whether the writer of a lock is gone: proven, or by the age of a lock nobody here can judge."""
     try:
-        return time.time() - os.lstat(path).st_mtime > LOCK_STALE_SECONDS
+        age = time.time() - os.lstat(path).st_mtime
+        return locks.left_behind(locks.fields_of(_bytes_of(path)), age, LOCK_STALE_SECONDS)
     except OSError:
         return False
 
@@ -922,6 +1073,7 @@ def _make_private(directory: Path) -> None:
     except OSError as error:
         raise ConfigError(
             REFUSED, f"the settings directory cannot be created ({error.strerror or type(error).__name__})"
+            + writing.advice(error)
         ) from None
 
 
@@ -937,7 +1089,7 @@ def _locked(config_home: Path) -> Iterator[None]:
     path = config_home / LOCK_NAME
     guard = config_home / LOCK_GUARD_NAME
     token = secrets.token_hex(8)
-    data = json.dumps({"pid": os.getpid(), "token": token}).encode("utf-8")
+    data = json.dumps({**locks.stamp(), "token": token}).encode("utf-8")
     deadline = time.monotonic() + LOCK_WAIT_SECONDS
     pause = 0.01
     while True:
@@ -945,48 +1097,45 @@ def _locked(config_home: Path) -> Iterator[None]:
             if _create_exclusive(path, data):
                 break
         except OSError as error:
+            if locks.in_the_way(path, error) and time.monotonic() < deadline:
+                time.sleep(pause)  # Windows: somebody reads or removes the file this moment
+                continue
             raise ConfigError(
-                REFUSED, f"the settings directory cannot be written ({error.strerror or type(error).__name__})"
+                REFUSED, f"the settings directory cannot be written ({error.strerror or type(error).__name__}); "
+                "nothing was changed" + writing.advice(error)
             ) from None
+        ours = locks.adopt(path, _bytes_of(path) or b"")
+        if ours is not None:
+            token = ours  # given back before, by this process, and something kept the file from being removed
+            break
         if _stale(path):
             seen = _bytes_of(path)
             if _create_exclusive(guard, data):
                 try:
                     if seen is not None and _bytes_of(path) == seen and _stale(path):
-                        _remove(path)
+                        locks.remove_if(path, seen)
                 finally:
-                    _remove(guard)
+                    locks.release(guard, token)
                 continue
-            if _stale(guard):
-                _remove(guard)
+            left = _bytes_of(guard)
+            if left is not None and _stale(guard):
+                locks.remove_if(guard, left)
         if time.monotonic() >= deadline:
             raise ConfigError(
-                CONFLICT, "another writer holds the lock of the settings; nothing was changed, try again"
+                CONFLICT, "another writer holds the lock of the settings; nothing was changed, try again. It was "
+                "taken by " + locks.describe(locks.fields_of(_bytes_of(path)))
             )
         time.sleep(pause)
         pause = min(pause * 2, 0.2)
     try:
         yield
     finally:
-        found = _bytes_of(path)
-        if found is not None and token.encode("utf-8") in found:
-            _remove(path)
+        locks.release(path, token)
 
 
 def _write_private(path: Path, text: str) -> None:
     """Replace ``path`` in one step with a file only its owner reads."""
-    temporary = path.with_name(f"{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
-    handle = os.open(temporary, os.O_CREAT | os.O_EXCL | os.O_WRONLY | _BINARY, 0o600)
-    try:
-        try:
-            os.write(handle, text.encode("utf-8"))
-            os.fsync(handle)
-        finally:
-            os.close(handle)
-        replace_file(temporary, path)
-    except BaseException:
-        _remove(temporary)
-        raise
+    writing.replace(path, text.encode("utf-8"), mode=0o600)
 
 
 @dataclass
@@ -1044,6 +1193,13 @@ def _open_layer(
         yield _peek(name, project, config_home, runner, plugin_root)
 
 
+def _oldest_schema(settings: Mapping[str, Any]) -> int:
+    """The oldest schema that has every key of ``settings``."""
+    if any(key in KEYS_SINCE_3 for key in settings):
+        return 3
+    return 2 if any(key in REVIEW_KEYS for key in settings) else 1
+
+
 def _store(write: _Write, settings: dict[str, Any], clock: Clock) -> int:
     """Save the settings of the layer; an empty layer has no file. Returns the new revision."""
     problems = _settings_problems(settings)
@@ -1053,12 +1209,12 @@ def _store(write: _Write, settings: dict[str, Any], clock: Clock) -> int:
     if trouble is not None or (sha256_bytes(again) if again is not None else None) != write.layer.digest:
         raise ConfigError(CONFLICT, "the settings changed while they were being written; nothing was changed, try again")
     if not settings:
-        _remove(write.path)
+        writing.remove(write.path)
         return 0
     revision = write.layer.revision + 1
     value: dict[str, Any] = {
-        "schema": SCHEMA if any(key in REVIEW_KEYS for key in settings) else 1, "revision": revision, "updated_at": clock(), "settings": {key: settings[key] for key in KEYS
-                                                                                  if key in settings},
+        "schema": _oldest_schema(settings), "revision": revision, "updated_at": clock(),
+        "settings": {key: settings[key] for key in KEYS if key in settings},
     }
     if write.name == "project":
         value["identity"] = dict(write.place.identity or {})
@@ -1069,7 +1225,8 @@ def _store(write: _Write, settings: dict[str, Any], clock: Clock) -> int:
         _write_private(write.path, dump_json(value))
     except OSError as error:
         raise ConfigError(
-            REFUSED, f"the settings file cannot be written ({error.strerror or type(error).__name__})"
+            REFUSED, f"the settings file cannot be written ({error.strerror or type(error).__name__}); nothing was "
+            "changed" + writing.advice(error)
         ) from None
     return revision
 
@@ -1121,6 +1278,17 @@ def _warnings(key: str, name: str, after: Resolved, changed: Mapping[str, Any]) 
         found.append("a sensitive change gets one review instead of two independent ones")
     if key in changed and (key in REVIEW_KEYS or key.startswith("limits.")):
         found += coherence(values, after.origins)
+    if key == "workflow.update_method" and changed.get(key) == "merge":
+        found.append("this is how a phase branch gets the changes of the target; the method of the final merge is "
+                     "workflow.merge_method")
+    if key in changed and key in FIXED_KEYS:
+        found.append(
+            "one fixed waiting time and count, as before 0.5.0, take the place of recovery.intervals for a limit "
+            "without a reset time" if after.fixed_recovery()
+            else f"without effect: {key} (recovery.intervals or a setting beside it comes first)"
+        )
+    if key in changed and key in INTERVAL_KEYS and after.fixed_recovery():
+        found.append(f"without effect: {key} (a higher layer sets the fixed rule of recovery.cooldown_minutes)")
     if key == "recovery.auto" and changed.get(key) is False:
         found.append("after a usage limit the run waits for your /gvidanto:resume")
     if name == "user":
@@ -1242,6 +1410,32 @@ def reset_key(
     return _change("reset", key, layer, Path(project), home, runner, plugin_root, clock, change)
 
 
+def _shared(layer: Layer) -> bool:
+    """Whether other checkouts may use this file: an override of a repository this checkout no longer names (F38).
+
+    The file belongs to the repository, not to this checkout: every clone
+    whose origin still names it goes on using it.
+    """
+    return layer.status == "orphaned" and layer.shared
+
+
+def _detach(path: Path, data: bytes) -> None:
+    """Take the name of this checkout out of an override that others may use; its settings stay as they are."""
+    value, problems = _parse_layer("project", data)
+    if value is None:
+        raise ConfigError(CONFLICT, "the settings changed while they were being reset; nothing was changed",
+                          problems=problems)
+    value.pop("checkout", None)
+    value["revision"] += 1
+    try:
+        _write_private(path, dump_json(value))
+    except OSError as error:
+        raise ConfigError(
+            REFUSED, f"the settings file cannot be written ({error.strerror or type(error).__name__}); nothing was "
+            "changed" + writing.advice(error)
+        ) from None
+
+
 def reset_layer(
     *,
     layer: str = "user",
@@ -1289,7 +1483,7 @@ def reset_layer(
     if confirm is None:
         result: dict[str, Any] = {
             "ok": True, "action": "reset-layer", "layer": layer, "path": str(seen.path), "preview": True,
-            "removed": False, "exists": found.digest is not None, "damaged": found.status not in ("ok", "absent"),
+            "removed": False, "detached": _shared(found), "exists": found.digest is not None, "damaged": found.status not in ("ok", "absent"),
             "state": found.status, "settings": dict(found.settings), "problems": list(found.problems),
             "token": found.digest[:16] if found.digest else None, "set_again": again,
         }
@@ -1301,10 +1495,14 @@ def reset_layer(
         data, trouble = _read_file(write.path)
         if trouble is not None or data is None or sha256_bytes(data) != found.digest:
             raise ConfigError(CONFLICT, "the settings changed while they were being removed; nothing was removed")
-        _remove(write.path)
+        detached = _shared(found)
+        if detached:
+            _detach(write.path, data)
+        else:
+            writing.remove(write.path)
         result = {
             "ok": True, "action": "reset-layer", "layer": layer, "path": str(write.path), "preview": False,
-            "removed": True, "exists": False, "damaged": found.status != "ok", "state": found.status,
+            "removed": not detached, "detached": detached, "exists": detached, "damaged": found.status != "ok", "state": found.status,
             "settings": dict(found.settings), "problems": [], "token": None, "command": None,
             "takes_effect": TAKES_EFFECT, "set_again": again,
         }
@@ -1342,6 +1540,14 @@ def review_text(review: Mapping[str, Any]) -> str:
     )
 
 
+def expert_text(expert: Mapping[str, Any]) -> str:
+    """The expert part of a policy snapshot in one line of the closed vocabulary."""
+    text = (f"effort {expert['effort']} (requested), specialization {expert['specialization']}, another model "
+            f"{format_value(expert['prefer_different'])}, at most {expert['max_per_dispute']} in a dispute, experiments "
+            f"{format_value(expert['experiments'])}")
+    return text + (f" (at most {expert['experiment_minutes']} min each)" if expert["experiments"] else "")
+
+
 def policy_line(policy: Mapping[str, Any]) -> str:
     """One line for a policy snapshot. Every part is of the closed vocabulary."""
     chosen = policy["models"]
@@ -1356,11 +1562,34 @@ def policy_line(policy: Mapping[str, Any]) -> str:
         text += "; roles: " + ", ".join(roles)
     if policy.get("review") is not None:
         text += "; reviews: " + review_text(policy["review"])
+    if policy.get("expert") is not None:
+        text += "; experts: " + expert_text(policy["expert"])
     recovery = policy["recovery"]
     text += "; automatic recovery " + format_value(recovery["auto"])
     if recovery["auto"]:
-        text += f" ({recovery['max_attempts']} attempts, {recovery['cooldown_minutes']} min apart)"
+        text += f" ({recovery_text(recovery)})"
     return text
+
+
+def workflow_text(workflow: Mapping[str, Any]) -> str:
+    """How a run updates its phase branches and tries a technical fault again, in words."""
+    text = "off" if not workflow["auto_update"] else (
+        f"on, by {workflow['update_method']}, {workflow['max_updates']} in a row before an expert looks")
+    again = "off" if not workflow["auto_recover"] else f"on, {workflow['max_recoveries']} attempts in a row"
+    return f"automatic update of a phase branch {text}; technical recovery {again}"
+
+
+def recovery_text(recovery: Mapping[str, Any]) -> str:
+    """When a usage limit without a reset time is tried again, and the margin after a recorded one."""
+    if models.fixed_rule(recovery):
+        text = f"{recovery['max_attempts']} attempts, {recovery['cooldown_minutes']} min apart"
+    else:
+        text = (
+            f"with no reset time after {', '.join(map(str, recovery['intervals']))} min, then every "
+            f"{recovery['long_interval_minutes']} min for at most {recovery['max_wait_days']} days"
+        )
+    margin = recovery["reset_margin_minutes"]
+    return text + (f"; {margin} min after a recorded reset" if margin else "")
 
 
 def _loop_text(limits: Mapping[str, Any]) -> str:
@@ -1379,13 +1608,14 @@ def _policy_parts(policy: Mapping[str, Any]) -> dict[str, tuple[Any, str]]:
     return {
         "models": (chosen, text),
         "roles": (policy["roles"], ", ".join(roles) if roles else "every role uses the order of the run"),
-        "recovery": (recovery, f"automatic {format_value(recovery['auto'])}; {recovery['max_attempts']} attempts, "
-                               f"{recovery['cooldown_minutes']} min apart"),
+        "recovery": (recovery, f"automatic {format_value(recovery['auto'])}; {recovery_text(recovery)}"),
         "reports": (reports, f"detail {reports['detail']}; model switches "
                              f"{format_value(reports['model_switches'])}; recovery time "
                              f"{format_value(reports['recovery_time'])}"),
         "reviews": (review, review_text(review) if review is not None
                     else "as before 0.4.0: the Reviewer's order, one review a round, no limit of rounds of its own"),
+        "experts": (policy.get("expert"), expert_text(policy["expert"]) if policy.get("expert") is not None
+                    else "as before 0.5.0: one expert, a second one only when the first could not decide"),
     }
 
 
@@ -1426,6 +1656,12 @@ def _differences(state: Mapping[str, Any], resolved: Resolved) -> list[dict[str,
     checks = request.get("target_checks")
     add("target checks", (checks, checks) if checks in TARGET_CHECKS else None,
         (resolved.target_checks(),) * 2)
+    if "workflow" in state:
+        updates = state["workflow"]
+        if updates is None:  # started by an earlier version: neither happens by itself
+            updates = {**WORKFLOW_DEFAULTS, "auto_update": False, "auto_recover": False}
+        add("updates", None if workflow_problems(updates) else (dict(updates), workflow_text(updates)),
+            (resolved.workflow(), workflow_text(resolved.workflow())))
     limits = state.get("loop_limits")
     good = isinstance(limits, dict) and set(limits) == set(LOOP_DEFAULTS) and all(
         isinstance(limits[name], int) and not isinstance(limits[name], bool)
@@ -1434,6 +1670,18 @@ def _differences(state: Mapping[str, Any], resolved: Resolved) -> list[dict[str,
     add("loop protection", (dict(limits), _loop_text(limits)) if good else None,
         (resolved.loop(), _loop_text(resolved.loop())))
     return found
+
+
+def _sources(store: Any, active: str) -> dict[str, str] | None:
+    """Which settings of the run were not built in, as the journal of its start names them; ``None`` when unknown."""
+    try:
+        event = next((item for item in store.events(active) if item.get("event") == "policy_recorded"), None)
+    except (GvidantoError, OSError):
+        return None
+    origins = event.get("origins") if event is not None else None
+    if not isinstance(origins, dict):
+        return None
+    return {key: origins[key] for key in KEYS if origins.get(key) in ("user", "project", "run")}
 
 
 def run_view(project: Path, resolved: Resolved, *, clock: Clock = utc_now) -> dict[str, Any]:
@@ -1457,7 +1705,7 @@ def run_view(project: Path, resolved: Resolved, *, clock: Clock = utc_now) -> di
     except Exception as error:  # noqa: BLE001 - the display never fails because of a run
         view["note"] = f"the run of this checkout cannot be read ({type(error).__name__}); see /gvidanto:status"
         return view
-    view = {"visible": True, "note": None}
+    view = {"visible": True, "note": None, "sources": _sources(store, active)}
     view["differences"] = _differences(state, resolved)
     view["differs"] = bool(view["differences"])
     now = clock()
@@ -1516,26 +1764,47 @@ def _group_lines(resolved: Resolved) -> list[str]:
             lines.append(f"                 {key}: {' > '.join(values[key])} {_tag(resolved, key)}{note}")
     recovery = "automatic after a usage limit: " + format_value(values["recovery.auto"])
     recovery += " " + _tag(resolved, "recovery.auto")
-    for key, label in (("recovery.max_attempts", "attempts"), ("recovery.cooldown_minutes", "minutes apart")):
+    fixed = resolved.fixed_recovery()
+    for key, label in (
+        ("recovery.intervals", "minutes between tries"), ("recovery.long_interval_minutes", "then every, in minutes"),
+        ("recovery.max_wait_days", "at most, in days"), ("recovery.reset_margin_minutes", "minutes after a reset"),
+        ("recovery.max_attempts", "attempts"), ("recovery.cooldown_minutes", "minutes apart"),
+    ):
         if resolved.origins[key] != "default":
-            recovery += f"; {label}: {values[key]} {_tag(resolved, key)}"
+            unused = key in INTERVAL_KEYS and fixed or key in FIXED_KEYS and not fixed
+            recovery += f"; {label}: {format_value(values[key])} {_tag(resolved, key)}"
+            recovery += " (without effect)" if unused else ""
     lines.append("Recovery         " + recovery)
     lines.append(
         "Workflow         merge method: " + values["workflow.merge_method"] + " "
         + _tag(resolved, "workflow.merge_method") + "; target checks: " + values["workflow.target_checks"] + " "
         + _tag(resolved, "workflow.target_checks")
     )
+    keys = [f"workflow.{name}" for name in WORKFLOW_DEFAULTS]
+    lines.append("Updates          " + workflow_text(resolved.workflow()) + " " + _tag(resolved, *keys))
     limits = [f"limits.{name}" for name in LOOP_DEFAULTS]
     lines.append(
         "Loop protection  " + ", ".join(f"{key.split('.')[1].replace('_', ' ')} {values[key]}" for key in limits)
         + " " + _tag(resolved, *limits)
     )
     lines += _review_lines(resolved)
+    if any(resolved.origins[key] != "default" for key in EXPERT_KEYS):  # else the Advanced list shows them
+        lines.append("Experts          " + "; ".join(
+            f"{key.split('.')[1].replace('_', ' ')}: {format_value(values[key])} {_tag(resolved, key)}"
+            for key in EXPERT_KEYS
+        ))
     reports = "detail: " + values["reports.detail"] + " " + _tag(resolved, "reports.detail")
     for key, label in (("reports.model_switches", "model switches"), ("reports.recovery_time", "recovery time")):
         if resolved.origins[key] != "default":
             reports += f"; {label}: {format_value(values[key])} {_tag(resolved, key)}"
+    if resolved.origins["reports.timezone"] != "default":
+        reports += f"; times: {values['reports.timezone']} {_tag(resolved, 'reports.timezone')}"
     lines.append("Reports          " + reports)
+    lines.append(
+        f"History          a finished run is kept {values['history.retention_days']} days "
+        f"{_tag(resolved, 'history.retention_days')}; detail: {values['history.detail']} "
+        f"{_tag(resolved, 'history.detail')}"
+    )
     return lines
 
 
@@ -1584,6 +1853,12 @@ def _run_lines(view: Mapping[str, Any]) -> list[str]:
     if not view["visible"]:
         return ["Active run: " + str(view["note"])]
     lines: list[str] = []
+    if view["sources"] is not None:
+        words = {"run": "the options of its start", "project": "your project override", "user": "your preference"}
+        given = [f"{word}: {', '.join(keys)}" for origin, word in words.items()
+                 if (keys := [key for key in KEYS if view["sources"].get(key) == origin])]
+        lines.append("Active run - where its settings came from: " + "; ".join([*given, "everything else is built in"
+                                                                                if given else "all are built in"]))
     if view["differs"]:
         lines.append("Active run - it keeps what it started with; a new run would differ in:")
         for item in view["differences"]:
@@ -1604,7 +1879,8 @@ def render_show(found: Mapping[str, Any], *, menu: bool) -> str:
     resolved: Resolved = found["resolved"]
     lines = [
         "Gvidanto settings - what the next run of this project would use",
-        "(in brackets where a value comes from: default, user = your preference, project = your override here)",
+        "(in brackets where a value comes from. The first of these that sets it decides: run = an option of the start,",
+        " project = your override here, user = your preference for every project, default = built in)",
         "",
         *_group_lines(resolved),
         "",
@@ -1728,7 +2004,7 @@ def advanced(
     lines += [
         "With an order of your own (models.priority) a role without a list inherits it. " + _MANAGER_NOTE + ".",
         *(f"Note: {item}" for item in coherence(resolved.values, resolved.origins)),
-        _REVIEW_NOTE, _NEXT_RUN_NOTE,
+        _REVIEW_NOTE, _EXPERT_NOTE, _NEXT_RUN_NOTE,
     ]
     return {"ok": True, "action": "advanced", "settings": entries, "text": "\n".join(lines) + "\n"}
 
@@ -1776,6 +2052,13 @@ def render_reset(result: Mapping[str, Any]) -> str:
         f" The override is gone: set it again for the project as it is now (config set KEY VALUE --{name})."
         if result.get("set_again") else ""
     )
+    if result.get("detached") and not result["preview"]:
+        return (
+            f"This checkout no longer refers to the override {result['path']}. The file stays with its settings for "
+            "other clones of the repository it was saved for. Takes effect: next run. No run, no schedule and not "
+            f"the other layer was touched. Set the override again for the project as it is now (config set KEY VALUE "
+            f"--{name}).\n"
+        )
     if result["removed"]:
         return (
             f"Removed the {name} layer ({result['path']}). Takes effect: next run. "
@@ -1784,13 +2067,19 @@ def render_reset(result: Mapping[str, Any]) -> str:
     if not result["exists"]:
         return f"The {name} layer has no file: there is nothing to reset.\n"
     lines = [f"Preview - resetting the {name} layer would remove {result['path']}:"]
+    if result.get("detached"):
+        lines = [
+            f"Preview - the override {result['path']} was saved for a repository this checkout no longer names. Other "
+            "clones of that repository may use it, so its settings stay; the reset only ends the reference of this "
+            "checkout to it:"
+        ]
     if result["damaged"]:
         lines.append("  the file is not applied as it is, and its content is not listed:")
         lines += [f"  - {problem}" for problem in result["problems"]]
     lines += [f"  {key} = {format_value(value)}" for key, value in result["settings"].items()]
     lines += [
         "Nothing was removed. No run, no schedule and not the other layer would be touched.",
-        f"To remove it, the owner confirms with: {result['command']}",
+        f"To {'reset' if result.get('detached') else 'remove'} it, the owner confirms with: {result['command']}",
     ]
     if result.get("set_again"):
         lines.append("Afterwards the override is set again for the project as it is now.")
@@ -1798,8 +2087,8 @@ def render_reset(result: Mapping[str, Any]) -> str:
 
 
 __all__ = [
-    "ADVANCED_KEYS", "ConfigError", "DEFAULTS", "KEYS", "LAYERS", "Layer", "MENU", "REVIEW_KEYS", "Resolved", "SCHEMA",
-    "SPEC", "TIER_KEYS", "coherence", "review_text",
+    "ADVANCED_KEYS", "ConfigError", "DEFAULTS", "EXPERT_KEYS", "KEYS", "LAYERS", "Layer", "MENU", "REVIEW_KEYS",
+    "Resolved", "SCHEMA", "SPEC", "TIER_KEYS", "builtin", "coherence", "without_effect", "review_text",
     "advanced", "diff", "expected", "format_value", "home", "parse_value", "policy_line", "project_file",
     "project_identity", "read_layers", "reset_key", "reset_layer", "resettable", "resolve", "run_view", "set_value",
     "show", "validate",

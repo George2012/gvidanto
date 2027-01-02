@@ -10,13 +10,15 @@ phase, the last one included, are known before the first phase starts
 from __future__ import annotations
 
 import re
-from typing import Any
+from typing import Any, Callable, Sequence
 
 from gvidanto import survey
+from gvidanto.criterion import DIRECTION
 from gvidanto.errors import StateError, ValidationError
 from gvidanto.gitio import is_branch_name
+from gvidanto.intake import SOFT
 from gvidanto.state import PERMISSION_KINDS, grant_for, is_phase_id, phase_branch
-from gvidanto.textutil import squeeze
+from gvidanto.textutil import squeeze as _squeezed
 
 #: Rounds of questions a run may have before it stops and says so.
 MAX_SURVEY_ROUNDS = 3
@@ -26,7 +28,13 @@ ORIGINS = ("source", "added")
 _PLAN_REQUIRED = {"goal", "phases"}
 _PLAN_OPTIONAL = {"included", "excluded", "assumptions", "coverage", "questions"}
 _PHASE_REQUIRED = {"id", "title", "result", "boundaries", "criteria"}
-_PHASE_OPTIONAL = {"depends_on", "checks", "permissions", "merge_conditions", "post_merge", "merge_method"}
+_PHASE_OPTIONAL = {
+    "depends_on", "checks", "permissions", "merge_conditions", "post_merge", "merge_method", "type", "subtasks",
+}
+#: What a phase changes, as the Planner declares it. The files Git reports decide in the end (``gvidanto.material``).
+PHASE_TYPES = ("code", "config", "docs", "translation", "images", "mixed")
+#: Types whose phase needs a command that checks it.
+AUTOMATED_TYPES = ("code", "config", "mixed")
 #: How GitHub may merge the pull request of a phase (``gvidanto.github.MERGE_METHODS``).
 MERGE_METHODS = ("merge", "squash", "rebase")
 _CRITERION_REQUIRED = {"id", "text"}
@@ -34,6 +42,11 @@ _CRITERION_OPTIONAL = {"mandatory", "origin"}
 _COVERAGE_KEYS = {"requirement", "phase", "criteria"}
 
 _AC_NUMBER = re.compile(r"^[1-9][0-9]{0,3}$")
+
+
+def squeeze(text: str) -> str:
+    """A text for a comparison: white space and the signs that only turn its direction do not count."""
+    return _squeezed(DIRECTION.sub("", text))
 
 
 def _is_text(value: Any) -> bool:
@@ -51,7 +64,7 @@ def _keys(problems: list[str], where: str, value: dict[str, Any], required: set[
 
 def _starts_with_id(text: str, identifier: str) -> bool:
     """Whether ``text`` begins with ``identifier`` as a whole word ("Q1: ...")."""
-    return re.match(rf"\s*{re.escape(identifier)}(?![0-9A-Za-z_])", text) is not None
+    return re.match(rf"\s*{re.escape(identifier)}(?![0-9A-Za-z_-]|\.[0-9])", text) is not None
 
 
 def rounds_exhausted(state: dict[str, Any], *, limit: int = MAX_SURVEY_ROUNDS) -> bool:
@@ -184,9 +197,19 @@ def _phase(
     method = item.get("merge_method")
     if "merge_method" in item and method not in MERGE_METHODS:
         problems.append(f"{where}.merge_method: expected one of {', '.join(MERGE_METHODS)}")
+    kind = item.get("type")
+    if "type" in item and kind not in PHASE_TYPES:
+        problems.append(f"{where}.type: expected one of {', '.join(PHASE_TYPES)}")
+    elif kind in AUTOMATED_TYPES and not checks and item.get("checks", []) == []:
+        problems.append(f"{where}.checks: a phase of the type {kind} needs at least one command that checks it")
+    subtasks = survey.text_list(item.get("subtasks", []), problems=problems, where=f"{where}.subtasks")
     if len(problems) != before or usable is None:
         return None
-    extra = {"merge_method": method} if "merge_method" in item else {}
+    extra: dict[str, Any] = {"merge_method": method} if "merge_method" in item else {}
+    if "type" in item:
+        extra["type"] = kind
+    if subtasks:
+        extra["subtasks"] = subtasks
     return {
         "id": usable,
         "title": item["title"].strip(),
@@ -220,8 +243,108 @@ def _source_stages(state: dict[str, Any]) -> list[dict[str, Any]]:
     return stages
 
 
-def _check_preservation(problems: list[str], stages: list[dict[str, Any]], raw_phases: list[Any]) -> None:
-    """A supplied plan keeps its stages, their order and their criteria."""
+def _quotes(source: str, text: Any) -> bool:
+    """Whether ``text`` stands word for word in ``source``."""
+    said = squeeze(text) if isinstance(text, str) else ""
+    return bool(said) and re.search(rf"(?<!\w){re.escape(said)}(?!\w)", squeeze(source)) is not None
+
+
+def unread(state: dict[str, Any]) -> list[dict[str, Any]]:
+    """The entries of the source nobody understood yet, which a plan has to answer by their names."""
+    return [item for item in state["detection"].get("unread") or [] if item["kind"] not in ("split", *SOFT)]
+
+
+def read_as_text(state: dict[str, Any]) -> list[dict[str, Any]]:
+    """The sections beside the stages that were read as text, what is in no stage, and the cells that are missing.
+
+    The Planner may take a phase from one; the check of the plan has to say what became of each.
+    """
+    return [item for item in state["detection"].get("unread") or [] if item["kind"] in SOFT]
+
+
+def _places(item: dict[str, Any], title: Any) -> list[tuple[int, bool]]:
+    """Where an entry holds a heading, an item, a row or a title with exactly these words: the line, and whether the
+    owner has to agree because the source leaves it out of the work."""
+    said = squeeze(title) if isinstance(title, str) else ""
+    return [(line, key == "barred") for key in ("names", "barred") for line, name in item.get(key, []) if name == said]
+
+
+#: The words an explicit yes begins with, in the languages of the module.
+_YES = frozenset("yes y ja sí si sim sì oui tak да так 是 是的 对 はい".split())
+
+
+def _owner_agreed(state: dict[str, Any], title: str) -> bool:
+    """Whether the owner said yes to a question of the Planner that names this phase: by an option or in words that
+    begin with yes. The last answer counts."""
+    own = {item["id"] for item in state["planning"]["asked"]}
+    agreed = False
+    for item in state["questions"]:
+        if item["kind"] != "product" or item["id"] in own or item["status"] != "resolved" or not _quotes(item["text"], title):
+            continue
+        answer = item["answer"]
+        option = next((option for option in item["options"] if option["id"] == answer["choice"]), None)
+        said = [option["id"], option["text"]] if option is not None else [answer["text"] or ""]
+        agreed = not answer["delegated"] and any(
+            (words := re.findall(r"[^\W\d_]+", text.casefold())) and words[0] in _YES for text in said)
+    return agreed
+
+
+def from_source(state: dict[str, Any], plan: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """The phases of a plan that are no stage of the supplied document but stand in it: the entry and the line of each."""
+    stages = {stage["id"] for stage in state["detection"].get("stages") or []}
+    entries = state["detection"].get("unread") or []
+    found = {}
+    for phase in plan["phases"] if state["mode"] == "PLAN" else []:
+        place = next(((item["id"], line) for item in entries for line, _ in _places(item, phase["title"])), None)
+        if phase["id"] not in stages and place is not None:
+            found[phase["id"]] = {"entry": place[0], "line": place[1]}
+    return found
+
+
+def source_text(state: dict[str, Any], phase: dict[str, Any]) -> str | None:
+    """What the supplied document says about a phase besides its title and its criteria, word for word."""
+    if state["mode"] != "PLAN":
+        return None
+    stage = next((stage for stage in state["detection"].get("stages") or [] if stage["id"] == phase["id"]), None)
+    if stage is not None:
+        return stage.get("text")
+    entry = from_source(state, {"phases": [phase]}).get(phase["id"])
+    return next((item["text"] for item in state["detection"]["unread"] if entry and item["id"] == entry["entry"]), None)
+
+
+def confirmed(state: dict[str, Any]) -> bool:
+    """Whether the owner confirmed the reading of the supplied plan. A run of an earlier version that had its plan already
+    has none."""
+    return (state["detection"].get("reading") or {}).get("confirmed") == "owner"
+
+
+def _names_it(title: str, source: str) -> bool:
+    """Whether a title is the one of the source, or its first part: "Harvest" of "Harvest. We pick the crop"."""
+    given, known = title.casefold().strip("*_` "), source.casefold().strip("*_` ")
+    return given == known or bool(given) and known.startswith(given) and re.match(r"[*_`]*\s*(?:[.:;,(\[/|–—]|-\s)", known[len(given):]) is not None
+
+
+def _out_of_place(line: int, before: list[dict[str, Any]], after: list[dict[str, Any]]) -> bool:
+    """Whether a phase taken from a line stands on the wrong side of a stage of the source."""
+    return any(stage.get("line", 0) > line for stage in before) or any(0 < stage.get("line", 0) < line for stage in after)
+
+
+def _check_preservation(
+    problems: list[str], stages: list[dict[str, Any]], raw_phases: list[Any], *, titles: bool = False,
+    unread: Sequence[dict[str, Any]] = (), called_text: Sequence[str] = (), agreed: Callable[[str], bool] = lambda title: False,
+    settled: bool = False,
+) -> None:
+    """A supplied plan keeps its stages, their order and their criteria; with ``titles`` (plan mode fixed) their names.
+
+    ``unread`` is what the module did not understand in the source. A phase
+    or a criterion the Planner takes from there word for word belongs to the
+    source as well; everything else that was not supplied is refused. What
+    the source leaves out of the work, and what the owner called text
+    (``called_text``), becomes no phase unless the owner ``agreed``.
+
+    ``settled``: the owner confirmed the reading of the source. Then its phases are the plan's, with their titles, and no other one
+    is added on any ground: only a new reading the owner confirms adds one.
+    """
     expected = [stage["id"] for stage in stages]
     by_id: dict[str, dict[str, Any]] = {}
     found: list[str] = []
@@ -236,16 +359,42 @@ def _check_preservation(problems: list[str], stages: list[dict[str, Any]], raw_p
                 "stages are not dropped, merged or renamed without the owner"
             )
     for identifier in found:
-        if identifier not in expected:
+        if identifier in expected:
+            continue
+        if settled:
+            problems.append(
+                f"stage {identifier}: the reading of the supplied plan has no such phase; when a line of it begins one, return a "
+                "question with phase_line and the number of that line, and the owner is shown the reading with it"
+            )
+            continue
+        title = by_id[identifier].get("title")
+        named = [(line, barred, "place" in item) for item in unread for line, barred in _places(item, title)]
+        name, at = squeeze(str(title)), found.index(identifier)
+        if named and (all(barred for _, barred, _ in named) or name in called_text) and not agreed(name):
+            problems.append(
+                f"stage {identifier}: {name!r} is no phase: "
+                + ("the owner called it text" if name in called_text else "the supplied plan leaves it out of the work")
+                + "; ask the owner about it by its name (questions, with the options yes and no) before you make a phase of it"
+            )
+        # The lines of another text have no order among these stages.
+        if named and all(not free and _out_of_place(line, [stage for stage in stages if stage["id"] in found[:at]],
+                                                    [stage for stage in stages if stage["id"] in found[at:]])
+                         for line, _, free in named):
+            problems.append(
+                f"stage {identifier}: out of order; {name!r} stands at line {named[0][0]} of the supplied text, so the phase "
+                "has its place among the stages there"
+            )
+        if not named and not agreed(name):
             problems.append(
                 f"stage {identifier}: the supplied plan has no such stage; "
                 "stages are not added, split or renamed without the owner"
             )
-    if sorted(found) == sorted(expected) and found != expected:
-        moved = next(have for have, want in zip(found, expected) if have != want)
+    kept = [identifier for identifier in found if identifier in expected]
+    if sorted(kept) == sorted(expected) and kept != expected:
+        moved = next(have for have, want in zip(kept, expected) if have != want)
         problems.append(
             f"stage {moved}: out of order; the supplied plan has {', '.join(expected)} "
-            f"and the plan has {', '.join(found)}"
+            f"and the plan has {', '.join(kept)}"
         )
 
     def texts(phase: dict[str, Any], origin: str | None) -> set[str]:
@@ -262,6 +411,12 @@ def _check_preservation(problems: list[str], stages: list[dict[str, Any]], raw_p
         phase = by_id.get(stage["id"])
         if phase is None:
             continue
+        name = squeeze(stage.get("title") or "")
+        if titles and name and squeeze(str(phase.get("title") or "")) != name:
+            problems.append(f"stage {stage['id']}: its title is {name!r}; the plan mode fixed keeps it as it is")
+        elif settled and name and not _names_it(squeeze(str(phase.get("title") or "")), name):
+            problems.append(f"stage {stage['id']}: its title in the supplied plan is {name!r}; keep it, or its words up to a sign "
+                            "that ends a part of it")
         wanted = [squeeze(entry) for entry in stage["criteria"]]
         for text in wanted:
             if text in texts(phase, "source"):
@@ -283,12 +438,21 @@ def _check_preservation(problems: list[str], stages: list[dict[str, Any]], raw_p
                     f"stage {stage['id']}: its criterion {text!r} is missing or reworded; copy it exactly"
                 )
         raw = phase.get("criteria")
+        for entry in raw if settled and isinstance(raw, list) else []:
+            if isinstance(entry, dict) and entry.get("mandatory") is False and (
+                    entry.get("origin") == "source" or squeeze(str(entry.get("text") or "")) in wanted):
+                problems.append(
+                    f"stage {stage['id']}: criterion {entry.get('id')!r} comes from the supplied plan and is mandatory; only the "
+                    "owner makes it optional, by a change of the plan"
+                )
         for entry in raw if isinstance(raw, list) else []:
             if (
                 isinstance(entry, dict)
                 and entry.get("origin") == "source"
                 and isinstance(entry.get("text"), str)
                 and squeeze(entry["text"]) not in wanted
+                and not any(item["kind"] == "criteria" and item["stage"] in (None, stage["id"])
+                            and _quotes(item["text"], entry["text"]) for item in unread)
             ):
                 problems.append(
                     f"stage {stage['id']}: criterion {entry.get('id')!r} has origin source, but the supplied "
@@ -296,8 +460,13 @@ def _check_preservation(problems: list[str], stages: list[dict[str, Any]], raw_p
                 )
 
 
-def validate_plan(obj: Any, *, state: dict[str, Any]) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
+def validate_plan(
+    obj: Any, *, state: dict[str, Any], keep_stages: bool = True
+) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
     """``(plan, [])`` for a valid plan, or ``(None, questions)`` for a new round.
+
+    ``keep_stages`` is false for a change of a plan only: what it does to
+    the stages of a supplied plan is then compared and approved.
 
     A result that carries questions asks them instead of planning: its plan
     body is ignored, and each question must give its reason. Every problem
@@ -317,6 +486,7 @@ def validate_plan(obj: Any, *, state: dict[str, Any]) -> tuple[dict[str, Any] | 
             where="plan.questions",
             require_reason=True,
             existing_ids=[item["id"] for item in state["questions"]],
+            lines=True,
         )
         if problems:
             raise ValidationError("the questions of the Planner are not valid", problems=problems)
@@ -396,8 +566,9 @@ def validate_plan(obj: Any, *, state: dict[str, Any]) -> tuple[dict[str, Any] | 
         for item in raw_coverage
         if isinstance(item, dict) and isinstance(item.get("requirement"), str)
     ]
+    own = {item["id"] for item in state["planning"]["asked"]}  # the module's questions about the plan itself
     for question in state["questions"]:
-        if question["kind"] != "product" or question["status"] != "resolved":
+        if question["kind"] != "product" or question["status"] != "resolved" or question["id"] in own:
             continue
         identifier = question["id"]
         if not any(_starts_with_id(text, identifier) for text in [*requirements, *excluded]):
@@ -411,8 +582,19 @@ def validate_plan(obj: Any, *, state: dict[str, Any]) -> tuple[dict[str, Any] | 
                 f"as an assumption that starts with {identifier}"
             )
 
-    if state["mode"] == "PLAN":
-        _check_preservation(problems, _source_stages(state), raw_phases if isinstance(raw_phases, list) else [])
+    for item in unread(state) if keep_stages else []:
+        if not any(_starts_with_id(text, item["id"]) for text in [*requirements, *excluded, *assumptions]):
+            problems.append(
+                f"plan.coverage: line {item['line']} of the supplied text ({item['id']}) is not answered; start a coverage "
+                f"requirement with {item['id']}, or an assumption that says what it is"
+            )
+
+    if state["mode"] == "PLAN" and keep_stages:
+        _check_preservation(problems, _source_stages(state), raw_phases if isinstance(raw_phases, list) else [],
+                            titles=state["planning"]["mode"] == "fixed",
+                            unread=state["detection"].get("unread") or [],
+                            called_text=state["detection"].get("called_text") or [],
+                            agreed=lambda title: _owner_agreed(state, title), settled=confirmed(state))
 
     if problems:
         raise ValidationError("the plan is not valid", problems=problems)

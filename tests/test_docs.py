@@ -189,6 +189,25 @@ class PublicDocumentsTest(unittest.TestCase):
                     with self.subTest(document=name, block=block[:80]):
                         self.assertIn("D-112", block)
 
+    def test_the_coverage_of_0_5_0_names_every_finding_once_with_tests_that_exist(self) -> None:
+        rows = [[cell.strip() for cell in line.strip("|").split(" | ")]
+                for line in text_of("docs/COVERAGE-0.5.0.md").splitlines() if re.match(r"\| [A-Z]+\d* \| ", line)]
+        rows = [row for row in rows if row[0] != "ID"]
+        found = [row[0] for row in rows if re.fullmatch(r"F\d\d", row[0])]
+        self.assertEqual(sorted(found), [f"F{number:02d}" for number in range(1, 44)])
+        self.assertEqual(len({row[0] for row in rows}), len(rows))
+        sources = {path.name: path.read_text(encoding="utf-8") for path in (ROOT / "tests").glob("*.py")}
+        for row in rows:
+            with self.subTest(finding=row[0]):
+                self.assertIn(row[2], ("DONE", "PARTIAL"))
+                files = re.findall(r"\b(test_\w+\.py)", row[3])
+                self.assertTrue(files, row[3])
+                self.assertEqual([name for name in files if name not in sources], [])
+                everything = "".join(sources.values())
+                named = [name for name in re.findall(r"`([A-Z]\w+Test|test_\w+)`", row[3])
+                         if f"class {name}(" not in everything and f"def {name}(" not in everything]
+                self.assertEqual(named, [])
+
     def test_every_decision_has_one_number_and_the_numbers_ascend(self) -> None:
         """Two lines of work numbered their decisions apart (D-105 to D-111, D-112 to D-116): no number twice."""
         numbers = [int(number) for number in

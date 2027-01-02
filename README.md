@@ -25,7 +25,7 @@ inside the agreement you gave and where the host offers one. The optional
 [Privacy](https://github.com/George2012/gvidanto/blob/main/docs/PRIVACY.md) ·
 [User guide](https://github.com/George2012/gvidanto/blob/main/docs/GUIDE.md)
 
-> **Version 0.4.0.** Install it straight from this repository; there is
+> **Version 0.5.0 (candidate).** Install it straight from this repository; there is
 > no tag and no GitHub release. A submission to the official Claude plugin
 > directory is prepared, but needs the owner's fresh approval (D-112, which
 > withdraws the authorisation of D-090); whether the plugin is listed is
@@ -34,13 +34,14 @@ inside the agreement you gave and where the host offers one. The optional
 > [docs/VERIFICATION.md](https://github.com/George2012/gvidanto/blob/main/docs/VERIFICATION.md);
 > the state of every criterion is in
 > [docs/STATUS.md](https://github.com/George2012/gvidanto/blob/main/docs/STATUS.md).
-> New in 0.4.0: a default model order for each role, a reviewer chosen by
-> the risk of the change, two independent reviews of a sensitive change, at
-> most four review rounds a phase, and small findings that no longer keep a
-> phase going. All of it, like the model fallback and the recovery of 0.3.0,
-> was checked against simulations only: no live run used it (verification
-> report, sections 12 and 13). A run saved by 0.4.0 is not read by 0.3.0 and
-> earlier ("Update, roll back, remove").
+> New in 0.5.0: a merge only on results that are proven to be complete, a
+> pull request that is brought up to date when the target moves, every phase
+> of your plan kept and the plan checked by a separate agent, longer patience
+> at a usage limit, a blocked reviewer replaced, `/gvidanto:history`, and
+> `doctor --fix`. All of it, like the reviews by risk of 0.4.0 and the model
+> fallback of 0.3.0, was checked against simulations only: no live run used
+> it (verification report, sections 12 to 14). A run saved by 0.5.0 is not
+> read by 0.4.0 and earlier ("Update, roll back, remove").
 
 ## The first five minutes
 
@@ -101,7 +102,8 @@ you gave.
 
 - **One task in, reviewed pull requests out.** Start from a goal in a
   sentence, or from a plan you already wrote (`--plan FILE`): your phases,
-  their order and their acceptance criteria are kept.
+  their order and their acceptance criteria are kept. Before anything is
+  implemented a second agent compares the plan with everything you asked for.
 - **A team of agents, coordinated for you.** A Planner, an Implementer, a
   Reviewer and an Expert, each launched when its step comes. You talk to the
   Manager only and never relay a message between agents.
@@ -118,7 +120,7 @@ you gave.
 - **Fix and re-review rounds with limits.** Blocking findings go back to the
   Implementer, the fix lands in the same pull request, and the new commit is
   reviewed again, at most four rounds a phase by default. A disputed finding
-  or a repeated failure goes to the Expert, and a phase that does not
+  or a repeated failure goes to the Expert (a grave one to two), and a phase that does not
   converge comes to you with its pull request open. Small findings that need
   not block are fixed along at first and then only reported.
 - **Pull requests and merges you control.** Pushing, opening a pull request
@@ -301,8 +303,8 @@ that.
 - Python 3.11 or newer, standard library only (the suite ran on 3.11 to 3.13
   on Linux with version 0.1.4, and on 3.12 to 3.14 and 3.15.0rc2 on Windows
   on a commit of version 0.2.0 made before the fixes of 0.1.5 were taken
-  in; for versions 0.3.0 and 0.4.0 on 3.13 on Linux; see the verification
-  report)
+  in; for versions 0.3.0 and 0.4.0 on 3.13 on Linux, for 0.5.0 on 3.11, 3.12 and
+  3.13 on Linux; see the verification report)
 - Git 2.32 or newer
 - GitHub CLI (`gh`), signed in for the host of your repository, for runs
   against GitHub (the demo, a simulated run and the fallback do not need it)
@@ -315,7 +317,7 @@ No API key, no third-party AI service, no server and no CI workflow is needed.
 | --- | --- |
 | Claude Code in local sessions on Windows 11 | Verified: installation from this repository on GitHub with version 0.1.0; and, on commits of version 0.2.0 made before the fixes of 0.1.5 were taken in, installation from a clone and from the package, runs with the real agents, and a merge by the module in a private sandbox repository (merges in several phases with earlier versions) |
 | Claude Code on the web (cloud sessions, Linux) | Verified with earlier versions (0.1.1 to 0.1.3), not repeated with this one: the plugin added to the account, runs started and finished there, and a stopped run continued by a session an hourly schedule started |
-| Linux outside a cloud session | Not tried separately. With earlier versions (up to 0.1.4; verification report, sections 4 and 10) the test suite, the demo and the offline diagnostics ran on Ubuntu inside cloud sessions; for version 0.2.0 no such run is recorded in the report. The test suites of versions 0.3.0 and 0.4.0 ran on Ubuntu inside a cloud session (sections 12 and 13) |
+| Linux outside a cloud session | Not tried separately. With earlier versions (up to 0.1.4; verification report, sections 4 and 10) the test suite, the demo and the offline diagnostics ran on Ubuntu inside cloud sessions; for version 0.2.0 no such run is recorded in the report. The test suites of versions 0.3.0 to 0.5.0 ran on Ubuntu inside a cloud session (sections 12 to 14) |
 | macOS | Not run |
 
 GitHub is the only host the module was tried with (github.com). The
@@ -327,7 +329,7 @@ simulation.
 Each of them was run live while version 0.2.0 was prepared; the verification
 report (section 11) records how, on which commit, and what was not repeated
 after the fixes of 0.1.5 were taken in. They were not run again with
-versions 0.3.0 and 0.4.0. Examples 2 and 3 start a run: when the
+versions 0.3.0 to 0.5.0. Examples 2 and 3 start a run: when the
 project still holds an earlier one, close it first, because `start` never
 continues a run and refuses a request of another kind (real or simulated,
 plan only or implementation).
@@ -389,7 +391,8 @@ Acceptance criteria:
 ```
 
 Expected: the stages, their order and their criteria are kept as you wrote
-them. You are asked only about material gaps, for your agreement to the
+them. You are first shown how the plan was read, every line of it, and confirm or
+correct that. After that you are asked only about material gaps, for your agreement to the
 commands that check the work (your tests), whether scheduled sessions may
 continue the run, and possibly where the records of the run are kept. The
 Implementer changes files in a work tree
@@ -412,6 +415,7 @@ the project's tests pass there. On GitHub every write waits for a right:
 | Records, work trees and local branches under `.gvidanto/` and `gvidanto/...` | Starting a run |
 | Running a check command of your project | Your agreement to that exact command |
 | Pushing the branch of a phase | The right to push |
+| Replacing that branch by a rebased one when the target moved | A right of its own; without it you update the branch |
 | Opening and updating the pull request of a phase | The right to open pull requests |
 | Merging it into the target branch | The right to merge, a passed review and a passed merge gate |
 | A push or merge that may start paid builds or a deployment | A separate right for each, asked when the signs are found |
@@ -437,8 +441,7 @@ stops when the pull request is ready, and you merge it yourself.
   time limit; the commands `demo` and `acceptance` start further Python
   processes. The plugin also has two hooks, which Claude Code runs when a
   session starts and when a turn ends with an API error: each starts the
-  same Python program once, and it only records for the session that holds
-  a run.
+  same Python program once. Only the session holding a run can change it.
 - **Sends.** Nothing to the publisher: no telemetry, no analytics, no update
   check. `git` and `gh` talk to the remote of your repository and its GitHub
   host with your own sign-in. Claude, in your own session, reads your request,
@@ -453,7 +456,8 @@ stops when the pull request is ready, and you merge it yourself.
   Settings, only if you save any with `/gvidanto:config`, are kept in a
   private directory of your user account outside the project: a few fixed
   words, the identity of the project and the path of its checkout. They are
-  never committed and never sent.
+  never committed and never sent. The same location holds local recovery
+  diagnostics in `recovery/`, even if you have saved no settings.
 - **Keeps no credentials.** It asks for no key and stores no token.
 - **Deletes nothing for you.** Records, branches and pull requests stay until
   you remove them.
@@ -557,12 +561,13 @@ its records.
 repository. Uninstall the plugin, remove its marketplace, and install from a
 clone that has that commit checked out; the guide has the commands. An older
 version cannot read a run
-that a newer one saved with a later state schema: version 0.4.0 saves runs
-with schema 8, which 0.3.0 (schema 7) and earlier refuse, and an earlier run
-that 0.4.0 has continued is brought forward and no longer readable by them.
+that a newer one saved with a later state schema: version 0.5.0 saves runs
+with schema 9, which 0.4.0 (schema 8) and earlier refuse, and an earlier run
+that 0.5.0 has continued is brought forward and no longer readable by them.
 Such a run keeps the reviews, the order of models and the limits it was
 started with. Finish or close your runs before you go back to an earlier
-version, and reset the `review.*` settings, which 0.3.0 does not know. The
+version, and reset the settings the older one does not know: those new in
+0.5.0 for 0.4.0, and the `review.*` settings as well for 0.3.0. The
 [guide](https://github.com/George2012/gvidanto/blob/main/docs/GUIDE.md#rolling-back)
 says which versions share a schema and what the refusal looks like.
 
@@ -589,7 +594,7 @@ What a run uses when you configure nothing:
 | The Manager's own model | The model your session runs on. Gvidanto cannot switch or verify it; when the session says it runs on another model than the preferred one, you are told once, and you can change it with `/model` |
 | One model reaches its own usage limit, or is not offered to your account | That model is passed over and the next one of the order is used. After its recorded reset the preferred model is used again |
 | A usage limit that covers every model, or whose reach is not known | The run saves its state and waits |
-| Recovery after a usage limit | Automatic, and only inside the agreement to wake-ups you gave at the start: a wake-up of a scheduled task you created continues once the limit is over as recorded, at most 3 times in a row, 60 minutes apart when no reset time is known. If you refused wake-ups, nothing recovers by itself. Always possible: `/gvidanto:resume` |
+| Recovery after a usage limit | Automatic, and only inside the agreement to wake-ups you gave at the start: a wake-up of a scheduled task you created continues it 2 minutes after a recorded reset time. When none is known it is tried again after 30, 60, 90 and 130 minutes in turn, then every 5 hours for at most 7 days more; then you decide. The agreement to wake-ups ends after 7 days unless you name a later end. Gvidanto keeps no timer: a try happens at the first wake-up after that moment. If you refused wake-ups, nothing recovers by itself. Always possible: `/gvidanto:resume` |
 | Costs | Plan usage only. Gvidanto never enables or spends paid usage credits and never switches to API credentials; a model that could only run on paid credits is passed over for the rest of the run and never tried again |
 | Merge method | The first of squash, merge and rebase that the repository allows |
 | Loop protection | At most 4 completed review rounds a phase; another diagnostic method after the same error twice, an independent analysis after 2 unsuccessful fixes, then 1 more fix |
@@ -610,9 +615,13 @@ no list, the Reviewer included; a strict model replaces all of them.
 The module names a model for each agent it asks the Manager to launch; the
 host decides what really runs. What a run records about models is what the
 session reported or what a hook of the plugin saw, never a verified fact.
-The plugin's two hooks only record: a turn of the session that holds the run
-ended at a rate limit, and the model family that session runs on
-([privacy page](https://github.com/George2012/gvidanto/blob/main/docs/PRIVACY.md#the-hooks)).
+If a session stops at a limit, check the
+[recovery logs](https://github.com/George2012/gvidanto/blob/main/docs/GUIDE.md#recovery-logs)
+before discarding the machine. They distinguish an ignored hook, a recorded
+limit, a wake-up, a manual resume and a return of the same session. The
+plugin keeps these diagnostic snapshots locally
+([privacy page](https://github.com/George2012/gvidanto/blob/main/docs/PRIVACY.md#local-recovery-diagnostics)),
+whether or not you saved a setting, and removes none of them by itself.
 The
 [guide](https://github.com/George2012/gvidanto/blob/main/docs/GUIDE.md#models-usage-limits-and-recovery)
 has every rule.
@@ -704,13 +713,15 @@ has every rule and key.
 4. What happens at a usage limit: when one model reaches its own limit, the
    agents go on with the next model of the order. When the limit covers every
    model, or its reach is not known, the run saves a checkpoint and waits; the
-   next wake-up that comes after the recorded reset (or after the cooldown)
-   continues it, a bounded number of times. The module cannot see your usage:
+   next wake-up that comes after the recorded reset (or, with none known,
+   after a waiting time that grows) continues it, for a bounded time. The module cannot see your usage:
    it acts on what the session or a hook recorded. A task pinned to a model
    that is itself at its limit cannot wake anything until that limit is over.
 5. In the morning: `/gvidanto:status` says where the run stands and what it
    waits for; `/gvidanto:report` says what it did, including model switches
-   and recoveries.
+   and recoveries. The report separates the recovery setting from what
+   a scheduled wake-up can do now. Without your agreement, recovery by
+   schedule stays manual even when the setting is `auto`.
 6. To stop: `/gvidanto:pause` keeps every wake-up from continuing the run
    until you type `/gvidanto:resume`, also after a limit has reset. Disable
    the scheduled task when the run is done.
@@ -771,7 +782,7 @@ lists every key.
 
 | Skill | What it does |
 | --- | --- |
-| `/gvidanto:doctor` | Read-only diagnostics of the environment and the repository; changes nothing |
+| `/gvidanto:doctor` | Read-only diagnostics of the environment and the repository; changes nothing. With `--fix`, typed by you, it first moves aside what interrupted commands left, and logs it |
 | `/gvidanto:start` | Start a run from a goal or a plan. Where the project already holds a run it shows that run, or says why the request does not match it; it never continues it |
 | `/gvidanto:status` | Read-only: where the run stands, what it waits for, what comes next |
 | `/gvidanto:pause` | Pause before the next external action; closes and deletes nothing |
@@ -779,16 +790,18 @@ lists every key.
 | `/gvidanto:continue` | The continuation handler for wake-ups: continues only a run you already started and permitted |
 | `/gvidanto:version` | Read-only: the version of the plugin this session runs and the state schema it reads and writes |
 | `/gvidanto:report` | Read-only: what a run did - phases merged and checked, review rounds and findings, fix rounds, waits, owner interventions, recovery. `--last N` compares up to 10 runs; `--share` prints a summary of counts, codes, the version and the kind of system that you may share |
+| `/gvidanto:history` | Read-only: the runs of this project with their outcome; `--last N` (10 without it), `--run ID` shows one in full. Each run also has a readable folder under `.gvidanto/history/` |
 | `/gvidanto:config` | Optional: show the settings the next run would use, or change one. Never starts, pauses or resumes a run and never grants a right |
 
 `start`, `pause`, `resume` and `config` run only when you type them; Claude
-never invokes them on its own. The other five may also be asked for in words,
+never invokes them on its own. The other six may also be asked for in words,
 such as "run the Gvidanto doctor".
 
 Options of `/gvidanto:start`: `--plan FILE`, `--target BRANCH`, `--plan-only`,
-`--simulate` (no push; stops at the merge gate), `--store-branch`,
-`--store-public` and `--store-deploy-unknown` (keep the run on a service
-branch), `--merge-method
+`--simulate` (no push; stops at the merge gate), `--plan-mode
+auto|fixed|generated` (how binding the phases of your plan are), `--store-branch`,
+`--store-public`, `--history-public` and `--store-deploy-unknown` (keep the
+run on a service branch), `--timezone NAME`, `--merge-method
 merge|squash|rebase`, `--target-checks required` (wait for the remote checks
 of every merge commit on the target branch), the loop counters `--same-error N`, `--fix-rounds N`
 and `--after-analysis N`, and the model choice of a new run: `--models
@@ -813,10 +826,13 @@ lists them all.
 | "the state was saved by a later version of Gvidanto" | This copy is older than the one that saved the run. Update it and start a new session |
 | The run stopped and waits for you | `/gvidanto:status` says why and what comes next. Answer what it asks, then `/gvidanto:resume` |
 | `/gvidanto:resume` answers that another session holds the run | The session that ended while an agent worked keeps the run for at most two hours after its last save; the message names the time. Resume then, or in the old session |
+| The run says that a request of another command may still be on its way | Another session was about to push, open the pull request or merge. Let it finish or end it, then resume; the run reads GitHub first and sends nothing twice |
 | The run stopped after its last review round | The limit of rounds is reached, and reaching it approves nothing. Read the open findings with `/gvidanto:status`, then answer `fix` for one more round or `stop-phase` |
-| The pull request is ready but the run has no right to merge | A right is never added to a run under way. Merge the pull request yourself on GitHub at the reviewed commit, then `/gvidanto:resume` |
+| The run says that the target branch moved, that somebody changed the phase branch, or that the pull request was merged or closed | The run goes on by itself where it can. Otherwise the stop names the commit and what you can answer: see "When something changes outside the run" in the [guide](https://github.com/George2012/gvidanto/blob/main/docs/GUIDE.md) |
+| The pull request is ready but the run has no right to merge | A right you did not give is never added to a run under way. Merge the pull request yourself on GitHub at the reviewed commit, then `/gvidanto:resume`. A right that you gave and that ended you can give again: `/gvidanto:resume` shows the stop, and you say so |
 | A start is refused: "the default branch of origin could not be read" | The remote did not answer or names no default branch. Name the branch: `/gvidanto:start --target main` and your goal |
 | A start shows a run that already exists, or is refused with `RUN_CONFLICT` | `start` never continues a run. The message names the run and, for the refusal, what differs (real or simulated, plan only or implementation). Say that the run is to be closed, or continue it with `/gvidanto:resume` |
+| Every command answers `RUN_UNLISTED` or `STATE_BEHIND`, or says that `gvidanto.json` or `state.json` is damaged | A file of the run's memory was lost, damaged or replaced by an older copy, and nothing was changed. `/gvidanto:doctor` names it; `/gvidanto:doctor --fix` makes the list of runs again where the records prove it. Put the newest copy of a state back yourself (guide, "What an interrupted command leaves") |
 | A start is refused because the checkout holds the runs of a service branch | Where a task is kept is decided by its own request. Start it with `--store-branch` to keep it on that branch too, or use a separate clone for a local task or a simulation |
 | `status`, `pause`, `resume`, `report` or the closing of a run asks for `--target` | Several service branches of the repository hold an active run. Say which target branch you mean |
 | On Windows, a command typed in Git Bash turns `/gvidanto-status` into a path | Use PowerShell or `cmd`, or set `MSYS_NO_PATHCONV=1` |
@@ -964,6 +980,10 @@ of a public repository.
   review that asked for changes ended in a dispute that stopped for the
   owner. The scripted demo and the test suite exercise the loop, and the
   Expert and the loop limits ran with scripted roles only.
+- Everything new in 0.5.0 ran against simulations only, and none of it on
+  Windows or macOS: the rules for results, workflows and outside changes were
+  read from the documentation of GitHub, not tried on it, and no real usage
+  limit was reached.
 - Everything new in 0.4.0 ran against simulations only: the risk of a
   change, the choice of the reviewer, two reviews in a round, the limit of
   rounds and the weight of findings. Whether real agents fill in the new
@@ -972,7 +992,9 @@ of a public repository.
   which then gets one review instead of two, and it can see one where there
   is none. That two reviews are independent rests on new contexts and on
   what each brief holds, not on a technical barrier between them.
-- Not yet run for real: a real Claude usage limit, wake-ups by
+- The hooks of 0.4.0 ignore a run of 0.5.0 without a word, so a session that still
+  has 0.4.0 loaded records no usage limit for it. Restart your sessions after an update.
+- Not yet run for real: a real Claude usage limit and the recovery from it, wake-ups by
   pull-request events, a local scheduled task, a hosted CI system on a commit
   of a run, required approvals, and macOS. The verification
   report says what ran and what did not. The module's merge on GitHub ran

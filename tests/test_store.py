@@ -34,7 +34,7 @@ PROJECT = "reports-export"
 def new_state(project_id: str = PROJECT, target: str = "main") -> dict:
     """A valid state written out by hand; the request is not ASCII on purpose."""
     return {
-        "schema": 8,
+        "schema": 9, "history": {"upload": "no", "records_public": False, "retention_days": 90, "detail": "standard"},
         "project_id": project_id,
         "revision": 0,
         "created_at": T0,
@@ -66,8 +66,15 @@ def new_state(project_id: str = PROJECT, target: str = "main") -> dict:
         "answers": [],
         "wakeups": {"observed": 0, "last_at": None, "complete": True},
         "policy": None,
+        "planning": {
+            "mode": "auto", "review": True, "evidence": True, "ordered": False, "asked": [], "stage": None,
+            "corrections": 0, "gaps": [], "reviews": [], "versions": [],
+        },
         "recovery": {"skipped": {}, "attempts": 0, "last_attempt_at": None, "exhausted": False, "manager": None,
-                     "last_models": {}},
+                     "last_models": {}, "since": None, "step": 0, "issue": None, "waited": 0},
+        "workflow": None,
+        "technical": {},
+        "views_before": {},
     }
 
 
@@ -107,6 +114,9 @@ class StoreCase(unittest.TestCase):
         self.clock = CountingClock()
         self.store = store.LocalStore(self.root, self.clock)
         self.project = self.root / "projects" / PROJECT
+
+    def names(self):
+        return [entry["event"] for entry in self.store.events(PROJECT)]
 
     def created(self, **changes) -> dict:
         value = new_state()
@@ -319,11 +329,60 @@ class CreateTest(StoreCase):
         self.assertEqual(value, before)
 
 
+class FailedCreateTest(StoreCase):
+    """A run that could not be stored whole leaves its name free (D-185)."""
+
+    def fails_at(self, number: int, error: BaseException) -> bool:
+        """Create the run and raise ``error`` in place of rename ``number``, or of the journal for 0."""
+        real, seen = os.replace, []
+
+        def renamed(source, target):
+            seen.append(target)
+            if len(seen) == number:
+                raise error
+            real(source, target)
+
+        broken = {"side_effect": error} if number == 0 else {"wraps": self.store._add}
+        with mock.patch.object(os, "replace", renamed), mock.patch.object(self.store, "_add", **broken):
+            try:
+                self.store.create(new_state(), events=[{"event": "a"}], plan_text="1. do it\n")
+            except type(error):
+                return True
+        return False
+
+    def test_a_failure_at_any_file_leaves_no_run_and_the_same_name_works(self):
+        for error in (OSError(28, "No space left on device"), KeyboardInterrupt()):
+            number = 0
+            while self.fails_at(number, error):
+                with self.subTest(number=number, error=error):
+                    self.assertFalse(self.project.exists())
+                    self.assertFalse(self.store.exists(PROJECT))
+                    self.assertIsNone(self.store.active_project())
+                    self.assertEqual([name for name in snapshot(self.base) if name.endswith(".tmp")], [])
+                number += 1
+                self.assertLess(number, 40)
+            self.assertGreater(number, 5)
+            self.assertEqual(self.store.active_project(), PROJECT)
+            self.assertFalse((self.project / "starting.json").exists())
+            self.setUp()
+
+    def test_a_directory_that_may_be_a_run_keeps_its_name(self):
+        """The list of the runs is lost, and the run was at work: it is neither replaced nor moved."""
+        value = self.created()
+        self.store.save(value, expected_revision=0, events=[{"event": "a"}])
+        (self.project / "starting.json").write_text(json.dumps({"project": PROJECT}), encoding="utf-8")
+        (self.root / "gvidanto.json").unlink()
+        before = snapshot(self.base)
+        self.assertTrue(self.store.exists(PROJECT))
+        self.assert_unchanged(before, StoreConflict, self.store.create, new_state())
+
+
 class SaveTest(StoreCase):
     def test_save_writes_the_next_revision(self):
         value = self.created()
         value["language"] = "ru"
         value["counters"]["actions"] = 3
+        before = dict(value["views"])
         returned = self.store.save(value, expected_revision=0, events=[{"event": "language_set", "language": "ru"}])
         self.assertIs(returned, value)
         self.assertEqual(returned["revision"], 1)
@@ -334,6 +393,7 @@ class SaveTest(StoreCase):
         expected.update({"revision": 1, "updated_at": T1, "language": "ru"})
         expected["counters"]["actions"] = 3
         expected["views"] = {name: sha256((self.project / name).read_bytes()) for name in VIEWS}
+        expected["views_before"] = before  # what the module left there, to know it after a save that is cut off
         self.assertEqual(self.read_json("projects/reports-export/state.json"), expected)
         self.assertEqual(returned, expected)
         self.assertEqual(store.LocalStore(self.root, FakeClock(T2)).load(PROJECT), expected)
@@ -373,7 +433,7 @@ class SaveTest(StoreCase):
         )
         self.assertEqual(error.code, "STORE_CONFLICT")
         self.assertEqual(stale, given)
-        self.assertEqual(self.store.events(PROJECT), [])
+        self.assertEqual(self.names(), ["state_saved"])
 
     def test_a_revision_from_the_future_writes_nothing(self):
         value = self.created()
@@ -570,7 +630,7 @@ class LockTest(StoreCase):
         self.assertEqual(seen, {"created_at": T1, "pid": os.getpid(), "save": "STORE_CONFLICT",
                                 "append_event": "STORE_CONFLICT", "create": "STORE_CONFLICT"})
         self.assertEqual(self.store.load(PROJECT)["revision"], 1)
-        self.assertEqual(self.store.events(PROJECT), [])
+        self.assertEqual(self.names(), ["state_saved"])
         self.assertNotIn("store.lock", snapshot(self.root))
 
     def test_the_lock_is_released_when_writing_fails(self):
@@ -589,7 +649,7 @@ class LockTest(StoreCase):
         self.hold_lock("2030-01-01T00:09:00Z")
         before = snapshot(self.base)
         error = self.assert_unchanged(before, StoreConflict, self.store.save, value, expected_revision=0)
-        self.assertEqual(error.detail, {"since": "2030-01-01T00:09:00Z"})
+        self.assertEqual(error.detail, {"since": "2030-01-01T00:09:00Z", "holder": "unknown"})
 
     def test_a_stale_lock_is_replaced(self):
         value = self.created()
@@ -681,6 +741,7 @@ class LockTest(StoreCase):
         self.clock.now = "2030-01-01T00:10:00Z"
         self.hold_lock("2030-01-01T00:00:00Z")
         self.hold_lock("2030-01-01T00:00:01Z", name="store.lock.break")
+        self.store.lock_patience = 0.0  # with the usual patience the second try follows by itself
         with self.assertRaises(StoreConflict):
             self.store.save(value, expected_revision=0)
         self.assertEqual(self.store.load(PROJECT)["revision"], 0)
@@ -724,9 +785,9 @@ class ManualEditTest(StoreCase):
             value = self.store.save(value, expected_revision=revision)
         self.assertEqual(
             sorted(snapshot(self.project)),
-            ["DECISIONS.md", "PLAN.md", "STATUS.md", "state.json"],
+            ["DECISIONS.md", "PLAN.md", "STATUS.md", "events.jsonl", "state.json"],
         )
-        self.assertEqual(self.store.events(PROJECT), [])
+        self.assertEqual(self.names(), ["state_saved"] * 3)
 
     def test_every_edited_view_gets_its_own_copy(self):
         value = self.created()
@@ -752,7 +813,7 @@ class ManualEditTest(StoreCase):
         self.store.save(value, expected_revision=0)
         self.assertTrue((self.project / "STATUS.md").read_bytes().startswith(HEADER.encode("utf-8")))
         self.assertEqual([name for name in snapshot(self.project) if "manual" in name], [])
-        self.assertEqual(self.store.events(PROJECT), [])
+        self.assertEqual(self.names(), ["state_saved"])
 
     def test_an_earlier_copy_is_never_overwritten(self):
         fixed = store.LocalStore(self.root, lambda: T1)
@@ -779,7 +840,7 @@ class ManualEditTest(StoreCase):
         value = self.store.save(value, expected_revision=1)
         self.store.save(value, expected_revision=2)
         self.assertEqual((self.project / "DECISIONS.manual-20300101T000001Z.md").read_bytes(), b"my decision")
-        self.assertEqual(len(self.store.events(PROJECT)), 1)
+        self.assertEqual(self.names(), ["manual_edit_preserved", "state_saved", "state_saved"])
 
     def test_the_caller_cannot_hide_an_edit_behind_a_forged_hash(self):
         value = self.created()
@@ -923,7 +984,7 @@ class EventTest(StoreCase):
         value["issued"] = None
         self.store.save(value, expected_revision=3)
         found = [{key: entry[key] for key in entry if key not in ("at", "v", "seq")}
-                 for entry in self.store.events(PROJECT)]
+                 for entry in self.store.events(PROJECT) if entry["event"] != "state_saved"]
         self.assertEqual(found, [
             {"event": "asked", "revision": 1},
             {"event": "wait_changed", "from": None, "to": "NEEDS_OWNER", "revision": 1},

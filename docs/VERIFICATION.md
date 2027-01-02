@@ -8,8 +8,9 @@ phase P8 in section 8, for the supervised live run of version 0.1.3 in
 section 9, for Linux on the commit of version 0.1.4 in section 10 and for
 phase P9 (version 0.2.0, on the tree before its rebase onto version
 0.1.5) in section 11, for the models, usage limits and settings of
-version 0.3.0 in section 12 and for the reviews of version 0.4.0 in
-section 13. The P4
+version 0.3.0 in section 12, for the reviews of version 0.4.0 in
+section 13 and for version 0.5.0 in section 14, with a procedure for
+Windows. The P4
 tables are checks that
 ran for real, checks that ran against simulations, and scenarios that were not
 run, with the exact steps to run them. A simulation is never counted as a live
@@ -765,3 +766,470 @@ session, and a live run uses the plan of its owner.
 | A run of 0.3.0 continued by 0.4.0 in a session | Start a run with 0.3.0, update the plugin, `/gvidanto:resume` in a new session. Expected: one review a round, in the old format |
 | The usage of a second review | Compare the usage your account shows before and after such a round; the module cannot see it |
 | Windows, macOS, and other versions of Python | `python -m unittest discover -s tests` on each |
+
+## 14. Version 0.5.0: corrections and continuity
+
+**Everything about the behaviour of a run in this section is simulated.**
+Version 0.5.0 was developed on 2026-12-28 and 2026-12-29 (UTC) in a cloud
+session (Claude Code on the web) on Linux. The plugin under development was
+not installed in a session and drove no run: no real agent planned, wrote,
+reviewed or decided anything through it, nothing was merged, pushed or read
+on GitHub by it, and no usage limit was reached by a run. The answers of
+GitHub in the tests have the shape its documentation gives; they were written,
+not recorded. The four words mean what section 12 says.
+
+The findings, their tests and their evidence are in
+[COVERAGE-0.5.0.md](COVERAGE-0.5.0.md), one row each.
+
+### Independent reviews
+
+Every part was reviewed by separate agents in new contexts, each time until
+no critical or major finding was open; the reviewers reproduced what they
+reported with the real engine and local repositories. What they found was
+fixed with a test that fails without the fix, where the table of the coverage
+does not say otherwise.
+
+| Part | Rounds, each by a new agent | What the last one said |
+| --- | --- | --- |
+| 1 Merge safety | 3, then both reviews of the whole tree | One major in the third round, corrected and tried again with the script of the reviewer; none in the whole tree |
+| 2 Changes from outside | 3 | Pass on its own points; its stops were corrected again with the whole tree |
+| 3 Plans | 3, then 7 checks of F07 | Pass on `af61412`, with five minor points; those about a phase only the owner's yes admits are named in the row of F07 |
+| 4 Models, limits, lease, time | 3 | Pass |
+| 5 Reviews and disputes | 2 | Pass |
+| 6 Workspace, installation, settings | 2 | One major (two writers of one lock), corrected; a stress run of 23,049 acquisitions without an overlap |
+| 7 Reports and history | 3 | One major (a credential behind a written escape), corrected and tried again |
+| The whole tree | 2: what may be written and merged; data, privacy, use and documents with runs of 0.4.0 continued in 21 places in both stores | Four majors, all where parts meet, corrected and checked by a further agent |
+| The corrections after the owner's QA | 2 | No major after the hook was corrected a second time |
+| The branch at `4ab6c26`, with the recovery snapshots | 1, arranged by the owner | Failed on two findings about documents, with four smaller ones; answered in `afb85ad` |
+| The branch at `b193401` | A clean QA, arranged by the owner | Three findings, one more case and five smaller notes; answered in `6e753b7`, which no further agent has reviewed |
+
+The corrections of the last round of a part were tried again with the scripts
+of its reviewer; they were not reviewed by a further agent unless the table
+says so. The reviewers are agents of the same kind as the ones that wrote the
+code: their reports are no replacement for the owner's own retest.
+
+### The owner's clean retest of `253707f` failed
+
+The commit `253707f` was handed over as a candidate with the reviews above,
+F01 to F43 `DONE` and the checks of the next heading passed. The owner's
+retest in a clean checkout found a supplied phase lost without a word, a
+reverted line brought back from a shallow clone, commits called missing or
+rewritten that were not, two merge requests where a lease ended, settings
+replaced by half a file, and records whose damage switched a limit off or hid
+a run. All of it was reproduced on `253707f`, except that blank and wrapped
+table rows were read right and that no decision used the stale review file.
+The rows RT-1 to RT-6 of the coverage name each finding with its state, its
+tests and what stays open.
+
+Why the reviews had missed it: the test of F07 asked whether every line of a
+plan was *somewhere*, and a phase swallowed by the one before it was; the
+tests of the histories started from clones in which Git showed no common
+commit, not a wrong one; the races were tried up to the answer of the module
+and not counted as requests; and a write was believed without counting bytes.
+
+| Correction | Independent checks, each by an agent that did not write it |
+| --- | --- |
+| F07 (D-182) | Five, of which four asked for changes: forms outside the author's generator; two ways around the new question; a request beside a plan file and a criterion made optional; then pass, with two minor points (a slow look at plans of hundreds of phases, work below "Next steps") that are corrected |
+| Shallow histories (D-183) | Pass, three minor points, two corrected in `5b393b0` and the third was this document. A criss-cross history that lost a file was found while the correction was merged and is part of it |
+| Races and requests (D-184) | One major (an attempt known not to have left stopped a new container for the owner), corrected in `ae28990`; then pass, and the one guard without a test has one |
+| Writes, failed starts, damaged records (D-185, D-186) | Checked together with the races: no major; an uncounted refusal at a busy store and a missing advice corrected |
+
+Installed from a local marketplace into a temporary configuration with Claude
+Code 2.1.358: version 0.4.0, the update to 0.5.0, the listing, both hooks run
+by their command from the directory of a project with an event on standard
+input (exit code 0, no output, no file in the project), the removal and an
+empty listing. No session ran the plugin. Claude Code left its cached copies
+of the two versions on the disk.
+
+### The clean QA of `b193401` and the checks after it
+
+The owner's clean QA of `b193401` named three findings, one more case of the
+second and five smaller notes. Each was reproduced on the module of `b193401`
+before anything was changed, and they are answered in `6e753b7` (D-191; coverage,
+section 11).
+
+| Finding of the QA | What was reproduced on `b193401` | Now |
+| --- | --- | --- |
+| 1. A sentence about the evidence was false for two rows | This report and the coverage said that the tests of RT-13 to RT-18 fail on `4ab6c26`. Run against the module of `4ab6c26`, the four tests of RT-13 pass and nine of the ten of RT-18; the tenth is the test of RT-14. Those of RT-14 to RT-17 fail there | Both sentences say exactly that, and the rows RT-13 and RT-18 say what their tests hold |
+| 2. `lost` was documented for more than it was set for | A rate limit that a limit of the owner or another manager overtook wrote `ignored` with `held`: the mark was set for the note of another error only | `lost` on every path where the lease the hook first saw went: a limit, another error, a session start. `held` where the run only moved or its store was busy |
+| 2, one more case: the same session under a later lease | Another manager took the run and the first session took it again, right after the first read of the hook. The event of the first lease acted on the third: a rate limit was recorded, ended that lease and made the run wait; another error was noted there | Nothing is written, no note stays, the third lease stands, and the snapshot says `lost` with the generation the event was about. A session start wrote nothing before either; its snapshot said `error` with `held` |
+| 3. Two `lease_taken` for one lease | An Implementer's result handed in after the lease had ended: `submit` took the lease, its handler saved it with an entry, and the save at the end wrote a second entry of the same generation. Its end differed from the lease that save stored: by 3 seconds with the clock of the tests, by 93 when the commit took 90 | One entry, by the save that stores the lease first, with the end it stores. A lease that ended and is taken again has an entry of its own |
+| Found while reproducing 3 | Such a result, when it was refused after its handler had saved the lease, was counted nowhere: the refusal was written on the run as it was read before that save, which the store refuses without a word. Three refusals in a row were two | Counted on the run as it is stored then, and the third stops the run |
+| Smaller: an exclamation mark before a link of the module | `!` and the exact link to a pull request made a picture of that address, at the level of the function | The mark gets a backslash; the link stays |
+| Smaller: a refused `continue` from a directory inside the checkout | Its snapshot was named by the hash of that directory | By the hash of the checkout, as every other file of it; a directory with no run at or above it names itself |
+| Smaller: the note of another error under a busy lock | Dropped, and the snapshot says `error` | Unchanged on purpose: no wait was added. The guide and the privacy page say it, and a test holds it |
+| Smaller: a rate limit when the lease ends between the check of the hook and its save | Recorded | Unchanged: the documents allow it |
+| Smaller: a stray word on the privacy page | "a" at the end of a line | Removed |
+
+What the new tests show, measured by running the tests of `6e753b7` against the
+module of `b193401`: six fail there and pass now
+(`test_an_event_counts_for_the_lease_the_hook_first_saw_and_for_no_later_one`,
+`test_lost_is_said_of_a_lease_that_went_and_of_nothing_else`,
+`test_a_refused_command_from_a_directory_of_the_checkout_is_named_like_the_others`,
+`test_a_lease_is_entered_once_by_the_save_that_stores_it_first`,
+`test_a_result_refused_after_its_handler_saved_the_lease_is_counted`,
+`test_an_exclamation_mark_of_others_makes_no_picture_of_a_link_of_the_module`).
+Three pass on both, because they hold what was not to change
+(`test_a_save_that_leaves_the_lease_alone_takes_nothing_from_the_event`,
+`test_a_note_of_another_error_is_not_waited_for_and_the_file_says_so`,
+`test_a_lease_taken_again_by_the_next_command_has_an_entry_of_its_own`).
+Each of them puts its act at an exact place between two steps of one process;
+none is a race of two processes.
+
+The checks below ran for real at commit `6e753b7`, in clean clones on Linux
+(Python 3.13.18 and Git 2.43.0 unless a row says otherwise). `6e753b7` is the
+last commit that changes the module, its tests or a file of the package; the
+commit that adds this part changes `docs/VERIFICATION.md`, `docs/STATUS.md`
+and `docs/COVERAGE-0.5.0.md` only, and the package built from it has the same
+bytes. The output is sanitized.
+
+| Check | Result |
+| --- | --- |
+| The suite on Python 3.13.18, 3.12.3 and 3.11.18, test classes in parallel processes, `bwrap` 0.9.0 on `PATH` | 3335 tests on each, 0 failed; 7, 7 and 8 skipped |
+| `python scripts/gvidanto.py acceptance` (network off), without `bwrap` on `PATH`, as on a machine that has none | OK, 4 of 4 scenarios; its `unit` is the whole suite from the root in one process: 3335 tests, OK, 15 skipped |
+| `claude plugin validate .`, also with `--profile directory --strict`, with `CLAUDE_CONFIG_DIR` in a temporary directory, Claude Code 2.1.358 | Passed, both, without a warning |
+| `python scripts/gvidanto.py doctor --allow-self --offline`, in the checkout of the session | 25 PASS, 0 FAIL, 6 NOT_RUN, 2 UNSUPPORTED; exit code 0. Without `--offline`: 37 PASS, 0 FAIL. In a clean clone made from that checkout, whose `origin` is a directory: 24 PASS, 1 FAIL (`project.remote`), exit code 1, as such a clone has no remote on GitHub |
+| `python scripts/gvidanto.py demo`, also with `--handover` | OK, both (scripted roles); neither wrote into the settings directory |
+| `python scripts/gvidanto.py package --out <dir>`, twice, compared byte for byte | 108 files, the same bytes: SHA-256 `9157ce0149507d8d748c7eb4762a1f95c2149082cd9225c0a4c6967e3a7849a6`. Another package than the one of `afb85ad`: modules changed |
+| Install of 0.4.0, update to 0.5.0, both hooks run by their command from the directory of a project, removal, in a temporary configuration | Exit code 0 each, no output of a hook, no file in the project |
+| Runs that 0.4.0 and `253707f` started, in 21 states and both stores each, continued by `6e753b7` with scripted roles | 84 runs, as in the checks of `a264b9b`: 78 finished, four had been closed and are refused, two of 0.4.0 stop for the owner at a target that moved. No crash |
+
+The skipped tests with `bwrap`: three need Windows (batch files, drive
+letters), two more the file of a lock held open on Windows, two compare
+something only the local store has; on 3.11 one more needs the tokens of a
+newer Python. Without `bwrap` the eight tests of the real sandbox are skipped
+as well.
+
+What these checks do not show. The corrections of `6e753b7` were not reviewed by
+a further agent: the owner arranges that review. **Windows and macOS: NOT
+RUN.** **A real shared usage limit and the recovery from it: NOT PROVEN.** No
+host ran a hook of this version. A lease that a save in the middle of a
+command stores first without an entry (a renewal during long work, the intent
+of a request) is entered by the save at the end of that command, and by none
+when the command is cut off before (D-191). GitHub's own renderer of Markdown
+was not used. No listing of the plugin is claimed anywhere.
+
+### The independent review of `4ab6c26` and the checks after it
+
+**What this part says about checks holds for `afb85ad` and is kept as it was
+reported then: `6e753b7` changed the module afterwards, so the number of tests
+and the hash in its table are superseded by the part above.**
+
+Commit `4ab6c26` added local snapshots for the diagnosis of a recovery
+(`gvidanto/recoverylog.py`, D-189). The owner's clean QA of that commit is
+reported here as the owner gave it; it was not run in this session: the
+acceptance suite on Linux 4 of 4; the suite with 3310 tests on Python 3.13
+(15 skipped), 3.12 (15) and 3.11 (16); the strict validation passed; the
+package twice, 108 files, SHA-256
+`bf402796ae18eac6316033cb813bc21a42387e6b2cc2c098e29fddaaebca17cc`. An
+independent review of the same commit then failed it on its first two
+findings and named four smaller ones. All six were reproduced and are
+answered in `afb85ad`; the rows RT-12 to RT-18 of the coverage name the tests.
+Run against the module of `4ab6c26`, the tests of RT-14 to RT-17 fail, and
+with them one of the ten of RT-18, which is the test of RT-14. The four of
+RT-13 and the other nine of RT-18 pass there as well: they hold what the
+documents say of a behaviour `4ab6c26` already had. (An earlier form of this
+paragraph said that all of them fail there; the clean QA of `b193401` found
+that false.)
+
+| Finding of the review | What was wrong | Now |
+| --- | --- | --- |
+| 1. Evidence in the documents | The table of checks for `a264b9b` below read as the state of the branch. No decision, module map or coverage row named `recoverylog.py`. `gvidanto.SCHEMA_VERSION` said 1. How a refused result is journalled and what the hooks cannot do stood in no current place | That table is scoped to its commit. D-189 and D-190, the module map and section 10 of the coverage say it |
+| 2. The privacy page | It said that only saved settings are stored outside the project, while the snapshots are written without any | `docs/PRIVACY.md` names every trigger, field, place, permission, the retention and the removal; the guide, the README, the security page and the specification agree with it; tests hold the triggers |
+| 3. The note of a hook after the lease was given back (low) | Reproduced with three things between the last read of the hook and its write: after a limit the owner recorded and after the end of the lease the line was still added; after another manager took the run nothing was added and the hook and its snapshot still said `interruption_recorded` | The lease is compared inside the lock of the store at the write. Nothing is added, the hook answers `ignored`, the snapshot says `lost` |
+| 4. The end of a taken lease (low) | Reproduced: the entry `lease_taken` said 15 minutes, the lease stored by the same save two hours | The entry names what the save stores |
+| 5. Links in generated Markdown (low) | Reproduced: 24 of 33 hostile texts left a link or a picture in what a Markdown reader made of them | None of the 33; the stored text is unchanged |
+| 6. `SCHEMA_VERSION` (nit) | 1 beside `state.SCHEMA`, which is 9; nothing read it | One value: the one of `state.py` |
+
+The checks below ran for real at commit `afb85ad`, the last change of the module,
+its tests and the documents that are packaged, in clean clones on Linux
+(Python 3.13.18 and Git 2.43.0 unless a row says otherwise). What follows
+that commit changes documents that are not packaged. The output is sanitized.
+
+| Check | Result |
+| --- | --- |
+| The suite on Python 3.13.18, 3.12.3 and 3.11.18, test classes in parallel processes, `bwrap` 0.9.0 on `PATH` | 3326 tests on each, 0 failed; 7, 7 and 8 skipped |
+| `python scripts/gvidanto.py acceptance` (network off), without `bwrap` on `PATH`, as on a machine that has none | OK, 4 of 4 scenarios; its `unit` is the whole suite from the root in one process: 3326 tests, OK, 15 skipped |
+| `claude plugin validate .`, also with `--profile directory --strict`, with `CLAUDE_CONFIG_DIR` in a temporary directory, Claude Code 2.1.358 | Passed, both, without a warning |
+| `python scripts/gvidanto.py doctor --allow-self --offline`, in the checkout of the session | 25 PASS, 0 FAIL, 6 NOT_RUN, 2 UNSUPPORTED; exit code 0. Without `--offline`: 37 PASS, 0 FAIL |
+| `python scripts/gvidanto.py demo`, also with `--handover` | OK, both (scripted roles); neither wrote into the settings directory |
+| `python scripts/gvidanto.py package --out <dir>`, twice, compared byte for byte | 108 files, the same bytes: SHA-256 `cc55fc9f5973c182be4d738c8c341a55fc590943dc2ae81941b1d3c6b0c51b7b`. It is another package than the one of `4ab6c26`: modules and the README changed |
+| Install of 0.4.0, update to 0.5.0, both hooks run by their command from the directory of a project, removal, in a temporary configuration | Exit code 0 each, no output of a hook, no file in the project |
+| The Markdown of finding 5, by hand with pandoc 3.1.3 as a CommonMark and as a GFM reader | 33 hostile texts, each in four places of a line: no link and no picture made of the syntax. The GFM reader links a written-out address by itself |
+
+The skipped tests with `bwrap`: three need Windows (batch files, drive
+letters), two more the file of a lock held open on Windows (`WindowsTest`),
+two compare something only the local store has; on 3.11 one more needs the
+tokens of a newer Python. Without `bwrap` the eight tests of the real sandbox
+are skipped as well.
+
+What these checks do not show. The corrections of `afb85ad` were not reviewed by
+a further agent at that time; the clean QA of `b193401`, which holds them, is
+the part above. **Windows and macOS:
+NOT RUN.** **A real shared usage limit and the recovery from it: NOT
+PROVEN.** No host ran a hook of this version or wrote a snapshot through it:
+whether a host lets the launcher write into the settings directory is known
+for this Linux session's shell only. GitHub's own renderer of Markdown was
+not used. No listing of the plugin is claimed anywhere.
+
+### The independent review of `c3fbbda` and the checks after it
+
+**What this part says about checks holds for `a264b9b` and is kept as it was
+reported then. It is not the state of the branch: `4ab6c26` and `afb85ad` changed
+the module afterwards, so the number of tests, the number of packaged files
+and the hash in its table are superseded by the part above.**
+
+An independent review of `c3fbbda` failed as well. A pasted plan whose stages
+are called "Release 1" to "Release 3" was a goal, because the word stands in
+no list, and a plan of the first stage alone was taken without a question. A
+pause that was stored was reported as failed when its lock could not be
+removed. Two messages named an option the launcher refuses, and a help text
+contradicted an answer. All of it was reproduced on `c3fbbda`; the rows RT-7
+to RT-11 of the coverage have the tests and what stays open. The tests of
+RT-7, RT-8, RT-9 and RT-10 fail on `c3fbbda` and pass at `a264b9b`. These
+corrections were not reviewed by a further agent at that time; the independent
+review of `4ab6c26`, which holds them, is the part above.
+
+The suites, the acceptance suite, the validation and the package ran for real
+at commit `a264b9b`, the last change of the tests, and the other rows at
+`967d5cb`, the last change of the module; the two differ in one test file, and
+what follows them changes documents only. They ran in a clean clone unless a
+row says otherwise, on Linux with Python 3.13.18 and Git 2.43.0 unless a row
+says otherwise. A first run at `967d5cb` had one failure: that test replaced a
+helper of the module that had moved. The output is sanitized.
+
+| Check | Result |
+| --- | --- |
+| The suite on Python 3.13.18, 3.12.3 and 3.11.18, test classes in parallel processes, `bwrap` 0.9.0 on `PATH` | 3305 tests on each, 0 failed; 7, 7 and 8 skipped: the ones named below for the earlier version and the two of `WindowsTest` |
+| `python scripts/gvidanto.py acceptance` (network off) | OK, 4 of 4 scenarios; its `unit` is the whole suite from the root in one process: 3305 tests, OK, 7 skipped |
+| `claude plugin validate .`, also with `--profile directory --strict`, with `CLAUDE_CONFIG_DIR` in a temporary directory, Claude Code 2.1.358 | Passed, both, without a warning |
+| `python scripts/gvidanto.py doctor --allow-self`, in the checkout of the session | 37 PASS, 0 FAIL, 6 NOT_RUN, 2 UNSUPPORTED; exit code 0 (without `bwrap`) |
+| `python scripts/gvidanto.py demo`, also with `--handover` | OK, both (scripted roles) |
+| `python scripts/gvidanto.py package --out <dir>`, twice, compared byte for byte | 107 files, the same bytes: SHA-256 `8d01a7d4f5658fb84c131ed9582adf65f4a4d0ec6e1db5a9e31f4fe065fe5bc3` |
+| Install of 0.4.0, update to 0.5.0, both hooks from the directory of a project, removal, in a temporary configuration | As described above |
+| 84 runs made by the code of 0.4.0 and of `253707f`, continued | 78 finished, four had been closed, two of 0.4.0 stop at a target that moved |
+
+**Windows: NOT RUN.** The refused removal of a lock was simulated on Linux,
+which is no proof for Windows. `tests/test_lock_release.py` has the test with
+a file another process really holds open; the procedure below runs it. **A
+real shared usage limit and the recovery from it: NOT PROVEN.**
+
+### Checks of `c3fbbda`, before that review
+
+These ran for real at commit `931cf7a`, the last change of the module and its
+tests, in a clean clone unless a row says otherwise; what follows it changes
+documents only. Linux, Python 3.13.18 and Git 2.43.0 unless a row says
+otherwise. They say something about the module and its files, not about a host
+or an agent. The output is sanitized.
+
+| Check | Result |
+| --- | --- |
+| The suite on Python 3.13.18, 3.12.3 and 3.11.18, test classes in parallel processes, `bwrap` 0.9.0 on `PATH` | 3284 tests on each, 0 failed; 5, 5 and 6 skipped, for the reasons named below for the earlier version |
+| `python scripts/gvidanto.py acceptance` (network off) | OK, 4 of 4 scenarios; its `unit` is `python -m unittest discover -s tests` from the root in one process: 3284 tests, OK, 5 skipped |
+| `claude plugin validate .`, also with `--profile directory --strict`, with `CLAUDE_CONFIG_DIR` in a temporary directory, Claude Code 2.1.358 | Passed, both, without a warning |
+| `python scripts/gvidanto.py doctor --allow-self`, in the checkout of the session | 37 PASS, 0 FAIL, 6 NOT_RUN, 2 UNSUPPORTED; exit code 0 (without `bwrap`) |
+| `python scripts/gvidanto.py demo`, also with `--handover` | OK, both (scripted roles) |
+| `python scripts/gvidanto.py package --out <dir>`, twice, compared byte for byte | 106 files, the same bytes: SHA-256 `c9c49c502ebab25b34d1acbc46886f9dbbdf3998fcf7d42de51a215cfca9fdc3`. This document, the coverage, the status and the plan are not part of the package, so a commit that changes only them gives the same one |
+| Runs made by the code of 0.4.0 and of `253707f`, stopped at 21 stages, in the local store and on a service branch, continued by the new version (84 runs) | No crash and no loss. 78 finished; four had been closed; two of 0.4.0 whose target had moved stop, because that run has no right to replace its branch |
+
+### Checks of `253707f`, before it failed the retest
+
+These ran for real, on Linux with Python 3.13.18 and Git 2.43.0 unless a row
+says otherwise, in a clean clone at commit `cbfa49b`. The last change of the
+module and its tests was `af61412`; what followed up to `253707f` changed
+documents only. They are kept as they were reported.
+
+| Check | Result |
+| --- | --- |
+| The suite on Python 3.13.18, 3.12.3 and 3.11.18, at commit `1ebb6d9`, test classes in parallel processes, `bwrap` 0.9.0 on `PATH` | 3107 tests on each, 0 failed; 5, 5 and 6 skipped |
+| `python scripts/gvidanto.py acceptance` (network off) | OK, 4 of 4 scenarios; its `unit` is `python -m unittest discover -s tests` in one process: 3107 tests, OK, 5 skipped |
+| `claude plugin validate .`, also with `--profile directory --strict`, with `CLAUDE_CONFIG_DIR` in a temporary directory, Claude Code 2.1.358 | Passed, both, without a warning |
+| `python scripts/gvidanto.py doctor --allow-self` | 36 PASS, 0 FAIL, 6 NOT_RUN, 2 UNSUPPORTED; exit code 0 (without `bwrap`) |
+| `python scripts/gvidanto.py demo`, also with `--handover` | OK, both (scripted roles) |
+| `python scripts/gvidanto.py package --out <dir>`, twice, compared byte for byte | 100 files, the same bytes: SHA-256 `ccdc72c972fd60f735a4bb6245ff6e80437b4ac44b141b2e3297a3f3e653b696` for `cbfa49b`, and the same for `253707f`: the documents changed in between are not part of the package. An earlier version of this table said that a commit of documents changes it, which was wrong |
+| Runs of 0.4.0 continued by the new version at 21 stages, in the local store and on a service branch, at commit `98a87ef` | No crash and no loss; every open run finished but the one whose target had moved, which names what to do |
+
+The skipped tests: three need Windows (batch files, drive letters); two compare
+something only the local store has, in the class that repeats the others on a
+service branch; on 3.11 one more needs the tokens of a newer Python. Without
+`bwrap` on `PATH` the tests of the real sandbox are skipped as well (8).
+
+### Findings of the owner's preliminary QA
+
+The owner tested an earlier state of this branch, commit `07f6c05`. Each
+finding was tried first on the combined tree of that time, `99b513a`, with
+disposable local repositories, then fixed where it was confirmed. The findings
+F01 to F43 have their rows in the coverage document.
+
+| Finding | Disposition | Commit | Tests |
+| --- | --- | --- | --- |
+| A start in a clone of depth 1 whose target was fetched later: `reference is not a tree` | Confirmed on `07f6c05`, also for a full clone after a fetch of depth 1; already covered on `99b513a` (D-138). 40 combinations of clone and fetch finish two phases, a full clone gives the same result | before the triage; pinned by `6609113` | `test_engine_shallow.py` (`test_a_start_reads_a_target_that_was_fetched_after_the_clone`) |
+| A fetch with a depth makes the service branch look rewritten | Confirmed, fixed: the history is completed before it is judged | `6609113` | `test_a_fetch_with_a_depth_is_not_taken_for_a_rewritten_branch` |
+| A branch that was really rewritten or deleted | Held before and holds: refused, also from a shallow clone | - | `test_a_branch_that_was_rewritten_or_deleted_is_refused_from_every_clone` |
+| Two phases, each merge once, with an interruption and a resume | No defect found: the process ended after each merge request, in the local store and on a service branch; every merge was sent once | - | `test_two_phases_with_a_death_after_each_merge_request_send_each_merge_once` |
+| Found beside them: another session in a shallow clone after the target moved, an update and a phase branch after a fetch that cut the history, a copy of a commit older than the clone | Confirmed, fixed | `6609113` | `test_engine_shallow.py` |
+| A save between the read and the write of a rate limit in the hook | Confirmed, fixed: the limit was lost without a word; the hook tries again for up to 30 seconds while its session holds the same lease of the same run, and leaves a note that the next command records when it cannot. The first correction, `3b6cb7a`, had no pause between its tries: an independent check with a second process that held the lock lost 14 of 15 limits in the local store and 4 of 4 on a service branch, and a late event could limit the next run of the same session. A second check found three minor points in the note: the wait counted from its take-up, a note that no longer stood was never removed, and a deeply nested one broke commands | `3b6cb7a`, corrected by `84e65c1` and `0c00fc0` | `test_hooks.py` (`InterleavedTest`, `ServiceBranchTest`) |
+| The same with another manager in between | Held before and holds: nothing is written on an authority that ended | - | `InterleavedTest` |
+| A crash during the takeover of a lease: a run held for two hours | Confirmed. Named, not shortened: status, JSON and the refusal give the session and the time and say that nothing shows whether it lives. To end it sooner would weaken the fence | `3b6cb7a` | `test_hooks.py` (`OwnerFirstTest`), `test_engine_waits.py` |
+| The first PASS, and exactly one second review, after a limit, a pause and a crash | Holds on the corrected code; the combination was not run on the older code | `3b6cb7a` | `test_engine_waits.py` (`PendingPassTest`) |
+| `WAIT_LIMIT` hides a decision of the owner, or the other way round | Confirmed, fixed: both are named, the decision first | `3b6cb7a` | `OwnerFirstTest` |
+| A next try is promised that cannot happen | Confirmed, fixed | `3b6cb7a` | `OwnerFirstTest` |
+| A command killed between the state and the journal: the report says 0 gaps | Confirmed, fixed: the saves without an entry are counted and named, and nothing is made up or replayed. A result handed in twice was refused before, too | `68c20ed` | `test_engine_records.py` (`CutOffJournalTest`, `CutOffBranchTest`) |
+| The copy of a supplied plan is lost on a service branch | Confirmed, fixed: it is part of the first commit of the run | `68c20ed` | `SuppliedPlanOnABranchTest` |
+| `--json` on a full or read-only disk | Confirmed, fixed: one JSON object, exit code 1, no path | `68c20ed` | `test_cli.py` |
+| `test_many_short_programs_give_a_beat_between_them` on fast interpreters | Confirmed on Python 3.11, a fault of the test: it measures by the clock now | `0d13385` | the test itself, on 3.11, 3.12 and 3.13 |
+
+**NOT PROVEN: a real usage limit.** No shared five-hour limit was refused,
+waited for or recovered from by a run of this version; every limit, reset and
+wake-up in the tests is made by the test, and no load was made to reach one.
+What can still be lost: a limit whose hook ends before it wrote its note, or
+finds a disk it cannot write to. A limit noted while the service branch did
+not answer, or whose hook was ended, is known in that checkout only. The run
+then waits for its lease to end, or for your record of the limit.
+
+### What ran for real on Linux
+
+| Behaviour | What ran | What it does not show |
+| --- | --- | --- |
+| Locks and leftovers (D-161, D-162) | Processes that were really ended, eight writers at one lock, a checkout cut off in the middle, a Git that went on after only the module was ended | Windows and macOS, whose way of reading the start of a process is written and not run |
+| The fallback installation as a whole change (D-163, D-164) | A stop at every step, real Git with `core.autocrlf` true and false | Windows |
+| Ending what a command started (D-172) | Children that ignore the signal, a helper in a session of its own, foreign programs that hold the output and stay | Windows, where a process that outlives its finished check is not ended |
+| The sandbox of experiments (D-158) | `bwrap` 0.9.0 with controls that show the probe notices a shared network, a visible file, a visible process and a visible variable | Another kernel or version; an experiment is refused where the probe fails |
+| Updates of a branch (D-134 to D-139) | Real Git against local origins, with a death before and after each writing command | The rules of a hosted repository about a replaced branch |
+
+### NOT RUN, and why
+
+None of these was run: the plugin of this version was not installed in a
+session, no Windows or macOS machine was available, and a live run uses the
+plan and the repositories of its owner.
+
+| Scenario | How to run it |
+| --- | --- |
+| Windows | The procedure below |
+| macOS, and Python 3.14 and later | `python3 -m unittest discover -s tests` on each |
+| A merge with hosted CI | A private throw-away repository with one short workflow on `pull_request` and `push`: `/gvidanto:start` with a small change. Expected: the merge waits until the workflow has finished on the head, and the phase is done after it finished on the merge commit. Then run the workflow again by hand on a failed commit, and `/gvidanto:resume` |
+| A target that moves | During the review push another commit to the target. With the right `rewrite` granted: the pull request is rebased, checked and reviewed again. Without it: a stop that says so |
+| Two reviewers, a second expert, a replaced reviewer | A sensitive change as in section 13; deny the Reviewer a file it needs, then `/gvidanto:resume` with the evidence |
+| An experiment in a session | Linux with `bwrap` installed, a disputed finding. Expected: `doctor` names the sandbox; the record of the experiment is in the history |
+| A real usage limit | Section 12; the times are now 30, 60, 90 and 130 minutes, then every five hours |
+| The history on a service branch | A private throw-away repository without workflows, `/gvidanto:start` with `--store-branch`; then a public one, first without and then with `--history-public` |
+
+### The Windows procedure
+
+For PowerShell, in a folder where nothing else lies. It changes no
+configuration of yours: every command gets temporary directories, and the
+last step removes them. Use a clone of the commit under test, not your
+working copy. Close other Claude Code sessions that use the clone.
+
+```powershell
+$Commit = "<sha of the candidate>"
+$Root = Join-Path $env:TEMP ("gvidanto test " + [guid]::NewGuid().ToString("N").Substring(0, 8))
+New-Item -ItemType Directory -Path $Root | Out-Null
+git clone https://github.com/George2012/gvidanto.git "$Root\src"
+git -C "$Root\src" checkout --detach $Commit
+$env:GVIDANTO_CONFIG_HOME = "$Root\settings"
+$env:CLAUDE_CONFIG_DIR = "$Root\claude"
+Remove-Item Env:PYTHONUTF8, Env:PYTHONIOENCODING -ErrorAction SilentlyContinue
+Set-Location "$Root\src"
+```
+
+```powershell
+git rev-parse HEAD; git --version; git config --show-origin core.autocrlf; py -0p
+```
+
+The suite, once for every installed Python from 3.11 up (half an hour and
+more each):
+
+```powershell
+foreach ($V in "3.11", "3.12", "3.13", "3.14") {
+  py "-$V" -c "import sys" 2>$null
+  if ($LASTEXITCODE -ne 0) { "Python ${V}: NOT_RUN, not installed"; continue }
+  py "-$V" -W ignore -m unittest discover -s tests 2> "$Root\suite-$V.txt"
+  "Python ${V}: exit $LASTEXITCODE"; Get-Content "$Root\suite-$V.txt" -Tail 4
+  Select-String -Path "$Root\suite-$V.txt" -Pattern "^(FAIL|ERROR):"
+}
+```
+
+```powershell
+claude plugin validate .
+claude plugin validate . --profile directory --strict
+py scripts\gvidanto.py doctor --allow-self --offline
+py scripts\gvidanto.py demo
+py scripts\gvidanto.py demo --handover
+py scripts\gvidanto.py acceptance
+```
+
+Two packages from the clone, into new folders, have to be the same bytes:
+
+```powershell
+py scripts\gvidanto.py package --out "$Root\one"
+py scripts\gvidanto.py package --out "$Root\two"
+Get-FileHash "$Root\one\*.zip", "$Root\two\*.zip" | Format-Table Hash, Path
+```
+
+The fallback with converted line ends (F19, F20). Expected: the second
+installation writes nothing, the removal is clean, and the last `git status`, which
+leaves out the removed files, shows nothing:
+
+```powershell
+foreach ($Crlf in "true", "false") {
+  $P = "$Root\project $Crlf"; git init -q "$P"
+  git -C $P config core.autocrlf $Crlf
+  git -C $P config user.name tester; git -C $P config user.email "none"
+  py scripts\gvidanto.py install-fallback --project "$P"
+  git -C $P add -A; git -C $P commit -q -m "fallback"
+  Remove-Item -Recurse -Force "$P\.claude"; git -C $P checkout -q -- .
+  py scripts\gvidanto.py install-fallback --project "$P"
+  py scripts\gvidanto.py uninstall-fallback --project "$P"
+  git -C $P status --short | Select-String -NotMatch "^ D"
+  "autocrlf ${Crlf}: exit $LASTEXITCODE"
+}
+```
+
+The settings from the home directory (F39) and the Python commands (F40):
+
+```powershell
+Push-Location $HOME
+py "$Root\src\scripts\gvidanto.py" config set reports.detail brief --global
+py "$Root\src\scripts\gvidanto.py" config
+Pop-Location
+py scripts\gvidanto.py doctor --allow-self --offline --json | Select-String "python"
+```
+
+A check that is cancelled (F26): start the suite of one module, press Ctrl+C
+after a few seconds, then look for what stayed. Expected: no `python` process
+that was started after `$Began`:
+
+```powershell
+$Began = Get-Date
+py -m unittest discover -s tests -p "test_proc.py"
+Get-Process python*, py* -ErrorAction SilentlyContinue | Where-Object StartTime -gt $Began
+```
+
+A rename that changes only the case (F13): `git config core.ignorecase` is
+`true` in the clone. The module refuses such a rename with a reason of its own
+and leaves the file as it was; `tests\test_fileops.py` holds the case.
+
+```powershell
+git config core.ignorecase
+py -m unittest discover -s tests -p "test_fileops.py"
+```
+
+A lock that another program has open (D-188). Expected: no test is skipped,
+and all pass. This has not run on any Windows machine yet:
+
+```powershell
+py -m unittest discover -v -s tests -p "test_lock_release.py"
+```
+
+Tests that make symbolic links are skipped where the account may not create
+them (Developer Mode off), and those of the sandbox and of `/proc` are skipped
+on Windows. Report the number of skipped tests with their reasons
+(`-v` names them), the versions, the exit codes and the hashes, with every
+local path and name replaced. Clean up:
+
+```powershell
+Set-Location $HOME
+Remove-Item Env:GVIDANTO_CONFIG_HOME, Env:CLAUDE_CONFIG_DIR
+Remove-Item -Recurse -Force $Root
+```

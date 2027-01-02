@@ -35,6 +35,7 @@ from _engine_support import (  # noqa: F401  (setUpModule is called by unittest)
 from gvidanto import journal, render, workspace
 from gvidanto import report as run_report
 from gvidanto import lease as leases_module
+from gvidanto.clock import shifted
 from gvidanto import engine as engine_module
 from gvidanto.engine import BLOCKS, Engine
 from gvidanto.errors import ActionMismatch, StaleRevision, ValidationError
@@ -282,7 +283,8 @@ class ExecutionTest(Scenario):
         # Resuming looks again. While the later commit is there the run says so, instead of
         # sending a Reviewer to a commit whose report cannot count.
         again = self.note(self.engine().resume())
-        self.assertEqual((again.action["action"], again.state["wait"]), ("ESCALATE", "BLOCKED"))
+        self.assertEqual((again.action["action"], again.state["wait"]), ("ESCALATE", "NEEDS_OWNER"))
+        self.assertIn("late.txt", again.action["reason"])
         self.assertEqual(self.state()["execution"]["phases"]["P1"]["reviews"], [])
         # With the branch back at the verified commit the review goes on, and its report counts.
         real_git(worktree, "reset", "--quiet", "--hard", verified)
@@ -331,6 +333,7 @@ class ExecutionTest(Scenario):
         self.push = False
         result = self.answer(self.to_ask(), rights="refuse")
         result = self.submit(self.submit(result, plan_payload()), {})
+        self.before_evidence()
         self.assertEqual(result.action["action"], "IMPLEMENT")
         brief = Path(result.action["inputs"]["brief_file"]).read_text(encoding="utf-8")
         self.assertIn("No check command is agreed for this phase", brief)
@@ -597,7 +600,11 @@ class RecoveryTest(Scenario):
         self.assertIn("push", result.action["reason"])
         self.assertEqual(self.pulls(), [])
         self.assertEqual(self.branches(self.origin), ["main"])
-        self.assertFalse(result.action["inputs"]["resume_rechecks"])
+        # The owner may give each of them again (D-131); until then every look finds the same stop.
+        self.assertEqual(list(result.action["inputs"]["renew_args"]), ["push", "pull_request"])
+        result = self.note(self.engine().resume())
+        self.assertTrue(result.action["reason"].startswith(BLOCKS["right_ended"].reason), result.action["reason"])
+        self.assertEqual(self.branches(self.origin), ["main"])
 
     def test_nothing_is_published_where_a_push_may_start_a_deployment(self) -> None:
         """Review round 2, F5: a pushed branch may start a deployment; that needs the right to deploy."""
@@ -691,8 +698,7 @@ class RecoveryTest(Scenario):
         fixed = {"summary": "tested", "findings": [{"id": "R1", "resolution": "fixed", "regression_test": None}]}
         result = self.implement(result, {"tests/test_bye.py": BYE_TEST}, fixed)
         self.assertEqual(result.action["action"], "ESCALATE")
-        self.assertIn("the pull request does not point at the verified commit", result.action["reason"])
-        self.assertIn(f"#{stray.number}", result.action["reason"])
+        self.assertIn("the pull request of the phase was closed without a merge: pull request #1", result.action["reason"])
         self.assertIs(result.action["inputs"]["resume_rechecks"], True)
         pulls = {item["number"]: item for item in self.pulls()}
         self.assertEqual((pulls[stray.number]["title"], pulls[stray.number]["body"]), ("Not ours", "untouched"))
@@ -865,7 +871,7 @@ class EarlierPauseTest(Scenario):
         taken = self.implement(result, {"app.py": APP + BYE})
         self.assertEqual((taken.action["action"], taken.state["wait"]), ("NONE", "PAUSED"))
         state = self.state()
-        self.assertEqual(state["schema"], 8)
+        self.assertEqual(state["schema"], 9)
         self.assertNotIn("paused_from", state["counters"])
         self.assertEqual(len(state["execution"]["phases"]["P1"]["commits"]), 1)
         # Once only: the same result again, or another one, is refused.
@@ -941,13 +947,14 @@ class LimitTest(Scenario):
         waiting = limited.state["waiting"]
         self.assertEqual((waiting["condition"], waiting["limit_until"]), ("WAIT_LIMIT", None))
         self.assertEqual(waiting["wake_up"], "none by Gvidanto: while the agreement to wake-ups lasts, a wake-up of "
-                         "the owner's scheduled task tries again once the limit is over as recorded, or "
+                         "the owner's scheduled task, if there is one, tries again once the limit is over as recorded, or "
                          "/gvidanto:resume at any time")
         status_md = (self.root / "projects" / result.state["project_id"] / "STATUS.md").read_text(encoding="utf-8")
         self.assertIn("- State: WAIT_LIMIT", status_md)
         self.assertIn("- The usage limit resets: unknown; run /gvidanto:resume when the limit resets", status_md)
         self.assertIn("- Wake-up: none by Gvidanto: while the agreement to wake-ups lasts (it ends 2030-01-08 00:00 "
-                      "UTC), a wake-up of the scheduled task you created tries again",
+                      "UTC), a wake-up of a scheduled task, if you created one (none was seen in this run yet) "
+                      "tries again",
                       status_md)
         # Nothing new is issued, and nothing is taken for the current revision.
         self.assertEqual(self.step().action["action"], "NONE")
@@ -973,7 +980,7 @@ class LimitTest(Scenario):
         result = self.start()
         self.engine().limit()
         taken = self.submit(result, survey_payload())
-        self.assertEqual((taken.action["action"], taken.state["wait"]), ("NONE", "WAIT_LIMIT"))
+        self.assertEqual((taken.action["action"], taken.state["wait"]), ("NONE", "NEEDS_OWNER"))  # the questions first
         self.assertEqual(self.state()["prep"], "ASK")
         self.assert_refused(StaleRevision, lambda: self.submit(result, survey_payload()))
         self.assertEqual(self.note(self.engine().resume()).action["action"], "ASK_OWNER")
@@ -1070,6 +1077,30 @@ class RefusedResultTest(Scenario):
         self.assertEqual([item["n"] for item in self.refused()], [1, 2])
         result = self.implement(result, {"app.py": APP + BYE})
         self.assertEqual(result.action["action"], "REVIEW")
+
+    def test_a_result_refused_after_its_handler_saved_the_lease_is_counted(self) -> None:
+        """The lease had ended when the result came. Its handler put the lease on record before it found nothing to
+        commit, the refusal was written on the run as it was read before, so nowhere, and the third was the second."""
+        self.to_implement()
+        store = self.store()
+        state = store.load(str(store.active_project()))
+        state["issued"]["deadline"] = shifted(self.clock(), 10 * leases_module.AGENT_SECONDS)  # the agent has the time
+        store.save(state, expected_revision=state["revision"])
+        self.clock.advance(leases_module.AGENT_SECONDS + 5)
+        self.assertEqual(leases_module.holder(self.state(), self.clock()), None)
+        with self.assertRaises(ValidationError) as caught:
+            self.engine().submit("IMPLEMENT", self.state()["revision"], json.dumps({"summary": "nothing"}))
+        self.assertIn("changed nothing", str(caught.exception))
+        self.assertEqual([item["n"] for item in self.refused()], [1])
+        self.assertEqual(self.state()["lease"]["generation"], 2)  # on record, with its one entry
+        self.assertEqual([item["generation"] for item in self.events("lease_taken")], [1, 2])
+        result = self.step()
+        self.assertEqual(result.action["action"], "IMPLEMENT")
+        self.refuse(result, {"summary": "nothing"})
+        error = self.refuse(result, {"summary": "still nothing"})
+        self.assertIn("3 results in a row were refused", str(error))
+        self.assertEqual([item["n"] for item in self.refused()], [1, 2, 3])
+        self.assertEqual(self.state()["wait"]["state"], "BLOCKED")
 
     def test_the_third_refused_result_in_a_row_stops_the_run_for_the_owner(self) -> None:
         self.assertEqual(engine_module.REFUSED_RESULTS, 3)

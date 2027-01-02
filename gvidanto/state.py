@@ -15,7 +15,7 @@ from gvidanto import models, risk
 from gvidanto.clock import compact, is_time, parse_time, seconds_between
 from gvidanto.errors import StateError, ValidationError
 
-SCHEMA = 8
+SCHEMA = 9
 #: The highest number the store gives a journal entry (``seq``); a larger one was not written by the store.
 MAX_SEQ = 2**53
 
@@ -30,13 +30,15 @@ PERMISSION_KINDS = (
     "paid",
     "background",
     "run_checks",
+    # Replacing the run's own published phase branch after a rebase (D-135). Nothing else is ever replaced.
+    "rewrite",
 )
 
 MODES = ("GOAL", "PLAN")
 BACKENDS = ("sim", "rest", "none")
 
 #: Where the preparation of a run stands. ``EXEC`` means phases are executed.
-PREP_STAGES = ("SURVEY", "ASK", "PLAN", "SHOW", "ORDER", "EXEC", "DONE")
+PREP_STAGES = ("SURVEY", "ASK", "PLAN", "COVERAGE", "SHOW", "ORDER", "EXEC", "DONE")
 
 PHASE_STAGES = (
     "READY",
@@ -84,6 +86,15 @@ MERGE_METHODS = ("merge", "squash", "rebase")
 #: ``required`` waits for one and never takes silence for a pass (P8-AC3).
 TARGET_CHECKS = ("auto", "required")
 #: ``intended``: the write may or may not have happened; ``unknown``: it was sent and no answer came.
+#: How a phase is brought up to date and how often a technical fault is tried again (D-134, D-139).
+WORKFLOW_DEFAULTS: dict[str, Any] = {
+    "auto_update": True, "update_method": "rebase", "max_updates": 3, "auto_recover": True, "max_recoveries": 3,
+}
+UPDATE_METHODS = ("rebase", "merge")
+#: Technical faults: the stop each one is recorded as. The attempts are counted for each of them alone.
+TECHNICAL_CAUSES = ("gate_wait", "merge_unknown", "post_merge_unknown", "costs_unknown", "target_unread")
+WORKFLOW_BOUNDS = {"max_updates": (1, 3), "max_recoveries": (1, 3)}
+
 OPERATION_STATUSES = ("intended", "done", "failed", "unknown")
 GRANT_DECISIONS = ("granted", "refused")
 
@@ -126,6 +137,7 @@ _TOP_LEVEL = {
     "pause_requested": bool,
     "counters": dict,
     "views": dict,
+    "views_before": dict,
     "loop_limits": dict,
     "issued": (dict, type(None)),
     "limit": (dict, type(None)),
@@ -133,6 +145,10 @@ _TOP_LEVEL = {
     "wakeups": dict,
     "policy": (dict, type(None)),
     "recovery": dict,
+    "workflow": (dict, type(None)),
+    "technical": dict,
+    "planning": dict,
+    "history": dict,
 }
 
 #: Loop protection (R-WAIT-9): the defaults and the bounds of each counter.
@@ -144,6 +160,29 @@ LOOP_DEFAULTS = {"same_error": 2, "fix_rounds": 2, "after_analysis": 1}
 #: The defaults before P11: what a run of schema 3 gets, which named no limits.
 _LOOP_DEFAULTS_BEFORE_8 = {"same_error": 2, "fix_rounds": 3, "after_analysis": 1}
 LOOP_BOUNDS = {"same_error": (2, 10), "fix_rounds": (1, 20), "after_analysis": (0, 10)}
+
+#: How a supplied plan is read: by the fixed rules (``auto``), as binding stages, or as input of a plan of its own.
+PLAN_MODES = ("auto", "fixed", "generated")
+#: The plan of a run beside its content (schema 9): how it is read (``mode``); whether an independent agent checks
+#: it (``review``) and whether each phase needs the evidence its files call for (``evidence``), both false for a
+#: run started before; whether the execution was ordered; the module's own questions (``asked``); which agent
+#: checks the plan now (``stage``); the corrections made, the open gaps, the reports, and every version.
+_PLANNING_KEYS = {
+    "mode", "review", "evidence", "ordered", "asked", "stage", "corrections", "gaps", "reviews", "versions",
+}
+PLANNING_STAGES = (None, "review", "dispute")
+_ASKED_ABOUT = ("stages", "section", "reading", "gaps")
+_VERSION_KEYS = {"version", "at", "reason", "actor", "approval", "digest", "impact", "rechecks"}
+_VERSION_ACTORS = ("planner", "manager", "owner")
+#: What the owner decided about the history of a run at its start: whether it may go to the service branch and
+#: why (``no``, always for a local store; ``private``: only while the repository is private; ``consent``: the
+#: owner's own yes to a public one), whether the records of the run may be on the branch of a public repository
+#: (``records_public``, the consent ``--store-public``), for how many days a finished run is kept, and how much
+#: detail is written.
+HISTORY_UPLOADS = ("no", "private", "consent")
+HISTORY_DETAILS = ("standard", "full")
+HISTORY_DEFAULTS = {"upload": "no", "records_public": False, "retention_days": 90, "detail": HISTORY_DETAILS[0]}
+RETENTION_BOUNDS = (1, 3650)
 
 _QUESTION_KEYS = {
     "id",
@@ -182,7 +221,31 @@ _PHASE_EXEC_KEYS = {
     "waiting",
     "routing",
     "review_limit",
+    "accepted",
+    "technical",
+    "experiments",
+    "updates",
+    "voided",
 }
+#: What a change of the plan left of the reviews before it: up to which round they count no more (``round``), the
+#: blocking findings nobody had fixed or decided, which the next round has to answer (``findings``, each with the
+#: commit it was found on and the criteria it is about), and how many extra review rounds the phase got for a
+#: change nobody approved (``free``).
+_VOIDED_KEYS = {"round", "findings", "free", "found"}
+_VOIDED_FINDING_KEYS = {"sha", "about", "finding", "given"}
+#: What a phase keeps of changes from outside (``gvidanto.updating``): ``count`` of updates in a row, the update
+#: under way (``active``), the published commit a rebased branch has to replace (``published``), the last pair of
+#: head and base that passed its review when only documents came in since (``unchanged``), what an expert was asked
+#: about (``asked``) and said (``analyses``), a commit from outside that needs the owner (``foreign``), who merged
+#: the pull request (``merged_by``), the checks that failed on the merge commit (``target_failed``) and the local
+#: branches that keep work nothing else names (``kept``).
+_UPDATES_KEYS = {
+    "count", "active", "published", "unchanged", "asked", "analyses", "foreign", "merged_by", "target_failed", "kept",
+    "held",
+}
+#: The attempts at one review that failed for a technical reason (F08): which review of which round, how often
+#: another reviewer was asked, the failures in a row, the models tried and what the owner gave as evidence.
+_TECHNICAL_KEYS = {"round", "pass", "asked", "failures", "avoid", "evidence"}
 #: Why the current review round is reviewed as it is (``gvidanto.routing``): the risk of the change with its
 #: reasons, how many reports the round needs, and which model families wrote the change.
 _ROUTING_KEYS = {"round", "base_sha", "head_sha", "risk", "reasons", "files", "lines", "passes", "authors"}
@@ -204,8 +267,21 @@ _LOOP_KEYS = {
 #: An answer is recorded and applied in one save: it is never kept for later.
 _OWNER_ANSWER_KEYS = {"n", "phase", "stop", "choice", "quote", "observation", "revision", "at"}
 #: The stops an answer of the owner fits, and what the owner can answer.
-ANSWER_STOPS = ("loop", "dispute_unsettled")
-ANSWER_CHOICES = ("fix", "stop-phase")
+STOP_CHOICES = {
+    "loop": ("fix", "stop-phase"),
+    "dispute_unsettled": ("fix", "stop-phase"),
+    # The merge is done and no result of the target can be had: the phase ends with that said (D-129).
+    "target_unconfirmed": ("accept-unconfirmed",),
+    "update_conflict": ("fix", "stop-phase"),
+    # ``accept`` is about exactly one commit somebody else made.
+    "head_unexpected": ("accept", "stop-phase"),
+    "merged_unreviewed": ("accept", "stop-phase"),
+    "successor_unclear": ("accept",),
+    # No remote result came for the reviewed head, no rule asks for one, and the agreed local checks passed.
+    "checks_unreported": ("accept-unreported",),
+}
+ANSWER_STOPS = tuple(STOP_CHOICES)
+ANSWER_CHOICES = ("fix", "stop-phase", "accept-unconfirmed", "accept-unreported", "accept")
 #: What a phase keeps of its disputes: the open one, the settled results, and the
 #: findings an expert rejected that wait for an updated verdict.
 _DISPUTE_KEYS = {"pending", "results", "contested", "count"}
@@ -215,9 +291,15 @@ _ISSUED_KEYS = {"id", "action", "phase_id", "at", "last_at", "deadline", "count"
 #: (``models.LIMIT_SOURCES``) and, for a record of a hook, the session whose turn ended.
 _LIMIT_KEYS = {"at", "until", "revision", "scope", "source", "session"}
 #: What a phase record keeps of its merge, once the gate allowed it.
-_MERGE_KEYS = {"head", "base", "method", "merge_sha", "merged_at", "external"}
+#: ``accepted``: the number of the owner's answer that let the merge go on without a remote result.
+_MERGE_KEYS = {"head", "base", "method", "merge_sha", "merged_at", "external", "accepted"}
 #: What a phase record keeps of the check after its merge.
-_POST_MERGE_KEYS = {"status", "target_sha", "file", "at", "checks", "reason"}
+#: ``target_checks``: what the remote checks of the merge commit came to; ``not_confirmed`` when the owner had the
+#: phase recorded without them.
+_POST_MERGE_KEYS = {"status", "target_sha", "file", "at", "checks", "reason", "target_checks"}
+#: An answer that sets aside a missing result: it counts for the look right after it and for no other.
+#: ``head`` is the reviewed head it was given for.
+_ACCEPTED_KEYS = {"stop", "n", "head"}
 _WAIT_KEYS = {"state", "since", "observation", "next_step", "wake", "actor", "deadline"}
 _OPERATION_KEYS = {
     "key", "kind", "phase_id", "intent", "status", "result", "error", "attempts", "intended_at", "finished_at",
@@ -277,6 +359,25 @@ def new_phase_exec() -> dict[str, Any]:
         "routing": None,
         # The completed review rounds the owner's last "fix" allows, when that is more than the run's own limit.
         "review_limit": None,
+        "updates": new_updates(),
+        "accepted": None,
+        "technical": None,
+        # What the experiments of experts showed (``gvidanto.experiments``).
+        "experiments": [],
+        "voided": None,
+    }
+
+
+def new_updates() -> dict[str, Any]:
+    """The record of a phase nothing outside the run has changed yet."""
+    return {"count": 0, "active": None, "published": None, "unchanged": None, "asked": None, "analyses": [],
+            "foreign": None, "merged_by": None, "target_failed": [], "kept": [], "held": None}
+
+
+def new_planning(mode: str = "auto", *, review: bool = True, evidence: bool = True) -> dict[str, Any]:
+    return {
+        "mode": mode, "review": review, "evidence": evidence, "ordered": False, "asked": [], "stage": None,
+        "corrections": 0, "gaps": [], "reviews": [], "versions": [],
     }
 
 
@@ -299,6 +400,22 @@ def new_loop() -> dict[str, Any]:
 
 def new_disputes() -> dict[str, Any]:
     return {"pending": None, "results": [], "contested": [], "count": 0}
+
+
+def workflow_problems(value: Any) -> list[str]:
+    """What is wrong with how a run updates its branches; nothing for ``None``, a run that does not."""
+    if value is None:
+        return []
+    if not isinstance(value, dict) or set(value) != set(WORKFLOW_DEFAULTS):
+        return ["workflow: expected exactly " + ", ".join(sorted(WORKFLOW_DEFAULTS))]
+    problems = [f"workflow.{key}: expected true or false" for key in ("auto_update", "auto_recover")
+                if not isinstance(value[key], bool)]
+    if value["update_method"] not in UPDATE_METHODS:
+        problems.append(f"workflow.update_method: expected {' or '.join(UPDATE_METHODS)}")
+    for key, (low, high) in WORKFLOW_BOUNDS.items():
+        if not _is(value[key], int) or not low <= value[key] <= high:
+            problems.append(f"workflow.{key}: expected a number from {low} to {high}")
+    return problems
 
 
 def loop_limits(value: Any = None) -> dict[str, int]:
@@ -352,8 +469,14 @@ def new_state(
     loop: dict[str, Any] | None = None,
     target_checks: str = "auto",
     policy: dict[str, Any] | None = None,
+    workflow: dict[str, Any] | None = None,
+    planning: dict[str, Any] | None = None,
+    history: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """The state of a run that has just been started.
+
+    ``workflow`` says how a phase is brought up to date and how often a
+    technical fault is tried again; without it neither happens by itself.
 
     ``policy`` is the snapshot of the settings the run was started with
     (``gvidanto.models``); without one the run gets the built-in policy.
@@ -392,6 +515,8 @@ def new_state(
         "pause_requested": False,
         "counters": {"survey_rounds": 0, "actions": 0},
         "views": {},
+        # What the module's own views held before the last save, to know them after one that was cut off.
+        "views_before": {},
         "loop_limits": loop_limits(loop),
         "issued": None,
         "limit": None,
@@ -399,6 +524,10 @@ def new_state(
         "wakeups": {"observed": 0, "last_at": None, "complete": True},
         "policy": copy.deepcopy(policy) if policy is not None else models.default_policy(),
         "recovery": models.new_recovery(),
+        "workflow": dict(workflow) if workflow is not None else None,
+        "technical": {},
+        "planning": copy.deepcopy(planning) if planning is not None else new_planning(),
+        "history": {**HISTORY_DEFAULTS, **(history or {})},
     }
     return validate_state(state)
 
@@ -709,8 +838,61 @@ def _check_phase_exec(problems: list[str], where: str, item: Any) -> None:
         if not _is(waiting["rechecks"], int) or waiting["rechecks"] < 0:
             problems.append(f"{where}.waiting.rechecks: expected a number from 0")
     _check_routing(problems, f"{where}.routing", item["routing"])
+    accepted = item["accepted"]
+    if accepted is not None and not (isinstance(accepted, dict) and set(accepted) == _ACCEPTED_KEYS):
+        problems.append(f"{where}.accepted: expected null or an object with {', '.join(sorted(_ACCEPTED_KEYS))}")
+    elif accepted is not None and (
+        accepted["stop"] not in ("target_unconfirmed", "checks_unreported") or not _is(accepted["n"], int) or accepted["n"] < 1
+        or not isinstance(accepted["head"], str)
+    ):
+        problems.append(f"{where}.accepted: expected the stop, the number of an answer and the head it is about")
     if item["review_limit"] is not None and (not _is(item["review_limit"], int) or item["review_limit"] < 1):
         problems.append(f"{where}.review_limit: expected null or a number from 1")
+    updates = item["updates"]
+    if not isinstance(updates, dict):
+        problems.append(f"{where}.updates: expected an object")
+    elif _keys(problems, f"{where}.updates", updates, _UPDATES_KEYS):
+        if not _is(updates["count"], int) or updates["count"] < 0:
+            problems.append(f"{where}.updates.count: expected a number from 0")
+        for key in ("active", "unchanged", "foreign", "held"):
+            if updates[key] is not None and not isinstance(updates[key], dict):
+                problems.append(f"{where}.updates.{key}: expected an object or null")
+        for key in ("published", "merged_by"):
+            _optional_text(problems, f"{where}.updates.{key}", updates[key])
+        if updates["asked"] not in (None, "conflict", "updates"):
+            problems.append(f"{where}.updates.asked: expected conflict, updates or null")
+        if not isinstance(updates["analyses"], list) or not all(isinstance(one, dict) for one in updates["analyses"]):
+            problems.append(f"{where}.updates.analyses: expected a list of objects")
+        for key in ("target_failed", "kept"):
+            if not isinstance(updates[key], list) or not all(isinstance(one, str) for one in updates[key]):
+                problems.append(f"{where}.updates.{key}: expected a list of names")
+    technical = item["technical"]
+    if technical is not None and not isinstance(technical, dict):
+        problems.append(f"{where}.technical: expected an object or null")
+    elif technical is not None and _keys(problems, f"{where}.technical", technical, _TECHNICAL_KEYS):
+        for key, low in (("round", 0), ("pass", 1), ("asked", 0), ("failures", 0)):
+            if not _is(technical[key], int) or technical[key] < low:
+                problems.append(f"{where}.technical.{key}: expected a number from {low}")
+        if not isinstance(technical["avoid"], list) or any(name not in models.ALIASES for name in technical["avoid"]):
+            problems.append(f"{where}.technical.avoid: expected a list of model aliases")
+        _optional_text(problems, f"{where}.technical.evidence", technical["evidence"])
+    if not isinstance(item["experiments"], list) or not all(isinstance(entry, dict) for entry in item["experiments"]):
+        problems.append(f"{where}.experiments: expected a list of objects")
+    voided = item["voided"]
+    if voided is not None and not isinstance(voided, dict):
+        problems.append(f"{where}.voided: expected an object or null")
+    elif voided is not None and _keys(problems, f"{where}.voided", voided, _VOIDED_KEYS):
+        for key in ("round", "free", "found"):
+            if not _is(voided[key], int) or voided[key] < 0:
+                problems.append(f"{where}.voided.{key}: expected a number from 0")
+        if not isinstance(voided["findings"], list) or not all(
+            isinstance(one, dict) and set(one) == _VOIDED_FINDING_KEYS and isinstance(one["sha"], str)
+            and isinstance(one["given"], bool) and isinstance(one["about"], list) and all(isinstance(name, str) for name in one["about"])
+            and isinstance(one["finding"], dict) and isinstance(one["finding"].get("id"), str)
+            for one in voided["findings"]
+        ):
+            problems.append(f"{where}.voided.findings: expected a list of objects with "
+                            f"{', '.join(sorted(_VOIDED_FINDING_KEYS))}")
     if item["stage"] == "DISPUTE" and not (isinstance(item["disputes"], dict) and item["disputes"].get("pending")):
         problems.append(f"{where}: a phase in DISPUTE records the open dispute")
     if item["stage"] == "ANALYZE" and not (isinstance(item["loop"], dict) and item["loop"].get("analysis")):
@@ -795,6 +977,48 @@ def _check_disputes(problems: list[str], where: str, disputes: Any) -> None:
         problems.append(f"{where}.count: expected a number from 0")
 
 
+def _check_planning(problems: list[str], planning: Any, prep: Any) -> None:
+    if not _keys(problems, "planning", planning, _PLANNING_KEYS):
+        return
+    if planning["mode"] not in PLAN_MODES:
+        problems.append(f"planning.mode: expected one of {', '.join(PLAN_MODES)}")
+    for key in ("review", "evidence", "ordered"):
+        if not isinstance(planning[key], bool):
+            problems.append(f"planning.{key}: expected true or false")
+    if planning["stage"] not in PLANNING_STAGES:
+        problems.append("planning.stage: expected review, dispute or null")
+    elif (planning["stage"] is None) == (prep == "COVERAGE"):
+        problems.append("planning.stage: an agent checks the plan exactly in the stage COVERAGE")
+    if not _is(planning["corrections"], int) or planning["corrections"] < 0:
+        problems.append("planning.corrections: expected a number from 0")
+    for key in ("asked", "gaps", "reviews", "versions"):
+        if not isinstance(planning[key], list) or not all(isinstance(item, dict) for item in planning[key]):
+            problems.append(f"planning.{key}: expected a list of objects")
+            return
+    for index, item in enumerate(planning["asked"]):
+        if set(item) != {"id", "about"} or not isinstance(item["id"], str) or item["about"] not in _ASKED_ABOUT:
+            problems.append(f"planning.asked[{index}]: expected id and about")
+    for index, item in enumerate(planning["versions"]):
+        where = f"planning.versions[{index}]"
+        if not _keys(problems, where, item, _VERSION_KEYS):
+            continue
+        if not _is(item["version"], int) or item["version"] < 1:
+            problems.append(f"{where}.version: expected a number from 1")
+        if not is_time(item["at"]):
+            problems.append(f"{where}.at: expected a time")
+        if item["actor"] not in _VERSION_ACTORS:
+            problems.append(f"{where}.actor: expected one of {', '.join(_VERSION_ACTORS)}")
+        for key in ("reason", "digest"):
+            if not isinstance(item[key], str) or not item[key]:
+                problems.append(f"{where}.{key}: expected text")
+        _optional_text(problems, f"{where}.approval", item["approval"])
+        if (item["actor"] == "owner") != (item["approval"] is not None):
+            problems.append(f"{where}.approval: the words of the owner go with a version of the owner, and only there")
+        for key in ("impact", "rechecks"):
+            if not isinstance(item[key], list):
+                problems.append(f"{where}.{key}: expected a list")
+
+
 def _check_plan(problems: list[str], plan: dict[str, Any]) -> None:
     """Only what the helpers of this module rely on; ``plan.py`` checks the rest."""
     phases = plan.get("phases")
@@ -868,8 +1092,8 @@ def _check_answer(problems: list[str], where: str, item: Any, number: int, phase
         problems.append(f"{where}.phase: expected a phase of the run")
     if item["stop"] not in ANSWER_STOPS:
         problems.append(f"{where}.stop: expected one of {', '.join(ANSWER_STOPS)}")
-    if item["choice"] not in ANSWER_CHOICES:
-        problems.append(f"{where}.choice: expected one of {', '.join(ANSWER_CHOICES)}")
+    elif item["choice"] not in STOP_CHOICES[item["stop"]]:
+        problems.append(f"{where}.choice: expected one of {', '.join(STOP_CHOICES[item['stop']])}")
     for key in ("quote", "observation"):
         if not isinstance(item[key], str) or not item[key].strip():
             problems.append(f"{where}.{key}: expected text")
@@ -1080,7 +1304,8 @@ def upgrade(value: Any) -> Any:
             value["schema"] = 7
             # Nothing is added to a run under way: it names no model and recovers from no limit by itself.
             value["policy"] = None
-            value["recovery"] = models.new_recovery()
+            value["recovery"] = {key: item for key, item in models.new_recovery().items()
+                                 if key not in ("since", "step", "issue", "waited")}  # those came with schema 9
             if limit is not None:
                 value["limit"] = {**limit, "scope": "unknown", "source": "owner", "session": None}
     if isinstance(value, dict) and value.get("schema") == 7:
@@ -1100,7 +1325,78 @@ def upgrade(value: Any) -> Any:
                 **execution,
                 "phases": {key: {**item, "routing": None, "review_limit": None} for key, item in phases.items()},
             }
+    if isinstance(value, dict) and value.get("schema") == 8:
+        value = _to_schema_9(value)
+    elif isinstance(value, dict) and value.get("schema") == 9 and "views_before" not in value:
+        value = {**value, "views_before": {}}  # a run of the first candidate of 0.5.0, which knew no such field
     return value
+
+
+def _to_schema_9(value: dict[str, Any]) -> dict[str, Any]:
+    """A run of version 0.4.0 as version 0.5.0 reads it. A run under way gets no new behaviour it did not ask for.
+
+    A state that already holds a field of schema 9, or is damaged, is
+    returned as it is: the validation then says what is wrong.
+    """
+    execution = value.get("execution")
+    phases = execution.get("phases") if isinstance(execution, dict) else None
+    if (
+        not isinstance(phases, dict) or {"workflow", "technical", "views_before"} & set(value)
+        or not all(isinstance(item, dict) and "updates" not in item for item in phases.values())
+    ):
+        return value
+    policy, recovery = value.get("policy"), value.get("recovery")
+    rules = policy.get("recovery") if isinstance(policy, dict) else None
+    added = {"intervals", "long_interval_minutes", "max_wait_days", "reset_margin_minutes"}
+    if {"planning", "history"} & set(value) or isinstance(rules, dict) and added & set(rules) or isinstance(recovery, dict) and (
+        {"since", "step", "issue", "waited"} & set(recovery)
+    ) or any({"accepted", "technical", "experiments", "voided"} & set(item) for item in phases.values()) or (
+        isinstance(policy, dict) and "expert" in policy
+    ):
+        return value
+    if isinstance(policy, dict) and isinstance(rules, dict):
+        # A run under way keeps when it tries a limit again: one waiting time, a fixed number of times.
+        value = {**value, "policy": {**policy, "recovery": {
+            **rules, "intervals": None,
+            "long_interval_minutes": models.RECOVERY_DEFAULTS["long_interval_minutes"],
+            "max_wait_days": models.RECOVERY_DEFAULTS["max_wait_days"], "reset_margin_minutes": 0,
+        }}}
+    if isinstance(recovery, dict):
+        skipped = recovery.get("skipped")
+        if isinstance(skipped, dict):
+            skipped = {
+                key: {**item, "resets": 0, "began": None, "regular": None, "waited": 0}
+                if isinstance(item, dict) and not {"resets", "began", "regular", "waited"} & set(item) else item
+                for key, item in skipped.items()
+            }
+        value = {**value, "recovery": {
+            **recovery, "skipped": skipped, "since": None, "step": 0, "issue": None, "waited": 0,
+        }}
+    moved = {}
+    for key, item in phases.items():
+        merge, after = item.get("merge"), item.get("post_merge")
+        moved[key] = {
+            **item,
+            "accepted": None,
+            "updates": new_updates(),
+            "technical": None,
+            "experiments": [],
+            "voided": None,
+            **({"merge": {**merge, "accepted": None}} if isinstance(merge, dict) else {}),
+            # What an earlier version saw on the merge commit is in the journal; nothing is guessed here.
+            **({"post_merge": {**after, "target_checks": None}} if isinstance(after, dict) else {}),
+        }
+    if isinstance(policy, dict):
+        value = {**value, "policy": {**value["policy"], "expert": None}}  # disputes are settled as before
+    # A plan made before is not checked again, and its phases are verified as they were started.
+    planning = new_planning(review=False, evidence=False)
+    planning["ordered"] = value.get("prep") in ("EXEC", "DONE")
+    # The history of a run under way stays in this checkout: nobody was asked about a branch. Whether its
+    # records were accepted in a public repository was not recorded, so it counts as not given.
+    return {**value, "schema": 9, "execution": {**execution, "phases": moved}, "planning": planning,
+            # No branch is updated and no fault is tried again by itself: the owner was not asked.
+            "workflow": None, "technical": {}, "views_before": {},
+            "history": dict(HISTORY_DEFAULTS)}
 
 
 def validate_state(value: Any) -> dict[str, Any]:
@@ -1172,6 +1468,11 @@ def validate_state(value: Any) -> dict[str, Any]:
         if not isinstance(request["plan_only"], bool):
             problems.append("request.plan_only: expected true or false")
         _optional_text(problems, "request.requester", request["requester"])
+
+    problems.extend(workflow_problems(value["workflow"]))
+    for cause, count in value["technical"].items():
+        if cause not in TECHNICAL_CAUSES or not _is(count, int) or count < 1:
+            problems.append("technical: expected a number from 1 for a known cause")
 
     seen: set[str] = set()
     for index, item in enumerate(value["questions"]):
@@ -1255,7 +1556,20 @@ def validate_state(value: Any) -> dict[str, Any]:
         for item in phases.values()
     ):
         problems.append("execution.phases: a run without a review policy routes no review and limits no round")
+    _check_planning(problems, value["planning"], value["prep"])
     problems.extend(models.recovery_problems(value["recovery"]))
+    history = value["history"]
+    if _keys(problems, "history", history, set(HISTORY_DEFAULTS)):
+        if history["upload"] not in HISTORY_UPLOADS:
+            problems.append(f"history.upload: expected one of {', '.join(HISTORY_UPLOADS)}")
+        if not isinstance(history["records_public"], bool):
+            problems.append("history.records_public: expected true or false")
+        days = history["retention_days"]
+        if not _is(days, int) or not RETENTION_BOUNDS[0] <= days <= RETENTION_BOUNDS[1]:
+            problems.append("history.retention_days: expected a number from "
+                            f"{RETENTION_BOUNDS[0]} to {RETENTION_BOUNDS[1]}")
+        if history["detail"] not in HISTORY_DETAILS:
+            problems.append(f"history.detail: expected one of {', '.join(HISTORY_DETAILS)}")
     if value["policy"] is None and value["recovery"] != models.new_recovery():
         problems.append("recovery: a run without a model policy records nothing here")
 
@@ -1282,10 +1596,11 @@ def validate_state(value: Any) -> dict[str, Any]:
     for key, count in value["counters"].items():
         if not _is(count, int) or count < 0:
             problems.append(f"counters.{key}: expected a number from 0")
-    for name, digest in value["views"].items():
-        if name not in VIEW_NAMES or not isinstance(digest, str):
-            problems.append(f"views.{name}: expected the hash of a generated view")
-    if value["plan"] is None and value["prep"] in ("SHOW", "ORDER", "EXEC", "DONE"):
+    for key in ("views", "views_before"):
+        for name, digest in value[key].items():
+            if name not in VIEW_NAMES or not isinstance(digest, str):
+                problems.append(f"{key}.{name}: expected the hash of a generated view")
+    if value["plan"] is None and value["prep"] in ("COVERAGE", "SHOW", "ORDER", "EXEC", "DONE"):
         problems.append("plan: a run cannot be past planning without a plan")
     if value["plan"] is not None:
         _check_plan(problems, value["plan"])

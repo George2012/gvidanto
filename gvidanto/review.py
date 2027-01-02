@@ -35,6 +35,11 @@ FINDING_KEYS = frozenset({"id", "severity", "blocking", "path", "line", "impact"
 ROUTED_REPORT_KEYS = REPORT_KEYS | {"pass"}
 ROUTED_FINDING_KEYS = FINDING_KEYS | {"category"}
 
+#: What a Reviewer that is ``BLOCKED`` may say it needs, beside ``unverified`` (F08).
+NEED_KINDS = ("evidence", "access", "tool", "decision")
+_NEED_KEYS = frozenset({"kind", "what"})
+_MAX_NEEDS = 20
+
 _FINDING_ID = re.compile(r"^R[1-9][0-9]{0,3}$")
 
 
@@ -103,6 +108,24 @@ def _weight_problems(place: str, item: dict[str, Any]) -> list[str]:
     return []
 
 
+def _carried_answers(problems: list[str], value: Any, asked: list[str], *, needed: bool) -> list[str]:
+    """The carried findings a report says still hold; every problem is added to ``problems``."""
+    place = "report.carried"
+    if not isinstance(value, list) or not all(
+        isinstance(item, dict) and set(item) == {"id", "holds", "evidence"} and isinstance(item["holds"], bool)
+        and _is_text(item["evidence"]) for item in value
+    ):
+        problems.append(f"{place}: expected a list of objects with exactly id, holds (true or false) and evidence")
+        return []
+    named = [item["id"] for item in value]
+    problems += [f"{place}: {name!r} is no finding of the Reviewer before you, or is named twice" for index, name in
+                 enumerate(named) if name not in asked or name in named[:index]]
+    if needed:
+        problems += [f"{place}: the finding {name} of the Reviewer before you is not answered" for name in asked
+                     if name not in named]
+    return [str(item["id"]) for item in value if item["holds"]]
+
+
 def validate_report(
     obj: Any,
     *,
@@ -113,6 +136,7 @@ def validate_report(
     round: int,
     criteria: Iterable[Any],
     review_pass: int | None = None,
+    carried: Iterable[str] = (),
 ) -> dict[str, Any]:
     """A copy of a valid report; otherwise every problem at once.
 
@@ -122,6 +146,9 @@ def validate_report(
     within its round in a run that routes its reviews: the report then names
     it, every finding has a category, and the severity, the category and
     ``blocking`` have to agree. ``None`` keeps the form of earlier runs.
+    ``carried`` names the blocking findings of a Reviewer before this one that
+    could not finish: the report says of each whether it holds (``carried``),
+    and it cannot pass with one that does.
     """
     routed = review_pass is not None
     report_keys = ROUTED_REPORT_KEYS if routed else REPORT_KEYS
@@ -130,6 +157,24 @@ def validate_report(
     if not isinstance(obj, dict):
         raise ValidationError("the review report is not a JSON object", problems=["report: expected an object"])
     problems: list[str] = []
+    asked, holds = sorted(carried), []
+    answered = None
+    if routed and "carried" in obj or asked:
+        answered = obj.get("carried", [])
+        obj = {key: value for key, value in obj.items() if key != "carried"}
+        holds = _carried_answers(problems, answered, asked, needed=obj.get("verdict") != "BLOCKED")
+    # ``needs`` is optional: a report without it is as complete as one of an earlier version.
+    needs = obj.get("needs") if routed and isinstance(obj, dict) else None
+    if routed and "needs" in obj:
+        obj = {key: value for key, value in obj.items() if key != "needs"}
+        if not isinstance(needs, list) or len(needs) > _MAX_NEEDS or not all(
+            isinstance(item, dict) and set(item) == _NEED_KEYS and item["kind"] in NEED_KINDS
+            and _is_text(item["what"]) for item in needs
+        ):
+            problems.append(
+                f"report.needs: expected at most {_MAX_NEEDS} entries, each with exactly kind (one of "
+                f"{', '.join(NEED_KINDS)}) and what, a non-empty text"
+            )
     if not _keys(problems, "report", obj, report_keys):
         raise ValidationError("the review report does not have exactly the agreed fields", problems=problems)
 
@@ -246,34 +291,45 @@ def validate_report(
                     problems.append(f"report.verdict: PASS with the mandatory criterion {identifier} unverified")
             if blocking:
                 problems.append(f"report.verdict: PASS with blocking findings ({', '.join(blocking)})")
+            if holds:
+                problems.append(f"report.verdict: PASS although {', '.join(holds)} of the Reviewer before you holds")
         elif verdict == "CHANGES_REQUESTED":
-            if routed and not blocking:
+            if routed and not blocking and not holds:
                 # The Implementer fixes findings: a failed criterion without one would ask for nothing.
                 problems.append(
                     "report.verdict: CHANGES_REQUESTED needs a blocking finding; a failed mandatory criterion is "
                     "written as a finding of the category criterion as well"
                 )
-            elif not blocking and not failed:
+            elif not blocking and not failed and not holds:
                 problems.append("report.verdict: CHANGES_REQUESTED needs a blocking finding or a failed criterion")
         elif not unverified:
             problems.append("report.verdict: BLOCKED needs an entry in unverified that says what could not be checked")
 
     if problems:
         raise ValidationError("the review report is not valid", problems=problems)
-    return copy.deepcopy({key: obj[key] for key in sorted(report_keys)})
+    found = copy.deepcopy({key: obj[key] for key in sorted(report_keys)})
+    if needs:
+        found["needs"] = copy.deepcopy(needs)
+    if answered:
+        found["carried"] = copy.deepcopy(answered)
+    return found
 
 
 def report_of(entry: dict[str, Any]) -> dict[str, Any]:
     """The report itself from the stored entry of a review, without what the module added to it."""
-    return {key: entry[key] for key in sorted(ROUTED_REPORT_KEYS if "pass" in entry else REPORT_KEYS)}
+    found = {key: entry[key] for key in sorted(ROUTED_REPORT_KEYS if "pass" in entry else REPORT_KEYS)}
+    return {**found, **{key: entry[key] for key in ("needs", "carried") if key in entry}}
 
 
-def combine(entries: list[dict[str, Any]]) -> dict[str, Any]:
+def combine(entries: list[dict[str, Any]], carried: Iterable[dict[str, Any]] = ()) -> dict[str, Any]:
     """The verdict and the findings of a review round from the reports of all its passes.
 
     The verdict is the worst one. With two reports every finding keeps the
     pass it came from in its id (``P1-R1``, ``P2-R1``), so the two ``R1`` of a
-    round are never taken for each other, and none is dropped.
+    round are never taken for each other, and none is dropped: two that
+    name one defect become one finding that keeps both opinions (:func:`merged`).
+    ``carried`` are blocking findings of a report that could not judge the
+    whole change and was replaced: they stand, so such a round never passes.
     """
     verdict = max((entry["verdict"] for entry in entries), key=("PASS", "CHANGES_REQUESTED", "BLOCKED").index)
     findings: list[dict[str, Any]] = []
@@ -281,12 +337,127 @@ def combine(entries: list[dict[str, Any]]) -> dict[str, Any]:
     for entry in entries:
         prefix = f"P{entry['pass']}-" if len(entries) > 1 else ""
         for item in entry["findings"]:
-            findings.append({**copy.deepcopy(item), "id": prefix + item["id"]})
+            findings.append({**copy.deepcopy(item), "id": prefix + item["id"], "_pass": entry.get("pass", 1)})
         failed += [item for item in entry.get("criteria", []) if item["result"] == "FAIL"]
+    old = [{**copy.deepcopy(item), "_pass": item["id"].split("-")[0]} for item in carried]
+    if old:
+        findings = old + findings
+        verdict = "CHANGES_REQUESTED" if verdict == "PASS" else verdict
+    findings = merged(findings) if len(entries) > 1 or old else findings
+    for item in findings:
+        item.pop("_pass", None)
     return {
         "verdict": verdict, "findings": findings, "criteria": copy.deepcopy(failed),
         "unverified": [item for entry in entries for item in entry.get("unverified", [])],
     }
+
+
+#: What one reviewer said about a defect both of them named, kept in ``opinions`` of the one finding.
+OPINION_KEYS = ("id", "severity", "category", "blocking", "line", "impact", "reproduce", "expected")
+#: How far apart two reviewers may place one defect, and how much of what they say has to agree.
+_SAME_LINES = 3
+_SAME_WORDS = 0.75
+_SAME_IMPACT = 0.4
+_WORD = re.compile(r"[^\W_]+", re.UNICODE)
+_NEGATIONS = frozenset({"no", "not", "never", "without", "none", "nothing", "cannot", "neither", "nor"})
+#: Words that say nothing about a defect: a difference in them alone is one of wording.
+_SMALL_WORDS = frozenset(
+    "a an the this that these those it its is are be been was were has have to of in on at by for and or as with each "
+    "every all any must should shall will can may so then".split()
+)
+#: Names of code: with an underscore, a dot or a capital inside, called, or in backticks.
+_NAME = re.compile(r"`([^`]+)`|\b([A-Za-z]\w*(?:[._]\w+)+|[a-z]+[A-Z]\w*|\w+(?=\())")
+
+
+def plain_path(finding: Any) -> str:
+    return str(finding.get("path") or "").replace("\\", "/").strip().lower()
+
+
+def _words(finding: dict[str, Any], key: str) -> set[str]:
+    found = _WORD.findall(normalize_output(str(finding.get(key) or "")).lower())
+    return {word for word in found if word not in _SMALL_WORDS}
+
+
+def alike(first: set[str], second: set[str], share: float) -> bool:
+    return bool(first and second) and len(first & second) >= share * len(first | second)
+
+
+def _names(finding: dict[str, Any]) -> set[str]:
+    return {one or other for one, other in _NAME.findall(str(finding.get("expected") or ""))}
+
+
+def same_words(first: dict[str, Any], second: dict[str, Any], share: float = _SAME_WORDS) -> bool:
+    """Whether two findings expect the same, however they put it.
+
+    One of them may say more; when each has a word of its own (``start``
+    and ``end``, ``SQL`` and ``HTML``) they may mean two things. A number, a negation or a
+    name of the code that differs always does.
+    """
+    one, two = _words(first, "expected"), _words(second, "expected")
+    odd = one ^ two
+    if one - two and two - one or odd & _NEGATIONS or any(any(char.isdigit() for char in word) for word in odd):
+        return False
+    return _names(first) == _names(second) and alike(one, two, share)
+
+
+def same_impact(first: dict[str, Any], second: dict[str, Any]) -> bool:
+    return alike(_words(first, "impact"), _words(second, "impact"), _SAME_IMPACT)
+
+
+def same_defect(first: dict[str, Any], second: dict[str, Any]) -> bool:
+    """Whether two reviewers name one defect: the same file and place, the same expectation and a like impact.
+
+    Careful on purpose: two findings taken for one would hide a fault, two
+    that stay apart are only fixed or disputed twice. A finding about no line
+    is the same only when it expects the same word for word.
+    """
+    path = plain_path(first)
+    if not path or path != plain_path(second) or not same_impact(first, second):
+        return False
+    lines = first.get("line") or 0, second.get("line") or 0
+    if not lines[0] and not lines[1]:
+        return finding_fingerprint(first) == finding_fingerprint(second)
+    if not lines[0] or not lines[1] or abs(lines[0] - lines[1]) > _SAME_LINES:
+        return False
+    return same_words(first, second)
+
+
+def merged(findings: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The findings of a round with a defect both reviews named as one finding.
+
+    It has the id, the words and the severity of the graver opinion (of the
+    first review when both are alike), blocks when one of them does, and keeps
+    both in ``opinions``. It stays one finding until it is fixed or one
+    decision of an expert settles it for both.
+    """
+    found: list[dict[str, Any]] = []
+    for item in findings:
+        twin = next((other for other in found if other["_pass"] != item["_pass"] and "opinions" not in other
+                     and same_defect(other, item)), None)
+        if twin is None:
+            found.append(item)
+            continue
+        opinions = [{key: copy.deepcopy(one[key]) for key in OPINION_KEYS if key in one} for one in (twin, item)]
+        graver = min((twin, item), key=lambda one: (
+            ROUTED_SEVERITIES.index(one["severity"]) if one["severity"] in ROUTED_SEVERITIES else 0,
+            one.get("blocking") is not True,
+        ))
+        chosen = {**copy.deepcopy(graver), "blocking": any(one.get("blocking") is True for one in (twin, item)),
+                  "opinions": opinions}
+        strict = [one.get("category") for one in (graver, twin, item) if one.get("category") in ALWAYS_BLOCKING]
+        if strict:
+            chosen["category"] = strict[0]
+        found[found.index(twin)] = chosen
+    return found
+
+
+def carried_from(entries: Iterable[dict[str, Any]], *, blocking: bool = True) -> list[dict[str, Any]]:
+    """The findings of replaced reports of one round that block, or those that do not, as ``E1-R1`` and so on."""
+    return [
+        {**copy.deepcopy(item), "id": f"E{number}-{item['id']}"}
+        for number, entry in enumerate(entries, start=1) for item in entry["findings"]
+        if (item.get("blocking") is True) == blocking
+    ]
 
 
 def to_fix(findings: list[dict[str, Any]], *, with_minor: bool) -> list[dict[str, Any]]:
@@ -314,7 +485,7 @@ def finding_fingerprint(finding: dict[str, Any]) -> str:
     so neither counts: the file and the normalised text of what is expected
     make the identity.
     """
-    path = str(finding.get("path") or "").replace("\\", "/").strip().lower()
+    path = plain_path(finding)
     expected = _FINDING_NAME.sub("<finding>", normalize_output(str(finding.get("expected") or "")))
     return fingerprint("finding", path, expected)
 

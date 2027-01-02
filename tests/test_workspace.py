@@ -44,9 +44,22 @@ FORM_NAMES = [
     "fetch",
     "branch",
     "worktree add",
+    "worktree remove",
     "add",
     "commit",
     "push",
+    "push (updated phase branch)",
+    "reset --keep",
+    "merge (phase)",
+    "read-tree",
+    "checkout (one side)",
+    "merge (update)",
+    "rebase (update)",
+    "fetch (from a sandbox)",
+    "fetch (into a sandbox)",
+    "fetch (one commit)",
+    "fetch (deepen)",
+    "fetch (unshallow)",
     "hash-object",
     "mktree",
     "commit-tree",
@@ -72,6 +85,7 @@ ACCEPTED = (
     ["branch", "--no-track", BRANCH, "a" * 64],
     ["worktree", "add", "--quiet", TREE, BRANCH],
     ["worktree", "add", TREE, BRANCH],
+    ["worktree", "remove", "--force", "-f", TREE],
     ["add", "-A"],
     ["commit", "--quiet", "-F", "-"],
     ["commit", "-F", "-"],
@@ -101,11 +115,21 @@ SANDBOX_ONLY = (
 
 #: Accepted only in the clone where the simulator plays GitHub's merge (P3-AC1).
 SIMULATOR_ONLY = (
-    ["merge", "--quiet", "--no-ff", "--no-commit", SHA],
     ["merge", "--quiet", "--squash", SHA],
     ["rebase", "--quiet", "--force-rebase", SHA],
     [*PUSH, "origin", f"{SHA}:refs/heads/main"],
 )
+
+#: Accepted only in a phase work tree, never in a sandbox that is not one (D-134).
+PHASE_ONLY = (
+    ["reset", "--keep", "--quiet", SHA],
+    ["merge", "--quiet", "--no-ff", "--no-commit", "--no-verify-signatures", "--strategy=ours", SHA],
+    ["read-tree", "-m", "-u", SHA, "b" * 40],
+    ["checkout", "--quiet", "--pathspec-from-file=-", "--pathspec-file-nul", SHA],
+)
+
+LEASE = f"--force-with-lease=refs/heads/{BRANCH}:{'b' * 40}"
+REPLACE = [*PUSH, LEASE, "origin", f"{SHA}:refs/heads/{BRANCH}"]
 
 #: Refused everywhere, sandbox or not.
 REFUSED = (
@@ -291,6 +315,9 @@ REFUSED = (
     # work trees
     ["worktree", "remove", TREE],
     ["worktree", "remove", "--force", TREE],
+    ["worktree", "remove", "-f", TREE],
+    ["worktree", "remove", "--force", "-f", SOURCE],
+    ["worktree", "remove", "--force", "-f"],
     ["worktree", "prune"],
     ["worktree", "move", TREE, OTHER_TREE],
     ["worktree", "lock", TREE],
@@ -415,7 +442,7 @@ REFUSED = (
     [*FETCH, "-o", "x", "origin", "main"],
     [*FETCH, "--update-head-ok", "origin", "main"],
     [*FETCH, "--recurse-submodules", "origin", "main"],
-    [*FETCH, "--unshallow", "origin", "main"],
+    [*FETCH, "--unshallow", "origin"],
     [*FETCH, "--no-tags", "origin", "main"],
     ["pull"],
     ["pull", "origin", "main"],
@@ -480,6 +507,7 @@ REFUSED = (
 
 #: Commands that only read. An explicit list, independent of the module.
 READ_PREFIXES = (
+    ("ls-files",),
     ("rev-parse",),
     ("status",),
     ("worktree", "list"),
@@ -689,7 +717,7 @@ class WriteListTest(PlacesCase):
         self.assertEqual(
             sorted({form.words[0] for form in workspace.ALLOWED_FORMS}),
             ["add", "branch", "checkout", "clone", "commit", "commit-tree", "config", "fetch", "hash-object", "init",
-             "merge", "mktree", "push", "rebase", "remote", "worktree"],
+             "merge", "mktree", "push", "read-tree", "rebase", "remote", "reset", "worktree"],
         )
 
     def test_the_forms_of_the_service_branch_store(self) -> None:
@@ -802,6 +830,70 @@ class WriteListTest(PlacesCase):
             with self.subTest(args=args):
                 self.assertIsInstance(workspace.check_write(args, sandbox=True, simulator=True), str)
 
+    def test_a_published_branch_is_replaced_only_with_an_exact_lease_on_a_phase_branch(self) -> None:
+        self.assertIsNone(workspace.check_write(REPLACE))
+        old, new, other = "b" * 40, SHA, "gvidanto/demo-1/p2"
+        refspec = f"{new}:refs/heads/{BRANCH}"
+
+        def lease(branch: str, commit: str) -> str:
+            return f"--force-with-lease=refs/heads/{branch}:{commit}"
+
+        for name, args in {
+            "no commit in the lease": [*PUSH, f"--force-with-lease=refs/heads/{BRANCH}", "origin", refspec],
+            "no value": [*PUSH, "--force-with-lease", "origin", refspec],
+            "a short commit": [*PUSH, lease(BRANCH, old[:12]), "origin", refspec],
+            "an empty commit": [*PUSH, lease(BRANCH, ""), "origin", refspec],
+            "another branch in the lease": [*PUSH, lease(other, old), "origin", refspec],
+            "the same commit": [*PUSH, lease(BRANCH, new), "origin", refspec],
+            "the target branch": [*PUSH, lease("main", old), "origin", f"{new}:refs/heads/main"],
+            "the service branch": [*PUSH, lease("gvidanto/_state/main", old), "origin",
+                                   f"{new}:refs/heads/gvidanto/_state/main"],
+            "a forced refspec": [*PUSH, lease(BRANCH, old), "origin", f"+{refspec}"],
+            "a ref as the source": [*PUSH, lease(BRANCH, old), "origin", REFSPEC],
+            "a deletion": [*PUSH, lease(BRANCH, old), "origin", f":refs/heads/{BRANCH}"],
+            "a deletion by zeros": [*PUSH, lease(BRANCH, old), "origin", f"{'0' * 40}:refs/heads/{BRANCH}"],
+            "a lease on nothing": [*PUSH, lease(BRANCH, "0" * 40), "origin", refspec],
+            "a plain deletion by zeros": [*PUSH, "origin", f"{'0' * 40}:refs/heads/{BRANCH}"],
+            "force beside it": [*PUSH, "--force", lease(BRANCH, old), "origin", refspec],
+            "a second lease": [*PUSH, lease(BRANCH, old), lease(BRANCH, old), "origin", refspec],
+            "a URL": [*PUSH, lease(BRANCH, old), URL, refspec],
+            "tags": ["push", "--quiet", lease(BRANCH, old), "origin", refspec],
+        }.items():
+            for sandbox in (False, True):
+                with self.subTest(name, sandbox=sandbox):
+                    self.assertIsInstance(
+                        workspace.check_write(args, sandbox=sandbox, simulator=sandbox, update=sandbox), str)
+
+    def test_the_forms_of_an_update_run_where_they_belong_and_nowhere_else(self) -> None:
+        runner = FakeRunner()
+        for args in PHASE_ONLY:
+            self.assertIsNone(workspace.check_write(args))
+            for directory in (self.plain, self.sandbox, self.empty):
+                with self.subTest(args=args, place=directory.name), self.assertRaises(errors.ReadOnlyViolation):
+                    workspace.GitWrite(directory, runner).run(args)
+        for args in (["rebase", "--quiet", "--onto", SHA, "b" * 40], ["merge", "--quiet", "--no-ff", "--no-commit", "--no-verify-signatures", SHA]):
+            self.assertIsInstance(workspace.check_write(args, sandbox=True), str)
+            self.assertIsInstance(workspace.check_write(args, sandbox=True, simulator=True) or
+                                  (args[0] == "merge" and "x"), str)
+            self.assertIsNone(workspace.check_write(args, sandbox=True, update=True))
+        # The ref of a pull request can be fetched like a branch (D-183), and never written anywhere by it.
+        self.assertIsNone(workspace.check_write([*FETCH, "origin", "refs/pull/7/head"]))
+        self.assertIsInstance(workspace.check_write([*FETCH, "origin", "refs/pull/7/head:refs/heads/main"]), str)
+        for args in (["reset", "--keep", "main"], ["reset", "--hard", SHA], ["reset", "--keep", "--hard", SHA],
+                     ["rebase", "--onto", "main", SHA], ["rebase", "--onto", SHA], ["merge", "--squash", SHA],
+                     ["merge", "--no-ff", SHA], ["merge", "--abort"], ["rebase", "--abort"],
+                     ["merge", "--no-ff", "--no-commit", "--no-verify-signatures", "--strategy=theirs", SHA],
+                     ["merge", "--no-ff", "--no-commit", "--strategy=ours", SHA], ["read-tree", SHA],
+                     ["read-tree", "--reset", "-u", SHA, SHA], ["read-tree", "-m", "-u", "HEAD", SHA],
+                     ["checkout", SHA, "--", "app.py"], ["checkout", "--pathspec-from-file=-", "--pathspec-file-nul", "main"],
+                     ["checkout", "--pathspec-from-file=names", "--pathspec-file-nul", SHA],
+                     [*FETCH, "--deepen=1", "origin", "main"], [*FETCH, "--unshallow", "origin"],
+                     [*FETCH, self.plain.as_posix(), SHA]):
+            with self.subTest(args=args):
+                self.assertIsInstance(workspace.check_write(args), str)
+                self.assertIsInstance(workspace.check_write(args, sandbox=True, update=True), str)
+        self.assertEqual(runner.calls, [])
+
     def test_sandbox_forms_never_reach_the_runner_outside_a_sandbox(self) -> None:
         runner = FakeRunner()
         for directory in (self.plain, self.phase_tree, self.empty):
@@ -859,11 +951,11 @@ class WriteListTest(PlacesCase):
                 self.assertFalse(workspace.is_phase_branch(name))
 
     def test_commit_names(self) -> None:
-        for value in ("0" * 40, "abcdef0123456789" * 4, "f" * 64):
+        for value in ("0" * 39 + "1", "abcdef0123456789" * 4, "f" * 64):
             with self.subTest(value=value):
                 self.assertTrue(workspace.is_commit_sha(value))
         for value in ("0" * 39, "0" * 41, "0" * 63, "A" * 40, "g" * 40, "HEAD", "main", "-" + "0" * 39, "", None,
-                      "0" * 40 + "\n", "0" * 40 + "^", "0" * 40 + "~1"):
+                      "0" * 40, "0" * 64, "0" * 40 + "\n", "0" * 40 + "^", "0" * 40 + "~1"):
             with self.subTest(value=value):
                 self.assertFalse(workspace.is_commit_sha(value))
 
@@ -1479,7 +1571,8 @@ class CommitAllTest(RepositoryCase):
 
     def test_the_engine_reads_a_phase_work_tree_only_through_the_reduced_environment(self) -> None:
         """The engine has no reader of its own for a work tree: it would hand a filter the session's credentials."""
-        source = (_support.ROOT / "gvidanto" / "engine.py").read_text(encoding="utf-8")
+        source = "".join((_support.ROOT / "gvidanto" / name).read_text(encoding="utf-8")
+                         for name in ("engine.py", "merging.py", "rounds.py"))
         self.assertEqual(source.count("workspace.tree_reader("), 2)
         for line in source.splitlines():
             if "Git(" in line and "worktree" in line:
@@ -1841,7 +1934,7 @@ class CleanCheckoutTest(RepositoryCase):
     def test_an_unknown_commit_leaves_nothing_behind(self) -> None:
         before = repository_state(self.project)
         with self.assertRaises(errors.GitError):
-            workspace.clean_checkout(self.project, "0" * 40, self.dest, keep_git=True, runner=self.runner)
+            workspace.clean_checkout(self.project, "0" * 39 + "1", self.dest, keep_git=True, runner=self.runner)
         self.assertFalse(self.dest.exists())
         self.assertEqual(repository_state(self.project), before)
 

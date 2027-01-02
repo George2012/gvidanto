@@ -25,11 +25,13 @@ from gvidanto.github import (
     Comment,
     CommitStatus,
     Comparison,
+    Job,
     MergeResult,
     PullRequest,
     RepoFacts,
     RequiredCheck,
     Review,
+    WorkflowRun,
 )
 from gvidanto.gitio import is_branch_name
 
@@ -70,7 +72,12 @@ def _full(listing: Listing, path: str) -> list[Any]:
     """The items of a listing that is known to be complete."""
     if not listing.complete:
         raise MalformedResponse("the list is longer than this module reads, so it is not known in full", path=path)
-    if listing.total_count is not None and listing.total_count > len(listing.items):
+    # An entry that came up between two pages moves the others: one is then read twice and another one never.
+    numbers = [item["id"] for item in listing.items if isinstance(item, dict) and _whole(item.get("id")) is not None]
+    distinct = len(listing.items) - (len(numbers) - len(set(numbers)))
+    if distinct < len(listing.items):
+        raise MalformedResponse("the list changed while its pages were read", path=path)
+    if listing.total_count is not None and listing.total_count > distinct:
         raise MalformedResponse("the list is shorter than the total GitHub reports", path=path)
     return listing.items
 
@@ -160,6 +167,7 @@ class RestGitHub:
             mergeable_state=_text(data.get("mergeable_state")) or "unknown",
             merge_commit_sha=_text(data.get("merge_commit_sha")),
             author=_login(data.get("user")),
+            merged_by=_login(data.get("merged_by")),
         )
 
     @staticmethod
@@ -237,6 +245,7 @@ class RestGitHub:
             "deployments": [],
             "signatures": False,
             "linear": False,
+            "methods": None,
             "restricted": False,
             "unknown": [],
             "unreadable": [],
@@ -277,6 +286,7 @@ class RestGitHub:
             required_deployments=tuple(sorted(set(facts["deployments"]))),
             required_signatures=facts["signatures"],
             linear_history=facts["linear"],
+            merge_methods=facts["methods"],
             restricted_updates=facts["restricted"],
             unknown=tuple(sorted(set(facts["unknown"]))),
             unreadable=tuple(facts["unreadable"]),
@@ -310,6 +320,12 @@ class RestGitHub:
             facts["code_owner"] |= params.get("require_code_owner_review") is True
             facts["last_push"] |= params.get("require_last_push_approval") is True
             facts["conversations"] |= params.get("required_review_thread_resolution") is True
+            named = params.get("allowed_merge_methods")
+            if named is not None:
+                _require(isinstance(named, list), "a pull-request rule with odd merge methods", path)
+                # Every rule that applies has to allow the method.
+                before = facts["methods"] if facts["methods"] is not None else MERGE_METHODS
+                facts["methods"] = tuple(method for method in before if method in named)
         elif kind == "required_status_checks":
             checks = params.get("required_status_checks")
             _require(isinstance(checks, list), "a status-check rule without checks", path)
@@ -392,11 +408,24 @@ class RestGitHub:
             deployments = self._reader.list_deployments(limit=1).items
         except Forbidden:
             unreadable.append("deployments")
+        active = sorted(
+            (str(item.get("name") or item.get("path") or item.get("id")), _text(item.get("path")) or "")
+            for item in workflows
+            if isinstance(item, dict) and item.get("state") == "active"
+        )
+        enabled: Any = None
+        try:
+            enabled = self._reader.get_actions_permissions()["enabled"]
+        except (Forbidden, NotFound):
+            pass  # most callers may not read it: then nothing is known, and nothing is concluded
         return Automation(
-            workflows=tuple(sorted(
-                str(item.get("name") or item.get("path") or item.get("id"))
-                for item in workflows
-                if isinstance(item, dict) and item.get("state") == "active"
+            actions_enabled=enabled if isinstance(enabled, bool) else None,
+            workflows=tuple(name for name, _ in active),
+            workflow_paths=tuple(path for _, path in active),
+            disabled_paths=tuple(sorted(
+                item["path"] for item in workflows
+                if isinstance(item, dict) and isinstance(item.get("path"), str)
+                and str(item.get("state")).startswith("disabled_")
             )),
             environments=tuple(sorted(
                 item["name"] for item in environments if isinstance(item, dict) and isinstance(item.get("name"), str)
@@ -522,8 +551,8 @@ class RestGitHub:
 
     def list_check_runs(self, sha: str) -> list[CheckRun]:
         path = self.repo.api("commits", _sha(sha), "check-runs")
-        latest: dict[tuple[int | None, str], CheckRun] = {}
-        for item in _full(self._reader.list_check_runs(sha), path):
+        found: dict[int, CheckRun] = {}
+        for item in _full(self._reader.list_all_check_runs(sha), path):
             _require(isinstance(item, dict), "a check run is not an object", path)
             run_id, name, status = _whole(item.get("id")), _text(item.get("name")), _text(item.get("status"))
             _require(run_id is not None and bool(name) and bool(status), "a check run without id, name or status", path)
@@ -532,7 +561,9 @@ class RestGitHub:
             conclusion = item.get("conclusion")
             _require(conclusion is None or isinstance(conclusion, str), "a check run with an odd conclusion", path)
             app = item.get("app") if isinstance(item.get("app"), dict) else {}
-            run = CheckRun(
+            suite = item.get("check_suite") if isinstance(item.get("check_suite"), dict) else {}
+            # Two ids are two results, also under one name.
+            found[int(run_id or 0)] = CheckRun(
                 id=int(run_id or 0),
                 name=str(name),
                 head_sha=sha,
@@ -542,12 +573,50 @@ class RestGitHub:
                 app_slug=_text(app.get("slug")),
                 started_at=_text(item.get("started_at")),
                 completed_at=_text(item.get("completed_at")),
+                suite_id=_whole(suite.get("id")),
             )
-            key = (run.app_id, run.name)
-            # A re-run has a higher id than the run it replaces.
-            if key not in latest or latest[key].id < run.id:
-                latest[key] = run
-        return sorted(latest.values(), key=lambda run: (run.name, run.id))
+        return sorted(found.values(), key=lambda run: (run.name, run.id))
+
+    def list_workflow_runs(self, sha: str) -> list[WorkflowRun]:
+        path = self.repo.api("actions", "runs")
+        runs: dict[int, WorkflowRun] = {}
+        for item in _full(self._reader.list_workflow_runs(_sha(sha)), path):
+            _require(isinstance(item, dict), "a workflow run is not an object", path)
+            _require(item.get("head_sha") == sha, "a workflow run of another commit", path)
+            run_id, workflow, attempt = (_whole(item.get(key)) for key in ("id", "workflow_id", "run_attempt"))
+            _require(run_id is not None and workflow is not None and attempt is not None and attempt > 0,
+                     "a workflow run without id, workflow or attempt", path)
+            where, event, status = (_text(item.get(key)) for key in ("path", "event", "status"))
+            _require(bool(where) and bool(event) and bool(status), "a workflow run without path, event or status", path)
+            conclusion = item.get("conclusion")
+            _require(conclusion is None or isinstance(conclusion, str), "a workflow run with an odd conclusion", path)
+            runs[int(run_id or 0)] = WorkflowRun(
+                id=int(run_id or 0),
+                workflow_id=int(workflow or 0),
+                # GitHub may name the ref the definition came from: ".github/workflows/ci.yml@main".
+                path=str(where).partition("@")[0],
+                event=str(event),
+                status=str(status),
+                conclusion=conclusion,
+                attempt=int(attempt or 0),
+                name=_text(item.get("name")) or str(where),
+                suite_id=_whole(item.get("check_suite_id")),
+            )
+        return [runs[key] for key in sorted(runs)]
+
+    def list_jobs(self, run_id: int) -> list[Job]:
+        if isinstance(run_id, bool) or not isinstance(run_id, int) or run_id <= 0:
+            raise UsageError(f"not the number of a workflow run: {run_id!r}")
+        path = self.repo.api("actions", "runs", str(run_id), "jobs")
+        jobs: list[Job] = []
+        for item in _full(self._reader.list_run_jobs(run_id), path):
+            _require(isinstance(item, dict), "a job is not an object", path)
+            number, attempt, name = _whole(item.get("id")), _whole(item.get("run_attempt")), _text(item.get("name"))
+            _require(number is not None and attempt is not None and attempt > 0 and bool(name),
+                     "a job without id, attempt or name", path)
+            _require(item.get("run_id") == run_id, "a job of another workflow run", path)
+            jobs.append(Job(id=int(number or 0), run_id=run_id, name=str(name), attempt=int(attempt or 0)))
+        return sorted(jobs, key=lambda job: job.id)
 
     def list_statuses(self, sha: str) -> list[CommitStatus]:
         path = self.repo.api("commits", _sha(sha), "status")

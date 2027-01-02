@@ -207,7 +207,7 @@ class SensitivePairTest(Reviews):
 
     def test_the_finding_of_either_review_blocks_and_both_reach_one_fix(self) -> None:
         for verdicts, ids in ((("CHANGES_REQUESTED", "PASS"), ["P1-R1"]), (("PASS", "CHANGES_REQUESTED"), ["P2-R1"]),
-                              (("CHANGES_REQUESTED", "CHANGES_REQUESTED"), ["P1-R1", "P2-R1"])):
+                              (("CHANGES_REQUESTED", "CHANGES_REQUESTED"), ["P1-R1"])):
             with self.subTest(verdicts=verdicts):
                 self.setUp()
                 result = self.reviewed(self.to_pair(), *verdicts)
@@ -247,6 +247,8 @@ class SensitivePairTest(Reviews):
         ):
             with self.subTest(case=name):
                 changed = copy.deepcopy(stored)
+                # The state of this moment with other reviews in it: one older than the journal is refused (D-186).
+                changed["revision"] = json.loads(path.read_text(encoding="utf-8"))["revision"]
                 entries = changed["execution"]["phases"]["P1"]["reviews"]
                 entries += change(copy.deepcopy(entries[0]))
                 path.write_text(json.dumps(changed), encoding="utf-8")
@@ -267,9 +269,10 @@ class SensitivePairTest(Reviews):
 
     def test_a_base_that_moves_after_both_reviews_makes_them_stale(self) -> None:
         second = self.reviewed(self.to_pair(), "PASS")
-        self.move_the_base()
-        stopped = self.submit(second, report(second.action["inputs"], "PASS"))
-        self.assertIn("base_moved", stopped.action["reason"])
+        moved = self.move_the_base()
+        again = self.submit(second, report(second.action["inputs"], "PASS"))
+        # Both reviews are asked for again, for the new pair of commits (D-134).
+        self.assertEqual([again.action["inputs"][key] for key in ("base_sha", "round", "pass", "passes")], [moved, 2, 1, 2])
         self.assertEqual(self.merges(), [])
 
     def test_a_blocked_review_stops_the_round_at_once(self) -> None:
@@ -277,7 +280,6 @@ class SensitivePairTest(Reviews):
         stopped = self.submit(first, report(first.action["inputs"], "BLOCKED", unverified=["the checks"]))
         self.assertEqual(stopped.action["action"], "ESCALATE")
         self.assertTrue(stopped.action["reason"].startswith(BLOCKS["review_blocked"].reason))
-        self.assertEqual(self.note(self.engine().resume()).action["action"], "ESCALATE")
         self.assert_not_merged()
 
     def test_two_sessions_that_hand_in_the_same_review_record_it_once(self) -> None:
@@ -364,22 +366,32 @@ class SensitivePairTest(Reviews):
         self.reviewed(second, "PASS")
         self.assertEqual(self.record()["disputes"]["contested"], [])
 
-    def test_a_dispute_takes_the_same_finding_of_the_other_review_along(self) -> None:
-        result = self.reviewed(self.to_pair(), "CHANGES_REQUESTED", "CHANGES_REQUESTED")
+    def test_one_defect_of_both_reviews_is_one_question_with_both_opinions(self) -> None:
+        """F41: Major and Minor about one defect stay one issue until one expert decided it for both."""
+        minor = dict(FINDING, severity="minor", blocking=False, impact="bye has no test, a detail")
+        result = self.reviewed(self.to_pair(), "CHANGES_REQUESTED", "PASS", findings=[[FINDING], [minor]])
+        (finding,) = result.action["inputs"]["findings"]
+        self.assertEqual((finding["id"], finding["severity"], [item["severity"] for item in finding["opinions"]]),
+                         ("P1-R1", "major", ["major", "minor"]))
+        self.assertIn("both reviewers of the round found it (P1-R1 as major and P2-R1 as minor)", brief(result))
+        self.assert_refused(ValidationError, lambda: self.submit(result, {"summary": "x", "findings": [
+            {"id": "P1-R1", "resolution": "fixed"}, {"id": "P2-R1", "resolution": "fixed"}]}), "not an open finding")
         result = self.submit(result, {"summary": "wrong", "findings": [
-            {"id": "P1-R1", "resolution": "disputed", "note": "tests/test_bye.py calls bye"},
-            {"id": "P2-R1", "resolution": "fixed"}]})
-        self.assertEqual(result.action["inputs"]["findings"], ["P1-R1", "P2-R1"])
-        self.assertIn("(said about P1-R1, which names the same)", brief(result))
+            {"id": "P1-R1", "resolution": "disputed", "note": "tests/test_bye.py calls bye"}]})
+        self.assertEqual(result.action["inputs"]["findings"], ["P1-R1"])
+        self.assertIn("the other reviewer's impact: bye has no test, a detail", brief(result))
         result = self.submit(result, expert_report(result.action["inputs"], "rejected"))
+        # The rejection holds for both opinions: no fix is asked for, and both reviewers judge again.
         self.assertEqual((result.action["action"], result.action["inputs"]["round"]), ("REVIEW", 2))
-        self.assertEqual([item["finding"] for item in self.record()["disputes"]["contested"]], ["P1-R1", "P2-R1"])
-        self.assertIn("- P2-R1 (major", brief(result))
+        self.assertEqual([item["finding"] for item in self.record()["disputes"]["contested"]], ["P1-R1"])
         self.assertEqual(self.reviewed(result, "PASS", "PASS").action["action"], "NONE")
+        # The reports themselves are kept as they were written.
+        self.assertEqual([[item["severity"] for item in entry["findings"]] for entry in self.record()["reviews"][:2]],
+                         [["major"], ["minor"]])
 
     def test_a_rejection_never_covers_a_finding_the_expert_was_not_asked_about(self) -> None:
         """Review round 3: two faults of one file with the same expectation are two faults."""
-        one = dict(FINDING, category="security", line=10, impact="role is put into the SQL", expected="it is a parameter")
+        one = dict(FINDING, line=10, impact="role is put into the SQL", expected="it is a parameter")
         two = dict(one, line=90, impact="the name of a user is put into the SQL")
         for findings, names in (([[one, dict(two, id="R2")], []], ["P1-R1", "P1-R2"]), ([[one], [two]], ["P1-R1", "P2-R1"])):
             with self.subTest(names=names):
@@ -397,6 +409,25 @@ class SensitivePairTest(Reviews):
                 self.assertEqual([item["finding"] for item in self.record()["disputes"]["contested"]], names[:1])
                 self.assertEqual(self.record()["round"], 1)
 
+    def test_a_rejected_security_finding_covers_no_other_one_with_two_experts_either(self) -> None:
+        """The same with a grave category: both experts are asked about the one finding, and the other is fixed."""
+        one = dict(FINDING, category="security", line=10, impact="role is put into the SQL", expected="it is a parameter")
+        two = dict(one, line=90, impact="the name of a user is put into the SQL")
+        for findings, names in (([[one, dict(two, id="R2")], []], ["P1-R1", "P1-R2"]), ([[one], [two]], ["P1-R1", "P2-R1"])):
+            with self.subTest(names=names):
+                self.setUp()
+                result = self.reviewed(self.to_pair(), "CHANGES_REQUESTED",
+                                       "CHANGES_REQUESTED" if findings[1] else "PASS", findings=findings)
+                result = self.submit(result, {"summary": "x", "findings": [
+                    {"id": names[0], "resolution": "disputed", "note": "role is a constant"},
+                    {"id": names[1], "resolution": "fixed"}]})
+                for _ in range(2):
+                    self.assertEqual((result.action["action"], result.action["inputs"]["findings"]), ("DISPUTE", names[:1]))
+                    result = self.submit(result, expert_report(result.action["inputs"], "rejected"))
+                self.assertEqual((result.action["action"], result.action["inputs"]["kind"]), ("IMPLEMENT", "fix"))
+                self.assertEqual([item["id"] for item in result.action["inputs"]["findings"]], names[1:])
+                self.assertEqual([item["finding"] for item in self.record()["disputes"]["contested"]], names[:1])
+
     def test_a_change_git_cannot_read_in_time_is_sensitive(self) -> None:
         real = engine_module.workspace.diff_text
 
@@ -412,8 +443,7 @@ class SensitivePairTest(Reviews):
     def test_the_same_fault_named_by_both_reviews_is_one_question_for_two_experts(self) -> None:
         result = self.reviewed(self.to_pair(), "CHANGES_REQUESTED", "CHANGES_REQUESTED")
         result = self.submit(result, {"summary": "wrong", "findings": [
-            {"id": name, "resolution": "disputed", "note": "tests/test_bye.py calls bye"}
-            for name in ("P1-R1", "P2-R1")]})
+            {"id": "P1-R1", "resolution": "disputed", "note": "tests/test_bye.py calls bye"}]})
         result = self.submit(result, expert_report(result.action["inputs"], "inconclusive"))
         self.assertEqual(result.action["action"], "DISPUTE")  # one expert could not decide: another one looks
         stopped = self.submit(result, expert_report(result.action["inputs"], "inconclusive"))

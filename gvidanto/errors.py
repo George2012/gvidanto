@@ -125,10 +125,48 @@ class NoActiveRun(StateError):
     code = "NO_ACTIVE_RUN"
 
 
+class StateBehind(ValidationError):
+    """The stored state is older than the journal of its run: an earlier copy was put back."""
+
+    code = "STATE_BEHIND"
+
+
 class StoreConflict(StateError):
     """Another writer changed the stored state first."""
 
     code = "STORE_CONFLICT"
+
+
+class RunUnlisted(StoreConflict):
+    """The list of runs names no active run, but the records of one that is not closed are there."""
+
+    code = "RUN_UNLISTED"
+
+
+class RunClosed(StoreConflict):
+    """The run was closed since it was read: nothing more is stored for its next step."""
+
+    code = "RUN_CLOSED"
+
+
+class WorkStopped(StoreConflict):
+    """The run moved while the module worked on it: the work ends, and the run is read again."""
+
+
+class WorkHalted(Exception):
+    """The work of the module cannot go on while a program runs for it; ``error`` says why.
+
+    The run moved (:class:`WorkStopped`), another manager holds it
+    (:class:`LeaseHeld`), or the lease ended because the store refused every
+    save (the error of the store). It carries that past whatever started the
+    program: it is no :class:`GvidantoError` on purpose, so nobody on the way
+    records it as a result of the program. The engine raises ``error`` in its
+    place.
+    """
+
+    def __init__(self, error: BaseException) -> None:
+        super().__init__(str(error))
+        self.error = error
 
 
 class LeaseHeld(StateError):
@@ -153,6 +191,12 @@ class SourceMissing(GvidantoError):
     """A document the user referred to cannot be read."""
 
     code = "SOURCE_MISSING"
+
+
+class ApprovalNeeded(ValidationError):
+    """A change takes effect only with the owner's approval of exactly this change; ``problems`` lists what it does."""
+
+    code = "APPROVAL_NEEDED"
 
 
 class NotPermitted(GvidantoError):

@@ -27,6 +27,7 @@ from typing import Any, Sequence
 
 from gvidanto import config
 from gvidanto.errors import GvidantoError, ProjectError, UsageError
+from gvidanto.textutil import escaped_json, visible
 
 EXIT_OK = 0
 EXIT_BLOCKED = 1
@@ -61,7 +62,8 @@ def register(commands: Any) -> argparse.ArgumentParser:
     cmd.add_argument("--repo", metavar="PATH", help="project directory (default: the current directory)")
     layer = cmd.add_mutually_exclusive_group()
     layer.add_argument("--project", action="store_true", help="change the override of this project only")
-    layer.add_argument("--user", action="store_true", help="change your preference for every project (the default)")
+    layer.add_argument("--user", "--global", dest="user", action="store_true",
+                       help="change your preference for every project (the default); works in any directory")
     cmd.add_argument(
         "--confirm", metavar="TOKEN",
         help="with reset of a whole layer: the token its preview printed; without it only the preview is shown",
@@ -156,10 +158,17 @@ def execute(args: argparse.Namespace) -> dict[str, Any]:
 
 
 def _dump(data: Any) -> str:
-    return json.dumps(data, ensure_ascii=False, indent=2)
+    return escaped_json(json.dumps(data, ensure_ascii=False, indent=2))
+
+
+def _complain(text: str) -> None:
+    """Say something on standard error: a message may quote a name or a text of somebody else."""
+    sys.stderr.write(visible(text))
 
 
 def _write(text: str) -> None:
+    """Print an answer. Nothing in it reaches the terminal as a command, whoever wrote it."""
+    text = visible(text)
     sys.stdout.write(text)
     if not text.endswith("\n"):
         sys.stdout.write("\n")
@@ -176,9 +185,9 @@ def run(args: argparse.Namespace) -> int:
         if args.json:
             _write(_dump({"ok": False, "error": {"code": exc.code, "message": exc.message, "problems": problems}}))
         else:
-            sys.stderr.write(f"gvidanto: {exc.code}: {exc.message}\n")
+            _complain(f"gvidanto: {exc.code}: {exc.message}\n")
             for problem in problems:
-                sys.stderr.write(f"  - {problem}\n")
+                _complain(f"  - {problem}\n")
         return EXIT_BLOCKED
     if result["ok"]:
         _write(_dump(result) if args.json else result["text"])
@@ -217,7 +226,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             raise UsageError("expected: config ...")
         return run(args)
     except UsageError as exc:
-        sys.stderr.write(f"gvidanto: {exc.message}\n")
+        _complain(f"gvidanto: {exc.message}\n")
         return EXIT_USAGE
 
 

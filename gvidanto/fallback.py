@@ -35,11 +35,16 @@ what the record names, refuses when one of those files was changed or when a
 file it does not know lies in its directories, and leaves the project as it
 was before the installation. Neither touches the run state in
 ``.gvidanto/``, Git or any setting.
+
+Both change the files as a whole (:mod:`gvidanto.transaction`): a failure is
+rolled back, and what a process that died left behind is finished or rolled
+back by the next command. Git may rewrite the line ends of the installed
+text files when the project commits them (``core.autocrlf``); a file that
+differs in nothing else counts as unchanged.
 """
 
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import re
@@ -47,7 +52,7 @@ from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Any, Mapping
 
-from gvidanto import __version__, package, paths, proc
+from gvidanto import __version__, package, paths, proc, transaction
 from gvidanto.errors import GvidantoError
 
 #: The module copy inside the project, as a path relative to the project with ``/``.
@@ -116,8 +121,7 @@ class Outcome:
         }
 
 
-def _sha(data: bytes) -> str:
-    return hashlib.sha256(data).hexdigest()
+_sha = transaction.sha
 
 
 def skill_text(text: str, name: str) -> str:
@@ -194,7 +198,9 @@ def _planned(sources: Mapping[str, bytes]) -> dict[str, bytes]:
         elif parts[0] == "agents" and len(parts) == 2 and name.endswith(".md"):
             agent = PurePosixPath(name).stem
             files[f"{AGENTS_DIR}/{PREFIX}{agent}.md"] = agent_text(data.decode("utf-8"), agent).encode("utf-8")
-    return files
+    # Known text is written with LF, whatever a checkout of the plugin made of it: the record then names the
+    # same bytes on every system.
+    return {name: transaction.plain(name, data) for name, data in files.items()}
 
 
 # -- whether the plugin is enabled as well ------------------------------------------
@@ -261,7 +267,7 @@ def _read_record(project: Path) -> dict[str, Any] | None:
     if not path.exists():
         return None
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         raise FallbackRefused("the record of the installation cannot be read; nothing was changed",
                               problems=[RECORD]) from None
@@ -297,29 +303,59 @@ def _own_path(name: str) -> bool:
     )
 
 
-def _write_record(project: Path, record: Mapping[str, Any]) -> None:
-    path = project / RECORD
-    path.parent.mkdir(parents=True, exist_ok=True)
-    data = (json.dumps(record, indent=2, sort_keys=True, ensure_ascii=False) + "\n").encode("utf-8")
-    _write(path, data)
+def _record_bytes(record: Mapping[str, Any]) -> bytes:
+    return (json.dumps(record, indent=2, sort_keys=True, ensure_ascii=False) + "\n").encode("utf-8")
 
 
-def _write(path: Path, data: bytes) -> None:
-    temporary = path.with_name(path.name + f".{os.getpid()}.tmp")
-    with open(temporary, "wb") as handle:
-        handle.write(data)
-    os.replace(temporary, path)
+def _content(project: Path, name: str) -> bytes | None:
+    path = project / name
+    return path.read_bytes() if path.is_file() else None
+
+
+def recover(project: Path, *, proven: bool = False) -> str | None:
+    """Finish an installation or a removal that was interrupted here; what was done, ``None`` for nothing to do."""
+    try:
+        return transaction.recover(Path(project), allowed=_own_path, tidy=_remove_empty, proven=proven)
+    except transaction.TransactionError as error:
+        raise FallbackRefused(error.message, problems=error.problems) from None
+
+
+def unfinished(project: Path) -> transaction.Found | None:
+    """The interrupted installation or removal of this project, if any. Reads only."""
+    return transaction.find(Path(project), _own_path)
+
+
+def _change(project: Path, action: str, changes: list[tuple[str, bytes | None, bytes | None]],
+            unwanted: set[str], record: Mapping[str, Any] | None) -> list[str]:
+    """Make the change as a whole. A file edited since it was compared with the record refuses it."""
+    edited = [name for name, old, _ in changes if old is not None and name != RECORD
+              and (record is None or not _written(name, old, record))]
+    if edited:
+        raise FallbackRefused("a file was changed while the command was reading it; nothing was changed",
+                              problems=[f"changed: {name}" for name in edited])
+    try:
+        return transaction.run(project, action, changes, unwanted=unwanted, tidy=_remove_empty)
+    except transaction.TransactionError as error:
+        raise FallbackRefused(error.message, problems=error.problems) from error
 
 
 def _ours(project: Path, name: str, record: Mapping[str, Any]) -> bool:
-    """Whether the file ``name`` is missing or holds bytes the installation wrote."""
+    """Whether the file ``name`` is missing or holds what the installation wrote.
+
+    Known text may have other line ends or a byte order mark by now: Git
+    rewrites them in a checkout. Any other difference is somebody's edit.
+    """
     path = project / name
     if not path.exists():
         return True
     if not path.is_file():
         return False
-    digest = _sha(path.read_bytes())
-    return digest in (record["files"].get(name), record.get("previous", {}).get(name))
+    return _written(name, path.read_bytes(), record)
+
+
+def _written(name: str, data: bytes, record: Mapping[str, Any]) -> bool:
+    recorded = {record["files"].get(name), record.get("previous", {}).get(name)}
+    return bool(recorded & transaction.forms(name, data))
 
 
 def _own_trees(record: Mapping[str, Any] | None, planned: Mapping[str, bytes] = {}) -> list[str]:
@@ -392,6 +428,7 @@ def install(project: os.PathLike[str] | str, *, root: Path | None = None,
         )
     sources, commit, left_out = plugin_sources(source, runner=runner)
     planned = _planned(sources)
+    recovered = recover(target)
     record = _read_record(target)
     if record is None:
         taken = [name for name in [MODULE_DIR, *_own_trees(None, planned)] if (target / name).exists()]
@@ -424,25 +461,26 @@ def install(project: os.PathLike[str] | str, *, root: Path | None = None,
             parent = parent.parent
     created |= {name for name in wanted_dirs if not (target / name).exists()}
     hashes = {name: _sha(data) for name, data in planned.items()}
-    # The record comes first and names both what is there now and what is coming, so that an
-    # interrupted installation is still recognised as this command's own.
-    _write_record(target, {"schema": _SCHEMA, "version": __version__, "complete": False, "files": hashes,
-                           "previous": previous_files, "created_dirs": sorted(created)})
     outcome = Outcome("install-fallback", target)
+    changes: list[tuple[str, bytes | None, bytes | None]] = []
     for name in sorted(planned):
-        path = target / name
-        path.parent.mkdir(parents=True, exist_ok=True)
-        if path.is_file() and _sha(path.read_bytes()) == hashes[name]:
-            continue
-        _write(path, planned[name])
-        outcome.written.append(name)
+        found = _content(target, name)
+        if found is None or not transaction.same(name, found, planned[name]):
+            # A file that differs in its line ends alone is left as Git checked it out.
+            changes.append((name, found, planned[name]))
+            outcome.written.append(name)
     for name in sorted(set(previous_files) - set(planned)):
-        if (target / name).is_file():
-            (target / name).unlink()
+        found = _content(target, name)
+        if found is not None:
+            changes.append((name, found, None))
             outcome.removed.append(name)
-    _remove_empty(target, created - wanted_dirs)
-    _write_record(target, {"schema": _SCHEMA, "version": __version__, "complete": True, "files": hashes,
+    fresh = _record_bytes({"schema": _SCHEMA, "version": __version__, "complete": True, "files": hashes,
                            "previous": {}, "created_dirs": sorted(created & wanted_dirs)})
+    known_record = _content(target, RECORD)
+    if known_record is None or not transaction.same(RECORD, known_record, fresh):
+        changes.append((RECORD, known_record, fresh))
+    if changes:
+        _change(target, outcome.action, changes, created - wanted_dirs, record)
     outcome.skills = sorted(f"/{PurePosixPath(name).parts[2]}" for name in planned
                             if name.startswith(SKILLS_DIR + "/") and name.endswith("/SKILL.md"))
     outcome.agents = sorted(PurePosixPath(name).stem for name in planned if name.startswith(AGENTS_DIR + "/"))
@@ -459,6 +497,8 @@ def install(project: os.PathLike[str] | str, *, root: Path | None = None,
     if left_out:
         shown = ", ".join(left_out[:10]) + (f" and {len(left_out) - 10} more" if len(left_out) > 10 else "")
         outcome.notes.insert(1, f"Not installed (changed or new in the plugin's work tree, not committed): {shown}.")
+    if recovered is not None:
+        outcome.notes.insert(0, f"Before that, this command {recovered}.")
     outcome.source = f"commit {commit}" if commit is not None else "files on disk (no Git checkout)"
     outcome.uncommitted = list(left_out)
     return outcome
@@ -505,6 +545,7 @@ def uninstall(project: os.PathLike[str] | str, *, root: Path | None = None) -> O
     if paths.is_inside(target, source):
         raise FallbackRefused("the project is the plugin's own directory; it holds no fallback")
     outcome = Outcome("uninstall-fallback", target)
+    recovered = recover(target)
     record = _read_record(target)
     if record is None:
         present = [name for name in (MODULE_DIR,) if (target / name).exists()]
@@ -516,7 +557,8 @@ def uninstall(project: os.PathLike[str] | str, *, root: Path | None = None) -> O
                 "installed by it and is left alone",
                 problems=present,
             )
-        outcome.notes.append("The fallback is not installed in this project; nothing was changed.")
+        outcome.notes.append("The fallback is not installed in this project; nothing was changed." if recovered is None
+                             else f"This command {recovered}; the fallback is not installed in this project.")
         return outcome
     known = set(record["files"]) | set(record.get("previous", {}))
     changed = [name for name in sorted(known) if not _ours(target, name, record)]
@@ -527,12 +569,10 @@ def uninstall(project: os.PathLike[str] | str, *, root: Path | None = None) -> O
             problems=[f"changed: {name}" for name in changed] + [f"not written by Gvidanto: {name}"
                                                                 for name in strangers],
         )
-    for name in sorted(known):
-        if (target / name).is_file():
-            (target / name).unlink()
-            outcome.removed.append(name)
-    (target / RECORD).unlink()
-    outcome.removed.append(RECORD)
+    changes: list[tuple[str, bytes | None, bytes | None]] = [
+        (name, found, None) for name in [*sorted(known), RECORD] if (found := _content(target, name)) is not None
+    ]
+    outcome.removed += [name for name, _, _ in changes]
     trees = set(_own_trees(record))
     dirs = set(record["created_dirs"]) | trees
     for tree in trees:
@@ -540,11 +580,13 @@ def uninstall(project: os.PathLike[str] | str, *, root: Path | None = None) -> O
         if base.is_dir():
             for folder, _, _ in os.walk(base):
                 dirs.add(Path(folder).relative_to(target).as_posix())
-    outcome.removed += _remove_empty(target, {name for name in dirs if _own_path(name)})
+    outcome.removed += _change(target, outcome.action, changes, {name for name in dirs if _own_path(name)}, record)
     outcome.notes = [
         "The run state of Gvidanto in .gvidanto/, its branches and work trees, and every setting are left as "
         "they were.",
     ]
+    if recovered is not None:
+        outcome.notes.insert(0, f"Before that, this command {recovered}.")
     return outcome
 
 
@@ -565,4 +607,4 @@ def render(outcome: Outcome) -> str:
 
 
 __all__ = ["FallbackRefused", "Outcome", "agent_text", "enabled_plugin", "install", "planned_files",
-           "plugin_sources", "render", "skill_text", "uninstall"]
+           "plugin_sources", "recover", "render", "skill_text", "unfinished", "uninstall"]

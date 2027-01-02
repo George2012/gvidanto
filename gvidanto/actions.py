@@ -65,6 +65,18 @@ _SPECS = (
         "Build phases from the answers, or validate and complete a supplied plan.",
         ROLE_PLANNER,
     ),
+    _spec(
+        "PLAN_REVIEW",
+        ACTOR_AGENT,
+        "Check in a new context that the plan covers every requirement; return the map and the gaps.",
+        ROLE_REVIEWER,
+    ),
+    _spec(
+        "PLAN_DISPUTE",
+        ACTOR_AGENT,
+        "Settle the gaps of a plan that two corrections did not close; return evidence.",
+        ROLE_EXPERT,
+    ),
     _spec("SHOW_PLAN", ACTOR_MANAGER, "Show the compact plan and assumptions to the user."),
     _spec(
         "PREPARE_PHASE",
@@ -99,6 +111,11 @@ _SPECS = (
         ACTOR_AGENT,
         "Check a disputed finding with a minimal reproduction; return evidence.",
         ROLE_EXPERT,
+    ),
+    _spec(
+        "EXPERIMENT",
+        ACTOR_MODULE,
+        "Run an agreed check with the test an expert proposed, in a proven isolated copy; hand the result back.",
     ),
     _spec(
         "ANALYZE",

@@ -24,11 +24,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Sequence, TextIO
 
-from gvidanto import proc, scripted, workspace
+from gvidanto import config, proc, scripted, workspace
 from gvidanto.clock import Clock, utc_now
 from gvidanto.engine import DONE_REASON, Engine
 from gvidanto.errors import NotPermitted, StateError, UsageError
-from gvidanto.textutil import redact
+from gvidanto.textutil import redact, write_text_atomic
 
 #: Identifier of the demo run.
 PROJECT_ID = "demo"
@@ -127,7 +127,7 @@ class DemoResult:
 def _line(entry: dict[str, Any]) -> str:
     who = entry["actor"] if entry["role"] is None else f"{entry['actor']}: {entry['role']}"
     phase = entry["phase_id"] or "-"
-    return f"{entry['n']:>2}. {entry['action']:<10} {who:<20} {phase:<3} rev {entry['revision']:<3} {entry['reason']}"
+    return f"{entry['n']:>2}. {entry['action']:<11} {who:<20} {phase:<3} rev {entry['revision']:<3} {entry['reason']}"
 
 
 def _module_line(event: dict[str, Any]) -> str | None:
@@ -161,6 +161,8 @@ def _perform(result: Any, answers: str, criteria: Sequence[dict[str, Any]], revi
         return scripted.owner_answers(inputs["questions"], answers)
     if name == "PLAN":
         return scripted.plan(inputs)
+    if name == "PLAN_REVIEW":
+        return scripted.plan_review(inputs)
     if name == "SHOW_PLAN":
         return {}
     if name == "IMPLEMENT":
@@ -194,9 +196,7 @@ def _submit(engine: Engine, result: Any, payload: Any) -> Any:
     target = action["inputs"].get("result_file")
     if isinstance(target, str) and target:
         path = Path(target)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with open(path, "w", encoding="utf-8", newline="\n") as handle:
-            handle.write(text + "\n")
+        write_text_atomic(path, text + "\n")
         text = path.read_text(encoding="utf-8")
     return engine.submit(action["action"], action["expected_revision"], text)
 
@@ -387,7 +387,7 @@ def run(
 
     def engine(project: Path) -> Engine:
         # A new engine for every call, as every call of the command line makes one.
-        return Engine(project, runner=guard, clock=clock, ids=ids)
+        return Engine(project, runner=guard, clock=clock, ids=ids, settings=config.builtin)
 
     try:
         box = workspace.create_sandbox(top, scripted.BASE_FILES, runner=guard)

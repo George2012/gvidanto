@@ -18,7 +18,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Iterator, Sequence
 from unittest import mock
 
 import _support  # noqa: F401
@@ -28,7 +28,7 @@ from gvidanto import cli, demo, proc, review, scripted, workspace
 from gvidanto.errors import NotPermitted, ProjectError, UsageError
 
 SEQUENCE = [
-    "SURVEY", "ASK_OWNER", "PLAN", "SHOW_PLAN", "IMPLEMENT", "REVIEW", "REVIEW", "IMPLEMENT", "REVIEW", "REVIEW",
+    "SURVEY", "ASK_OWNER", "PLAN", "PLAN_REVIEW", "SHOW_PLAN", "IMPLEMENT", "REVIEW", "REVIEW", "IMPLEMENT", "REVIEW", "REVIEW",
     "IMPLEMENT", "REVIEW", "REVIEW", "NONE",
 ]
 #: Both owners decide who may export which rows: the changes are about access, so every round has two reviews.
@@ -42,6 +42,17 @@ HEAD = "c" * 40
 RUNS: dict[str, tuple[demo.DemoResult, str, Path]] = {}
 
 
+@contextlib.contextmanager
+def owner_settings(home: Path) -> Iterator[None]:
+    """Settings of an owner that would refuse every start if they were read (F21); they stay as they are."""
+    home.mkdir()
+    (home / "config.json").write_text("{ damaged", encoding="utf-8")
+    with mock.patch.dict(os.environ, {"GVIDANTO_CONFIG_HOME": str(home)}):
+        yield
+    if [path.name for path in home.iterdir()] != ["config.json"]:
+        raise AssertionError("the demo wrote into the settings of the owner")
+
+
 def setUpModule() -> None:
     top = Path(tempfile.mkdtemp(prefix="gvidanto демо é ")).resolve()
     unittest.addModuleCleanup(workspace.remove_tree, top)
@@ -53,7 +64,8 @@ def setUpModule() -> None:
             return f"review-{next(counter):04d}"
 
         box = top / f"box {answers}"
-        result = demo.run(box, answers=answers, out=out, clock=FakeClock(), ids=ids)
+        with owner_settings(top / f"settings {answers}"):
+            result = demo.run(box, answers=answers, out=out, clock=FakeClock(), ids=ids)
         RUNS[answers] = (result, out.getvalue(), box)
 
 
@@ -443,7 +455,7 @@ class AnswersTest(unittest.TestCase):
                 self.assertEqual((product[name]["answer"]["choice"], product[name]["answer"]["quote"]), (choice, words))
                 self.assertEqual(product[name]["status"], "resolved")
             rights = sorted(item["permission"] for item in state["questions"] if item["kind"] == "permission")
-            self.assertEqual(rights, ["background", "merge", "pull_request", "push", "run_checks"])
+            self.assertEqual(rights, ["background", "merge", "pull_request", "push", "rewrite", "run_checks"])
             # The scripted owner runs the demonstration in one go: manual operation, in so many words (D-098).
             decided = {item["kind"]: (item["decision"], item["expires_at"]) for item in state["grants"]}
             self.assertEqual(decided["background"], ("refused", None))

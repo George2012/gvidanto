@@ -27,11 +27,13 @@ PULL_KEYS = [
 PULL_OPTIONAL: dict[str, Any] = {
     "head_repo": None, "base_repo": None, "mergeable": None, "mergeable_state": "unknown", "merge_commit_sha": None,
     "author": None,
+    "merged_by": None,
 }
 STORED_KEYS = ["base_ref", "body", "draft", "head_ref", "merged", "number", "state", "title"]
 METHODS = [
     "automation", "branch_rules", "branch_sha", "compare", "create_comment", "create_pull", "find_pull", "get_pull",
-    "list_check_runs", "list_comments", "list_reviews", "list_statuses", "merge_pull", "repo_facts", "update_pull",
+    "list_check_runs", "list_comments", "list_jobs", "list_reviews", "list_statuses", "list_workflow_runs", "merge_pull",
+    "repo_facts", "update_pull",
 ]
 
 
@@ -111,6 +113,7 @@ def pull(
     for key, value in {
         "head_repo": "simulated/project", "base_repo": "simulated/project", "mergeable": True if is_open else None,
         "mergeable_state": "clean" if is_open else "unknown", "merge_commit_sha": None, "author": "gvidanto-sim",
+        "merged_by": None,
     }.items():
         expected.setdefault(key, value)
     return expected
@@ -969,7 +972,7 @@ class FactsTest(SimCase):
         # Reading creates no file.
         self.assertEqual([path.name for path in self.data_dir.iterdir()], ["pulls.json"])
 
-    def test_check_runs_belong_to_one_commit_and_the_latest_run_wins(self) -> None:
+    def test_check_runs_belong_to_one_commit_and_none_replaces_another(self) -> None:
         self.hub.set_check_runs(self.one, [
             {"name": "tests", "conclusion": "failure"},
             {"name": "tests"},
@@ -979,7 +982,8 @@ class FactsTest(SimCase):
         found = self.again().list_check_runs(self.one)
         self.assertEqual(
             [(run.name, run.status, run.conclusion, run.app_id, run.head_sha) for run in found],
-            [("lint", "in_progress", None, None, self.one), ("tests", "completed", "success", None, self.one),
+            [("lint", "in_progress", None, None, self.one), ("tests", "completed", "failure", None, self.one),
+             ("tests", "completed", "success", None, self.one),
              ("tests", "completed", "failure", 99, self.one)],
         )
         self.assertEqual(self.hub.list_check_runs(self.two), [])

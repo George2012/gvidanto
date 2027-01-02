@@ -50,6 +50,8 @@ class PullRequest:
     mergeable_state: str = "unknown"
     merge_commit_sha: str | None = None
     author: str | None = None
+    #: Who merged it, by login; ``None`` when it is not merged or GitHub does not say.
+    merged_by: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -100,6 +102,40 @@ class CheckRun:
     app_slug: str | None = None
     started_at: str | None = None
     completed_at: str | None = None
+    #: The check suite it belongs to. A run of a workflow has a suite of its own.
+    suite_id: int | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
+class WorkflowRun:
+    """One run of one workflow of GitHub Actions for one commit, in its newest attempt."""
+
+    id: int
+    workflow_id: int
+    #: Where the workflow is defined, without the ref GitHub may add to it.
+    path: str
+    event: str
+    status: str
+    conclusion: str | None = None
+    attempt: int = 1
+    name: str = ""
+    suite_id: int | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
+class Job:
+    """One job of one attempt of a workflow run. Its ``id`` is the id of its check run."""
+
+    id: int
+    run_id: int
+    name: str
+    attempt: int
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -154,6 +190,8 @@ class BranchRules:
     required_deployments: tuple[str, ...] = ()
     required_signatures: bool = False
     linear_history: bool = False
+    #: The merge methods the rules of the branch allow, or ``None`` when no rule names any.
+    merge_methods: tuple[str, ...] | None = None
     #: A rule restricts who may update the branch at all.
     restricted_updates: bool = False
     unknown: tuple[str, ...] = ()
@@ -227,6 +265,12 @@ class Automation:
     #: Which of ``environments`` and ``deployments`` GitHub refused to show (HTTP 403). What cannot
     #: be read may exist: it is treated as a sign, never as an absence (D-092).
     unreadable: tuple[str, ...] = ()
+    #: Where each of ``workflows`` is defined, in the same order; empty when that is not known.
+    workflow_paths: tuple[str, ...] = ()
+    #: Where the workflows are defined that somebody or GitHub switched off: their files start nothing.
+    disabled_paths: tuple[str, ...] = ()
+    #: Whether GitHub Actions is switched on for the repository; ``None`` when GitHub does not say.
+    actions_enabled: bool | None = None
 
     @property
     def may_deploy(self) -> bool:
@@ -330,7 +374,19 @@ class GitHub(Protocol):
     # -- results of a commit -------------------------------------------------
 
     def list_check_runs(self, sha: str) -> list[CheckRun]:
-        """The latest check run of every check of exactly this commit."""
+        """Every check run of exactly this commit, those of earlier attempts too.
+
+        Two runs of one name are two results. Which of them replaces another
+        one is decided from proof (:mod:`gvidanto.ciwait`), never here.
+        """
+        ...
+
+    def list_workflow_runs(self, sha: str) -> list[WorkflowRun]:
+        """Every run of a workflow for exactly this commit, each in its newest attempt."""
+        ...
+
+    def list_jobs(self, run_id: int) -> list[Job]:
+        """The jobs of every attempt of one workflow run."""
         ...
 
     def list_statuses(self, sha: str) -> list[CommitStatus]:

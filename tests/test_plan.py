@@ -37,8 +37,11 @@ SOURCE_STAGES = [
         "label": "Phase 1",
         "title": "CSV generation",
         "criteria": ["The header is kept for an empty result", "Foreign rows are excluded"],
+        "line": 1,
+        "at": [5, 6],
+        "text": SOURCE_PLAN.partition("## Phase 2")[0].partition("\n")[2].strip("\n"),
     },
-    {"id": "P2", "label": "Phase 2", "title": "Download", "criteria": []},
+    {"id": "P2", "label": "Phase 2", "title": "Download", "criteria": [], "line": 8, "text": "Add the button."},
 ]
 
 
@@ -362,7 +365,7 @@ class GoalPlanTest(unittest.TestCase):
                 ("phases", 0, "permissions"),
                 ["push", "admin"],
                 ["plan.phases[0].permissions[1]: unknown right 'admin'; known: state_write, push, pull_request, merge, "
-                 "comment, deploy, paid, background, run_checks"],
+                 "comment, deploy, paid, background, run_checks, rewrite"],
             ),
             (("phases", 0, "merge_conditions"), [3], ["plan.phases[0].merge_conditions[0]: expected a non-empty text"]),
             (("phases", 0, "post_merge"), "smoke", ["plan.phases[0].post_merge: expected a list of texts"]),

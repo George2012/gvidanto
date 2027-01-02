@@ -66,20 +66,20 @@ BLOCKS: Mapping[str, Block] = {
     ),
     "merge_right": Block(
         "the right to merge is not in force now",
-        "Rights are checked where they are used. Nothing was merged. The module does not renew a right: merge "
-        "yourself, or close this run and start a new run that is given the right.",
-        "Do you want to start a new run with the right to merge?",
+        "Rights are checked where they are used. Nothing was merged. When the right you gave ended, you can give "
+        "it again for this run; the merge gate then reads every fact again. Or merge yourself, or close this run and "
+        "start a new run that is given the right.",
+        "Do you want to give the right to merge again?",
     ),
     "merge_method": Block(
         "no merge method could be chosen",
-        "Nothing was merged. Either the repository's settings allow none of merge, squash and rebase, or GitHub "
-        "did not report them: it reports them only to callers who may change the settings. When they are not "
-        "reported, the module tries only a method the owner named when the run started (--merge-method) or the "
-        "plan names for the phase, and GitHub's answer decides. Merge the pull request yourself at the "
-        "reviewed head, then resume: the run takes over a merge at the reviewed head and checks "
-        "the target. When the settings allow no method at all, allowing one and resuming works as well. When the "
-        "target branch requires a linear history, merge (a merge commit) is never used: squash or rebase is, when "
-        "the repository allows one, or the one the owner or the plan names.",
+        "Nothing was merged. A method has to be allowed by the rules of the target branch and by the settings of the "
+        "repository, and a method you chose when the run started (--merge-method, or the setting) is never replaced "
+        "by another one. The reason names what allows what. A target branch that requires a linear history takes no "
+        "merge commit. GitHub reports the settings only to callers who may change them; when they are not reported, "
+        "the module tries only a method you or the plan named, and GitHub's answer decides. Merge the pull request "
+        "yourself at the reviewed head, then resume: the run takes over a merge at the reviewed head and checks the "
+        "target. Or allow the method on GitHub, then resume.",
         "Do you want to merge the pull request yourself at the reviewed head?",
     ),
     "merge_refused": Block(
@@ -99,11 +99,23 @@ BLOCKS: Mapping[str, Block] = {
         "Do you want to check again later?",
         wake="none",
     ),
+    "write_in_flight": Block(
+        "a request of another command may still be on its way",
+        "Another command of this run was about to send it, and its result was never recorded. What it did is not on "
+        "GitHub as far as GitHub shows now, and it cannot be ruled out that it still arrives. So nothing is sent "
+        "beside it. The run reads GitHub again on resume and on a wake-up: when the request arrived, that is "
+        "recorded and nothing is sent; when it can no longer arrive, the run goes on, and a merge is decided anew by "
+        "the merge gate. You may also merge the pull request yourself at the reviewed head; the run takes that over.",
+        "Do you want to check again later?",
+        wake="none",
+    ),
     "merged_unreviewed": Block(
         "the pull request was merged at a commit that was not reviewed",
-        "Somebody merged the pull request after its branch moved. The phase is not counted as done; the merged "
-        "commit was never reviewed. Review the target branch yourself.",
-        "Do you want to review the merged commit yourself?",
+        "Somebody merged the pull request without a passing review of exactly that commit. The phase is not counted "
+        "as done. Review the merged commit yourself. accept records that you take responsibility for it: the run "
+        "then checks the target branch as after any merge and goes on, and the record says that nobody reviewed "
+        "the commit for the run.",
+        "Have you reviewed the merged commit, and shall the run go on?",
     ),
     "foreign_pr": Block(
         "the pull request is not the one this run opened",
@@ -147,8 +159,8 @@ BLOCKS: Mapping[str, Block] = {
     ),
     "gate_right": Block(
         "the pull request is ready to merge, and this run has no right to merge it",
-        "Everything else the merge gate reads is in order. A right is given when a run starts and is never added "
-        "to a run under way. Merge the pull request yourself on GitHub, at the reviewed commit, then continue with "
+        "Everything else the merge gate reads is in order. A right is given when a run starts; one you refused, or "
+        "were not asked about, is never added to a run under way, and one that ended you can give again. Merge the pull request yourself on GitHub, at the reviewed commit, then continue with "
         "resume: the run takes the merge over and checks the target. Or close this run and start a new one with "
         "the right to merge.",
         "Do you want to merge the pull request yourself?",
@@ -194,6 +206,36 @@ BLOCKS: Mapping[str, Block] = {
         "next phase does not start. Repair the target branch, or run the check again on GitHub; resume reads the "
         "results of the merge commit again.",
         "Do you want to repair the target branch, or run the check again?",
+    ),
+    "target_unconfirmed": Block(
+        "the checks of the target branch could not be confirmed on the merge commit",
+        "The merge is on the target branch. What GitHub shows for the merge commit is no pass and no failure: a "
+        "workflow that should have started has not, a check has not ended, or two results contradict each other. A "
+        "commit message with [skip ci], GitHub Actions that are switched off, or a merge by a token that starts no "
+        "workflow explains the first. Start or run the checks again on GitHub, then resume: the results are read "
+        "again. Or, when you looked at the target yourself, answer that the phase is to be recorded as done with "
+        "\"target checks not confirmed\". A failed check is never set aside this way.",
+        "Do you want to run the checks on GitHub, or record the phase as done without them?",
+        wait_state="NEEDS_OWNER",
+    ),
+    "checks_unreported": Block(
+        "no remote check reported on the reviewed commit",
+        "The repository has workflow files, and GitHub shows no run of them for this commit and no failure. That is "
+        "so where GitHub Actions are switched off or not enabled for a fork, where a commit message holds [skip ci], "
+        "or where a workflow does not start for this change. No rule of the branch requires a check, and the agreed "
+        "local checks passed on this commit. Three ways on: start the checks on GitHub, then resume; merge the pull "
+        "request yourself at the reviewed head, then resume, and the run takes the merge over; or answer that it is "
+        "to be merged without a remote result. The answer counts once, and never over a failed or a running check.",
+        "Do you want to start the checks, merge the pull request yourself, or have it merged without a remote result?",
+        wait_state="NEEDS_OWNER",
+    ),
+    "target_checks_unclear": Block(
+        "the checks of the target branch disagree on the merge commit",
+        "The merge is on the target branch. A check of the merge commit failed and passed, and GitHub does not show "
+        "that the later result is a new attempt of the same job, so neither is taken for the answer. This run was "
+        "started to require a result on the target, so the next phase does not start. Look at both results on GitHub; when the target branch is in order, run the failed workflow "
+        "again there, then resume: the results of the merge commit are read again.",
+        "Do you want to look at the two results on GitHub?",
     ),
     "wait_expired": Block(
         "a wait outside the run reached its deadline",
@@ -251,35 +293,49 @@ BLOCKS: Mapping[str, Block] = {
     ),
     "phase_stopped": Block(
         "the owner stopped the phase without a merge",
-        "Nothing was merged and the following phases do not start. The pull request of the phase stays open: the "
-        "module never closes it, and the branch and the work tree stay where they are. Merge or close the pull "
-        "request yourself on GitHub if you want, and archive this run to start a new one.",
+        "The run merged nothing of it, and the following phases do not start. The module never closes a pull request: "
+        "that of the phase, its branch and its work tree stay as they are. While it is open, merge or close it "
+        "yourself on GitHub if you want, and archive this run to start a new one.",
         "Do you want to archive this run and start a new one?",
     ),
     "review_blocked": Block(
         "the Reviewer could not verify the change",
-        "The review report names what could not be checked. Provide what is missing.",
+        "The review report names what could not be checked. Provide what is missing, then resume: another Reviewer, on "
+        "another permitted model where there is one, makes the same review of the same round again, with files made "
+        "anew and with what you wrote in your own words. This uses up no review round.",
         "Can you provide what the Reviewer could not check?",
+    ),
+    "reviewer_unavailable": Block(
+        "no Reviewer returned a report",
+        "The module asked another Reviewer each time, on another permitted model where there is one, and stops after "
+        "two such retries. Nothing was judged and no review round was used up. Look whether subagents work in this "
+        "session, then resume: a new Reviewer is asked.",
+        "Do you want to ask a new Reviewer once more?",
     ),
     "paid_push": Block(
         "publishing the phase may start paid workflows, and the right for paid resources is not granted",
-        "The repository is private and has active workflows, which a push or a pull request may start. Nothing "
-        "was pushed. Disable the workflows and resume, or close this run and start a new run that is given the "
-        "right for paid resources.",
-        "Do you want to disable the workflows of the repository for this project?",
+        "The repository is private, or its visibility is not known, and it has active workflows, or the commit "
+        "holds workflow files, which a push or a pull request may start. Nothing more is published. Active workflows you can "
+        "disable, then resume. When the change itself adds the file, or you were never asked about this right: close "
+        "this run and start a new run that is given the right for paid resources, or a new run whose task leaves the "
+        "workflow file out; the work so far stays on the phase branch in this checkout. A right you gave and that "
+        "ended you can give again.",
+        "Do you want to disable the workflows of the repository, or start a new run with the right for paid resources?",
     ),
     "right_ended": Block(
         "a right that publishing the phase needs is not in force now",
-        "Rights are checked where they are used. Nothing was pushed and no pull request was written. The module "
-        "does not renew a right: close this run, and start a new run that is given the right if the work is to go on.",
-        "Do you want to start a new run with the right?",
+        "Rights are checked right before each write. The write that needs the right was not sent; what was sent "
+        "before it stays as it is. You can give the right again for this run: its facts are then read again and the "
+        "work goes on. Otherwise close this run, and start a new run when the work is to go on.",
+        "Do you want to give the right again?",
     ),
     "deploy_push": Block(
         "publishing the phase may start a deployment, and the right to deploy is not granted",
         "The repository has environments or recorded deployments, publishes GitHub Pages, or those signs could "
-        "not be read and may exist; a pushed branch may start a deployment. Nothing was pushed. Where a deployment "
+        "not be read and may exist; a pushed branch may start a deployment. Nothing more is published. Where a deployment "
         "hook exists, remove it for this project and resume. Otherwise, and always where the signs cannot be "
-        "read, close this run and start a new run that is given the right to deploy.",
+        "read, close this run and start a new run that is given the right to deploy. A right "
+        "you gave and that ended you can give again.",
         "Do you want to grant the right to deploy in a new run?",
     ),
     "push_target": Block(
@@ -303,13 +359,67 @@ BLOCKS: Mapping[str, Block] = {
     ),
     "pr_head": Block(
         "the pull request does not point at the verified commit",
-        "Somebody else changed the phase branch or the pull request. Restore the branch, then resume.",
+        "Somebody else changed the phase branch or the pull request, or GitHub does not show the last push yet. "
+        "Resume reads it again: a commit that continues the work of the phase is taken over, checked and reviewed; "
+        "anything else is shown to you.",
         "Do you know who changed the phase branch?",
     ),
     "missing_work": Block(
         "the recorded work of the phase is missing",
         "Nothing is recreated silently. Restore what is named, then resume.",
         "Do you want to restore the branch and the work tree?",
+    ),
+    "pr_closed": Block(
+        "the pull request of the phase was closed without a merge",
+        "Somebody closed it on GitHub; Gvidanto never does. Nothing was merged and the phase is not done. Reopen the "
+        "pull request, then resume: the run goes on where it was. If the work is not wanted, close this run "
+        "(archive): the branch and the pull request stay as they are.",
+        "Do you want to reopen the pull request, or close this run?",
+    ),
+    "head_unexpected": Block(
+        "somebody changed the phase branch in a way the run does not take over by itself",
+        "A new commit is taken over by itself only when it continues the published work and changes nothing outside "
+        "the files of the phase. The reason is listed with the commit. accept takes over exactly that commit: it is "
+        "checked and reviewed like any other, and nothing is approved by that. Or put the branch back, then resume.",
+        "Shall the run go on with exactly this commit?",
+        wait_state="NEEDS_OWNER",
+    ),
+    "successor_unclear": Block(
+        "a later commit of the target passes the checks that failed, but the change of the phase is not all there",
+        "The checks that failed on the merge commit pass on a later commit of the target branch. Part of what the phase "
+        "changed is not there any more, or was changed again, so it cannot be told here whether the target was repaired "
+        "or the phase taken back. The files are listed. Look at that commit. accept says that it is the repair, for "
+        "exactly that commit; the agreed checks still have to pass there. Otherwise bring the change back, then resume.",
+        "Is the later commit the repair of this phase?",
+        wait_state="NEEDS_OWNER",
+    ),
+    "update_right": Block(
+        "the target branch moved, and the right to replace the published phase branch is not in force",
+        "The phase has to be brought up to date before it can be merged. With the method rebase that replaces the "
+        "published branch, which needs its own right. Nothing was pushed. Bring the branch up to date yourself (for "
+        "example with Update branch on the pull request), then resume: the run takes the new commit over, checks it "
+        "and has it reviewed.",
+        "Do you want to update the branch of the pull request yourself?",
+    ),
+    "update_stopped": Block(
+        "the phase branch could not be brought up to date",
+        "Nothing was pushed, and nothing in the phase work tree was discarded. The reason is listed. Put in order "
+        "what it names, then resume: the update starts again from fresh facts.",
+        "Do you want to look at the phase work tree?",
+    ),
+    "update_conflict": Block(
+        "the conflict with the target branch could not be resolved",
+        "The Implementer could not resolve it, also after an expert looked at it. The work tree of the phase holds "
+        "both sides, nothing was committed or pushed, and the published branch is as it was.",
+        "Shall the Implementer try once more, or do you stop this phase?",
+        wait_state="NEEDS_OWNER",
+    ),
+    "update_limit": Block(
+        "the target branch keeps moving",
+        "The phase was brought up to date as often in a row as the settings allow, and the target moved again each "
+        "time before the merge. An expert looked at it; the recommendation is listed. Hold back other merges for a "
+        "while, or merge the pull request yourself. Resume allows as many updates again.",
+        "Do you want to hold back other merges and try again?",
     ),
     "results_refused": Block(
         "the results of an agent were refused",
@@ -319,6 +429,15 @@ BLOCKS: Mapping[str, Block] = {
         "the run (archive) and start a new one with a corrected task. To ask a new agent once more with the "
         "same brief, resume.",
         "Do you want to ask a new agent once more?",
+    ),
+    "code_unchecked": Block(
+        "the phase changes code or settings, and nothing checks them",
+        "The changed files decide what a phase needs, not its type in the plan. No command that checks this code was "
+        "agreed and run, and no remote check would report on it. Nothing was published. Add a command that checks the "
+        "phase with a change of the plan (replan: a check is added without another approval of the plan; the owner is "
+        "asked once whether the command may run). When the right to run commands was refused, it is not asked again: "
+        "close the run and start one that is given it.",
+        "Which command checks this code?",
     ),
     "outside_plan": Block(
         "the Implementer reports that the work cannot be done inside this phase",

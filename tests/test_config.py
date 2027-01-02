@@ -38,6 +38,11 @@ def tree(top: Path) -> dict[str, Any]:
     return found
 
 
+#: How the built-in waiting times are shown.
+WAITS = ("with no reset time after 30, 60, 90, 130 min, then every 300 min for at most 7 days; 2 min after a recorded "
+         "reset")
+
+
 class ConfigCase(unittest.TestCase):
     def setUp(self) -> None:
         holder = tempfile.TemporaryDirectory(prefix="gvidanto-config-")
@@ -129,8 +134,17 @@ class KeysTest(ConfigCase):
         "recovery.auto": ["on", "off"],
         "recovery.max_attempts": ["1", "10"],
         "recovery.cooldown_minutes": ["15", "1440"],
+        "recovery.intervals": ["15", "30,60,90,130", "1440,15"],
+        "recovery.long_interval_minutes": ["15", "1440"],
+        "recovery.max_wait_days": ["1", "14"],
+        "recovery.reset_margin_minutes": ["0", "60"],
         "workflow.merge_method": ["auto", "merge", "squash", "rebase"],
         "workflow.target_checks": ["auto", "required"],
+        "workflow.auto_update": ["on", "off"],
+        "workflow.update_method": ["rebase", "merge"],
+        "workflow.max_updates": ["1", "3"],
+        "workflow.auto_recover": ["on", "off"],
+        "workflow.max_recoveries": ["1", "3"],
         "limits.same_error": ["2", "10"],
         "limits.fix_rounds": ["1", "20"],
         "limits.after_analysis": ["0", "10"],
@@ -145,9 +159,20 @@ class KeysTest(ConfigCase):
         "review.minor_rounds": ["0", "31"],
         "review.suggestions": ["report", "ignore"],
         "review.style": ["report", "ignore"],
+        "expert.effort": ["inherit", "low", "medium", "high", "xhigh", "max"],
+        "expert.specialization": ["auto", "off"],
+        "expert.prefer_different": ["on", "off"],
+        "expert.max_per_dispute": ["1", "2"],
+        "expert.experiments": ["on", "off"],
+        "expert.experiment_minutes": ["1", "15"],
         "reports.detail": ["brief", "standard", "detailed"],
         "reports.model_switches": ["on", "off"],
         "reports.recovery_time": ["on", "off"],
+        "plan.mode": ["auto", "fixed", "generated"],
+        "plan.review": ["on", "off"],
+        "reports.timezone": ["auto", "utc", "local"],
+        "history.retention_days": ["1", "90", "3650"],
+        "history.detail": ["standard", "full"],
     }
     INVALID = {
         "models.mode": ["manual", "", "strict", "custom"],
@@ -162,8 +187,17 @@ class KeysTest(ConfigCase):
         "recovery.auto": ["auto", "0"],
         "recovery.max_attempts": ["0", "11", "-1", "3.0", "three", "0x3"],
         "recovery.cooldown_minutes": ["14", "1441", "60m"],
+        "recovery.intervals": ["14", "30,1441", "30,", ",30", "30,,60", "30m", "off", ",".join(["15"] * 13)],
+        "recovery.long_interval_minutes": ["14", "1441", "5h"],
+        "recovery.max_wait_days": ["0", "15", "7d"],
+        "recovery.reset_margin_minutes": ["61", "-1", "2m"],
         "workflow.merge_method": ["fast-forward", "SQUASH MERGE"],
         "workflow.target_checks": ["none", "optional"],
+        "workflow.auto_update": ["auto"],
+        "workflow.update_method": ["squash", "force"],
+        "workflow.max_updates": ["0", "4"],
+        "workflow.auto_recover": ["3"],
+        "workflow.max_recoveries": ["0", "4"],
         "limits.same_error": ["1", "11"],
         "limits.fix_rounds": ["0", "21"],
         "limits.after_analysis": ["-1", "11"],
@@ -178,9 +212,20 @@ class KeysTest(ConfigCase):
         "review.minor_rounds": ["-1", "32", "all"],
         "review.suggestions": ["fix", "block"],
         "review.style": ["fix", "on"],
+        "expert.effort": ["ultra", "5"],
+        "expert.specialization": ["on", "security"],
+        "expert.prefer_different": ["yes"],
+        "expert.max_per_dispute": ["0", "3"],
+        "expert.experiments": ["1"],
+        "expert.experiment_minutes": ["0", "16"],
         "reports.detail": ["full", "verbose"],
         "reports.model_switches": ["brief"],
         "reports.recovery_time": ["2"],
+        "plan.mode": ["always", "on"],
+        "plan.review": ["sometimes"],
+        "reports.timezone": ["Europe/Berlin", "on"],
+        "history.retention_days": ["0", "3651", "-1", "forever", "off"],
+        "history.detail": ["detailed", "everything"],
     }
 
     def test_the_tables_cover_every_key(self) -> None:
@@ -221,6 +266,31 @@ class KeysTest(ConfigCase):
                 self.refused(config.INVALID, config.parse_value, name, str(high + 1))
                 if low > 0:
                     self.refused(config.INVALID, config.parse_value, name, str(low - 1))
+
+    def test_which_rule_for_an_unknown_reset_a_run_takes(self) -> None:
+        """The higher layer that sets either rule decides; within one layer the intervals do (D-148)."""
+        def fixed(**options: Any) -> bool:
+            return self.resolve(**options).policy()["recovery"]["intervals"] is None
+
+        self.assertFalse(fixed())
+        done = self.set("recovery.cooldown_minutes", "45")  # a file of 0.4.0 holds this
+        self.assertTrue(any("one fixed waiting time" in item for item in done["warnings"]))
+        self.assertEqual(self.stored()["schema"], 1)
+        self.assertTrue(fixed())
+        self.assertEqual(self.resolve().policy()["recovery"]["cooldown_minutes"], 45)
+        self.set("recovery.reset_margin_minutes", "5")  # belongs to a known reset: it decides nothing here
+        self.assertTrue(fixed())
+        self.assertEqual(self.stored()["schema"], 3)
+        self.set("recovery.intervals", "20,40")
+        self.assertEqual(self.resolve().policy()["recovery"]["intervals"], [20, 40])
+        self.assertIn("minutes apart: 45 [user] (without effect)", config.show(self.repo, home=self.home)["text"])
+        done = self.set("recovery.max_attempts", "2")
+        self.assertTrue(any("without effect: recovery.max_attempts" in item for item in done["warnings"]))
+        self.set("recovery.max_attempts", "4", layer="project")
+        self.assertTrue(fixed())
+        done = self.set("recovery.max_wait_days", "3")
+        self.assertTrue(any("a higher layer sets the fixed rule" in item for item in done["warnings"]))
+        self.assertFalse(fixed(explicit={"recovery.intervals": [30]}))
 
     def test_aliases_are_deduplicated_and_lower_case(self) -> None:
         self.set("models.priority", "Opus,sonnet,OPUS")
@@ -565,6 +635,10 @@ class ReviewSettingsTest(ConfigCase):
         self.assertEqual(self.stored()["schema"], 2)
         self.set("reports.detail", "brief")
         self.assertEqual(self.stored()["schema"], 2)
+        self.set("expert.max_per_dispute", "1")
+        self.assertEqual(self.stored()["schema"], 3)
+        config.reset_key("expert.max_per_dispute", project=self.repo, home=self.home)
+        self.assertEqual(self.stored()["schema"], 2)
         config.reset_key("review.style", project=self.repo, home=self.home)
         self.assertEqual(self.stored()["schema"], 1)
         self.assertEqual(self.resolve().problems, [])
@@ -765,10 +839,10 @@ class DamagedTest(ConfigCase):
                                  text if isinstance(text, bytes) else text.encode("utf-8"))
 
     def test_a_later_schema_is_refused_with_the_remedy(self) -> None:
-        self.assertEqual(config.SCHEMA, 2)
-        self.damaged(self.layer(schema=3, settings={"models.future": "x"}))
+        self.assertEqual(config.SCHEMA, 3)
+        self.damaged(self.layer(schema=4, settings={"models.future": "x"}))
         error = self.refused(config.UNREADABLE, self.resolve)
-        self.assertIn("later version of Gvidanto (schema 3; this version reads schema 2)", error.problems[0])
+        self.assertIn("later version of Gvidanto (schema 4; this version reads schema 3)", error.problems[0])
         self.assertIn("update the plugin, or reset the layer", error.problems[0])
         self.assertEqual(self.resolve(tolerant=True).values, config.DEFAULTS)
 
@@ -855,7 +929,7 @@ class IdentityTest(ConfigCase):
         self.assertEqual(self.resolve(repo).policy()["models"]["mode"], "strict")
         return Path(self.resolve(repo).layers["project"].path)
 
-    def orphaned(self, repo: Path, old: Path) -> None:
+    def orphaned(self, repo: Path, old: Path, *, shared: bool = False) -> None:
         """A strict override whose project changed its identity is never replaced by the defaults in silence."""
         before = tree(self.tmp)
         error = self.refused(config.UNREADABLE, self.resolve, repo)
@@ -875,14 +949,15 @@ class IdentityTest(ConfigCase):
         # Nothing is changed on top of it, and nothing was written by looking.
         self.refused(config.UNREADABLE, self.set, "recovery.auto", "on", "project", repo)
         self.assertEqual(tree(self.tmp), before)
-        # The remedy works: the reset removes the file of the old identity, then the override is set again.
+        # The remedy works: the reset ends the matter for this checkout, then the override is set again. A file
+        # only this checkout can use goes; one that belongs to a repository stays for its other clones (F38).
         preview = config.reset_layer(layer="project", project=repo, home=self.home)
         self.assertEqual((preview["state"], preview["path"]), ("orphaned", str(old)))
         self.assertIn("Afterwards the override is set again", preview["text"])
         self.assertTrue(old.is_file())
         done = config.reset_layer(layer="project", confirm=preview["token"], project=repo, home=self.home)
-        self.assertTrue(done["removed"])
-        self.assertFalse(old.exists())
+        self.assertEqual((preview["detached"], done["detached"], done["removed"]), (shared, shared, not shared))
+        self.assertEqual(old.exists(), shared)
         self.assertEqual(self.resolve(repo).values, config.DEFAULTS)
         new = self.strict_project(repo)
         self.assertNotEqual(new, old)
@@ -898,7 +973,31 @@ class IdentityTest(ConfigCase):
         first = self.repository("first", ORIGIN)
         old = self.strict_project(first)
         real_git(first, "remote", "set-url", "origin", "https://github.com/example-owner/renamed-repo.git")
-        self.orphaned(first, old)
+        self.orphaned(first, old, shared=True)
+
+    def test_the_reset_in_one_clone_leaves_the_override_of_the_other_clone(self) -> None:
+        first = self.repository("first", ORIGIN)
+        second = self.repository("second", ORIGIN)
+        old = self.strict_project(second)
+        self.set("limits.fix_rounds", "4", layer="project", project=first)
+        kept = self.stored(old)["settings"]
+        real_git(first, "remote", "set-url", "origin", "https://github.com/example-owner/renamed-repo.git")
+        preview = config.reset_layer(layer="project", project=first, home=self.home)
+        self.assertIn("Other clones of that repository may use it, so its settings stay", preview["text"])
+        done = config.reset_layer(layer="project", confirm=preview["token"], project=first, home=self.home)
+        self.assertIn("The file stays with its settings for other clones", done["text"])
+        self.assertEqual(self.stored(old)["settings"], kept)
+        self.assertNotIn("checkout", self.stored(old))
+        self.assertEqual(self.resolve(first).values, config.DEFAULTS)
+        found = self.resolve(second)
+        self.assertEqual((found.policy()["models"]["mode"], found.values["limits.fix_rounds"]), ("strict", 4))
+        # The other clone goes on changing and resetting it as before.
+        self.set("limits.fix_rounds", "5", layer="project", project=second)
+        self.assertEqual(self.stored(old)["checkout"], str(second))
+        preview = config.reset_layer(layer="project", project=second, home=self.home)
+        self.assertTrue(config.reset_layer(layer="project", confirm=preview["token"], project=second,
+                                           home=self.home)["removed"])
+        self.assertFalse(old.exists())
 
     def test_another_checkout_of_the_old_identity_keeps_its_override(self) -> None:
         first = self.repository("first", ORIGIN)
@@ -990,6 +1089,26 @@ class PlacesTest(ConfigCase):
         tolerant = config.resolve(self.repo, home=inside, tolerant=True)
         self.assertIs(tolerant.values["recovery.auto"], True)
         self.assertIn("lies inside the project", tolerant.problems[0])
+
+    def test_the_owners_preferences_are_used_from_the_home_directory_and_any_other_one(self) -> None:
+        """The settings lie below the home directory, which is no project unless it is a Git repository (F39)."""
+        person = self.tmp / "person"
+        place = person / ".config" / "gvidanto"
+        (person / "notes").mkdir(parents=True)
+        for directory in (person, person / "notes", person / ".config"):
+            with self.subTest(directory=directory.name):
+                config.set_value("recovery.auto", "off", project=directory, home=place)
+                self.assertIs(config.resolve(directory, home=place).values["recovery.auto"], False)
+                self.assertIn("automatic after a usage limit: off [user]", config.show(directory, home=place)["text"])
+                self.assertTrue(config.validate(directory, home=place)["ok"])
+                self.assertEqual(config.reset_key("recovery.auto", project=directory, home=place)["changes"][0]["new"],
+                                 None)
+                error = self.refused(config.REFUSED, config.set_value, "recovery.auto", "off", layer="project",
+                                     project=directory, home=place)
+                self.assertIn("not a Git repository", error.message)
+        real_git(person, "init", "--quiet")
+        error = self.refused(config.REFUSED, config.set_value, "recovery.auto", "off", project=person, home=place)
+        self.assertIn("run this command from another directory", error.message)
 
     def test_a_relative_home_of_the_environment_is_not_replaced_by_the_defaults(self) -> None:
         with mock.patch.dict(os.environ, {config.HOME_VARIABLE: "relative/place"}):
@@ -1212,6 +1331,7 @@ class FakeStore:
     """Stand-in for the local store of a checkout with one active run."""
 
     state: dict[str, Any] = {}
+    journal: list[dict[str, Any]] = []
 
     def __init__(self, root: Path, clock: Any = None) -> None:
         self.root = root
@@ -1222,9 +1342,33 @@ class FakeStore:
     def read_only_load(self, project_id: str) -> dict[str, Any]:
         return dict(self.state)
 
+    def events(self, project_id: str) -> list[dict[str, Any]]:
+        return [dict(item) for item in self.journal]
+
 
 class DisplayTest(ConfigCase):
     NOW = "2030-06-01T12:00:00Z"
+
+    def test_the_run_shows_where_its_settings_came_from(self) -> None:
+        root = self.repo / ".gvidanto"
+        root.mkdir()
+        FakeStore.state = {}
+        self.addCleanup(setattr, FakeStore, "state", {})
+        self.addCleanup(setattr, FakeStore, "journal", [])
+        with mock.patch("gvidanto.store.LocalStore", FakeStore):
+            for origins, text in (
+                ({"models.mode": "run", "workflow.merge_method": "user", "limits.fix_rounds": "project"},
+                 "the options of its start: models.mode; your project override: limits.fix_rounds; your preference: "
+                 "workflow.merge_method; everything else is built in"),
+                ({}, "all are built in"),
+                ({"evil\nkey": "run", "models.mode": "somebody"}, "all are built in"),
+            ):
+                FakeStore.journal = [{"event": "run_started"}, {"event": "policy_recorded", "origins": origins}]
+                self.assertIn("Active run - where its settings came from: " + text + "\n", self.show()["text"])
+            FakeStore.journal = []  # a run of an earlier version says nothing, and nothing is guessed
+            shown = self.show()
+            self.assertIsNone(shown["run"]["sources"])
+            self.assertNotIn("where its settings came from", shown["text"])
 
     def show(self, **options: Any) -> dict[str, Any]:
         return config.show(self.repo, home=self.home, clock=lambda: self.NOW, **options)
@@ -1239,7 +1383,7 @@ class DisplayTest(ConfigCase):
     def test_the_first_screen_is_short_and_says_what_it_must(self) -> None:
         shown = self.show(menu=True)
         text = shown["text"]
-        self.assertLess(len(text.splitlines()), 45)  # five lines of it say how a change is reviewed (P11)
+        self.assertLess(len(text.splitlines()), 48)  # one line each for updates and experts since 0.5.0
         for part in (
             "Models           automatic: every role has an order of its own [default]",
             "roles.manager: opus > sonnet > fable [default]",
@@ -1292,6 +1436,19 @@ class DisplayTest(ConfigCase):
         self.assertEqual(plain["settings"], shown["settings"])
         self.assertEqual(set(plain["settings"]), set(config.KEYS))
         self.assertEqual(plain["settings"]["models.mode"], {"value": "auto", "origin": "default"})
+
+    def test_the_settings_of_0_5_0_reach_a_run_and_are_written_in_their_own_schema(self) -> None:
+        """How times are shown and how long a finished run is kept; where the history goes is no setting."""
+        plain = self.resolve()
+        self.assertEqual((plain.timezone(), plain.history()), (None, {"retention_days": 90, "detail": "standard"}))
+        self.set("reports.timezone", "utc")
+        self.set("history.retention_days", "30")
+        self.set("history.detail", "full")
+        found = self.resolve()
+        self.assertEqual((found.timezone(), found.history()), ("UTC", {"retention_days": 30, "detail": "full"}))
+        self.assertEqual(self.stored()["schema"], 3)
+        self.assertIn("a finished run is kept 30 days", self.show()["text"])
+        self.assertFalse([key for key in config.KEYS if "public" in key or "upload" in key])
 
     def test_origins_are_shown_per_value(self) -> None:
         self.set("models.priority", "opus,sonnet")
@@ -1378,8 +1535,8 @@ class DisplayTest(ConfigCase):
             "        - next run: every role uses the order of the run",
             f"  reviews - this run: adaptive by risk ({built_in}), another model than the author's on{rest}",
             f"          - next run: opus (strict){rest}",
-            "  recovery - this run: automatic on; 3 attempts, 60 min apart",
-            "           - next run: automatic off; 3 attempts, 60 min apart",
+            f"  recovery - this run: automatic on; {WAITS}",
+            f"           - next run: automatic off; {WAITS}",
         ):
             self.assertIn(line + "\n", shown["text"])
 
@@ -1405,7 +1562,8 @@ class DisplayTest(ConfigCase):
                        "automatic, by role; return to the preferred model off"),
             "roles": (by_role.format("opus"), by_role.format("fable > opus > sonnet")),
             "reviews": (config.review_text(policy["review"]), config.review_text(reviews)),
-            "recovery": ("automatic on; 3 attempts, 60 min apart", "automatic on; 3 attempts, 120 min apart"),
+            "recovery": (f"automatic on; {WAITS}",
+                         "automatic on; 3 attempts, 120 min apart; 2 min after a recorded reset"),
             "reports": ("detail brief; model switches on; recovery time on",
                         "detail standard; model switches on; recovery time on"),
             "merge method": ("rebase", "squash"),
@@ -1425,6 +1583,21 @@ class DisplayTest(ConfigCase):
                               request={"merge_method": None, "target_checks": "required"},
                               loop_limits=self.resolve().loop())
         self.assertEqual(shown["run"]["differences"], [])
+
+    def test_how_a_run_updates_its_branches_is_shown_beside_the_next_run(self) -> None:
+        self.set("workflow.update_method", "merge")
+        self.set("workflow.max_recoveries", "1")
+        chosen = self.resolve().workflow()
+        self.assertEqual((chosen["update_method"], chosen["max_recoveries"], chosen["auto_update"]), ("merge", 1, True))
+        old = self.with_run(policy=self.resolve().policy(), workflow=None, grants=[],
+                            wakeups={"observed": 0, "last_at": None}, loop_limits=self.resolve().loop())
+        (found,) = [item for item in old["run"]["differences"] if item["setting"] == "updates"]
+        self.assertIn("automatic update of a phase branch off; technical recovery off", found["this_run"])
+        self.assertIn("on, by merge", found["next_run"])
+        same = self.with_run(policy=self.resolve().policy(), workflow=chosen, grants=[],
+                             wakeups={"observed": 0, "last_at": None}, loop_limits=self.resolve().loop())
+        self.assertEqual([item for item in same["run"]["differences"] if item["setting"] == "updates"], [])
+        self.assertEqual(self.stored()["schema"], 3)  # an earlier version refuses the file and does not drop the keys
 
     def test_a_run_from_before_the_policy_says_so(self) -> None:
         for fields in ({"policy": None}, {}):

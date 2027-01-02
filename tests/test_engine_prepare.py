@@ -289,9 +289,27 @@ class ValidatorTest(unittest.TestCase):
                 "plan_only": False, "simulate": False, "grants": [], "store": "local", "store_public": False,
                 "store_deploy_unknown": False, "merge_method": None, "target_checks": "auto",
                 "loop": {"same_error": 2, "fix_rounds": 2, "after_analysis": 1},
-                "model_priority": None, "model_strict": None, "recovery": None, "explicit": {},
+                "model_priority": None, "model_strict": None, "recovery": None, "history_public": False,
+                "timezone": None, "plan_mode": None, "explicit": {},
             },
         )
+
+    def test_the_first_answer_says_that_a_time_zone_is_not_known(self) -> None:
+        from gvidanto import guide, zones
+
+        self.assertFalse(zones.is_known("No/Such"))
+        for name in (None, "UTC", "utc", "local"):
+            self.assertTrue(zones.is_known(name), name)
+        action = {"action": "NONE", "reason": "x", "phase_id": None, "expected_revision": 0,
+                  "inputs": {"timezone_notice": "This computer has no data"}}
+        self.assertIn("`inputs.timezone_notice` says, once", guide.for_action(action)[0])
+
+    def test_a_time_zone_is_a_name(self) -> None:
+        self.assertEqual(validate_request({"text": "Do it", "timezone": "Europe/Berlin"})["timezone"], "Europe/Berlin")
+        for bad in ("../x", "Berlin; rm", 3, ""):
+            with self.subTest(value=bad), self.assertRaises(ValidationError) as caught:
+                validate_request({"text": "Do it", "timezone": bad})
+            self.assertIn("request.timezone", " ".join(caught.exception.problems))
 
     def test_a_request_names_only_what_the_owner_gave_for_this_run(self) -> None:
         """What a request leaves out comes from the saved settings or the defaults, not from the request."""
@@ -430,7 +448,7 @@ class GoalOrderTest(Scenario):
         self.assertEqual((result.action["action"], result.actor), ("ASK_OWNER", "owner"))
         self.assertEqual(
             [item["id"] for item in result.action["inputs"]["questions"]],
-            ["Q1", "G-push", "G-pull_request", "G-background", "G-run_checks"],
+            ["Q1", "G-push", "G-pull_request", "G-background", "G-run_checks", "G-rewrite"],
         )
         revision = result.action["expected_revision"]
         for name, payload in (("PLAN", plan_payload()), ("IMPLEMENT", {"summary": "done"})):
@@ -455,7 +473,7 @@ class GoalOrderTest(Scenario):
         )
         result = self.submit(result, survey_payload(questions=(WORDING, NOTES)))
         # The question that is not material stays a question: it is answered too.
-        result = self.answer(result, only=["Q1", "G-push", "G-pull_request", "G-background", "G-run_checks"])
+        result = self.answer(result, only=["Q1", "G-push", "G-pull_request", "G-background", "G-run_checks", "G-rewrite"])
         self.assertEqual(result.action["action"], "ASK_OWNER")
         self.assertEqual([item["id"] for item in result.action["inputs"]["questions"]], ["Q2"])
         self.assert_refused(
@@ -668,7 +686,7 @@ class PlanModeTest(Scenario):
         request.setdefault("grants", self.grants)
         return self.start("Carry out the plan in docs/plan.md", plan_file="docs/plan.md", **request)
 
-    def test_complete_stages_and_rights_need_no_survey_and_no_question(self) -> None:
+    def test_complete_stages_and_rights_need_no_survey_and_one_word_about_the_reading(self) -> None:
         self.remember()
         result = self.start_plan()
         self.assertEqual((result.action["action"], result.state["mode"]), ("PLAN", "PLAN"))
@@ -699,14 +717,15 @@ class PlanModeTest(Scenario):
                 [("the notes name the new function", "source")],
             ],
         )
-        self.assertEqual(self.state()["questions"], [])
+        self.assertEqual([(item["id"], item["answer"]["choice"]) for item in self.state()["questions"]], [("M-reading-1", "right")])
 
     def test_a_right_of_the_last_phase_is_asked_before_the_first_phase(self) -> None:
         self.remember()
         result = self.submit(self.start_plan(), source_plan_payload(last=["deploy"]))
         result = self.submit(result, {})
         self.assertEqual(result.action["action"], "ASK_OWNER")
-        self.assertEqual([item["id"] for item in result.action["inputs"]["questions"]], ["G-deploy"])
+        self.assertEqual([item["id"] for item in result.action["inputs"]["questions"]],
+                         ["G-deploy", "G-rewrite"])
         self.assertEqual(result.state["wait"], "WAIT_PERMISSION")
         self.assertEqual(self.events("phase_prepared"), [])
         self.assert_untouched()
@@ -720,7 +739,8 @@ class PlanModeTest(Scenario):
         self.assertEqual((result.action["action"], result.action["phase_id"]), ("IMPLEMENT", "P1"))
         grants = {item["kind"]: item["decision"] for item in self.state()["grants"]}
         self.assertEqual(
-            grants, {"push": "granted", "pull_request": "granted", "background": "refused", "deploy": "refused"}
+            grants, {"push": "granted", "pull_request": "granted", "background": "refused", "deploy": "refused",
+                     "rewrite": "refused"}
         )
         self.assertEqual(self.seen, ["PLAN", "SHOW_PLAN", "ASK_OWNER", "IMPLEMENT"])
 
@@ -889,7 +909,7 @@ class AskTest(Scenario):
         self.assertEqual(result.action["action"], "ASK_OWNER")
         self.assertEqual(
             [item["id"] for item in result.action["inputs"]["questions"]],
-            ["G-push", "G-pull_request", "G-background", "G-run_checks"],
+            ["G-push", "G-pull_request", "G-background", "G-run_checks", "G-rewrite"],
         )
         self.assertEqual(self.events("execution_ordered")[0]["quote"], "Now carry out the plan")
         self.assertIs(self.state()["request"]["plan_only"], True)
@@ -919,7 +939,8 @@ class PersistenceTest(Scenario):
                 self.assertEqual(sorted(views), ["DECISIONS.md", "PLAN.md", "STATUS.md"])
                 for name, text in views.items():
                     self.assertEqual((directory / name).read_bytes(), text.encode("utf-8"), name)
-                self.assertEqual(result.text, render.status_text(state))
+                self.assertEqual([line for line in result.text.splitlines() if not line.startswith("Held by session ")],
+                                 render.status_text(state).splitlines())  # who holds it is known only with the time
         self.assertEqual(result.action["action"], "REVIEW")
 
     def test_a_new_engine_and_store_continue_with_the_same_action(self) -> None:
@@ -1193,7 +1214,7 @@ class BackendTest(Scenario):
                 mock.patch.object(engine_module.ghrest.RestGitHub, "automation", return_value=public[1]):
             result = self.submit(result, survey_payload())
         asked = [item["id"] for item in self.state()["questions"]]
-        self.assertEqual(asked, ["Q1", "G-push", "G-pull_request", "G-background", "G-run_checks"])
+        self.assertEqual(asked, ["Q1", "G-push", "G-pull_request", "G-background", "G-run_checks", "G-rewrite"])
         self.assertFalse(self.runner.git_calls("push"))
 
     def test_a_private_repository_with_workflows_asks_for_paid_actions(self) -> None:
@@ -1259,6 +1280,11 @@ class BackendTest(Scenario):
 
 
 class StartTest(Scenario):
+    def test_an_unknown_time_zone_is_said_once_at_the_start(self) -> None:
+        inputs = self.start(timezone="No/Such").action["inputs"]
+        self.assertIn("has no data for the time zone No/Such", inputs["timezone_notice"])
+        self.assertNotIn("timezone_notice", self.engine().step().action["inputs"])
+
     def test_what_start_records(self) -> None:
         self.remember()
         result = self.start(project="farewell-1", language="en")
@@ -1269,7 +1295,10 @@ class StartTest(Scenario):
             "waiting": {
                 "condition": "WORKING", "state": None, "since": None, "observation": None,
                 "next_step": "the Planner reads the task and the repository and prepares the questions",
+                "next_actor": "agent", "acts_next": "agent: planner", "standing": None,
                 "wake_up": "the result of the issued action, submitted by the Manager", "issued": issued,
+                "held": {"by": state["lease"]["owner"], "until": state["lease"]["expires_at"]},
+                "limit_recorded": False, "owner_need": None,
                 "limit_until": None, "continue_with": "/gvidanto:resume",
                 "models": {"mode": "auto", "priority": ["fable", "opus", "sonnet"],
                            "roles": {role: list(order) for role, order in models.ROLE_DEFAULTS.items()},
@@ -1277,12 +1306,17 @@ class StartTest(Scenario):
                 "review": None,
                 # No agreement to wake-ups is recorded yet: nothing recovers by itself.
                 "recovery": {"mode": "manual", "reason": "no agreement to wake-ups is recorded", "attempts": 0,
-                             "max_attempts": 3, "exhausted": False},
+                             "max_attempts": None, "exhausted": False, "next_try_at": None,
+                             "gives_up_at": None, "wakeups_seen": 0},
                 "limit_scope": None,
             },
         })
         self.assertEqual(state["policy"], models.default_policy())
-        self.assertEqual(state["recovery"], {**models.new_recovery(), "last_models": {"planner": "fable"}})
+        self.assertEqual(state["recovery"], {
+            **models.new_recovery(), "last_models": {"planner": "fable"},
+            # Which agent the first action went to: with which model, when and at which revision.
+            "issue": {"id": "survey-r1", "count": 1, "model": "fable", "at": state["issued"]["at"], "revision": 0},
+        })
         self.assertEqual(self.events("policy_recorded"),
                          [{**self.events("policy_recorded")[0], "mode": "auto", "recovery": "auto", "origins": {}}])
         self.assertEqual((result.action["inputs"]["model"], result.action["inputs"]["model_fallbacks"]),
@@ -1297,7 +1331,9 @@ class StartTest(Scenario):
         self.assertEqual(self.events("run_started")[0]["backend"], "sim")
         # Nothing outside .gvidanto/ changed, and Git does not see the directory.
         self.assert_untouched()
-        self.assertEqual(sorted(path.name for path in self.root.iterdir()), ["gvidanto.json", "projects", "run"])
+        self.assertEqual(sorted(path.name for path in self.root.iterdir()),
+                         ["HISTORY.md", "gvidanto.json", "history", "making", "projects", "run"])
+        self.assertEqual(list((self.root / "making").iterdir()), [])  # a note only while a directory is made
         inputs = result.action["inputs"]
         self.assertEqual(inputs["agent"], "gvidanto:planner")
         self.assertEqual(inputs["agent_fallback"], "gvidanto-planner")

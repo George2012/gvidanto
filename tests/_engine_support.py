@@ -29,12 +29,13 @@ from unittest import mock
 import _support  # noqa: F401
 from _support import ROOT, FakeClock, real_git
 
-from gvidanto import actions, config, proc, workspace
+from gvidanto import actions, config, proc, scripted, workspace
 from gvidanto.branchstore import BranchStore
-from gvidanto.errors import GvidantoError, StateError
+from gvidanto.blocks import BLOCKS
+from gvidanto.errors import ApprovalNeeded, GvidantoError, StateError
 from gvidanto import engine as engine_module
 from gvidanto.engine import Engine
-from gvidanto.state import LOOP_DEFAULTS, new_phase_exec, new_state, validate_state
+from gvidanto.state import HISTORY_DEFAULTS, LOOP_DEFAULTS, WORKFLOW_DEFAULTS, new_phase_exec, new_state, validate_state
 from gvidanto.store import LocalStore
 
 #: Git settings that keep the user's and the machine's configuration out of a test.
@@ -162,17 +163,29 @@ def tree(directory: Path, skip: Sequence[str] = ()) -> dict[str, bytes]:
 
 
 class Guard:
-    """The real runner, refusing ``gh`` and every network address."""
+    """The real runner, refusing ``gh`` and every network address.
+
+    One read is answered: whether the repository of a run on a service
+    branch is private, which the store asks before it writes there (D-171).
+    """
 
     def __init__(self) -> None:
         self.calls: list[list[str]] = []
         #: The environment each call was given, in the order of ``calls``.
         self.envs: list[dict[str, str] | None] = []
         self.after: Callable[[list[str]], None] | None = None
+        #: The answer to that read, and how often it was asked.
+        self.private = True
+        self.visibility_reads = 0
 
     def __call__(self, argv: Sequence[str], **options: Any) -> proc.Completed:
         args = [str(part) for part in argv]
         program = os.path.basename(args[0]).lower().removesuffix(".exe")
+        if program == "gh" and "GET" in args and re.fullmatch(r"repos/[^/]+/[^/]+", args[-1]):
+            self.visibility_reads += 1
+            body = json.dumps({"full_name": args[-1][len("repos/"):], "default_branch": "main", "private": self.private,
+                               "archived": False, "permissions": {}, "has_pages": False})
+            return proc.Completed(tuple(args), 0, "HTTP/2.0 200 OK\r\nContent-Type: application/json\r\n\r\n" + body, "")
         if program == "gh":
             raise AssertionError(f"gh was called: {args}")
         for arg in args:
@@ -255,11 +268,30 @@ class FakeResolved:
         found = self.values.get("workflow.merge_method", "auto")
         return None if found == "auto" else found
 
+    def planning(self) -> dict[str, Any]:
+        return {"mode": self.values.get("plan.mode", "auto"), "review": self.values.get("plan.review", True),
+                "explicit": self.origins.get("plan.mode") == "run"}
+
     def target_checks(self) -> str:
         return self.values.get("workflow.target_checks", "auto")
 
+    def workflow(self) -> dict[str, Any]:
+        return {name: self.values.get(f"workflow.{name}", default) for name, default in WORKFLOW_DEFAULTS.items()}
+
+    def timezone(self) -> str | None:
+        return {"utc": "UTC", "local": "local"}.get(self.values.get("reports.timezone"))
+
+    def history(self) -> dict[str, Any]:
+        return {name: self.values.get(f"history.{name}", HISTORY_DEFAULTS[name]) for name in ("retention_days", "detail")}
+
     def loop(self) -> dict[str, int]:
         return {name: self.values.get(f"limits.{name}", default) for name, default in LOOP_DEFAULTS.items()}
+
+
+#: When a run of 0.4.0 tried a limit again: one waiting time, a fixed number of times, and exactly at a recorded
+#: reset. The scenarios about everything else keep this rule, which runs under way and settings saved for it
+#: still have; the waiting times of 0.5.0 have scenarios of their own (``test_engine_waits.py``).
+FIXED_RULE = {"recovery.max_attempts": 3, "recovery.cooldown_minutes": 60, "recovery.reset_margin_minutes": 0}
 
 
 class FakeSettings:
@@ -278,15 +310,52 @@ class FakeSettings:
         self.calls.append((Path(project), copy.deepcopy(explicit)))
         if self.error is not None:
             raise self.error
-        origins = {**{key: self.origin for key in self.saved}, **{key: "run" for key in explicit}}
+        # The rule every scenario shares is no choice a test made: it is not named among the origins.
+        origins = {**{key: self.origin for key in self.saved if self.saved[key] != FIXED_RULE.get(key)},
+                   **{key: "run" for key in explicit}}
         return FakeResolved({**copy.deepcopy(self.saved), **copy.deepcopy(explicit)}, origins)
 
 
 # -- the doubles of the roles ------------------------------------------------------
 
 
+def before_schema_9(stored: dict[str, Any]) -> dict[str, Any]:
+    """A stored state without what schema 9 added, as schema 8 left it."""
+    stored.pop("workflow", None)
+    stored.pop("technical", None)
+    stored.pop("views_before", None)
+    for item in stored["execution"]["phases"].values():
+        item.pop("updates", None)
+    stored.pop("planning", None)
+    stored.pop("history", None)
+    execution = stored.get("execution")
+    for item in (execution.get("phases") or {}).values() if isinstance(execution, dict) else ():
+        item.pop("accepted", None)
+        (item.get("merge") or {}).pop("accepted", None)
+        (item.get("post_merge") or {}).pop("target_checks", None)
+    if isinstance(stored.get("policy"), dict) and isinstance(stored["policy"].get("recovery"), dict):
+        for key in ("intervals", "long_interval_minutes", "max_wait_days", "reset_margin_minutes"):
+            stored["policy"]["recovery"].pop(key, None)
+    if isinstance(stored.get("recovery"), dict):
+        stored["recovery"].pop("since", None)
+        stored["recovery"].pop("step", None)
+        stored["recovery"].pop("issue", None)
+        stored["recovery"].pop("waited", None)
+        for skip in stored["recovery"].get("skipped", {}).values():
+            for key in ("resets", "began", "regular", "waited"):
+                skip.pop(key, None)
+    if stored.get("policy") is not None:
+        stored["policy"].pop("expert", None)
+    for item in stored["execution"]["phases"].values():
+        item.pop("technical", None)
+        item.pop("experiments", None)
+        item.pop("voided", None)
+    return stored
+
+
 def before_schema_8(stored: dict[str, Any]) -> dict[str, Any]:
     """A stored state without what schema 8 added, as schema 7 left it: nothing routed, no limit of review rounds."""
+    before_schema_9(stored)
     if stored.get("policy") is not None:
         stored["policy"].pop("review", None)
     for item in stored["execution"]["phases"].values():
@@ -518,6 +587,7 @@ def planned_state(stage: str | None = None) -> dict[str, Any]:
             record["merge"] = {
                 "head": "1" * 40, "base": "2" * 40, "method": None, "merge_sha": None, "merged_at": None,
                 "external": False,
+                "accepted": None,
             }
         state["execution"] = {"current": "P1", "phases": {"P1": record}}
     return validate_state(state)
@@ -535,6 +605,10 @@ class Scenario(unittest.TestCase):
     wakeups = "grant"
     #: The saved settings every engine of the scenario resolves a start with (``FakeSettings``); ``None``: the defaults.
     settings: Any = None
+    #: Whether a scripted Reviewer checks every plan as soon as it is due; ``False`` for a test of that check itself.
+    check_plans = True
+    #: The owner says that the reading of a supplied plan is right, where a test is about something else.
+    confirm_readings = True
 
     def setUp(self) -> None:
         self.base = Path(tempfile.mkdtemp(prefix="gvidanto тест é ")).resolve()
@@ -586,6 +660,14 @@ class Scenario(unittest.TestCase):
         store = self.store()
         return store.load(str(store.active_project()))
 
+    def before_evidence(self) -> None:
+        """Make the run one that an earlier version started: its phases need no evidence for their files (F06)."""
+        store = self.store()
+        path = self.root / "projects" / str(store.active_project()) / "state.json"
+        stored = json.loads(path.read_text(encoding="utf-8"))
+        stored["planning"]["evidence"] = False
+        path.write_text(json.dumps(stored), encoding="utf-8")
+
     def spy_on_loads(self, engine: Engine) -> list[tuple[dict[str, Any], dict[str, Any]]]:
         """Every state the store hands out from now on, with a copy of how it was handed out."""
         loaded: list[tuple[dict[str, Any], dict[str, Any]]] = []
@@ -609,7 +691,18 @@ class Scenario(unittest.TestCase):
         """Start a simulated run. Its identifier is short unless ``project=None`` asks for the derived one."""
         self._runs += 1
         request = {"text": text, "simulate": True, "project": f"demo-{self._runs}", **request}
-        return self.note(self.engine().start(request, local_remote_push=self.push))
+        return self.reading_confirmed(self.note(self.engine().start(request, local_remote_push=self.push)))
+
+    def reading_confirmed(self, result: engine_module.Result) -> engine_module.Result:
+        """The run after the owner said that a supplied plan was read right; tests of other things never see the question."""
+        if not self.confirm_readings or result.action["action"] != "ASK_OWNER":
+            return result
+        questions = result.action["inputs"]["questions"]
+        if [question["id"] for question in questions] != ["M-reading-1"] or questions[0]["recommended"] == "split" or (
+                "right" not in [option["id"] for option in questions[0]["options"]]):
+            return result
+        self.seen.pop()
+        return self.answer(result, {"M-reading-1": "right"})
 
     def step(self) -> engine_module.Result:
         return self.note(self.engine().step())
@@ -617,7 +710,15 @@ class Scenario(unittest.TestCase):
     def submit(self, result: engine_module.Result, payload: Any) -> engine_module.Result:
         action = result.action
         text = payload if isinstance(payload, str) else json.dumps(payload)
-        return self.note(self.engine().submit(action["action"], action["expected_revision"], text))
+        return self.plan_checked(self.note(self.engine().submit(action["action"], action["expected_revision"], text)))
+
+    def plan_checked(self, result: engine_module.Result, submit: Any = None) -> engine_module.Result:
+        """The run after the check of its plan, when that is what comes next; tests of other things never see it."""
+        if not self.check_plans or result.action["action"] != "PLAN_REVIEW":
+            return result
+        self.seen.pop()
+        report = scripted.plan_review(result.action["inputs"])
+        return (submit or self.submit)(result, report)
 
     def answer(
         self,
@@ -638,6 +739,8 @@ class Scenario(unittest.TestCase):
                 answers.append({"id": question["id"], "choice": choice, "quote": f"I {choice} {question['permission']}"})
             else:
                 choice = (product or {}).get(question["id"], "short")
+                if question["id"].startswith("M-reading-") and choice == "short":  # the owner reads the text of their plan
+                    choice = question["recommended"] or question["options"][0]["id"]
                 answer: dict[str, Any] = {"id": question["id"], "quote": f"Take {choice}"}
                 answer.update({"choice": choice} if question["options"] else {"text": choice})
                 answers.append(answer)
@@ -825,11 +928,11 @@ class MergeScenario(Scenario):
         listing = self.git(self.origin, "rev-list", "--first-parent", f"{self.base_sha}..{ref}")
         return listing.split()
 
-    def push_commit(self, phase_id: str = "P1", name: str = "extra.txt") -> str:
+    def push_commit(self, phase_id: str = "P1", name: str = "extra.txt", text: str = "late\n") -> str:
         """Somebody pushes one more commit to the phase branch."""
         record = self.record(phase_id)
         worktree = self.project / record["worktree"]
-        write(worktree / name, "late\n")
+        write(worktree / name, text)
         real_git(worktree, "add", "-A")
         real_git(worktree, "commit", "--quiet", "-m", "late")
         real_git(worktree, "push", "--quiet", "origin", f"HEAD:refs/heads/{record['branch']}")
@@ -862,6 +965,8 @@ class MergeScenario(Scenario):
                     payload: dict[str, Any] = {"summary": f"{action['phase_id']} is done"}
                 elif name == "REVIEW":
                     payload = report(action["inputs"], "PASS", phase_id=action["phase_id"])
+                elif name == "PLAN_REVIEW":
+                    payload = scripted.plan_review(action["inputs"])
                 elif name == "SHOW_PLAN":
                     payload = {}
                 else:
@@ -1144,3 +1249,52 @@ class StorageScenario(ModeScenario):
             self.assertEqual(after[key], value, f"{request} changed: {key}")
         self.assertNotIn(NEW_TASK, after["text"])
         return outcome
+
+
+class Replan(MergeScenario):
+    push = True
+
+    def plan(self) -> dict[str, Any]:
+        return copy.deepcopy(self.engine().plan_now()["plan"])
+
+    def change(self, plan: dict[str, Any], **more: Any) -> Any:
+        engine = self.engine()
+        result = self.note(engine.replan(engine.plan_now()["revision"], {"reason": "learned", "plan": plan, **more}))
+        validate_state(self.state())
+        return result
+
+    def approved(self, plan: dict[str, Any]) -> Any:
+        with self.assertRaises(ApprovalNeeded) as caught:
+            self.change(plan)
+        self.asked = caught.exception.problems
+        return self.change(plan, quote="Yes", approves=caught.exception.detail["approves"])
+
+    def free(self, text: str = "split the helper", phase: int = 0) -> Any:
+        plan = self.plan()
+        plan["phases"][phase]["subtasks"] = [text]
+        return self.change(plan)
+
+    def with_criterion(self) -> Any:
+        plan = self.plan()
+        plan["phases"][0]["criteria"].append(
+            {"id": "P1-AC2", "text": "bye takes a language", "mandatory": True, "origin": "added"})
+        return self.approved(plan)
+
+    def outside_merge(self) -> None:
+        number = self.pulls()[0]["number"]
+        sim = self.sim()
+        sim.merge_pull(number, sha=sim.get_pull(number).head_sha, method="squash")
+        sim.set_pull(number, merged_by="maria")
+
+    def reviewing(self, **files: str) -> Any:
+        result = self.answer(self.submit(self.start(), survey_payload(permissions=self.rights)))
+        result = self.submit(self.submit(result, plan_payload(permissions=self.rights)), {})
+        return self.implement(result, {"app.py": APP + BYE, "tests/test_bye.py": BYE_TEST, **files})
+
+    def more_work(self, result: Any) -> Any:
+        write(Path(result.action["inputs"]["worktree"]) / "app.py", APP + BYE + "\n# with a language\n")
+        return self.submit(result, {"summary": "the language"})
+
+    def stopped(self, result: Any, code: str) -> None:
+        self.assertEqual(result.action["action"], "ESCALATE", result.action)
+        self.assertTrue(result.action["reason"].startswith(BLOCKS[code].reason), result.action["reason"])

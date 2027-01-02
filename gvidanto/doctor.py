@@ -17,6 +17,10 @@ Statuses:
 ``FAIL``         verified negative; ``blocking`` says whether work can start
 ``NOT_RUN``      not exercised here (for example a write right)
 ``UNSUPPORTED``  the environment does not offer it
+
+With ``fix`` (``doctor --fix``, typed by the owner) the repairs of
+:mod:`gvidanto.repair` come first: only leftovers of interrupted commands,
+moved aside and logged. The diagnostics after them still change nothing.
 """
 
 from __future__ import annotations
@@ -30,7 +34,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
-from gvidanto import __version__, config, models, paths, proc, workspace
+from gvidanto import __version__, config, experiments, models, paths, proc, repair, workspace
 from gvidanto.errors import (
     Forbidden,
     GitError,
@@ -79,6 +83,12 @@ INSTRUCTION_FILES = ("CLAUDE.md", "AGENTS.md")
 HOOKS_FILE = Path("hooks") / "hooks.json"
 HOOK_EVENTS = {"StopFailure": "hook stop-failure", "SessionStart": "hook session-start"}
 HOOK_PROGRAM = "python3"
+#: How the skills start the module, in this order; the hooks know the first only.
+PYTHON_COMMANDS = (("python3",), ("python",), ("py", "-3"))
+#: What is run to see that such a command starts a Python: isolated, so that no file of a project is loaded.
+PYTHON_PROBE = "import sys; print('.'.join(str(part) for part in sys.version_info[:3]))"
+PYTHON_TIMEOUT = 15.0
+_PLAIN_VERSION = re.compile(r"\A(\d+)\.(\d+)\.(\d+)\Z")
 MAX_HOOKS_BYTES = 64 * 1024
 SCHEDULE_TEMPLATE = Path("templates") / "scheduled-task.md"
 #: Said wherever a model is named: the module issues and records, it never selects or verifies.
@@ -114,6 +124,8 @@ class Report:
     project: dict[str, Any] | None = None
     capabilities: list[Capability] = field(default_factory=list)
     limits: list[dict[str, str]] = field(default_factory=list)
+    #: What ``doctor --fix`` did before the checks; ``None`` when it was not asked for.
+    repairs: list[repair.Repaired] | None = None
 
     def add(self, capability: Capability) -> Capability:
         if capability.status not in STATUSES:
@@ -145,7 +157,8 @@ class Report:
             "limits": list(self.limits),
             "summary": self.summary(),
             "blocking": self.blocking,
-            "mutations": 0,
+            "mutations": sum(1 for item in self.repairs or [] if item.done),
+            "repairs": [item.to_dict() for item in self.repairs] if self.repairs is not None else None,
         }
 
 
@@ -196,6 +209,14 @@ def _no_answer(exc: GitHubError) -> bool:
     return isinstance(exc, (RateLimited, ServerError, TransportError, MalformedResponse))
 
 
+def _no_install(env: Mapping[str, str]) -> dict[str, str]:
+    """``env`` in which no launcher of Windows installs a Python because one is asked for."""
+    kept = {key: value for key, value in env.items()
+            if key.upper() not in ("PYLAUNCHER_ALLOW_INSTALL", "PYLAUNCHER_ALWAYS_INSTALL",
+                                   "PYTHON_MANAGER_AUTOMATIC_INSTALL")}
+    return {**kept, "PYTHON_MANAGER_AUTOMATIC_INSTALL": "false"}
+
+
 class Doctor:
     """Builds a :class:`Report`. All collaborators can be replaced in tests."""
 
@@ -216,6 +237,8 @@ class Doctor:
         self._clock = clock
         self._python = python_version or (sys.version_info[0], sys.version_info[1], sys.version_info[2])
         self._child_env = proc.base_env()
+        #: The version python3 answered with, or ``None``, and what happened.
+        self._python3: tuple[str | None, str] = (None, "not started")
 
     # -- public ------------------------------------------------------------
 
@@ -227,6 +250,7 @@ class Doctor:
         offline: bool = False,
         allow_self: bool = False,
         host: str | None = None,
+        fix: bool = False,
     ) -> Report:
         if project is not None and not str(project).strip():
             raise UsageError("--repo was given an empty value; pass the project directory")
@@ -254,9 +278,11 @@ class Doctor:
             ):
                 self._skip(report, cap_id, area, title, "the target project was refused")
         else:
+            self._check_leftovers(report, root, fix)
             self._check_settings(report, root or project or os.getcwd())
         self._check_model_access(report)
         self._check_recovery(report)
+        self._check_experts(report)
         if refused:
             self._skip(report, "github.repo", "github", "Repository access", "the target project was refused")
         elif offline:
@@ -300,6 +326,8 @@ class Doctor:
                     blocking=True,
                 )
             )
+
+        self._check_python_commands(report)
 
         for cap_id, title, name, args, blocking, hint in (
             ("env.git", "Git", "git", ["--version"], True, "install Git and put it on PATH"),
@@ -363,6 +391,150 @@ class Doctor:
                 else "not used: Gvidanto uses REST through `gh api` only, so the same calls work in a cloud session",
             )
         )
+
+    def _python_command(self, command: tuple[str, ...]) -> tuple[str | None, str]:
+        """The version of the Python a command starts, or ``None``, and what happened.
+
+        The command is really run: on Windows ``python3`` and ``python`` may
+        be stand-ins that only name the Microsoft Store, and a found name
+        proves nothing.
+        """
+        try:
+            done = self._runner([*command, "-I", "-c", PYTHON_PROBE], env=_no_install(self._child_env),
+                                timeout=PYTHON_TIMEOUT)
+        except ToolMissing:
+            return None, "not on PATH"
+        except ToolTimeout:
+            return None, f"did not answer within {PYTHON_TIMEOUT:.0f} s"
+        except (GvidantoError, OSError) as exc:
+            return None, f"could not be started ({type(exc).__name__})"
+        text = done.stdout.strip()
+        if done.ok and _PLAIN_VERSION.match(text):
+            return text, f"Python {text}"
+        if done.returncode in (9009, 49) or "Microsoft Store" in done.stdout + done.stderr:
+            return None, "a stand-in that only names the Microsoft Store, not a Python"
+        return None, f"starts no Python 3 (exit code {done.returncode})"
+
+    def _check_python_commands(self, report: Report) -> None:
+        """Whether the commands of the skills and hooks really start a Python that is new enough (F40)."""
+        found = {}
+        for command in PYTHON_COMMANDS:
+            version, text = self._python_command(command)
+            if version is not None and tuple(int(part) for part in version.split("."))[:2] < MIN_PYTHON:
+                version, text = None, f"{text} is too old; 3.11 or newer is required"
+            found[" ".join(command)] = (version, text)
+        good = [name for name, (version, _) in found.items() if version is not None]
+        self._python3 = found[HOOK_PROGRAM]
+        detail = "; ".join(f"{name}: {text}" for name, (_, text) in found.items())
+        if good:
+            detail += f". The skills start the module with {good[0]}"
+            if found[good[0]][0] is not None and good[0] != HOOK_PROGRAM:
+                detail += f", after {HOOK_PROGRAM} failed"
+        else:
+            detail += ". No command of the skills starts a Python 3.11 or newer in this environment"
+        report.add(Capability(
+            "env.python_command", "environment", "The Python commands of the skills", PASS if good else FAIL, detail,
+            blocking=not good, data={name: version for name, (version, _) in found.items()},
+        ))
+
+    # -- leftovers, installation, settings that conflict -----------------------------
+
+    def _check_leftovers(self, report: Report, root: str | None, fix: bool) -> None:
+        """What interrupted commands left, the installation and its line ends. Repairs only with ``fix``."""
+        try:
+            home: Path | None = config.home(self._env)
+        except GvidantoError:
+            home = None
+
+        def scan() -> list[repair.Finding]:
+            return repair.scan(Path(root) if root is not None else None, settings=home, runner=self._with_env)
+
+        try:
+            findings = scan()
+            if fix:
+                report.repairs = repair.apply(findings)
+                findings = scan()
+        except (GvidantoError, OSError) as exc:
+            message = exc.message if isinstance(exc, GvidantoError) else type(exc).__name__
+            for cap_id, title in (("state.locks", "Locks"), ("state.recovery", "Interrupted commands"),
+                                  ("state.records", "Records of the runs")):
+                self._skip(report, cap_id, "state", title, f"could not be read: {message}")
+            return
+        for cap_id, title, mine, nothing in (
+            ("state.locks", "Locks", [item for item in findings if item.code == repair.LOCK],
+             "no lock was left behind"),
+            ("state.recovery", "Interrupted commands", [item for item in findings if item.code not in (repair.LOCK, *repair.RECORDS)],
+             "nothing was left behind by an interrupted command"),
+            ("state.records", "Records of the runs", [item for item in findings if item.code in repair.RECORDS],
+             "the list of runs, the state and the journal agree"),
+        ):
+            if not mine and root is None and cap_id != "state.locks":
+                self._skip(report, cap_id, "state", title, "no project was determined")
+                continue
+            if not mine:
+                report.add(Capability(cap_id, "state", title, PASS, nothing))
+                continue
+            repairable = any(item.repair is not None for item in mine)
+            report.add(Capability(
+                cap_id, "state", title, FAIL,
+                "; ".join(f"{item.where}: {item.detail} ({item.advice})" for item in mine)
+                + ("" if not repairable else ". `doctor --fix` moves the old list aside and makes it again from the runs"
+                   if cap_id == "state.records" else
+                   ". `doctor --fix` repairs what is named here as interrupted or left over and logs it; a start or a "
+                   "resume does the same where the process is proven to have ended"),
+                data={"findings": [item.to_dict() for item in mine]},
+            ))
+        if root is not None:
+            self._check_installation(report, root)
+
+    def _check_installation(self, report: Report, root: str) -> None:
+        """The version of the fallback copy in the project, and what Git does to line ends there."""
+        from gvidanto import fallback, transaction
+
+        record = None
+        if (Path(root) / paths.FALLBACK_RECORD).is_file():
+            try:
+                record = fallback._read_record(Path(root))
+            except GvidantoError as exc:
+                report.add(Capability("plugin.fallback", "plugin", "Fallback installation in the project", FAIL,
+                                      "; ".join([exc.message, *exc.problems])))
+        if record is None:
+            return
+        version = str(record.get("version"))
+        changed = [name for name in sorted(record["files"]) if not fallback._ours(Path(root), name, record)]
+        missing = [name for name in sorted(record["files"]) if not (Path(root) / name).exists()]
+        if changed or missing or record.get("complete") is not True:
+            shown = ", ".join((changed + missing)[:5])
+            status, detail = FAIL, (
+                f"version {version}; {len(changed)} file(s) changed and {len(missing)} missing"
+                + (f": {shown}" if shown else "; an earlier version of install-fallback was interrupted")
+                + ". An upgrade or a removal refuses while a file is changed; install-fallback puts missing ones back")
+        elif version != __version__:
+            status, detail = PASS, (
+                f"version {version}; this copy of the module is {__version__}. install-fallback, run from the newer "
+                "one, brings it up to date")
+        else:
+            status, detail = PASS, f"version {version}, every file as it was installed"
+        report.add(Capability("plugin.fallback", "plugin", "Fallback installation in the project", status, detail,
+                              data={"version": version, "changed": changed, "missing": missing}))
+        try:
+            done = Git(root, runner=self._runner, env=self._child_env).read_raw(["config", "--get", "core.autocrlf"])
+        except (GvidantoError, OSError):
+            self._skip(report, "plugin.line_endings", "plugin", "Line ends of the fallback", "Git could not be asked")
+            return
+        setting = done.stdout.strip().lower() if done.ok else ""
+        setting = setting if setting in ("true", "false", "input") else "not set"
+        crlf = sum(
+            1 for name in record["files"]
+            if transaction.is_text(name) and (Path(root) / name).is_file()
+            and b"\r\n" in (Path(root) / name).read_bytes()
+        )
+        report.add(Capability(
+            "plugin.line_endings", "plugin", "Line ends of the fallback", PASS,
+            f"core.autocrlf is {setting}; {crlf} installed text file(s) have CRLF. Line ends and a byte order mark in "
+            "known text files are no change for install-fallback and uninstall-fallback; every other file is "
+            "compared byte for byte", data={"autocrlf": setting, "crlf_files": crlf},
+        ))
 
     # -- plugin ------------------------------------------------------------
 
@@ -494,6 +666,14 @@ class Doctor:
                        "not resolved: the saved settings cannot be used (" + ", ".join(unreadable) + " layer)")
             return
         values = resolved.values
+        conflicts = config.without_effect(values, resolved.origins)
+        notes = [item for item in config.coherence(values, resolved.origins) if item not in conflicts]
+        report.add(Capability(
+            "settings.conflicts", "settings", "Every setting has an effect", FAIL if conflicts else PASS,
+            "; ".join(conflicts) + ". A run starts all the same: the combination is valid" if conflicts
+            else "; ".join(["no setting you made is left without effect", *(f"note: {item}" for item in notes)]),
+            data={"conflicts": conflicts, "notes": notes},
+        ))
         policy = resolved.policy()
         strict = values["models.mode"] == "strict"
         listed = [role for role in models.ROLES if values[f"roles.{role}"] is not None]
@@ -563,6 +743,27 @@ class Doctor:
         missing = [event for event in HOOK_EVENTS if event not in found]
         return found, (f"{HOOKS_FILE.as_posix()} does not start the module for " + ", ".join(missing)) if missing else None
 
+    def _check_experts(self, report: Report) -> None:
+        """What an expert can count on here. Nothing is started: the isolation is proven only on use."""
+        title = "Isolated copy for an expert's experiment"
+        if experiments.offered():
+            report.add(Capability(
+                "experts.isolation", "experts", title, NOT_RUN,
+                f"{experiments.SANDBOX} was found and not started; before every experiment a probe has to show that the "
+                "copy is cut off, otherwise nothing runs", unverified=True,
+            ))
+        else:
+            report.add(Capability(
+                "experts.isolation", "experts", title, UNSUPPORTED,
+                f"no {experiments.SANDBOX} on Linux here: an expert's experiment is refused, and experts decide from what "
+                "they can read",
+            ))
+        report.add(Capability(
+            "experts.effort", "experts", "The effort of an expert", NOT_RUN,
+            "the module names the effort of the settings to the Manager and cannot see whether the host offers it for a "
+            "subagent; without that choice an expert runs at the effort of the session", unverified=True,
+        ))
+
     def _check_recovery(self, report: Report) -> None:
         """What recovery after a usage limit can rest on here. Nothing is started and nothing is asked."""
         manual = (
@@ -608,10 +809,17 @@ class Doctor:
                 program = self._which(HOOK_PROGRAM)
             except OSError:
                 program = None
-            if program:
+            if program and self._python3[0] is not None:
                 report.add(Capability(
                     "recovery.python3", "recovery", "python3 for the hook command", PASS,
-                    f"{program} (found on PATH, not started); the session of the host may see another PATH",
+                    f"{program} ({self._python3[1]}); the session of the host may see another PATH",
+                    data={"path": program},
+                ))
+            elif program:
+                report.add(Capability(
+                    "recovery.python3", "recovery", "python3 for the hook command", FAIL,
+                    f"{program} was started: {self._python3[1]}. The hook command fails and the host ignores it, so "
+                    "nothing is recorded automatically. A usage limit is then recorded by hand (`gvidanto limit`)",
                     data={"path": program},
                 ))
             else:
@@ -624,7 +832,9 @@ class Doctor:
         report.add(Capability(
             "recovery.usage_credits", "recovery", "Paid usage credits", NOT_RUN,
             "not readable by a plugin: whether extra usage is switched on is the owner's setting (Claude settings, "
-            "Usage; `/usage-credits` in Claude Code). Gvidanto never enables, requests or spends paid credits, and a "
+            "Usage; `/usage-credits` in Claude Code). Warning: while it is on, the host itself may go on past a "
+            "limit at a cost, and Gvidanto neither sees nor stops that; switch it off there before a run works "
+            "unattended. Gvidanto never enables, requests or spends paid credits, and a "
             "model that would need them is passed over for the rest of the run when it is recorded (`limit --model "
             "ALIAS --reason paid`)",
             unverified=True,
@@ -1413,7 +1623,7 @@ class Doctor:
         if name in existing:
             detail = f"{name} exists: an earlier run can be resumed"
         else:
-            detail = f"{name} does not exist yet; it is created only by a run started with --store-branch"
+            detail = f"{name} does not exist yet; it is created only by a run started with --store branch (typed as /gvidanto:start --store-branch)"
         report.add(
             Capability(
                 "github.state_branch",
@@ -1457,8 +1667,15 @@ def render_text(report: Report) -> str:
     lines.append(
         "Summary: "
         + ", ".join(f"{counts[status]} {status}" for status in STATUSES)
-        + ". Nothing was changed."
+        + ("." if report.repairs else ". Nothing was changed.")
     )
+    for item in report.repairs or []:
+        lines.append(f"{'Repaired' if item.done else 'Not repaired'}: {item.where}: {item.text}")
+    if report.repairs:
+        lines.append("Each repair is logged in repairs.jsonl beside what was repaired (.gvidanto/ or the settings "
+                     "directory), with the way back.")
+    elif report.repairs is not None:
+        lines.append("There was nothing to repair.")
     if data["blocking"]:
         lines.append("Blocking: " + ", ".join(data["blocking"]))
     return "\n".join(lines) + "\n"

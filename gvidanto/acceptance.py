@@ -35,7 +35,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence, TextIO
 
-from gvidanto import package, paths, proc, workspace
+from gvidanto import config, package, paths, proc, workspace
 
 #: The requirements of the specification each scenario covers, offline.
 COVERS: Mapping[str, str] = {
@@ -91,7 +91,11 @@ class Report:
 
 
 def guarded_env(log: Path, gh_config: Path, base: Mapping[str, str] | None = None) -> dict[str, str]:
-    """The environment of every child: no network, no token, the attempts recorded in ``log``."""
+    """The environment of every child: no network, no token, the attempts recorded in ``log``.
+
+    The settings of the owner are neither read nor written: the children get
+    an empty private directory beside the one of the GitHub CLI.
+    """
     env = dict(os.environ if base is None else base)
     for key in (*TOKEN_VARIABLES, "NO_PROXY", "no_proxy", "GIT_PROXY_COMMAND"):
         env.pop(key, None)
@@ -102,6 +106,7 @@ def guarded_env(log: Path, gh_config: Path, base: Mapping[str, str] | None = Non
             proc.NETWORK_LOG_VARIABLE: str(log),
             "GIT_ALLOW_PROTOCOL": "file",
             "GH_CONFIG_DIR": str(gh_config),
+            config.HOME_VARIABLE: str(gh_config.with_name(gh_config.name + "-settings")),
             "GH_PROMPT_DISABLED": "1",
             "GIT_TERMINAL_PROMPT": "0",
             "PYTHONIOENCODING": "utf-8",

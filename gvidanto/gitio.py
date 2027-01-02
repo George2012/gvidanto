@@ -108,7 +108,7 @@ READ_ONLY_RULES: Mapping[str, _Rule] = {
     "merge-base": _rule("--is-ancestor", "--all", min_positional=2),
     "rev-list": _rule(
         "--count", "--max-count", "-n", "--first-parent", "--left-right", "--merges", "--no-merges",
-        "--ancestry-path", "--reverse", "--topo-order", "--parents",
+        "--ancestry-path", "--reverse", "--topo-order", "--parents", "--max-parents",
         min_positional=1, numeric=True,
     ),
     "rev-parse": _rule(

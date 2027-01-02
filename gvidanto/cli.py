@@ -1,10 +1,10 @@
 """Command-line interface of the control module.
 
 Exit codes: ``0`` success, ``1`` a blocking problem was found, ``2`` wrong
-usage, ``3`` unexpected internal error.
+usage, ``3`` unexpected internal error, ``130`` or ``143`` cancelled.
 
 The commands of a run (``start``, ``step``, ``submit``, ``status``,
-``pause``, ``limit``, ``resume``, ``continue``, ``answer``, ``order``, ``archive``) print one JSON object with
+``pause``, ``limit``, ``resume``, ``continue``, ``answer``, ``renew``, ``order``, ``archive``) print one JSON object with
 ``--json``:
 the next action, or ``{"ok": false, "error": {...}}`` when the module
 refused. What the user wrote reaches them in files, never as an argument;
@@ -14,6 +14,7 @@ only ``start --text`` and ``answer --note`` take words, for use by hand.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import io
 import json
 import os
@@ -21,8 +22,10 @@ import sys
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
-from gvidanto import __version__, actions, configcli, doctor, models, paths
+from gvidanto import __version__, actions, configcli, doctor, models, paths, proc
 from gvidanto.errors import GvidantoError, ProjectError, SourceMissing, UsageError, ValidationError
+from gvidanto.state import ANSWER_CHOICES, PERMISSION_KINDS
+from gvidanto.textutil import escaped_json, visible
 
 EXIT_OK = 0
 EXIT_BLOCKED = 1
@@ -35,11 +38,15 @@ MAX_INPUT_BYTES = 4 * 1024 * 1024
 #: The scenarios of ``acceptance``, in the order they run (see :mod:`gvidanto.acceptance`).
 ACCEPTANCE_SCENARIOS = ("unit", "demo", "handover", "package")
 
+#: How many runs ``history`` lists when it is not told, and the most it lists (``gvidanto.history``).
+DEFAULT_HISTORY, MAX_HISTORY = 10, 100
+
 #: Options of ``start`` that describe the request. They belong to ``--text``;
 #: a request file carries them itself.
 _REQUEST_OPTIONS = (
     "plan", "target", "project", "language", "plan_only", "simulate", "store", "store_public", "store_deploy_unknown",
-    "merge_method", "target_checks", "model_priority", "model_strict", "recovery",
+    "merge_method", "plan_mode", "target_checks", "model_priority", "model_strict", "recovery", "history_public",
+    "timezone",
 )
 #: The commands that take ``--manager-model``: those a Manager session calls while it drives a run.
 _MANAGER_COMMANDS = ("start", "step", "submit", "resume", "continue")
@@ -65,8 +72,13 @@ def build_parser() -> argparse.ArgumentParser:
     cmd = commands.add_parser(
         "doctor",
         help="read-only diagnostics of the environment and the project",
-        description="Report what this environment can do. Changes nothing: only GET requests and "
+        description="Report what this environment can do. Without --fix it changes nothing: only GET requests and "
         "read-only Git commands are used.",
+    )
+    cmd.add_argument(
+        "--fix", action="store_true",
+        help="first repair what interrupted commands of Gvidanto left behind, where that is safe, proven and can be "
+        "undone; each repair is logged. Must come right after the word doctor",
     )
     cmd.add_argument("--repo", metavar="PATH", help="project directory (default: the current directory)")
     cmd.add_argument("--target", metavar="BRANCH", help="target branch (default: the repository default branch)")
@@ -135,6 +147,19 @@ def build_parser() -> argparse.ArgumentParser:
         help="accept a service branch in a public repository (the memory of the run becomes public)",
     )
     cmd.add_argument(
+        "--history-public",
+        action="store_true",
+        help="with --store branch in a public repository: accept that the history of the run (its summary, its "
+        "report, its journal, the reviews and the experts' reports) is published on the service branch as well; "
+        "without it the history stays in this checkout",
+    )
+    cmd.add_argument(
+        "--timezone",
+        metavar="NAME",
+        help="the time zone the user reads times in, such as Europe/Berlin (default: the saved setting, else the "
+        "zone of this computer, else UTC)",
+    )
+    cmd.add_argument(
         "--store-deploy-unknown",
         action="store_true",
         help="accept a service branch where environments and deployments cannot be read (a push to it may start "
@@ -144,6 +169,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--merge-method",
         choices=("merge", "squash", "rebase"),
         help="how pull requests are merged when the repository allows it (default: squash, merge, rebase)",
+    )
+    cmd.add_argument(
+        "--plan-mode",
+        choices=("auto", "fixed", "generated"),
+        help="how supplied stages are read: auto (default) by fixed rules, asking where they do not decide; fixed "
+        "keeps their order, names and scope; generated takes them as input of a plan of its own",
     )
     cmd.add_argument(
         "--target-checks",
@@ -156,7 +187,9 @@ def build_parser() -> argparse.ArgumentParser:
         dest="model_priority",
         metavar="LIST",
         help="the order of models for this run, as aliases separated by commas (fable, opus, sonnet, haiku); "
-        "default: the saved setting, else fable,opus,sonnet",
+        "default: the saved setting, else an order for each role: "
+        + "; ".join(f"{role} {','.join(order)}" for role, order in models.ROLE_DEFAULTS.items())
+        + " (a review follows the risk of the change)",
     )
     cmd.add_argument(
         "--strict-model",
@@ -211,6 +244,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_run_branch(cmd)
     cmd = _run_parser(commands, "pause", "pause the run", "Nothing is closed, deleted or undone.")
     _add_run_branch(cmd)
+    _add_store_public(cmd, "the run is then paused and nothing else happens")
     cmd = _run_parser(
         commands,
         "limit",
@@ -223,7 +257,8 @@ def build_parser() -> argparse.ArgumentParser:
     cmd.add_argument(
         "--until",
         metavar="TIME",
-        help="when the limit resets, as a UTC time such as 2030-01-31T18:00:00Z; leave it out when it is unknown",
+        help="when the limit resets, with its time zone: 2030-01-31T18:00:00Z or 2030-01-31T19:00+01:00; leave it out "
+        "when it is unknown",
     )
     scope = cmd.add_mutually_exclusive_group()
     scope.add_argument(
@@ -271,9 +306,11 @@ def build_parser() -> argparse.ArgumentParser:
     cmd.add_argument(
         "--result-file",
         metavar="FILE",
-        help='optional JSON file inside the project that names the language the user writes in now: '
-        '{"language": "..."}',
+        help='optional JSON file inside the project with the language the user writes in now, and, for a review that '
+        'could not judge, the evidence the owner adds in their own words: {"language": "...", "evidence": "..."}, '
+        "each optional",
     )
+    _add_store_public(cmd, "the run then goes on")
 
     _run_parser(
         commands,
@@ -290,17 +327,39 @@ def build_parser() -> argparse.ArgumentParser:
         commands,
         "answer",
         "record the owner's answer to a stop that needs the owner",
-        "For a run stopped by loop protection or by a dispute that could not be settled. fix gives the "
-        "Implementer one more fix round for what is open; stop-phase ends the phase without a merge and leaves "
-        "its pull request open. No answer approves a change, allows a merge, drops a finding or grants a right.",
+        "For a run stopped by loop protection, or by a dispute or a conflict that could not be settled: fix gives the "
+        "Implementer one more fix round for what is open, stop-phase ends the phase and leaves its pull request as it "
+        "is. For a commit or a merge somebody else made: accept goes on from exactly the commit the stop names. For a "
+        "merged phase whose checks of the target branch never came: accept-unconfirmed records it as done with that "
+        "said, never over a failed check. For a reviewed pull request no remote check reported on: accept-unreported "
+        "lets it be merged without a remote result, once, on its review and the agreed local checks, where the owner gave "
+        "the right to merge. It is the only answer that allows a merge. No answer approves a change, drops a finding or grants a right.",
     )
-    cmd.add_argument("choice", choices=("fix", "stop-phase"), help="what the owner decided")
+    cmd.add_argument("choice", choices=ANSWER_CHOICES, help="what the owner decided")
     cmd.add_argument("--revision", metavar="N", required=True, type=_revision, help="the revision of the stop")
     words = cmd.add_mutually_exclusive_group(required=True)
     words.add_argument(
         "--result-file", metavar="FILE", help='a JSON file inside the project: {"quote": "the owner\'s words"}'
     )
     words.add_argument("--note", metavar="TEXT", help="the owner's words (for use by hand)")
+
+    cmd = _run_parser(
+        commands,
+        "renew",
+        "record that the owner gives a right again that ended",
+        "Only a right the owner gave this run, for its repository and its target branch, and whose time has "
+        "passed. A right that was refused or never asked about is not added: that needs a new run. Afterwards "
+        "every fact is read again.",
+    )
+    cmd.add_argument("right", choices=PERMISSION_KINDS, help="the right that ended")
+    cmd.add_argument("--revision", metavar="N", required=True, type=_revision, help="the revision of the stop")
+    words = cmd.add_mutually_exclusive_group(required=True)
+    words.add_argument(
+        "--result-file", metavar="FILE",
+        help='a JSON file inside the project: {"quote": "the owner\'s words", "expires_at": "the new end, or none"}',
+    )
+    words.add_argument("--note", metavar="TEXT", help="the owner's words (for use by hand, with --until)")
+    cmd.add_argument("--until", metavar="TIME", help="with --note: the new end with its time zone (Z for UTC, or an offset such as +02:00), or none for no end")
 
     cmd = _run_parser(
         commands,
@@ -315,11 +374,31 @@ def build_parser() -> argparse.ArgumentParser:
 
     cmd = _run_parser(
         commands,
+        "replan",
+        "show the plan, or hand in a changed one with its reason",
+        "The module compares the changed plan with the plan of the run. More checks, technical subtasks and another "
+        "order of independent phases are taken at once; anything that removes, adds, weakens or may cost something "
+        "is refused with its impact, and taken only with the owner's own words for exactly that change. A phase that "
+        "is merged never changes. It grants no right.",
+    )
+    source = cmd.add_mutually_exclusive_group(required=True)
+    source.add_argument("--show", action="store_true", help="print the plan, its revision and its identity; reads only")
+    source.add_argument(
+        "--result-file",
+        metavar="FILE",
+        help='a JSON file inside the project: {"reason": "...", "plan": {...}}, and for a change the owner approved '
+        'also "quote" (their words) and "approves" (the identity the refusal named)',
+    )
+    cmd.add_argument("--revision", metavar="N", type=_revision, help="the revision --show printed; with --result-file")
+
+    cmd = _run_parser(
+        commands,
         "archive",
         "close the run, so that another one can be started",
         "Nothing is deleted: the branches, the work trees and the records of the run stay where they are.",
     )
     _add_run_branch(cmd)
+    _add_store_public(cmd, "the run is then closed and nothing else happens")
     cmd.add_argument(
         "--result-file", metavar="FILE", required=True, help='a JSON file inside the project: {"quote": "..."}'
     )
@@ -357,6 +436,22 @@ def build_parser() -> argparse.ArgumentParser:
     cmd.add_argument("--at", metavar="TIME",
                      help="the time to measure open runs to, as a UTC time such as 2030-01-31T18:00:00Z "
                      "(default: now); the same records and time give the same report")
+    cmd.add_argument("--json", action="store_true", help="print JSON instead of text")
+
+    cmd = commands.add_parser(
+        "history",
+        help="list the runs of this project, or show one of them; changes nothing",
+        description="List the newest runs of the project with their outcome, or show one run in full. It is made "
+        "from the records of the runs, not from the folders under .gvidanto/history, which it only names. Reads "
+        "only: nothing is created, changed, removed or uploaded, and no model is asked. As status does, Git may "
+        "ask the origin which branches it has, and a run kept on a service branch is read with a Git fetch.",
+    )
+    cmd.add_argument("--repo", metavar="PATH", required=True, help="project directory")
+    which = cmd.add_mutually_exclusive_group()
+    which.add_argument("--last", metavar="N", type=_history_runs, default=None,
+                       help=f"how many runs, newest first, up to {MAX_HISTORY} (default: {DEFAULT_HISTORY})")
+    which.add_argument("--run", metavar="ID", type=_run_id, help="show this run in full")
+    _add_run_branch(cmd)
     cmd.add_argument("--json", action="store_true", help="print JSON instead of text")
 
     cmd = commands.add_parser(
@@ -440,11 +535,35 @@ def _runs(value: str) -> int:
     return number
 
 
+def _history_runs(value: str) -> int:
+    number = _revision(value)
+    if not 1 <= number <= MAX_HISTORY:
+        raise argparse.ArgumentTypeError(f"expected a number from 1 to {MAX_HISTORY}")
+    return number
+
+
+def _run_id(value: str) -> str:
+    from gvidanto.state import is_project_id
+
+    if not is_project_id(value):
+        raise argparse.ArgumentTypeError("expected the identifier of a run, as the list of runs shows it")
+    return value
+
+
 def _add_run_branch(cmd: argparse.ArgumentParser) -> None:
     cmd.add_argument(
         "--target",
         metavar="BRANCH",
         help="in a checkout without a run of its own, where several service branches hold one: whose run is meant",
+    )
+
+
+def _add_store_public(cmd: argparse.ArgumentParser, then: str) -> None:
+    cmd.add_argument(
+        "--store-public",
+        action="store_true",
+        help="for a run on a service branch whose repository was made public since the start: accept that the "
+        f"request, the plan and the reviews of this run are public; {then}. Without it nothing more is written there",
     )
 
 
@@ -468,14 +587,21 @@ def _run_parser(commands: Any, name: str, summary: str, description: str) -> arg
     return cmd
 
 
+def _complain(text: str) -> None:
+    """Say something on standard error: a message may quote a name or a text of somebody else."""
+    sys.stderr.write(visible(text))
+
+
 def _write(text: str) -> None:
+    """Print an answer. Nothing in it reaches the terminal as a command, whoever wrote it."""
+    text = visible(text)
     sys.stdout.write(text)
     if not text.endswith("\n"):
         sys.stdout.write("\n")
 
 
 def _dump(data: Any) -> str:
-    return json.dumps(data, ensure_ascii=False, indent=2)
+    return escaped_json(json.dumps(data, ensure_ascii=False, indent=2))
 
 
 def _cmd_doctor(args: argparse.Namespace) -> int:
@@ -485,6 +611,7 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
         offline=args.offline,
         allow_self=args.allow_self,
         host=args.host,
+        fix=args.fix,
     )
     _write(_dump(report.to_dict()) if args.json else doctor.render_text(report))
     return EXIT_BLOCKED if report.blocking else EXIT_OK
@@ -568,9 +695,12 @@ def _request(args: argparse.Namespace, project: Path) -> Any:
         "store_deploy_unknown": args.store_deploy_unknown,
         "merge_method": args.merge_method,
         "target_checks": args.target_checks,
+        "plan_mode": args.plan_mode,
         "model_priority": args.model_priority,
         "model_strict": args.model_strict,
         "recovery": args.recovery,
+        "history_public": args.history_public,
+        "timezone": args.timezone,
     }
 
 
@@ -620,7 +750,7 @@ def _run_status(args: argparse.Namespace, project: Path) -> Any:
 
 
 def _run_pause(args: argparse.Namespace, project: Path) -> Any:
-    return _engine(project, args).pause(args.target)
+    return _engine(project, args).pause(args.target, store_public=args.store_public)
 
 
 def _run_limit(args: argparse.Namespace, project: Path) -> Any:
@@ -633,7 +763,7 @@ def _run_model_report(args: argparse.Namespace, project: Path) -> Any:
 
 def _run_resume(args: argparse.Namespace, project: Path) -> Any:
     payload = _read_input(project, args.result_file, "language file") if args.result_file else None
-    return _engine(project, args).resume(payload, args.target)
+    return _engine(project, args).resume(payload, args.target, store_public=args.store_public)
 
 
 def _run_answer(args: argparse.Namespace, project: Path) -> Any:
@@ -641,6 +771,16 @@ def _run_answer(args: argparse.Namespace, project: Path) -> Any:
         {"quote": args.note} if args.note is not None else _read_input(project, args.result_file, "answer file")
     )
     return _engine(project, args).answer(args.choice, args.revision, payload)
+
+
+def _run_renew(args: argparse.Namespace, project: Path) -> Any:
+    if (args.note is None) != (args.until is None):
+        raise UsageError("--note and --until go together: a right that ended is given again with an end, or with none")
+    payload: Any = (
+        {"quote": args.note, "expires_at": args.until}
+        if args.note is not None else _read_input(project, args.result_file, "renewal file")
+    )
+    return _engine(project, args).renew(args.right, args.revision, payload)
 
 
 def _run_continue(args: argparse.Namespace, project: Path) -> Any:
@@ -651,15 +791,27 @@ def _run_order(args: argparse.Namespace, project: Path) -> Any:
     return _engine(project, args).order_execute(_read_input(project, args.result_file, "order file"))
 
 
+def _run_replan(args: argparse.Namespace, project: Path) -> Any:
+    engine = _engine(project, args)
+    if args.show:
+        return engine.plan_now()
+    if args.revision is None:
+        raise UsageError("a change of the plan names the revision it was made for: --revision N")
+    return engine.replan(args.revision, _read_input(project, args.result_file, "the change of the plan"))
+
+
 def _run_archive(args: argparse.Namespace, project: Path) -> Any:
     engine = _engine(project, args)
-    engine.archive(_read_input(project, args.result_file, "order file"), args.target)
+    engine.archive(_read_input(project, args.result_file, "order file"), args.target, store_public=args.store_public)
     return engine.status()
 
 
 def _human(result: Any) -> str:
     action = result.action
     who = result.actor if result.role is None else f"{result.actor}: {result.role}"
+    waiting = result.state.get("waiting")
+    if result.actor == actions.ACTOR_OWNER and isinstance(waiting, dict) and waiting["next_actor"] != "owner":
+        who = waiting["acts_next"]  # checks that run, or a review on GitHub: the owner has nothing to do now
     lines = [result.text.rstrip("\n"), "", f"Next: {action['action']} ({who}) - {action['reason']}"]
     return "\n".join(lines)
 
@@ -673,19 +825,28 @@ def _cmd_run(call: Callable[[argparse.Namespace, Path], Any]) -> Callable[[argpa
     """A command of a run: one answer on standard output, also for a refusal."""
 
     def command(args: argparse.Namespace) -> int:
+        from gvidanto import recoverylog
+
+        name = args.command
         try:
-            result = call(args, _project(args))
+            project = _project(args)
+            result = call(args, project)
+            recoverylog.command(project, name, result)
         except UsageError:
             raise
         except GvidantoError as exc:
+            recoverylog.command(Path(args.repo), name, error=exc.code)
             if args.json:
                 _write(_dump(_error(exc)))
             else:
-                sys.stderr.write(f"gvidanto: {exc.code}: {exc.message}\n")
+                _complain(f"gvidanto: {exc.code}: {exc.message}\n")
                 for problem in getattr(exc, "problems", None) or []:
-                    sys.stderr.write(f"  - {problem}\n")
+                    _complain(f"  - {problem}\n")
             return EXIT_BLOCKED
-        _write(_dump(result.to_dict()) if args.json else _human(result))
+        if isinstance(result, dict):
+            _write(_dump(result))  # data somebody goes on with, the same with and without --json
+        else:
+            _write(_dump(result.to_dict()) if args.json else _human(result))
         return EXIT_OK
 
     return command
@@ -703,7 +864,7 @@ def _cmd_report(args: argparse.Namespace) -> int:
         if args.json:
             _write(_dump(_error(exc)))
         else:
-            sys.stderr.write(f"gvidanto: {exc.code}: {exc.message}\n")
+            _complain(f"gvidanto: {exc.code}: {exc.message}\n")
         return EXIT_BLOCKED
     found = report.build(records, now=args.at or utc_now(), version=__version__)
     if args.share:
@@ -714,6 +875,30 @@ def _cmd_report(args: argparse.Namespace) -> int:
             _write("Shareable summary (printed here and sent nowhere; share it only if you choose to):\n" + _dump(summary))
         return EXIT_OK
     _write(_dump({"ok": True, "report": found, "text": report.render(found)}) if args.json else report.render(found))
+    return EXIT_OK
+
+
+def _cmd_history(args: argparse.Namespace) -> int:
+    from gvidanto import history, zones
+    from gvidanto.clock import utc_now
+
+    try:
+        engine = _engine(_project(args), args)
+        records = engine.run_records(args.last or DEFAULT_HISTORY, args.target, args.run)
+    except GvidantoError as exc:
+        if args.json:
+            _write(_dump(_error(exc)))
+        else:
+            _complain(f"gvidanto: {exc.code}: {exc.message}\n")
+        return EXIT_BLOCKED
+    if args.run is not None:
+        found = history.detail(records[0], now=utc_now())
+        text = history.detail_text(found, zones.resolve(found["report"].get("timezone")))
+        _write(_dump({"ok": True, "run": found, "text": text}) if args.json else text)
+        return EXIT_OK
+    rows = history.overview(records, now=utc_now(), root=engine.root)
+    text = history.overview_text(rows)
+    _write(_dump({"ok": True, "runs": rows, "text": text}) if args.json else text)
     return EXIT_OK
 
 
@@ -787,9 +972,9 @@ def _cmd_fallback(args: argparse.Namespace) -> int:
         if args.json:
             _write(_dump(_error(exc)))
         else:
-            sys.stderr.write(f"gvidanto: {exc.code}: {exc.message}\n")
+            _complain(f"gvidanto: {exc.code}: {exc.message}\n")
             for problem in getattr(exc, "problems", None) or []:
-                sys.stderr.write(f"  - {problem}\n")
+                _complain(f"  - {problem}\n")
         return EXIT_BLOCKED
     _write(_dump(outcome.to_dict()) if args.json else fallback.render(outcome))
     return EXIT_OK
@@ -843,9 +1028,12 @@ _COMMANDS: dict[str, Callable[[argparse.Namespace], int]] = {
     "resume": _cmd_run(_run_resume),
     "continue": _cmd_run(_run_continue),
     "answer": _cmd_run(_run_answer),
+    "renew": _cmd_run(_run_renew),
     "order": _cmd_run(_run_order),
+    "replan": _cmd_run(_run_replan),
     "archive": _cmd_run(_run_archive),
     "report": _cmd_report,
+    "history": _cmd_history,
     "hook": _cmd_hook,
     "config": configcli.run,
     "demo": _cmd_demo,
@@ -868,26 +1056,93 @@ def _configure_streams() -> None:
                 pass
 
 
-def main(argv: Sequence[str] | None = None) -> int:
-    _configure_streams()
-    parser = build_parser()
+def _refused(args: argparse.Namespace | None, code: str, message: str, text: str, problems: Sequence[str] = ()) -> int:
+    """A refusal no command answered itself: one JSON object where JSON was asked for, else a line of text."""
+    if getattr(args, "json", False):
+        try:
+            _write(_dump({"ok": False, "error": {"code": code, "message": message, "problems": list(problems)}}))
+            sys.stdout.flush()
+            return EXIT_BLOCKED
+        except OSError:
+            pass  # the answer goes to the disk that is full: standard error is what is left
     try:
-        args = parser.parse_args(list(argv) if argv is not None else None)
+        _complain(text)
+    except OSError:
+        pass
+    return EXIT_BLOCKED
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    from gvidanto import locks
+    from gvidanto.store import LocalStore
+
+    _configure_streams()
+    LocalStore.landed = None
+    try:
+        with proc.cancellable():
+            code = _main(argv)
+            for path in locks.kept():  # the work is done and stored: this is no failure of the command
+                _complain(
+                    f"gvidanto: note: the lock file {path.name} could not be removed, because another program has it open or it "
+                    "is protected. What this command did and answered stands, do not repeat it. The next command removes "
+                    "the file; if it says that it cannot, close the program that holds it.\n"
+                )
+            return code
+    except KeyboardInterrupt as exc:
+        # Every program the command had started is stopped by now (gvidanto.proc). What was stored stays
+        # as it was: the next call reads it again, as after any interruption.
+        number = getattr(exc, "number", 2)
+        _complain("gvidanto: cancelled; the programs this command had started were stopped\n")
+        return 128 + number
+
+
+def _main(argv: Sequence[str] | None) -> int:
+    parser = build_parser()
+    given = list(argv) if argv is not None else sys.argv[1:]
+    args: argparse.Namespace | None = None
+    try:
+        args = parser.parse_args(given)
         if args.command is None:
             parser.print_help()
             return EXIT_USAGE
+        if getattr(args, "fix", False) and given[:2] != ["doctor", "--fix"]:
+            # The skill pre-approves "doctor --repo ...": an option that writes must not hide behind that.
+            raise UsageError("--fix comes right after the word doctor: doctor --fix [--repo PATH] ...")
         command = _COMMANDS.get(args.command)
         if command is None:
             raise UsageError(f"unknown command: {args.command}")
-        return command(args)
+        code = command(args)
+        try:
+            sys.stdout.flush()
+        except BrokenPipeError:
+            raise
+        except OSError as exc:
+            # The answer itself went to a disk that is full; what is left of it is dropped.
+            with contextlib.suppress(OSError, ValueError):
+                os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+            return _refused(None, "FILE_SYSTEM", "", f"gvidanto: FILE_SYSTEM: {exc.strerror}; the answer is not whole\n")
+        return code
     except UsageError as exc:
-        sys.stderr.write(f"gvidanto: {exc.message}\n")
+        _complain(f"gvidanto: {exc.message}\n")
         return EXIT_USAGE
     except GvidantoError as exc:
-        sys.stderr.write(f"gvidanto: {exc.code}: {exc.message}\n")
-        return EXIT_BLOCKED
+        return _refused(args, exc.code, exc.message, f"gvidanto: {exc.code}: {exc.message}\n",
+                        getattr(exc, "problems", None) or [])
     except BrokenPipeError:
         return EXIT_OK
+    except OSError as exc:
+        # A full or read-only disk, a missing right: a fault of the place the module writes to, not of the module.
+        # What was stored before it stays; the path is not named, as it may hold a private name.
+        from gvidanto import writing
+
+        from gvidanto.store import LocalStore
+
+        saved = LocalStore.landed
+        done = "nothing more was done" if saved is None else (
+            f"the run was saved at revision {saved[1]} before that, and only what comes after it is missing. Look at the "
+            "status before you repeat anything")
+        message = f"{exc.strerror or type(exc).__name__}; {done}{writing.advice(exc)}"
+        return _refused(args, "FILE_SYSTEM", message, f"gvidanto: FILE_SYSTEM: {message}\n")
     except Exception as exc:  # noqa: BLE001 - last line of defence for a CLI
-        sys.stderr.write(f"gvidanto: internal error: {type(exc).__name__}: {exc}\n")
+        _complain(f"gvidanto: internal error: {type(exc).__name__}: {exc}\n")
         return EXIT_INTERNAL

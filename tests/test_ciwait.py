@@ -39,7 +39,15 @@ class ClassifyTest(unittest.TestCase):
         self.assertEqual(self.outcome(workflows=True), ciwait.NOT_REPORTED)
 
     def test_every_conclusion_and_status_has_a_meaning(self) -> None:
-        good = ("success", "neutral", "skipped")
+        self.assertEqual(self.outcome([run("tests", conclusion="success"), run("lint", conclusion="skipped", run_id=2)]),
+                         ciwait.SUCCESS)
+        for conclusion in ("neutral", "skipped"):
+            with self.subTest(conclusion=conclusion):
+                # Nothing failed and nothing was checked: that is no evidence for the change.
+                self.assertEqual(self.outcome([run("tests", conclusion=conclusion)]), ciwait.NOT_APPLICABLE)
+        cancelled = ciwait.classify(SHA, [run("tests", conclusion="cancelled")], [])
+        self.assertIn('"tests" was cancelled, which a concurrency group does', cancelled.reason)
+        good = ("success",)
         bad = ("failure", "timed_out", "cancelled", "action_required", "stale", "startup_failure", "something_new", None)
         for conclusion in good:
             with self.subTest(conclusion=conclusion):
@@ -118,6 +126,14 @@ class Hub:
             self.reads += 1
             raise found
         return found
+
+    def list_workflow_runs(self, sha: str) -> list[Any]:
+        found = self._current()
+        return list(found[2]) if len(found) > 2 else []
+
+    def list_jobs(self, run_id: int) -> list[Any]:
+        found = self.polls[min(self.reads, len(self.polls) - 1)]
+        return [job for job in found[3] if job.run_id == run_id] if len(found) > 3 else []
 
     def list_check_runs(self, sha: str) -> list[CheckRun]:
         assert sha == SHA
