@@ -263,7 +263,9 @@ ones.
 **Permissions and failures.** On POSIX systems the two directories are
 created for your user alone (mode 0700) and every file is written for your
 user alone (0600); a directory that exists keeps the permissions it has. On
-Windows they have the permissions of your profile folder. Nothing is written
+Windows these modes do not apply: the files have the permissions the folder
+above them passes on, which for the default place is your profile. That was
+not run on Windows or macOS. Nothing is written
 when the settings directory lies inside the project or the plugin, when
 `GVIDANTO_CONFIG_HOME` is no absolute path, or when `recovery` or the file is
 a symbolic link. When the place cannot be written (a read-only or full disk,
