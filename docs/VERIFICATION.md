@@ -800,7 +800,8 @@ does not say otherwise.
 | 7 Reports and history | 3 | One major (a credential behind a written escape), corrected and tried again |
 | The whole tree | 2: what may be written and merged; data, privacy, use and documents with runs of 0.4.0 continued in 21 places in both stores | Four majors, all where parts meet, corrected and checked by a further agent |
 | The corrections after the owner's QA | 2 | No major after the hook was corrected a second time |
-| The branch at `4ab6c26`, with the recovery snapshots | 1, arranged by the owner | Failed on two findings about documents, with four smaller ones; answered in `afb85ad`, which no further agent has reviewed |
+| The branch at `4ab6c26`, with the recovery snapshots | 1, arranged by the owner | Failed on two findings about documents, with four smaller ones; answered in `afb85ad` |
+| The branch at `b193401` | A clean QA, arranged by the owner | Three findings, one more case and five smaller notes; answered in `6e753b7`, which no further agent has reviewed |
 
 The corrections of the last round of a part were tried again with the scripts
 of its reviewer; they were not reviewed by a further agent unless the table
@@ -840,7 +841,79 @@ input (exit code 0, no output, no file in the project), the removal and an
 empty listing. No session ran the plugin. Claude Code left its cached copies
 of the two versions on the disk.
 
+### The clean QA of `b193401` and the checks after it
+
+The owner's clean QA of `b193401` named three findings, one more case of the
+second and five smaller notes. Each was reproduced on the module of `b193401`
+before anything was changed, and they are answered in `6e753b7` (D-191; coverage,
+section 11).
+
+| Finding of the QA | What was reproduced on `b193401` | Now |
+| --- | --- | --- |
+| 1. A sentence about the evidence was false for two rows | This report and the coverage said that the tests of RT-13 to RT-18 fail on `4ab6c26`. Run against the module of `4ab6c26`, the four tests of RT-13 pass and nine of the ten of RT-18; the tenth is the test of RT-14. Those of RT-14 to RT-17 fail there | Both sentences say exactly that, and the rows RT-13 and RT-18 say what their tests hold |
+| 2. `lost` was documented for more than it was set for | A rate limit that a limit of the owner or another manager overtook wrote `ignored` with `held`: the mark was set for the note of another error only | `lost` on every path where the lease the hook first saw went: a limit, another error, a session start. `held` where the run only moved or its store was busy |
+| 2, one more case: the same session under a later lease | Another manager took the run and the first session took it again, right after the first read of the hook. The event of the first lease acted on the third: a rate limit was recorded, ended that lease and made the run wait; another error was noted there | Nothing is written, no note stays, the third lease stands, and the snapshot says `lost` with the generation the event was about. A session start wrote nothing before either; its snapshot said `error` with `held` |
+| 3. Two `lease_taken` for one lease | An Implementer's result handed in after the lease had ended: `submit` took the lease, its handler saved it with an entry, and the save at the end wrote a second entry of the same generation. Its end differed from the lease that save stored: by 3 seconds with the clock of the tests, by 93 when the commit took 90 | One entry, by the save that stores the lease first, with the end it stores. A lease that ended and is taken again has an entry of its own |
+| Found while reproducing 3 | Such a result, when it was refused after its handler had saved the lease, was counted nowhere: the refusal was written on the run as it was read before that save, which the store refuses without a word. Three refusals in a row were two | Counted on the run as it is stored then, and the third stops the run |
+| Smaller: an exclamation mark before a link of the module | `!` and the exact link to a pull request made a picture of that address, at the level of the function | The mark gets a backslash; the link stays |
+| Smaller: a refused `continue` from a directory inside the checkout | Its snapshot was named by the hash of that directory | By the hash of the checkout, as every other file of it; a directory with no run at or above it names itself |
+| Smaller: the note of another error under a busy lock | Dropped, and the snapshot says `error` | Unchanged on purpose: no wait was added. The guide and the privacy page say it, and a test holds it |
+| Smaller: a rate limit when the lease ends between the check of the hook and its save | Recorded | Unchanged: the documents allow it |
+| Smaller: a stray word on the privacy page | "a" at the end of a line | Removed |
+
+What the new tests show, measured by running the tests of `6e753b7` against the
+module of `b193401`: six fail there and pass now
+(`test_an_event_counts_for_the_lease_the_hook_first_saw_and_for_no_later_one`,
+`test_lost_is_said_of_a_lease_that_went_and_of_nothing_else`,
+`test_a_refused_command_from_a_directory_of_the_checkout_is_named_like_the_others`,
+`test_a_lease_is_entered_once_by_the_save_that_stores_it_first`,
+`test_a_result_refused_after_its_handler_saved_the_lease_is_counted`,
+`test_an_exclamation_mark_of_others_makes_no_picture_of_a_link_of_the_module`).
+Three pass on both, because they hold what was not to change
+(`test_a_save_that_leaves_the_lease_alone_takes_nothing_from_the_event`,
+`test_a_note_of_another_error_is_not_waited_for_and_the_file_says_so`,
+`test_a_lease_taken_again_by_the_next_command_has_an_entry_of_its_own`).
+Each of them puts its act at an exact place between two steps of one process;
+none is a race of two processes.
+
+The checks below ran for real at commit `6e753b7`, in clean clones on Linux
+(Python 3.13.18 and Git 2.43.0 unless a row says otherwise). `6e753b7` is the
+last commit that changes the module, its tests or a file of the package; the
+commit that adds this part changes `docs/VERIFICATION.md`, `docs/STATUS.md`
+and `docs/COVERAGE-0.5.0.md` only, and the package built from it has the same
+bytes. The output is sanitized.
+
+| Check | Result |
+| --- | --- |
+| The suite on Python 3.13.18, 3.12.3 and 3.11.18, test classes in parallel processes, `bwrap` 0.9.0 on `PATH` | 3335 tests on each, 0 failed; 7, 7 and 8 skipped |
+| `python scripts/gvidanto.py acceptance` (network off), without `bwrap` on `PATH`, as on a machine that has none | OK, 4 of 4 scenarios; its `unit` is the whole suite from the root in one process: 3335 tests, OK, 15 skipped |
+| `claude plugin validate .`, also with `--profile directory --strict`, with `CLAUDE_CONFIG_DIR` in a temporary directory, Claude Code 2.1.358 | Passed, both, without a warning |
+| `python scripts/gvidanto.py doctor --allow-self --offline`, in the checkout of the session | 25 PASS, 0 FAIL, 6 NOT_RUN, 2 UNSUPPORTED; exit code 0. Without `--offline`: 37 PASS, 0 FAIL. In a clean clone made from that checkout, whose `origin` is a directory: 24 PASS, 1 FAIL (`project.remote`), exit code 1, as such a clone has no remote on GitHub |
+| `python scripts/gvidanto.py demo`, also with `--handover` | OK, both (scripted roles); neither wrote into the settings directory |
+| `python scripts/gvidanto.py package --out <dir>`, twice, compared byte for byte | 108 files, the same bytes: SHA-256 `9157ce0149507d8d748c7eb4762a1f95c2149082cd9225c0a4c6967e3a7849a6`. Another package than the one of `afb85ad`: modules changed |
+| Install of 0.4.0, update to 0.5.0, both hooks run by their command from the directory of a project, removal, in a temporary configuration | Exit code 0 each, no output of a hook, no file in the project |
+| Runs that 0.4.0 and `253707f` started, in 21 states and both stores each, continued by `6e753b7` with scripted roles | 84 runs, as in the checks of `a264b9b`: 78 finished, four had been closed and are refused, two of 0.4.0 stop for the owner at a target that moved. No crash |
+
+The skipped tests with `bwrap`: three need Windows (batch files, drive
+letters), two more the file of a lock held open on Windows, two compare
+something only the local store has; on 3.11 one more needs the tokens of a
+newer Python. Without `bwrap` the eight tests of the real sandbox are skipped
+as well.
+
+What these checks do not show. The corrections of `6e753b7` were not reviewed by
+a further agent: the owner arranges that review. **Windows and macOS: NOT
+RUN.** **A real shared usage limit and the recovery from it: NOT PROVEN.** No
+host ran a hook of this version. A lease that a save in the middle of a
+command stores first without an entry (a renewal during long work, the intent
+of a request) is entered by the save at the end of that command, and by none
+when the command is cut off before (D-191). GitHub's own renderer of Markdown
+was not used. No listing of the plugin is claimed anywhere.
+
 ### The independent review of `4ab6c26` and the checks after it
+
+**What this part says about checks holds for `afb85ad` and is kept as it was
+reported then: `6e753b7` changed the module afterwards, so the number of tests
+and the hash in its table are superseded by the part above.**
 
 Commit `4ab6c26` added local snapshots for the diagnosis of a recovery
 (`gvidanto/recoverylog.py`, D-189). The owner's clean QA of that commit is
@@ -851,8 +924,13 @@ package twice, 108 files, SHA-256
 `bf402796ae18eac6316033cb813bc21a42387e6b2cc2c098e29fddaaebca17cc`. An
 independent review of the same commit then failed it on its first two
 findings and named four smaller ones. All six were reproduced and are
-answered in `afb85ad`; the rows RT-12 to RT-18 of the coverage name the tests,
-which fail on `4ab6c26` and pass now.
+answered in `afb85ad`; the rows RT-12 to RT-18 of the coverage name the tests.
+Run against the module of `4ab6c26`, the tests of RT-14 to RT-17 fail, and
+with them one of the ten of RT-18, which is the test of RT-14. The four of
+RT-13 and the other nine of RT-18 pass there as well: they hold what the
+documents say of a behaviour `4ab6c26` already had. (An earlier form of this
+paragraph said that all of them fail there; the clean QA of `b193401` found
+that false.)
 
 | Finding of the review | What was wrong | Now |
 | --- | --- | --- |
@@ -886,7 +964,8 @@ tokens of a newer Python. Without `bwrap` the eight tests of the real sandbox
 are skipped as well.
 
 What these checks do not show. The corrections of `afb85ad` were not reviewed by
-a further agent: the owner's QA and review come next. **Windows and macOS:
+a further agent at that time; the clean QA of `b193401`, which holds them, is
+the part above. **Windows and macOS:
 NOT RUN.** **A real shared usage limit and the recovery from it: NOT
 PROVEN.** No host ran a hook of this version or wrote a snapshot through it:
 whether a host lets the launcher write into the settings directory is known
