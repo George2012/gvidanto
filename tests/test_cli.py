@@ -435,7 +435,15 @@ class RunCommandTest(unittest.TestCase):
         return self.call("start", "--text", REQUEST, "--simulate", "--project", "demo-1", *options)
 
     def test_a_plan_only_run_through_every_command(self) -> None:
+        def check_outcome(expected: str) -> None:
+            for command in ("history", "report"):
+                code, out, err = self.run_cli(command, "--repo", str(self.project), "--json")
+                self.assertEqual(code, cli.EXIT_OK, out + err)
+                result = json.loads(out)
+                self.assertEqual(result.get("report", result)["runs"][0]["outcome"], expected)
+
         answer = self.start("--plan-only", "--language", "en")
+        check_outcome("in_progress")
         self.assertEqual(answer["action"]["action"], "SURVEY")
         self.assertEqual((answer["actor"], answer["role"]), ("agent", "planner"))
         self.assertEqual(answer["state"]["project_id"], "demo-1")
@@ -455,6 +463,7 @@ class RunCommandTest(unittest.TestCase):
         self.assertEqual([item["id"] for item in answer["action"]["inputs"]["questions"]], ["Q1"])
 
         paused = self.call("pause")
+        check_outcome("paused")
         self.assertEqual(paused["action"]["action"], "NONE")
         self.assertEqual(self.call("status")["action"]["action"], "NONE")
         resumed = self.call("resume")
@@ -477,6 +486,7 @@ class RunCommandTest(unittest.TestCase):
         self.assertEqual(answer["action"]["action"], "PLAN_REVIEW")
         answer = self.hand_in(answer, scripted.plan_review(answer["action"]["inputs"]))
         self.assertEqual(answer["action"]["action"], "SHOW_PLAN")
+        check_outcome("in_progress")
         # The plan is read and changed by the command: a technical change is taken, another one needs the owner.
         code, out, _ = self.run_cli("replan", "--repo", str(self.project), "--show")
         found = json.loads(out)
@@ -496,6 +506,7 @@ class RunCommandTest(unittest.TestCase):
         self.assertEqual(answer["action"]["action"], "NONE")
 
         # Only a plan was asked for: the run waits for the owner's order.
+        check_outcome("planned")
         order = answer["action"]["inputs"]["order_args"]
         self.assertEqual(order[:2], ["order", "--execute"])
         self.assertEqual(self.call("step")["action"]["action"], "NONE")

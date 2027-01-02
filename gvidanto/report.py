@@ -597,7 +597,12 @@ def _outcome(state: dict[str, Any], phases: list[dict[str, Any]], status: str, r
     wait = state["wait"]
     reason = wait["state"] if isinstance(wait, dict) else None
     if run_class == "plan_only":
-        return "planned" if status == "active" else "abandoned"
+        if status != "active":
+            return "abandoned"
+        standing = _standing(state)
+        if state["prep"] == "ORDER" and standing == "in_progress":
+            return "planned"
+        return standing
     if reason == "DONE" or state["prep"] == "DONE":
         if any(phase["stage"] == "STOPPED" for phase in phases):
             return "stopped"
@@ -1007,6 +1012,15 @@ def analyse(snapshot: dict[str, Any], *, now: str) -> dict[str, Any]:
         return {**base, "readable": False, "class": None, "outcome": "unknown", "reason": "malformed_records"}
 
 
+def _scheduled_recovery(state: dict[str, Any], status: str, now: str) -> dict[str, Any] | None:
+    """Use the same snapshot and clock as status. Closed runs have no current wake-up mode."""
+    if status != "active" or state["prep"] in ("DONE", "ORDER") or state.get("policy") is None:
+        return None
+    from gvidanto.render import scheduled_recovery
+
+    return scheduled_recovery(state, now)
+
+
 def _analyse(
     base: dict[str, Any], state: dict[str, Any], files: dict[str, bytes], *, now: str, loops_recorded: bool = True,
     record_names: list[str] = (),
@@ -1102,7 +1116,10 @@ def _analyse(
         "time": timing,
         "agents": _agent_view(entries, sum(phase["review_rounds"] for phase in phases), coverage["from_start"]),
         "recovery": _recovery(state, entries, from_start=coverage["from_start"]),
-        "models": _models(state, entries, timing, complete=coverage["from_start"]),
+        "models": {
+            **_models(state, entries, timing, complete=coverage["from_start"]),
+            "scheduled_recovery": _scheduled_recovery(state, status, now),
+        },
         "display": _display(state),
         "journal": {**coverage, "fields": _fields(coverage)},
         "block": _block(state, status),
@@ -1257,6 +1274,15 @@ def _exhausted(value: bool | None) -> str:
     return {True: "given up", False: "not given up"}.get(value, "unknown whether given up")
 
 
+def _wake_line(section: dict[str, Any]) -> list[str]:
+    current = section.get("scheduled_recovery")
+    if current is None:
+        return []
+    mode = "automatic within the wake-up agreement" if current["mode"] == "automatic" else (
+        f"manual ({current['reason']})")
+    return [f"- Scheduled recovery after a usage limit: {mode}."]
+
+
 def _model_block(run: dict[str, Any]) -> list[str]:
     """The block of the standard text; empty when the run has nothing of it to show."""
     view = _model_view(run)
@@ -1267,8 +1293,8 @@ def _model_block(run: dict[str, Any]) -> list[str]:
     lines = [
         "",
         "Models and recovery (a model is shown as the Manager or a hook reported it; Gvidanto cannot verify it):",
-        f"- Policy: model choice {policy['mode'] or 'unknown'}, recovery after a usage limit "
-        f"{policy['recovery'] or 'unknown'}.",
+        f"- Settings: model choice {policy['mode'] or 'unknown'}, recovery setting {policy['recovery'] or 'unknown'}.",
+        *_wake_line(section),
     ]
     if display["model_switches"]:
         switches, skipped, used = section["switches"], section["skipped"], section["used"]
@@ -1323,7 +1349,7 @@ def _model_line(run: dict[str, Any]) -> list[str]:
         parts.append(f"{section['interruptions']['total']} interruption(s) noted")
     if section["exhausted"]:
         parts.append("automatic recovery given up")
-    return ["- Models and recovery (as reported, not verified): " + ", ".join(parts) + "."]
+    return ["- Models and recovery (as reported, not verified): " + ", ".join(parts) + ".", *_wake_line(section)]
 
 
 def _model_events(run: dict[str, Any], zone: tzinfo = zones.UTC) -> list[str]:

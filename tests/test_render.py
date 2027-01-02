@@ -7,6 +7,7 @@ visible change of a test and not a silent one.
 from __future__ import annotations
 
 import copy
+import json
 import re
 import unicodedata
 import unittest
@@ -2010,6 +2011,30 @@ class ModelStatusTest(unittest.TestCase):
                          {"mode": "manual", "reason": "automatic recovery was tried 5 times without a result",
                           "attempts": 5, "max_attempts": 5, "exhausted": True,
                           "next_try_at": None, "gives_up_at": None, "wakeups_seen": 0})
+
+    def test_reports_distinguish_the_setting_from_recovery_by_a_wake_up(self):
+        for value, now in ((self.a_run(), T0), (self.a_run(), self.GRANT["expires_at"]),
+                           (self.a_run(agreed=None), T0), (self.a_run(agreed="refused"), T0),
+                           (self.a_run(auto=False), T0)):
+            self.limited(value)
+            status = render.waiting(value, now)["recovery"]
+            for detail in ("brief", "standard", "detailed"):
+                with self.subTest(detail=detail, reason=status["reason"]):
+                    value["policy"]["reports"]["detail"] = detail
+                    files = {"state.json": json.dumps(value).encode(),
+                             "events.jsonl": json.dumps({"event": "limit_recorded", "at": T0}).encode() + b"\n"}
+                    snap = {"project_id": value["project_id"], "files": files, "status": "active"}
+                    run = report.analyse(snap, now=now)
+                    self.assertTrue(run["readable"], run)
+                    current = run["models"]["scheduled_recovery"]
+                    self.assertEqual(current, {key: status[key] for key in ("mode", "reason")})
+                    text = "\n".join(report.render_run(run))
+                    self.assertIn("Scheduled recovery after a usage limit: " + status["mode"], text)
+                    if status["reason"]:
+                        self.assertIn(status["reason"], text)
+                        self.assertNotIn("usage limit auto", text)
+                    snap["status"] = "archived"
+                    self.assertIsNone(report.analyse(snap, now=now)["models"]["scheduled_recovery"])
 
     def test_a_limit_names_what_it_covers_and_only_ways_out_that_exist(self):
         resume = "/gvidanto:resume at any time"

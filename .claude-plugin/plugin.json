@@ -24,6 +24,9 @@
     "model-fallback",
     "recovery"
   ],
+  "network": {
+    "hosts": ["github.com", "api.github.com", "ssh.github.com"]
+  },
   "icon": "./.claude-plugin/icon.png",
   "documentationUrl": "https://github.com/George2012/gvidanto/blob/main/docs/GUIDE.md",
   "supportUrl": "https://github.com/George2012/gvidanto/issues",

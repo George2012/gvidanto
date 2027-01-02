@@ -497,7 +497,7 @@ class ModelsAndRecoveryTest(RecordsCase):
         text = self.text(self.with_events())
         self.assertIn("Models and recovery (a model is shown as the Manager or a hook reported it; Gvidanto "
                       "cannot verify it):", text)
-        self.assertIn("- Policy: model choice auto, recovery after a usage limit auto.", text)
+        self.assertIn("- Settings: model choice auto, recovery setting auto.", text)
         self.assertIn("- Models: 1 switch(es) to a fallback, 1 back to the preferred model; passed over: 1 for a "
                       "usage limit, 0 as unavailable, 0 as needing paid credits. Reported as used: implementer "
                       "opus (1). Manager session: opus (reported).", text)
@@ -679,7 +679,7 @@ class ModelsAndRecoveryTest(RecordsCase):
         self.assertEqual(code, cli.EXIT_OK)
         run = json.loads(out)["report"]["runs"][0]
         self.assertEqual(set(run["models"]), {
-            "policy", "complete", "switches", "skipped", "limits", "recoveries", "recovery_attempts", "exhausted",
+            "policy", "scheduled_recovery", "complete", "switches", "skipped", "limits", "recoveries", "recovery_attempts", "exhausted",
             "limit_wait", "interruptions", "used", "manager", "owner", "events", "events_omitted"})
         self.assertEqual(set(run["display"]), {"detail", "model_switches", "recovery_time"})
 

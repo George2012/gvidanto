@@ -719,7 +719,9 @@ has every rule and key.
    that is itself at its limit cannot wake anything until that limit is over.
 5. In the morning: `/gvidanto:status` says where the run stands and what it
    waits for; `/gvidanto:report` says what it did, including model switches
-   and recoveries.
+   and recoveries. The report separates the recovery setting from what
+   a scheduled wake-up can do now. Without your agreement, recovery by
+   schedule stays manual even when the setting is `auto`.
 6. To stop: `/gvidanto:pause` keeps every wake-up from continuing the run
    until you type `/gvidanto:resume`, also after a limit has reset. Disable
    the scheduled task when the run is done.

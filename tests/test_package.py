@@ -194,6 +194,12 @@ class ManifestTest(unittest.TestCase):
         self.assertEqual(self.manifest["version"], gvidanto.__version__)
         self.assertRegex(self.manifest["version"], r"^\d+\.\d+\.\d+$")
 
+    def test_network_names_only_the_public_git_and_rest_hosts(self) -> None:
+        from gvidanto.ghapi import DEFAULT_HOST, SSH_OVER_HTTPS_HOST
+
+        self.assertCountEqual(self.manifest["network"]["hosts"],
+                              [DEFAULT_HOST, "api.github.com", SSH_OVER_HTTPS_HOST])
+
     def test_the_listing_fields_point_into_this_repository(self) -> None:
         """P9-AC1, P9-AC2: the links and the icon the plugin directory shows, and no private address."""
         repository = self.manifest["repository"]

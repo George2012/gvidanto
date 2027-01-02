@@ -2384,6 +2384,10 @@ the run waited and for what, when you stepped in, and what was recovered
 after a restart. It works on the active run, on a run that stopped in the
 middle, and on the most recent archived run.
 
+- For a plan-only run, both the report and `/gvidanto:history` show
+  `planned` when you have seen the plan and execution awaits your order.
+  During preparation they show the current state, such as `in_progress`
+  or `paused`.
 - `--last N` (1 to 10) compares the newest N runs of the project. Live runs,
   simulations, plan-only runs and unfinished runs are shown apart, with their
   number, and are never added together.
@@ -2451,8 +2455,12 @@ What it counts:
   `reports.recovery_time` switch those parts off; a run is shown in the
   detail it took at its start. The settings choose only what is displayed: the journal of a run records the same events whatever
   they say. The models are named as reported or as seen by a hook, never as
-  verified. The summary of `--share` gets only counts and fixed words for
-  this block.
+  verified. For an active run, `models.policy.recovery` in the JSON report
+  is the saved setting. `models.scheduled_recovery` gives the current mode
+  and reason from `status`. Even with `auto` configured, a scheduled task
+  cannot recover a run without a current agreement. An automatic mode
+  does not confirm that a task exists. The summary of `--share` gets only
+  counts and fixed words for this block.
 
 How it reads: from the records the run already keeps (`state.json`,
 `events.jsonl`, the stored reviews and verification results), as one

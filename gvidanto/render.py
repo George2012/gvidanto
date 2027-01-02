@@ -884,6 +884,12 @@ def _tries(state: dict[str, Any], now: str | None) -> tuple[str | None, str | No
     return at, min((item for item in ends if item is not None), key=parse_time, default=None)
 
 
+def scheduled_recovery(state: dict[str, Any], now: str | None) -> dict[str, str | None]:
+    """Whether an agreed wake-up may recover the run, independently of the saved preference."""
+    why = manual_recovery(state, now)
+    return {"mode": "automatic" if why is None else "manual", "reason": why}
+
+
 def _models_data(state: dict[str, Any], now: str | None) -> dict[str, Any]:
     """The same facts as data, for ``status --json``; empty without a policy."""
     policy = _policy(state)
@@ -891,7 +897,6 @@ def _models_data(state: dict[str, Any], now: str | None) -> dict[str, Any]:
         return {}
     recovery, limit = _dict(state.get("recovery")), state.get("limit")
     manager = recovery.get("manager")
-    why = manual_recovery(state, now)
     return {
         "models": {
             "mode": policy["models"]["mode"],
@@ -903,8 +908,7 @@ def _models_data(state: dict[str, Any], now: str | None) -> dict[str, Any]:
         },
         "review": _review_data(state),
         "recovery": {
-            "mode": "automatic" if why is None else "manual",
-            "reason": why,
+            **scheduled_recovery(state, now),
             "attempts": recovery.get("attempts", 0),
             # The count only the fixed rule of earlier runs has; the waiting times end by time.
             "max_attempts": (policy["recovery"]["max_attempts"] if model_rules.fixed_rule(policy["recovery"])

@@ -285,6 +285,11 @@ A local file can be behind a service branch. The
 
 ## What is sent over the network
 
+- The plugin manifest lists the public GitHub destinations under
+  `network.hosts`. Git uses `github.com` or, for SSH over port 443,
+  `ssh.github.com`. The GitHub CLI uses `api.github.com` for REST.
+  This list describes the defaults and grants no access. Your Git remote,
+  SSH configuration or GitHub Enterprise installation can select other hosts.
 - The module itself sends nothing: it has no network code. That holds for
   the hooks and for the settings as well: the settings are read and written
   as local files only, and a hook makes Git reach the network only for a rate limit of
