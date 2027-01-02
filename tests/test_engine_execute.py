@@ -35,6 +35,7 @@ from _engine_support import (  # noqa: F401  (setUpModule is called by unittest)
 from gvidanto import journal, render, workspace
 from gvidanto import report as run_report
 from gvidanto import lease as leases_module
+from gvidanto.clock import shifted
 from gvidanto import engine as engine_module
 from gvidanto.engine import BLOCKS, Engine
 from gvidanto.errors import ActionMismatch, StaleRevision, ValidationError
@@ -1076,6 +1077,30 @@ class RefusedResultTest(Scenario):
         self.assertEqual([item["n"] for item in self.refused()], [1, 2])
         result = self.implement(result, {"app.py": APP + BYE})
         self.assertEqual(result.action["action"], "REVIEW")
+
+    def test_a_result_refused_after_its_handler_saved_the_lease_is_counted(self) -> None:
+        """The lease had ended when the result came. Its handler put the lease on record before it found nothing to
+        commit, the refusal was written on the run as it was read before, so nowhere, and the third was the second."""
+        self.to_implement()
+        store = self.store()
+        state = store.load(str(store.active_project()))
+        state["issued"]["deadline"] = shifted(self.clock(), 10 * leases_module.AGENT_SECONDS)  # the agent has the time
+        store.save(state, expected_revision=state["revision"])
+        self.clock.advance(leases_module.AGENT_SECONDS + 5)
+        self.assertEqual(leases_module.holder(self.state(), self.clock()), None)
+        with self.assertRaises(ValidationError) as caught:
+            self.engine().submit("IMPLEMENT", self.state()["revision"], json.dumps({"summary": "nothing"}))
+        self.assertIn("changed nothing", str(caught.exception))
+        self.assertEqual([item["n"] for item in self.refused()], [1])
+        self.assertEqual(self.state()["lease"]["generation"], 2)  # on record, with its one entry
+        self.assertEqual([item["generation"] for item in self.events("lease_taken")], [1, 2])
+        result = self.step()
+        self.assertEqual(result.action["action"], "IMPLEMENT")
+        self.refuse(result, {"summary": "nothing"})
+        error = self.refuse(result, {"summary": "still nothing"})
+        self.assertIn("3 results in a row were refused", str(error))
+        self.assertEqual([item["n"] for item in self.refused()], [1, 2, 3])
+        self.assertEqual(self.state()["wait"]["state"], "BLOCKED")
 
     def test_the_third_refused_result_in_a_row_stops_the_run_for_the_owner(self) -> None:
         self.assertEqual(engine_module.REFUSED_RESULTS, 3)

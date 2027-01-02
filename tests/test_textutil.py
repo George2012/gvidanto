@@ -364,6 +364,16 @@ class MarkdownTest(unittest.TestCase):
         self.assertIn("[evil\\](http://evil.example)", made)
         self.assertIsNone(CLOSING.search(textutil.markdown(text)))
 
+    def test_an_exclamation_mark_of_others_makes_no_picture_of_a_link_of_the_module(self):
+        own = "[#3](https://github.com/example/reports/pull/3)"
+        for text, made in ((f"!{own}", f"\\!{own}"), (f"look!{own} and !{own}!", f"look\\!{own} and \\!{own}!"),
+                           (f"\\!{own}", f"\\!{own}"), (f"a\\\\!{own}", f"a\\\\\\!{own}"), (f"! {own}", f"! {own}"),
+                           ("no link!", "no link!")):
+            with self.subTest(text):
+                self.assertEqual(textutil.markdown(text, keep=[own]), made)
+                self.assertEqual(textutil.markdown(made, keep=[own]), made)  # a second time changes nothing
+                self.assertIsNone(re.search(r"(?<!\\)(?:\\\\)*!\[", made), made)
+
 
 class FileHelpersTest(unittest.TestCase):
     def test_atomic_write_keeps_utf8_and_unix_newlines(self):

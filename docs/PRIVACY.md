@@ -138,12 +138,16 @@ session and a working directory; that directory lies in a project with a
 `.gvidanto/` folder that Git does not track; the project has an active run
 with a model policy (a run started with version 0.3.0 or later); and the
 lease of that run is in force and held by exactly the session of the event.
-For
+An event counts for the lease the hook saw when it first read the run: this
+run, this session and this generation of the lease. For
 a limit and a model family the lease is checked on the very state the record
 is saved against; for the note of another error the run is read again just
 before the line is added to its journal, and the store compares the lease once
-more inside its lock: after a limit you recorded meanwhile, after the end of
-the lease or after another session took the run, no line is added. In every
+more inside its lock. After a limit you recorded meanwhile, after the end of
+the lease or after another session took the run, nothing is written, also
+when the same session holds the run again by then: that is a later lease.
+The note of another error is not waited for: while another writer holds the
+lock of the store it is dropped. In every
 other case the hook reads the event, writes nothing to the run and ends. Local
 diagnostics are described below.
 
@@ -183,7 +187,7 @@ that does not hold it, an event of an agent, any error kind other than
 that holds the run goes on: Git fetches the service branch with your
 sign-in, the lease is checked again on what the branch holds, and only then
 the limit is saved and pushed, as every save of such a run. When the branch
-moved in between, it is fetched and checked again and the push repeated, a
+moved in between, it is fetched and checked again and the push repeated,
 for up to 30 seconds, while the session still holds the same lease. When it
 does not, nothing is recorded on that branch. When the remote does not answer, only the note
 described above stays, in this checkout. "Personal data in the records"
@@ -229,7 +233,7 @@ retry. They are there for you, to see afterwards what a stopped session did.
 | What happened | Rest of the name | What it holds beside the time and the version of the plugin |
 | --- | --- | --- |
 | `start`, `step`, `submit`, `continue` or `resume` of the launcher answered with an action | `<command>-result.json` | The hash of the run, its revision and the next action |
-| `continue` or `resume` was refused, in any directory that exists, also one without a run | `<command>-refused.json` | The error code |
+| `continue` or `resume` was refused, in any directory that exists, also one without a run | `<command>-refused.json` | The error code. `<checkout>` is then the nearest directory at or above the given one that holds a `.gvidanto` folder, and the given directory when there is none |
 | A `StopFailure` or `SessionStart` event of a session that the files of the checkout name as the holder of the lease of a run with a model policy, also after that lease ended, or as the session of the recorded limit after the lease was given back | `stop-failure-` or `session-start-`, then `result.json`, `ignored.json` or `error.json` | The fields below |
 | A command of the session for which a hook recorded the limit finds that limit: the run goes on, or it does not and the file says why | `native-result.json` or `native-blocked.json` | The fields below |
 
@@ -241,8 +245,10 @@ without an active run.
 **What is in one.** UTC times, the version of the plugin, the name of the
 event and a result code. For a hook and for a return of the session also:
 the hash of the run, its revision, the lease as one word (`held`, `expired`,
-`released`, or `lost` when the session held it as the hook read the run and
-not any more as it wrote), the generation and the end of the lease, whether a
+`released`, or `lost` when the lease the hook saw as it first read the run
+was not the session's any more as it wrote: it had ended, was given back or
+was taken anew, by another session or by the same one), the generation and
+the end of the lease as the hook first read them, whether a
 limit was recorded, the count of automatic attempts, and for a failed turn
 the category of the error from a closed list. There is no session
 identifier, path, model name, error message, transcript, request, plan or

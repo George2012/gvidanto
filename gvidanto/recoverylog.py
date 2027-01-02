@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from pathlib import Path
 from typing import Any
 
-from gvidanto import __version__, actions, config, paths, writing
+from gvidanto import __version__, actions, config, paths, workspace, writing
 from gvidanto.clock import is_time, utc_now
 
 _OUTCOMES = {
@@ -35,6 +36,15 @@ def _save(project: Path, event: str, slot: str, fields: dict[str, Any]) -> None:
         return
     data = {"at": utc_now(), "version": __version__, "event": event, **fields}
     writing.replace(target, (json.dumps(data, sort_keys=True) + "\n").encode(), mode=0o600)
+
+
+def _checkout(directory: Path) -> Path:
+    """The nearest directory at or above ``directory`` that holds a run directory, as a hook finds it; else itself."""
+    start = Path(os.path.abspath(directory))
+    for found in (start, *start.parents):
+        if (found / workspace.RUN_DIRECTORY).is_dir():
+            return found
+    return start
 
 
 def observation(engine: Any, event: str, outcome: str, state: dict[str, Any], now: str,
@@ -80,7 +90,8 @@ def command(project: Path, name: str, result: Any = None, *, error: str | None =
             return
         if error is not None:
             if name in ("continue", "resume") and project.is_dir():
-                _save(project, name, "refused", {"outcome": error})
+                # Named like every other file of the checkout, also when the command was given a directory in it.
+                _save(_checkout(project), name, "refused", {"outcome": error})
             return
         state = result.state
         action = result.action["action"]

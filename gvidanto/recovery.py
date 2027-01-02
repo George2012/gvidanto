@@ -720,13 +720,14 @@ class Recovery:
         state = self.store.load(self._active())
         now = self.clock()
         self._check_until(until, now)
-        if source == "hook" and (
-            state["policy"] is None or session is None or generation is None
-            or state["project_id"] != project or not self._hook_may_record(state, session, generation)
-        ):
+        if source == "hook":
             # Checked on the very state the record is saved on: a hook writes only while its own
-            # session holds the lease, and never ends the lease of another one.
-            return False
+            # session holds the lease it saw, and never ends another one, of that session either.
+            if state["policy"] is None or session is None or generation is None or state["project_id"] != project:
+                return False
+            if not self._hook_may_record(state, session, generation):
+                self._hook_lost = True
+                return False
         start = now
         if at is not None and not reached(now, at):
             taken = state["lease"]["acquired_at"]
@@ -1095,13 +1096,19 @@ class Recovery:
         active, state = found
         if state["prep"] in ("ORDER", "DONE"):
             return "ignored"  # nothing of the run is going on: there is nothing a limit could hold up
+        # The event is about the lease that was seen here: the run, the session and the generation together. A
+        # lease the same session took later is another one, and nothing of this event is written under it.
+        seen = leases.generation(state)
         kind = error if isinstance(error, str) and error in INTERRUPTION_KINDS else "unknown"
         if kind != "rate_limit":
             if isinstance(self.store, BranchStore):
                 return "ignored"  # a note is not worth a fetch and a push
             # Read again just before the note: a session that lost the run meanwhile notes nothing.
             state = self.store.load(active)
-            if state["policy"] is None or leases.status(state, self._session, self.clock()) != leases.MINE:
+            if state["policy"] is None:
+                return "ignored"
+            if not self._hook_may_record(state, str(self._session), seen):
+                self._hook_lost = True
                 return "ignored"
             # That read decides nothing: a limit the owner records, the end of the lease or another manager may come
             # before the line is added. The store compares the lease once more inside its lock (D-190).
@@ -1114,15 +1121,19 @@ class Recovery:
         session = str(self._session)
         noted = limitnote.write(self.root, project=active, session=session, generation=leases.generation(state),
                                 at=self.clock())
-        done = self._hook_limit(active, session)
+        done = self._hook_limit(active, session, seen)
         if done != "limit_not_recorded":
             limitnote.remove(self.root, session)
             return done
         return "limit_noted" if noted else done
 
-    def _hook_limit(self, project_id: str, session: str) -> str:
+    def _hook_limit(self, project_id: str, session: str, seen: int) -> str:
         """Record the limit of a hook on what stands now, patiently: ``limit_recorded``, ``ignored`` or
         ``limit_not_recorded``.
+
+        ``seen`` is the generation of the lease as the hook first read it, in
+        the files of the checkout: on a service branch what the branch holds
+        is compared with it as well, from the first fetch on.
 
         A save in between (the owner's pause, a command of this very session)
         does not make the limit untrue, and a writer that holds the lock of
@@ -1132,7 +1143,6 @@ class Recovery:
         once one of them is another, nothing is written.
         """
         ends, pause, failed = time.monotonic() + HOOK_SECONDS, HOOK_PAUSES[0], 0
-        seen: int | None = None
         while True:
             try:
                 if self.store.active_project() != project_id:
@@ -1140,13 +1150,11 @@ class Recovery:
                 state = self.store.load(project_id)
                 if state["prep"] in ("ORDER", "DONE"):
                     return "ignored"
-                if seen is None:
-                    # On a service branch the copy only said that this session may hold the run.
-                    seen = leases.generation(state)
                 limit = state["limit"]
                 if limit is not None and (limit["source"], limit["session"]) == ("hook", session):
                     return "limit_recorded"  # by a command that found the note first, or by an answer that was lost
                 if not self._hook_may_record(state, session, seen):
+                    self._hook_lost = True  # it ended, was given back or was taken anew since the hook saw it
                     return "ignored"
                 recorded = self._record_limit(None, scope="unknown", source="hook", session=session, generation=seen,
                                               project=project_id)
@@ -1206,7 +1214,7 @@ class Recovery:
         found = self._hook_state()  # local snapshot only, including when no model was supplied
         if found is None or family is None or isinstance(self.store, BranchStore):
             return "ignored"
-        _, state = found
+        active, state = found
         stored = state["recovery"]["manager"]
         if stored is not None and (stored["model"], stored["source"], stored["session"]) == (
             family, "hook", self._session
@@ -1217,10 +1225,18 @@ class Recovery:
         new["recovery"]["manager"] = {"model": family, "source": "hook", "session": self._session, "at": now}
         preferred = models.effective_priority(state["policy"], "manager")[0]
         record_hold(new, state)  # a result that is out is still taken once
-        self.store.save(new, expected_revision=state["revision"], events=[
-            {"event": "manager_model", "model": family, "source": "hook", "preferred": preferred,
-             "applied": family == preferred}
-        ])
+        try:
+            self.store.save(new, expected_revision=state["revision"], events=[
+                {"event": "manager_model", "model": family, "source": "hook", "preferred": preferred,
+                 "applied": family == preferred}
+            ])
+        except StoreConflict:
+            # Saved on the state that was seen, or not at all. Whether the lease went with it is said apart
+            # from a run that only moved, which stays the error it was.
+            if not self._hook_may_record(self.store.load(active), str(self._session), leases.generation(state)):
+                self._hook_lost = True
+                return "ignored"
+            raise
         return "manager_recorded"
 
 

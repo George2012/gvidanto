@@ -295,6 +295,8 @@ def escaped_json(text: str) -> str:
 #: or a colon, and the last sign of the text, behind which the words of the module follow. One that a backslash
 #: already takes the effect from is left alone: a second backslash would give it back.
 _CLOSES = re.compile(r"(?<!\\)((?:\\\\)*)\](?=[(:]|\Z)")
+#: An exclamation mark at the end of a text that no backslash takes the effect from.
+_MARK = re.compile(r"(?<!\\)(?:\\\\)*!\Z")
 
 
 def markdown(text: str, *, keep: Iterable[str] = ()) -> str:
@@ -307,13 +309,18 @@ def markdown(text: str, *, keep: Iterable[str] = ()) -> str:
     definition is none. Emphasis and other formatting stay. An address
     written out stays an address, which a viewer may make clickable; it
     leads where it says. ``keep`` names links the module made itself, which
-    stand in the text between the words of others and are left as they are.
+    stand in the text between the words of others and are left as they are;
+    an exclamation mark of others in front of one makes no picture of it.
     The stored text is never changed: this is for the file alone.
     """
     kept = sorted({link for link in keep if link}, key=len, reverse=True)
     if kept:
         parts = re.split("(" + "|".join(map(re.escape, kept)) + ")", text)
-        return "".join(part if place % 2 else markdown(part) for place, part in enumerate(parts))
+        made = [part if place % 2 else markdown(part) for place, part in enumerate(parts)]
+        for place in range(0, len(made) - 1, 2):
+            if _MARK.search(made[place]):
+                made[place] = made[place][:-1] + "\\!"
+        return "".join(made)
     text = re.sub(r"<(?=[A-Za-z/!?])", "&lt;", text).replace("![", "!\\[")
     return _CLOSES.sub(lambda found: found[1] + "\\]", text)
 

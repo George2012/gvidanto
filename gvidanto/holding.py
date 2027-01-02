@@ -40,6 +40,8 @@ class Holding:
     _stored_lease: dict[str, Any] | None = None
     #: The journal entry of the lease this command took, until the save that stores both.
     _lease_event: dict[str, Any] | None = None
+    #: The leases, as owner and generation, that a save in the middle of a command stored with their entry.
+    _entered: tuple[tuple[str, int], ...] = ()
     #: The beat of the work under way, for the pauses between two programs.
     _beat: Callable[[], None] | None = None
     #: What this command sent, by the key of the write, in words; the attempts it began; what it was handed.
@@ -102,7 +104,37 @@ class Holding:
         if actions.spec_for(self.next_action(taken, ignore_pause=True).name).actor == actions.ACTOR_AGENT:
             record_hold(taken, state)  # the result of the agent that is out is still taken once
         self.store.save(taken, expected_revision=state["revision"], events=events)
+        if events:
+            # The lease is on record with its entry, which names the end this save stores. A command that took
+            # the same lease in memory before holds an entry of it as well: that one is not written (D-191).
+            self._entered = (*self._entered, (taken["lease"]["owner"], taken["lease"]["generation"]))
+            self._lease_event = None
         return taken
+
+    def _unrecorded(self, events: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """``events`` for the save at the end of a command, without the entry of a lease that is on record with one.
+
+        A lease is taken once, whatever number of saves a command makes: the
+        save that first stores it with an entry is the one that says so.
+        """
+        return [item for item in events if item.get("event") != "lease_taken"
+                or (item.get("owner"), item.get("generation")) not in self._entered]
+
+    def _as_stored(self, state: dict[str, Any], new: dict[str, Any]) -> dict[str, Any]:
+        """The run as it is stored, for a result whose handler saved the lease and then refused the result.
+
+        ``state`` is what the command read and ``new`` the changed copy, which
+        follows every save of its own. Anything else than that very save
+        leaves ``state``: a run that moved otherwise is judged where the
+        refusal is written.
+        """
+        if new["revision"] == state["revision"]:
+            return state
+        with contextlib.suppress(GvidantoError, OSError):
+            stored = self.store.load(state["project_id"])
+            if stored["revision"] == new["revision"]:
+                return stored
+        return state
 
     def _claim(self, state: dict[str, Any]) -> None:
         """The same in the middle of a handler: ``state`` is its changed copy and follows the save of the lease."""

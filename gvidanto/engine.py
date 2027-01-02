@@ -1274,7 +1274,8 @@ class Engine(recovering.Recovery, Holding, PlanFlow, Evidence, Merging, Updating
             raise halted.error
         except ValidationError as error:
             if actions.spec_for(action_name).actor == actions.ACTOR_AGENT:
-                self._result_refused(state, pending, error, now)
+                # A handler that changes a work tree saves the lease first: the refusal is counted on that run.
+                self._result_refused(self._as_stored(state, new), pending, error, now)
             raise
         now = self.clock()  # a result may have been checked for long
         if notes:
@@ -1301,7 +1302,7 @@ class Engine(recovering.Recovery, Holding, PlanFlow, Evidence, Merging, Updating
             events += self._give_back(new, now, "limit")
         # The lease may have been saved while the result was checked: ``new`` then carries that revision.
         self._handed = f"the result of {action_name}"
-        self.store.save(new, expected_revision=new["revision"], events=events)
+        self.store.save(new, expected_revision=new["revision"], events=self._unrecorded(events))
         self._ensure_records(new)
         return self._step({})
 
@@ -2472,7 +2473,7 @@ class Engine(recovering.Recovery, Holding, PlanFlow, Evidence, Merging, Updating
             events += self._hold_for_agent(new, now)
             # A performer may have stored the intent of an external write on the way:
             # ``new`` then carries the revision of that save.
-            self.store.save(new, expected_revision=new["revision"], events=events)
+            self.store.save(new, expected_revision=new["revision"], events=self._unrecorded(events))
         except WorkHalted as halted:
             if isinstance(halted.error, WorkStopped):
                 return  # the run moved: the loop reads it again

@@ -125,6 +125,53 @@ class HookScenario(Scenario):
     def stored(self) -> dict[str, bytes]:
         return tree(self.root)
 
+    def holding(self, seconds: float) -> subprocess.Popen:
+        """Another process that holds the lock of the store for ``seconds``, as a long save or a push does."""
+        code = ("import sys, time\nfrom pathlib import Path\nfrom gvidanto.store import LocalStore\n"
+                "from gvidanto.clock import utc_now\nstore = LocalStore(Path(sys.argv[1]))\n"
+                "token = store._acquire(utc_now())\nprint('held', flush=True)\ntime.sleep(float(sys.argv[2]))\n"
+                "store._release(token)\n")
+        child = subprocess.Popen([sys.executable, "-c", code, str(self.root), str(seconds)], cwd=ROOT,
+                                 stdout=subprocess.PIPE, text=True)
+        self.addCleanup(child.stdout.close)
+        self.addCleanup(child.wait)
+        self.assertEqual(child.stdout.readline().strip(), "held")
+        return child
+
+    def saved_by_the_session(self) -> None:
+        store = self.store()
+        state = store.load("demo-1")
+        state["recovery"]["manager"] = {"model": "sonnet", "source": "reported", "session": ONE, "at": self.clock()}
+        store.save(state, expected_revision=state["revision"])
+
+    def taken_by(self, session: str) -> None:
+        self.clock.advance(leases_module.AGENT_SECONDS + 5)
+        self.note(self.engine(session=session).continue_run() if session == WAKE
+                  else self.engine(session=session).resume())
+
+    def and_back(self) -> None:
+        """Another manager takes the run and the first one takes it again: the same session, a later lease."""
+        self.taken_by(TWO)
+        self.taken_by(ONE)
+
+    def seen_first(self, act: Any) -> Any:
+        """The engine of a hook of ``ONE`` for which ``act`` happens right after its first read of the run."""
+        hooked = self.engine(session=ONE)
+        first = hooked._hook_state
+
+        def hook_state() -> Any:
+            found = first()
+            act()
+            return found
+
+        hooked._hook_state = hook_state
+        return hooked
+
+    def handled(self, hooked: Any, name: str, **fields: Any) -> dict[str, Any]:
+        """What the host is told when ``hooked`` is the engine of the hook ``name``."""
+        payload = {"session_id": ONE, "cwd": str(self.project), "hook_event_name": hooks.EVENTS[name], **fields}
+        return hooks.handle(name, json.dumps(payload).encode("utf-8"), engine=lambda project, session: hooked)
+
     def names(self, name: str) -> list[dict[str, Any]]:
         return [{key: value for key, value in item.items() if key not in ("seq", "at", "revision", "v", "event")}
                 for item in self.events(name)]
@@ -402,17 +449,6 @@ class InterleavedTest(HookScenario):
         hooked.store.save = save  # type: ignore[method-assign]
         return hooked.hook_stop_failure("rate_limit")
 
-    def saved_by_the_session(self) -> None:
-        store = self.store()
-        state = store.load("demo-1")
-        state["recovery"]["manager"] = {"model": "sonnet", "source": "reported", "session": ONE, "at": self.clock()}
-        store.save(state, expected_revision=state["revision"])
-
-    def taken_by(self, session: str) -> None:
-        self.clock.advance(leases_module.AGENT_SECONDS + 5)
-        self.note(self.engine(session=session).continue_run() if session == WAKE
-                  else self.engine(session=session).resume())
-
     def test_a_limit_is_recorded_on_what_was_saved_in_between(self) -> None:
         own, pause = self.saved_by_the_session, lambda: self.engine(session="a-terminal").pause()
         for name, acts in {"own save": [own], "pause": [pause], "several": [own, pause, own, own]}.items():
@@ -433,13 +469,63 @@ class InterleavedTest(HookScenario):
                 self.assertEqual(self.names("limit_recorded"), [])
                 self.assertFalse(limitnote.any_left(self.root))
 
-        def and_back() -> None:
-            self.taken_by(TWO)
-            self.taken_by(ONE)
-
         # The same session under a later lease: the event was about the work of the earlier one.
-        self.assertEqual(self.interleaved(and_back), "ignored")
+        self.assertEqual(self.interleaved(self.and_back), "ignored")
         self.assertEqual((self.state()["lease"]["owner"], self.state()["limit"]), (ONE, None))
+
+    KINDS = (("stop-failure", {"error": "rate_limit"}), ("stop-failure", {"error": "server_error"}),
+             ("session-start", {"model": "claude-opus-5-6"}))
+
+    def test_an_event_counts_for_the_lease_the_hook_first_saw_and_for_no_later_one(self) -> None:
+        """Another manager took the run and gave it back right after the first read: the event of the first lease
+        ended the third one, or left its note there."""
+        lost = {
+            "another manager and back": self.and_back,
+            "another manager": lambda: self.taken_by(TWO),
+            "a limit of the owner": lambda: self.engine(session="a-terminal").limit(None),
+            "the end of the lease": lambda: self.clock.advance(leases_module.AGENT_SECONDS + 5),
+        }
+        for name, fields in self.KINDS:
+            for between, act in lost.items():
+                if (name, between) == ("session-start", "the end of the lease"):
+                    continue  # nothing was saved in between: the family of a model is kept on the state that was read
+                with self.subTest(hook=name, fields=fields, between=between):
+                    self.setUp()
+                    self.to_implement_as(ONE)
+                    model = self.state()["recovery"]["manager"]
+                    self.assertEqual(self.handled(self.seen_first(act), name, **fields)["done"], "ignored")
+                    state = self.state()
+                    self.assertEqual(self.names("interruption_recorded") + self.names("manager_model"), [])
+                    self.assertEqual([item for item in self.names("limit_recorded") if item["source"] == "hook"], [])
+                    self.assertEqual(state["recovery"]["manager"], model)
+                    self.assertFalse(limitnote.any_left(self.root))
+                    if between == "another manager and back":
+                        # The third lease stands, and the run goes on under it.
+                        self.assertEqual((state["lease"]["owner"], state["lease"]["generation"], state["limit"],
+                                          state["wait"]), (ONE, 3, None, None))
+
+    def test_a_save_that_leaves_the_lease_alone_takes_nothing_from_the_event(self) -> None:
+        """What only moved the run after the first read is no loss of the lease: the same generation, tried again."""
+        for between, act in {"a save of the session": self.saved_by_the_session,
+                             "a pause": lambda: self.engine(session="a-terminal").pause()}.items():
+            for fields, done in (({"error": "rate_limit"}, "limit_recorded"),
+                                 ({"error": "server_error"}, "interruption_recorded")):
+                with self.subTest(between=between, fields=fields):
+                    self.setUp()
+                    self.to_implement_as(ONE)
+                    hooked = self.seen_first(act)
+                    self.assertEqual(self.handled(hooked, "stop-failure", **fields)["done"], done)
+                    self.assertFalse(hooked._hook_lost)
+                    self.assertEqual(len(self.names(done)), 1)
+            with self.subTest(between=between, hook="session-start"):
+                # Saved on the state that was read or not at all, and no lease was lost: the error it was.
+                self.setUp()
+                self.to_implement_as(ONE)
+                hooked = self.seen_first(act)
+                with self.assertRaises(StoreConflict):
+                    hooked.hook_session_start("claude-opus-5-6")
+                self.assertFalse(hooked._hook_lost)
+                self.assertEqual(self.names("manager_model"), [])
 
     def interrupted(self, act: Any, *, waiting: float = 0.0) -> tuple[str, list[str]]:
         """The answer of the hook to a failed turn that is no limit when ``act`` happens after its last read of the run and
@@ -466,15 +552,11 @@ class InterleavedTest(HookScenario):
 
     def test_an_interruption_is_noted_only_under_a_lease_that_stands_when_it_is_written(self) -> None:
         """The hook read the run, and then the owner recorded a limit: the note followed ``lease_released``."""
-        def and_back() -> None:
-            self.taken_by(TWO)
-            self.taken_by(ONE)
-
         lost = {
             "a limit of the owner": lambda: self.engine(session="a-terminal").limit(None),
             "the end of the lease": lambda: self.clock.advance(leases_module.AGENT_SECONDS + 5),
             "another manager": lambda: self.taken_by(TWO),
-            "another manager and back": and_back,
+            "another manager and back": self.and_back,
         }
         for name, act in lost.items():
             with self.subTest(between=name):
@@ -495,19 +577,6 @@ class InterleavedTest(HookScenario):
             with self.subTest(waiting=waiting):
                 self.assertEqual(self.interrupted(lambda: None, waiting=waiting)[0], done)
                 self.assertEqual(len(self.names("interruption_recorded")), int(done != "ignored"))
-
-    def holding(self, seconds: float) -> subprocess.Popen:
-        """Another process that holds the lock of the store for ``seconds``, as a long save or a push does."""
-        code = ("import sys, time\nfrom pathlib import Path\nfrom gvidanto.store import LocalStore\n"
-                "from gvidanto.clock import utc_now\nstore = LocalStore(Path(sys.argv[1]))\n"
-                "token = store._acquire(utc_now())\nprint('held', flush=True)\ntime.sleep(float(sys.argv[2]))\n"
-                "store._release(token)\n")
-        child = subprocess.Popen([sys.executable, "-c", code, str(self.root), str(seconds)], cwd=ROOT,
-                                 stdout=subprocess.PIPE, text=True)
-        self.addCleanup(child.stdout.close)
-        self.addCleanup(child.wait)
-        self.assertEqual(child.stdout.readline().strip(), "held")
-        return child
 
     def test_the_lock_another_process_holds_is_waited_for(self) -> None:
         for seconds in (0.1, 1.5):
@@ -1514,9 +1583,78 @@ class RecoveryDiagnosticsTest(HookScenario):
         log = self.read_log("stop-failure-ignored")
         self.assertEqual((log["outcome"], log["lease"], log["kind"]), ("ignored", "lost", "server_error"))
 
+    def before_the_save(self, act: Any) -> Any:
+        """The engine of a hook of ``ONE`` for which ``act`` happens right before its first save."""
+        hooked, left = self.engine(session=ONE), [act]
+        real = hooked.store.save
+
+        def save(new: dict[str, Any], **options: Any) -> dict[str, Any]:
+            if left:
+                left.pop()()
+            return real(new, **options)
+
+        hooked.store.save = save  # type: ignore[method-assign]
+        return hooked
+
+    def test_lost_is_said_of_a_lease_that_went_and_of_nothing_else(self) -> None:
+        """A rate limit overtaken by a limit of the owner or by another manager said ``held``."""
+        limit, pause = (lambda: self.engine(session="a-terminal").limit(None),
+                        lambda: self.engine(session="a-terminal").pause())
+        rate, other, start = {"error": "rate_limit"}, {"error": "server_error"}, {"model": "claude-opus-5-6"}
+        cases = [
+            # the hook, its fields, where, what happens, what the host hears, the file, the lease in it
+            ("stop-failure", rate, self.before_the_save, limit, "ignored", "stop-failure-ignored", "lost"),
+            ("stop-failure", rate, self.before_the_save, lambda: self.taken_by(TWO), "ignored", "stop-failure-ignored", "lost"),
+            ("stop-failure", rate, self.seen_first, self.and_back, "ignored", "stop-failure-ignored", "lost"),
+            ("stop-failure", other, self.seen_first, self.and_back, "ignored", "stop-failure-ignored", "lost"),
+            ("stop-failure", other, self.seen_first, limit, "ignored", "stop-failure-ignored", "lost"),
+            ("session-start", start, self.seen_first, self.and_back, "ignored", "session-start-ignored", "lost"),
+            ("session-start", start, self.before_the_save, lambda: self.taken_by(TWO), "ignored", "session-start-ignored", "lost"),
+            # The run only moved: the lease is the one the hook saw.
+            ("stop-failure", rate, self.before_the_save, pause, "limit_recorded", "stop-failure-result", "held"),
+            ("stop-failure", rate, self.seen_first, self.saved_by_the_session, "limit_recorded", "stop-failure-result", "held"),
+            ("stop-failure", other, self.seen_first, pause, "interruption_recorded", "stop-failure-result", "held"),
+            ("session-start", start, self.seen_first, pause, "ignored", "session-start-error", "held"),
+        ]
+        for number, (name, fields, where, act, done, file, lease) in enumerate(cases):
+            with self.subTest(case=number, hook=name, fields=fields, where=where.__name__, lease=lease):
+                self.setUp()
+                self.to_implement_as()
+                self.assertEqual(self.handled(where(act), name, **fields)["done"], done)
+                log = self.read_log(file)
+                # The lease in the file is the one the event was about, the first, whatever stands now.
+                self.assertEqual((log["lease"], log["generation"], log["outcome"]),
+                                 (lease, 1, done if file.endswith("result") else file.rsplit("-", 1)[1]))
+                self.assertEqual(len(list(self.logs.glob(f"*-{name}-*.json"))), 1)
+
+    def test_a_note_of_another_error_is_not_waited_for_and_the_file_says_so(self) -> None:
+        """The note of an error that is no limit is worth no wait: under a lock somebody else holds it is dropped."""
+        self.to_implement_as()
+        child = self.holding(1.5)
+        done = self.fire("stop-failure", error="server_error")
+        child.wait()
+        self.assertEqual(done, {"hook": "stop-failure", "done": "ignored", "reason": "error"})
+        self.assertEqual(self.names("interruption_recorded"), [])
+        log = self.read_log("stop-failure-error")
+        self.assertEqual((log["outcome"], log["lease"], log["kind"]), ("error", "held", "server_error"))
+
     def launcher(self, *words: str) -> int:
         with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
             return cli.main(list(words))
+
+    def test_a_refused_command_from_a_directory_of_the_checkout_is_named_like_the_others(self) -> None:
+        """``continue --repo <a directory inside>`` wrote a file named by the hash of that directory."""
+        from gvidanto import recoverylog
+
+        self.started()
+        inside = self.project / "docs" / "deep"
+        inside.mkdir(parents=True)
+        for name in ("continue", "resume"):
+            self.assertEqual(self.launcher(name, "--repo", str(inside), "--session", ONE), cli.EXIT_BLOCKED)
+        key = recoverylog._key(self.project.resolve())
+        self.assertEqual(sorted(item.name for item in self.logs.iterdir()),
+                         [f"{key}-continue-refused.json", f"{key}-resume-refused.json"])
+        self.assertNotEqual(key, recoverylog._key(inside.resolve()))
 
     def test_no_saved_setting_is_needed_and_reading_writes_nothing(self) -> None:
         """The privacy page: written after five commands of a run and by the hooks, whatever was saved as a setting."""

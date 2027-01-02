@@ -654,6 +654,57 @@ class LeaseTest(Scenario):
             self.assertEqual(said, stored)
         self.assertEqual([item["expires_at"] for item in self.events("lease_taken")], [item[1] for item in saved])
 
+    def test_a_lease_is_entered_once_by_the_save_that_stores_it_first(self) -> None:
+        """An Implementer's result came after the lease had ended: ``submit`` took the lease, the handler put it on record
+        before it changed the work tree, and the journal got two entries of one generation. The second named an end
+        its save did not store, by as much as the commit took."""
+        for slow, generations in ((0, [1, 2]), (90, [1, 2]), (leases_module.DEFAULT_SECONDS + 100, [1, 2, 3])):
+            with self.subTest(the_commit_takes=slow):
+                self.setUp()
+                result = self.to_implement()
+                write(Path(result.action["inputs"]["worktree"]) / "app.py", APP + BYE)
+                self.clock.advance(leases_module.AGENT_SECONDS + 5)
+                engine, saved, real = self.engine(), [], LocalStore._commit
+                commit_result = engine._commit_result
+
+                def slowly(*args: Any, **options: Any) -> Any:
+                    self.clock.advance(slow)
+                    return commit_result(*args, **options)
+
+                def commit(store: Any, fresh: dict[str, Any], views: Any, now: str, records: list[dict[str, Any]],
+                           **options: Any) -> None:
+                    real(store, fresh, views, now, records, **options)
+                    saved.extend((item["generation"], item["expires_at"], fresh["lease"]["generation"],
+                                  fresh["lease"]["expires_at"]) for item in records if item.get("event") == "lease_taken")
+
+                engine._commit_result = slowly  # type: ignore[method-assign]
+                with mock.patch.object(LocalStore, "_commit", commit):
+                    later = self.note(engine.submit("IMPLEMENT", result.action["expected_revision"],
+                                                    json.dumps({"summary": "bye was added"})))
+                self.assertEqual(later.action["action"], "REVIEW")
+                # One entry for each lease that was taken, and none twice. A lease that ended while the commit
+                # was made is another one when it is taken again, with an entry of its own.
+                self.assertEqual([item["generation"] for item in self.events("lease_taken")], generations)
+                self.assertEqual([item[0] for item in saved], generations[1:])
+                for said_generation, said, stored_generation, stored in saved:
+                    self.assertEqual((said_generation, said), (stored_generation, stored))
+                self.assertEqual(self.state()["lease"]["generation"], generations[-1])
+
+    def test_a_lease_taken_again_by_the_next_command_has_an_entry_of_its_own(self) -> None:
+        result = self.to_implement()
+        write(Path(result.action["inputs"]["worktree"]) / "app.py", APP + BYE)
+        for number, (name, payload) in enumerate((("IMPLEMENT", {"summary": "bye was added"}), ("REVIEW", None))):
+            self.clock.advance(leases_module.AGENT_SECONDS + 5)
+            action = self.engine().step().action
+            self.assertEqual(action["action"], name)
+            taken = self.events("lease_taken")
+            # The session that comes back takes the lease with the step that shows the action: once.
+            self.assertEqual([item["generation"] for item in taken], list(range(1, number + 3)))
+            self.assertEqual(taken[-1]["expires_at"], self.state()["lease"]["expires_at"])
+            if payload is not None:
+                self.note(self.engine().submit(name, action["expected_revision"], json.dumps(payload)))
+                self.assertEqual(len(self.events("lease_taken")), number + 2)
+
     def test_a_limit_recorded_from_a_terminal_ends_the_lease_of_the_stopped_session(self) -> None:
         """P7 found it live: the session a usage limit stopped cannot give its lease back itself."""
         result = self.note(self.engine(session="session-one").start(

@@ -1590,9 +1590,15 @@ Save the files before the cloud machine disappears. No setting needs to be enabl
 2. Check `stop-failure` for `kind`, `outcome` and the lease at the time of
    the check. For example, `rate_limit` with `expired` and `ignored` means
    the event reached the plugin after the lease ended. `lost` with `ignored`
-   means that the session held the lease when the hook read the run and not
-   any more when it wanted to write: a limit you recorded, the end of the
-   lease or another session came in between, and nothing was written. A later ignored
+   means that the lease the hook saw when it first read the run was not the
+   session's any more when it wanted to write: a limit you recorded, the end
+   of the lease or another session came in between, and nothing was written.
+   That is said for a limit, for another error and for a session start, and
+   also when the same session holds the run again under a later lease; the
+   generation in the file is the one the event was about. `held` with
+   `ignored` or `error` says that the lease was not the reason: the run only
+   moved, its store was busy, or there was nothing for this hook to record.
+   A later ignored
    event has a separate file so it cannot erase a recorded limit.
 3. Compare `session-start` with `native`, `continue` (wake-up) and
    `resume` (owner command). A session start alone proves no progress.
@@ -1619,13 +1625,19 @@ runs `python3 "<plugin>/scripts/gvidanto.py" hook <event>`:
 Claude Code runs a plugin's hooks for every session, so a hook changes no run
 unless all of this fits: the event names a session and a directory inside a
 project with a run, that run is active and has a model policy, and its lease
-is in force and held by exactly the session of the event. A limit and a model
-family are saved only against the state the lease was checked on, so a hook
-that is overtaken by another save writes nothing; for the note of another
+is in force and held by exactly the session of the event. An event counts
+for the lease the hook saw when it first read the run: this run, this
+session and this generation of the lease. A limit is saved only on a state
+on which that lease stands, and after another save in between the hook reads
+the run again and tries once more; the family of a model is saved on the
+state that was read or not at all. For the note of another
 error the run is read again just before, and the lease is compared once more
-inside the lock of the store when the line is added: after a limit you
-recorded, the end of the lease or another session in between, no line is
-added and the hook answers `ignored`. A hook of another session, of a
+inside the lock of the store when the line is added. After a limit you
+recorded, the end of the lease or another session in between, nothing is
+written and the hook answers `ignored`, also when the same session holds the
+run again by then, under a later lease. The note of another error is not
+waited for: while another writer holds the lock of the store it is dropped,
+and the recovery log says `error`. A hook of another session, of a
 session whose lease ended or was taken over, or of another project changes
 nothing in the run. See the recovery logs above for expired leases. An event the host marks as coming from a subagent or an in-process
 teammate (a non-empty `agent_id` or `teammate_name`) is ignored before
