@@ -1053,6 +1053,8 @@ class Recovery:
     # -- what a hook of the host reports -------------------------------------------
 
     _hook_observation: tuple[dict[str, Any], str] | None = None
+    #: The session held the lease when the hook read the run and not any more when it wrote.
+    _hook_lost = False
 
     def _hook_state(self) -> tuple[str, dict[str, Any]] | None:
         """The active run a hook of this session may write to, or ``None``.
@@ -1101,7 +1103,11 @@ class Recovery:
             state = self.store.load(active)
             if state["policy"] is None or leases.status(state, self._session, self.clock()) != leases.MINE:
                 return "ignored"
-            self._journal(state, {"event": "interruption_recorded", "kind": kind, "source": "hook"})
+            # That read decides nothing: a limit the owner records, the end of the lease or another manager may come
+            # before the line is added. The store compares the lease once more inside its lock (D-190).
+            if not self._journal(state, {"event": "interruption_recorded", "kind": kind, "source": "hook"}, holding=True):
+                self._hook_lost = True
+                return "ignored"
             return "interruption_recorded"
         # From here on the report is never lost without a word: a note beside the store holds it until the run
         # does, also when this process ends or is ended by the host.

@@ -38,6 +38,8 @@ class Holding:
 
     #: The lease as the run that is worked on was read, set where a module action or a result is taken up.
     _stored_lease: dict[str, Any] | None = None
+    #: The journal entry of the lease this command took, until the save that stores both.
+    _lease_event: dict[str, Any] | None = None
     #: The beat of the work under way, for the pauses between two programs.
     _beat: Callable[[], None] | None = None
     #: What this command sent, by the key of the write, in words; the attempts it began; what it was handed.
@@ -57,26 +59,30 @@ class Holding:
         """What every write beside the state is compared with, inside the lock of the store."""
         return leases.fence(state, self.owner)
 
-    def _journal(self, state: dict[str, Any], event: dict[str, Any]) -> None:
-        """Add an entry about what this session did, unless the run went on without it.
+    def _journal(self, state: dict[str, Any], event: dict[str, Any], *, holding: bool = False) -> bool:
+        """Add an entry about what this session did, unless the run went on without it; whether it was written.
 
         A pause or another record in between leaves the lease where it is:
         the entry is then written on top of it. Another manager's run gets none.
+        With ``holding`` neither does a run whose lease this session gave up,
+        lost to a limit the owner recorded, or let end: that is judged inside
+        the lock of the store at every try, never on what was read before it.
         A store that stays busy is a :class:`StoreConflict`: no entry is lost without a word.
         """
         for left in (2, 1, 0):
             try:
-                self.store.append_event(state["project_id"], event, held=self._fence(state))
-                return
+                self.store.append_event(state["project_id"], event, held=self._fence(state), holding=holding)
+                return True
             except LeaseHeld:
-                return
+                return False
             except StoreConflict:
                 fresh = self.store.load(state["project_id"])
                 if leases.generation(fresh) != leases.generation(state):
-                    return
+                    return False
                 if fresh["revision"] == state["revision"] or not left:
                     raise
                 state = fresh
+        return False
 
     def _on_record(self, state: dict[str, Any], now: str) -> bool:
         """Whether this manager holds the lease of the stored ``state`` for at least half of its time."""

@@ -161,7 +161,8 @@ def _handle(name: str, data: bytes, engine: Callable[..., Any] | None) -> dict[s
         if made._hook_observation is not None:
             kind = error if error in INTERRUPTION_KINDS else "unknown"
             recoverylog.observation(made, name, done, *made._hook_observation,
-                                    kind=kind if name == "stop-failure" else None)
+                                    kind=kind if name == "stop-failure" else None,
+                                    lost=bool(getattr(made, "_hook_lost", False)))
     return {"hook": name, "done": done} if done != "ignored" else _ignored(name, "not_this_session")
 
 

@@ -441,6 +441,61 @@ class InterleavedTest(HookScenario):
         self.assertEqual(self.interleaved(and_back), "ignored")
         self.assertEqual((self.state()["lease"]["owner"], self.state()["limit"]), (ONE, None))
 
+    def interrupted(self, act: Any, *, waiting: float = 0.0) -> tuple[str, list[str]]:
+        """The answer of the hook to a failed turn that is no limit when ``act`` happens after its last read of the run and
+        before its line reaches the journal, and the entries that follow the issued action."""
+        self.setUp()
+        self.to_implement_as(ONE)
+        hooked, left = self.engine(session=ONE), [act]
+        append, acquire = hooked.store.append_event, hooked.store._acquire
+
+        def append_event(*args: Any, **options: Any) -> None:
+            if left:
+                left.pop()()
+            append(*args, **options)
+
+        def waited(now: str) -> str:
+            self.clock.advance(waiting)  # the time the lock of the store was waited for
+            return acquire(now)
+
+        hooked.store.append_event = append_event  # type: ignore[method-assign]
+        with mock.patch.object(hooked.store, "_acquire", waited):
+            done = hooked.hook_stop_failure("server_error")
+        names = [item["event"] for item in self.engine().store.events("demo-1")]
+        return done, names[len(names) - names[::-1].index("action_issued"):]
+
+    def test_an_interruption_is_noted_only_under_a_lease_that_stands_when_it_is_written(self) -> None:
+        """The hook read the run, and then the owner recorded a limit: the note followed ``lease_released``."""
+        def and_back() -> None:
+            self.taken_by(TWO)
+            self.taken_by(ONE)
+
+        lost = {
+            "a limit of the owner": lambda: self.engine(session="a-terminal").limit(None),
+            "the end of the lease": lambda: self.clock.advance(leases_module.AGENT_SECONDS + 5),
+            "another manager": lambda: self.taken_by(TWO),
+            "another manager and back": and_back,
+        }
+        for name, act in lost.items():
+            with self.subTest(between=name):
+                done, after = self.interrupted(act)
+                self.assertEqual(done, "ignored")
+                self.assertNotIn("interruption_recorded", after)
+        # What leaves the lease where it is leaves the note its place, once, behind what was saved in between.
+        for name, act in {"nothing": lambda: None, "a pause": lambda: self.engine(session="a-terminal").pause(),
+                          "a save of the session": self.saved_by_the_session}.items():
+            with self.subTest(between=name):
+                done, after = self.interrupted(act)
+                self.assertEqual((done, after.count("interruption_recorded"), after[-1]),
+                                 ("interruption_recorded", 1, "interruption_recorded"))
+                self.assertEqual(self.state()["lease"]["owner"], ONE)
+
+    def test_the_lease_is_judged_at_the_time_inside_the_lock(self) -> None:
+        for waiting, done in ((leases_module.AGENT_SECONDS + 5, "ignored"), (60, "interruption_recorded")):
+            with self.subTest(waiting=waiting):
+                self.assertEqual(self.interrupted(lambda: None, waiting=waiting)[0], done)
+                self.assertEqual(len(self.names("interruption_recorded")), int(done != "ignored"))
+
     def holding(self, seconds: float) -> subprocess.Popen:
         """Another process that holds the lock of the store for ``seconds``, as a long save or a push does."""
         code = ("import sys, time\nfrom pathlib import Path\nfrom gvidanto.store import LocalStore\n"
@@ -1440,6 +1495,85 @@ class RecoveryDiagnosticsTest(HookScenario):
         native = self.read_log("native-result")
         self.assertEqual((native["outcome"], native["limited"]), ("recovered", True))
         self.assertEqual(len(self.names("limit_recovered")), 1)
+
+    def test_a_note_that_was_not_written_is_not_reported_as_recorded(self) -> None:
+        self.to_implement_as()
+        hooked = self.engine(session=ONE)
+        append = hooked.store.append_event
+
+        def append_event(*args: Any, **options: Any) -> None:
+            self.engine(session="a-terminal").limit(None)  # after the last read of the hook
+            append(*args, **options)
+
+        hooked.store.append_event = append_event  # type: ignore[method-assign]
+        payload = {"session_id": ONE, "cwd": str(self.project), "hook_event_name": "StopFailure", "error": "server_error"}
+        done = hooks.handle("stop-failure", json.dumps(payload).encode("utf-8"), engine=lambda project, session: hooked)
+        self.assertEqual(done["done"], "ignored")
+        self.assertEqual(self.names("interruption_recorded"), [])
+        self.assertFalse(list(self.logs.glob("*-stop-failure-result.json")))
+        log = self.read_log("stop-failure-ignored")
+        self.assertEqual((log["outcome"], log["lease"], log["kind"]), ("ignored", "lost", "server_error"))
+
+    def launcher(self, *words: str) -> int:
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            return cli.main(list(words))
+
+    def test_no_saved_setting_is_needed_and_reading_writes_nothing(self) -> None:
+        """The privacy page: written after five commands of a run and by the hooks, whatever was saved as a setting."""
+        here = ["--repo", str(self.project)]
+        for words in (["status", *here], ["config", *here], ["report", *here], ["history", *here],
+                      ["resume", *here, "--session", ONE, "--no-such-option"]):
+            self.launcher(*words)
+        self.assertFalse(self.home.exists())
+        self.assertEqual(self.launcher("start", *here, "--session", ONE, "--text", "Add a farewell", "--simulate", "--json"), 0)
+        self.assertEqual(sorted(item.name for item in self.home.iterdir()), ["recovery"])  # no settings file came with it
+        log = self.read_log("start-result")
+        self.assertEqual(set(log), {"at", "version", "event", "run", "revision", "outcome"})
+        if os.name != "nt":
+            self.assertEqual([item.stat().st_mode & 0o777 for item in (self.home, self.logs)], [0o700, 0o700])
+        # What resets the settings or reads them leaves the files, and nothing of the module removes them.
+        before = {item.name: item.read_bytes() for item in self.logs.iterdir()}
+        for words in (["config", "reset", "--user", *here], ["config", *here], ["status", *here]):
+            self.launcher(*words)
+        self.launcher("pause", *here)
+        self.assertEqual({item.name: item.read_bytes() for item in self.logs.iterdir()}, before)
+
+    def test_a_refused_resume_is_noted_also_where_there_is_no_run(self) -> None:
+        plain = self.base / "no run here"
+        plain.mkdir()
+        self.assertEqual(self.launcher("resume", "--repo", str(plain), "--session", ONE), cli.EXIT_BLOCKED)
+        self.assertEqual(self.launcher("step", "--repo", str(plain), "--session", ONE), cli.EXIT_BLOCKED)
+        self.launcher("resume", "--repo", str(self.base / "no such directory"), "--session", ONE)
+        path, = self.logs.iterdir()
+        self.assertTrue(path.name.endswith("-resume-refused.json"))
+        self.assertEqual(set(json.loads(path.read_text(encoding="utf-8"))), {"at", "version", "event", "outcome"})
+        self.assertNotIn("no run here", path.read_text(encoding="utf-8"))
+
+    def test_the_names_of_the_files_are_a_closed_list_of_fifteen(self) -> None:
+        from gvidanto import recoverylog
+
+        result = self.started()
+        state, names = self.state(), set()
+        with mock.patch.object(recoverylog, "_save", side_effect=lambda project, event, slot, fields: names.add(f"{event}-{slot}")):
+            for name in ("start", "step", "submit", "continue", "resume", "status", "pause", "report", "archive"):
+                recoverylog.command(self.project, name, result)
+                recoverylog.command(self.project, name, error="NOT_CONTINUED")
+            for event, outcomes in recoverylog._OUTCOMES.items():
+                for outcome in (*outcomes, "ignored", "error", "no such outcome"):
+                    recoverylog.observation(self.engine(session=ONE), event, outcome, state, self.clock())
+        self.assertEqual(len(names), 15, sorted(names))
+        self.assertEqual({name for name in names if name.endswith("-refused")}, {"continue-refused", "resume-refused"})
+
+    def test_nothing_is_written_where_it_may_not_be_and_no_command_fails_for_it(self) -> None:
+        here = ["--repo", str(self.project), "--session", ONE]
+        blocked = self.base / "a file where the settings would be"
+        blocked.write_text("x", encoding="utf-8")
+        for home in ("relative/settings", str(blocked), str(self.project / "inside")):
+            with self.subTest(home=home), mock.patch.dict(os.environ, {"GVIDANTO_CONFIG_HOME": home}):
+                self.assertEqual(self.launcher("resume", *here), cli.EXIT_BLOCKED)  # there is no run: refused as ever
+        self.assertFalse(self.home.exists())
+        self.assertFalse((self.project / "inside").exists())
+        self.assertEqual(blocked.read_text(encoding="utf-8"), "x")
 
     def test_launcher_distinguishes_refused_wake_and_owner_resume(self) -> None:
         self.started()

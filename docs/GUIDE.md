@@ -1589,7 +1589,10 @@ Save the files before the cloud machine disappears. No setting needs to be enabl
    An older run may still have entries under the same prefix.
 2. Check `stop-failure` for `kind`, `outcome` and the lease at the time of
    the check. For example, `rate_limit` with `expired` and `ignored` means
-   the event reached the plugin after the lease ended. A later ignored
+   the event reached the plugin after the lease ended. `lost` with `ignored`
+   means that the session held the lease when the hook read the run and not
+   any more when it wanted to write: a limit you recorded, the end of the
+   lease or another session came in between, and nothing was written. A later ignored
    event has a separate file so it cannot erase a recorded limit.
 3. Compare `session-start` with `native`, `continue` (wake-up) and
    `resume` (owner command). A session start alone proves no progress.
@@ -1619,9 +1622,12 @@ project with a run, that run is active and has a model policy, and its lease
 is in force and held by exactly the session of the event. A limit and a model
 family are saved only against the state the lease was checked on, so a hook
 that is overtaken by another save writes nothing; for the note of another
-error the run is read again just before. A hook of another session, of a
+error the run is read again just before, and the lease is compared once more
+inside the lock of the store when the line is added: after a limit you
+recorded, the end of the lease or another session in between, no line is
+added and the hook answers `ignored`. A hook of another session, of a
 session whose lease ended or was taken over, or of another project changes
-nothing in the run. See the recovery logs below for expired leases. An event the host marks as coming from a subagent or an in-process
+nothing in the run. See the recovery logs above for expired leases. An event the host marks as coming from a subagent or an in-process
 teammate (a non-empty `agent_id` or `teammate_name`) is ignored before
 anything of a run is read: such an agent shares the Manager's session
 identifier, and its failed turn or its start is not the Manager's.
@@ -2116,8 +2122,9 @@ symbolic link, a file that is too large or cannot be opened is removed by
 hand, and the message says so. A settings directory that is not an absolute
 path, or that lies inside the project, is corrected through
 `GVIDANTO_CONFIG_HOME` (an absolute directory outside the project and the
-plugin, or unset). A command that changes nothing or is refused creates no
-directory and no file. Two writers at
+plugin, or unset). A `config` command that changes nothing or is refused creates no
+directory and no file; the recovery logs of a run are written there
+independently of it ("Recovery logs"). Two writers at
 once are kept apart by a lock; the second waits up to 15 seconds and then
 fails with `CONFIG_CONFLICT` without changing anything.
 
@@ -2738,6 +2745,12 @@ or disable it.
 `/gvidanto:config reset --project` each show a preview and then remove one
 file; or delete the settings directory yourself ("Where the settings
 live"). No run needs it.
+
+**The recovery logs.** The folder `recovery/` in the settings directory
+("Recovery logs") is written without any setting and removed by nothing but
+you: no reset, repair, update or removal of the plugin touches it. Delete it
+whenever you like; the next command of a run or the next hook writes new
+files.
 
 **A run and what it leaves.** Pausing and archiving delete nothing, and
 neither does uninstalling the plugin. To remove the traces of a run, in this

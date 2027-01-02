@@ -20,9 +20,14 @@ session runs.
 - Settings, when you save any with `/gvidanto:config`, are kept in a private
   directory of your user account, outside the project and the plugin. They
   are sent nowhere.
+- Small diagnostic files about recovery are written into that same directory
+  without any setting of yours: after five commands of a run and by the
+  hooks ([Local recovery diagnostics](#local-recovery-diagnostics)). They
+  hold codes, numbers, times and two short hashes, are sent nowhere, and stay
+  until you delete them.
 - The plugin has two hooks. Only the session holding a run can change it.
-  [Local recovery diagnostics](#local-recovery-diagnostics) also cover its
-  expired lease and its recorded limit. They store no event text.
+  The diagnostic files also cover its expired lease and its recorded limit.
+  They store no event text.
 - No record of a run is deleted for you; only the readable history of a
   finished run expires, after 90 days unless you set another number. The last
   section says what to delete.
@@ -136,8 +141,11 @@ lease of that run is in force and held by exactly the session of the event.
 For
 a limit and a model family the lease is checked on the very state the record
 is saved against; for the note of another error the run is read again just
-before the line is added to its journal. In every other case the hook reads
-the event, writes nothing to the run and ends. Local diagnostics are described below.
+before the line is added to its journal, and the store compares the lease once
+more inside its lock: after a limit you recorded meanwhile, after the end of
+the lease or after another session took the run, no line is added. In every
+other case the hook reads the event, writes nothing to the run and ends. Local
+diagnostics are described below.
 
 An event the host marks as coming from a subagent or an in-process teammate
 (a non-empty `agent_id` or `teammate_name`) is ignored first, before
@@ -206,27 +214,66 @@ limit is recorded by the Manager or by you.
 
 ## Local recovery diagnostics
 
-Gvidanto automatically keeps a small set of JSON snapshots under `recovery/`
-in the private settings directory, outside the project and plugin. It uses
-the same location even when no preferences have been saved. These files
-never enter a service branch, a report or the history. Nothing in them
-authorizes a write or a retry. You can delete the snapshots at any time.
+Gvidanto keeps a small set of JSON files under `recovery/` in the settings
+directory of your user account (the table under
+["What is stored on your machine"](#what-is-stored-on-your-machine) names
+that directory for each system), outside the project and the plugin. No
+setting turns them on or off, and they are written whether or not you ever
+saved a setting: the first one creates the settings directory and
+`recovery/` in it. They never enter a run, a service branch, a report or the
+history. Nothing reads them back, and nothing in them authorizes a write or a
+retry. They are there for you, to see afterwards what a stopped session did.
 
-Each checkout has a fixed set of filenames. A new observation replaces
-the previous one in its slot. Other slots stay until replaced or deleted.
-The checkout path and run name are represented by short hashes, which can
-be matched to known values. The files contain UTC times, plugin version,
-event and result codes. Successful run commands include the run digest,
-revision and next action. Refused wake-ups and resumes carry an error code.
-Hook and native recovery observations include the revision, lease status,
-generation and expiry, whether a limit was present, the attempt count and
-the error category for a failed turn. They contain no session ID, raw path,
-model identifier, error message, transcript, request or answer.
+**When one is written.** The name of a file is `<checkout>-`, then:
 
-A hook qualifies only when the local copy identifies its session as the
-lease owner (even after expiry) or as the limited session after release.
-A subagent, a teammate and an unrelated session have no hook log. A local
-snapshot can be behind a service branch. See the [guide](GUIDE.md#recovery-logs).
+| What happened | Rest of the name | What it holds beside the time and the version of the plugin |
+| --- | --- | --- |
+| `start`, `step`, `submit`, `continue` or `resume` of the launcher answered with an action | `<command>-result.json` | The hash of the run, its revision and the next action |
+| `continue` or `resume` was refused, in any directory that exists, also one without a run | `<command>-refused.json` | The error code |
+| A `StopFailure` or `SessionStart` event of a session that the files of the checkout name as the holder of the lease of a run with a model policy, also after that lease ended, or as the session of the recorded limit after the lease was given back | `stop-failure-` or `session-start-`, then `result.json`, `ignored.json` or `error.json` | The fields below |
+| A command of the session for which a hook recorded the limit finds that limit: the run goes on, or it does not and the file says why | `native-result.json` or `native-blocked.json` | The fields below |
+
+Nothing else writes one: not `status`, `report`, `history`, `config`,
+`doctor`, the demo, or a command that ends on a wrong command line; and not
+an event of a subagent, a teammate, an unrelated session or a directory
+without an active run.
+
+**What is in one.** UTC times, the version of the plugin, the name of the
+event and a result code. For a hook and for a return of the session also:
+the hash of the run, its revision, the lease as one word (`held`, `expired`,
+`released`, or `lost` when the session held it as the hook read the run and
+not any more as it wrote), the generation and the end of the lease, whether a
+limit was recorded, the count of automatic attempts, and for a failed turn
+the category of the error from a closed list. There is no session
+identifier, path, model name, error message, transcript, request, plan or
+answer in them. `<checkout>` is the first 16 hexadecimal digits of the
+SHA-256 of the path of the checkout, and the hash of the run is the same of
+its name: somebody who has a file and guesses the path or the name can
+confirm the guess.
+
+**How many, how long, how to remove them.** At most 15 files for each
+checkout path, each of a few hundred bytes. A new one replaces the earlier
+one of its kind; the others stay. There is no expiry, and nothing removes
+them for you: not the end or the closing of a run, not `/gvidanto:config
+reset`, not `doctor --fix`, not an update or the removal of the plugin.
+Delete single files or the whole folder `recovery/` at any time: nothing
+depends on them. The next command or hook of the kinds above writes new
+ones.
+
+**Permissions and failures.** On POSIX systems the two directories are
+created for your user alone (mode 0700) and every file is written for your
+user alone (0600); a directory that exists keeps the permissions it has. On
+Windows they have the permissions of your profile folder. Nothing is written
+when the settings directory lies inside the project or the plugin, when
+`GVIDANTO_CONFIG_HOME` is no absolute path, or when `recovery` or the file is
+a symbolic link. When the place cannot be written (a read-only or full disk,
+a host that lets the command write nowhere outside the project), nothing is
+written, nothing is reported, and the command or the hook goes on as without
+it. A process that is ended in the middle of a write can leave a temporary
+file (`*.tmp`) beside them, which a later write of the same file removes.
+
+A local file can be behind a service branch. The
+[guide](GUIDE.md#recovery-logs) says how to read them.
 
 ## What is sent over the network
 
@@ -392,9 +439,12 @@ Nothing about it is sent anywhere by itself: it is part of the state of the
 run and goes where that goes, so with `--store-branch` to the service branch
 of your repository.
 
-**The settings** are the one thing stored outside the project, and only
-when you save one with `/gvidanto:config` (or the launcher's `config`):
-reading and showing them creates no file and no directory.
+**Outside the project** two things are stored, both in the settings
+directory. The settings, only when you save one with `/gvidanto:config` (or
+the launcher's `config`): reading and showing them creates no file and no
+directory. And the recovery diagnostics, which need no saved setting and are
+written by the commands of a run and by the hooks
+([above](#local-recovery-diagnostics)).
 
 | Place | Content |
 | --- | --- |
@@ -403,9 +453,11 @@ reading and showing them creates no file and no directory.
 | `projects/<digest>.json` there | Your override for one project: the same kind of keys and values, the identity of the project (the host, owner and name of its `origin` on GitHub as Git reports it, or else the path of its top level) and the path of the checkout the file was last saved from |
 | `config.lock` there, with its guard `config.lock.break`, while a setting is written | Bookkeeping: the process and a short hash of the machine; no text of yours |
 | `repairs.jsonl` and `quarantine/` there, after a repair | The lock of a process that ended, or settings that were only written in part, and a line about it |
+| `recovery/<checkout>-<event>-<kind>.json` there, also when no setting was ever saved | The [recovery diagnostics](#local-recovery-diagnostics): codes, numbers, UTC times, the version of the plugin, a short hash of the path of the checkout and one of the name of the run. No text of yours |
 
-The settings are never sent anywhere, never committed (they are not in the
-project), never packaged and not touched by an update of the plugin. The
+The settings and the recovery diagnostics are never sent anywhere, never
+committed (they are not in the project), never packaged and not touched by
+an update of the plugin. The
 identity and the path stay in the settings file: a run takes a snapshot of
 the resolved values when it starts. The snapshot holds the values, and the
 journal of the run names for each value that is not a default the layer it
@@ -457,7 +509,7 @@ sends nothing, and sharing it is up to you.
 There is no expiry for the records of a run (its readable history has one,
 below). Finishing, pausing or closing a run deletes nothing of them, and
 uninstalling the plugin does not remove the records, the branches, the pull
-requests, the service branch or the settings. A run keeps the snapshot of
+requests, the service branch, the settings or the recovery diagnostics. A run keeps the snapshot of
 the settings it started with for as long as its records exist, whatever you
 change or remove in the settings later. To remove them, follow
 ["Disabling and removal"](GUIDE.md#disabling-and-removal) in the guide: the
@@ -478,6 +530,13 @@ repository like any other history.
   `/gvidanto:config reset --project` each show a preview and then remove one
   file; or delete the settings directory yourself. A file the reset does not
   read (a symbolic link, a file that is too large) is removed by hand.
+- **The recovery diagnostics:** the folder `recovery/` in the settings
+  directory has no expiry and is removed by nothing but you: no reset, repair,
+  update or removal of the plugin touches it. Delete it, or single files in
+  it, whenever you like; deleting the settings directory removes it as well.
+  Nothing reads the files, so nothing is lost with them but what they tell
+  you. No setting switches them off: the next command of a run or the next
+  hook writes new ones.
 - **The hooks:** they are part of the plugin. Disabling or uninstalling the
   plugin removes them; what they recorded stays in the records of the run
   until you remove those.

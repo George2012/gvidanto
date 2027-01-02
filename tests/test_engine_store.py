@@ -631,6 +631,29 @@ class LeaseTest(Scenario):
         self.assertEqual((lease["owner"], lease["generation"]), ("session-two", 2))
         self.assertEqual([item["owner"] for item in self.events("lease_taken")], ["session-one", "session-two"])
 
+    def test_the_entry_of_a_taken_lease_ends_when_the_stored_lease_does(self) -> None:
+        """The lease is taken and, in the same save, fitted to the agent that answers next: the entry said 15 minutes."""
+        saved, real = [], LocalStore._commit
+
+        def commit(store: Any, fresh: dict[str, Any], views: Any, now: str, records: list[dict[str, Any]], **options: Any) -> None:
+            real(store, fresh, views, now, records, **options)
+            lease = fresh["lease"]
+            saved.extend((item["expires_at"], lease["expires_at"], seconds_between(lease["acquired_at"], lease["expires_at"]))
+                         for item in records if item.get("event") == "lease_taken")
+
+        with mock.patch.object(LocalStore, "_commit", commit):
+            self.note(self.engine(session="session-one").start(
+                {"text": REQUEST, "simulate": True, "project": "demo-lease"}))  # an agent surveys next
+            self.clock.advance(leases_module.AGENT_SECONDS + 1)
+            self.assertEqual(self.note(self.engine(session="session-two").resume()).action["action"], "SURVEY")
+            self.clock.advance(leases_module.AGENT_SECONDS + 1)
+            later = self.note(self.engine(session="session-one").submit("SURVEY", self.state()["revision"], survey_payload()))
+            self.assertEqual(later.action["action"], "ASK_OWNER")  # the owner answers next: no agent
+        self.assertEqual([item[2] >= leases_module.AGENT_SECONDS for item in saved], [True, True, False])
+        for said, stored, _ in saved:
+            self.assertEqual(said, stored)
+        self.assertEqual([item["expires_at"] for item in self.events("lease_taken")], [item[1] for item in saved])
+
     def test_a_limit_recorded_from_a_terminal_ends_the_lease_of_the_stopped_session(self) -> None:
         """P7 found it live: the session a usage limit stopped cannot give its lease back itself."""
         result = self.note(self.engine(session="session-one").start(

@@ -37,7 +37,11 @@ a technical barrier.
 Since version 0.3.0 the plugin also ships two hooks (`SessionStart` and
 `StopFailure`) and keeps optional settings in a private directory of your
 user account. The hooks only record, for the session that holds the lease
-of a run, and store no text of the host's event; the settings are a closed
+of a run, and store no text of the host's event. Since version 0.5.0 the
+hooks and five commands of a run also write small diagnostic files into that
+directory, whether or not a setting was saved: codes, numbers, times and two
+short hashes, which nothing reads back and which grant nothing
+([privacy page](docs/PRIVACY.md#local-recovery-diagnostics)); the settings are a closed
 vocabulary and grant no right. Two limits stated in those documents belong
 here as well: the host's hook event carries no time or number of its own, so
 a late event of the session that still holds the run cannot be told from a

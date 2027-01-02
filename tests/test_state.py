@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import copy
 import unittest
 
@@ -2066,6 +2068,15 @@ class OperationsAndLeaseTest(Base):
         del old["loop_limits"], old["issued"], old["limit"]
         new = state.validate_state(state.upgrade(old))
         self.assertEqual((new["schema"], new["policy"], new["recovery"]), (9, None, models.new_recovery()))
+
+    def test_the_package_names_the_schema_of_the_state_and_no_number_of_its_own(self):
+        import gvidanto
+
+        self.assertEqual((gvidanto.SCHEMA_VERSION, state.SCHEMA, minimal()["schema"]), (9, 9, 9))
+        source = Path(gvidanto.__file__).read_text(encoding="utf-8")
+        self.assertNotRegex(source, r"SCHEMA_VERSION\s*=")
+        with self.assertRaises(AttributeError):
+            gvidanto.NO_SUCH_NAME
 
     def test_a_run_of_the_first_candidate_of_0_5_0_goes_on(self):
         """It has schema 9 as well, but not the field that was added after the owner's retest."""

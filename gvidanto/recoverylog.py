@@ -38,8 +38,12 @@ def _save(project: Path, event: str, slot: str, fields: dict[str, Any]) -> None:
 
 
 def observation(engine: Any, event: str, outcome: str, state: dict[str, Any], now: str,
-                *, kind: str | None = None) -> None:
-    """Only a known session, including its expired lease or its own recorded limit."""
+                *, kind: str | None = None, lost: bool = False) -> None:
+    """Only a known session, including its expired lease or its own recorded limit.
+
+    ``lost``: the session held the lease in ``state``, and the write that
+    followed found that it did not any more.
+    """
     try:
         lease = state["lease"] or {}
         limit = state["limit"] or {}
@@ -47,7 +51,7 @@ def observation(engine: Any, event: str, outcome: str, state: dict[str, Any], no
         if not session or state["policy"] is None:
             return
         if lease.get("owner") == session:
-            ownership = "expired" if lease["expires_at"] <= now else "held"
+            ownership = "expired" if lease["expires_at"] <= now else "lost" if lost else "held"
         elif lease.get("owner") is None and limit.get("session") == session:
             ownership = "released"
         else:

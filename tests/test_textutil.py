@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import tempfile
 import time
 import unittest
@@ -305,6 +306,63 @@ class TextHelpersTest(unittest.TestCase):
             textutil.sha256_text(""),
             "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
         )
+
+
+#: A bracket that still closes in front of an address or a definition: what makes a link, a picture or a reference.
+CLOSING = re.compile(r"(?<!\\)(?:\\\\)*\](?=[(:])")
+#: What others may write to make a reader follow a link or load a picture.
+LINKS = (
+    "[click](http://evil.example)", '[click](<http://evil.example> "title")', "![picture](http://evil.example/p.png)",
+    "[reference][r]\n\n[r]: http://evil.example", "[shortcut]\n\n[shortcut]: http://evil.example 'x'",
+    "[collapsed][]\n\n[collapsed]: http://evil.example", "[a\\](b)](http://evil.example)",
+    "[nested [inner](http://e.example)](http://evil.example)", "\\[escaped](http://evil.example)",
+    "\\\\[a](http://evil.example)", "[a\\\\](http://evil.example)", "[^1]\n\n[^1]: note",
+    "   [a]: <http://evil.example>\n\n[a]", "[![picture](http://e.example/i.png)](http://evil.example)",
+    "[x]( http://evil.example )", "[j](javascript:alert(1))", "[lab\nel]: http://evil.example\n\n[lab el]",
+    "> [quoted](http://evil.example)", "- [ ] [task](http://evil.example)", "| [cell](http://evil.example) | d |",
+    "<a href='http://evil.example'>x</a>", "<http://evil.example>", "<!-- hidden -->", "<img src=x onerror=y>",
+)
+
+
+class MarkdownTest(unittest.TestCase):
+    """F32: in a Markdown file the words of others make no link, picture, tag or comment."""
+
+    def test_no_bracket_closes_in_front_of_an_address_or_a_definition(self):
+        for text in LINKS:
+            with self.subTest(text):
+                made = textutil.markdown(text)
+                self.assertIsNone(CLOSING.search(made), made)
+                self.assertNotIn("![", made)
+                self.assertIsNone(re.search(r"<(?=[A-Za-z/!?])", made), made)
+                self.assertEqual(textutil.markdown(made), made)  # a second time changes nothing
+                # Every sign that was written is there, in its order: only a backslash or "&lt;" came in between.
+                self.assertEqual(made.replace("&lt;", "<").replace("\\", ""), text.replace("\\", ""))
+
+    def test_the_words_of_the_module_behind_a_text_make_no_link_of_its_end(self):
+        for text, rest in (("[name]", "(2 criteria)"), ("[name]", ": it is done"), ("see [this]", "(x)")):
+            with self.subTest(text):
+                self.assertIsNone(CLOSING.search(textutil.markdown(text) + rest))
+        self.assertEqual(textutil.markdown("a\\]"), "a\\]")  # a backslash stood there: a second one would give it back
+        self.assertEqual(textutil.markdown("a\\\\]"), "a\\\\\\]")
+
+    def test_what_makes_no_link_stays_as_it_was_written(self):
+        for text in ("items[0] and grid[i][j] are set", "a [note] in brackets, and (one) in parentheses",
+                     "**bold**, *emphasis*, `code a[0]` and 2 < 3", "https://example.com/a written out", "[redacted] stays"):
+            with self.subTest(text):
+                self.assertEqual(textutil.markdown(text), text)
+
+    def test_inside_code_the_backslash_shows(self):
+        """The one place a reader sees a sign that was not written: code is not told apart from other words."""
+        self.assertEqual(textutil.markdown("call `handlers[name](event)`"), "call `handlers[name\\](event)`")
+
+    def test_a_link_of_the_module_between_the_words_of_others_is_kept(self):
+        own = "[#3](https://github.com/example/reports/pull/3)"
+        text = f"decide about pull request {own} of [evil](http://evil.example); then {own}"
+        made = textutil.markdown(text, keep=[own, ""])
+        self.assertEqual(made.count(own), 2)
+        self.assertEqual(len(CLOSING.findall(made)), 2)
+        self.assertIn("[evil\\](http://evil.example)", made)
+        self.assertIsNone(CLOSING.search(textutil.markdown(text)))
 
 
 class FileHelpersTest(unittest.TestCase):

@@ -291,9 +291,31 @@ def escaped_json(text: str) -> str:
     return _UNSEEN.sub(lambda found: f"\\u{ord(found[0]):04x}", text)
 
 
-def markdown(text: str) -> str:
-    """Text that others wrote, for a Markdown file: no tag, no comment and no picture of theirs takes effect."""
-    return re.sub(r"<(?=[A-Za-z/!?])", "&lt;", text).replace("![", "!\\[")
+#: A bracket that can close the text of a link, a picture or the name of a reference: the one before a parenthesis
+#: or a colon, and the last sign of the text, behind which the words of the module follow. One that a backslash
+#: already takes the effect from is left alone: a second backslash would give it back.
+_CLOSES = re.compile(r"(?<!\\)((?:\\\\)*)\](?=[(:]|\Z)")
+
+
+def markdown(text: str, *, keep: Iterable[str] = ()) -> str:
+    """Text that others wrote, for a Markdown file: no tag, comment, picture or link of theirs takes effect.
+
+    A tag or a comment cannot open, and no bracket closes in front of an
+    address or a definition, so ``[text](address)``, ``![picture](address)``
+    and ``[name]: address`` stay the words they are: a reader sees every sign
+    that was written and follows no link made of them. A reference without a
+    definition is none. Emphasis and other formatting stay. An address
+    written out stays an address, which a viewer may make clickable; it
+    leads where it says. ``keep`` names links the module made itself, which
+    stand in the text between the words of others and are left as they are.
+    The stored text is never changed: this is for the file alone.
+    """
+    kept = sorted({link for link in keep if link}, key=len, reverse=True)
+    if kept:
+        parts = re.split("(" + "|".join(map(re.escape, kept)) + ")", text)
+        return "".join(part if place % 2 else markdown(part) for place, part in enumerate(parts))
+    text = re.sub(r"<(?=[A-Za-z/!?])", "&lt;", text).replace("![", "!\\[")
+    return _CLOSES.sub(lambda found: found[1] + "\\]", text)
 
 
 def table_cell(text: str) -> str:

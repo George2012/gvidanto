@@ -525,6 +525,11 @@ def _title(value: dict[str, Any], phase_id: str) -> str:
     return squeeze(visible(str(value["story"]["titles"].get(phase_id) or "")))
 
 
+def _own_links(value: dict[str, Any]) -> list[str]:
+    """The links to pull requests this module writes itself, made from the numbers and the repository on record."""
+    return [link for phase in value["report"]["phases"] if (link := report._pr_text(phase)).startswith("[")]
+
+
 def _phase_rows(value: dict[str, Any]) -> list[str]:
     rows = []
     for phase in value["report"]["phases"]:
@@ -572,8 +577,9 @@ def summary_text(value: dict[str, Any], zone: Any = zones.UTC) -> str:
         *_phase_rows(value),
     ]
     if final is not None:
-        lines += ["", f"{word['limits']}: {markdown('; '.join(final['limitations'])) or word['none']}",
-                  "", f"{word['next']}: {markdown('; '.join(final['next_actions'])) or word['none']}"]
+        own = _own_links(value)
+        lines += ["", f"{word['limits']}: {markdown('; '.join(final['limitations']), keep=own) or word['none']}",
+                  "", f"{word['next']}: {markdown('; '.join(final['next_actions']), keep=own) or word['none']}"]
     return "\n".join([*lines, "", word["note"]]) + "\n"
 
 
@@ -605,7 +611,8 @@ def _report_text(value: dict[str, Any], zone: Any) -> str:
              f"As of {zones.shown(value['as_of'], zone)}, by Gvidanto {value['gvidanto']}, from revision "
              f"{value['journal']['revision']} of the records.", ""]
     # What agents wrote stands quoted in it: as a file it is escaped as Markdown as well.
-    return markdown("\n".join([*lines, *report.render_run(value["report"], zone), *story_lines(value)])) + "\n"
+    text = "\n".join([*lines, *report.render_run(value["report"], zone), *story_lines(value)])
+    return markdown(text, keep=_own_links(value)) + "\n"
 
 
 # -- one export ------------------------------------------------------------------------------

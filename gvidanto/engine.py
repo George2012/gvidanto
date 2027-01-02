@@ -890,9 +890,10 @@ class Engine(recovering.Recovery, Holding, PlanFlow, Evidence, Merging, Updating
         taken = leases.acquire(state, self.owner, now, seconds=self.lease_seconds)
         if taken["generation"] == before:
             return []
-        held = taken
-        return [{"event": "lease_taken", "owner": self.owner, "generation": held["generation"],
-                 "expires_at": held["expires_at"]}]
+        # Kept until the save: the end of the lease may still be fitted to the action that comes next.
+        self._lease_event = {"event": "lease_taken", "owner": self.owner, "generation": taken["generation"],
+                             "expires_at": taken["expires_at"]}
+        return [self._lease_event]
 
     def _agent_seconds(self) -> int:
         return max(self.lease_seconds, leases.AGENT_SECONDS)
@@ -911,6 +912,9 @@ class Engine(recovering.Recovery, Holding, PlanFlow, Evidence, Merging, Updating
         agent = actions.spec_for(next_action(state).name).actor == actions.ACTOR_AGENT
         seconds = self._agent_seconds() if agent else self.lease_seconds
         leases.fit(state, self.owner, now, seconds)
+        taken, lease = self._lease_event, state["lease"]
+        if taken is not None and lease is not None and (taken["owner"], taken["generation"]) == (lease["owner"], lease["generation"]):
+            taken["expires_at"] = lease["expires_at"]  # the entry of the journal says what the save stores
         return self._track_issued(state, now) + self._note_model(state, now)
 
     def _track_issued(self, state: dict[str, Any], now: str) -> list[dict[str, Any]]:

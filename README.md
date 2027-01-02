@@ -620,7 +620,8 @@ If a session stops at a limit, check the
 before discarding the machine. They distinguish an ignored hook, a recorded
 limit, a wake-up, a manual resume and a return of the same session. The
 plugin keeps these diagnostic snapshots locally
-([privacy page](https://github.com/George2012/gvidanto/blob/main/docs/PRIVACY.md#the-hooks)).
+([privacy page](https://github.com/George2012/gvidanto/blob/main/docs/PRIVACY.md#local-recovery-diagnostics)),
+whether or not you saved a setting, and removes none of them by itself.
 The
 [guide](https://github.com/George2012/gvidanto/blob/main/docs/GUIDE.md#models-usage-limits-and-recovery)
 has every rule.

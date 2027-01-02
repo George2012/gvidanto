@@ -2272,6 +2272,26 @@ class HostileTextTest(unittest.TestCase):
             self.assertNotIn("[31m", text)
             self.assertNotIn("title", text.partition("ared")[2].partition("gnp")[0])
 
+    LINK = "see [the docs](http://evil.example) ![p](http://evil.example/p.png)\n\n[the docs]: http://evil.example"
+
+    def test_a_file_holds_no_link_of_others_and_the_run_keeps_their_words(self):
+        value = planned("EXEC")
+        phase = value["plan"]["phases"][0]
+        phase["title"] = phase["result"] = phase["boundaries"] = phase["criteria"][0]["text"] = self.LINK
+        value["request"]["text"] = value["plan"]["goal"] = self.LINK
+        before = copy.deepcopy(value)
+        views = render.views(value)
+        self.assertEqual(value, before)  # only the file is written otherwise
+        closing = re.compile(r"(?<!\\)(?:\\\\)*\](?=[(:])")  # a bracket that still closes before an address
+        for name, text in views.items():
+            with self.subTest(name):
+                self.assertIsNone(closing.search(text), name)
+                self.assertNotIn("![", text)
+        self.assertIn("> see [the docs\\](http://evil.example)", views["PLAN.md"])  # the request, quoted
+        self.assertGreaterEqual(sum(text.count("the docs\\](http://evil.example)") for text in views.values()), 4)
+        # On a terminal the words stand as they were written.
+        self.assertIn("[the docs](http://evil.example)", render.compact_plan(value))
+
     def test_a_file_holds_no_tag_picture_or_comment_of_others(self):
         value = planned("EXEC")
         value["plan"]["phases"][0]["criteria"][0]["text"] = self.BAD

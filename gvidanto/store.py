@@ -651,18 +651,22 @@ class LocalStore:
             self._keep_history(now, index, project_id)
 
     @contextlib.contextmanager
-    def _beside(self, project_id: str, held: leases.Fence | None) -> Iterator[tuple[str, dict[str, Any] | None]]:
+    def _beside(
+        self, project_id: str, held: leases.Fence | None, holding: bool = False
+    ) -> Iterator[tuple[str, dict[str, Any] | None]]:
         """The one entrance of a write that is no save of the state: the lock, and ``held`` compared inside it.
 
         A session whose lease another one took, or that read an earlier
         revision, writes nothing (D-184). Without ``held`` the caller speaks
-        for the owner, whom no lease stops. Yields the time and the state that
-        was compared, if one was.
+        for the owner, whom no lease stops. With ``holding`` the lease of
+        ``held`` has to be in force as well, at a time read after the lock was
+        taken: the wait for it counts (D-190). Yields the time and the state
+        that was compared, if one was.
         """
         with self._locked() as now:
             stored = self.load(project_id) if held is not None else None
             if stored is not None and held is not None:
-                leases.pass_fence(stored, held, now)
+                leases.pass_fence(stored, held, self._clock() if holding else now, holding=holding)
             yield now, stored
 
     def append_closing(self, project_id: str, event: dict[str, Any]) -> None:
@@ -673,11 +677,13 @@ class LocalStore:
             if path.parent.is_dir():
                 self._append(project_id, records, now, runindex.top_revision(self._current(path)) or 0)
 
-    def append_event(self, project_id: str, event: dict[str, Any], *, held: leases.Fence | None = None) -> None:
+    def append_event(
+        self, project_id: str, event: dict[str, Any], *, held: leases.Fence | None = None, holding: bool = False
+    ) -> None:
         """Add one entry to the journal. Token-like text never reaches the file."""
         self._require(project_id)
         records = self._event_records([event])
-        with self._beside(project_id, held) as (now, stored):
+        with self._beside(project_id, held, holding) as (now, stored):
             revision = (stored if stored is not None else self.load(project_id))["revision"]
             self._append(project_id, self._gap(project_id, revision) + records, now, revision)
 

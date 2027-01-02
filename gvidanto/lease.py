@@ -71,18 +71,29 @@ def fence(state: dict[str, Any], owner: str) -> Fence:
     return Fence(owner, state["revision"], generation(state))
 
 
-def pass_fence(stored: dict[str, Any], held: Fence, now: str) -> None:
+def pass_fence(stored: dict[str, Any], held: Fence, now: str, *, holding: bool = False) -> None:
     """Refuse a write of a session the run went on without; ``stored`` is read under the lock of that write.
 
     Taking a lease is a save, so a run at the revision the session read has
     the lease it read. :class:`LeaseHeld` when another manager holds or took
     the run, :class:`StoreConflict` when it only moved.
+
+    With ``holding`` the write is one that only the holder of a lease in
+    force may make, as the note of a hook is: a lease that ended or was given
+    back since the session read the run refuses it as well, whatever the
+    revision is. ``now`` is then the time inside the lock.
     """
     if status(stored, held.owner, now) == OTHER or generation(stored) > held.generation:
         raise LeaseHeld(
             "another manager took the run since this session read it; nothing was written",
             detail={"owner": (stored["lease"] or {}).get("owner"), "generation": generation(stored),
                     "held_generation": held.generation, "expires_at": (stored["lease"] or {}).get("expires_at")},
+        )
+    if holding and status(stored, held.owner, now) != MINE:
+        raise LeaseHeld(
+            "the lease of this session ended or was given back since it read the run; nothing was written",
+            detail={"owner": None, "generation": generation(stored), "held_generation": held.generation,
+                    "expires_at": (stored["lease"] or {}).get("expires_at")},
         )
     if stored["revision"] != held.revision:
         raise StoreConflict(

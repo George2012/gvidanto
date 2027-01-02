@@ -13,6 +13,7 @@ import contextlib
 import copy
 import io
 import json
+import re
 import multiprocessing
 import os
 import tempfile
@@ -185,6 +186,28 @@ class ExportTest(HistoryCase):
                 self.assertEqual(value["story"]["disputes_decided"], {"rejected": 1, "upheld": 1})
                 self.assertNotIn(b"<img", made["REPORT.md"])
                 self.assertNotIn("\u202e".encode(), made["REPORT.md"])
+
+    def test_a_link_of_others_is_none_in_the_files_and_the_one_to_the_pull_request_stays(self) -> None:
+        link = "see [the docs](http://evil.example) ![p](http://evil.example/p.png)"
+        state = run(backend="rest", host="github.com", slug="example/reports")
+        record = state_module.new_phase_exec()
+        record.update(pr=3, stage="REVIEW", branch="gvidanto/reports/p1")
+        state["plan"] = {"goal": link, "coverage": [], "phases": [{
+            "id": "P1", "title": link, "result": link, "boundaries": link, "checks": [],
+            "criteria": [{"id": "P1-AC1", "text": link, "origin": "added", "mandatory": True}]}]}
+        state["execution"].update(phases={"P1": record}, current="P1")
+        with mock.patch.object(history, "validate_state", side_effect=lambda value: value), \
+                mock.patch("gvidanto.report.validate_state", side_effect=lambda value: value):
+            _, made, _ = history.files_of(json.dumps(state).encode(), b"", status="archived", now=T0)
+        own = "[#3](https://github.com/example/reports/pull/3)"
+        for name in ("SUMMARY.md", "REPORT.md"):
+            with self.subTest(name):
+                text = made[name].decode("utf-8")
+                self.assertIn(own, text)
+                rest = text.replace(own, "")
+                self.assertIsNone(re.search(r"(?<!\\)(?:\\\\)*\](?=[(:])", rest), name)
+                self.assertNotIn("![", rest)
+        self.assertIn("see [the docs\\](http://evil.example)", made["SUMMARY.md"].decode("utf-8"))
 
     def test_the_standard_detail_names_no_place_of_the_computer(self) -> None:
         places = (("/home/some body/project", "<project>"), ("/home/some body", "<home>"))
