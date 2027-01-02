@@ -275,11 +275,11 @@ evidence of every finding are in [COVERAGE-0.5.0.md](COVERAGE-0.5.0.md).
 | P12-AC1 | Done (simulated) | Coverage, section 1: F01, F02, F03, F14, F15, F25 and the closed run. D-128 to D-133 |
 | P12-AC2 | Done (simulated, with real local Git) | Coverage, section 2: F04, F05, F09, F24. D-134 to D-139; corrected after the owner's retest: D-183 |
 | P12-AC3 | Done (simulated), corrected after the owner's retest of `253707f` failed it | Coverage, sections 2 (F06), 3 and 8 (RT-1): every supplied plan is shown to the owner in one question before the plan, with every line that is neither title nor criterion, and the plan has to equal the reading the owner confirmed. What a phase says besides its criteria reaches the Planner, the check and the Implementer, and the check answers it part by part. The row of F07 names what is assumed. What makes a request a possible plan is its form and no word (RT-7). D-140 to D-146, D-182, D-187 |
-| P12-AC4 | Done (simulated) | Coverage, section 4: F16, F23, F29, F43 and the waits. D-147 to D-152; corrected after the owner's retest: D-184 |
+| P12-AC4 | Done (simulated) | Coverage, section 4: F16, F23, F29, F43 and the waits. D-147 to D-152; corrected after the owner's retest: D-184; after the review of `4ab6c26`: D-189 and D-190 (1), (2): the snapshots for the diagnosis of a recovery, and a hook's note only under a lease in force at its write |
 | P12-AC5 | Done (roles simulated; the sandbox ran for real on Linux) | Coverage, section 5: F08, F13, F41, F42 and the Expert. D-153 to D-158 |
 | P12-AC6 | Done (Linux) | Coverage, section 6: F17 to F21, F38 to F40 and the doctor. D-161 to D-167; corrected after the owner's retest: D-185, D-186 |
-| P12-AC7 | Done (simulated) | Coverage, section 7: F22, F26, F27, F30 to F37 and the history. D-168 to D-176 |
-| P12-AC8 | Done on Linux for the corrected candidate; the owner's retest of `253707f` and an independent review of `c3fbbda` failed and are answered; a new review, Windows and every live check are open | `docs/VERIFICATION.md`, section 14; coverage, sections 8 and 9 |
+| P12-AC7 | Done (simulated) | Coverage, section 7: F22, F26, F27, F30 to F37 and the history. D-168 to D-176; after the review of `4ab6c26`: D-190 (3): no link of others in a generated Markdown file |
+| P12-AC8 | Done on Linux for `afb85ad`; the owner's retest of `253707f` and independent reviews of `c3fbbda` and `4ab6c26` failed and are answered; a new QA and review, Windows and every live check are open | `docs/VERIFICATION.md`, section 14; coverage, sections 8 to 10 |
 
 ## Known gaps
 

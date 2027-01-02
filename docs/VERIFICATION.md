@@ -800,6 +800,7 @@ does not say otherwise.
 | 7 Reports and history | 3 | One major (a credential behind a written escape), corrected and tried again |
 | The whole tree | 2: what may be written and merged; data, privacy, use and documents with runs of 0.4.0 continued in 21 places in both stores | Four majors, all where parts meet, corrected and checked by a further agent |
 | The corrections after the owner's QA | 2 | No major after the hook was corrected a second time |
+| The branch at `4ab6c26`, with the recovery snapshots | 1, arranged by the owner | Failed on two findings about documents, with four smaller ones; answered in `afb85ad`, which no further agent has reviewed |
 
 The corrections of the last round of a part were tried again with the scripts
 of its reviewer; they were not reviewed by a further agent unless the table
@@ -839,7 +840,65 @@ input (exit code 0, no output, no file in the project), the removal and an
 empty listing. No session ran the plugin. Claude Code left its cached copies
 of the two versions on the disk.
 
+### The independent review of `4ab6c26` and the checks after it
+
+Commit `4ab6c26` added local snapshots for the diagnosis of a recovery
+(`gvidanto/recoverylog.py`, D-189). The owner's clean QA of that commit is
+reported here as the owner gave it; it was not run in this session: the
+acceptance suite on Linux 4 of 4; the suite with 3310 tests on Python 3.13
+(15 skipped), 3.12 (15) and 3.11 (16); the strict validation passed; the
+package twice, 108 files, SHA-256
+`bf402796ae18eac6316033cb813bc21a42387e6b2cc2c098e29fddaaebca17cc`. An
+independent review of the same commit then failed it on its first two
+findings and named four smaller ones. All six were reproduced and are
+answered in `afb85ad`; the rows RT-12 to RT-18 of the coverage name the tests,
+which fail on `4ab6c26` and pass now.
+
+| Finding of the review | What was wrong | Now |
+| --- | --- | --- |
+| 1. Evidence in the documents | The table of checks for `a264b9b` below read as the state of the branch. No decision, module map or coverage row named `recoverylog.py`. `gvidanto.SCHEMA_VERSION` said 1. How a refused result is journalled and what the hooks cannot do stood in no current place | That table is scoped to its commit. D-189 and D-190, the module map and section 10 of the coverage say it |
+| 2. The privacy page | It said that only saved settings are stored outside the project, while the snapshots are written without any | `docs/PRIVACY.md` names every trigger, field, place, permission, the retention and the removal; the guide, the README, the security page and the specification agree with it; tests hold the triggers |
+| 3. The note of a hook after the lease was given back (low) | Reproduced with three things between the last read of the hook and its write: after a limit the owner recorded and after the end of the lease the line was still added; after another manager took the run nothing was added and the hook and its snapshot still said `interruption_recorded` | The lease is compared inside the lock of the store at the write. Nothing is added, the hook answers `ignored`, the snapshot says `lost` |
+| 4. The end of a taken lease (low) | Reproduced: the entry `lease_taken` said 15 minutes, the lease stored by the same save two hours | The entry names what the save stores |
+| 5. Links in generated Markdown (low) | Reproduced: 24 of 33 hostile texts left a link or a picture in what a Markdown reader made of them | None of the 33; the stored text is unchanged |
+| 6. `SCHEMA_VERSION` (nit) | 1 beside `state.SCHEMA`, which is 9; nothing read it | One value: the one of `state.py` |
+
+The checks below ran for real at commit `afb85ad`, the last change of the module,
+its tests and the documents that are packaged, in clean clones on Linux
+(Python 3.13.18 and Git 2.43.0 unless a row says otherwise). What follows
+that commit changes documents that are not packaged. The output is sanitized.
+
+| Check | Result |
+| --- | --- |
+| The suite on Python 3.13.18, 3.12.3 and 3.11.18, test classes in parallel processes, `bwrap` 0.9.0 on `PATH` | 3326 tests on each, 0 failed; 7, 7 and 8 skipped |
+| `python scripts/gvidanto.py acceptance` (network off), without `bwrap` on `PATH`, as on a machine that has none | OK, 4 of 4 scenarios; its `unit` is the whole suite from the root in one process: 3326 tests, OK, 15 skipped |
+| `claude plugin validate .`, also with `--profile directory --strict`, with `CLAUDE_CONFIG_DIR` in a temporary directory, Claude Code 2.1.358 | Passed, both, without a warning |
+| `python scripts/gvidanto.py doctor --allow-self --offline`, in the checkout of the session | 25 PASS, 0 FAIL, 6 NOT_RUN, 2 UNSUPPORTED; exit code 0. Without `--offline`: 37 PASS, 0 FAIL |
+| `python scripts/gvidanto.py demo`, also with `--handover` | OK, both (scripted roles); neither wrote into the settings directory |
+| `python scripts/gvidanto.py package --out <dir>`, twice, compared byte for byte | 108 files, the same bytes: SHA-256 `cc55fc9f5973c182be4d738c8c341a55fc590943dc2ae81941b1d3c6b0c51b7b`. It is another package than the one of `4ab6c26`: modules and the README changed |
+| Install of 0.4.0, update to 0.5.0, both hooks run by their command from the directory of a project, removal, in a temporary configuration | Exit code 0 each, no output of a hook, no file in the project |
+| The Markdown of finding 5, by hand with pandoc 3.1.3 as a CommonMark and as a GFM reader | 33 hostile texts, each in four places of a line: no link and no picture made of the syntax. The GFM reader links a written-out address by itself |
+
+The skipped tests with `bwrap`: three need Windows (batch files, drive
+letters), two more the file of a lock held open on Windows (`WindowsTest`),
+two compare something only the local store has; on 3.11 one more needs the
+tokens of a newer Python. Without `bwrap` the eight tests of the real sandbox
+are skipped as well.
+
+What these checks do not show. The corrections of `afb85ad` were not reviewed by
+a further agent: the owner's QA and review come next. **Windows and macOS:
+NOT RUN.** **A real shared usage limit and the recovery from it: NOT
+PROVEN.** No host ran a hook of this version or wrote a snapshot through it:
+whether a host lets the launcher write into the settings directory is known
+for this Linux session's shell only. GitHub's own renderer of Markdown was
+not used. No listing of the plugin is claimed anywhere.
+
 ### The independent review of `c3fbbda` and the checks after it
+
+**What this part says about checks holds for `a264b9b` and is kept as it was
+reported then. It is not the state of the branch: `4ab6c26` and `afb85ad` changed
+the module afterwards, so the number of tests, the number of packaged files
+and the hash in its table are superseded by the part above.**
 
 An independent review of `c3fbbda` failed as well. A pasted plan whose stages
 are called "Release 1" to "Release 3" was a goal, because the word stands in
@@ -848,8 +907,9 @@ pause that was stored was reported as failed when its lock could not be
 removed. Two messages named an option the launcher refuses, and a help text
 contradicted an answer. All of it was reproduced on `c3fbbda`; the rows RT-7
 to RT-11 of the coverage have the tests and what stays open. The tests of
-RT-7, RT-8, RT-9 and RT-10 fail on `c3fbbda` and pass now. These corrections
-were not reviewed by a further agent: the owner's reviews are the next ones.
+RT-7, RT-8, RT-9 and RT-10 fail on `c3fbbda` and pass at `a264b9b`. These
+corrections were not reviewed by a further agent at that time; the independent
+review of `4ab6c26`, which holds them, is the part above.
 
 The suites, the acceptance suite, the validation and the package ran for real
 at commit `a264b9b`, the last change of the tests, and the other rows at
